@@ -2,13 +2,16 @@
 //! take the expected hash, repository or download location from mise.lock.
 use super::flake;
 use crate::config::{Settings, SettingsExt};
+use crate::dirs;
+use crate::file::display_path;
+use crate::ui::resolve_progress;
 use base64::{Engine, prelude::BASE64_STANDARD};
-use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::nixpkgs::LargeSource;
 use jdix_nix_build::FetchedSources;
 use jdix_store::source::{PinnedArchive, TarballLimits};
+use jdx_err::{Result, WrapErr, ensure, err};
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -23,6 +26,26 @@ const PINS: &[(&str, &str)] = &[(
 #[derive(Debug, thiserror::Error)]
 #[error("nixpkgs evaluation is disabled in safe mode")]
 pub(super) struct SafeMode;
+
+/// The disk is full. The folder says more than the temporary file that was being written.
+#[derive(Debug, thiserror::Error)]
+#[error("no space left in {0}. Free some space and try again")]
+pub(super) struct NoSpace(String);
+
+/// `error`, or only that there is no space left in `folder`.
+pub(super) fn explain_full_disk(error: jdx_err::Report, folder: &Path) -> jdx_err::Report {
+    let full = |cause: &std::io::Error| {
+        matches!(
+            cause.kind(),
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+        )
+    };
+    if !(error.chain()).any(|cause| cause.downcast_ref().is_some_and(full)) {
+        return error;
+    }
+    debug!("{error:#}");
+    NoSpace(display_path(folder)).into()
+}
 
 #[derive(Clone, PartialEq, Eq)]
 enum Origin {
@@ -74,14 +97,14 @@ impl Source {
                 );
                 let hash = hash
                     .into_string()
-                    .map_err(|_| eyre!("invalid MISE_NIXPKGS_NAR_HASH"))?;
+                    .map_err(|_| err!("invalid MISE_NIXPKGS_NAR_HASH"))?;
                 digest(&hash)?;
                 Ok(Self {
                     hash,
                     origin: Origin::Local(path),
                 })
             }
-            _ => eyre::bail!("set MISE_NIXPKGS_NAR and MISE_NIXPKGS_NAR_HASH together"),
+            _ => jdx_err::bail!("set MISE_NIXPKGS_NAR and MISE_NIXPKGS_NAR_HASH together"),
         }
     }
 
@@ -94,7 +117,7 @@ impl Source {
             return Ok(self);
         }
         let &(rev, hash) = pins.iter().find(|(_, h)| *h == hash)
-            .ok_or_else(|| eyre!("unrecognized nixpkgs pin in mise.lock. Supply the matching MISE_NIXPKGS_NAR and MISE_NIXPKGS_NAR_HASH for a local source"))?;
+            .ok_or_else(|| err!("unrecognized nixpkgs pin in mise.lock. Supply the matching MISE_NIXPKGS_NAR and MISE_NIXPKGS_NAR_HASH for a local source"))?;
         Ok(Self {
             hash: hash.into(),
             origin: Origin::GitHub(rev),
@@ -116,7 +139,7 @@ pub(super) fn digest(hash: &str) -> Result<[u8; 32]> {
         .filter(|s| s.len() == 44)
         .and_then(|s| BASE64_STANDARD.decode(s).ok())
         .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| eyre!("invalid pinned nixpkgs source: expected a sha256 SRI"))
+        .ok_or_else(|| err!("invalid pinned nixpkgs source: expected a sha256 SRI"))
 }
 
 pub(crate) fn source_hash() -> Result<String> {
@@ -137,6 +160,34 @@ fn read_local(path: &Path) -> Result<Vec<u8>> {
         .take(LargeSource::MAX_NAR as u64 + 1)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// What a flake needs to lock this source as its input `nixpkgs`.
+pub(super) struct FlakeInput {
+    /// A whole `flake.lock`.
+    pub(super) lock: String,
+    /// The hash and the archive of a source that nothing can download.
+    pub(super) archive: Option<(String, Vec<u8>)>,
+}
+
+/// Names a local source in a lock. It is never downloaded.
+const LOCAL_REV: &str = "0000000000000000000000000000000000000000";
+
+impl Source {
+    /// Lock this source as an input that is no flake, so that nothing but the package in
+    /// it is evaluated.
+    pub(super) fn flake_input(&self) -> Result<FlakeInput> {
+        let (rev, archive) = match &self.origin {
+            Origin::GitHub(rev) => (*rev, None),
+            Origin::Local(path) => (LOCAL_REV, Some((self.hash.clone(), read_local(path)?))),
+        };
+        let mut lock: serde_json::Value = serde_json::from_str(&input_lock(rev, &self.hash))?;
+        lock["nodes"]["nixpkgs"]["flake"] = false.into();
+        Ok(FlakeInput {
+            lock: lock.to_string(),
+            archive,
+        })
+    }
 }
 
 // Construct exactly one input from a reviewed revision and NAR hash.
@@ -194,6 +245,7 @@ impl Source {
     fn archive(&self) -> Result<Arc<Archive>> {
         static SHARED: Mutex<Option<(Source, Weak<Archive>)>> = Mutex::new(None);
         // Hold the lock while loading, so that waiting calls share the result.
+        resolve_progress::status("loading nixpkgs");
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((source, archive)) = &*shared
             && source == self
@@ -214,7 +266,8 @@ impl Source {
                 .wrap_err("invalid pinned nixpkgs source"),
             Origin::GitHub(rev) => flake::fetch_pinned(&input_lock(rev, &self.hash))
                 .map(Archive::GitHub)
-                .wrap_err("fetching pinned nixpkgs"),
+                .wrap_err("fetching pinned nixpkgs")
+                .map_err(|error| explain_full_disk(error, &dirs::CACHE)),
         }
     }
 }
@@ -252,6 +305,19 @@ mod tests {
         let local = Source::new(Some("/a".into()), Some(newer.1.into()))?;
         assert!(local.replay(HASH, &pins).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_full_disk_names_the_folder() {
+        let full = || std::io::Error::from(ErrorKind::StorageFull);
+        let error = jdx_err::Report::new(jdix_nix_build::BuildError::from(full())).wrap_err("step");
+        let error = explain_full_disk(error, Path::new("/cache"));
+        let message = "no space left in /cache. Free some space and try again";
+        assert_eq!(format!("{error:#}"), message);
+        let error = super::super::catalog::fallback_error(error);
+        assert_eq!(format!("{error:#}"), message);
+        let other = jdx_err::Report::new(std::io::Error::from(ErrorKind::PermissionDenied));
+        assert!(!explain_full_disk(other, Path::new("/cache")).is::<NoSpace>());
     }
 
     #[test]
@@ -293,7 +359,7 @@ mod tests {
             });
             assert_eq!(second?, hash);
             assert_eq!(first.join().unwrap()?, hash);
-            Ok::<_, eyre::Report>(())
+            Ok::<_, jdx_err::Report>(())
         })?;
         // A later call has to verify the file again.
         assert!(source.with_source(|_| Ok(())).is_err());

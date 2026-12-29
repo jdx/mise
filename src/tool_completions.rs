@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use eyre::{Result, WrapErr, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, WrapErr, bail};
 use mise_config::completions::CompletionDecl;
 
 use crate::backend::Backend;
@@ -240,7 +240,7 @@ pub(crate) async fn script(
     };
     let line = CommandLine {
         run,
-        env: declared.decl.env(),
+        env: resolve_env(declared.decl.env().into_iter().flatten(), shell),
         source: &source,
         registry: false,
     };
@@ -291,7 +291,7 @@ pub(crate) async fn registry_script(
     };
     let line = CommandLine {
         run,
-        env: None,
+        env: resolve_env(completion.env.iter().copied(), shell),
         source: "mise's registry",
         registry: true,
     };
@@ -320,14 +320,14 @@ async fn read_script(
     let executable = backend
         .which(config, tv, command)
         .await?
-        .ok_or_else(|| eyre::eyre!("cannot locate {command} in {}", tv.style()))?;
+        .ok_or_else(|| jdx_err::err!("cannot locate {command} in {}", tv.style()))?;
     // Only absence should retire the loader. Other I/O errors may clear
     // before the next Tab, so preserve the ordinary error status for them.
-    let read_error = |err: std::io::Error| -> eyre::Report {
+    let read_error = |err: std::io::Error| -> jdx_err::Report {
         if err.kind() == std::io::ErrorKind::NotFound {
             missing().into()
         } else {
-            eyre::Report::new(err).wrap_err(format!(
+            jdx_err::Report::new(err).wrap_err(format!(
                 "cannot read {shell} completion for {command} at {name}"
             ))
         }
@@ -384,7 +384,7 @@ pub struct NoScript(pub(crate) String);
 pub const NO_SCRIPT_STATUS: i32 = 3;
 
 /// Whether `err` says the tool has no completion script ([`NoScript`]).
-pub fn is_no_script(err: &eyre::Report) -> bool {
+pub fn is_no_script(err: &jdx_err::Report) -> bool {
     err.chain().any(|cause| cause.is::<NoScript>())
 }
 
@@ -392,9 +392,8 @@ pub fn is_no_script(err: &eyre::Report) -> bool {
 struct CommandLine<'a> {
     /// The command line, in which `{shell}` stands for the shell.
     run: &'a str,
-    /// The environment variables set for it alone, in whose values `{shell}` stands for
-    /// the shell.
-    env: Option<&'a BTreeMap<String, String>>,
+    /// The environment variables set for it alone, with `{shell}` already replaced.
+    env: BTreeMap<String, String>,
     /// Where it is written, for messages.
     source: &'a str,
     /// Whether it is the registry's, which has to print what `mise test-tool` holds it
@@ -418,32 +417,31 @@ async fn generate(
 ) -> Result<String> {
     let CommandLine {
         run,
-        env,
+        env: declared_env,
         source,
         registry,
-    } = *line;
+    } = line;
     let argv = argv(run, shell)
         .wrap_err_with(|| format!("the completion of {command} in {source} is not a command"))?;
-    let declared_env = declared_env(env, shell);
     let path = executable(config, backend, tv, command, &argv, source).await?;
     if lookup == Lookup::Check {
         return Ok(String::new());
     }
-    let cache = cache_path(tv, command, shell, &argv, &declared_env, &path);
+    let cache = cache_path(tv, command, shell, &argv, declared_env, &path);
     let _generating = crate::packslip::lock_generation(&cache).await;
     // An empty entry is what an interrupted generation leaves behind, not a completion.
     // Nor is one a config's command line cached that the registry would not have taken:
     // the two share the entry when they are the same command line.
     if let Ok(cached) = file::read_to_string(&cache)
         && !cached.trim().is_empty()
-        && (!registry || looks_like_script(shell, &cached))
+        && (!*registry || looks_like_script(shell, &cached))
     {
         return Ok(cached);
     }
     // Config refuses a declared PATH, so these add to what mise sets and replace nothing
     // of it.
     let mut env = tools_on_path(config).await;
-    env.extend(declared_env);
+    env.extend(declared_env.clone());
     let script = print(tv, &path, &argv, &env).await.wrap_err_with(|| {
         format!(
             "`{}`, the completion of {command} in {source}, printed no script",
@@ -453,7 +451,7 @@ async fn generate(
     // The registry's command line is the one the latest release takes. An older version
     // may not know it, and some print something else and exit 0, which must not be
     // cached or read by the shell as a completion script.
-    if registry && !looks_like_script(shell, &script) {
+    if *registry && !looks_like_script(shell, &script) {
         return Err(NoScript(format!(
             "`{}`, the completion of {command} in {source}, did not print a {shell} completion script: {} may be a version without it",
             argv.join(" "),
@@ -626,7 +624,9 @@ pub async fn check_registry(
                 .wrap_err_with(|| format!("completions.{command} is not a command"))?;
             let path = executable(config, backend, tv, command, &argv, "the registry").await?;
             let line = argv.join(" ");
-            let script = print(tv, &path, &argv, env)
+            let mut env = env.clone();
+            env.extend(resolve_env(completion.env.iter().copied(), shell));
+            let script = print(tv, &path, &argv, &env)
                 .await
                 .wrap_err_with(|| format!("completions.{command}: `{line}` printed no script"))?;
             if !looks_like_script(shell, &script) {
@@ -664,12 +664,19 @@ fn argv(run: &str, shell: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The environment variables `env` declares for a command line, with `{shell}` replaced in
-/// each value.
-fn declared_env(env: Option<&BTreeMap<String, String>>, shell: &str) -> BTreeMap<String, String> {
+/// The environment variables declared for a command line, by `[completions]` or the
+/// registry, with `{shell}` replaced in each value.
+fn resolve_env<K: AsRef<str>, V: AsRef<str>>(
+    env: impl IntoIterator<Item = (K, V)>,
+    shell: &str,
+) -> BTreeMap<String, String> {
     env.into_iter()
-        .flatten()
-        .map(|(key, value)| (key.clone(), value.replace("{shell}", shell)))
+        .map(|(key, value)| {
+            (
+                key.as_ref().to_string(),
+                value.as_ref().replace("{shell}", shell),
+            )
+        })
         .collect()
 }
 
@@ -728,10 +735,13 @@ mod tests {
     fn shell_is_replaced_in_declared_environment_values() {
         let env = BTreeMap::from([("_APM_COMPLETE".to_string(), "{shell}_source".to_string())]);
         assert_eq!(
-            declared_env(Some(&env), "zsh"),
+            resolve_env(&env, "zsh"),
             BTreeMap::from([("_APM_COMPLETE".to_string(), "zsh_source".to_string())])
         );
-        assert!(declared_env(None, "zsh").is_empty());
+        assert_eq!(
+            resolve_env([("SHELL", "{shell}")], "fish"),
+            BTreeMap::from([("SHELL".to_string(), "fish".to_string())])
+        );
     }
 
     #[test]

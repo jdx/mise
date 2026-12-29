@@ -5,8 +5,8 @@ use std::{
 };
 
 use async_trait::async_trait;
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 use serde::Deserialize;
 use versions::Versioning;
 
@@ -61,7 +61,7 @@ impl DenoPlugin {
         let url = self
             .get_tarball_url(tv, &PlatformTarget::from_current())
             .await?
-            .ok_or_else(|| eyre::eyre!("Failed to get deno tarball URL"))?;
+            .ok_or_else(|| jdx_err::err!("Failed to get deno tarball URL"))?;
         let filename = url.split('/').next_back().unwrap();
         let tarball_path = tv.download_path().join(filename);
 
@@ -188,7 +188,7 @@ impl Backend for DenoPlugin {
         _config: &Arc<Config>,
         _ts: &Toolset,
         tv: &ToolVersion,
-    ) -> eyre::Result<BTreeMap<String, String>> {
+    ) -> jdx_err::Result<BTreeMap<String, String>> {
         let map = BTreeMap::from([(
             "DENO_INSTALL_ROOT".into(),
             tv.install_path().join(".deno").to_string_lossy().into(),
@@ -226,7 +226,7 @@ impl Backend for DenoPlugin {
         let url = self
             .get_tarball_url(tv, target)
             .await?
-            .ok_or_else(|| eyre::eyre!("Failed to get deno tarball URL"))?;
+            .ok_or_else(|| jdx_err::err!("Failed to get deno tarball URL"))?;
 
         // Deno provides .sha256sum files alongside each zip
         let checksum_url = format!("{}.sha256sum", url);

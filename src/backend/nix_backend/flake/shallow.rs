@@ -2,10 +2,10 @@
 //! flake, an evaluation error, a prior cache entry or a redirect.
 use super::super::{install, nixpkgs};
 use super::{cache::Cache, inputs};
-use eyre::{Result, ensure, eyre};
 use jdix_nix_build::{
     FetchLocation, FetchPin, LocalFlake, Request, ShallowGitCache, ShallowGitPolicy, SourceCache,
 };
+use jdx_err::{Result, ensure, err};
 use std::collections::BTreeSet;
 use std::io::{self, Read};
 
@@ -25,7 +25,7 @@ impl Grants {
         let mut seen = BTreeSet::new();
         for value in values {
             let invalid = || {
-                eyre!(
+                err!(
                     "--allow-shallow-git expects root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for a public GitLab, Codeberg or SourceHut repository"
                 )
             };

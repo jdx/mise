@@ -1,6 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use toml_edit::DocumentMut;
 
 use crate::config::settings::{
@@ -55,7 +55,7 @@ impl SettingsSet {
             Some(value) => set(&self.setting, &value, false, self.local, self.override_file),
             None => {
                 let (key, value) = self.setting.split_once('=').ok_or_else(|| {
-                    eyre!(
+                    err!(
                         "Usage: mise settings set <KEY>=<VALUE> or mise settings set <KEY> <VALUE>"
                     )
                 })?;
@@ -158,6 +158,7 @@ pub(crate) fn set(
         );
     }
     file::create_dir_all(path.parent().unwrap())?;
+    let _lock = config::config_file::lock_for_edit(&path)?;
     let raw = file::read_to_string(&path).unwrap_or_default();
     let mut config: DocumentMut = raw.parse()?;
     if !config.contains_key("settings") {
@@ -180,7 +181,7 @@ pub(crate) fn set(
                     toml_edit::Item::Table(t)
                 })
                 .as_table_like_mut()
-                .ok_or_else(|| eyre!("Setting [{parent_key}] is not a table"))?
+                .ok_or_else(|| err!("Setting [{parent_key}] is not a table"))?
         } else {
             settings
         };
@@ -217,7 +218,7 @@ pub(crate) fn set(
                 toml_edit::InlineTable::new(),
             )))
             .as_table_like_mut()
-            .ok_or_else(|| eyre!("Setting {key} is not a table"))?;
+            .ok_or_else(|| err!("Setting {key} is not a table"))?;
         map.insert(entry, value.into());
     } else {
         settings.insert(key, value.into());
@@ -307,7 +308,7 @@ fn parse_bool_or_list(key: &str, value: &str) -> Result<toml_edit::Value> {
             .replace("[]", "")
             .replace("[]", "")
             .parse::<mise_settings::Paranoid>()
-            .map_err(|err| eyre!(err))?;
+            .map_err(|err| err!(err))?;
     }
     match mise_settings::Paranoid::bool_spelling(value) {
         Some(value) => Ok(value.into()),
@@ -319,14 +320,14 @@ fn parse_bool(value: &str) -> Result<toml_edit::Value> {
     match value.to_lowercase().as_str() {
         "1" | "true" | "yes" | "y" => Ok(true.into()),
         "0" | "false" | "no" | "n" => Ok(false.into()),
-        _ => Err(eyre!("{} must be true or false", value)),
+        _ => Err(err!("{} must be true or false", value)),
     }
 }
 
 fn parse_i64(value: &str) -> Result<toml_edit::Value> {
     match value.parse::<i64>() {
         Ok(value) => Ok(value.into()),
-        Err(_) => Err(eyre!("{} must be a number", value)),
+        Err(_) => Err(err!("{} must be a number", value)),
     }
 }
 
@@ -338,7 +339,7 @@ fn parse_duration(value: &str) -> Result<toml_edit::Value> {
 /// One `http.credentials` entry, a table such as `{"command":"my-token-helper"}`.
 fn parse_credential_entry(value: &str) -> Result<toml_edit::Value> {
     let table: toml::Table = serde_json::from_str(value).map_err(|e| {
-        eyre!(
+        err!(
             r#"an http.credentials entry is a JSON object, like {{"command":"my-token-helper"}}: {e}"#
         )
     })?;
@@ -348,7 +349,7 @@ fn parse_credential_entry(value: &str) -> Result<toml_edit::Value> {
 /// `http.credentials` as a JSON object of entries, each an object of its own.
 fn parse_credentials_by_json(value: &str) -> Result<toml_edit::Value> {
     let map: toml::Table = serde_json::from_str(value).map_err(|e| {
-        eyre!(
+        err!(
             r#"http.credentials is a JSON object of entries, like {{"host":{{"command":"my-token-helper"}}}}: {e}"#
         )
     })?;
@@ -357,7 +358,7 @@ fn parse_credentials_by_json(value: &str) -> Result<toml_edit::Value> {
 
 fn parse_indexmap_by_json(value: &str) -> Result<toml_edit::Value> {
     let index_map = parse_url_replacements(value)
-        .map_err(|e| eyre!("Failed to parse JSON for IndexMap: {}", e))?;
+        .map_err(|e| err!("Failed to parse JSON for IndexMap: {}", e))?;
     Ok(toml_edit::Value::InlineTable({
         let mut table = toml_edit::InlineTable::new();
         for (k, v) in index_map {

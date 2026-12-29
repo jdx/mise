@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use async_trait::async_trait;
-use eyre::{ContextCompat, Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{ContextCompat, Result, WrapErr, bail, err};
 use jiff::Timestamp;
 
 use super::DepsUpgrade;
@@ -785,7 +785,7 @@ fn is_repository_root(root: &Path) -> Result<bool> {
 }
 
 /// A git command in `dir` that runs no hooks.
-fn git(dir: &Path) -> Command {
+pub(super) fn git(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     crate::git::sanitize_git_command(&mut cmd);
     cmd.arg("-C")
@@ -807,12 +807,12 @@ fn remote_git(dir: &Path) -> Command {
     cmd
 }
 
-fn output(cmd: &mut Command) -> Result<std::process::Output> {
+pub(super) fn output(cmd: &mut Command) -> Result<std::process::Output> {
     cmd.stdin(Stdio::null()).output().wrap_err(NEEDS_GIT)
 }
 
 /// The output of a command that has to succeed, without its last line break.
-fn text(cmd: &mut Command, output: std::process::Output) -> Result<String> {
+pub(super) fn text(cmd: &mut Command, output: std::process::Output) -> Result<String> {
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
         // The arguments can hold a URL with a password in it.
@@ -882,7 +882,7 @@ fn literal(path: &str) -> String {
 
 fn path_text(path: &Path) -> Result<&str> {
     path.to_str()
-        .ok_or_else(|| eyre!("{} is not valid UTF-8", path.display()))
+        .ok_or_else(|| err!("{} is not valid UTF-8", path.display()))
 }
 
 /// Applies `links` to the checkout at `root` for a person to commit.

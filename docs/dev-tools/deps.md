@@ -486,10 +486,86 @@ Select individual modules with `mise deps upgrade go --package github.com/google
 This uses `go get github.com/google/uuid@upgrade` and allows Go to adjust
 other modules as required. Repeat `--package` for multiple modules.
 
-Go cannot enforce a release cutoff. If a positive minimum release age
-applies, mise stops before refreshing any project dependencies. Select a
-different provider or explicitly disable the cutoff with
-`mise deps upgrade go --minimum-release-age 0s`.
+With a [minimum release age](#limit-release-age), `go get` does not choose the
+versions, because it takes the newest release of any age. mise asks Go which
+releases a module has and when they were made, and requires the newest one that
+is old enough:
+
+```sh
+mise deps upgrade go --minimum-release-age 7d
+```
+
+```text
+mise not old enough to take yet: golang.org/x/net v0.48.0 (2026-12-24T17:02:11Z)
+```
+
+- Go raises other modules to the versions a release requires. mise checks
+  every version that is new in `go.mod`, but not those the project already had.
+  When one is too young, the release that needs
+  it goes to an older one, or stays as it is.
+- A release can also ask for a newer Go, which `go` would download and run. mise
+  keeps `go` at the release your project uses until it has checked that the newer
+  one is old enough too. With `GOTOOLCHAIN=path`, which downloads nothing, `go` can
+  run a newer release you have installed, and mise only checks the one that `go.mod`
+  asks for in the end.
+- A release without a date counts as too young. So does one whose date Go
+  cannot look up. This includes the Go release that `go.mod` starts to ask for, so
+  a proxy without `golang.org/toolchain` holds such updates back.
+  `--age-exclude go` exempts Go.
+- The dates are those `go list -m -json` shows. For most modules that is the date
+  of the tagged commit, which its author sets, and not the date the release was
+  published.
+- `go` makes every request, so `GOPROXY`, `GOPRIVATE`, `GONOPROXY` and `GONOSUMDB`
+  apply as usual, and downloads are checked against `go.sum` and the checksum
+  database.
+- mise does not pick a new version for a module with a `replace`. Another update
+  can still raise the version that `go.mod` requires of it.
+- mise warns about a module whose versions it cannot read, such as a private one
+  without access, and updates the rest. `go get` leaves such a module as it is
+  without a message. When `--package` names the module, mise fails instead.
+
+`--age-exclude example.com/module` exempts a module.
+
+#### New major versions {#go-major-versions}
+
+A new major version of a Go module is another module, whose path ends in the
+version: `example.com/x/v2`, or `gopkg.in/x.v3`. An ordinary update never goes to
+one. `--bump` does, and changes `go.mod`, `go.sum` and the project's imports
+together:
+
+```sh
+mise deps upgrade go --bump --dry-run
+mise deps upgrade go --bump --package github.com/google/go-github/v60
+```
+
+```text
+go.mod: github.com/google/go-github/v60 v60.0.0 -> github.com/google/go-github/v80 v80.0.0
+```
+
+- `--bump` takes only new major versions, the newest one that is old
+  enough and needs nothing that is too young. Updates within a major version stay with `mise deps upgrade go`.
+- Each of them counts as breaking. mise changes the paths, not the code that uses
+  the module, so build and test the result. In pull requests,
+  the [`verify`](/dev-tools/update-groups.html#group-keys) key of a group can do that.
+- mise changes import declarations and `tool` lines, for the packages Go says are
+  from that module. That includes tests and files for other platforms or build
+  tags. Strings, comments and `//go:generate` lines stay as they are, and so do
+  `vendor/`, `testdata/`, files and directories whose name starts with `.` or `_`,
+  and other modules in the repository or its `go.work`. Run `go mod vendor`
+  yourself if you commit `vendor/`.
+- Files that `gofmt` had nothing to change in are formatted again.
+- A release without a `go.mod` keeps its path and is marked `+incompatible`.
+  `--bump` goes to a new major version of that kind as well. So does an ordinary
+  update, as `go get -u` does. Only in an update group with `bump = true` does
+  such a move always count as breaking, so that `breaking = "separate"` gives it a
+  pull request of its own.
+- Moving from v0 to v1 keeps the path, and is an ordinary update as it is to Go.
+
+A module stays where it is, with a warning that says why, when a person has to
+decide or change something else: a generated file imports it, a Go file that names
+it cannot be read, an importing file is a link, `go.mod` replaces it, the project
+already imports two of its major versions, or the new one no longer has a package
+the project imports.
 
 ### Ruby gems
 
@@ -508,15 +584,257 @@ Commit included Gemfiles and use literal relative paths with `eval_gemfile`.
 Avoid symlinks in those paths. Unset `BUNDLE_APP_CONFIG` so Bundler uses the
 project configuration.
 
+### Python packages with uv {#uv}
+
+`mise deps upgrade uv` refreshes `uv.lock` within the requirements in
+`pyproject.toml`. To update only some packages, or all but some, name them:
+
+```sh
+mise deps upgrade uv --package django
+mise deps upgrade uv --exclude-package 'pytest*'
+mise deps upgrade uv --bump --dry-run     # raise requirements too
+```
+
+uv may run a package's build code to learn its dependencies when the package has
+no wheel. Set `no-build = true` under `[tool.uv]` to prevent that.
+
+### PHP packages {#composer}
+
+`mise deps upgrade composer` updates `composer.lock` with the project's own
+Composer, and with `--bump` also the requirements in `composer.json`. It needs
+Composer 2.7 or newer, PHP, and both files in the current directory.
+
+```sh
+mise deps upgrade composer --dry-run
+mise deps upgrade composer --package monolog/monolog
+mise deps upgrade composer --bump --minimum-release-age 7d --pr
+```
+
+mise runs `composer update --no-install --no-scripts --no-plugins` on copies of
+the files. Nothing is installed, no code of the project or its packages runs,
+and a failed update changes nothing. Composer asks the repositories and uses
+the logins that it would without mise, including `auth.json` in the project. In
+a pull request run, it does not see the token variables of GitHub or of the service
+the project is on.
+
+- `--bump` raises exact versions and requirements with `^`, `~` or `*`, and keeps
+  their form: `^1.2` becomes `^2.3`, `~1.2.0` becomes `~2.3.4`, and `1.2.*`
+  becomes `2.3.*`. Others, such as `>=1.2` and `^1.0 || ^2.0`, stay as they are.
+  Composer's own `bump-after-update` setting has no effect here. If other packages do not
+  allow a new version, mise warns and keeps that requirement.
+- `--package` and `--exclude-package` take names, and the latter also globs such
+  as `symfony/*`. A package you name can only take others along with `--bump`,
+  when its new version needs them.
+- Because plugins do not run, the versions a plugin would choose are not used.
+  mise applies one such rule itself: with `symfony/flex`, the packages of Symfony
+  stay within `extra.symfony.require`.
+- The PHP that runs Composer has to have the extensions the packages need, or
+  `COMPOSER_IGNORE_PLATFORM_REQ` has to name them, such as `ext-*`.
+
+A release cutoff needs Composer 2.11 or newer. mise sets its
+[cooldown](https://getcomposer.org/doc/06-config.md) to the same age, so it
+covers packages that other packages require too, and `--age-exclude` adds to the
+packages it ignores. Composer lets branches and releases without a date
+through, so mise checks each package that moved and leaves those as they are,
+unless `--age-exclude` names them. A branch has only the date of its newest
+commit, which does not say when it got there. On
+Packagist the date is when it got the release. A repository without such dates
+stops the update, unless `composer.json` sets `"require-published-time": false`
+for it.
+
+A new major version of a package `composer.json` requires, or a new minor
+version before 1.0, counts as breaking. So does any new version of one below 0.1.
+
+### .NET packages {#nuget}
+
+`mise deps upgrade nuget` updates the versions of NuGet packages in the project
+and its subdirectories. Without `--bump` a package stays within its major
+version, and before 1.0 within its minor version.
+
+```sh
+mise deps upgrade nuget --dry-run
+mise deps upgrade nuget --package Serilog
+mise deps upgrade nuget --bump --minimum-release-age 7d --pr
+```
+
+It reads:
+
+- `PackageReference`, `PackageVersion`, `GlobalPackageReference` and
+  `PackageDownload` in project files, `*.props` such as
+  `Directory.Packages.props`, and `*.targets`
+- SDKs with a version, in those files and in `msbuild-sdks` of `global.json`. The
+  version of .NET itself is one of your [tools](/dev-tools/)
+- .NET tools in `dotnet-tools.json`
+
+mise edits only the version, and it does not evaluate MSBuild. It follows a
+property such as `$(SerilogVersion)` when the repository defines it once. Packages
+that share one version are one update, named after the first of them or the one you
+asked for, and move to the newest version they all have. `[1.2.3]` is an exact
+version too. Ranges, floating versions such as `1.*`, and versions made of several
+properties stay as they are.
+
+#### Package sources {#nuget-sources}
+
+mise takes the sources from `nuget.config` files, like NuGet does, with
+`packageSourceMapping` and logins (`ClearTextPassword`, `%VARIABLE%` or
+`NuGetPackageSourceCredentials_<name>`). It asks nuget.org about a package only
+when every other source for it said that it has none. If one of those cannot be
+asked, mise warns and keeps the version, so another package with the same name on
+nuget.org is never offered.
+
+- Only the server of a source gets its login, over HTTPS unless it is on this
+  computer.
+- Sources need version 3 of the NuGet protocol. Encrypted passwords and packages
+  in a local folder are not supported, and those packages stay as they are.
+- mise updates no NuGet packages in a project that sets `RestoreSources`,
+  `RestoreAdditionalProjectSources` or `RestoreConfigFile` in MSBuild.
+- In a pull request run, a login cannot use the token variables of GitHub or of the service the project is on. Give the
+  source a variable of its own.
+
+#### packages.lock.json {#nuget-lock}
+
+If an update changes what a `packages.lock.json` holds, mise runs
+`dotnet restore --force-evaluate` in a copy of the project and takes the new lock
+files from there. This needs the .NET SDK, evaluates the project's MSBuild files,
+and downloads packages. Of the files Git ignores, the copy has
+only `nuget.config`, the closest `global.json`, and the `Directory.Build.props`,
+`Directory.Build.targets` and `Directory.Packages.props` that apply. `--dry-run`
+skips this step, so it does not check the packages that others need.
+
+mise updates no NuGet packages if `NuGetLockFilePath` puts a lock file in another
+directory, or gives it a name other than `packages.lock.json` or
+`packages.<project>.lock.json`. The same goes for one that is a link or that Git
+ignores, unless `--exclude-path` leaves it out.
+
+With a release cutoff, mise also checks the packages an update brings along. It
+holds an update back if one of those is too new.
+
+A new major version, or a new minor version before 1.0, counts as breaking.
+
+### Maven {#maven}
+
+`mise deps upgrade maven` updates the versions in the `pom.xml` files of the
+project and in `.mvn/extensions.xml`. Without `--bump` a package stays within its
+major version, and before 1.0 within its minor version. Maven itself does not run and need not be installed.
+
+```sh
+mise deps upgrade maven --dry-run
+mise deps upgrade maven --package com.google.guava:guava
+mise deps upgrade maven --bump --minimum-release-age 7d --pr
+```
+
+It covers dependencies, `dependencyManagement` with imported BOMs, plugins and
+their dependencies, extensions, annotation processors and the parent, in
+profiles too. Packages are named `groupId:artifactId`.
+
+- A version in a property, such as `${jackson.version}`, is updated where the
+  property is set, in the same file or a parent in the project. Packages that share
+  it are one update, named after the first of them or the one you asked for, and
+  move to the newest version they all have. A property that a profile sets again stays as it is.
+- Ranges, `LATEST`, `RELEASE`, snapshots, and versions made of several properties
+  stay as they are. So do the project's own modules.
+- An update keeps the variant of a version: `33.0-jre` follows `32.0-jre`, and
+  `33.0-android` does not.
+- mise does not check that the packages an update brings along fit. Set `verify` in
+  the [group](/dev-tools/update-groups.html) to a task that builds the project.
+
+#### Repositories {#maven-repositories}
+
+mise asks the `repositories` and `pluginRepositories` of the project and its
+parents, and those of active profiles in `~/.m2/settings.xml` and in the settings
+of the Maven installation on `PATH` or in `MAVEN_HOME`. `.mvn/maven.config` can
+name other files with `--settings` and `--global-settings`. Properties it sets with
+`-D` count over those in the project. `MAVEN_ARGS` works the same way. Mirrors and servers from
+those settings apply. It asks Maven Central, or another public repository, about a package only
+when every other repository said that it has none. If one of those cannot be
+asked, mise warns and keeps the version, so another package with the same name on
+Maven Central is never offered.
+
+- Only the server of a repository gets its login, over HTTPS unless it is on this
+  computer. A repository that a parent from elsewhere names gets one only if it is
+  on the server of a repository of the project or the settings. A login is
+  `username` and `password`, which can be `${env.NAME}`, or `httpHeaders`. Passwords
+  that Maven encrypted are not supported.
+- Packages in a repository that is a folder stay as they are.
+- In a pull request run, a login cannot use the token variables of GitHub or of the service the project is on. Give the
+  repository a variable of its own.
+
+A new major version, or a new minor version before 1.0, counts as breaking.
+
+### Gradle {#gradle}
+
+`mise deps upgrade gradle` updates the versions in Gradle builds of the project.
+Without `--bump` a package stays within its major version, and before 1.0 within its
+minor version. mise reads the files and never runs a build script, so Gradle need not be installed.
+
+```sh
+mise deps upgrade gradle --dry-run
+mise deps upgrade gradle --package com.google.guava:guava
+mise deps upgrade gradle --package gradle
+mise deps upgrade gradle --bump --minimum-release-age 7d --pr
+```
+
+It covers:
+
+- Libraries and plugins in version catalogs, such as `gradle/libs.versions.toml`.
+  Those that share a version are one update, named after the first of them or the
+  one you asked for, and move to the newest version they all have.
+- Versions written out in `*.gradle` and `*.gradle.kts` files, as in
+  `implementation("com.google.guava:guava:33.0-jre")` and
+  `id("com.diffplug.spotless") version "6.25.0"`. A variable, as in
+  `"io.ktor:ktor-client-core:$ktor"`, is followed when one place in the project, such as
+  `gradle.properties`, sets it.
+- Gradle itself, as the package `gradle`, in
+  `gradle/wrapper/gradle-wrapper.properties`, with its `distributionSha256Sum` if there
+  is one. A wrapper that comes from a server other than Gradle's own stays as it is.
+  `gradlew` and `gradle-wrapper.jar` stay too; `./gradlew wrapper` refreshes them.
+
+Libraries are named `group:name`, and plugins by their id. Ranges, versions such as
+`1.+`, strict versions with `!!`, snapshots, modules that `pluginManagement` names, as in
+`useModule("com.example:plugin:1.0")`, and versions in the source code of plugins stay as
+they are. mise does not check that the packages an update brings
+along fit. Set `verify` in the [group](/dev-tools/update-groups.html) to a task that
+builds the project.
+
+#### Lock files and verification metadata {#gradle-lock}
+
+If the project has a `gradle.lockfile` or `gradle/verification-metadata.xml`, mise
+updates only the wrapper and says so. Those files have to change with the
+dependencies, and only Gradle can do that, by running the build scripts. To update
+such a project, write a [custom provider](#upgrade-another-ecosystem) that runs Gradle.
+
+#### Repositories {#gradle-repositories}
+
+mise reads `repositories` blocks in the project's scripts and in the init scripts
+of `~/.gradle`, as one list for the whole build. It asks a public repository, such as Maven Central, Google's or the
+plugin portal, about a package only when every other one said that it has none. If
+one of those cannot be asked, or a script works out its address, mise warns and
+keeps the version.
+
+- The filters in `content` and `exclusiveContent` apply, for groups and modules.
+- A login comes from `credentials`: from text, `System.getenv`, a Gradle property, or
+  `PasswordCredentials` with the properties `<name>Username` and
+  `<name>Password`. Properties can be in `~/.gradle/gradle.properties` or
+  `ORG_GRADLE_PROJECT_<property>`. Only the server of a repository gets its login,
+  over HTTPS unless it is on this computer.
+- mise does not see the repositories that a settings plugin adds. If yours adds a
+  private one, leave those packages out with `--exclude-package`.
+- In a pull request run, a login cannot use the token variables of GitHub or of the service the project is on. Give the
+  repository a variable of its own.
+
+A new major version, or a new minor version before 1.0, counts as breaking.
+
 ### Raise version requirements
 
-Use `--bump` with a single provider to change the manifest and refresh the
+Use `--bump` with `cargo`, `npm`, `bundler` or `uv` to change the manifest and refresh the
 lockfile together. Preview the changes first, especially major releases.
 
 ```sh
 mise deps upgrade cargo --bump --dry-run --json
 mise deps upgrade cargo --bump --package phf --package phf_codegen
 mise deps upgrade npm --bump --package typescript --minimum-release-age 7d
+mise deps upgrade uv --bump --exclude-package django
+mise deps upgrade bundler --bump --package rails
 ```
 
 mise checks workspace members and the root. A bare Cargo requirement stays
@@ -527,6 +845,45 @@ path and workspace references stay untouched. mise skips packages with multiple
 Cargo aliases in one manifest. npm workspace-wide bumps need a shared lockfile.
 npm also checks simple overrides
 and resolutions.
+
+#### Gemfile and pyproject.toml {#bump-python-ruby}
+
+For `bundler` and `uv`, mise raises a requirement only when a newer release is
+past it, and keeps the number of components and everything around it:
+
+| Before          | Newest release | After           |
+| --------------- | -------------- | --------------- |
+| `>=4.2,<5`      | 6.1.4          | `>=6.1,<7`      |
+| `==23.0`        | 26.4           | `==26.4`        |
+| `~=7.0`         | 9.2.0          | `~=9.2`         |
+| `"~> 2.2"`      | 3.2.9          | `"~> 3.2"`      |
+| `">= 5", "< 6"` | 6.1.0          | `">= 6", "< 7"` |
+| `>=2.0`         | 3.1            | unchanged       |
+
+The package manager finds the newest releases itself, in a temporary copy of the
+project, and picks ones that work together. Your indexes, gem sources and their
+credentials apply as they do to the project, so mise never looks up a private
+package elsewhere. It skips prereleases. Neither ecosystem defines which versions
+are breaking, so mise calls an update breaking when the first number changes, or
+the first one that is not zero.
+
+- In `pyproject.toml`, `--bump` covers `project.dependencies`,
+  `optional-dependencies`, `dependency-groups` and `tool.uv.dev-dependencies`,
+  in workspace members too. It takes the newest release that supports every Python version
+  in `requires-python`. It never raises packages from Git, a URL or a path, `===`,
+  requirements that name a prerelease or local version, and a package with
+  several requirements for different environments.
+  A requirement with a marker can stay as it is when uv locks an older release
+  for the environments that the marker leaves out.
+- In a `Gemfile`, it covers `gem` lines that give the name and requirement as
+  plain strings on one line. It names the others, such as `gem "rails", VERSION`
+  or those in a file loaded with `eval_gemfile`, and leaves them alone.
+  A `Gemfile` is Ruby code, and Bundler runs it to find the releases, also with
+  `--dry-run`.
+
+For Go, `--bump` moves to [new major versions](#go-major-versions) and changes the
+imports.
+
 Without `--bump`, `mise deps upgrade cargo --package serde` limits the lockfile
 refresh to that crate and required transitive changes.
 A plain `mise upgrade --deps --bump` still bumps only tool requirements.
@@ -541,11 +898,14 @@ mise deps upgrade cargo --exclude-package 'aws-*'
 mise deps upgrade npm --bump --allowed-version 'typescript=<7'
 ```
 
-`--exclude-package` takes globs for `cargo`, `npm`, `go`, `bundler` and custom
-`plan` providers. `--allowed-version` takes a Cargo or npm range, for those two
+`--exclude-package` takes globs for `cargo`, `npm`, `go`, `bundler`, `composer`,
+`nuget`, `maven`, `gradle`, `uv` and custom `plan` providers. `--allowed-version` takes a Cargo or npm range, for those two
 providers. If another package's update needs an excluded package to move, or a
-version that is not allowed, mise reports it and keeps the previous lockfile. A
+version that is not allowed, mise reports it and keeps the previous lockfile.
+The Maven and Gradle providers do not look at what an update brings along, and the NuGet one
+does only when it refreshes a lock file. A
 custom provider is not checked: mise only leaves the package out of what it asks for.
+An excluded package can still leave the lockfile when nothing requires it any more.
 With Cargo, both need version 1.97 or newer. The same limits for scheduled pull
 requests are [group keys](/dev-tools/update-groups.html#hold-packages-back).
 
@@ -553,25 +913,28 @@ requests are [group keys](/dev-tools/update-groups.html#hold-packages-back).
 
 To give new releases a week to settle, run `mise deps upgrade --minimum-release-age 7d`.
 The same flag works with `mise upgrade --deps`, including in PR mode. Without
-the flag, each package manager keeps its own defaults. For Cargo and npm,
+the flag, each package manager keeps its own defaults. For Cargo, npm and Go,
 `--age-exclude NAME` exempts a package.
 
-A release that fixes a known vulnerability in a locked version does not wait,
-for Cargo and npm: mise looks up the locked packages from public registries on
-[OSV.dev](https://osv.dev), and lets exactly the release each advisory names
-through. A fix that has an advisory of its own, one the locked version does not
-have, waits too, unless a later release fixes both. If the lookup fails, mise
-warns and every release waits.
+A release that fixes a known vulnerability in a locked version does not wait for
+Cargo, npm, uv, Bundler, Go and GitHub Actions. mise looks up what is locked on
+[OSV.dev](https://osv.dev) and lets the release an advisory names through. If the
+lookup fails, mise warns and every release waits. See
+[security fixes do not wait](/dev-tools/update-groups.html#security-fixes) for how
+each provider does it.
 
 - uv receives an absolute `--exclude-newer` date. Embedded aube uses strict
   minimum release age in minutes, rounded up. Package manager exclusions
-  still apply. Both resolvers may choose an older release if an existing
-  pin is younger than the cutoff.
+  still apply. uv keeps a locked release that is younger than the cutoff, unless
+  it has an advisory. aube may choose an older release than a locked one that is
+  too young, except for a package with an advisory for another version.
 - With Cargo 1.97 or newer, mise resolves into a temporary lockfile. It checks new registry entries, including
   transitive dependencies, against crates.io and asks Cargo to resolve again
   with an eligible version when necessary. If that fails, a new external
   source is unverifiable or publication data is missing, mise keeps the
   previous Cargo.lock and reports the error. Existing pins can stay in place.
+- For Go modules, mise [picks releases by their date](#go-modules) and checks the
+  versions Go selects.
 
 `cargo update` can switch a crate between versions that are already locked
 without updating any package. If Cargo still accepts the old Cargo.lock, mise
@@ -595,7 +958,7 @@ same project.
 
 To update project tools and packages together, use `mise upgrade --deps`.
 Add `--bump` to also update tool requests in `mise.toml`. To put the changes
-in [one GitHub pull request](/dev-tools/update-automation.html#single-pull-request)
+in [one pull request](/dev-tools/update-automation.html#single-pull-request)
 after the project's test task passes:
 
 ```sh
@@ -605,7 +968,7 @@ mise upgrade --bump --deps --pr --pr-verify test
 ### Open a pull request for one provider {#pull-requests}
 
 `mise deps upgrade --pr` opens a pull request for any provider, including the
-ones you have to name, such as `docker`, `github-actions`, `git-submodule` and
+ones you have to name, such as `composer`, `nuget`, `maven`, `gradle`, `docker`, `github-actions`, `git-submodule` and
 `nix`, and `--bump`, which `mise upgrade --deps` does not run. Each provider gets
 its own branch, `mise/deps-<provider>`, so separate updates can land separately:
 

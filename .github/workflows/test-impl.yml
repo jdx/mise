@@ -451,6 +451,8 @@ jobs:
     needs: [classify-changes, build-ubuntu]
     if: needs.classify-changes.outputs.full-ci == 'true'
     env:
+      # Limit concurrent compiles to reduce memory pressure on GitHub-hosted runners.
+      CARGO_BUILD_JOBS: "2"
       # Enable the mise Cargo wrapper for the test build.
       MBX_DISABLE: "0"
       # Use the mbx the action installs, not a second copy from mise.toml.

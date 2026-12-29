@@ -66,7 +66,7 @@ pub(crate) trait SecretSource: Send + Sync + std::fmt::Debug {
     /// e.g. "fnox (profile dev) in ~/src/app"
     fn label(&self) -> String;
     /// Names and metadata only: never resolves, prompts, contacts or starts a daemon.
-    async fn describe(&self) -> eyre::Result<Catalog>;
+    async fn describe(&self) -> jdx_err::Result<Catalog>;
     /// Resolves exactly the selected keys. `interactive` lets the source prompt on the
     /// terminal (it is given the stdin that mise has).
     async fn resolve(

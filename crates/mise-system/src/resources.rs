@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use eyre::{Result, bail};
 use indexmap::IndexSet;
+use jdx_err::{Result, bail};
 
 use crate::host::Config;
 use crate::packages::{PackageRequest, PackageState};

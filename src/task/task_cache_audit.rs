@@ -7,8 +7,8 @@ use crate::task::task_source_checker::{SourceMatcher, lexical_normalize};
 use crate::task::task_source_checker::{
     build_output_matcher, build_source_matcher, task_cwd, task_source_match_root,
 };
-use eyre::Result;
 use ignore::overrides::Override;
+use jdx_err::Result;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::ffi::OsString;

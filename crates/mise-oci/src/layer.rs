@@ -17,9 +17,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use eyre::{Context, Result};
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use jdx_err::{Context, Result};
 #[cfg(test)]
 use jdx_tar::Archive;
 use jdx_tar::{Builder, EntryType, Header};
@@ -133,7 +133,7 @@ pub(crate) fn build_layer_from_dir(
     owner: LayerOwner,
 ) -> Result<LayerBlob> {
     if !src_dir.is_dir() {
-        eyre::bail!("not a directory: {}", src_dir.display());
+        jdx_err::bail!("not a directory: {}", src_dir.display());
     }
 
     let entries = collect_sorted_entries(src_dir, false, owner, None)?;
@@ -150,7 +150,7 @@ pub fn build_plugin_layer_from_dir(
     owner: LayerOwner,
 ) -> Result<LayerBlob> {
     if !src_dir.is_dir() {
-        eyre::bail!("not a directory: {}", src_dir.display());
+        jdx_err::bail!("not a directory: {}", src_dir.display());
     }
 
     let entries = collect_plugin_entries(src_dir, owner)?;
@@ -193,7 +193,7 @@ fn collect_plugin_entries(src_dir: &Path, owner: LayerOwner) -> Result<Vec<Entry
                 && (!target.starts_with(&canonical_src)
                     || !link_stays_inside(&abs, &raw, src_dir, &canonical_src))
             {
-                eyre::bail!(
+                jdx_err::bail!(
                     "plugin symlink {} points to {} ({}), outside the plugin directory; \
                      mise oci build won't copy files from outside a plugin into the image. \
                      Replace the link with a copy of the file to package this plugin.",
@@ -259,7 +259,7 @@ pub fn build_relocated_tool_layer_from_dir(
     relocation: &ToolRelocation,
 ) -> Result<LayerBlob> {
     if !src_dir.is_dir() {
-        eyre::bail!("not a directory: {}", src_dir.display());
+        jdx_err::bail!("not a directory: {}", src_dir.display());
     }
 
     let entries = collect_sorted_entries(src_dir, false, owner, Some(relocation))?;
@@ -282,10 +282,10 @@ pub fn build_layer_from_path(
         return build_layer_from_dir(host_path, target, owner);
     }
     if target.is_empty() {
-        eyre::bail!("cannot copy a file or symlink to the image root");
+        jdx_err::bail!("cannot copy a file or symlink to the image root");
     }
     if image_path.ends_with('/') {
-        eyre::bail!(
+        jdx_err::bail!(
             "copy image path {image_path:?} ends with `/` but {} is not a directory; \
              specify the exact destination file name",
             host_path.display()
@@ -300,7 +300,7 @@ pub fn build_layer_from_path(
     } else if metadata.is_file() {
         EntryKind::File
     } else {
-        eyre::bail!("unsupported host path type: {}", host_path.display());
+        jdx_err::bail!("unsupported host path type: {}", host_path.display());
     };
     let mode = match &kind {
         EntryKind::Symlink(_) => 0o777,
@@ -312,7 +312,7 @@ pub fn build_layer_from_path(
     let rel = target_path
         .file_name()
         .map(PathBuf::from)
-        .ok_or_else(|| eyre::eyre!("copy image path has no file name: {image_path}"))?;
+        .ok_or_else(|| jdx_err::err!("copy image path has no file name: {image_path}"))?;
     let prefix = target_path
         .parent()
         .unwrap_or_else(|| Path::new(""))
@@ -356,7 +356,7 @@ pub fn build_layer_from_sources(sources: &[LayerSource], owner: LayerOwner) -> R
                     .wrap_err_with(|| format!("reading metadata for {}", host.display()))?;
                 let base = PathBuf::from(image.trim_matches('/'));
                 if base.as_os_str().is_empty() {
-                    eyre::bail!("cannot place {} at the image root", host.display());
+                    jdx_err::bail!("cannot place {} at the image root", host.display());
                 }
                 if metadata.is_dir() {
                     entries.push(Entry {
@@ -386,7 +386,7 @@ pub fn build_layer_from_sources(sources: &[LayerSource], owner: LayerOwner) -> R
                         size: metadata.len(),
                     });
                 } else {
-                    eyre::bail!("unsupported host path type: {}", host.display());
+                    jdx_err::bail!("unsupported host path type: {}", host.display());
                 }
             }
             LayerSource::Symlink { image, target } => entries.push(Entry {
@@ -403,7 +403,7 @@ pub fn build_layer_from_sources(sources: &[LayerSource], owner: LayerOwner) -> R
     let explicit: std::collections::BTreeSet<PathBuf> =
         entries.iter().map(|e| e.rel.clone()).collect();
     if explicit.len() != entries.len() {
-        eyre::bail!("layer sources place more than one entry at the same image path");
+        jdx_err::bail!("layer sources place more than one entry at the same image path");
     }
     let mut parents: std::collections::BTreeSet<PathBuf> = Default::default();
     for entry in &entries {
@@ -431,7 +431,7 @@ pub(crate) fn build_layer_from_dir_preserve_metadata(
     target_prefix: &str,
 ) -> Result<LayerBlob> {
     if !src_dir.is_dir() {
-        eyre::bail!("not a directory: {}", src_dir.display());
+        jdx_err::bail!("not a directory: {}", src_dir.display());
     }
 
     let entries = collect_sorted_entries(src_dir, true, LayerOwner::default(), None)?;

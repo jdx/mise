@@ -1,0 +1,590 @@
+#!/usr/bin/env bash
+# Adding a directory whose files mise already linked to their source captures
+# only what is new. The links lead to that same source, so taking them for the
+# directory's content would leave each source file a link to itself.
+
+APP="$HOME/.config/app"
+TREE="$HOME/.dotfiles/foo/.config/app"
+
+# start over with a group that deploys ~/.dotfiles/foo
+reset_group() {
+  chmod -R u+rwX "$APP" "$HOME/.dotfiles" 2>/dev/null || true
+  rm -rf "$APP" "$HOME/.dotfiles" "$HOME/.config/mise/config.toml"
+  mkdir -p "$APP" "$HOME/.dotfiles/foo"
+  printf '[dotfile_groups.foo]\n%s\n' "${1:-}" >mise.toml
+}
+
+# a source file still holds its own content, and the target links to it
+assert_deployed() {
+  assert_fail "test -L '$2'"
+  assert "cat '$2'" "$3"
+  assert_succeed "test -L '$1'"
+  assert "cat '$1'" "$3"
+}
+
+# --- a group: new, edited and unchanged files ---
+reset_group
+mkdir -p "$APP/sub"
+echo one >"$APP/a.conf"
+echo old >"$APP/edited.conf"
+echo nested >"$APP/sub/n.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+assert_deployed "$APP/a.conf" "$TREE/a.conf" one
+
+echo two >"$APP/b.conf"
+mkdir -p "$APP/new"
+echo deep >"$APP/new/d.conf"
+chmod 700 "$APP/new"
+# an editor that saves by renaming replaces the link with a real file
+rm "$APP/edited.conf"
+echo edited >"$APP/edited.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+assert_deployed "$APP/a.conf" "$TREE/a.conf" one
+assert_deployed "$APP/b.conf" "$TREE/b.conf" two
+assert_deployed "$APP/edited.conf" "$TREE/edited.conf" edited
+assert_deployed "$APP/sub/n.conf" "$TREE/sub/n.conf" nested
+assert_deployed "$APP/new/d.conf" "$TREE/new/d.conf" deep
+assert "ls -ld $TREE/new | cut -c1-10" "drwx------"
+
+# with nothing new there is nothing to capture
+assert_contains "mise dot add --yes --group foo $APP 2>&1" "already holds everything in"
+assert_deployed "$APP/a.conf" "$TREE/a.conf" one
+
+# --no-apply copies the new file and leaves the live directory alone
+echo three >"$APP/c.conf"
+assert_succeed "mise dot add --yes --no-apply --group foo $APP"
+assert_deployed "$APP/a.conf" "$TREE/a.conf" one
+assert "cat $TREE/c.conf" "three"
+assert_fail "test -L $APP/c.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+assert_deployed "$APP/c.conf" "$TREE/c.conf" three
+
+# --- source files the live directory does not have stay in the source ---
+reset_group 'exclude = ["README.md"]'
+echo one >"$APP/a.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+echo readme >"$TREE/README.md"
+echo pulled >"$TREE/pulled.conf"
+echo mine >"$APP/README.md"
+assert_succeed "mise dot add --yes --group foo $APP"
+assert_deployed "$APP/a.conf" "$TREE/a.conf" one
+assert_deployed "$APP/pulled.conf" "$TREE/pulled.conf" pulled
+assert "cat $TREE/README.md" "readme"
+assert "cat $APP/README.md" "mine"
+
+# --- the same when the live files are copies, as without symlinks on Windows ---
+reset_group
+mkdir -p "$TREE"
+echo one | tee "$APP/a.conf" >"$TREE/a.conf"
+echo pulled >"$TREE/pulled.conf"
+echo two >"$APP/b.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+assert_deployed "$APP/a.conf" "$TREE/a.conf" one
+assert_deployed "$APP/b.conf" "$TREE/b.conf" two
+assert_deployed "$APP/pulled.conf" "$TREE/pulled.conf" pulled
+
+# --- a link moved aside keeps the content it led to ---
+reset_group
+echo one >"$APP/a.conf"
+echo x >"$APP/x.conf"
+echo y >"$APP/y.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+mv "$APP/a.conf" "$APP/a.bak"
+echo two >"$APP/a.conf"
+mv "$APP/x.conf" "$APP/tmp"
+mv "$APP/y.conf" "$APP/x.conf"
+mv "$APP/tmp" "$APP/y.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+assert_deployed "$APP/a.conf" "$TREE/a.conf" two
+assert_deployed "$APP/a.bak" "$TREE/a.bak" one
+assert_deployed "$APP/x.conf" "$TREE/x.conf" y
+assert_deployed "$APP/y.conf" "$TREE/y.conf" x
+
+# the same when the source file it led to is a symlink itself
+reset_group
+mkdir -p "$TREE" "$HOME/elsewhere"
+echo outside >"$HOME/elsewhere/real.conf"
+echo inside >"$TREE/real.conf"
+ln -s "$HOME/elsewhere/real.conf" "$TREE/out.conf"
+ln -s real.conf "$TREE/in.conf"
+assert_succeed "mise dot apply --yes"
+mv "$APP/out.conf" "$APP/out.bak"
+mv "$APP/in.conf" "$APP/in.bak"
+echo new-out >"$APP/out.conf"
+echo new-in >"$APP/in.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+assert_deployed "$APP/out.conf" "$TREE/out.conf" new-out
+assert_deployed "$APP/in.conf" "$TREE/in.conf" new-in
+assert_deployed "$APP/out.bak" "$TREE/out.bak" outside
+assert_deployed "$APP/in.bak" "$TREE/in.bak" inside
+assert_deployed "$APP/real.conf" "$TREE/real.conf" inside
+assert "cat $HOME/elsewhere/real.conf" "outside"
+
+# --- a file and its directory in one command ---
+reset_group
+echo one >"$APP/a.conf"
+echo two >"$APP/b.conf"
+assert_succeed "mise dot add --yes --group foo $APP/a.conf $APP"
+assert_deployed "$APP/a.conf" "$TREE/a.conf" one
+assert_deployed "$APP/b.conf" "$TREE/b.conf" two
+rm "$APP/a.conf"
+echo again >"$APP/a.conf"
+assert_succeed "mise dot add --yes --no-apply --group foo $APP/a.conf $APP"
+assert "cat $TREE/a.conf" "again"
+
+# --- a directory link into the source, as GNU Stow folds one ---
+reset_group
+mkdir -p "$TREE/sub"
+echo one >"$TREE/sub/a.conf"
+ln -s "$TREE/sub" "$APP/sub"
+echo two >"$APP/b.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+assert_deployed "$APP/sub/a.conf" "$TREE/sub/a.conf" one
+assert_deployed "$APP/b.conf" "$TREE/b.conf" two
+
+# --- dot_prefix: the source of .rc is dot-rc ---
+reset_group 'dot_prefix = true'
+DOT_TREE="$HOME/.dotfiles/foo/dot-config/app"
+mkdir -p "$DOT_TREE/dot-d"
+echo rc >"$DOT_TREE/dot-rc"
+echo nested >"$DOT_TREE/dot-d/dot-n"
+assert_succeed "mise dot apply --yes"
+assert "cat $APP/.rc" "rc"
+echo new >"$APP/.new"
+rm "$APP/.d/.n"
+echo edited >"$APP/.d/.n"
+# links between two files of the directory, by their live names
+ln -s .rc "$APP/alias"
+ln -s ../.new "$APP/.d/up"
+# and through a link to a directory, in the live one and outside it
+mkdir -p "$HOME/outside"
+echo outside >"$HOME/outside/.rc"
+ln -s "$HOME/outside" "$APP/external"
+ln -s external/.rc "$APP/far"
+ln -s .d "$APP/near.d"
+ln -s near.d/.n "$APP/near"
+assert_succeed "mise dot add --yes --no-apply --group foo $APP"
+assert "readlink $DOT_TREE/alias" "dot-rc"
+assert "readlink $APP/alias" ".rc"
+assert_succeed "mise dot add --yes --group foo $APP"
+assert "readlink $DOT_TREE/alias" "dot-rc"
+assert "cat $APP/alias" "rc"
+assert "readlink $DOT_TREE/dot-d/up" "../dot-new"
+assert "cat $APP/.d/up" "new"
+assert "readlink $DOT_TREE/far" "external/.rc"
+assert "cat $APP/far" "outside"
+assert "readlink $DOT_TREE/near" "dot-d/dot-n"
+assert "cat $APP/near" "edited"
+# also when the file is only in the source
+rm "$APP/.rc"
+ln -s .rc "$APP/late"
+assert_succeed "mise dot add --yes --no-apply --group foo $APP"
+assert "readlink $DOT_TREE/late" "dot-rc"
+rm "$APP/late"
+assert_succeed "mise dot apply --yes"
+assert "cat $APP/late" "rc"
+assert_deployed "$APP/.rc" "$DOT_TREE/dot-rc" rc
+assert_deployed "$APP/.new" "$DOT_TREE/dot-new" new
+assert_deployed "$APP/.d/.n" "$DOT_TREE/dot-d/dot-n" edited
+assert_fail "test -e $DOT_TREE/.rc"
+assert_fail "test -e $DOT_TREE/.d"
+
+# two live names that are stored as one stop the add before it changes anything
+echo first >"$APP/.twice"
+echo second >"$APP/dot-twice"
+assert_fail_contains "mise dot add --yes --group foo $APP" "both stored as"
+assert "cat $APP/.twice" "first"
+assert "cat $APP/dot-twice" "second"
+assert_deployed "$APP/.rc" "$DOT_TREE/dot-rc" rc
+
+# --- a directory that contains its own source ---
+reset_group
+echo one >"$APP/a.conf"
+printf '[dotfile_groups.foo]\nroot = "%s"\n' "$APP/dots" >mise.toml
+mkdir -p "$APP/dots/.config/app"
+echo kept >"$APP/dots/.config/app/kept.conf"
+assert_fail_contains "mise dot add --yes --group foo $APP" "contains its own source"
+assert "cat $APP/a.conf" "one"
+assert "cat $APP/dots/.config/app/kept.conf" "kept"
+
+# --- relative links ---
+reset_group
+echo one >"$APP/a.conf"
+export MISE_DOTFILES_RELATIVE_SYMLINKS=1
+assert_succeed "mise dot add --yes --group foo $APP"
+assert "readlink $APP/a.conf" "../../.dotfiles/foo/.config/app/a.conf"
+echo two >"$APP/b.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+# a renamed link still leads to its file, from the source too
+mkdir "$APP/sub"
+mv "$APP/b.conf" "$APP/sub/renamed.conf"
+ln -sfn ../../../.dotfiles/foo/.config/app/b.conf "$APP/sub/renamed.conf"
+ln -s a.conf "$APP/alias.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+unset MISE_DOTFILES_RELATIVE_SYMLINKS
+assert "readlink $TREE/sub/renamed.conf" "../b.conf"
+assert "cat $APP/sub/renamed.conf" "two"
+assert "readlink $TREE/alias.conf" "a.conf"
+assert "cat $APP/alias.conf" "one"
+assert "readlink $APP/a.conf" "../../.dotfiles/foo/.config/app/a.conf"
+assert_deployed "$APP/a.conf" "$TREE/a.conf" one
+assert_deployed "$APP/b.conf" "$TREE/b.conf" two
+
+# moving a relative link to another directory breaks it, but it still names its
+# file: with a new file in its place, without one, and when the mode changes,
+# also when the dotfiles root is a symlink
+for args in "--group foo" "--group foo --no-apply" "--mode symlink --force" "--mode symlink --yes"; do
+  reset_group
+  if [[ $args == "--group foo" || $args == *--yes ]]; then
+    rm -rf "$HOME/real"
+    mkdir -p "$HOME/real/deep"
+    mv "$HOME/.dotfiles" "$HOME/real/deep/dots"
+    ln -s real/deep/dots "$HOME/.dotfiles"
+  fi
+  mkdir -p "$APP/sub"
+  echo one >"$APP/a.conf"
+  echo deep >"$APP/sub/d.conf"
+  export MISE_DOTFILES_RELATIVE_SYMLINKS=1
+  if [[ $args == *--mode* ]]; then
+    echo >mise.toml
+    assert_succeed "mise dot add --yes --mode symlink-each --source $TREE $APP"
+  else
+    assert_succeed "mise dot add --yes --group foo $APP"
+  fi
+  mv "$APP/a.conf" "$APP/sub/moved.conf"
+  mv "$APP/sub/d.conf" "$APP/up.conf"
+  assert_fail "cat $APP/sub/moved.conf"
+  echo new >"$APP/sub/d.conf"
+  assert_succeed "mise dot add --yes $args $APP"
+  unset MISE_DOTFILES_RELATIVE_SYMLINKS
+  assert "cat $TREE/a.conf" "one"
+  assert "cat $TREE/sub/moved.conf" "one"
+  assert "cat $TREE/up.conf" "deep"
+  assert "cat $TREE/sub/d.conf" "new"
+done
+
+# another broken link stays as it is, although it ends in the name of a source
+# file
+reset_group
+echo one >"$APP/a.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+for flags in "--no-apply" ""; do
+  ln -sfn ../../../.dotfiles/foo/.config/app/a.conf "$APP/broken.conf"
+  assert_succeed "mise dot add --yes $flags --group foo $APP"
+  assert "readlink $TREE/broken.conf" "../../../.dotfiles/foo/.config/app/a.conf"
+  assert "cat $TREE/a.conf" "one"
+done
+
+# `..` after a link to a directory leaves the directory it leads to
+reset_group
+mkdir -p "$TREE/sub/deep"
+echo top >"$TREE/a.conf"
+echo sub >"$TREE/sub/a.conf"
+ln -s sub/deep "$TREE/alias"
+ln -s ../../.dotfiles/foo/.config/app/alias/../a.conf "$APP/up.conf"
+assert "cat $APP/up.conf" "sub"
+# without the link this would be a path that leads to itself
+ln -s loop.conf "$TREE/loop.conf"
+echo fine >"$TREE/sub/loop.conf"
+ln -s ../../.dotfiles/foo/.config/app/alias/../loop.conf "$APP/no-loop.conf"
+assert_succeed "mise dot add --yes --no-apply --group foo $APP"
+assert "cat $TREE/up.conf" "sub"
+assert "readlink $TREE/up.conf" "sub/a.conf"
+assert "cat $TREE/no-loop.conf" "fine"
+
+# --- a [dotfiles] entry, with and without --no-apply ---
+TREE="$HOME/.dotfiles/.config/app"
+reset_group
+echo "" >mise.toml
+echo one >"$APP/a.conf"
+assert_succeed "mise dot add --yes --mode symlink-each $APP"
+echo two >"$APP/b.conf"
+assert_succeed "mise dot add --yes --no-apply $APP"
+assert_deployed "$APP/a.conf" "$TREE/a.conf" one
+assert "cat $TREE/b.conf" "two"
+assert_succeed "mise dot add --yes $APP"
+assert_deployed "$APP/a.conf" "$TREE/a.conf" one
+assert_deployed "$APP/b.conf" "$TREE/b.conf" two
+
+# --- the same directory under another mode ---
+# the entry is gone while its links are still there
+rm "$HOME/.config/mise/config.toml"
+echo three >"$APP/c.conf"
+assert_succeed "mise dot add --yes --mode symlink $APP"
+assert "readlink $APP" "$TREE"
+assert_fail "test -L $TREE/a.conf"
+assert "cat $APP/a.conf" "one"
+assert "cat $APP/c.conf" "three"
+assert "ls -A $HOME/.config | grep -c rollback || true" "0"
+
+reset_group
+echo "" >mise.toml
+echo one >"$APP/a.conf"
+assert_succeed "mise dot add --yes --mode symlink-each $APP"
+rm "$HOME/.config/mise/config.toml"
+echo two >"$APP/b.conf"
+assert_succeed "mise dot add --yes --mode copy $APP"
+assert_fail "test -L $TREE/a.conf"
+assert "cat $TREE/a.conf" "one"
+assert "cat $TREE/b.conf" "two"
+assert "cat $APP/a.conf" "one"
+
+# a copy records what was deleted from it, and keeps what is excluded or linked
+cat <<EOF >"$HOME/.config/mise/config.toml"
+[dotfiles]
+"~/.config/app" = { mode = "copy", exclude = ["README.md"] }
+EOF
+mkdir "$TREE/gone.d"
+echo gone >"$TREE/gone.conf"
+echo gone >"$TREE/gone.d/x.conf"
+echo readme >"$TREE/README.md"
+mkdir -p "$TREE/docs/old"
+echo nested >"$TREE/docs/README.md"
+echo gone >"$TREE/docs/old/x.conf"
+rm "$APP/a.conf"
+ln -s "$TREE/a.conf" "$APP/a.conf"
+assert_succeed "mise dot add --yes $APP"
+assert_fail "test -e $TREE/gone.conf"
+assert_fail "test -e $TREE/gone.d"
+assert "cat $TREE/README.md" "readme"
+assert "cat $TREE/docs/README.md" "nested"
+assert_fail "test -e $TREE/docs/old"
+assert "cat $TREE/a.conf" "one"
+assert "cat $TREE/b.conf" "two"
+
+# one link for the whole directory takes a live file that was excluded along
+reset_group
+echo "" >mise.toml
+echo one >"$APP/a.conf"
+assert_succeed "mise dot add --yes --mode symlink-each $APP"
+cat <<EOF >"$HOME/.config/mise/config.toml"
+[dotfiles]
+"~/.config/app" = { mode = "symlink", exclude = ["README.md"] }
+EOF
+echo mine >"$APP/README.md"
+assert_succeed "mise dot add --yes $APP"
+assert "readlink $APP" "$TREE"
+assert "cat $APP/README.md" "mine"
+assert "cat $APP/a.conf" "one"
+
+# --- two entries with one source: the second must not replace the first ---
+reset_group
+mkdir -p "$HOME/shared" "$HOME/one" "$HOME/two"
+echo old >"$HOME/shared/x.conf"
+cat <<EOF >mise.toml
+[dotfiles]
+"~/one" = { source = "~/shared", mode = "symlink-each" }
+"~/two" = { source = "~/shared", mode = "symlink-each" }
+EOF
+assert_succeed "mise dot apply --yes"
+rm "$HOME/one/x.conf" "$HOME/two/x.conf"
+echo first >"$HOME/one/x.conf"
+echo second >"$HOME/two/x.conf"
+assert_fail_contains "mise dot add --yes ~/one ~/two" "share the source"
+assert "cat $HOME/one/x.conf" "first"
+assert "cat $HOME/two/x.conf" "second"
+assert "cat $HOME/shared/x.conf" "old"
+# --no-apply copies, and must not drop the first edit from the source either
+assert_fail_contains "mise dot add --yes --no-apply ~/one ~/two" "share the source"
+assert "cat $HOME/shared/x.conf" "old"
+# a directory in the place of the first one's file, and the other way round
+rm "$HOME/two/x.conf"
+mkdir "$HOME/two/x.conf"
+echo second >"$HOME/two/x.conf/y"
+assert_fail_contains "mise dot add --yes ~/one ~/two" "share the source"
+assert "cat $HOME/one/x.conf" "first"
+assert "cat $HOME/two/x.conf/y" "second"
+assert_fail_contains "mise dot add --yes ~/two ~/one" "share the source"
+assert "cat $HOME/one/x.conf" "first"
+assert "cat $HOME/two/x.conf/y" "second"
+assert "cat $HOME/shared/x.conf" "old"
+rm -r "$HOME/two/x.conf"
+echo second >"$HOME/two/x.conf"
+# different files are no conflict
+echo only >"$HOME/one/only.conf"
+echo other >"$HOME/two/other.conf"
+rm "$HOME/two/x.conf"
+assert_succeed "mise dot add --yes --no-apply ~/one ~/two"
+assert "cat $HOME/shared/only.conf" "only"
+assert "cat $HOME/shared/other.conf" "other"
+rm "$HOME/one/only.conf" "$HOME/two/other.conf"
+echo old >"$HOME/shared/x.conf"
+echo second >"$HOME/two/x.conf"
+# a source that is a symlink: the second one would replace the link
+ln -s shared "$HOME/shared-link"
+sed -i.bak -e 's|~/shared|~/shared-link|' -e '/two/s|symlink-each|symlink|' mise.toml
+assert_fail_contains "mise dot add --yes ~/one ~/two" "share the source"
+assert "readlink $HOME/shared-link" "shared"
+assert "cat $HOME/one/x.conf" "first"
+assert "cat $HOME/two/x.conf" "second"
+assert "cat $HOME/shared/x.conf" "old"
+mv mise.toml.bak mise.toml
+# the second one as a copy, which would replace what the first one moved
+sed -i.bak '/two/s|symlink-each|copy|' mise.toml
+for args in "" "--no-apply"; do
+  assert_fail_contains "mise dot add --yes $args ~/one ~/two" "share the source"
+  assert "cat $HOME/one/x.conf" "first"
+  assert "cat $HOME/two/x.conf" "second"
+  assert "cat $HOME/shared/x.conf" "old"
+done
+# replacing a file by an identical one loses nothing, unless its mode differs
+echo linked >"$HOME/shared/y.conf"
+ln -s "$HOME/shared/y.conf" "$HOME/one/y.conf"
+ln -s "$HOME/shared/y.conf" "$HOME/two/y.conf"
+echo first >"$HOME/two/x.conf"
+chmod 755 "$HOME/one/x.conf"
+chmod 644 "$HOME/two/x.conf"
+assert_fail_contains "mise dot add --yes ~/one ~/two" "share the source"
+assert_succeed "test -x $HOME/one/x.conf"
+chmod 755 "$HOME/two/x.conf"
+assert_succeed "mise dot add --yes --no-apply ~/one ~/two"
+assert_succeed "test -x $HOME/shared/x.conf"
+assert "cat $HOME/shared/x.conf" "first"
+rm "$HOME/one/y.conf" "$HOME/two/y.conf"
+echo second >"$HOME/two/x.conf"
+mv mise.toml.bak mise.toml
+# where case is ignored, another spelling is the same source file
+if [ -e "$HOME/SHARED" ]; then
+  echo old >"$HOME/shared/x.conf"
+  mv "$HOME/two/x.conf" "$HOME/two/X.conf"
+  assert_fail_contains "mise dot add --yes ~/one ~/two" "share the source"
+  assert_fail_contains "mise dot add --yes --no-apply ~/one ~/two" "share the source"
+  assert "cat $HOME/one/x.conf" "first"
+  assert "cat $HOME/two/X.conf" "second"
+  assert "cat $HOME/shared/x.conf" "old"
+  mv "$HOME/two/X.conf" "$HOME/two/x.conf"
+
+  # a live link that spells its source differently still keeps it
+  cp mise.toml mise.toml.bak
+  mkdir -p "$HOME/spelled" "$HOME/spelled-src"
+  echo kept >"$HOME/spelled-src/x.conf"
+  ln -s "$HOME/spelled-src/x.conf" "$HOME/spelled/X.conf"
+  cat >mise.toml <<EOF
+[dotfiles]
+"~/spelled" = { source = "$HOME/spelled-src", mode = "symlink" }
+EOF
+  assert_succeed "mise dot add --yes ~/spelled"
+  assert "cat $HOME/spelled-src/x.conf" "kept"
+  mv mise.toml.bak mise.toml
+fi
+# the first directory can also be the one that creates the source
+rm -rf "$HOME/shared"
+assert_fail "mise dot add --yes ~/one ~/two"
+assert "cat $HOME/one/x.conf" "first"
+assert "cat $HOME/two/x.conf" "second"
+
+# --- a pipe has nothing to copy, so the source file stays ---
+TREE="$HOME/.dotfiles/foo/.config/app"
+reset_group
+echo one >"$APP/a.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+rm "$APP/a.conf"
+mkfifo "$APP/a.conf"
+assert_succeed "mise dot add --yes --no-apply --group foo $APP"
+assert "cat $TREE/a.conf" "one"
+assert_fail "mise dot add --yes --group foo $APP"
+assert_succeed "test -p $APP/a.conf"
+assert "cat $TREE/a.conf" "one"
+
+# --- a failed add puts both sides back ---
+if [ "$(id -u)" != 0 ]; then
+  TREE="$HOME/.dotfiles/foo/.config/app"
+  reset_group
+  mkdir -p "$APP/ro"
+  echo one >"$APP/a.conf"
+  echo ro >"$APP/ro/x.conf"
+  echo old >"$APP/moved.conf"
+  assert_succeed "mise dot add --yes --group foo $APP"
+  mv "$APP/moved.conf" "$APP/moved.bak"
+  echo new >"$APP/moved.conf"
+  echo two >"$APP/b.conf"
+  # apply links these before it fails
+  echo first >"$TREE/a-first.conf"
+  mkdir "$TREE/a-first.d"
+  echo first >"$TREE/a-first.d/x.conf"
+  # apply cannot link this one
+  echo blocked >"$TREE/ro/z.conf"
+  chmod 500 "$APP/ro"
+  assert_fail "mise dot add --yes --group foo $APP"
+  chmod 700 "$APP/ro"
+  assert_deployed "$APP/a.conf" "$TREE/a.conf" one
+  assert_deployed "$APP/ro/x.conf" "$TREE/ro/x.conf" ro
+  assert "cat $TREE/ro/z.conf" "blocked"
+  assert "cat $TREE/moved.conf" "old"
+  assert "readlink $APP/moved.bak" "$TREE/moved.conf"
+  assert_fail "test -L $APP/moved.conf"
+  assert "cat $APP/moved.conf" "new"
+  assert_fail "test -L $APP/b.conf"
+  assert "cat $APP/b.conf" "two"
+  assert_fail "test -e $TREE/b.conf"
+  assert_fail "test -e $TREE/moved.bak"
+  assert_fail "test -L $APP/a-first.conf"
+  assert_fail "test -e $APP/a-first.d"
+  assert "cat $TREE/a-first.conf" "first"
+
+  # also what an earlier path of the same command moved
+  reset_group
+  mkdir -p "$APP/ro" "$TREE/ro"
+  echo one >"$APP/a.conf"
+  echo two >"$APP/b.conf"
+  echo blocked >"$TREE/ro/z.conf"
+  chmod 500 "$APP/ro"
+  assert_fail "mise dot add --yes --group foo $APP/a.conf $APP/b.conf"
+  chmod 700 "$APP/ro"
+  assert_fail "test -L $APP/a.conf"
+  assert "cat $APP/a.conf" "one"
+  assert_fail "test -L $APP/b.conf"
+  assert "cat $APP/b.conf" "two"
+  assert_fail "test -e $TREE/a.conf"
+  assert_fail "test -e $TREE/b.conf"
+fi
+
+# --- excluded files and entries of their own, in a directory with links ---
+rm -rf "$HOME/.dotfiles" "$HOME/.config/both"
+BOTH="$HOME/.config/both"
+STORED="$HOME/.dotfiles/both/dot-config/both"
+mkdir -p "$HOME/.dotfiles/both" "$BOTH/.sub" "$BOTH/node_modules"
+cat >mise.toml <<'TOML'
+[settings.dotfiles]
+exclude = [".DS_Store", "node_modules", "README.md"]
+
+[dotfile_groups.both]
+dot_prefix = true
+
+[dotfile_groups.both.entries]
+"~/.config/both/.own" = { mode = "copy" }
+"~/.config/both/.sub" = { exclude = ["local.conf"] }
+TOML
+echo one >"$BOTH/.a"
+echo own >"$BOTH/.own"
+echo sub >"$BOTH/.sub/sub.conf"
+echo dep >"$BOTH/node_modules/dep.js"
+assert_succeed "mise dot add --yes --group both $BOTH"
+# the first add moves the directory as it is, and later ones keep that name
+assert "readlink $BOTH/.a" "$STORED/.a"
+echo doc >"$STORED/README.md"
+echo two >"$BOTH/.b"
+echo own2 >"$BOTH/.own"
+echo new >"$BOTH/.sub/new.conf"
+echo local >"$BOTH/.sub/local.conf"
+echo store >"$BOTH/.sub/.DS_Store"
+for flags in "--no-apply" ""; do
+  assert_succeed "mise dot add --yes $flags --group both $BOTH"
+  assert "cat $STORED/.a" "one"
+  assert_fail "test -L $STORED/.a"
+  assert_fail "test -e $STORED/dot-a"
+  assert "cat $STORED/dot-b" "two"
+  assert "cat $STORED/dot-own" "own2"
+  assert "cat $STORED/dot-sub/sub.conf" "sub"
+  assert "cat $STORED/dot-sub/new.conf" "new"
+  assert "cat $STORED/README.md" "doc"
+  assert "cat $BOTH/.sub/local.conf" "local"
+  assert "cat $BOTH/.sub/.DS_Store" "store"
+  assert "cat $BOTH/node_modules/dep.js" "dep"
+  assert_empty "find $STORED -name node_modules -o -name local.conf -o -name '*DS_Store'"
+done
+assert "readlink $BOTH/.b" "$STORED/dot-b"
+assert "readlink $BOTH/.sub/new.conf" "$STORED/dot-sub/new.conf"
+assert "cat $BOTH/.own" "own2"
+assert_fail "test -L $BOTH/.own"
+assert_succeed "mise dot status --missing $BOTH"

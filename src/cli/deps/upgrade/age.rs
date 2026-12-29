@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use eyre::{Result, WrapErr, bail, eyre};
+use jdx_err::{Result, WrapErr, bail, err};
 use jiff::Timestamp;
 use serde::Deserialize;
 
@@ -70,7 +70,7 @@ impl ProjectLock {
             "CARGO_RESOLVER_LOCKFILE_PATH".into(),
             candidate
                 .to_str()
-                .ok_or_else(|| eyre!("temporary path is not UTF-8"))?
+                .ok_or_else(|| err!("temporary path is not UTF-8"))?
                 .into(),
         );
         let mut cache = BTreeMap::new();
@@ -166,7 +166,7 @@ impl ProjectLock {
                 let versions = match (versions, &limit) {
                     (Ok(None), _) => continue,
                     (Ok(Some(versions)), Some(limit)) if versions.is_empty() => {
-                        blocked = Some(eyre!("{limit}"));
+                        blocked = Some(err!("{limit}"));
                         continue;
                     }
                     (Ok(Some(versions)), _) => versions,
@@ -338,7 +338,7 @@ fn replacements<'a>(
         .iter()
         .find(|r| r.version == selected)
         .and_then(published)
-        .ok_or_else(|| eyre!("no publication date for {selected}"))?;
+        .ok_or_else(|| err!("no publication date for {selected}"))?;
     if date <= cutoff {
         return Ok(None);
     }
@@ -391,6 +391,9 @@ mod tests {
             age_exclude: BTreeSet::new(),
             fixes: Default::default(),
             limits: Default::default(),
+            selected: vec![],
+            within_major: false,
+            majors: None,
             cutoff: Some("2026-01-01T00:00:00Z".parse().unwrap()),
             command: DepsCommand {
                 inline: false,

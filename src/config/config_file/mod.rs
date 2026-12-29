@@ -36,10 +36,10 @@ use crate::{
     config, dirs, env, file, hash,
     registry::REGISTRY,
 };
-use eyre::{Result, bail, eyre};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use idiomatic_version::IdiomaticVersionFile;
 use indexmap::{IndexMap, IndexSet};
+use jdx_err::{Result, bail, err};
 use path_absolutize::Absolutize;
 use std::sync::LazyLock as Lazy;
 use tool_versions::ToolVersions;
@@ -73,21 +73,21 @@ pub(super) enum ConfigFileDetection {
     Recognized(ConfigFileType),
     DisabledIdiomatic,
     Unknown,
-    DiscoveryFailed(eyre::Report),
+    DiscoveryFailed(jdx_err::Report),
 }
 
-fn idiomatic_version_file_write_error(path: &Path) -> eyre::Report {
-    eyre!(
+fn idiomatic_version_file_write_error(path: &Path) -> jdx_err::Report {
+    err!(
         "cannot update idiomatic version file {}; use mise.toml, .tool-versions, or --path to choose a writable config file",
         display_path(path)
     )
 }
 
-fn detection_error(path: &Path, detection: ConfigFileDetection) -> eyre::Report {
+fn detection_error(path: &Path, detection: ConfigFileDetection) -> jdx_err::Report {
     match detection {
         ConfigFileDetection::DisabledIdiomatic => idiomatic_version_file_write_error(path),
         ConfigFileDetection::Unknown => {
-            eyre!("unknown config file type: {}", display_path(path))
+            err!("unknown config file type: {}", display_path(path))
         }
         ConfigFileDetection::DiscoveryFailed(err) => err,
         ConfigFileDetection::Recognized(_) => {
@@ -109,7 +109,7 @@ fn ensure_versions_are_not_templates(
     for tr in versions {
         let version = tr.version();
         if crate::tera::contains_template_syntax(&version) {
-            return Err(eyre!(
+            return Err(err!(
                 "refusing to write {}@{version} to {}: the version contains template syntax",
                 ba.short,
                 display_path(path)
@@ -255,6 +255,15 @@ pub struct ToolOptionTemplate {
     pub rendered: ToolVersionOptions,
 }
 
+/// What a config file declares for one tool, to tell whether another command changed it: every
+/// version with its options, as far as possible as written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDeclaration {
+    /// The options in the name, as in `"http:tool[url=...]"`.
+    pub name_options: Option<ToolVersionOptions>,
+    pub versions: Vec<(String, Option<ToolVersionOptions>)>,
+}
+
 pub trait ConfigFile: Debug + Send + Sync {
     fn get_path(&self) -> &Path;
     /// The `cwd` and `vars` this file's templates render with, instead of those
@@ -315,15 +324,15 @@ pub trait ConfigFile: Debug + Send + Sync {
     fn tasks(&self) -> Vec<&Task> {
         Default::default()
     }
-    fn remove_tool(&self, ba: &BackendArg) -> eyre::Result<()>;
-    fn replace_versions(&self, ba: &BackendArg, versions: Vec<ToolRequest>) -> eyre::Result<()>;
-    fn save(&self) -> eyre::Result<()>;
-    fn dump(&self) -> eyre::Result<String>;
+    fn remove_tool(&self, ba: &BackendArg) -> jdx_err::Result<()>;
+    fn replace_versions(&self, ba: &BackendArg, versions: Vec<ToolRequest>) -> jdx_err::Result<()>;
+    fn save(&self) -> jdx_err::Result<()>;
+    fn dump(&self) -> jdx_err::Result<String>;
     fn source(&self) -> ToolSource;
-    fn to_toolset(&self) -> eyre::Result<Toolset> {
+    fn to_toolset(&self) -> jdx_err::Result<Toolset> {
         Ok(self.to_tool_request_set()?.into())
     }
-    fn to_tool_request_set(&self) -> eyre::Result<ToolRequestSet>;
+    fn to_tool_request_set(&self) -> jdx_err::Result<ToolRequestSet>;
     /// The tools this file declares, read without rendering or resolving any,
     /// so that lockfile lookups can ask. Empty by default.
     fn declared_tool_names(&self) -> Vec<String> {
@@ -339,14 +348,35 @@ pub trait ConfigFile: Debug + Send + Sync {
     fn tool_option_templates(&self, _ba: &BackendArg) -> Vec<ToolOptionTemplate> {
         vec![]
     }
-    /// A hash of the text this config was parsed from, for a config that keeps one,
-    /// to tell that its file changed after it was loaded.
-    fn loaded_hash(&self) -> Option<String> {
+    /// The text this config was parsed from, for a config that keeps it, to tell what
+    /// changed in its file after it was loaded. Unlike [`Self::dump`], which reads the file
+    /// when it is first asked.
+    fn loaded_text(&self) -> Option<&str> {
         None
+    }
+    /// A hash of [`Self::loaded_text`].
+    fn loaded_hash(&self) -> Option<String> {
+        let text = self.loaded_text()?;
+        Some(crate::install_layout::snapshots::bytes_hash_of(
+            text.as_bytes(),
+        ))
     }
     /// A top-level field mise does not know, so the config may not mean what mise read.
     fn unknown_field(&self) -> Option<&str> {
         None
+    }
+    /// What this config declares for `ba`, or `None` if it doesn't have the tool.
+    fn tool_declaration(&self, ba: &BackendArg) -> Option<ToolDeclaration> {
+        let requests = self.to_tool_request_set().ok()?;
+        let versions = requests
+            .tools
+            .get(ba)?
+            .iter()
+            .map(|tr| (tr.version(), None));
+        Some(ToolDeclaration {
+            name_options: None,
+            versions: versions.collect(),
+        })
     }
     /// Every tool this config sets, templated or not.
     fn tool_backends(&self) -> Vec<String> {
@@ -376,19 +406,19 @@ pub trait ConfigFile: Debug + Send + Sync {
     }
     /// [`ConfigFile::to_tool_request_set`] without the templated versions, for a
     /// caller that has another source for them.
-    fn to_tool_request_set_skipping_templated(&self) -> eyre::Result<ToolRequestSet> {
+    fn to_tool_request_set_skipping_templated(&self) -> jdx_err::Result<ToolRequestSet> {
         self.to_tool_request_set()
     }
     /// [`ConfigFile::to_tool_request_set`] with only the entries of the tools `shorts`
     /// names, so that a template of another tool cannot fail it.
-    fn to_tool_request_set_of(&self, shorts: &[String]) -> eyre::Result<ToolRequestSet> {
+    fn to_tool_request_set_of(&self, shorts: &[String]) -> jdx_err::Result<ToolRequestSet> {
         Ok(self
             .to_tool_request_set()?
             .into_tools()
             .filter(|(ba, ..)| shorts.contains(&ba.short))
             .collect())
     }
-    fn aliases(&self) -> eyre::Result<AliasMap> {
+    fn aliases(&self) -> jdx_err::Result<AliasMap> {
         Ok(Default::default())
     }
     /// The backend each `[tool_alias]` stands for, by alias name. Unlike [`Self::aliases`]
@@ -431,11 +461,11 @@ pub trait ConfigFile: Debug + Send + Sync {
         IndexMap::new()
     }
 
-    fn shell_aliases(&self) -> eyre::Result<IndexMap<String, String>> {
+    fn shell_aliases(&self) -> jdx_err::Result<IndexMap<String, String>> {
         Ok(Default::default())
     }
 
-    fn command_wrappers(&self) -> eyre::Result<IndexMap<String, CommandWrapper>> {
+    fn command_wrappers(&self) -> jdx_err::Result<IndexMap<String, CommandWrapper>> {
         Ok(Default::default())
     }
 
@@ -454,7 +484,7 @@ pub trait ConfigFile: Debug + Send + Sync {
         &DEFAULT_TOOL_CONFIG
     }
 
-    fn task_config_includes(&self) -> eyre::Result<Option<Vec<String>>> {
+    fn task_config_includes(&self) -> jdx_err::Result<Option<Vec<String>>> {
         Ok(self.task_config().includes.clone())
     }
 
@@ -465,7 +495,7 @@ pub trait ConfigFile: Debug + Send + Sync {
 
     /// The remote config fragments this file's `include` names. `cwd` is the directory whose
     /// config this file is loaded for, `None` for the current one.
-    fn remote_includes(&self, _cwd: Option<&Path>) -> eyre::Result<Vec<String>> {
+    fn remote_includes(&self, _cwd: Option<&Path>) -> jdx_err::Result<Vec<String>> {
         Ok(vec![])
     }
 
@@ -474,7 +504,7 @@ pub trait ConfigFile: Debug + Send + Sync {
     fn with_remote_fragments(
         &self,
         _fragments: Vec<(PathBuf, String)>,
-    ) -> eyre::Result<Option<Arc<dyn ConfigFile>>> {
+    ) -> jdx_err::Result<Option<Arc<dyn ConfigFile>>> {
         Ok(None)
     }
 
@@ -483,7 +513,12 @@ pub trait ConfigFile: Debug + Send + Sync {
         vec![]
     }
 
-    fn task_config_excludes(&self) -> eyre::Result<Option<Vec<String>>> {
+    /// [`Self::included_paths`], each with the text it was merged from.
+    fn included_texts(&self) -> Vec<(&Path, &str)> {
+        vec![]
+    }
+
+    fn task_config_excludes(&self) -> jdx_err::Result<Option<Vec<String>>> {
         Ok(self.task_config().excludes.clone())
     }
 
@@ -592,7 +627,7 @@ impl dyn ConfigFile {
         config: &Arc<Config>,
         tools: &[ToolArg],
         pin: bool,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         // TODO: this has become a complete mess and could probably be greatly simplified
         let mut ts = self.to_toolset()?.to_owned();
         ts.resolve(config).await?;
@@ -656,7 +691,7 @@ impl dyn ConfigFile {
     /// this is for `mise local|global TOOL` which will display the version instead of setting it
     /// it's only valid to use a single tool in this case
     /// returns "true" if the tool was displayed which means the CLI should exit
-    pub fn display_runtime(&self, runtimes: &[ToolArg]) -> eyre::Result<bool> {
+    pub fn display_runtime(&self, runtimes: &[ToolArg]) -> jdx_err::Result<bool> {
         // in this situation we just print the current version in the config file
         if runtimes.len() == 1 && runtimes[0].tvr.is_none() {
             let fa = &runtimes[0].ba;
@@ -665,7 +700,7 @@ impl dyn ConfigFile {
                 .versions
                 .get(fa)
                 .ok_or_else(|| {
-                    eyre!(
+                    err!(
                         "no version set for {} in {}",
                         fa.to_string(),
                         display_path(self.get_path())
@@ -680,7 +715,7 @@ impl dyn ConfigFile {
         }
         // check for something like `mise local node python@latest` which is invalid
         if runtimes.iter().any(|r| r.tvr.is_none()) {
-            return Err(eyre!(
+            return Err(err!(
                 "invalid input, specify a version for each tool. Or just specify one tool to print the current version"
             ));
         }
@@ -708,7 +743,7 @@ pub async fn init(path: &Path) -> Result<Arc<dyn ConfigFile>> {
     }
 }
 
-pub async fn parse_or_init(path: &Path) -> eyre::Result<Arc<dyn ConfigFile>> {
+pub async fn parse_or_init(path: &Path) -> jdx_err::Result<Arc<dyn ConfigFile>> {
     let path = if path.is_dir() {
         path.join(&*env::MISE_DEFAULT_CONFIG_FILENAME)
     } else {
@@ -733,11 +768,11 @@ pub async fn parse_or_init(path: &Path) -> eyre::Result<Arc<dyn ConfigFile>> {
 /// create a file that config detection then refuses to recognize, or write TOML into a name mise
 /// reads as `.tool-versions`. One definition of "a path mise can write TOML to", rather than two
 /// that drift apart.
-pub async fn ensure_writable_as_toml(path: &Path) -> eyre::Result<()> {
+pub async fn ensure_writable_as_toml(path: &Path) -> jdx_err::Result<()> {
     let settings = IdiomaticVersionFileSettings::current();
     match detect_config_file_with_settings(path, &settings).await {
         ConfigFileDetection::Recognized(ConfigFileType::MiseToml) => Ok(()),
-        ConfigFileDetection::Recognized(ConfigFileType::ToolVersions) => Err(eyre!(
+        ConfigFileDetection::Recognized(ConfigFileType::ToolVersions) => Err(err!(
             "cannot write TOML to {}: mise reads that name as a .tool-versions file",
             display_path(path)
         )),
@@ -754,7 +789,7 @@ pub async fn ensure_writable_as_toml(path: &Path) -> eyre::Result<()> {
 /// snapshot and silently overwriting one another's changes.
 pub async fn lock_and_parse_or_init(
     path: &Path,
-) -> eyre::Result<(fslock::LockFile, Arc<dyn ConfigFile>)> {
+) -> jdx_err::Result<(fslock::LockFile, Arc<dyn ConfigFile>)> {
     lock_and_parse_or_init_with_callback(path, |path| {
         debug!("waiting for config lock on {}", display_path(path));
     })
@@ -764,18 +799,64 @@ pub async fn lock_and_parse_or_init(
 async fn lock_and_parse_or_init_with_callback<F>(
     path: &Path,
     on_locked: F,
-) -> eyre::Result<(fslock::LockFile, Arc<dyn ConfigFile>)>
+) -> jdx_err::Result<(fslock::LockFile, Arc<dyn ConfigFile>)>
 where
     F: Fn(&Path) + 'static,
 {
-    // Use the same target as the atomic writer so a symlink and its real path cannot produce
-    // independent lock identities for the same config file.
-    let target = file::atomic_write_target(path)?;
-    let lock = crate::lock_file::LockFile::new(&target)
+    let lock = crate::lock_file::LockFile::new(&edit_lock_target(path)?)
         .with_callback(on_locked)
         .lock()?;
     let cf = parse_or_init(path).await?;
     Ok((lock, cf))
+}
+
+/// [`lock_and_parse_or_init`] for a config that was there before, so one that cannot be read any
+/// more is an error.
+pub async fn lock_and_parse(path: &Path) -> Result<(fslock::LockFile, Arc<dyn ConfigFile>)> {
+    let lock = lock_for_edit(path)?;
+    Ok((lock, parse(path).await?))
+}
+
+/// The lock of [`lock_and_parse_or_init`], for a command that reads the config in its own way.
+/// It has to read the file after this, and hold the lock until it has written it.
+pub fn lock_for_edit(path: &Path) -> Result<fslock::LockFile> {
+    Ok(lock_all_for_edit([path])?.remove(0))
+}
+
+/// [`lock_for_edit`] for a command that edits several files. The locks are taken in the order
+/// `mise lock` takes them, and once for files that are links to the same one.
+pub fn lock_all_for_edit(
+    paths: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> Result<Vec<fslock::LockFile>> {
+    lock_all_with_lockfiles(paths, BTreeSet::new())
+}
+
+/// Like [`lock_all_for_edit`], and takes the locks on `lockfiles` in the same order. These are
+/// [`PublicationTargets::lock_paths`](crate::lockfile::transaction::PublicationTargets::lock_paths)
+/// and stay as they are: unlike a config, a lockfile that is a link to a missing file is replaced
+/// itself.
+pub fn lock_all_with_lockfiles(
+    configs: impl IntoIterator<Item = impl AsRef<Path>>,
+    lockfiles: BTreeSet<PathBuf>,
+) -> Result<Vec<fslock::LockFile>> {
+    let mut targets = lockfiles;
+    for path in configs {
+        targets.insert(edit_lock_target(path.as_ref())?);
+    }
+    targets
+        .iter()
+        .map(|target| {
+            crate::lock_file::LockFile::new(target)
+                .with_callback(|l| debug!("waiting for config lock on {}", display_path(l)))
+                .lock()
+        })
+        .collect()
+}
+
+/// The file a lock on the config at `path` stands for: the one the atomic writer replaces, so a
+/// symlink and its real path cannot produce independent lock identities for the same config file.
+fn edit_lock_target(path: &Path) -> Result<PathBuf> {
+    file::atomic_write_target(&std::path::absolute(path)?)
 }
 
 pub async fn parse(path: &Path) -> Result<Arc<dyn ConfigFile>> {
@@ -1157,16 +1238,33 @@ static UNTRUSTED_ENV_FILES: Mutex<Vec<(PathBuf, Option<PathBuf>)>> = Mutex::new(
 
 /// The mise.toml files this process wrote, such as the one `mise use` or
 /// `mise unuse` edited. The lockfiles regenerated after an install include
-/// theirs, wherever they live.
-static SAVED_CONFIGS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// theirs, wherever they live. Each with what was written, until
+/// [forget_saved_texts].
+static SAVED_CONFIGS: Mutex<Vec<(PathBuf, Option<String>)>> = Mutex::new(Vec::new());
 
-fn note_saved(path: &Path) {
-    SAVED_CONFIGS.lock().unwrap().push(path.to_path_buf());
+fn note_saved(path: &Path, contents: &str) {
+    let saved = (path.to_path_buf(), Some(contents.to_string()));
+    SAVED_CONFIGS.lock().unwrap().push(saved);
 }
 
 /// The mise.toml files this process has written so far.
 pub fn saved_configs() -> Vec<PathBuf> {
-    SAVED_CONFIGS.lock().unwrap().clone()
+    let saved = SAVED_CONFIGS.lock().unwrap();
+    saved.iter().map(|(path, _)| path.clone()).collect()
+}
+
+/// What this process last wrote to the mise.toml file at `path`, if it did.
+pub(crate) fn last_saved(path: &Path) -> Option<String> {
+    let saved = SAVED_CONFIGS.lock().unwrap();
+    let (_, contents) = saved.iter().rfind(|(saved, _)| saved == path)?;
+    contents.clone()
+}
+
+/// For when this process put its files back as they were before it wrote them.
+pub(crate) fn forget_saved_texts() {
+    for (_, contents) in SAVED_CONFIGS.lock().unwrap().iter_mut() {
+        *contents = None;
+    }
 }
 
 /// Makes untrusted config skip instead of load or prompt, even for `mise trust`.
@@ -1257,7 +1355,7 @@ pub fn trust_active_config() -> Result<()> {
 
 /// Trusts a config root. The settings snapshot was built without the project's
 /// `[settings]` while it was untrusted, so rebuild it to pick them up.
-fn trust_and_reload_settings(config_root: &Path) -> eyre::Result<()> {
+fn trust_and_reload_settings(config_root: &Path) -> jdx_err::Result<()> {
     let was_trusted = is_trusted(config_root);
     trust(config_root)?;
     if !was_trusted {
@@ -1334,7 +1432,7 @@ pub fn project_is_ignored(path: &Path) -> bool {
 /// [`trust_and_reload_settings`] that takes the record back when the reload fails on the
 /// project's own `[settings]`. Every later command would fail on that setting at startup,
 /// `mise untrust` too, so a record left behind could not be removed with mise.
-fn trust_and_reload_settings_or_roll_back(config_root: &Path) -> eyre::Result<()> {
+fn trust_and_reload_settings_or_roll_back(config_root: &Path) -> jdx_err::Result<()> {
     let was_trusted = is_trusted(config_root);
     trust(config_root)?;
     if !was_trusted {
@@ -1379,17 +1477,17 @@ fn new_trust_refused() -> bool {
 
 /// Checks whether a config may load, prompting for trust when appropriate.
 /// Automatic yes decisions cannot grant trust in paranoid mode.
-pub fn trust_check(path: &Path) -> eyre::Result<()> {
+pub fn trust_check(path: &Path) -> jdx_err::Result<()> {
     trust_check_unless(path, is_path_trusted)
 }
 
 /// [`trust_check`] for a use of config `path` that reaches beyond the file itself, such as
 /// rendering a task file it names: it asks unless the config [`vouches_for_project`].
-pub(crate) fn trust_check_project(path: &Path) -> eyre::Result<()> {
+pub(crate) fn trust_check_project(path: &Path) -> jdx_err::Result<()> {
     trust_check_unless(path, vouches_for_project)
 }
 
-fn trust_check_unless(path: &Path, decided: fn(&Path) -> bool) -> eyre::Result<()> {
+fn trust_check_unless(path: &Path, decided: fn(&Path) -> bool) -> jdx_err::Result<()> {
     // In safe mode, config is inert (no code execution, no env injection — see
     // MISE_SAFE / the `safe` setting), so loading an untrusted config is
     // harmless and no trust is required. `safe` is global-only, so a project
@@ -1499,7 +1597,7 @@ fn trust_check_unless(path: &Path, decided: fn(&Path) -> bool) -> eyre::Result<(
 /// config can load without that check, as a `[tasks]`-only `mise.toml` does, and what the task
 /// names is then used only once the project is trusted (`Task::is_trusted`). There is no prompt
 /// here: everything that would have prompted leaves the project untrusted.
-pub(crate) fn trust_typed_task_source(path: &Path) -> eyre::Result<bool> {
+pub(crate) fn trust_typed_task_source(path: &Path) -> jdx_err::Result<bool> {
     let hook_env = !*env::IS_RUNNING_AS_SHIM
         && env::ARGS.read().unwrap().get(1).map(String::as_str) == Some("hook-env");
     if Settings::safe_mode()
@@ -1525,21 +1623,21 @@ pub(crate) fn trust_typed_task_source(path: &Path) -> eyre::Result<bool> {
 ///
 /// In either mode it also fails, with [`Untrusted::ParentDirOutOfLink`], for a path whose `..`
 /// goes up from a link: see [`refuse_config_through_parent_dir_out_of_link`].
-pub fn ensure_trust_can_approve(path: &Path) -> eyre::Result<()> {
+pub fn ensure_trust_can_approve(path: &Path) -> jdx_err::Result<()> {
     refuse_config_through_parent_dir_out_of_link(path)?;
     refuse_linked_in_project(path, config_root::linked_project_uncached)
 }
 
 /// [`ensure_trust_can_approve`] for `path`, a file the caller knows is a script, such as the one
 /// a task runs, which [`config_root::linked_project_of_script`] judges whatever its name.
-pub fn ensure_script_trust_can_approve(path: &Path) -> eyre::Result<()> {
+pub fn ensure_script_trust_can_approve(path: &Path) -> jdx_err::Result<()> {
     refuse_linked_in_project(path, config_root::linked_project_of_script)
 }
 
 fn refuse_linked_in_project(
     path: &Path,
     linked_project: fn(&Path) -> Option<PathBuf>,
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     if Settings::try_get().is_ok_and(|settings| settings.paranoid.config())
         && let Some(project) = linked_project(path)
     {
@@ -1556,7 +1654,7 @@ fn refuse_linked_in_project(
 /// beside where the link leads, while trust would be decided from the components left once the
 /// `..` is dropped by name. No record approves it, in either mode, and `trusted_config_paths`
 /// does not either.
-pub fn refuse_config_through_parent_dir_out_of_link(path: &Path) -> eyre::Result<()> {
+pub fn refuse_config_through_parent_dir_out_of_link(path: &Path) -> jdx_err::Result<()> {
     if let Some((link, project)) = config_root::link_left_through_parent_dir(path) {
         Err(UntrustedConfig(
             path.into(),
@@ -1577,7 +1675,7 @@ pub fn refuse_config_through_parent_dir_out_of_link(path: &Path) -> eyre::Result
 /// run on entering a directory): there it is left out and reported with the skipped configs,
 /// so the trusted ones still apply. `Ok(false)` means "do not load it": the file is untrusted
 /// and skipped, or it is not there.
-pub(crate) fn env_file_trust_check(path: &Path) -> eyre::Result<bool> {
+pub(crate) fn env_file_trust_check(path: &Path) -> jdx_err::Result<bool> {
     env_file_trust_check_from(path, None)
 }
 
@@ -1592,7 +1690,7 @@ pub(crate) fn env_file_trust_check(path: &Path) -> eyre::Result<bool> {
 pub(crate) fn env_file_trust_check_from(
     path: &Path,
     declared_in: Option<&Path>,
-) -> eyre::Result<bool> {
+) -> jdx_err::Result<bool> {
     if Settings::safe_mode() {
         debug!(
             "safe mode: not loading env file {}",
@@ -1608,7 +1706,7 @@ pub(crate) fn env_file_trust_check_from(
 pub(crate) fn named_env_file_trust_check(
     path: &Path,
     declared_in: Option<&Path>,
-) -> eyre::Result<bool> {
+) -> jdx_err::Result<bool> {
     if !Settings::try_get().is_ok_and(|settings| settings.paranoid.env_files()) {
         return Ok(true);
     }
@@ -1619,7 +1717,7 @@ pub(crate) fn named_env_file_trust_check(
         Ok(canonical) => canonical,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => {
-            return Err(eyre!(
+            return Err(err!(
                 "cannot check paranoid-mode trust for {}: {err}",
                 display_path(path)
             ));
@@ -1977,10 +2075,10 @@ const GLOB_MAX_BRACES: usize = 64;
 /// as an error instead.
 pub(crate) fn compile_path_glob(pattern: &str) -> Result<GlobSet> {
     if pattern.len() > GLOB_MAX_LEN {
-        return Err(eyre!("the pattern is longer than {GLOB_MAX_LEN} bytes"));
+        return Err(err!("the pattern is longer than {GLOB_MAX_LEN} bytes"));
     }
     if pattern.matches('{').count() > GLOB_MAX_BRACES {
-        return Err(eyre!("more than {GLOB_MAX_BRACES} `{{` in the pattern"));
+        return Err(err!("more than {GLOB_MAX_BRACES} `{{` in the pattern"));
     }
     let glob = GlobBuilder::new(pattern).literal_separator(true).build()?;
     Ok(GlobSetBuilder::new().add(glob).build()?)
@@ -2666,6 +2764,30 @@ pub fn symlink_check_before_write(path: &Path) -> Result<()> {
     checked_write_destination(path).map(drop)
 }
 
+/// Refuse a config that can't be saved, as its folder, or the one it would be created in, is not
+/// writable. Saving replaces the file, so its own permissions don't matter.
+pub fn permission_check_before_write(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use nix::unistd::{AccessFlags, access};
+        let destination = checked_write_destination(path)?;
+        let folder = destination.ancestors().skip(1).find(|p| p.is_dir());
+        if let Some(folder) = folder
+            && let Err(err) = access(folder, AccessFlags::W_OK | AccessFlags::X_OK)
+        {
+            bail!(
+                "cannot write {}: no permission to write in {} ({})",
+                display_path(path),
+                display_path(folder),
+                err.desc()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Whether `destination` is in mise's state directory, where trust records live. Neither a config
 /// write nor a task change goes there, whatever links lead to it.
 fn in_state_dir(destination: &Path) -> bool {
@@ -2747,7 +2869,7 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
             _ => abs.to_path_buf(),
         };
         if in_state_dir(&destination) {
-            return Err(eyre!(
+            return Err(err!(
                 "refusing to write {} to {}: it is in mise's state directory. Write the config somewhere else, or replace the linked directory with a regular one",
                 style::display_path_escaped(path),
                 style::display_path_escaped(&destination)
@@ -2762,7 +2884,7 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
         "a linked directory"
     };
     let refuse = |why: &str| -> Result<PathBuf> {
-        Err(eyre!(
+        Err(err!(
             "refusing to write {} through {through} to {}: {why}. Write the file it links to directly, or replace the link with a regular file",
             style::display_path_escaped(path),
             style::display_path_escaped(&target)
@@ -2813,7 +2935,7 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
     if let Some(project) = &linked_project
         && Settings::get().paranoid.config()
     {
-        return Err(eyre!(
+        return Err(err!(
             "refusing to write {} through {through} to {}: the link leaves the project, and paranoid mode cannot approve it: it approves a file by its content, and a link inside a project is that project's to change. Check where the link leads, add {} to `trusted_config_paths` and run the command again, or replace the link with a regular file",
             style::display_path_escaped(path),
             style::display_path_escaped(&target),
@@ -2821,7 +2943,7 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
         ));
     }
     let project = linked_project.unwrap_or_else(|| config_trust_root(path));
-    Err(eyre!(
+    Err(err!(
         "refusing to write {} through {through} to {}: the link leaves the project, and mise follows such a link only for a project that was trusted before this command. Check where the link leads, run `mise trust` in {} and run the command again, or replace the link with a regular file",
         style::display_path_escaped(path),
         style::display_path_escaped(&target),
@@ -2835,7 +2957,7 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
 /// mise write a different file from the one the system opens for `path`.
 pub fn refuse_parent_dir_out_of_link(verb: &str, path: &Path) -> Result<()> {
     if let Some(link) = link_left_through_parent_dir(path)? {
-        return Err(eyre!(
+        return Err(err!(
             "refusing to {verb} {}: its `..` goes up from {}, a link, so it names the directory above where that link leads rather than the one it appears to. Use a path without `..`",
             style::display_path_escaped(path),
             style::display_path_escaped(&link)
@@ -2977,7 +3099,7 @@ fn script_link_check(script: &Path, root: &Path, follow_own_link: bool) -> Resul
     // the project can still lead to a trust record.
     if in_state_dir(&target) {
         let verb = if follow_own_link { "write" } else { "remove" };
-        return Err(eyre!(
+        return Err(err!(
             "refusing to {verb} task {} at {}: it is in mise's state directory. Replace the linked directory with a regular one",
             style::display_path_escaped(&script),
             style::display_path_escaped(&target)
@@ -3008,7 +3130,7 @@ fn script_link_check(script: &Path, root: &Path, follow_own_link: bool) -> Resul
         (true, false) => ("write", "a linked directory"),
     };
     let refuse = |why: &str| -> Result<PathBuf> {
-        Err(eyre!(
+        Err(err!(
             "refusing to {verb} task {} through {through} to {}: {why}",
             style::display_path_escaped(&script),
             style::display_path_escaped(&target)
@@ -3141,7 +3263,7 @@ pub fn trusted_paths_below(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn untrust(path: &Path) -> eyre::Result<()> {
+pub fn untrust(path: &Path) -> jdx_err::Result<()> {
     untrust_recorded(&record_identity(path))
 }
 
@@ -3149,7 +3271,7 @@ pub fn untrust(path: &Path) -> eyre::Result<()> {
 /// when it was recorded, and not resolved again here. A recorded path that has since become a
 /// link loses its own records this way, while [`untrust`] would resolve the link and remove the
 /// records of the file it leads to, which can be another checkout's.
-pub fn untrust_recorded(identity: &Path) -> eyre::Result<()> {
+pub fn untrust_recorded(identity: &Path) -> jdx_err::Result<()> {
     for ignore_path in records_of_identity(&dirs::IGNORED_CONFIGS, identity) {
         file::remove_file(&ignore_path)?;
     }
@@ -3335,7 +3457,7 @@ impl TrustRecord {
     }
 
     /// Whether the record has a hash and `path` still has the content it approved.
-    fn matches_content(&self, path: &Path) -> eyre::Result<bool> {
+    fn matches_content(&self, path: &Path) -> jdx_err::Result<bool> {
         if !self.owned {
             return Ok(false);
         }
@@ -3356,16 +3478,16 @@ impl TrustRecord {
 /// without blocking, and no more than [`crate::file::CONFIG_FILE_LIMIT`]. A trust check runs
 /// before the file is read for use, where a pipe put in an approved file's place would
 /// otherwise hang completion and every other command that only looks at a task.
-fn hash_of_regular_file(path: &Path) -> eyre::Result<String> {
+fn hash_of_regular_file(path: &Path) -> jdx_err::Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     let file = crate::file::open_regular_file(path)
-        .map_err(|err| eyre::eyre!("hashing {}: {err}", display_path(path)))?;
+        .map_err(|err| jdx_err::err!("hashing {}: {err}", display_path(path)))?;
     let mut body = Vec::new();
     file.take(crate::file::CONFIG_FILE_LIMIT + 1)
         .read_to_end(&mut body)?;
     if body.len() as u64 > crate::file::CONFIG_FILE_LIMIT {
-        eyre::bail!("not hashing {}: it is too large", display_path(path));
+        jdx_err::bail!("not hashing {}: it is too large", display_path(path));
     }
     Ok(hex::encode(Sha256::digest(&body)))
 }
@@ -3638,7 +3760,7 @@ async fn detect_idiomatic_backends(
         .into_iter()
         .find(|tool| registry_tool_matches_idiomatic_path(tool, path))
     {
-        return Err(eyre!(
+        return Err(err!(
             "enabled idiomatic backend {tool} is not available for discovery"
         ));
     }
@@ -4540,6 +4662,59 @@ mod tests {
         acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let contents = reader.join().unwrap()?;
         assert_eq!(contents, "[tools]\ndummy = \"1\"\ntiny = \"2\"\n");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lockfile_linked_to_a_missing_file_is_locked_as_its_writer_does() -> Result<()> {
+        use crate::lockfile::transaction::PublicationTargets;
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("mise.toml");
+        let lockfile = dir.path().join("mise.lock");
+        file::write(&config, "")?;
+        std::os::unix::fs::symlink("missing.lock", &lockfile)?;
+        let lock_paths = PublicationTargets::capture([&lockfile])?.lock_paths();
+        let writer = lock_paths.first().unwrap();
+        let locks = lock_all_with_lockfiles([&config], lock_paths.clone())?;
+        assert_eq!(locks.len(), 2);
+        assert!(
+            crate::lock_file::LockFile::new(writer)
+                .try_lock()?
+                .is_none()
+        );
+        drop(locks);
+        assert!(
+            crate::lock_file::LockFile::new(writer)
+                .try_lock()?
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_all_for_edit_takes_one_lock_for_links_to_one_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let alias = dir.path().join("config.local.toml");
+        file::write(&path, "")?;
+        std::os::unix::fs::symlink(&path, &alias)?;
+
+        assert_eq!(lock_all_for_edit([&path, &alias, &path])?.len(), 1);
+        let held = lock_for_edit(&alias)?;
+        let target = edit_lock_target(&path)?;
+        assert!(
+            crate::lock_file::LockFile::new(&target)
+                .try_lock()?
+                .is_none()
+        );
+        drop(held);
+        assert!(
+            crate::lock_file::LockFile::new(&target)
+                .try_lock()?
+                .is_some()
+        );
         Ok(())
     }
 

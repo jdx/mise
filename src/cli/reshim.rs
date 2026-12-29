@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::config::Config;
 use crate::shims;
@@ -50,6 +50,9 @@ impl Reshim {
         } else {
             shims::ShimScope::User
         };
-        shims::reshim_for(&config, &ts, self.force, scope).await
+        for problem in shims::reshim_reporting(&config, &ts, self.force, scope).await? {
+            warn!("{problem}");
+        }
+        Ok(())
     }
 }

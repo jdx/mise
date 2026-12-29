@@ -1,7 +1,7 @@
 use dashmap::DashMap;
-use eyre::{Context, Result, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use jdx_err::{Context, Result, bail, err};
 use path_absolutize::Absolutize;
 pub use settings::{CompilePurpose, Settings, SettingsExt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -24,7 +24,7 @@ use crate::file::display_path;
 use crate::remote_source::RemoteSource;
 use crate::shorthands::{Shorthands, get_shorthands};
 use crate::task::Task;
-use crate::tera::{BASE_CONTEXT, take_tera_accessed_files};
+use crate::tera::{BASE_CONTEXT, tera_accessed_files};
 use crate::toolset::{
     ResolveOptions, ResolvedToolOptions, ToolOptions, ToolRequest, ToolRequestSet,
     ToolRequestSetBuilder, ToolSource, ToolVersionOptions, Toolset, install_state,
@@ -48,7 +48,7 @@ mod monorepo;
 pub mod project;
 pub(crate) mod provenance;
 mod rebuild;
-mod remote_include;
+pub(crate) mod remote_include;
 pub use remote_include::apply as apply_includes;
 pub(crate) use remote_include::{
     is_readable_now as include_is_readable_now, skipped_files as skipped_include_files,
@@ -81,6 +81,7 @@ pub(crate) use discovery::{
 };
 use env_resolution::load_vars;
 pub(crate) use env_resolution::resolve_vars_from_config_files;
+pub(crate) use filenames::enabled_version_filenames;
 pub use filenames::{
     ALL_CONFIG_FILES, DEFAULT_CONFIG_FILENAMES, IGNORED_CONFIG_FILES, config_paths_in_load_order,
     has_own_config_filename, trust_config_filenames,
@@ -92,7 +93,7 @@ use global_config::{
 };
 pub(crate) use global_config::{
     config_files_with_incoming, discovered_global_config, discovered_global_spelling,
-    global_config_files, override_config_files, system_config_files,
+    global_config_files, global_config_files_for_task, override_config_files, system_config_files,
 };
 pub use global_config::{
     is_global_config, is_global_config_by_name, is_global_config_for_any_env,
@@ -177,8 +178,9 @@ use crate::hook_env::WatchFilePattern;
 use crate::hooks::Hook;
 use crate::plugins::PluginType;
 use crate::watch_files::WatchFile;
-use crate::wildcard::Wildcard;
+use crate::wildcard::wildcard_match;
 pub use command_wrapper::{CommandWrapper, CommandWrapperOptions};
+use mise_util::env::env_key_eq;
 
 pub(crate) type AliasMap = IndexMap<String, Alias>;
 pub type ConfigMap = IndexMap<PathBuf, Arc<dyn ConfigFile>>;
@@ -529,6 +531,42 @@ impl Config {
         Ok(config)
     }
 
+    /// This config with its `[env]` resolved again, for a task that starts after something
+    /// that may have changed what the values read.
+    pub(crate) async fn with_env_resolved_again(&self) -> Result<Arc<Self>> {
+        let config = self.without_env();
+        let env = config.load_env(false).await?;
+        Ok(config.set_uncached_env(env))
+    }
+
+    /// This config with the `[env]` it has, for a caller that must not read the env cache.
+    pub(crate) fn with_env_uncached(&self, env: &EnvResults) -> Arc<Self> {
+        self.without_env().set_uncached_env(env.clone())
+    }
+
+    fn without_env(&self) -> Arc<Self> {
+        let config = self.with_config_files(self.config_files.clone());
+        // Only the env is new: the daemons keep the ports they have, and the tools are the ones
+        // this run already resolved.
+        if let Some(daemons) = self.daemons.get() {
+            let _ = config.daemons.set(daemons.clone());
+        }
+        if let Some(vars) = self.vars_results.get() {
+            let _ = config.vars_results.set(vars.clone());
+        }
+        if let Some(requests) = self.tool_request_set.get() {
+            let _ = config.tool_request_set.set(requests.clone());
+        }
+        config
+    }
+
+    /// Neither from the env cache nor into it: its key does not say what a command reads.
+    fn set_uncached_env(self: Arc<Self>, mut env: EnvResults) -> Arc<Self> {
+        env.has_uncacheable = true;
+        let _ = self.env.set(env);
+        self
+    }
+
     #[async_backtrace::framed]
     pub async fn load() -> Result<Arc<Self>> {
         backend::load_tools().await?;
@@ -619,10 +657,9 @@ impl Config {
 
         config.vars = vars;
         config.aliases = load_aliases(&config.config_files)?;
-        // Clear any previously tracked files before loading shell aliases
-        let _ = take_tera_accessed_files();
         config.shell_aliases = load_shell_aliases(&config.config_files)?;
-        config.tera_files = take_tera_accessed_files();
+        // With those that `[vars]` read. `EnvResults::watch_files` has those of `[env]`.
+        config.tera_files = tera_accessed_files();
         config.project_root = get_project_root(&config.config_files);
         config.repo_urls = load_plugins(&config.config_files)?;
         measure!("config::load validate", {
@@ -633,7 +670,7 @@ impl Config {
         config.all_aliases = measure!("config::load all_aliases", { config.load_all_aliases() });
 
         measure!("config::load redactions", {
-            config.add_redactions_excluding(
+            config.add_var_redactions_excluding(
                 config
                     .redaction_keys()
                     .into_iter()
@@ -790,7 +827,7 @@ impl Config {
         own.tera_ctx.insert("vars", &vars);
         own.vars = vars;
         // As when a config loads: what is redacted here stays out of output.
-        self.add_redactions_excluding(
+        self.add_var_redactions_excluding(
             self.redaction_keys().into_iter().chain(redactions),
             &self.vars.clone().into_iter().collect(),
             &redaction_exclusions,
@@ -855,7 +892,7 @@ impl Config {
         let _ = self.daemons.set(set);
     }
 
-    pub async fn get_tool_request_set(self: &Arc<Self>) -> eyre::Result<&ToolRequestSet> {
+    pub async fn get_tool_request_set(self: &Arc<Self>) -> jdx_err::Result<&ToolRequestSet> {
         self.tool_request_set
             .get_or_try_init(async || ToolRequestSetBuilder::new().build(self).await)
             .await
@@ -1346,16 +1383,16 @@ impl Config {
                 Ok(MiseToml::init(&settings_path))
             }
             true => MiseToml::from_file(&settings_path)
-                .wrap_err_with(|| eyre!("Error parsing {}", display_path(&settings_path))),
+                .wrap_err_with(|| err!("Error parsing {}", display_path(&settings_path))),
         }
     }
 
-    fn validate(&self) -> eyre::Result<()> {
+    fn validate(&self) -> jdx_err::Result<()> {
         self.validate_versions()?;
         Ok(())
     }
 
-    fn validate_versions(&self) -> eyre::Result<()> {
+    fn validate_versions(&self) -> jdx_err::Result<()> {
         for cf in self.config_files.values() {
             if let Some(spec) = cf.min_version() {
                 Self::enforce_min_version_spec(spec)?;
@@ -1364,7 +1401,7 @@ impl Config {
         Ok(())
     }
 
-    pub(crate) fn enforce_min_version_spec(spec: &MinVersionSpec) -> eyre::Result<()> {
+    pub(crate) fn enforce_min_version_spec(spec: &MinVersionSpec) -> jdx_err::Result<()> {
         let cur = &*version::V;
         if let Some(required) = spec.hard_violation(cur) {
             let min = style::eyellow(required);
@@ -1512,6 +1549,27 @@ impl Config {
         env: &EnvMap,
         exclusions: &BTreeSet<String>,
     ) {
+        self.add_matching_redactions(redactions, env, exclusions, env_name_matches, env_key_eq);
+    }
+
+    /// [`Self::add_redactions_excluding`] for `[vars]`, whose names are exact on every platform.
+    pub(crate) fn add_var_redactions_excluding(
+        &self,
+        redactions: impl IntoIterator<Item = String>,
+        vars: &EnvMap,
+        exclusions: &BTreeSet<String>,
+    ) {
+        self.add_matching_redactions(redactions, vars, exclusions, wildcard_match, |a, b| a == b);
+    }
+
+    fn add_matching_redactions(
+        &self,
+        redactions: impl IntoIterator<Item = String>,
+        env: &EnvMap,
+        exclusions: &BTreeSet<String>,
+        matches: fn(&str, &str) -> bool,
+        same_name: fn(&str, &str) -> bool,
+    ) {
         let mut r = _REDACTOR.lock().unwrap();
         // Redactions are intentionally append-only. An exclusion prevents this key from
         // contributing its value, but removing an already registered value could expose a
@@ -1519,9 +1577,10 @@ impl Config {
         let new_redactions: Vec<String> = redactions
             .into_iter()
             .flat_map(|pattern| {
-                let matcher = Wildcard::new(vec![pattern]);
                 env.iter()
-                    .filter(|(k, _)| !exclusions.contains(*k) && matcher.match_any(k))
+                    .filter(|(k, _)| {
+                        !exclusions.iter().any(|name| same_name(name, k)) && matches(k, &pattern)
+                    })
                     .flat_map(|(_, v)| secret_patterns(v))
                     .collect::<Vec<_>>()
             })
@@ -1541,6 +1600,27 @@ impl Config {
     pub fn redact(&self, input: &str) -> String {
         _REDACTOR.lock().unwrap().redact(input)
     }
+}
+
+/// Whether the redaction `pattern` selects the environment variable `name`. Like the names
+/// themselves, a pattern ignores case on Windows.
+pub fn env_name_matches(name: &str, pattern: &str) -> bool {
+    if !cfg!(windows) || !pattern.contains(['*', '?']) {
+        return wildcard_match(name, pattern) || env_key_eq(name, pattern);
+    }
+    // Windows compares names one character at a time, so `ß` is not `SS`.
+    let fold = |text: &str| -> String {
+        text.chars()
+            .map(|c| {
+                let mut upper = c.to_uppercase();
+                match (upper.next(), upper.next()) {
+                    (Some(upper), None) => upper,
+                    _ => c,
+                }
+            })
+            .collect()
+    };
+    wildcard_match(&fold(name), &fold(pattern))
 }
 
 fn configs_at_root<'a>(dir: &Path, config_files: &'a ConfigMap) -> Vec<&'a Arc<dyn ConfigFile>> {

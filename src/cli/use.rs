@@ -4,9 +4,9 @@ use std::{
 };
 
 use console::{Term, style};
-use eyre::{Report, Result, WrapErr, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use jdx_err::{Report, Result, WrapErr, bail, err};
 use jiff::Timestamp;
 
 use crate::args::{BackendArg, ToolArg};
@@ -232,7 +232,7 @@ impl UseTool {
         for option in &self.tool_option {
             let (key, value) = option
                 .split_once('=')
-                .ok_or_else(|| eyre!("--tool-option expects KEY=VALUE: {option}"))?;
+                .ok_or_else(|| err!("--tool-option expects KEY=VALUE: {option}"))?;
             let key = key.trim();
             if key.is_empty() {
                 bail!("--tool-option requires a non-empty key");
@@ -264,7 +264,7 @@ impl UseTool {
             }
             options
                 .insert_option(key, value)
-                .map_err(|error| eyre!(error))?;
+                .map_err(|error| err!(error))?;
         }
         Ok(options)
     }
@@ -338,6 +338,12 @@ impl Use {
         // change while the tools install.
         if !self.is_dry_run() {
             config_file::symlink_check_before_write(cf.get_path())?;
+            if matches!(
+                cf.source(),
+                ToolSource::MiseToml(_) | ToolSource::ToolVersions(_)
+            ) {
+                config_file::permission_check_before_write(cf.get_path())?;
+            }
         }
         let mut target_view = None;
         let unloaded_target = self.unloaded_target(&config, &cf).await?;
@@ -900,7 +906,7 @@ impl Use {
             Ok(tool) => tool.parse(),
             Err(err) => {
                 Term::stderr().show_cursor()?;
-                Err(eyre!(err))
+                Err(err!(err))
             }
         }
     }

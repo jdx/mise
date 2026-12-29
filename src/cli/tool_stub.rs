@@ -5,8 +5,8 @@ use crate::config::Config;
 use crate::dirs;
 use crate::file;
 use crate::toolset::{InstallOptions, ToolSource};
-use color_eyre::eyre::{Result, bail};
-use eyre::ensure;
+use jdx_err::ensure;
+use jdx_err::{Result, bail};
 use sha2::{Digest, Sha256};
 
 pub(crate) use crate::tool_stub::ToolStubFile;

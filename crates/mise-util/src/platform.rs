@@ -1,5 +1,5 @@
 use crate::env;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use mise_settings::Settings;
 use std::{collections::BTreeMap, fmt, sync::LazyLock as Lazy};
 
@@ -557,13 +557,13 @@ mod tests {
         assert_eq!(platforms.len(), 7);
 
         let keys: Vec<String> = platforms.iter().map(|p| p.to_key()).collect();
-        assert!(keys.contains(&"linux-x64".to_string()));
-        assert!(keys.contains(&"linux-x64-musl".to_string()));
-        assert!(keys.contains(&"linux-arm64".to_string()));
-        assert!(keys.contains(&"linux-arm64-musl".to_string()));
-        assert!(keys.contains(&"macos-x64".to_string()));
-        assert!(keys.contains(&"macos-arm64".to_string()));
-        assert!(keys.contains(&"windows-x64".to_string()));
+        assert!(keys.iter().any(|i| i == "linux-x64"));
+        assert!(keys.iter().any(|i| i == "linux-x64-musl"));
+        assert!(keys.iter().any(|i| i == "linux-arm64"));
+        assert!(keys.iter().any(|i| i == "linux-arm64-musl"));
+        assert!(keys.iter().any(|i| i == "macos-x64"));
+        assert!(keys.iter().any(|i| i == "macos-arm64"));
+        assert!(keys.iter().any(|i| i == "windows-x64"));
     }
 
     #[cfg(all(target_os = "linux", target_env = "musl"))]

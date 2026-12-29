@@ -74,6 +74,8 @@ experimental! {
     NIX = "the nix backend", revisit "2027.12.0";
     /// Tools of the `spinel:` backend.
     SPINEL = "the spinel backend", revisit "2027.12.0";
+    /// `shim = "static"` on a tool.
+    STATIC_SHIMS = "static shims", revisit "2027.12.0";
     /// A task's `cache` and `[task_config].cache`.
     TASK_CACHE = "task artifact caching", revisit "2027.6.0";
     /// A task's `shard` and `mise run --shard`.
@@ -213,6 +215,7 @@ mod tests {
         ("oci.", "OCI"),
         ("otel.", "OpenTelemetry export"),
         ("task.cache", "TASK_CACHE"),
+        ("upgrade.pr_forge", "upgrade pull requests"),
         ("verify_installs", "install verification"),
     ];
 

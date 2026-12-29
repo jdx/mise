@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use eyre::{Result, WrapErr, bail, eyre};
+use jdx_err::{Result, WrapErr, bail, err};
 
 use super::versioned::{self, Release};
 use super::{PluginSource, PluginTable, git_plugin_drift, local_plugin_source_path, lock_plugin};
@@ -102,7 +102,7 @@ impl PluginPin {
             return Ok(self.source.clone());
         };
         with_ref(&self.source, git_ref, &locked.commit).ok_or_else(|| {
-            eyre!(
+            err!(
                 "cannot install the locked commit of plugin {}: its ref {git_ref} can't be replaced",
                 self.name,
             )

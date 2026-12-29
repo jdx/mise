@@ -8,12 +8,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use eyre::{WrapErr, bail, eyre};
+use jdx_err::{WrapErr, bail, err};
 use serde_json::Value;
 use walkdir::WalkDir;
 
 use super::prefix;
-use eyre::Result;
+use jdx_err::Result;
 
 /// a step (or part of one) this implementation does not handle
 #[derive(Debug)]
@@ -521,7 +521,7 @@ impl Context<'_> {
             .get("name")
             .and_then(Value::as_str)
             .filter(|n| !n.is_empty())
-            .ok_or_else(|| eyre!("`terminate_process` needs a `name`"))?;
+            .ok_or_else(|| err!("`terminate_process` needs a `name`"))?;
         let name = self.expand(name)?;
         let (command, args) = match step.get("match").and_then(Value::as_str) {
             None | Some("name") => ("/usr/bin/killall", vec![name]),
@@ -533,7 +533,7 @@ impl Context<'_> {
             Some(v) => v
                 .as_u64()
                 .filter(|n| *n > 0)
-                .ok_or_else(|| eyre!("`attempts` must be a positive integer"))?,
+                .ok_or_else(|| err!("`attempts` must be a positive integer"))?,
         };
         let sudo = flag(step, "sudo");
         let must_succeed = flag(step, "must_succeed");
@@ -543,7 +543,7 @@ impl Context<'_> {
             .into_iter()
             .flatten()
         {
-            let notice = notice.as_str().ok_or_else(|| eyre!("non-string notice"))?;
+            let notice = notice.as_str().ok_or_else(|| err!("non-string notice"))?;
             miseprintln!("{}", self.expand(notice)?);
         }
         let mut last_error = None;
@@ -575,7 +575,7 @@ impl Context<'_> {
             }
         }
         if must_succeed {
-            return Err(last_error.unwrap_or_else(|| eyre!("failed to terminate process")));
+            return Err(last_error.unwrap_or_else(|| err!("failed to terminate process")));
         }
         Ok(())
     }
@@ -668,7 +668,7 @@ impl Context<'_> {
         let content = step
             .get("content")
             .and_then(Value::as_str)
-            .ok_or_else(|| eyre!("missing `content`"))?;
+            .ok_or_else(|| err!("missing `content`"))?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -682,7 +682,7 @@ impl Context<'_> {
         let spec = step
             .get("permissions")
             .and_then(Value::as_str)
-            .ok_or_else(|| eyre!("missing `permissions`"))?;
+            .ok_or_else(|| err!("missing `permissions`"))?;
         let recursive = !flag(step, "non_recursive");
         for path in self.paths(step)? {
             let entries: Vec<PathBuf> = if recursive && path.is_dir() {
@@ -720,7 +720,7 @@ impl Context<'_> {
             .into_iter()
             .flatten()
         {
-            let arg = arg.as_str().ok_or_else(|| eyre!("non-string argument"))?;
+            let arg = arg.as_str().ok_or_else(|| err!("non-string argument"))?;
             cmd.arg(self.expand(arg)?);
         }
         let prefix = prefix::prefix();
@@ -740,9 +740,7 @@ impl Context<'_> {
             .env("HOMEBREW_CELLAR", prefix::cellar());
         if let Some(env) = step.get("env").and_then(Value::as_object) {
             for (key, value) in env {
-                let value = value
-                    .as_str()
-                    .ok_or_else(|| eyre!("non-string env value"))?;
+                let value = value.as_str().ok_or_else(|| err!("non-string env value"))?;
                 cmd.env(key, self.expand(value)?);
             }
         }
@@ -814,7 +812,7 @@ impl Context<'_> {
 
     /// the path object under `key`
     fn path(&self, step: &Value, key: &str) -> Result<PathBuf> {
-        self.spec(step.get(key).ok_or_else(|| eyre!("missing `{key}`"))?)
+        self.spec(step.get(key).ok_or_else(|| err!("missing `{key}`"))?)
     }
 
     /// the `paths` array, with glob patterns expanded
@@ -822,7 +820,7 @@ impl Context<'_> {
         let list = step
             .get("paths")
             .and_then(Value::as_array)
-            .ok_or_else(|| eyre!("missing `paths`"))?;
+            .ok_or_else(|| err!("missing `paths`"))?;
         let mut out = Vec::new();
         for item in list {
             let path = self.spec(item)?;
@@ -843,7 +841,7 @@ impl Context<'_> {
         let path = self.expand(
             spec.get("path")
                 .and_then(Value::as_str)
-                .ok_or_else(|| eyre!("missing `path`"))?,
+                .ok_or_else(|| err!("missing `path`"))?,
         )?;
         let path = Path::new(&path);
         if path.components().any(|c| c == Component::ParentDir) {
@@ -879,7 +877,7 @@ impl Context<'_> {
         while let Some(start) = rest.find("{{") {
             out.push_str(&rest[..start]);
             let after = &rest[start + 2..];
-            let end = after.find("}}").ok_or_else(|| eyre!("unclosed `{{{{`"))?;
+            let end = after.find("}}").ok_or_else(|| err!("unclosed `{{{{`"))?;
             out.push_str(&self.variable(after[..end].trim())?);
             rest = &after[end + 2..];
         }
@@ -903,7 +901,7 @@ impl Context<'_> {
             "version.major" | "version.major_minor" => {
                 // brew's Version#major/#major_minor split on dots and take
                 // the leading components; no ordering is implied
-                let stable = self.stable.ok_or_else(|| eyre!("formula has no version"))?;
+                let stable = self.stable.ok_or_else(|| err!("formula has no version"))?;
                 let take = if key == "version.major" { 1 } else { 2 };
                 stable.split('.').take(take).collect::<Vec<_>>().join(".")
             }
@@ -950,7 +948,7 @@ fn prefix_roots() -> Vec<PathBuf> {
 fn resolve_copy_destination(destination: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
     let follow = |link: &Path| -> Result<PathBuf> {
         let real = super::pour::resolve_symlinks(link, None).ok_or_else(|| {
-            eyre!(
+            err!(
                 "not copying to {}: {} is a symlink mise cannot follow",
                 destination.display(),
                 link.display(),
@@ -1000,7 +998,7 @@ fn copy_destination(source: &Path, target: &Path) -> Result<PathBuf> {
     if target.is_dir() {
         let name = source
             .file_name()
-            .ok_or_else(|| eyre!("source {} has no file name", source.display()))?;
+            .ok_or_else(|| err!("source {} has no file name", source.display()))?;
         Ok(target.join(name))
     } else {
         Ok(target.to_path_buf())
@@ -1017,7 +1015,7 @@ fn apply_mode(spec: &str, current: u32, is_dir: bool) -> Result<u32> {
     for clause in spec.split(',') {
         let op_at = clause
             .find(['+', '-', '='])
-            .ok_or_else(|| eyre!("unrecognized permissions `{spec}`"))?;
+            .ok_or_else(|| err!("unrecognized permissions `{spec}`"))?;
         let (who, rest) = clause.split_at(op_at);
         let op = rest.as_bytes()[0];
         let mut bits = 0;

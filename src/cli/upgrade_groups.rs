@@ -32,23 +32,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use eyre::{Result, WrapErr, bail, eyre};
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use mise_config::upgrade_prs::{Breaking, GROUP_NAME_PATTERN, UpgradePrGroup, UpgradePrsConfig};
 use serde::{Deserialize, Serialize};
 
 use super::deps::upgrade as deps_upgrade;
 use super::deps::upgrade::group::{Package, Request, Selection};
 use super::deps::upgrade::limits::Limits;
-use super::upgrade_pr::Outcome;
+use super::lock::LostPlatforms;
 use super::upgrade_pr::dashboard::{self, Status, Waiting};
+use super::upgrade_pr::{Comment, Outcome};
 use crate::args::ToolArg;
 use crate::config::config_file::config_root::spelled_project;
 use crate::config::shared_upgrade_prs::{self, SharedSource};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
+use crate::toolset::install_state::state_short;
 use crate::toolset::{ConfigScope, ToolsetBuilder};
 
 /// How old a release has to be for mise's own groups.
@@ -95,6 +97,11 @@ pub(super) struct Declared {
     /// file to write what the dashboard says about that group to.
     #[serde(default)]
     status_report: Option<PathBuf>,
+    /// Handed down by the run that started this one in a group's `dir`: the
+    /// ticked rebase boxes that it answers. This run checks later, and could
+    /// find newer ones.
+    #[serde(default)]
+    rebase_boxes: Vec<Comment>,
     /// Handed down by the run that started this one in a group's `dir`.
     #[serde(skip)]
     inherited: bool,
@@ -121,6 +128,7 @@ impl Declared {
             shared_providers: Default::default(),
             left_out: Default::default(),
             status_report: None,
+            rebase_boxes: vec![],
             inherited: false,
         })
     }
@@ -423,6 +431,7 @@ pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
             left_out: Default::default(),
             config: table,
             status_report: None,
+            rebase_boxes: vec![],
             inherited: false,
         })
     });
@@ -653,6 +662,18 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                 deps_upgrade::group::excluding_paths()
             ));
         }
+        if !group.age_exclude.is_empty()
+            && !group.providers.is_empty()
+            && !group
+                .providers
+                .keys()
+                .any(|provider| deps_upgrade::group::exempts_packages(provider))
+        {
+            errors.push(format!(
+                "[upgrade_prs.groups.{name}] age_exclude does not apply to {}, whose packages all have the group's minimum_release_age",
+                group.providers.keys().join(" and ")
+            ));
+        }
         for provider in group.providers.keys() {
             // A planner matches excluded names itself.
             let excluded: &[String] = if deps_upgrade::group::is_planner(provider) {
@@ -664,8 +685,6 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                 errors.push(format!("[upgrade_prs.groups.{name}] {err:#}"));
             }
         }
-        // A mistake in it is an error above.
-        let excluded = globs(name, "exclude_packages", &group.exclude_packages).ok();
         // Packages must also come from one of these repositories.
         let mut sources = None;
         if !group.source_urls.is_empty() {
@@ -791,7 +810,8 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                     earlier.extend(matched.iter().cloned());
                     let whole = untouched && matched.len() == names.len();
                     if !deps_upgrade::group::is_planner(provider)
-                        && let Some(excluded) = &excluded
+                        && let Ok(excluded) =
+                            Limits::new(provider, &group.exclude_packages, &IndexMap::new())
                     {
                         let own = withheld.entry(provider.as_str()).or_default();
                         if !own.is_empty() {
@@ -802,12 +822,12 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                         // nothing for, and those only other packages require.
                         let left_out = |name: &String| {
                             set.is_match(name.as_str())
-                                && excluded.is_match(name.as_str())
+                                && excluded.excludes(name)
                                 && from_source(name)
                                 && !reserved(name)
                         };
                         let own_before = own.len();
-                        own.extend(matched.extract_if(.., |name| excluded.is_match(name.as_str())));
+                        own.extend(matched.extract_if(.., |name| excluded.excludes(name)));
                         let all = universe.providers.get(provider).and_then(Option::as_ref);
                         for name in all.into_iter().flatten() {
                             if left_out(name) && earlier.insert(name.clone()) {
@@ -1145,10 +1165,15 @@ fn excluded_actions(groups: &[(&str, &UpgradePrGroup)]) -> Vec<String> {
 /// can be a request made since.
 pub(super) async fn run(
     args: Args,
-    declared: Declared,
-    request: Option<super::upgrade_pr::RebaseRequest>,
+    mut declared: Declared,
+    mut request: Option<super::upgrade_pr::RebaseRequest>,
 ) -> Result<()> {
     Settings::get().ensure_experimental(mise_config::experimental::UPGRADE_PRS.what)?;
+    if args.rebase_report.is_some()
+        && let Some(request) = &mut request
+    {
+        request.answer(std::mem::take(&mut declared.rebase_boxes));
+    }
     // Set once the request is finished: by this run, or by one in a group's dir
     // that reports it published it, even if it failed afterwards. Otherwise
     // unticking is up to this run.
@@ -1164,7 +1189,8 @@ pub(super) async fn run(
 
 /// The keys that narrow what a group takes of its providers, each an error in a
 /// group that takes nothing it applies to.
-const FILTERS: [&str; 4] = [
+const FILTERS: [&str; 5] = [
+    "age_exclude",
     "allowed_versions",
     "exclude_packages",
     "exclude_paths",
@@ -1180,8 +1206,10 @@ fn clear_unused(group: &mut UpgradePrGroup, filters: &[String]) {
     let any = takes(|_| true);
     let paths = takes(deps_upgrade::group::excludes_paths);
     let cargo = takes(|provider| provider == "cargo");
+    let exempts = takes(deps_upgrade::group::exempts_packages);
     for key in filters {
         match key.as_str() {
+            "age_exclude" if !exempts => group.age_exclude.clear(),
             "allowed_versions" if !any => group.allowed_versions.clear(),
             "exclude_packages" if !any => group.exclude_packages.clear(),
             "exclude_paths" if !paths => group.exclude_paths.clear(),
@@ -1249,6 +1277,7 @@ async fn run_groups(
         shared_providers,
         left_out,
         status_report,
+        rebase_boxes: _,
         inherited,
     } = declared
         // A rebase goes by the branch, so it can be for any group.
@@ -1444,7 +1473,7 @@ async fn run_groups(
         let result = if dir == cwd {
             let claims = &claims[name.as_str()];
             match &claims.error {
-                Some(err) => Err(eyre!("{err}")),
+                Some(err) => Err(err!("{err}")),
                 None => {
                     if ctx.watch {
                         dashboard::collect_held();
@@ -1457,7 +1486,7 @@ async fn run_groups(
             }
         } else if inherited {
             // The parent started this run in the group's directory.
-            Err(eyre!(
+            Err(err!(
                 "this run was started for {} in {}, which is not {}",
                 name,
                 cwd.display(),
@@ -1478,6 +1507,7 @@ async fn run_groups(
                     shared_providers: shared_providers.clone(),
                     left_out: left_out.clone(),
                     status_report: None,
+                    rebase_boxes: request.map_or_else(Vec::new, |request| request.boxes().to_vec()),
                     inherited: true,
                 },
                 name,
@@ -1627,7 +1657,7 @@ fn owning_group(config: &UpgradePrsConfig, branch: &str) -> Result<String> {
         .find(|name| is_branch_of(config, name, branch))
         .cloned()
         .ok_or_else(|| {
-            eyre!(
+            err!(
                 "{branch} is the branch of no [upgrade_prs] group; the groups are {}",
                 config.groups.keys().join(", ")
             )
@@ -2030,6 +2060,9 @@ async fn plan_group(
         (false, _) => Some(format!("Upgrade {name} tools and dependencies")),
     };
     for job in splits.values_mut() {
+        // Next to the others, a package can have a breaking update that it does
+        // not have on its own.
+        job.breaking = job.packages.is_empty() || job.packages.iter().any(|p| p.breaking);
         job.title = match single_package(&job.packages) {
             Some(package) => Some(package_title(package)),
             None => Some(format!("Update {} breaking dependencies", name)),
@@ -2040,12 +2073,14 @@ async fn plan_group(
 
 /// What `req` would update to without its release age, next to `planned`, which
 /// it does update. A lockfile that a provider refreshes as a whole does not
-/// say what it moves, so nothing is listed for it.
+/// say what it moves, so nothing is listed for it. Nor for one that could run code
+/// from a release that is still too young.
 async fn waiting(mut req: Request, planned: &[Package]) -> Option<Vec<Waiting>> {
     if req
         .minimum_release_age
         .as_deref()
         .is_none_or(|age| age == "0s")
+        || deps_upgrade::builds_releases(&req.provider)
     {
         return Some(vec![]);
     }
@@ -2074,6 +2109,7 @@ async fn waiting(mut req: Request, planned: &[Package]) -> Option<Vec<Waiting>> 
                 name: package.name,
                 version: to,
                 provider: Some(req.provider.clone()),
+                platforms: BTreeSet::new(),
             })
         })
         .collect();
@@ -2104,7 +2140,7 @@ fn package_title(package: &Package) -> String {
     match (&package.to, package.provider.as_str()) {
         // A requirement reads well in a title; what another provider moves to
         // may be a digest.
-        (Some(to), "cargo" | "npm") => format!("Update {} to {to}", package.name),
+        (Some(to), "cargo" | "npm" | "go") => format!("Update {} to {to}", package.name),
         _ => format!("Update {}", package.name),
     }
 }
@@ -2134,7 +2170,7 @@ impl Subject {
         // No mise functions: the template only words the subject.
         let rendered = tera::Tera::default()
             .render_str(&self.template, &context, false)
-            .map_err(|err| eyre!("{err}"))
+            .map_err(|err| err!("{err}"))
             .wrap_err_with(|| {
                 format!(
                     "[upgrade_prs] commit_message of group {}: {:?}",
@@ -2164,10 +2200,52 @@ async fn publish(
     carries: Vec<String>,
 ) -> Result<Outcome> {
     let result = publish_job(ctx, name, group, job, unplanned, retire, carries).await;
-    // The publisher read the upgraded config before it put the files back;
-    // the next pull request starts from them as they are.
-    let reset = Config::reset().await.map(drop);
+    let reset = forget_upgrade().await;
     result.and_then(|outcome| reset.map(|()| outcome))
+}
+
+/// The publisher read the upgraded config before it put the files back; the
+/// next pull request starts from them as they are.
+async fn forget_upgrade() -> Result<()> {
+    crate::lockfile::forget_config_changes();
+    Config::reset().await.map(drop)
+}
+
+/// The tools among `tools`, by the names the config gives them, whose updates
+/// `err` says would drop a locked platform.
+fn losing_platforms(err: &jdx_err::Report, tools: &[String]) -> Result<Vec<HeldTool>> {
+    let Some(LostPlatforms(lost)) = err.downcast_ref() else {
+        return Ok(vec![]);
+    };
+    let mut held = vec![];
+    for name in tools {
+        let tool = name.parse::<ToolArg>()?;
+        let short = state_short(&tool.ba.short);
+        let mut releases: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for lost in lost.iter().filter(|lost| lost.short == short) {
+            let platforms = releases.entry(&lost.version).or_default();
+            platforms.insert(lost.platform.clone());
+        }
+        held.extend(releases.into_iter().map(|(version, platforms)| HeldTool {
+            name: name.clone(),
+            short: short.to_string(),
+            version: version.to_string(),
+            platforms,
+        }));
+    }
+    Ok(held)
+}
+
+/// A tool a group leaves at its locked version, because the version it would
+/// move to has no build for a platform the lockfile has.
+#[derive(Debug, PartialEq, Eq)]
+struct HeldTool {
+    /// Its name in the config.
+    name: String,
+    /// Its name in the lockfile, which is the one shown.
+    short: String,
+    version: String,
+    platforms: BTreeSet<String>,
 }
 
 async fn publish_job(
@@ -2184,7 +2262,8 @@ async fn publish_job(
     let rebase = ctx
         .rebase
         .filter(|rebase| rebase.branch == job.branch)
-        .map(|rebase| rebase.number);
+        .map(|rebase| rebase.asked());
+    let rebases = rebase.is_some();
     // A breaking update split off has a branch of its own.
     let automerge = if job.branch == group_branch(ctx.config, name) {
         ctx.config.automerge(group)
@@ -2219,22 +2298,16 @@ async fn publish_job(
         only,
         fixup_authors: ctx.config.fixup_authors.clone(),
         // Only the requested pull request answers the request.
-        published: match rebase {
-            Some(_) => ctx.rebased.clone(),
-            None => Default::default(),
+        published: match rebases {
+            true => ctx.rebased.clone(),
+            false => Default::default(),
         },
         automerge,
         release_notes: Some(ctx.config.release_notes()),
     };
     if !tools {
-        return super::upgrade_pr::run(opts, async { Ok(()) }).await;
+        return super::upgrade_pr::run(&opts, async { Ok(()) }).await;
     }
-    let exclude = ctx
-        .all_tools
-        .iter()
-        .filter(|tool| !job.tools.contains(tool))
-        .map(|tool| tool.parse::<ToolArg>())
-        .collect::<Result<Vec<_>>>()?;
     // The group's release age is the project's word, which safe mode does not
     // let shorten the operator's.
     let minimum_release_age = group
@@ -2255,25 +2328,57 @@ async fn publish_job(
         .iter()
         .map(|tool| tool.parse::<ToolArg>())
         .collect::<Result<Vec<_>>>()?;
-    let upgrade = super::upgrade::Upgrade::for_group(super::upgrade::GroupUpgrade {
-        exclude,
-        bump: group.bump || group.pin,
-        pin: group.pin,
-        requirement_only,
-        skills: job.skills,
-        skill_names: ctx.skill_names.clone(),
-        jobs: ctx.args.jobs,
-        raw: ctx.args.raw,
-    });
-    // The group's age applies below a tool's own minimum_release_age, not as
-    // --minimum-release-age does, which would override it. It is set only
-    // while the group's tools upgrade, not while the publisher reads the
-    // versions before and after, which may include tools of other groups.
-    let tools = async move {
-        let _age = minimum_release_age.map(GroupReleaseAge::set);
-        upgrade.run_tools().await
-    };
-    super::upgrade_pr::run(opts, Box::pin(tools)).await
+    let mut take = job.tools;
+    loop {
+        let exclude = ctx
+            .all_tools
+            .iter()
+            .filter(|tool| !take.contains(tool))
+            .map(|tool| tool.parse::<ToolArg>())
+            .collect::<Result<Vec<_>>>()?;
+        let upgrade = super::upgrade::Upgrade::for_group(super::upgrade::GroupUpgrade {
+            exclude,
+            bump: group.bump || group.pin,
+            pin: group.pin,
+            requirement_only: requirement_only.clone(),
+            skills: job.skills,
+            skill_names: ctx.skill_names.clone(),
+            jobs: ctx.args.jobs,
+            raw: ctx.args.raw,
+        });
+        // The group's age applies below a tool's own minimum_release_age, not as
+        // --minimum-release-age does, which would override it. It is set only
+        // while the group's tools upgrade, not while the publisher reads the
+        // versions before and after, which may include tools of other groups.
+        let age = minimum_release_age.clone();
+        let tools = async move {
+            let _age = age.map(GroupReleaseAge::set);
+            upgrade.run_tools().await
+        };
+        let err = match super::upgrade_pr::run(&opts, Box::pin(tools)).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) => err,
+        };
+        // A release can come out before all of its builds. Its tool waits for
+        // them at the version it has, and the group updates the others.
+        let held = losing_platforms(&err, &take)?;
+        if held.is_empty() {
+            return Err(err);
+        }
+        for tool in &held {
+            warn!(
+                "upgrade group {name} leaves {} as it is: mise found no build of {} for {}, which the lockfile has",
+                tool.short,
+                tool.version,
+                tool.platforms.iter().join(", ")
+            );
+            dashboard::note_missing_builds(&tool.short, &tool.version, tool.platforms.clone());
+        }
+        // Every round leaves out at least one more tool.
+        take.retain(|tool| !held.iter().any(|held| held.name == *tool));
+        // The checkout is back as it was.
+        forget_upgrade().await?;
+    }
 }
 
 /// The release age a group gives its tools while they upgrade, put back as
@@ -2419,7 +2524,7 @@ fn run_child(
         bail!("the {name} group failed in {}", dir.display());
     }
     serde_json::from_slice(&output.stdout).map_err(|err| {
-        eyre!(
+        err!(
             "reading the {name} group's plan from {}: {err}",
             dir.display()
         )
@@ -2474,6 +2579,32 @@ fn canonical(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn releases_that_run_code_are_not_looked_at_early() {
+        for provider in ["uv"] {
+            let req = Request {
+                provider: provider.into(),
+                selection: Selection::All,
+                bump: true,
+                minimum_release_age: Some("7d".into()),
+                age_exclude: vec![],
+                exclude_paths: vec![],
+                exclude_packages: vec![],
+                allowed_versions: Default::default(),
+                keep_tags: false,
+                dry_run: true,
+                breaking: None,
+                held: vec![],
+            };
+            // There is no such project here, so looking would fail.
+            let waiting = waiting(req, &[]).await;
+            assert!(
+                waiting.is_some_and(|waiting| waiting.is_empty()),
+                "{provider}"
+            );
+        }
+    }
+
     #[test]
     fn a_commit_message_template_words_the_subject() {
         let subject = |template: &str, breaking| Subject {
@@ -2513,6 +2644,7 @@ mod tests {
         assert!(subject(breaking_only, true).render("x").is_err());
     }
 
+    use super::super::lock::LostPlatform;
     use super::*;
 
     fn group(toml: &str) -> UpgradePrGroup {
@@ -2742,6 +2874,14 @@ mod tests {
         let claims = claim(&[("git", &first), ("rest", &rest)], &universe);
         assert_eq!(claims[1].providers["cargo"], Selection::All);
         assert_eq!(claims[1].withheld["cargo"], ["from-git"]);
+        // uv.lock has the names in one way, however a group writes them.
+        let uv = Some(BTreeSet::from(["flask-login".to_string()]));
+        universe.providers.insert("uv".into(), uv);
+        let first = group("uv = [\"flask*\"]\nexclude_packages = [\"Flask_Login\"]");
+        let rest = group("uv = [\"*\"]");
+        let claims = claim(&[("flask", &first), ("rest", &rest)], &universe);
+        assert!(claims[0].providers.is_empty());
+        assert_eq!(claims[1].withheld["uv"], ["flask-login"]);
         // One that leaves out all it matches takes nothing.
         let none = group(
             r#"
@@ -2756,13 +2896,6 @@ mod tests {
     #[test]
     fn a_limit_a_provider_cannot_keep_fails_the_group() {
         for (toml, why) in [
-            (
-                r#"
-                uv = ["*"]
-                exclude_packages = ["requests"]
-                "#,
-                "cannot leave packages out",
-            ),
             (
                 r#"
                 npm = ["*"]
@@ -2785,11 +2918,26 @@ mod tests {
                 "#,
                 "this group takes none",
             ),
+            (
+                r#"
+                uv = ["*"]
+                age_exclude = ["django"]
+                "#,
+                "age_exclude does not apply to uv",
+            ),
         ] {
             let claims = claim(&[("limited", &group(toml))], &universe());
             let err = claims[0].error.as_deref().unwrap_or_default();
             assert!(err.contains(why), "{err}");
         }
+        // It is for the other provider here.
+        let mut both = group("npm = ['*']\nuv = ['*']\nage_exclude = ['react']");
+        let error = claim(&[("both", &both)], &universe())[0].error.clone();
+        assert!(!error.unwrap_or_default().contains("age_exclude"));
+        // A shared group can lose that one.
+        both.providers.shift_remove("npm");
+        clear_unused(&mut both, &["age_exclude".to_string()]);
+        assert!(both.age_exclude.is_empty());
         // Names of actions and images are not globs.
         let docker = group(
             r#"
@@ -2802,6 +2950,36 @@ mod tests {
                 .error
                 .is_none()
         );
+    }
+
+    #[test]
+    fn only_a_lost_platform_of_the_groups_own_tools_holds_them_back() {
+        let lost = |short: &str, platform: &str| LostPlatform {
+            short: short.into(),
+            version: "2.0".into(),
+            platform: platform.into(),
+            locked: vec!["1.0".into()],
+            no_build: true,
+        };
+        let err: jdx_err::Report = LostPlatforms(vec![
+            lost("lychee", "macos-arm64"),
+            lost("lychee", "linux-arm64"),
+            lost("other", "macos-arm64"),
+        ])
+        .into();
+        let err = err.wrap_err("while locking");
+        let tools = ["jq".to_string(), "lychee".to_string()];
+        assert_eq!(
+            losing_platforms(&err, &tools).unwrap(),
+            [HeldTool {
+                name: "lychee".into(),
+                short: "lychee".into(),
+                version: "2.0".into(),
+                platforms: ["linux-arm64".to_string(), "macos-arm64".to_string()].into(),
+            }]
+        );
+        assert_eq!(losing_platforms(&err, &tools[..1]).unwrap(), []);
+        assert_eq!(losing_platforms(&err!("{err}"), &tools).unwrap(), []);
     }
 
     #[test]

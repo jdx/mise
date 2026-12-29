@@ -1,7 +1,7 @@
 #[cfg(any(unix, test))]
 use std::path::Path;
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 
 /// Print the `opt` path of an installed Homebrew formula
 ///

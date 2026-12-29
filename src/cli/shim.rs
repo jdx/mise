@@ -11,8 +11,8 @@ use crate::sandbox::SandboxConfig;
 use crate::shims::*;
 use crate::toolset::{ResolveOptions, Toolset, ToolsetBuilder};
 use crate::{env, file};
-use color_eyre::eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 #[cfg(windows)]
 use path_absolutize::Absolutize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -204,6 +204,28 @@ fn invoked_shim_path() -> PathBuf {
     // `PATHEXT` extensions and finds a tool's own `npx.cmd` ahead of the `npx.exe` shim. Ask the
     // OS which file is running instead.
     std::env::current_exe().unwrap_or(argv0)
+}
+
+/// Fails when a tool that may provide `name` has no entry in the lockfile it must come from.
+///
+/// A shim runs one tool, so another tool without an entry only gets a warning: package managers
+/// that mise runs for an install start shims too.
+pub(crate) async fn require_lock_entries_for_command(
+    config: &Arc<Config>,
+    ts: &Toolset,
+    name: &str,
+) -> Result<()> {
+    if !ts.lacks_lock_entries() {
+        return Ok(());
+    }
+    let installed_with_command = ts.list_rtvs_with_bin(config, name).await?;
+    ts.require_lock_entries(config, |ba| {
+        ba.matches_bin_name(name)
+            || crate::registry::REGISTRY
+                .get(&ba.short)
+                .is_some_and(|tool| tool.provides_bin(name))
+            || installed_with_command.iter().any(|tv| tv.ba() == ba)
+    })
 }
 
 /// Whether a selected but uninstalled tool version may provide `shim_name`: it is named after the
@@ -593,7 +615,7 @@ async fn which_shim(
             ..Default::default()
         }
     } else {
-        ResolveOptions::default()
+        ResolveOptions::without_lockfile_warnings()
     };
     let task_tools = task_tool_args_from_env()?;
     let mut ts = ToolsetBuilder::new()
@@ -602,6 +624,9 @@ async fn which_shim(
         .with_deferred_lazy_resolution()
         .build(config)
         .await?;
+    if !completion_offline {
+        require_lock_entries_for_command(config, &ts, shim_name).await?;
+    }
     if let Some(wrapper) =
         command_wrapper_for(config, &mut ts, shim_name, &args[1..], !completion_offline).await?
     {

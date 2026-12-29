@@ -7,8 +7,8 @@ use super::{
 };
 use crate::config::settings::SettingsExt;
 use crate::{backend::nix_backend::gc, file, lock_file::LockFile};
-use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::nixpkgs::{self, Output};
+use jdx_err::{Result, WrapErr, ensure, err};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -63,7 +63,7 @@ pub(super) fn recover_group(
         }
         // On case-insensitive filesystems two spellings can name the same directory.
         Some((current, _)) if same_name(&current.root, root) => {
-            eyre::bail!("ambiguous Nix package root");
+            jdx_err::bail!("ambiguous Nix package root");
         }
         _ => remove_abandoned(pending, receipt)?,
     }
@@ -82,7 +82,7 @@ pub(super) fn same_name(left: &Path, right: &Path) -> bool {
 pub(super) fn journal_path(receipt: &Path, root: &Path) -> Result<PathBuf> {
     let name = root
         .file_name()
-        .ok_or_else(|| eyre!("missing Nix group name"))?;
+        .ok_or_else(|| err!("missing Nix group name"))?;
     Ok(receipt
         .with_extension(name)
         .with_added_extension("registering"))
@@ -99,7 +99,7 @@ fn journal_keys(path: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
     let keyed = path.with_extension("");
     let name = keyed
         .extension()
-        .ok_or_else(|| eyre!("missing Nix group reservation"))?;
+        .ok_or_else(|| err!("missing Nix group reservation"))?;
     let root = path.with_file_name(name);
     ensure!(
         path.parent().is_some_and(|parent| group_id(&root, parent)),
@@ -113,7 +113,7 @@ pub(super) fn pending_journal(receipt: &Path) -> Result<Option<PathBuf>> {
     let mut found = None;
     let parent = receipt
         .parent()
-        .ok_or_else(|| eyre!("missing Nix group parent"))?;
+        .ok_or_else(|| err!("missing Nix group parent"))?;
     for entry in parent.read_dir()? {
         let path = entry?.path();
         if let Some((owner, _)) = journal_keys(&path)?
@@ -132,7 +132,7 @@ pub(super) fn pending_journal(receipt: &Path) -> Result<Option<PathBuf>> {
 pub(super) fn pending_name(candidate: &Path) -> Result<bool> {
     let parent = candidate
         .parent()
-        .ok_or_else(|| eyre!("missing Nix group parent"))?;
+        .ok_or_else(|| err!("missing Nix group parent"))?;
     for entry in parent.read_dir()? {
         let path = entry?.path();
         if let Some((_, prefix)) = journal_keys(&path)?
@@ -159,13 +159,13 @@ pub(super) fn reserve_group(
         }
         fresh.close()?;
     }
-    eyre::bail!("could not reserve a distinct Nix package prefix")
+    jdx_err::bail!("could not reserve a distinct Nix package prefix")
 }
 
 fn remove_abandoned(mut pending: gc::GroupJournal, receipt: &Path) -> Result<()> {
     let parent = receipt
         .parent()
-        .ok_or_else(|| eyre!("missing Nix group parent"))?;
+        .ok_or_else(|| err!("missing Nix group parent"))?;
     let cleanup = receipt.with_extension("removing");
     // A crash between rename and the next journal sync can expose the
     // private cleanup name while the journal still says Retired.
@@ -298,9 +298,8 @@ pub(super) fn materialize<R: Read>(
             root.path().join(".mise-package"),
             receipt_path.as_os_str().as_encoded_bytes(),
         )?;
-        let jdix_lib::group::Local::Nix(reports) = installed.local else {
-            eyre::bail!("expected Nix installation reports");
-        };
+        // The only kind, as mise leaves out jdix-lib's Homebrew and Conda support.
+        let jdix_lib::group::Local::Nix(reports) = installed.local;
         let objects = reports
             .iter()
             .map(|report| {
@@ -377,10 +376,10 @@ fn infos_path(receipt: &Path) -> Result<PathBuf> {
     let name = receipt
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| eyre!("invalid Nix package receipt path"))?;
+        .ok_or_else(|| err!("invalid Nix package receipt path"))?;
     let parent = receipt
         .parent()
-        .ok_or_else(|| eyre!("invalid Nix package receipt path"))?;
+        .ok_or_else(|| err!("invalid Nix package receipt path"))?;
     Ok(parent.join(format!(
         "{}.json",
         crate::hash::hash_sha256_to_str(&format!("narinfos:{name}"))

@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, bail};
 use heck::ToKebabCase;
+use jdx_err::{Result, WrapErr, bail};
 
 use crate::cli::plugins::install::install_plugin;
 use crate::cli::system::{export, import, install, prune, status, upgrade, r#use};
@@ -443,7 +443,7 @@ pub(in crate::cli) async fn plugin_updates(
                 return Ok(None);
             }
             let tags = versioned::remote_tags(&declared.url).await?;
-            eyre::Ok(Some((installed, tags)))
+            jdx_err::Ok(Some((installed, tags)))
         };
         let (installed, tags) = match checked.await {
             Ok(Some(checked)) => checked,

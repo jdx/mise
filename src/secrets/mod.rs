@@ -138,7 +138,7 @@ pub(crate) async fn open_source(
     selected: &config::SelectedSource,
     ts: &crate::toolset::Toolset,
     config_env: Option<crate::task::task_context_builder::SourceConfigEnv>,
-) -> eyre::Result<Arc<dyn SecretSource>> {
+) -> jdx_err::Result<Arc<dyn SecretSource>> {
     Ok(Arc::new(
         fnox::FnoxSource::new(config, selected, ts, config_env).await?,
     ))
@@ -175,7 +175,7 @@ impl TerminalAccess for ExecTerminal {
 pub async fn prepare_exec_secrets(
     config: &Arc<Config>,
     req: ExecSecretsRequest<'_>,
-) -> eyre::Result<Option<SpawnSecrets>> {
+) -> jdx_err::Result<Option<SpawnSecrets>> {
     if req.keys.is_empty() && !req.all {
         return Ok(None);
     }
@@ -215,7 +215,7 @@ pub async fn prepare_exec_secrets(
 /// Used by `mise secrets ls`. Gated (safe mode, trust). Spawns
 /// `fnox ... env --json --describe` once. `probe_daemon` also asks the source about its cache,
 /// for the human header only.
-pub async fn inventory(config: &Arc<Config>, probe_daemon: bool) -> eyre::Result<Inventory> {
+pub async fn inventory(config: &Arc<Config>, probe_daemon: bool) -> jdx_err::Result<Inventory> {
     let selection = config::select_for_cwd(config)?;
     let Some(selected) = selection.source else {
         return Ok(Inventory {
@@ -518,7 +518,7 @@ mod tests {
         fn label(&self) -> String {
             "counting".into()
         }
-        async fn describe(&self) -> eyre::Result<Catalog> {
+        async fn describe(&self) -> jdx_err::Result<Catalog> {
             unreachable!()
         }
         async fn resolve(

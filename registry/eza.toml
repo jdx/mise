@@ -1,6 +1,7 @@
 backends = [
   { full = "aqua:eza-community/eza", platforms = [
     "linux",
+    "=windows-x64",
   ] },
   "vfox:jdx/vfox-eza",
   "cargo:eza",

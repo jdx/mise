@@ -2,15 +2,18 @@ use super::catalog::Pin;
 use super::roots::{self, ID_LEN, private, validate_root};
 use super::{CACHE, Output, gc};
 use crate::config::{Settings, SettingsExt};
-use eyre::{Result, ensure, eyre};
 use futures_util::TryStreamExt;
+use jdx_err::{Result, WrapErr, ensure, err};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::net::ToSocketAddrs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
@@ -54,6 +57,22 @@ pub(super) fn has_build(fetch: impl Fn(&str) -> io::Result<Reader>, store_path: 
     jdix_lib::narinfo_path(store_path)
         .and_then(|key| read_text(fetch, &key).ok())
         .is_some_and(|text| text.lines().any(|line| line == wanted))
+}
+
+/// Whether the cache surely has no build of `store_path`. An error if that is not known.
+pub(super) fn is_missing(
+    fetch: impl Fn(&str) -> io::Result<Reader>,
+    store_path: &str,
+) -> Result<bool> {
+    let key = jdix_lib::narinfo_path(store_path).ok_or_else(|| err!("invalid Nix output path"))?;
+    match read_text(&fetch, &key) {
+        Ok(_) => Ok(false),
+        Err(err) if is_miss(&key, &err) && is_cache(&fetch) => Ok(true),
+        Err(err) => {
+            Err(jdx_err::Report::new(err)
+                .wrap_err(format!("asking the Nix cache for {store_path}")))
+        }
+    }
 }
 
 pub(super) fn download(client: &reqwest::Client, origin: &str, key: &str) -> io::Result<Reader> {
@@ -103,6 +122,40 @@ pub(super) fn client_builder() -> reqwest::ClientBuilder {
 
 pub(super) fn client() -> Result<reqwest::Client> {
     Ok(mise_tls::build_client(client_builder)?)
+}
+
+/// How long [optional_transport] waits for a connection, and then for more data.
+const OPTIONAL_CONNECT: Duration = Duration::from_secs(3);
+const OPTIONAL_READ: Duration = Duration::from_secs(10);
+
+fn optional_client() -> Result<reqwest::Client> {
+    optional_client_within(OPTIONAL_CONNECT)
+}
+
+fn optional_client_within(connect: Duration) -> Result<reqwest::Client> {
+    Ok(mise_tls::build_client(|| {
+        client_builder()
+            .connect_timeout(connect.min(Settings::get().http_timeout()))
+            .read_timeout(OPTIONAL_READ)
+            .dns_resolver(Arc::new(DetachedResolver))
+    })?)
+}
+
+/// Looks up names on a thread that nothing waits for. Without a network the system can take
+/// 30 seconds for that, and mise would only exit after it, however soon the request gave up.
+struct DetachedResolver;
+
+impl Resolve for DetachedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let (found, addresses) = tokio::sync::oneshot::channel();
+        let lookup = std::thread::Builder::new().spawn(move || {
+            let _ = found.send((name.as_str(), 0).to_socket_addrs());
+        });
+        Box::pin(async move {
+            lookup?;
+            Ok(Box::new(addresses.await??) as Addrs)
+        })
+    }
 }
 
 /// Binary cache requests in flight across every install in this process.
@@ -167,13 +220,6 @@ struct NixCache {
 }
 
 impl NixCache {
-    fn new(runtime: Handle) -> Result<Self> {
-        Ok(Self {
-            client: client()?,
-            runtime,
-        })
-    }
-
     fn fetch(&self, origin: &str, key: &str) -> io::Result<Reader> {
         let permit = REQUESTS.acquire();
         // The body keeps its own handle, so only the request needs this.
@@ -191,13 +237,29 @@ pub(crate) fn transport() -> impl Fn(&str) -> io::Result<Reader> + Sync {
     transport_from(CACHE)
 }
 
+/// Like [transport], for what a command can do without: it soon gives up if there is no
+/// network.
+pub(super) fn optional_transport() -> impl Fn(&str) -> io::Result<Reader> + Sync {
+    transport_with(CACHE, optional_client)
+}
+
 fn transport_from(origin: &str) -> impl Fn(&str) -> io::Result<Reader> + Sync {
+    transport_with(origin, client)
+}
+
+fn transport_with(
+    origin: &str,
+    client: fn() -> Result<reqwest::Client>,
+) -> impl Fn(&str) -> io::Result<Reader> + Sync {
     let runtime = Handle::try_current();
     let cache = OnceLock::new();
     move |key| {
         let cache = cache.get_or_init(|| {
             let runtime = runtime.as_ref().map_err(|e| e.to_string())?;
-            NixCache::new(runtime.clone()).map_err(|e| format!("{e:#}"))
+            let runtime = runtime.clone();
+            client()
+                .map(|client| NixCache { client, runtime })
+                .map_err(|e| format!("{e:#}"))
         });
         cache
             .as_ref()
@@ -212,7 +274,7 @@ pub(super) fn install(output: &Output, slot: &Path) -> Result<()> {
 
 fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     let (root, store_guard) = roots::prepare(output)?;
-    fs::create_dir_all(slot)?;
+    in_slot(slot, || Ok(fs::create_dir_all(slot)?))?;
     let owner = tempfile::NamedTempFile::new_in(&root)?;
     fs::write(owner.path(), slot.canonicalize()?.as_os_str().as_bytes())?;
     let prefix = tempfile::Builder::new()
@@ -223,9 +285,9 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     // Make the copy discoverable before any package data is written. The
     // locked slot is still marked incomplete. A retry follows this exact
     // link even if the preferred store changed in the meantime.
-    symlink(prefix.path(), slot.join(".mise-nix"))?;
+    in_slot(slot, || Ok(symlink(prefix.path(), slot.join(".mise-nix"))?))?;
     owner.persist(prefix.path().join(".owner"))?.sync_all()?;
-    gc::sync_dir(slot)?;
+    in_slot(slot, || gc::sync_dir(slot))?;
     // Transfer cleanup to the slot before materializing read-only files.
     // TempDir cannot reliably remove those on failure.
     let prefix = prefix.keep();
@@ -233,7 +295,7 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(&payload)?;
     // Only save metadata after verification. Recheck signatures and the
     // root digest even when all the inputs came from the local cache.
-    let metadata = root.join(format!("{}.json", output.metadata_key()));
+    let metadata = metadata(&root, output);
     let mut infos = gc::load_infos(&metadata)?;
     let store = root.join("store");
     let client = Default::default();
@@ -272,19 +334,92 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     let package = report
         .objects
         .first()
-        .ok_or_else(|| eyre!("empty Nix closure"))?;
+        .ok_or_else(|| err!("empty Nix closure"))?;
     let bin = package.path.join("bin");
     ensure!(bin.is_dir(), "Nix output has no bin directory");
-    File::create_new(slot.join(".mise-nix-record"))?
-        .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
-    gc::publish(&registry, &[install], &infos, &prefix, None, || {
-        link_siblings(&package.path, slot)?;
-        symlink(bin, slot.join("bin"))?;
+    let receipt = super::catalog::receipt(&output.lock())?;
+    in_slot(slot, || {
+        File::create_new(slot.join(".mise-nix-record"))?.write_all(receipt.as_bytes())?;
         Ok(())
+    })?;
+    gc::publish(&registry, &[install], &infos, &prefix, None, || {
+        in_slot(slot, || {
+            link_siblings(&package.path, slot)?;
+            Ok(symlink(bin, slot.join("bin"))?)
+        })
     })?;
     drop(store_guard);
     roots::automatic::after_change(&root);
     Ok(())
+}
+
+/// Build the package as `mise nix build` does with `env`, which takes a signed copy if the cache has one
+/// by now, and link the slot to the result.
+pub(super) async fn install_built(
+    output: &Output,
+    slot: &Path,
+    env: std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    let tool = output
+        .tool()
+        .ok_or_else(|| err!("only a package from nixpkgs can be built"))?;
+    let record = tool.record();
+    let selected = record.selection.clone();
+    let name = format!("nix:{}@{}", selected.attr, selected.version);
+    let source = super::nixpkgs::locked_source(&selected.source_nar_hash)?;
+    let package = super::flake::Package {
+        source,
+        record: selected,
+    };
+    let built = super::flake::build_tool(package, env)
+        .await
+        .wrap_err_with(|| format!("building {name}"))?;
+    let path = built.path.as_path();
+    check_program(path, &record.main_program).wrap_err_with(|| format!("checking {name}"))?;
+    let prefix = path
+        .ancestors()
+        .nth(2)
+        .ok_or_else(|| err!("unexpected Nix build at {}", path.display()))?;
+    fs::create_dir_all(slot)?;
+    let link = slot.canonicalize()?.join(super::BUILT_LINK);
+    // Recorded first: cleanup would remove a build whose link it does not know.
+    super::flake::keep_build(path, Some(&link))?;
+    symlink(prefix, &link)?;
+    File::create_new(slot.join(".mise-nix-record"))?
+        .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
+    link_siblings(path, slot)?;
+    symlink(path.join("bin"), slot.join("bin"))?;
+    gc::sync_dir(slot)?;
+    built.finish();
+    Ok(())
+}
+
+/// Where an installed signed package has its cache metadata.
+pub(super) fn metadata(root: &Path, output: &Output) -> PathBuf {
+    root.join(format!("{}.json", output.metadata_key()))
+}
+
+/// A tool needs its main program. One that the package does not declare is a guess, and then
+/// any other program will do.
+fn check_program(package: &Path, main: &str) -> Result<()> {
+    let bin = package.join("bin");
+    let runs = |path: &Path| {
+        fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    let found = runs(&bin.join(main))
+        || bin.is_dir()
+            && bin.read_dir()?.flatten().any(|entry| {
+                !entry.file_name().as_bytes().starts_with(b".") && runs(&entry.path())
+            });
+    ensure!(found, "the package has no program to run");
+    Ok(())
+}
+
+/// Write to `slot`, which can be on another disk than the store. An error about a full disk
+/// names the slot then.
+fn in_slot(slot: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    write().map_err(|error| super::nixpkgs::explain_full_disk(error, slot))
 }
 
 /// Link what the package has beside `bin` into the slot. Programs such as
@@ -318,12 +453,17 @@ fn link_siblings(package: &Path, slot: &Path) -> Result<()> {
 /// Complete a slot from a mise that only linked `bin`. Call this under the
 /// slot and publication locks.
 pub(super) fn complete_slot(slot: &Path) -> Result<()> {
-    let prefix = fs::read_link(slot.join(".mise-nix"))?;
+    let prefix = match fs::read_link(slot.join(".mise-nix")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::read_link(slot.join(super::BUILT_LINK))?
+        }
+        other => other?,
+    };
     let bin = fs::read_link(slot.join("bin"))?;
     let package = bin
         .parent()
         .filter(|path| bin.ends_with("bin") && path.parent() == Some(&prefix.join("r")))
-        .ok_or_else(|| eyre!("unexpected Nix program folder {}", bin.display()))?;
+        .ok_or_else(|| err!("unexpected Nix program folder {}", bin.display()))?;
     link_siblings(package, slot)
 }
 
@@ -343,7 +483,7 @@ fn owned_prefix(slot: &Path) -> Result<Option<(PathBuf, File)>> {
     };
     let root = prefix
         .parent()
-        .ok_or_else(|| eyre!("missing Nix prefix parent"))?;
+        .ok_or_else(|| err!("missing Nix prefix parent"))?;
     // A detached slot can outlive the store and its entire parent chain.
     // No payload can be removed when the recorded root is absent.
     if !root.try_exists()? {
@@ -429,6 +569,44 @@ pub(super) mod tests {
     use std::os::unix::fs::OpenOptionsExt;
 
     #[test]
+    fn only_a_definite_miss_is_a_reason_to_build() {
+        const PATH: &str = "/nix/store/00000000000000000000000000000000-tool";
+        let missing = |narinfo: u16, cache: bool| {
+            let fetch = |key: &str| -> io::Result<Reader> {
+                let status = match key {
+                    "nix-cache-info" if cache => {
+                        return Ok(Box::new(&b"StoreDir: /nix/store\n"[..]));
+                    }
+                    "nix-cache-info" => 404,
+                    _ => narinfo,
+                };
+                if status == 200 {
+                    return Ok(Box::new(&b"StorePath: x"[..]));
+                }
+                let status = reqwest::StatusCode::from_u16(status).unwrap();
+                Err(io::Error::other(HttpStatus(status)))
+            };
+            is_missing(fetch, PATH).ok()
+        };
+        assert_eq!(missing(200, true), Some(false));
+        assert_eq!(missing(404, true), Some(true));
+        // Nothing is there at all, or the server refuses or is broken.
+        for (narinfo, cache) in [(404, false), (403, true), (500, true)] {
+            assert_eq!(missing(narinfo, cache), None, "{narinfo}");
+        }
+    }
+
+    #[test]
+    fn a_full_disk_of_the_slot_is_not_blamed_on_the_store() {
+        let full = || Err(io::Error::from(io::ErrorKind::StorageFull).into());
+        let error = in_slot(Path::new("/installs/jq/1"), full).unwrap_err();
+        // As the caller does for the store.
+        let error = super::super::nixpkgs::explain_full_disk(error, Path::new("/store"));
+        let message = "no space left in /installs/jq/1. Free some space and try again";
+        assert_eq!(format!("{error:#}"), message);
+    }
+
+    #[test]
     fn requests_share_one_limit_until_their_bodies_close() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static PERMITS: Permits = Permits::new(2);
@@ -482,6 +660,31 @@ pub(super) mod tests {
             });
             assert!(read("nar/missing").is_err());
         });
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn optional_downloads_give_up_soon() -> Result<()> {
+        // It never answers, so the connection is never complete.
+        let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let origin = format!("https://{}", server.local_addr()?);
+        let fetch = transport_with(&origin, || {
+            optional_client_within(Duration::from_millis(100))
+        });
+        let started = std::time::Instant::now();
+        assert!(tokio::task::block_in_place(|| fetch("nar/example").is_err()));
+        // Without retries and without the usual timeout.
+        assert!(started.elapsed() < Duration::from_secs(5));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn optional_downloads_find_their_host() -> Result<()> {
+        let mut addresses = DetachedResolver
+            .resolve("localhost".parse()?)
+            .await
+            .map_err(|err| err!(err))?;
+        assert!(addresses.all(|address| address.ip().is_loopback()));
         Ok(())
     }
 
@@ -628,14 +831,6 @@ pub(super) mod tests {
         path: &'a str,
         references: &[&str],
     ) -> Result<(jdix_lib::nix::Client, &'a str, String, Vec<u8>)> {
-        use base64::{Engine, prelude::BASE64_STANDARD};
-        use ed25519_dalek::{Signer, SigningKey};
-        use jdix_lib::nix::Client;
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let client = Client::new(&format!(
-            "test:{}",
-            BASE64_STANDARD.encode(key.verifying_key().to_bytes())
-        ))?;
         let mut nar = Vec::new();
         for token in [
             "nix-archive-1",
@@ -650,7 +845,25 @@ pub(super) mod tests {
             nar.extend_from_slice(token.as_bytes());
             nar.resize(nar.len().next_multiple_of(8), 0);
         }
-        let hash = "sha256:1wqx8a5qs99r29xk5zqwq3gbm4f9ffq1g54wj3qwjckia6036l2m";
+        let (client, info) = signed_nar(path, references, &nar)?;
+        Ok((client, path, info, nar))
+    }
+
+    /// A client and the narinfo that it accepts for `nar` at `path`.
+    pub(in super::super) fn signed_nar(
+        path: &str,
+        references: &[&str],
+        nar: &[u8],
+    ) -> Result<(jdix_lib::nix::Client, String)> {
+        use base64::{Engine, prelude::BASE64_STANDARD};
+        use ed25519_dalek::{Signer, SigningKey};
+        use jdix_lib::nix::Client;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let client = Client::new(&format!(
+            "test:{}",
+            BASE64_STANDARD.encode(key.verifying_key().to_bytes())
+        ))?;
+        let hash = nix32_hash(nar);
         let size = nar.len();
         let sig = key.sign(format!("1;{path};{hash};{size};{}", references.join(",")).as_bytes());
         let names: Vec<_> = references
@@ -663,7 +876,21 @@ pub(super) mod tests {
             names.join(" "),
             BASE64_STANDARD.encode(sig.to_bytes())
         );
-        Ok((client, path, info, nar))
+        Ok((client, info))
+    }
+
+    /// The SHA-256 of `bytes` as a narinfo spells it.
+    fn nix32_hash(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        const DIGITS: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+        let digest = Sha256::digest(bytes);
+        let digit = |n: usize| {
+            let (byte, bit) = (n * 5 / 8, n * 5 % 8);
+            let next = digest.get(byte + 1).copied().unwrap_or_default();
+            let pair = u16::from_le_bytes([digest[byte], next]);
+            char::from(DIGITS[usize::from(pair >> bit & 31)])
+        };
+        format!("sha256:{}", (0..52).rev().map(digit).collect::<String>())
     }
 
     #[test]

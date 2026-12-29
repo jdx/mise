@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -6,12 +6,14 @@ use std::{
 
 use crate::args::ToolArg;
 use crate::config::Config;
+use crate::config::env_name_matches;
 use crate::env_diff::EnvMap;
 use crate::github::oauth::{EXPORT_MARKER_ENV, is_export_marker};
+use crate::hook_env::replay;
 use crate::shell::{ShellType, get_shell};
-use crate::toolset::{InstallOptions, Toolset, ToolsetBuilder};
-use crate::wildcard::wildcard_match;
+use crate::toolset::{InstallOptions, ResolveOptions, Toolset, ToolsetBuilder};
 use indexmap::IndexSet;
+use mise_util::env::env_key_eq;
 
 /// Print the environment for the current configuration
 ///
@@ -91,7 +93,7 @@ pub(crate) struct Env {
 impl Env {
     pub(crate) async fn run(self) -> Result<()> {
         if self.require_trust {
-            eyre::ensure!(
+            jdx_err::ensure!(
                 crate::config::config_file::requires_agent_trust(),
                 "failed to enable explicit trust"
             );
@@ -100,10 +102,14 @@ impl Env {
         let mut config = Config::get().await?;
         let mut ts = ToolsetBuilder::new()
             .with_args(&self.tool)
+            .with_resolve_options(ResolveOptions::without_lockfile_warnings())
             .with_deferred_lazy_resolution()
             .with_enclosing_task_tools()
             .build(&config)
             .await?;
+        // The output of `mise env` is evaluated by a shell, a script or an editor that then
+        // runs commands, so a tool left out here has the same effect as in `mise x`.
+        ts.require_lock_entries(&config, |_| true)?;
         let (_, missing) = ts
             .install_missing_versions(&mut config, &InstallOptions::default())
             .await?;
@@ -111,6 +117,7 @@ impl Env {
         // declarations, so evaluating it must leave working bootstrap shims
         // behind: an eval'd shell has no command-not-found handler to fall
         // back on (discussion #12678).
+        crate::shims::ensure_static_shims(&config).await;
         if ts.has_lazy_declarations()
             && let Err(err) = crate::shims::ensure_lazy_shims(&missing).await
         {
@@ -118,7 +125,7 @@ impl Env {
         }
         ts.notify_missing_versions(missing);
 
-        eyre::ensure!(
+        jdx_err::ensure!(
             !self.flake.hook,
             "--hook needs a command: use mise x --flake --hook -- COMMAND"
         );
@@ -165,7 +172,7 @@ impl Env {
                 // A tools-aware assignment overrides a config-level exclusion, as a task
                 // assignment does in the task context builder.
                 for key in tools_env_results.env.keys() {
-                    exclusions.remove(key);
+                    crate::config::env_directive::remove_name(&mut exclusions, key);
                 }
                 exclusions.extend(tools_env_results.redaction_exclusions.iter().cloned());
             }
@@ -202,13 +209,16 @@ impl Env {
         ts: Toolset,
         redacted_keys: &Option<RedactedKeys>,
     ) -> Result<()> {
-        let mut env = ts.env_with_path(config).await?;
+        let mut split = ts.child_env_split(config).await?;
 
         if let Some(keys) = redacted_keys {
-            keys.retain(&mut env);
+            keys.retain(&mut split.env);
         }
 
-        miseprintln!("{}", serde_json::to_string_pretty(&env)?);
+        miseprintln!("{}", serde_json::to_string_pretty(&split.env)?);
+        if replay::is_agent_env(&crate::env::ARGS.read().unwrap()) {
+            replay::save_env(config, &split).await;
+        }
         Ok(())
     }
 
@@ -356,7 +366,7 @@ impl Env {
             .iter()
             .map(|(k, v)| {
                 mise_dotenv::render_var_for_substitution(k, v)
-                    .map_err(|e| eyre::eyre!("cannot write {k} as dotenv: {e}"))
+                    .map_err(|e| jdx_err::err!("cannot write {k} as dotenv: {e}"))
             })
             .collect::<Result<Vec<_>>>()?;
         for line in lines {
@@ -395,11 +405,11 @@ struct RedactedKeys {
 
 impl RedactedKeys {
     fn matches(&self, key: &str) -> bool {
-        !self.exclusions.contains(key)
+        !self.exclusions.iter().any(|name| env_key_eq(name, key))
             && self
                 .patterns
                 .iter()
-                .any(|pattern| wildcard_match(key, pattern))
+                .any(|pattern| env_name_matches(key, pattern))
     }
 
     /// Reduces `env` to the selected variables. A GitHub OAuth token mise exported keeps the

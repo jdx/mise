@@ -5,14 +5,15 @@
 //! `pipx:`, `cargo:`, ...) is looked up by its package name; a tool released
 //! from a git repository (`github:`, `aqua:`, node, python, ...) by the
 //! repository and the version, which OSV matches against its release tags. OSV
-//! decides whether a version is affected,
-//! so mise never has to order versions itself.
+//! decides whether a version is affected, so mise orders versions itself only to
+//! find the release that fixes one, and for GitHub Actions, whose versions OSV
+//! does not match.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, ensure};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, ensure};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -24,14 +25,19 @@ use crate::config::{Config, Settings};
 use crate::install_layout::catalog;
 use crate::toolset::{ToolSource, ToolVersion};
 
+mod release;
 pub mod sarif;
 
+pub use release::Release;
+
 const OSV_API: &str = "https://api.osv.dev/v1";
+/// Where OSV publishes every advisory of an ecosystem in one archive.
+const OSV_EXPORT: &str = "https://osv-vulnerabilities.storage.googleapis.com";
 /// The most queries `/v1/querybatch` takes in one request.
 const OSV_BATCH_LIMIT: usize = 1000;
 
 /// A package as OSV names it: an ecosystem and a name within it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct OsvPackage {
     pub ecosystem: String,
     pub name: String,
@@ -700,12 +706,72 @@ impl Advisory {
     /// The release that ends the range of affected versions `version` of
     /// `package` is in. None when it is in none, or when the advisory names no
     /// fix for that range.
-    pub fn fix_after(
-        &self,
-        package: &OsvPackage,
-        version: &semver::Version,
-    ) -> Option<semver::Version> {
+    pub fn fix_after(&self, package: &OsvPackage, version: &Release) -> Option<Release> {
         self.vuln.fix_after(package, version)
+    }
+
+    /// Whether it affects `version` of `package`, going by what the advisory
+    /// itself says. OSV answers that for most ecosystems, but not for GitHub
+    /// Actions.
+    pub fn affects(&self, package: &OsvPackage, version: &Release) -> bool {
+        self.vuln.affects(package, version)
+    }
+
+    /// Whether it affects every version of `package` from `first` to `last`.
+    pub fn affects_all(&self, package: &OsvPackage, first: &Release, last: &Release) -> bool {
+        self.covers(package, Some(first), last)
+    }
+
+    /// Whether it affects every version of `package` up to `last`, so that no older
+    /// one is better.
+    pub fn affects_all_until(&self, package: &OsvPackage, last: &Release) -> bool {
+        self.covers(package, None, last)
+    }
+
+    /// Whether it affects every version from `first`, or the very first one there
+    /// is, to `last`. Not when a range has a version that cannot be ordered, which
+    /// may leave some out.
+    fn covers(&self, package: &OsvPackage, first: Option<&Release>, last: &Release) -> bool {
+        let is_affected = |version: &Release| {
+            let mut ranges = self.vuln.ranges(package);
+            ranges.any(|r| r.standing(&package.ecosystem, version) != Standing::Unaffected)
+        };
+        let events = || self.vuln.ranges(package).flat_map(|r| &r.events);
+        let is_known = |event: &OsvEvent| {
+            let versions = [&event.introduced, &event.fixed, &event.last_affected];
+            let mut versions = versions.into_iter().flatten();
+            versions.all(|at| Release::parse(&package.ecosystem, at).is_some())
+        };
+        let has_start = match first {
+            Some(first) => is_affected(first),
+            None => events().any(|e| matches!(e.introduced.as_deref(), Some("0" | "0.0.0"))),
+        };
+        // Being affected can only end where a range does.
+        let is_inside = |end: &Release| first.is_none_or(|first| end >= first) && end <= last;
+        let goes_on = |event: &OsvEvent| {
+            let parse = |at: &Option<String>| Release::parse(&package.ecosystem, at.as_ref()?);
+            let fixed = parse(&event.fixed);
+            let last_affected = parse(&event.last_affected);
+            fixed.is_none_or(|end| !is_inside(&end) || is_affected(&end))
+                && last_affected.is_none_or(|end| match end.next_patch() {
+                    Some(next) => !is_inside(&next) || is_affected(&next),
+                    // Nothing says which version is next.
+                    None => !is_inside(&end) || end == *last,
+                })
+        };
+        events().all(is_known) && has_start && is_affected(last) && events().all(goes_on)
+    }
+
+    /// Whether it affects any version of `package` from `first` to `last`.
+    pub fn affects_any(&self, package: &OsvPackage, first: &Release, last: &Release) -> bool {
+        let affected = || self.vuln.affected(package);
+        let events = self.vuln.ranges(package).flat_map(|r| &r.events);
+        let starts = events.filter_map(|event| event.introduced.as_ref());
+        let mut versions = starts
+            .chain(affected().flat_map(|a| &a.versions))
+            .filter_map(|version| Release::parse(&package.ecosystem, version));
+        self.affects(package, first)
+            || versions.any(|v| *first <= v && v <= *last && self.affects(package, &v))
     }
 
     /// Whether `other` is about the same vulnerability, under any id.
@@ -769,8 +835,41 @@ pub async fn advisories(ids: Vec<String>) -> Result<Vec<Advisory>> {
     .await
 }
 
+/// Every advisory OSV has for `ecosystem`. That names no package to OSV, so it
+/// also works for ones that may be private. Only for a small ecosystem.
+pub async fn ecosystem_advisories(ecosystem: &str) -> Result<Vec<Advisory>> {
+    let mut url = Url::parse(OSV_EXPORT)?;
+    url.path_segments_mut()
+        .expect("an https URL has a path")
+        .extend([ecosystem, "all.zip"]);
+    let read = async {
+        let bytes = crate::http::HTTP.get_bytes(url).await?;
+        read_export(bytes.as_ref())
+    };
+    read.await
+        .wrap_err_with(|| format!("reading the {ecosystem} advisories of OSV.dev"))
+}
+
+/// The advisories in an archive of an ecosystem, without the withdrawn ones,
+/// which OSV's API leaves out itself.
+fn read_export(bytes: &[u8]) -> Result<Vec<Advisory>> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let mut advisories = vec![];
+    for i in 0..archive.len() {
+        let file = archive.by_index(i)?;
+        if !file.name()?.ends_with(".json") {
+            continue;
+        }
+        let vuln: OsvVuln = serde_json::from_reader(std::io::BufReader::new(file))?;
+        if vuln.withdrawn.is_none() {
+            advisories.push(vuln.into());
+        }
+    }
+    Ok(advisories)
+}
+
 /// Which of `packages` OSV has any advisory for, in any version.
-async fn known_packages(packages: Vec<OsvPackage>) -> Result<HashSet<OsvPackage>> {
+pub async fn known_packages(packages: Vec<OsvPackage>) -> Result<HashSet<OsvPackage>> {
     let mut known = HashSet::new();
     let mut pending = packages.iter().map(|p| (p, None)).collect_vec();
     while !pending.is_empty() {
@@ -842,6 +941,7 @@ struct OsvVuln {
     #[serde(default)]
     affected: Vec<OsvAffected>,
     database_specific: Option<OsvDatabaseSpecific>,
+    withdrawn: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -855,6 +955,8 @@ struct OsvAffected {
     package: Option<OsvPackage>,
     #[serde(default)]
     ranges: Vec<OsvRange>,
+    #[serde(default)]
+    versions: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -871,51 +973,55 @@ struct OsvEvent {
     last_affected: Option<String>,
 }
 
+/// What a range says about a version.
+#[derive(Debug, PartialEq, Eq)]
+enum Standing {
+    Unaffected,
+    /// With the release that ends the range, if it names one.
+    Affected(Option<Release>),
+}
+
 impl OsvRange {
-    /// See [`Advisory::fix_after`]. A range with a version that is not semver
-    /// names no fix.
-    fn fix_after(&self, version: &semver::Version) -> Option<semver::Version> {
+    /// Where `version` stands in a range of `ecosystem`. A range with a version
+    /// that the ecosystem cannot order rules nothing out, and names no fix.
+    fn standing(&self, ecosystem: &str, version: &Release) -> Standing {
         #[derive(PartialEq, Eq, PartialOrd, Ord)]
         enum Event {
             Introduced,
             Fixed,
             LastAffected,
         }
-        let parse = |version: &str| match version {
-            "0" => Some(semver::Version::new(0, 0, 0)),
-            version => {
-                let mut version = semver::Version::parse(version).ok()?;
-                // Build metadata does not order releases.
-                version.build = semver::BuildMetadata::EMPTY;
-                Some(version)
-            }
-        };
         let mut events = vec![];
         for event in &self.events {
-            for (version, event) in [
+            for (at, event) in [
                 (&event.introduced, Event::Introduced),
                 (&event.fixed, Event::Fixed),
                 (&event.last_affected, Event::LastAffected),
             ] {
-                if let Some(version) = version {
-                    events.push((parse(version)?, event));
-                }
+                let Some(at) = at else { continue };
+                // Every version comes after this one, also a prerelease of it.
+                let is_start = matches!(at.as_str(), "0" | "0.0.0");
+                let Some(at) = Release::parse(ecosystem, at) else {
+                    return Standing::Affected(None);
+                };
+                events.push((at, event, is_start));
             }
         }
         events.sort();
         let mut affected = false;
-        for (at, event) in events {
+        for (at, event, is_start) in events {
             match event {
-                Event::Introduced if at <= *version || at == semver::Version::new(0, 0, 0) => {
-                    affected = true;
-                }
+                Event::Introduced if at <= *version || is_start => affected = true,
                 Event::Fixed if at <= *version => affected = false,
                 Event::LastAffected if at < *version => affected = false,
-                Event::Fixed if affected => return Some(at),
-                _ => return None,
+                Event::Fixed if affected => return Standing::Affected(Some(at)),
+                _ => break,
             }
         }
-        None
+        match affected {
+            true => Standing::Affected(None),
+            false => Standing::Unaffected,
+        }
     }
 }
 
@@ -972,22 +1078,36 @@ impl OsvVuln {
             .collect()
     }
 
-    /// The ranges of versions of `package` it affects.
-    fn ranges(&self, package: &OsvPackage) -> impl Iterator<Item = &OsvRange> {
+    /// What it says about each group of versions of `package`.
+    fn affected(&self, package: &OsvPackage) -> impl Iterator<Item = &OsvAffected> {
         self.affected
             .iter()
             .filter(|a| a.package.as_ref().is_some_and(|p| same_package(p, package)))
+    }
+
+    /// The ranges of versions of `package` it affects.
+    fn ranges(&self, package: &OsvPackage) -> impl Iterator<Item = &OsvRange> {
+        self.affected(package)
             .flat_map(|a| &a.ranges)
             .filter(|r| r.r#type != "GIT")
     }
 
-    fn fix_after(
-        &self,
-        package: &OsvPackage,
-        version: &semver::Version,
-    ) -> Option<semver::Version> {
+    fn fix_after(&self, package: &OsvPackage, version: &Release) -> Option<Release> {
         let ranges = self.ranges(package);
-        ranges.filter_map(|range| range.fix_after(version)).max()
+        let fixes = ranges.filter_map(|r| match r.standing(&package.ecosystem, version) {
+            Standing::Affected(fix) => fix,
+            Standing::Unaffected => None,
+        });
+        fixes.max()
+    }
+
+    fn affects(&self, package: &OsvPackage, version: &Release) -> bool {
+        let mut listed = self.affected(package).flat_map(|a| &a.versions);
+        let is_listed =
+            listed.any(|v| Release::parse(&package.ecosystem, v).is_some_and(|v| v == *version));
+        let is_affected =
+            |r: &OsvRange| r.standing(&package.ecosystem, version) != Standing::Unaffected;
+        is_listed || self.ranges(package).any(is_affected)
     }
 }
 
@@ -1009,6 +1129,77 @@ fn same_package(a: &OsvPackage, b: &OsvPackage) -> bool {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+    use serde_json::json;
+
+    #[test]
+    fn an_advisory_can_affect_part_of_what_a_tag_stands_for() {
+        let package = OsvPackage::new("GitHub Actions", "a/b");
+        let affects = |events: serde_json::Value| {
+            let affected = json!({
+                "package": { "ecosystem": "GitHub Actions", "name": "a/b" },
+                "ranges": [{ "type": "ECOSYSTEM", "events": events }],
+            });
+            let vuln = json!({ "id": "GHSA-1", "affected": [affected] });
+            let advisory = Advisory::from(serde_json::from_value::<OsvVuln>(vuln).unwrap());
+            let release = |v| Release::parse("GitHub Actions", v).unwrap();
+            let (first, last) = (release("1.0.0"), release("1.9999.0"));
+            (
+                advisory.affects_all(&package, &first, &last),
+                advisory.affects_any(&package, &first, &last),
+            )
+        };
+        assert_eq!(affects(json!([{"introduced": "0"}])), (true, true));
+        assert_eq!(
+            affects(json!([{"introduced": "0"}, {"fixed": "2.0.0"}])),
+            (true, true)
+        );
+        assert_eq!(
+            affects(json!([{"introduced": "0"}, {"fixed": "1.0.0"}])),
+            (false, false)
+        );
+        assert_eq!(
+            affects(json!([{"introduced": "1.2.0"}, {"fixed": "1.3.0"}])),
+            (false, true)
+        );
+        // Both ends are affected, but not what is between them.
+        let gap = json!([
+            {"introduced": "0"}, {"fixed": "1.1.0"}, {"introduced": "1.2.0"}, {"fixed": "2.0.0"}
+        ]);
+        assert_eq!(affects(gap), (false, true));
+        let gap = json!([
+            {"introduced": "0"}, {"last_affected": "1.1.0"}, {"introduced": "1.2.0"}
+        ]);
+        assert_eq!(affects(gap), (false, true));
+    }
+
+    #[test]
+    fn no_older_version_is_better_when_all_are_affected() {
+        let package = OsvPackage::new("PyPI", "a");
+        let is_kept = |events: serde_json::Value| {
+            let affected = json!({
+                "package": { "ecosystem": "PyPI", "name": "a" },
+                "ranges": [{ "type": "ECOSYSTEM", "events": events }],
+            });
+            let vuln = json!({ "id": "GHSA-1", "affected": [affected] });
+            let advisory = Advisory::from(serde_json::from_value::<OsvVuln>(vuln).unwrap());
+            advisory.affects_all_until(&package, &Release::parse("PyPI", "1.0.2").unwrap())
+        };
+        assert!(is_kept(json!([{"introduced": "0"}])));
+        assert!(is_kept(json!([{"introduced": "0"}, {"fixed": "1.0.3"}])));
+        // 1.0.0 does not have it, so the version may move back there.
+        assert!(!is_kept(json!([{"introduced": "1.0.1"}])));
+        assert!(!is_kept(json!([
+            {"introduced": "0"}, {"fixed": "1.0.0"}, {"introduced": "1.0.1"}
+        ])));
+        assert!(!is_kept(json!([
+            {"introduced": "0"}, {"last_affected": "1.0.0"}, {"introduced": "1.0.1"}
+        ])));
+        assert!(is_kept(
+            json!([{"introduced": "0"}, {"last_affected": "1.0.2"}])
+        ));
+        assert!(!is_kept(json!([{"introduced": "x"}])));
+        assert!(!is_kept(json!([{"introduced": "0"}, {"fixed": "???"}])));
+    }
 
     #[test]
     fn a_fix_ends_the_range_the_version_is_in() {
@@ -1030,7 +1221,7 @@ mod tests {
         }))
         .unwrap();
         let fix = |version: &str| {
-            let fix = vuln.fix_after(&package, &semver::Version::parse(version).unwrap());
+            let fix = vuln.fix_after(&package, &Release::parse("npm", version).unwrap());
             fix.map(|fix| fix.to_string())
         };
         assert_eq!(fix("1.2.3").as_deref(), Some("1.2.4"));
@@ -1041,6 +1232,84 @@ mod tests {
         ] {
             assert_eq!(fix(version), None, "{version}");
         }
+    }
+
+    #[test]
+    fn ranges_follow_the_order_of_their_ecosystem() {
+        let vuln = |ecosystem: &str, versions: &[&str], events: serde_json::Value| -> OsvVuln {
+            serde_json::from_value(serde_json::json!({
+                "id": "X",
+                "affected": [{
+                    "package": { "ecosystem": ecosystem, "name": "a" },
+                    "versions": versions,
+                    "ranges": [{ "type": "ECOSYSTEM", "events": events }],
+                }],
+            }))
+            .unwrap()
+        };
+        let check = |ecosystem: &str, events: &[(&str, &str)], version: &str| {
+            let events = events.iter().map(|(k, v)| serde_json::json!({ *k: v }));
+            let vuln = vuln(ecosystem, &[], events.collect());
+            let package = OsvPackage::new(ecosystem, "a");
+            let version = Release::parse(ecosystem, version).unwrap();
+            let fix = vuln.fix_after(&package, &version).map(|f| f.to_string());
+            (vuln.affects(&package, &version), fix)
+        };
+        let until = |to| [("introduced", "0"), ("fixed", to)];
+        let fixed = |to: &str| (true, Some(to.to_string()));
+        assert_eq!(check("PyPI", &until("3.1.5"), "3.1.4"), fixed("3.1.5"));
+        assert_eq!(check("PyPI", &until("2.0"), "2.0rc1"), fixed("2.0"));
+        assert_eq!(check("PyPI", &until("2.0"), "2.0.0"), (false, None));
+        assert_eq!(check("PyPI", &until("2.0"), "2.0.post1"), (false, None));
+        assert_eq!(
+            check("RubyGems", &until("3.0.9.1"), "3.0.9"),
+            fixed("3.0.9.1")
+        );
+        assert_eq!(
+            check("RubyGems", &until("3.0.9.1"), "3.0.10"),
+            (false, None)
+        );
+        assert_eq!(
+            check("GitHub Actions", &until("41"), "v40.2.1"),
+            fixed("41.0.0")
+        );
+        assert_eq!(
+            check("GitHub Actions", &until("41"), "v41.0.0"),
+            (false, None)
+        );
+        let last = [("introduced", "0"), ("last_affected", "3.0.0")];
+        assert_eq!(check("GitHub Actions", &last, "3.0.0"), (true, None));
+        assert_eq!(check("GitHub Actions", &last, "3.0.1"), (false, None));
+        // What cannot be ordered is not taken for unaffected.
+        assert_eq!(check("PyPI", &until("???"), "1.0"), (true, None));
+        // Some advisories only list the versions.
+        let package = OsvPackage::new("GitHub Actions", "a");
+        let vuln = vuln("GitHub Actions", &["1"], serde_json::json!([]));
+        let affects = |v| vuln.affects(&package, &Release::parse("GitHub Actions", v).unwrap());
+        assert!(affects("1.0.0"));
+        assert!(!affects("1.0.1"));
+    }
+
+    #[test]
+    fn an_export_leaves_out_withdrawn_advisories() {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+        for (name, contents) in [
+            ("A.json", r#"{"id": "A"}"#),
+            (
+                "B.json",
+                r#"{"id": "B", "withdrawn": "2026-01-01T00:00:00Z"}"#,
+            ),
+            ("README", "no advisory"),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        let ids = read_export(&bytes).unwrap().into_iter().map(|a| a.id);
+        assert_eq!(ids.collect_vec(), ["A"]);
+        assert!(read_export(b"not a zip").is_err());
     }
 
     fn names(queries: &[AdvisoryQuery]) -> Vec<Vec<(String, String)>> {

@@ -26,8 +26,8 @@ use crate::platform::{Platform, linux_os_release};
 use crate::toolset::{ToolRequest, ToolVersion};
 use crate::{file, github, plugins};
 use async_trait::async_trait;
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use xx::regex;
 
 #[cfg(linux)]
@@ -339,7 +339,7 @@ impl ErlangPlugin {
             .assets
             .iter()
             .find(|a| a.name == name)
-            .ok_or_else(|| eyre::eyre!("no asset found for {name} in {tag}"))?;
+            .ok_or_else(|| jdx_err::err!("no asset found for {name} in {tag}"))?;
         Ok(PlatformInfo {
             checksum: asset.digest.clone(),
             url: Some(asset.browser_download_url.clone()),
@@ -620,7 +620,7 @@ impl ErlangPlugin {
                 .get(&platform_key)
                 .cloned()
                 .ok_or_else(|| {
-                    eyre::eyre!("missing locked Erlang source info for {platform_key}")
+                    jdx_err::err!("missing locked Erlang source info for {platform_key}")
                 })?
         } else {
             self.resolve_source_lock_info(&tv.version).await?
@@ -628,7 +628,7 @@ impl ErlangPlugin {
         let source_url = source_info
             .url
             .as_deref()
-            .ok_or_else(|| eyre::eyre!("missing Erlang source URL for {platform_key}"))?;
+            .ok_or_else(|| jdx_err::err!("missing Erlang source URL for {platform_key}"))?;
         self.set_lockfile_info(
             &mut tv,
             Some("source"),
@@ -866,7 +866,7 @@ async fn erlang_release_dates(kerl_output: &str) -> Result<HashMap<String, Strin
         github::list_release_versions(github::API_URL, repo, false),
     )
     .await
-    .map_err(|_| eyre::eyre!("timed out reading erlang releases from GitHub"))??;
+    .map_err(|_| jdx_err::err!("timed out reading erlang releases from GitHub"))??;
     let mut dates = release_dates(&releases);
     let missing = kerl_versions(kerl_output, &HashMap::new())
         .into_iter()
@@ -1004,7 +1004,7 @@ fn parse_hex_build_checksum(builds: &str, release_tag: &str) -> Result<String> {
     }
 
     let checksum = matching[0]
-        .ok_or_else(|| eyre::eyre!("Hex OTP build record for {release_tag} has no checksum"))?;
+        .ok_or_else(|| jdx_err::err!("Hex OTP build record for {release_tag} has no checksum"))?;
     if !regex!(r"^[0-9a-f]{64}$").is_match(checksum) {
         bail!("invalid Hex OTP checksum for {release_tag}: {checksum}");
     }
@@ -1015,7 +1015,7 @@ fn parse_hex_build_checksum(builds: &str, release_tag: &str) -> Result<String> {
 #[cfg(any(linux, test))]
 fn require_locked_precompiled_checksum(version: &str, checksum: Option<&str>) -> Result<String> {
     let checksum = checksum.ok_or_else(|| {
-        eyre::eyre!(
+        jdx_err::err!(
             "No lockfile checksum found for precompiled Erlang/OTP {version}; regenerate mise.lock with `mise lock`"
         )
     })?;

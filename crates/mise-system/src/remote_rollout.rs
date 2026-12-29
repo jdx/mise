@@ -13,7 +13,7 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use eyre::{Report, Result, bail, eyre};
+use jdx_err::{Report, Result, bail, err};
 pub use mise_config::remote::{RemoteHealthCheckTomlConfig, RemoteRolloutTomlConfig};
 
 use crate::host::Config;
@@ -138,7 +138,7 @@ impl HealthCheck {
         let checks = hosts
             .into_iter()
             .map(|(name, own)| {
-                Self::resolve(cli, own, rollout).map_err(|error| eyre!("{name}: {error:#}"))
+                Self::resolve(cli, own, rollout).map_err(|error| err!("{name}: {error:#}"))
             })
             .collect::<Result<Vec<_>>>()?;
         if (cli.timeout.is_some() || cli.interval.is_some()) && checks.iter().all(Option::is_none) {
@@ -166,7 +166,7 @@ impl HealthCheck {
 
 fn parse_check_duration(value: &str, name: &str) -> Result<Duration> {
     let duration = mise_util::duration::parse_duration(value)
-        .map_err(|error| eyre!("invalid health check {name} {value:?}: {error}"))?;
+        .map_err(|error| err!("invalid health check {name} {value:?}: {error}"))?;
     if duration.is_zero() {
         bail!("the health check {name} must be greater than zero");
     }
@@ -458,7 +458,7 @@ async fn attempt_once(
         CheckLocation::Local => local_command(&check.command),
         CheckLocation::Host => {
             let ssh = mise_util::file::which_spawnable("ssh")
-                .ok_or_else(|| eyre!("required command 'ssh' not found"))?;
+                .ok_or_else(|| err!("required command 'ssh' not found"))?;
             let session = SshSession {
                 relay: false,
                 ssh,
@@ -498,7 +498,7 @@ async fn attempt_once(
     }
     let mut child = command
         .spawn()
-        .map_err(|error| eyre!("could not run the health check: {error}"))?;
+        .map_err(|error| err!("could not run the health check: {error}"))?;
     let tree = if local {
         TreeKill::new(&child)?
     } else {
@@ -575,7 +575,7 @@ impl TreeKill {
         // SAFETY: `child` owns `handle`, which stays open for the call.
         let job = Job::tracking()
             .and_then(|job| unsafe { job.assign(handle) }.map(|()| job))
-            .map_err(|error| eyre!("could not track the health check's processes: {error:#}"))?;
+            .map_err(|error| err!("could not track the health check's processes: {error:#}"))?;
         resume(pid)?;
         Ok(Self { job: Some(job) })
     }

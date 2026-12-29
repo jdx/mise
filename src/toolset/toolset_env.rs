@@ -1,13 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::backend::backend_type::BackendType;
 use crate::config::config_file::is_project_dir_trusted;
-use crate::config::env_directive::{EnvResolveOptions, EnvResults, ToolsFilter};
+use crate::config::env_directive::venv::seen_venvs;
+use crate::config::env_directive::{
+    EnvResolveOptions, EnvResults, ToolsFilter, add_caller_spellings, extend_env, remove_name,
+    remove_unset,
+};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::env::{PATH_KEY, WARN_ON_MISSING_REQUIRED_ENV};
 use crate::env_diff::EnvMap;
@@ -17,6 +22,15 @@ use crate::toolset::env_cache::{CachedEnv, caller_values, compute_settings_hash,
 use crate::toolset::tool_request::ToolRequest;
 use crate::toolset::{Toolset, certificates};
 use crate::{dirs, env, file, github, parallel, uv};
+use mise_util::env::env_key_eq;
+
+/// Whether a tool could not say what it adds to the environment. The command goes on without it,
+/// but the next one has to ask that tool again, so nothing is kept of this process's result.
+static TOOL_ENV_FAILED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn tool_env_failed() {
+    TOOL_ENV_FAILED.store(true, Ordering::Relaxed);
+}
 
 /// PATH without the mise-managed install dirs that would sit ahead of the ones mise adds.
 /// mise re-adds the current toolset's bin dirs below, so a stale `installs/<tool>/<ver>/bin`
@@ -87,9 +101,14 @@ impl Toolset {
         CachedEnv::is_enabled() && self.flake.is_none()
     }
 
-    /// The cache key does not tell directories apart, so a view's env is never cached.
+    /// The cache key does not tell directories apart, so a view's env is never cached. Nor is
+    /// one on top of an `[env]` that must not be, which no entry in the cache can be for.
     fn env_cache_enabled_for(&self, config: &Config) -> bool {
-        self.env_cache_enabled() && !config.is_dir_view()
+        self.env_cache_enabled()
+            && !config.is_dir_view()
+            && !config
+                .env_results_cached()
+                .is_some_and(|env| env.has_uncacheable)
     }
 
     /// PATH for an environment mise hands to a child process or prints (`mise x`,
@@ -205,32 +224,46 @@ impl Toolset {
         &self,
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>)> {
-        let (mut env, mut env_remove, _) = self.full_env_with_removals_and_keys(config).await?;
+        let FullEnv {
+            mut env,
+            mut env_remove,
+            ..
+        } = self.full_env_for_task(config).await?;
         self.certificates(config).decide(&mut env, &mut env_remove);
         Ok((env, env_remove))
     }
 
-    /// Like `full_env_with_removals`, also returning every key mise itself sets, whatever
-    /// its value (the keys of the mise-only env, before it is merged over the process env).
-    /// It is for a task, whose own env goes on top, so it is without `Self::certificates`.
-    pub(crate) async fn full_env_with_removals_and_keys(
-        &self,
-        config: &Arc<Config>,
-    ) -> Result<(EnvMap, BTreeSet<String>, BTreeSet<String>)> {
-        let (mise_env, env_remove, _) = self.env_before_certificates(config).await?;
-        let mise_keys = mise_env.keys().cloned().collect();
+    /// Like `full_env_with_removals`, for a task, whose own env goes on top. So it is without
+    /// `Self::certificates`, and says which keys mise set and which it must not redact.
+    pub(crate) async fn full_env_for_task(&self, config: &Arc<Config>) -> Result<FullEnv> {
+        let SplitEnv {
+            env: mise_env,
+            env_remove,
+            redaction_exclusions,
+            caller_env_keys,
+            ..
+        } = self.child_split_before_certificates(config).await?;
+        let keys = mise_env.keys().cloned().collect();
         let mut env = config.base_env();
-        for key in &env_remove {
-            env.remove(key);
-        }
-        env.extend(mise_env);
-        Ok((env, env_remove, mise_keys))
+        remove_unset(&mut env, &env_remove);
+        extend_env(&mut env, mise_env);
+        let config_env = config.env_results().await?;
+        add_caller_spellings(
+            &mut env,
+            config_env.caller_env_keys.iter().chain(&caller_env_keys),
+        );
+        Ok(FullEnv {
+            env,
+            env_remove,
+            keys,
+            redaction_exclusions,
+        })
     }
 
     /// The environment a task of another monorepo project starts from: the process env with
     /// this toolset's tool env and bin directories, the command wrappers `files` declare, and
     /// the uv venv of the current directory when `task_dir` is inside that uv project.
-    /// Unlike `full_env_with_removals_and_keys`, nothing of the current project's config
+    /// Unlike `full_env_for_task`, nothing of the current project's config
     /// (`[env]`, `_.path`, unsets) is in it: the task's own config hierarchy is resolved over
     /// it, and `TaskBaseEnv::path` then puts that hierarchy's `_.path` entries around the
     /// tool paths.
@@ -251,12 +284,13 @@ impl Toolset {
             && task_dir.starts_with(&uv_root)
         {
             tool_paths.push(venv.venv_path.clone());
-            mise_env.extend(venv.env.clone());
+            extend_env(&mut mise_env, venv.env.clone());
         }
         let (added, below) = self.added_paths(config, &entries);
         tool_paths.extend(added);
         // as in `env()`, the venv's variables win over the tools'
-        mise_env = tool_env.into_iter().chain(mise_env).collect();
+        let venv_env = std::mem::replace(&mut mise_env, tool_env);
+        extend_env(&mut mise_env, venv_env);
         self.prepend_packslip_manpaths(config, &mut mise_env)?;
         tool_paths.extend(self.list_paths_with(config, &below).await);
         let wrappers = !crate::config::load_command_wrappers(
@@ -276,7 +310,7 @@ impl Toolset {
         github::oauth::inject_token_env(&mut mise_env);
         base.keys = mise_env.keys().cloned().collect();
         base.env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
-        base.env.extend(mise_env);
+        extend_env(&mut base.env, mise_env);
         Ok(base)
     }
 
@@ -286,10 +320,8 @@ impl Toolset {
     /// would trigger spurious errors from modules expecting the full PATH.
     pub(crate) async fn full_env_without_tools(&self, config: &Arc<Config>) -> Result<EnvMap> {
         let mut env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
-        for key in &config.env_results().await?.env_remove {
-            env.remove(key);
-        }
-        env.extend(self.env_with_path_without_tools(config).await?);
+        remove_unset(&mut env, &config.env_results().await?.env_remove);
+        extend_env(&mut env, self.env_with_path_without_tools(config).await?);
         let mut removed = config.env_results().await?.env_remove.clone();
         self.certificates(config).decide(&mut env, &mut removed);
         Ok(env)
@@ -373,6 +405,18 @@ fn restore_undone<'a>(
     }
 }
 
+/// What `Toolset::full_env_for_task` builds
+pub(crate) struct FullEnv {
+    /// the process env with the mise env over it
+    pub(crate) env: EnvMap,
+    /// the keys env directives unset
+    pub(crate) env_remove: BTreeSet<String>,
+    /// every key mise itself sets, whatever its value
+    pub(crate) keys: BTreeSet<String>,
+    /// the keys the config says not to redact
+    pub(crate) redaction_exclusions: BTreeSet<String>,
+}
+
 /// What `Toolset::env_with_path_and_split` builds
 pub struct SplitEnv {
     /// the mise env, with PATH
@@ -381,12 +425,16 @@ pub struct SplitEnv {
     pub env_remove: BTreeSet<String>,
     /// keys a `tools = true` directive leaves to the caller's value
     pub caller_env_keys: BTreeSet<String>,
+    /// the keys the config says not to redact
+    pub redaction_exclusions: BTreeSet<String>,
     /// `_.path` and other config-provided directories
     pub user_paths: Vec<PathBuf>,
     /// tool bin directories
     pub tool_paths: Vec<PathBuf>,
     /// files whose changes invalidate this env
     pub watch_files: Vec<PathBuf>,
+    /// whether nothing in it is a decrypted or redacted value, or must be computed each time
+    pub cacheable: bool,
 }
 
 /// What `Toolset::task_base_env` builds for a task of another monorepo project.
@@ -423,9 +471,7 @@ impl InstallDependencyContext {
     /// evaluate arbitrary modules.
     pub(crate) async fn base_env_for_install(&self, config: &Arc<Config>) -> Result<EnvMap> {
         let mut full_env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
-        for key in &config.env_results().await?.env_remove {
-            full_env.remove(key);
-        }
+        remove_unset(&mut full_env, &config.env_results().await?.env_remove);
         let (mut env, (add_paths, below)) = self.toolset.env(config).await?;
         let mut path_env = PathEnv::new();
         for path in &self.paths {
@@ -444,7 +490,7 @@ impl InstallDependencyContext {
             path_env.add(path);
         }
         env.insert(PATH_KEY.to_string(), path_env.to_string());
-        full_env.extend(env);
+        extend_env(&mut full_env, env);
         Ok(full_env)
     }
 }
@@ -515,60 +561,28 @@ impl Toolset {
         &self,
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>, Vec<PathBuf>)> {
-        // Try to load from cache if enabled
-        if self.env_cache_enabled_for(config)
-            && let Some(cached) = self.try_load_env_cache_full(config).await?
-        {
-            trace!("env_cache: using cached environment");
-            let mut env = cached.env;
-            let added = cached
-                .user_paths
-                .into_iter()
-                .chain(cached.tool_paths)
-                .collect::<Vec<_>>();
-            env.insert(PATH_KEY.to_string(), self.child_path(added.iter().cloned()));
-            github::oauth::inject_token_env(&mut env);
-            let mut env_remove = cached.env_remove;
-            leave_activated_flake(&mut env, &mut env_remove);
-            return Ok((env, env_remove, added));
-        }
+        let split = self.child_split_before_certificates(config).await?;
+        let paths = split.user_paths.into_iter().chain(split.tool_paths);
+        Ok((split.env, split.env_remove, paths.collect()))
+    }
 
-        let (mut env, mut env_results) = self.final_env_before_certificates(config).await?;
-        // Use split paths so we save a cache compatible with env_with_path_and_split
-        let (user_paths, tool_paths) = self
-            .list_final_paths_split(config, env_results.clone())
-            .await?;
-        env.insert(
-            PATH_KEY.to_string(),
-            self.child_path(user_paths.iter().chain(tool_paths.iter()).cloned()),
-        );
+    /// The environment of `env_with_path`, with what `env_with_path_and_split` says about it.
+    pub async fn child_env_split(&self, config: &Arc<Config>) -> Result<SplitEnv> {
+        let mut split = self.child_split_before_certificates(config).await?;
+        self.certificates(config)
+            .decide(&mut split.env, &mut split.env_remove);
+        Ok(split)
+    }
 
-        // Save to cache if enabled and no uncacheable directives
-        // Use save_env_cache_split to ensure cache is compatible with env_with_path_and_split
-        if self.env_cache_enabled_for(config) {
-            if env_results.has_uncacheable {
-                debug!(
-                    "env_cache: not caching the environment: it has decrypted or redacted values \
-                     (see env_cache_redacted) or a directive that is not cacheable"
-                );
-            } else if let Err(e) = self
-                .save_env_cache_split(config, &env, &user_paths, &tool_paths, &env_results)
-                .await
-            {
-                debug!("env_cache: failed to save: {}", e);
-            }
-        }
-
-        // Inject GitHub OAuth token (if configured) after cache save so the
-        // ephemeral token is never persisted to disk.
-        github::oauth::inject_token_env(&mut env);
-        leave_activated_flake(&mut env, &mut env_results.env_remove);
-
-        Ok((
-            env,
-            env_results.env_remove,
-            user_paths.into_iter().chain(tool_paths).collect(),
-        ))
+    /// `split_before_certificates` for a child process: with the PATH of one, and without what
+    /// an activated shell set for its flake shell.
+    async fn child_split_before_certificates(&self, config: &Arc<Config>) -> Result<SplitEnv> {
+        let mut split = self.split_before_certificates(config).await?;
+        let paths = split.user_paths.iter().chain(&split.tool_paths).cloned();
+        let path = self.child_path(paths);
+        split.env.insert(PATH_KEY.to_string(), path);
+        leave_activated_flake(&mut split.env, &mut split.env_remove);
+        Ok(split)
     }
 
     /// Get environment with split paths (user_paths and tool_paths separate)
@@ -604,9 +618,11 @@ impl Toolset {
                 env,
                 env_remove: cached.env_remove,
                 caller_env_keys: cached.caller_env_keys,
+                redaction_exclusions: cached.redaction_exclusions,
                 user_paths: cached.user_paths,
                 tool_paths: cached.tool_paths,
                 watch_files: cached.watch_files,
+                cacheable: true,
             });
         }
 
@@ -633,9 +649,12 @@ impl Toolset {
         }
         env.insert(PATH_KEY.to_string(), path_env.to_string());
 
+        let tool_failed = TOOL_ENV_FAILED.load(Ordering::Relaxed);
         // Save to cache if enabled and no uncacheable directives
         if self.env_cache_enabled_for(config) {
-            if env_results.has_uncacheable {
+            if tool_failed {
+                debug!("env_cache: not caching the environment: it lacks a tool that failed");
+            } else if env_results.has_uncacheable {
                 debug!(
                     "env_cache: not caching the environment: it has decrypted or redacted values \
                      (see env_cache_redacted) or a directive that is not cacheable"
@@ -657,9 +676,17 @@ impl Toolset {
             env,
             env_remove: env_results.env_remove,
             caller_env_keys: env_results.caller_env_keys,
+            redaction_exclusions: env_results.redaction_exclusions,
             user_paths,
             tool_paths,
-            watch_files: env_results.watch_files,
+            // The files a `tools = true` directive loaded are listed nowhere else.
+            watch_files: env_results
+                .watch_files
+                .into_iter()
+                .chain(env_results.env_files)
+                .chain(env_results.env_scripts)
+                .collect(),
+            cacheable: !env_results.has_uncacheable && !tool_failed,
         };
         Ok((split, assigned))
     }
@@ -670,10 +697,26 @@ impl Toolset {
         let cache_key = self.compute_env_cache_key(config)?;
         let cached = CachedEnv::load(&cache_key)?;
         if let Some(cached) = &cached {
-            // A hit skips the directives that registered these, so mask them again.
+            // A hit skips the directives that registered these, so mask them again. The values
+            // left to the caller are not in the cached env.
+            let mut values = cached.env.clone();
+            for (name, value) in config.base_env() {
+                // An assignment, in any spelling, replaces the caller's value.
+                if cached
+                    .caller_env_keys
+                    .iter()
+                    .any(|key| env_key_eq(key, &name))
+                    && !cached.env.keys().any(|key| env_key_eq(key, &name))
+                {
+                    values.insert(name, value);
+                }
+            }
             config.add_redactions_excluding(
-                cached.redactions.iter().cloned(),
-                &cached.env,
+                config
+                    .redaction_keys()
+                    .into_iter()
+                    .chain(cached.redactions.iter().cloned()),
+                &values,
                 &cached.redaction_exclusions,
             );
         }
@@ -747,6 +790,7 @@ impl Toolset {
             created_at: now,
             watch_files,
             watch_file_mtimes,
+            venvs: seen_venvs(),
             mise_version: env!("CARGO_PKG_VERSION").to_string(),
             cache_key_debug: cache_key.clone(),
         };
@@ -880,12 +924,16 @@ impl Toolset {
                     .collect::<Vec<_>>()),
                 Err(e) => {
                     warn!("Error running exec-env: {:#}", e);
+                    tool_env_failed();
                     Ok(Vec::new())
                 }
             }
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|_| {
+            tool_env_failed();
+            Vec::new()
+        });
 
         envs.into_iter()
             .flatten()
@@ -929,7 +977,7 @@ impl Toolset {
         if let Some(flake) = self.project_flake() {
             flake.apply_variables(&mut env, &mut BTreeSet::new())?;
         }
-        env.extend(compose(false));
+        extend_env(&mut env, compose(false));
         Ok(env)
     }
 
@@ -981,16 +1029,12 @@ impl Toolset {
 
         let mut env = self.compose_tool_env(config, &entries)?;
 
-        env.extend(config.env().await?.clone());
+        extend_env(&mut env, config.env().await?.clone());
         if let Some(venv) = uv::uv_venv(config, self).await? {
-            for (k, v) in venv.env.clone() {
-                env.insert(k, v);
-            }
+            extend_env(&mut env, venv.env.clone());
         }
         self.prepend_packslip_manpaths(config, &mut env)?;
-        for key in &config.env_results().await?.env_remove {
-            env.remove(key);
-        }
+        remove_unset(&mut env, &config.env_results().await?.env_remove);
         time!("env end");
         Ok((env, paths_to_add))
     }
@@ -1031,14 +1075,14 @@ impl Toolset {
     /// The certificates of programs from nixpkgs, `nix:` tools and flake shells, for the
     /// complete environment of a child.
     pub fn certificates(&self, config: &Arc<Config>) -> certificates::Fallback {
-        let from_nixpkgs = || {
+        let programs = || {
             self.flake.is_some()
                 || self
                     .list_current_installed_versions(config)
                     .iter()
                     .any(|(backend, _)| backend.get_type() == BackendType::Nix)
         };
-        certificates::Fallback::new(cfg!(target_os = "macos") && from_nixpkgs())
+        certificates::Fallback::new(cfg!(target_os = "macos") && programs())
     }
 
     /// Resolve the complete environment, including tools-aware directives.
@@ -1057,10 +1101,9 @@ impl Toolset {
         let (mut env, (add_paths, add_paths_below)) = self.env(config).await?;
         let non_tool_env = config.env_results().await?;
         let mut tera_env = config.base_env();
-        for key in &non_tool_env.env_remove {
-            tera_env.remove(key);
-        }
-        tera_env.extend(env.clone());
+        remove_unset(&mut tera_env, &non_tool_env.env_remove);
+        extend_env(&mut tera_env, env.clone());
+        add_caller_spellings(&mut tera_env, &non_tool_env.caller_env_keys);
         let mut path_env = PathEnv::from_iter(self.inherited_path());
 
         for p in config.path_dirs().await?.clone() {
@@ -1101,19 +1144,18 @@ impl Toolset {
         env_results.tool_add_paths = add_paths;
         env_results.tool_add_paths_below = add_paths_below;
 
-        env.extend(
+        extend_env(
+            &mut env,
             env_results
                 .env
                 .iter()
                 .map(|(k, v)| (k.clone(), v.0.clone())),
         );
-        for key in &env_results.env_remove {
-            env.remove(key);
-        }
+        remove_unset(&mut env, &env_results.env_remove);
 
         let mut effective_removals = non_tool_env.env_remove.clone();
         for key in env_results.env.keys() {
-            effective_removals.remove(key);
+            remove_name(&mut effective_removals, key);
         }
         effective_removals.extend(env_results.env_remove.clone());
         env_results.env_remove = effective_removals;
@@ -1131,11 +1173,33 @@ impl Toolset {
             layer.apply_variables(&mut env, &mut env_results.env_remove)?;
         }
 
-        // Apply redactions from tools-only env vars (e.g. redact=true + tools=true)
-        if !env_results.redactions.is_empty() {
+        // Like the removals above: a tools-aware directive for a key replaces what the
+        // earlier pass said about not redacting it.
+        let mut exclusions = non_tool_env.redaction_exclusions.clone();
+        for key in env_results.env.keys().chain(&env_results.redactions) {
+            remove_name(&mut exclusions, key);
+        }
+        env_results.redaction_exclusions.extend(exclusions);
+
+        // Apply redactions from tools-only env vars (e.g. redact=true + tools=true). The
+        // earlier pass registered the value it had for each of its own names, which a
+        // tools-aware directive may have replaced with another secret.
+        env_results
+            .redactions
+            .extend(non_tool_env.redactions.iter().cloned());
+        let redact_keys: Vec<String> = config
+            .redaction_keys()
+            .into_iter()
+            .chain(env_results.redactions.iter().cloned())
+            .collect();
+        if !redact_keys.is_empty() {
+            // `env` has only what mise sets, and a `default` or `required` may have left the
+            // value to the caller.
+            let mut values = env_results.redactable_env(&tera_env);
+            values.extend(env.clone());
             config.add_redactions_excluding(
-                env_results.redactions.iter().cloned(),
-                &env,
+                redact_keys,
+                &values,
                 &env_results.redaction_exclusions,
             );
         }

@@ -8,7 +8,7 @@ mod update;
 #[cfg(nix_store)]
 mod witness;
 
-use eyre::Result;
+use jdx_err::Result;
 #[cfg(nix_store)]
 pub(crate) use witness::run_if_witness;
 
@@ -76,6 +76,31 @@ impl Nix {
     }
 }
 
+/// What to use instead, for a command that starts a shell in the Nix guides.
+pub(crate) fn usage_hint(
+    argv: &[&std::ffi::OsStr],
+    err: &usage_rs::Error<'_, '_>,
+) -> Option<&'static str> {
+    // The commands that the parser enters. A word can also be the value of a flag, or a tool.
+    let mut parser = usage_rs::Parser::new(crate::cli::Cli::command(), argv);
+    let mut commands = vec![];
+    while let Some(Ok(event)) = parser.next_event() {
+        if let usage_rs::Event::Command(command) = event {
+            commands.push(command.name);
+        }
+    }
+    match err {
+        usage_rs::Error::MissingRequired { .. } if commands == ["nix", "dev"] => Some(
+            "To run one command in the development shell: mise nix develop -- COMMAND\n\
+             To open a shell with it: mise exec --flake -- bash",
+        ),
+        usage_rs::Error::UnexpectedArg { token: b"shell" } if commands == ["nix"] => {
+            Some("To run a tool from nixpkgs: mise exec nix:TOOL -- COMMAND")
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, usage_rs::Args)]
 struct Source {
     /// Local directory with an optional #name (defaults to the nearest flake)
@@ -83,7 +108,7 @@ struct Source {
     reference: Option<String>,
 
     /// Raise evaluation limits for large nixpkgs expressions. Each attempt
-    /// can use over 2 GiB of memory. Trust and build approvals still apply.
+    /// can use over 4 GiB of memory. Trust and build approvals still apply.
     #[usage(long)]
     large_eval: bool,
 
@@ -101,7 +126,7 @@ impl Source {
     /// same policy as every other local build.
     fn request(self, no_build: bool) -> Result<crate::backend::nix_flake::Request> {
         use crate::config::Settings;
-        eyre::ensure!(
+        jdx_err::ensure!(
             self.build_import.is_empty() || !no_build && Settings::get().nix.local_builds,
             "--build-import can build its generator locally, which --no-build and nix.local_builds = false disallow"
         );

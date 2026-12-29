@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use eyre::{Result, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
+use jdx_err::{Result, bail, err};
 pub use mise_config::systemd::{SystemdTomlConfig, SystemdUnitState};
 
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -305,6 +305,28 @@ pub fn unavailable_reason() -> String {
         "systemd user manager not available".to_string()
     } else {
         "systemd unavailable".to_string()
+    }
+}
+
+/// Why the systemd user manager of `user`, an account a root bootstrap acts
+/// for, cannot be used, or `None` when it can.
+pub(crate) fn unavailable_reason_for(
+    user: &crate::bootstrap_user::BootstrapUser,
+) -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        Some("only available on linux".to_string())
+    } else if mise_util::file::which("systemctl").is_none() {
+        Some("`systemctl` not found".to_string())
+    } else if !user
+        .runtime_dir()
+        .is_some_and(|dir| user_manager_listens(&dir))
+    {
+        let name = &user.name;
+        Some(format!(
+            "no systemd user manager runs for {name}; `linger = true` in [bootstrap.users.{name}] keeps one running"
+        ))
+    } else {
+        None
     }
 }
 
@@ -942,6 +964,31 @@ fn user_manager_socket_available(runtime_dir: &Path) -> bool {
     runtime_dir.join("systemd/private").exists() || runtime_dir.join("bus").exists()
 }
 
+/// Whether something accepts connections on a socket of the user manager. One
+/// that did not exit cleanly leaves its socket behind. The socket is the
+/// account's, so the check must not wait on it: a nonblocking connect fails
+/// at once when a manager that hangs has a full queue.
+#[cfg(target_os = "linux")]
+fn user_manager_listens(runtime_dir: &Path) -> bool {
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, socket};
+    use std::os::fd::AsRawFd;
+
+    ["systemd/private", "bus"].iter().any(|name| {
+        let connected = || -> nix::Result<()> {
+            let address = UnixAddr::new(&runtime_dir.join(name))?;
+            let flags = SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC;
+            let socket = socket(AddressFamily::Unix, SockType::Stream, flags, None)?;
+            connect(socket.as_raw_fd(), &address)
+        };
+        connected().is_ok()
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn user_manager_listens(_runtime_dir: &Path) -> bool {
+    false
+}
+
 fn sudo_invoking_user() -> Option<String> {
     if crate::sudo::is_root()
         && let Ok(sudo_user) = mise_util::env::var("SUDO_USER")
@@ -975,7 +1022,7 @@ async fn is_enabled(unit: &str) -> Result<bool> {
         .kill_on_drop(true);
     let output = tokio::time::timeout(SYSTEMCTL_TIMEOUT, cmd.output())
         .await
-        .map_err(|_| eyre!("`systemctl --user {}` timed out", shell_words::join(&args)))??;
+        .map_err(|_| err!("`systemctl --user {}` timed out", shell_words::join(&args)))??;
     let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
     debug!(
         "`systemctl --user {}` state: {}",
@@ -1010,7 +1057,7 @@ async fn systemctl_status(args: &[String]) -> Result<bool> {
         .kill_on_drop(true);
     let output = tokio::time::timeout(SYSTEMCTL_TIMEOUT, cmd.output())
         .await
-        .map_err(|_| eyre!("`systemctl --user {}` timed out", shell_words::join(args)))??;
+        .map_err(|_| err!("`systemctl --user {}` timed out", shell_words::join(args)))??;
     if output.status.success() {
         return Ok(true);
     }
@@ -1036,7 +1083,7 @@ async fn systemctl(args: &[String]) -> Result<()> {
         .kill_on_drop(true);
     let output = tokio::time::timeout(SYSTEMCTL_TIMEOUT, cmd.output())
         .await
-        .map_err(|_| eyre!("`systemctl --user {}` timed out", shell_words::join(args)))??;
+        .map_err(|_| err!("`systemctl --user {}` timed out", shell_words::join(args)))??;
     if !output.status.success() {
         bail!(
             "`systemctl --user {}` failed: {}",
@@ -1591,6 +1638,35 @@ mod tests {
         ] {
             assert!(!unit_file_state_is_enabled(state), "{state}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_left_behind_is_no_user_manager() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!user_manager_listens(dir.path()));
+        std::fs::create_dir(dir.path().join("systemd")).unwrap();
+        drop(UnixListener::bind(dir.path().join("systemd/private")).unwrap());
+        assert!(dir.path().join("systemd/private").exists());
+        assert!(!user_manager_listens(dir.path()));
+        let _bus = UnixListener::bind(dir.path().join("bus")).unwrap();
+        assert!(user_manager_listens(dir.path()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_user_manager_with_a_full_queue_is_not_waited_for() {
+        use nix::sys::socket::{Backlog, listen};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bus = UnixListener::bind(dir.path().join("bus")).unwrap();
+        // a queue of one, which the first connection fills
+        listen(&bus, Backlog::new(0).unwrap()).unwrap();
+        let _waiting = UnixStream::connect(dir.path().join("bus")).unwrap();
+        assert!(!user_manager_listens(dir.path()));
     }
 
     #[test]

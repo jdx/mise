@@ -100,10 +100,12 @@ When you resolve a `nix:` tool, mise checks two sources in order:
    evaluation.
 2. For packages outside the catalog, and for every package on Linux arm64, which
    the catalog does not cover yet, the pinned `nixpkgs` revision embedded in
-   your mise release. The first lookup evaluates the attribute locally and
-   usually provides a single version.
+   your mise release. The first lookup downloads this `nixpkgs` once, which can
+   take 10 seconds or more. mise then evaluates the attribute locally, which
+   provides a single version.
 
-Run `mise ls-remote nix:jq` to list the versions available on your platform.
+`mise ls-remote nix:jq` lists the versions you can request on your platform.
+That is usually only one, so older versions do not appear there.
 Requesting a version that is not available fails and names what is available.
 nixpkgs keeps older releases of some tools in packages of their own. The error names
 such a package if it has the version of the same program, for example `nix:nodejs_22` for `nix:nodejs@22`.
@@ -122,6 +124,9 @@ git add mise.toml mise.lock
 
 Teammates and CI then install the exact locked outputs with
 `mise install --locked`.
+
+To go back to an earlier version, restore both files from Git and run
+`mise install`, for example after `git checkout HEAD~1 -- mise.toml mise.lock`.
 
 One `nixpkgs` revision can give a package a different version on each platform, such as
 `openjdk` 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. `mise lock` then locks the platforms
@@ -171,10 +176,24 @@ does not provide, select another backend explicitly.
 Programs from nixpkgs that use its OpenSSL or GnuTLS, such as Git, curl, Python,
 Node.js, and Cargo, look for a certificate file that a Mac without Nix doesn't
 have. While a `nix:` tool or a flake shell is active, mise therefore sets
-`NIX_SSL_CERT_FILE` to `/private/etc/ssl/cert.pem`, the file you may know as
-`/etc/ssl/cert.pem`. It comes with macOS, and Apple's own `curl`, `git`,
-`openssl`, and `python3` trust it too. Only programs from nixpkgs, and Nix
-itself, read the variable.
+`NIX_SSL_CERT_FILE`. Only programs from nixpkgs, and Nix itself, read it.
+
+- It names `nix-certificates.pem` in
+  [mise's data directory](/directories.html). That is the list of the `cacert`
+  package of nixpkgs, which nixpkgs takes from Mozilla. mise downloads it from
+  the signed Nix cache, also with `--locked`, and replaces it when a new mise
+  has a newer list. It isn't part of `mise.lock`.
+- Without that file it names `/private/etc/ssl/cert.pem`, the file you may know
+  as `/etc/ssl/cert.pem`. It comes with macOS, and Apple's own `curl`, `git`,
+  `openssl`, and `python3` trust it too. It is from 2021, so programs that use
+  it refuse some websites, such as `https://example.com`.
+
+mise downloads the list when it installs a `nix:` tool, fetches or builds a
+flake shell, or runs a flake's app with `mise nix run`. `mise install` also gets
+it for tools and shells that an older mise installed. Activation, shims, and
+commands that install nothing never download it. If the download fails,
+everything else works as before, with a warning, and `mise install` tries again.
+Don't edit the file, as mise replaces it.
 
 mise leaves the variable alone if you set `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE`,
 or `SSL_CERT_DIR` yourself, in your shell or in `[env]`, and if
@@ -183,12 +202,23 @@ profile exist. A script that sets only `SSL_CERT_FILE` for a program from nixpkg
 must set `NIX_SSL_CERT_FILE` too, since that one wins.
 
 These programs don't read the keychain. To use your company's own certificate
-authority, make a file with it and the public ones, and name it in `[env]`:
+authority, export it and look at what you got:
 
 ```sh
 mkdir -p ~/.config
-ca=$(security find-certificate -c "Example Corp CA" -p /Library/Keychains/System.keychain) &&
-  { cat /etc/ssl/cert.pem; echo "$ca"; } >~/.config/company-ca.pem
+security find-certificate -c "Example Corp CA" -p /Library/Keychains/System.keychain >~/.config/company-only.pem
+openssl x509 -in ~/.config/company-only.pem -noout -subject -enddate -fingerprint -sha256
+```
+
+`security` takes the first certificate whose name contains that text, even one
+that the keychain doesn't trust. Go on only if you know the certificate, trust
+it for every website, and its fingerprint is the one your company gave you. Then
+make a file with it and the public authorities, and name that one in `[env]`:
+
+```sh
+public=~/.local/share/mise/nix-certificates.pem
+[ -f "$public" ] || public=/etc/ssl/cert.pem
+cat "$public" ~/.config/company-only.pem >~/.config/company-ca.pem
 ```
 
 ```toml
@@ -206,19 +236,65 @@ Set `NIX_SSL_CERT_FILE = false` there to turn this off.
 
 - Packages with an unfree license, or marked broken or insecure in nixpkgs. See
   [Unfree packages](#unfree-packages).
-- Packages missing from `cache.nixos.org`. `nix:` tools are cache-only; local
-  builds apply only to [flakes](#flakes).
+- Packages missing from `cache.nixos.org`, unless you let mise
+  [build them](#build-tools).
 - Very large expressions that exceed mise's evaluation limits. The error
   reports when a package hits this limit.
 
 Use another [backend](/dev-tools/backends/) for these tools.
 
+#### Build a tool that the cache does not have {#build-tools}
+
+By default, a `nix:` tool is only downloaded. With `build = true`, mise builds it on
+your machine if `cache.nixos.org` does not have it:
+
+```toml
+[tools]
+"nix:pulumi-bin" = { version = "latest", build = true }
+```
+
+mise still asks the cache first, and only builds if the cache has no such package. If it
+cannot reach the cache, the install fails instead. The build uses the recipe from mise's
+nixpkgs version and runs in the same sandbox as a [local flake build](#local-builds).
+It can take from minutes to hours and several gigabytes of disk space, because compilers
+and other build inputs are downloaded too.
+
+The entry in `mise.lock` says that the package is built (`nixpkgs-build-v1-sha256:`), and
+nobody has signed the result. So:
+
+- Everyone who uses this lockfile needs `build = true`, and a mise that knows the option.
+  Older versions refuse the entry.
+- `mise install --locked` never builds a tool that was locked as a signed package. Run
+  `mise lock nix:pulumi-bin` to allow that.
+- If the cache gets the package later, mise downloads the signed one instead of building,
+  and the lockfile stays valid. `mise lock` keeps the entry as it is.
+
+For tools written in Go, mise downloads the public modules from `proxy.golang.org`, which
+learns their names, and checks them against the hash in nixpkgs. It respects `GOPROXY`,
+`GOPRIVATE` and `GONOPROXY`: a private module or another Go proxy stops the build before
+any name is sent. [Flakes](#local-builds) still need your approval for modules.
+
+`mise lock` never builds. `nix.local_builds = false` also forbids these builds.
+When the tool works, mise deletes the compilers and other inputs of the build, unless
+`MISE_NIX_AUTO_GC=0` or `MISE_NIX_ROOT` is set. A finished build stays for at least 7 days
+after you last built or installed it, also if you uninstall the tool. After that, once no
+tool uses it, a later build removes it; `mise nix store gc` does not. If mise is killed
+during a build, the next build that starts, or `mise nix store gc`, removes the files that
+the build has in mise's store. If it is killed later, while it deletes the inputs, only the
+next build that finishes removes the rest.
+
+On macOS the build itself runs on until it is done, also after Ctrl-C, but mise does not
+use its result. Until then, installing the same tool again fails and says that the builder
+may still run. After that it works, and builds from the start. The working copies in `/tmp`,
+in `/tmp/mise-pkg-build-*` and in a folder with a name of five characters, stay until mise
+builds the same package again.
+
 #### Unfree packages {#unfree-packages}
 
 nixpkgs refuses unfree, broken, and insecure packages unless its configuration
 allows them, and mise keeps that default for `nix:` tools. A setting to allow
-them would rarely help: `nix:` tools are only downloaded from
-`cache.nixos.org`, which does not have most of these packages.
+them would rarely help: `cache.nixos.org` does not have most of these packages, and
+[`build = true`](#build-tools) does not allow them either.
 
 mise also ignores `NIXPKGS_ALLOW_UNFREE` and Nix's own configuration files, so
 your environment does not change which packages a project gets.
@@ -247,6 +323,66 @@ To use an unfree package from nixpkgs, allow it by name in your project's
 
 nixpkgs dropped Intel Macs in 26.11. On one, use the `nixpkgs-26.05-darwin`
 branch instead of `nixos-unstable` and add `"x86_64-darwin"` to `systems`.
+
+### Extensions, completions, and `JAVA_HOME` {#extensions}
+
+A `nix:` tool is one package on its own. A Python module, a PostgreSQL extension,
+or another plugin is a separate package that its program does not look for, so
+adding it as a second `nix:` tool has no effect or fails.
+
+nixpkgs instead builds the program together with its extensions, with functions
+such as `withPackages`. Use them in the development shell of a [flake](#flakes):
+
+```nix
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  outputs = { nixpkgs, ... }: let
+    systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
+  in {
+    devShells = nixpkgs.lib.genAttrs systems (system: let
+      pkgs = nixpkgs.legacyPackages.${system};
+    in {
+      default = pkgs.mkShell {
+        packages = [
+          (pkgs.python3.withPackages (ps: [ ps.numpy ]))
+          (pkgs.postgresql.withPackages (ps: [ ps.pgvector ]))
+        ];
+      };
+    });
+  };
+}
+```
+
+Create `flake.lock` with `mise nix lock`, then
+[select the shell in `mise.toml`](#project-flake). Remove `nix:python3` and
+`nix:postgresql` from the project's `[tools]`, since those win over the shell.
+
+**`JAVA_HOME`:** `nix:jdk` does not set it. On Linux, set it for programs that
+read it:
+
+```toml
+[tools]
+"nix:jdk" = "latest"
+
+[env]
+JAVA_HOME = { value = "{{ tools['nix:jdk'].path }}/lib/openjdk", tools = true }
+```
+
+**Shell completions:** many packages contain completions, but fish and zsh do
+not look for them in mise's folders. Add the folder of a globally installed tool
+in your shell's configuration, for zsh before `compinit`:
+
+::: code-group
+
+```sh [zsh]
+fpath=("$(mise where nix:ripgrep)/share/zsh/site-functions" $fpath)
+```
+
+```fish [fish]
+set -a fish_complete_path (mise where nix:ripgrep)/share/fish/vendor_completions.d
+```
+
+:::
 
 ## Use a local flake {#flakes}
 
@@ -391,6 +527,10 @@ Then trust the project, and prepare the shell once:
 mise trust
 mise install
 ```
+
+`mise install`, `mise exec`, and `mise run` can
+[trust the project themselves](/security.html#implicit-trust), without a
+question. Read a flake from somebody else before you run them in its folder.
 
 From then on [`mise activate`](/cli/activate.html) loads the shell when you enter
 the project and unloads it when you leave, and `mise exec`, `mise run`, and
@@ -610,7 +750,7 @@ Some flakes require explicit opt-in flags because they raise resource limits,
 build generated evaluation inputs, or fetch additional external sources:
 
 - `--large-eval` raises evaluation limits for large nixpkgs expressions (each
-  attempt can use over 2 GiB of memory).
+  attempt can use over 4 GiB of memory).
 - `--build-import <DRV^OUTPUT>` allows building one generated import during
   evaluation on Linux.
 - `--allow-shallow-git <PIN>` authorizes a verified shallow Git tree for
@@ -646,7 +786,8 @@ By default, mise keeps Nix objects in a private directory owned by your user,
 either `~/.local/share/mise/nix` or `~/.mpkg`, and relocates downloaded
 binaries so they run without `/nix/store`. mise chooses the shorter `~/.mpkg`
 path automatically when your data directory path is too long for ELF path
-relocation.
+relocation. In a project whose config has `nix:` tools, `nix:` packages or `[flake]`, [`mise doctor`](/cli/doctor.html)
+shows which folder it uses, the free space there, and whether something is wrong with it.
 
 If your home directory path is still too long for a package closure, mise tells
 you to set `MISE_NIX_ROOT` to a shorter private directory you own outside `/nix`
@@ -791,20 +932,21 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 
 ## Troubleshooting {#troubleshooting}
 
-| Symptom                                       | What to check                                                                                                                                   |
-| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| Experimental feature error                    | Enable experimental mode with `mise settings experimental=true`.                                                                                |
-| Missing or stale `flake.lock`                 | Run `mise nix lock` (or `mise nix update` to refresh pinned inputs) and stage it with `git add flake.lock`.                                     |
-| Flake cannot find a newly created file        | Inside a Git repository, flakes see only tracked files; run `git add` on `flake.nix`, `flake.lock`, and imported files.                         |
-| Flake rejected as untrusted                   | Review the flake and run `mise trust .` (in paranoid `config` mode, add and trust a `mise.toml` instead).                                       |
-| Linux dev shell or local build fails to start | Install [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) via your distribution's package manager.                               |
-| Unfree, broken, or uncached `nix:` package    | Use another [backend](/dev-tools/backends/), or allow an [unfree package](#unfree-packages) in a flake. `nix:` tools are cache-only.            |
-| Path too long / `prefix cannot fit`           | Set `MISE_NIX_ROOT` to a short private directory you own outside `/nix` and mise's directories (for example `/mise`).                           |
-| Tool cannot find files in its own `share`     | Installs from mise 2026.12.20 and earlier link only `bin`. Run `mise install nix:<tool>` once to add the other folders. It doesn't reinstall.   |
-| `other users can write to` a folder           | A Nix store needs parent folders that only you or root can change. Run the `chmod` from the message, or use a folder elsewhere.                 |
-| Cleanup removes nothing                       | Unused store objects stay for 7 days, and their cleanup needs ext4, XFS or APFS. See [Remove tools and reclaim space](#cleanup).                |
-| Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 2 GiB of memory).                                            |
-| Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.          |
-| Flake receipt verification failed             | Confirm the failure is expected, then run `mise nix store forget-receipt <SELECTION>` with the selection printed in the error and rerun online. |
+| Symptom                                       | What to check                                                                                                                                           |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Experimental feature error                    | Enable experimental mode with `mise settings experimental=true`.                                                                                        |
+| Missing or stale `flake.lock`                 | Run `mise nix lock` (or `mise nix update` to refresh pinned inputs) and stage it with `git add flake.lock`.                                             |
+| Flake cannot find a newly created file        | Inside a Git repository, flakes see only tracked files; run `git add` on `flake.nix`, `flake.lock`, and imported files.                                 |
+| Flake rejected as untrusted                   | Review the flake and run `mise trust .` (in paranoid `config` mode, add and trust a `mise.toml` instead).                                               |
+| Linux dev shell or local build fails to start | Install [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) via your distribution's package manager.                                       |
+| Unfree, broken, or uncached `nix:` package    | Use another [backend](/dev-tools/backends/), or allow an [unfree package](#unfree-packages) in a flake. mise can [build](#build-tools) an uncached one. |
+| Path too long / `prefix cannot fit`           | Set `MISE_NIX_ROOT` to a short private directory you own outside `/nix` and mise's directories (for example `/mise`).                                   |
+| Tool cannot find files in its own `share`     | Installs from mise 2026.12.20 and earlier link only `bin`. Run `mise install nix:<tool>` once to add the other folders. It doesn't reinstall.           |
+| `other users can write to` a folder           | A Nix store needs parent folders that only you or root can change. Run the `chmod` from the message, or use a folder elsewhere.                         |
+| Cleanup removes nothing                       | Unused store objects stay for 7 days, and their cleanup needs ext4, XFS or APFS. See [Remove tools and reclaim space](#cleanup).                        |
+| Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 4 GiB of memory).                                                    |
+| Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.                  |
+| Store `is not owned by` this installation     | `rm -rf` on mise's data leaves read-only packages. The message has a command to remove them. `mise implode` deletes all data properly.                  |
+| Flake receipt verification failed             | Confirm the failure is expected, then run `mise nix store forget-receipt <SELECTION>` with the selection printed in the error and rerun online.         |
 
 Implementation: [`src/backend/nix_backend.rs`](https://github.com/jdx/mise/blob/main/src/backend/nix_backend.rs).

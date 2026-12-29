@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use eyre::{Result, eyre};
 use futures_util::future::LocalBoxFuture;
+use jdx_err::{Result, err};
 
 use super::SystemPackageManager;
 
@@ -32,7 +32,7 @@ pub fn register(host: Host) {
 
 fn host() -> Result<&'static Host> {
     HOST.get()
-        .ok_or_else(|| eyre!("system package host was not registered"))
+        .ok_or_else(|| err!("system package host was not registered"))
 }
 
 #[cfg(unix)]

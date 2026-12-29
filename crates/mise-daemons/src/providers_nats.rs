@@ -1,6 +1,6 @@
 //! Account provisioning for mise-owned, loopback-only NATS providers.
 use super::providers::{Execution, validate_resource};
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -30,7 +30,7 @@ fn private_dir(root: &Path) -> Result<PathBuf> {
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(
         path.parent()
-            .ok_or_else(|| eyre::eyre!("missing credential directory"))?,
+            .ok_or_else(|| jdx_err::err!("missing credential directory"))?,
     )?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
@@ -70,7 +70,7 @@ pub fn configure(table: &mut toml::Table, root: &Path) -> Result<()> {
         .entry("options".to_string())
         .or_insert_with(|| toml::Value::Table(toml::Table::new()))
         .as_table_mut()
-        .ok_or_else(|| eyre::eyre!("NATS options must be a table"))?;
+        .ok_or_else(|| jdx_err::err!("NATS options must be a table"))?;
     for key in ["config", "tls_ca", "tls_cert", "tls_key"] {
         if options.get(key).is_some_and(|v| v.as_str() != Some("")) {
             bail!(

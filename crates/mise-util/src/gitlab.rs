@@ -1,8 +1,8 @@
 use crate::redactions::strip_url_credentials_in_arg;
 use crate::tokens;
 use crate::yaml::{self, Value};
-use eyre::Result;
 use heck::ToKebabCase;
+use jdx_err::Result;
 use mise_settings::Settings;
 use reqwest::IntoUrl;
 use reqwest::header::HeaderMap;
@@ -344,7 +344,7 @@ pub async fn get_release_for_url(api_url: &str, repo: &str, tag: &str) -> Result
 /// this check may be in.
 fn ensure_release_tag(release: GitlabRelease, repo: &str, tag: &str) -> Result<GitlabRelease> {
     if tag != "latest" && release.tag_name != tag {
-        eyre::bail!(
+        jdx_err::bail!(
             "refusing GitLab release {}: the API was asked for {repo}@{tag}; \
              check the host `url_replacements` sends the GitLab API to",
             release.tag_name
@@ -421,14 +421,33 @@ pub fn get_headers<U: IntoUrl>(url: U, api_url: &str) -> Result<HeaderMap> {
     }
     let lookup_host = url.host_str().unwrap_or("gitlab.com");
 
-    if let Some((token, _source)) = resolve_token_inner(lookup_host, Some(&url)) {
+    if let Some((token, source)) = resolve_token_inner(lookup_host, Some(&url)) {
         headers.insert(
             reqwest::header::AUTHORIZATION,
             tokens::bearer_header("GitLab", &token)?,
         );
+        if let Some(server) = deprecated_destination(&source, &url) {
+            tokens::warn_sent_in_the_clear(
+                "gitlab-token-over-http",
+                "GitLab",
+                &source,
+                "GITLAB_HOST",
+                &server,
+            );
+        }
     }
 
     Ok(headers)
+}
+
+/// The server that gets a token from `source` with a request to `url` only until
+/// that is removed: one where [`is_in_the_clear`]. Git's credential helpers are
+/// asked for the scheme too, so what they answer is meant for plain http.
+fn deprecated_destination(source: &TokenSource, url: &url::Url) -> Option<url::Url> {
+    if *source == TokenSource::GitCredential {
+        return None;
+    }
+    tokens::token_destination(url).filter(is_in_the_clear)
 }
 
 /// The source from which a GitLab token was resolved.
@@ -487,8 +506,97 @@ pub fn resolve_token(host: &str) -> Option<(String, TokenSource)> {
     resolve_token_inner(host, None)
 }
 
+/// The token to write to the GitLab server at `server` with. As
+/// [`resolve_token`], except that the environment variables, which name no
+/// host, count only for the server they are known to be for: the one
+/// [`env_server`] names, or gitlab.com when it names none. No token goes to a
+/// server where [`is_in_the_clear`].
+pub fn resolve_token_to_write(server: &url::Url) -> Option<(String, TokenSource)> {
+    let host = server.host_str()?;
+    if is_in_the_clear(server) {
+        return None;
+    }
+    let key = tokens::server_key(server)?;
+    resolve_token_from(host, &[key], Some(server), env_tokens_are_for(server))
+}
+
+/// Whether anyone on the way to `server` could read a token: it has plain http,
+/// is not on this computer, and `GITLAB_HOST` does not name it as such. That a CI
+/// job runs on it is not enough.
+pub fn is_in_the_clear(server: &url::Url) -> bool {
+    let named = env_host().and_then(|host| tokens::server_url(&host));
+    tokens::sent_in_the_clear(named.as_ref(), server)
+}
+
+/// Whether the token environment variables are for the GitLab server at `server`.
+pub fn env_tokens_are_for(server: &url::Url) -> bool {
+    misnamed_env_server().is_none()
+        && tokens::env_tokens_are_for(env_server().as_ref(), "gitlab.com", server)
+}
+
+/// The GitLab server the environment names: `GITLAB_HOST`, as the glab CLI
+/// reads it, or in a GitLab CI job the server that runs it.
+pub fn env_server() -> Option<url::Url> {
+    env_server_name().and_then(|(_, server)| tokens::server_url(&server))
+}
+
+/// The variable that should name the server and does not, with its value. No
+/// server may be assumed then, not even gitlab.com.
+pub fn misnamed_env_server() -> Option<(&'static str, String)> {
+    env_server_name().filter(|(_, server)| tokens::server_url(server).is_none())
+}
+
+/// The variable that names the server, and its value.
+fn env_server_name() -> Option<(&'static str, String)> {
+    if let Some(host) = env_host() {
+        return Some(("GITLAB_HOST", host));
+    }
+    env_var("GITLAB_CI")?;
+    Some(("CI_SERVER_URL", env_var("CI_SERVER_URL")?))
+}
+
+fn env_host() -> Option<String> {
+    env_var("GITLAB_HOST")
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// Whether `server` is known to be a GitLab server: the environment names it, or
+/// mise or the glab CLI has a token for it. With `any_port`, another port of its
+/// host is enough.
+pub fn is_known_server(server: &url::Url, any_port: bool) -> bool {
+    let is_it = |name: &String| tokens::names_server(name, server, any_port);
+    env_server().is_some_and(|named| tokens::is_same_server(&named, server, any_port))
+        || MISE_GITLAB_TOKENS.keys().any(is_it)
+        || (Settings::get().gitlab.glab_cli_tokens && GLAB_HOSTS.keys().any(is_it))
+}
+
 /// [`resolve_token`] for a request to `url`, when the caller has one.
 fn resolve_token_inner(host: &str, url: Option<&url::Url>) -> Option<(String, TokenSource)> {
+    // The name with the port is the closer one. It is for no server that would
+    // get the token in the clear.
+    let mut names = vec![host.to_string()];
+    if let Some(key) = url.and_then(tokens::server_key)
+        && url.and_then(|url| url.host_str()) == Some(host)
+        && key != host
+        && !url.is_some_and(is_in_the_clear)
+    {
+        names.insert(0, key);
+    }
+    resolve_token_from(host, &names, url, true)
+}
+
+/// [`resolve_token_inner`], reading the token environment variables only with
+/// `from_env`. Files are searched for each of `names` in turn, and a credential
+/// command is asked for the last.
+fn resolve_token_from(
+    host: &str,
+    names: &[String],
+    url: Option<&url::Url>,
+    from_env: bool,
+) -> Option<(String, TokenSource)> {
     // An origin that project config named in safe mode; see `untrusted_hosts`.
     let forge = crate::untrusted_hosts::Forge::GitLab;
     if match url {
@@ -498,7 +606,8 @@ fn resolve_token_inner(host: &str, url: Option<&url::Url>) -> Option<(String, To
         return None;
     }
     if crate::testing::in_tests()
-        && let Some(token) = test_support::lookup_tokens_file_override(host)
+        && let Some(token) =
+            (names.iter()).find_map(|name| test_support::lookup_tokens_file_override(name))
     {
         return Some((token, TokenSource::TokensFile));
     }
@@ -507,13 +616,16 @@ fn resolve_token_inner(host: &str, url: Option<&url::Url>) -> Option<(String, To
     let is_gitlab_com = host == "gitlab.com";
 
     // 1. Enterprise token (non-gitlab.com only)
-    if !is_gitlab_com && let Some(token) = env::scoped_var("MISE_GITLAB_ENTERPRISE_TOKEN") {
+    if from_env
+        && !is_gitlab_com
+        && let Some(token) = env::scoped_var("MISE_GITLAB_ENTERPRISE_TOKEN")
+    {
         return Some((token, TokenSource::EnvVar("MISE_GITLAB_ENTERPRISE_TOKEN")));
     }
 
     // 2. Standard env vars
     for var_name in &["MISE_GITLAB_TOKEN", "GITLAB_TOKEN"] {
-        if let Some(token) = env::scoped_var(var_name) {
+        if from_env && let Some(token) = env::scoped_var(var_name) {
             return Some((token, TokenSource::EnvVar(var_name)));
         }
     }
@@ -521,20 +633,21 @@ fn resolve_token_inner(host: &str, url: Option<&url::Url>) -> Option<(String, To
     // 3. credential_command
     let credential_command = &settings.gitlab.credential_command;
     if !credential_command.is_empty()
+        && let Some(name) = names.last()
         && let Some(token) =
-            tokens::get_credential_command_token("gitlab", credential_command, host)
+            tokens::get_credential_command_token("gitlab", credential_command, name)
     {
         return Some((token, TokenSource::CredentialCommand));
     }
 
     // 4. gitlab_tokens.toml
-    if let Some(token) = MISE_GITLAB_TOKENS.get(host) {
+    if let Some(token) = names.iter().find_map(|name| MISE_GITLAB_TOKENS.get(name)) {
         return Some((token.clone(), TokenSource::TokensFile));
     }
 
     // 5. glab CLI config.yml
     if settings.gitlab.glab_cli_tokens
-        && let Some(token) = GLAB_HOSTS.get(host)
+        && let Some(token) = names.iter().find_map(|name| GLAB_HOSTS.get(name))
     {
         return Some((token.clone(), TokenSource::GlabCli));
     }
@@ -956,6 +1069,63 @@ hosts:
         let release: GitlabRelease = serde_json::from_value(release_json("v1.0.0")).unwrap();
         assert_eq!(release.created_at, None);
         assert_eq!(release.published_at(), None);
+    }
+
+    #[test]
+    fn get_headers_takes_a_token_stored_for_the_port() {
+        let sent = |api_url: &str, stored| {
+            let _token = TokensFileOverrideGuard::set(stored);
+            let headers = get_headers(api_url, api_url).unwrap();
+            // Not one the environment has.
+            let auth = headers.get(reqwest::header::AUTHORIZATION);
+            auth.is_some_and(|auth| *auth == *format!("Bearer {TEST_TOKEN}"))
+        };
+        let https = "https://git.example.com:8443/api";
+        assert!(sent(https, "git.example.com:8443"));
+        assert!(sent(https, "git.example.com"));
+        assert!(!sent(https, "git.example.com:9443"));
+        assert!(!sent(
+            "http://git.example.com:8443/api",
+            "git.example.com:8443"
+        ));
+        assert!(sent("http://127.0.0.1:8080/api", "127.0.0.1:8080"));
+    }
+
+    #[test]
+    fn a_token_in_the_clear_is_deprecated() {
+        let deprecated = |source, url: &str| {
+            let url = url::Url::parse(url).unwrap();
+            deprecated_destination(&source, &url).map(|to| to.to_string())
+        };
+        let http = "http://git.example.com:3000/api";
+        for source in [
+            TokenSource::EnvVar("GITLAB_TOKEN"),
+            TokenSource::TokensFile,
+            TokenSource::CredentialCommand,
+        ] {
+            assert_eq!(deprecated(source, http).as_deref(), Some(http));
+        }
+        // It was asked for this very origin.
+        assert_eq!(deprecated(TokenSource::GitCredential, http), None);
+        for url in [
+            "https://git.example.com/api",
+            "http://localhost:3000/api",
+            "http://127.0.0.1:3000/api",
+            "http://[::1]:3000/api",
+        ] {
+            assert_eq!(deprecated(TokenSource::TokensFile, url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn get_headers_still_sends_a_token_in_the_clear() {
+        let _token = TokensFileOverrideGuard::set("git.example.com");
+        let url = "http://git.example.com:3000/api";
+        let headers = get_headers(url, url).unwrap();
+        assert_eq!(
+            headers.get(reqwest::header::AUTHORIZATION).unwrap(),
+            format!("Bearer {TEST_TOKEN}").as_str()
+        );
     }
 
     #[test]

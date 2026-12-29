@@ -1,6 +1,6 @@
 //! Publish the ordinary local branch, never a filtered publication history.
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use std::collections::BTreeSet;
 
 use super::graph::Heads;
@@ -86,11 +86,13 @@ pub(crate) fn build(
     };
     if !allow_plaintext_history {
         super::files::audit_history(repo, &candidate.commit, &Default::default())?;
+        let history_settings = &mise_settings::Settings::get().history;
         super::secrets::audit_unpublished(
             repo,
             &candidate.commit,
             upstream,
-            &mise_settings::Settings::get().history.allow_secret_values,
+            &history_settings.allow_secret_values,
+            &history_settings.allow_secret_paths,
         )?;
     }
     candidate.adopt(repo)?;

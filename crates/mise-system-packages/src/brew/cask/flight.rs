@@ -306,7 +306,7 @@ impl FlightTargetTransaction {
                         .backup_parent
                         .as_ref()
                         .ok_or_else(|| {
-                            eyre!(
+                            err!(
                                 "brew-cask: flight backup {} has no recorded parent",
                                 backup.display()
                             )
@@ -536,7 +536,7 @@ pub(super) fn flight_target_claimed_by_receipt(
 pub(super) fn resolved_parent(path: &Path) -> Result<PathBuf> {
     let parent = path
         .parent()
-        .ok_or_else(|| eyre!("brew-cask: flight target has no parent"))?;
+        .ok_or_else(|| err!("brew-cask: flight target has no parent"))?;
     Ok(path_with_resolved_existing_ancestor(parent))
 }
 
@@ -565,11 +565,11 @@ pub(super) fn flight_backup_parent(target: &Path) -> Result<&Path> {
     }) {
         return app
             .parent()
-            .ok_or_else(|| eyre!("brew-cask: app flight target has no parent"));
+            .ok_or_else(|| err!("brew-cask: app flight target has no parent"));
     }
     target
         .parent()
-        .ok_or_else(|| eyre!("brew-cask: flight target has no parent"))
+        .ok_or_else(|| err!("brew-cask: flight target has no parent"))
 }
 
 impl Drop for FlightTargetTransaction {
@@ -605,7 +605,7 @@ pub(super) fn execute_flight_step(
             for source in sources {
                 let target = if target.is_dir() {
                     target.join(source.file_name().ok_or_else(|| {
-                        eyre!(
+                        err!(
                             "brew-cask: structured move source '{}' has no file name",
                             source.display()
                         )
@@ -695,7 +695,7 @@ pub(super) fn execute_flight_step(
             let user = match user {
                 Some(user) => user.clone(),
                 None => prefix::prefix_owner()
-                    .ok_or_else(|| eyre!("brew-cask: could not determine current user"))?,
+                    .ok_or_else(|| err!("brew-cask: could not determine current user"))?,
             };
             sudo::run(
                 "chown",
@@ -811,7 +811,7 @@ pub(super) fn execute_flight_step(
             for source in sources {
                 let link = if target_is_dir {
                     let source_name = Path::new(&source).file_name().ok_or_else(|| {
-                        eyre!("brew-cask: structured symlink source has no file name")
+                        err!("brew-cask: structured symlink source has no file name")
                     })?;
                     target.join(source_name)
                 } else {
@@ -983,7 +983,7 @@ pub(super) fn execute_terminate_process(
         warn!("{}", expand(message));
     }
     if *must_succeed {
-        return Err(last_error.unwrap_or_else(|| eyre!("failed to terminate process")));
+        return Err(last_error.unwrap_or_else(|| err!("failed to terminate process")));
     }
     Ok(())
 }

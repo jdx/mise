@@ -25,9 +25,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use eyre::{Result, WrapErr, bail};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -138,7 +138,7 @@ impl FileMode {
 /// same syntax `[bootstrap.files]` accepts for `mode`.
 pub(crate) fn parse_permissions(value: &str) -> Result<u32> {
     crate::managed_files::parse_mode(Some(value), 0).map_err(|_| {
-        eyre::eyre!(
+        jdx_err::err!(
             "permissions must be an octal string between \"0000\" and \"7777\", got {value:?}"
         )
     })
@@ -401,7 +401,7 @@ fn validate_file_variants(
             mise_util::tera::get_tera_without_exec(None)
                 .validate_template_syntax("variant target", destination)
                 .map_err(|err| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "variant target {destination:?}: {}",
                         mise_util::tera::error_chain(&err)
                     )
@@ -547,7 +547,7 @@ fn record_entry_template_error(
     group: Option<&str>,
     target: &str,
     config: &Path,
-    err: &eyre::Report,
+    err: &jdx_err::Report,
 ) {
     let section = match group {
         Some(group) => format!("[dotfile_groups.{group}.entries]"),
@@ -643,7 +643,7 @@ pub fn files_from_config_files_strict(config_files: &ConfigMap) -> Result<Vec<Fi
 /// Note a `source` or `target` template that did not render. The entry is
 /// skipped, which would let an inherited one deploy in its place, so
 /// [`check_template_errors`] fails the commands that act on dotfiles.
-pub(crate) fn record_template_error(group: Option<&str>, message: String, err: &eyre::Report) {
+pub(crate) fn record_template_error(group: Option<&str>, message: String, err: &jdx_err::Report) {
     TEMPLATE_ERRORS.with_borrow_mut(|errors| {
         if !errors
             .iter()
@@ -760,8 +760,8 @@ fn unrendered(
     template: &str,
     origin: &ResourceOrigin,
     vars: &PathVars,
-    err: &eyre::Report,
-) -> eyre::Report {
+    err: &jdx_err::Report,
+) -> jdx_err::Report {
     UnrenderedPath {
         message: err.to_string(),
         what,
@@ -789,7 +789,7 @@ fn render_path_template(
     }
     let mut tera = mise_util::tera::get_tera_without_exec(origin.config.parent());
     crate::host::render_config_str(&mut tera, template, &ctx, &origin.config).map_err(|err| {
-        eyre::eyre!(
+        jdx_err::err!(
             "{what} {template:?}: {}",
             mise_util::tera::error_chain(&err)
         )
@@ -1426,13 +1426,13 @@ fn composed_file_footprint_conflict(
     path: &Path,
     first: &FileRequest,
     second: &FileRequest,
-) -> eyre::Report {
+) -> jdx_err::Report {
     let kind = if first.mode == FileMode::SymlinkEach && second.mode == FileMode::SymlinkEach {
         "symlink-each"
     } else {
         "dotfile"
     };
-    eyre::eyre!(
+    jdx_err::err!(
         "conflicting {kind} declarations for {}\n\n  first:\n    {}\n\n  second:\n    {}",
         path.display(),
         footprint_conflict_origin(first),
@@ -1668,7 +1668,7 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                 let mode = match mode.as_deref() {
                     Some(TRACK_LOCAL) => FileMode::Track,
                     Some(value) => FileMode::parse(value).ok_or_else(|| {
-                        eyre::eyre!("unknown dotfile mode {value:?} for {target}")
+                        jdx_err::err!("unknown dotfile mode {value:?} for {target}")
                     })?,
                     None => default_mode(),
                 };
@@ -1725,7 +1725,7 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                 }
                 if let Some(permissions) = &permissions {
                     parse_permissions(permissions)
-                        .map_err(|err| eyre::eyre!("dotfile {target}: {err}"))?;
+                        .map_err(|err| jdx_err::err!("dotfile {target}: {err}"))?;
                     let declared = if permissions_only {
                         None
                     } else if content.is_some() {
@@ -3021,7 +3021,7 @@ fn merge_file_entry(
         source,
         content: None,
         mode,
-        exclude,
+        exclude: with_global_exclude(mode, exclude),
         // `include` applies only to `mode = "track"`, which returned above
         include: None,
         manifest,
@@ -3094,7 +3094,7 @@ pub(crate) fn dotfiles_root() -> PathBuf {
 pub fn implied_source(target: &Path) -> Result<PathBuf> {
     let home: &Path = &dirs::TILDE_HOME;
     let rel = mise_util::path::strip_prefix_fs(target, home).ok_or_else(|| {
-        eyre::eyre!(
+        jdx_err::err!(
             "source is required for targets outside the home directory {}: {}",
             home.display(),
             target.display_user()
@@ -3667,20 +3667,39 @@ fn check_rendered(req: &FileRequest, rendered: Option<&str>) -> Result<FileState
 }
 
 /// The permission bits apply must leave on a written target, when the entry
-/// promises any: an explicit `permissions`, or a template's source mode.
-/// Copies and inline content without `permissions` keep their historical
-/// behaviour and are not checked for permission drift.
+/// promises any: an explicit `permissions`, or the source's mode for a copy or
+/// a template. Inline content without `permissions` has no mode to match, so
+/// it is not checked for permission drift.
 #[cfg(unix)]
 fn desired_permissions(req: &FileRequest) -> Result<Option<u32>> {
     if req.permissions.is_some() {
         return Ok(req.permissions);
     }
-    if req.mode == FileMode::Template {
+    if matches!(req.mode, FileMode::Copy | FileMode::Template) {
         return Ok(Some(permission_bits(&req.source.metadata()?)));
     }
     if req.mode == FileMode::Fnox {
         return Ok(Some(FNOX_PERMISSIONS));
     }
+    Ok(None)
+}
+
+/// The permission bits of the copy at `target` and of its `source`, when they
+/// differ. Only a regular file is a copy: a FIFO or a device in its place
+/// keeps its own mode. Windows has no such bits, so nothing differs there.
+#[cfg(unix)]
+fn copy_mode_drift(source: &Path, target: &Path) -> Result<Option<(u32, u32)>> {
+    let metadata = std::fs::symlink_metadata(target)?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let current = permission_bits(&metadata);
+    let desired = permission_bits(&source.metadata()?);
+    Ok((current != desired).then_some((current, desired)))
+}
+
+#[cfg(not(unix))]
+fn copy_mode_drift(_source: &Path, _target: &Path) -> Result<Option<(u32, u32)>> {
     Ok(None)
 }
 
@@ -3723,7 +3742,7 @@ fn check_permissions(req: &FileRequest, content: Result<FileState>) -> Result<Fi
     content
 }
 
-fn is_permission_denied(err: &eyre::Report) -> bool {
+fn is_permission_denied(err: &jdx_err::Report) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
@@ -4080,7 +4099,14 @@ fn check_copy_dir(req: &FileRequest) -> Result<FileState> {
         }
         // an unreadable target differs; `print_diff` reports it by name
         match check_content(&target, &file::read(&source)?) {
-            Ok(FileState::Applied) => {}
+            Ok(FileState::Applied) => {
+                if copy_mode_drift(&source, &target)?.is_some() {
+                    return Ok(FileState::Differs(format!(
+                        "permissions of {} differ",
+                        rel.display()
+                    )));
+                }
+            }
             Ok(_) => return Ok(FileState::Differs(format!("{} differs", rel.display()))),
             Err(err) if is_permission_denied(&err) => {
                 return Ok(FileState::Differs(format!(
@@ -4122,7 +4148,7 @@ pub(crate) fn render_template(
     let rendered = secrets
         .render_dotfile(config, &raw, &req.base, &req.origin.config)
         .map_err(|err| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "[dotfiles].\"{}\": failed to render template {}: {err:#}",
                 req.target_raw,
                 req.source.display_user()
@@ -4136,7 +4162,7 @@ pub fn render_template_for_oci(config: &Config, req: &FileRequest) -> Result<Str
     let rendered =
         SecretValues::render_dotfile_for_oci(config, &raw, &req.base, &req.origin.config).map_err(
             |err| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "[dotfiles].\"{}\": failed to render template {}: {err:#}",
                     req.target_raw,
                     req.source.display_user()
@@ -4191,7 +4217,7 @@ fn read_fnox_file(req: &FileRequest) -> Result<String> {
         );
     }
     String::from_utf8(output.stdout)
-        .map_err(|_| eyre::eyre!("{}: fnox returned content that is not UTF-8", context()))
+        .map_err(|_| jdx_err::err!("{}: fnox returned content that is not UTF-8", context()))
 }
 
 /// Write `content` to a new file at `path` that only its owner can read from
@@ -5386,7 +5412,8 @@ fn empty_render_target(req: &FileRequest) -> Result<EmptyRenderTarget> {
     })
 }
 
-pub(crate) fn link_points_to(source: &Path, target: &Path) -> bool {
+/// Whether `target` is a link to `source`, by whatever path its text gets there.
+pub fn link_points_to(source: &Path, target: &Path) -> bool {
     if !target.is_symlink() {
         return false;
     }
@@ -5671,6 +5698,447 @@ pub(crate) fn rooted_pattern(pattern: &str) -> Option<&str> {
         .map(|_| chars.as_str())
 }
 
+/// An entry's own `exclude` list plus the `dotfiles.exclude` setting, which
+/// applies to every directory mise walks to deploy it. Both only skip paths,
+/// so an entry adds to the setting and cannot undo it. Tracked directories do
+/// not take it: `[history] exclude` is their global list.
+pub fn with_global_exclude(mode: FileMode, mut exclude: Vec<glob::Pattern>) -> Vec<glob::Pattern> {
+    if !matches!(mode, FileMode::SymlinkEach | FileMode::Copy) {
+        return exclude;
+    }
+    for pattern in &Settings::get().dotfiles.exclude {
+        match glob::Pattern::new(pattern) {
+            Ok(pattern) if exclude.contains(&pattern) => {}
+            Ok(pattern) => exclude.push(pattern),
+            Err(err) => {
+                warn_once!("dotfiles.exclude: invalid pattern '{pattern}', ignoring it: {err}");
+            }
+        }
+    }
+    exclude
+}
+
+/// The capture of a live directory into the source of the entry or group that
+/// deploys it, which leaves out what applying would not bring back.
+///
+/// Every path is judged by the entry that deploys it. That is the request the
+/// directory is captured for, or another entry of the same group whose target
+/// lies in the directory: its own `exclude` list applies beneath that target.
+/// An entry that deploys from a file the capture does not write keeps its live
+/// one, which may hold an edit its source does not.
+pub struct DirectoryCapture<'a> {
+    request: &'a FileRequest,
+    nested: Vec<&'a FileRequest>,
+    /// the nested entries that walk a directory of the source, outermost first
+    walking: Vec<&'a FileRequest>,
+    /// the live path and the source of each nested entry whose source a capture
+    /// writes, relative to `live` and `stored`, outermost first
+    captured: Vec<(PathBuf, PathBuf)>,
+    live: &'a Path,
+    stored: &'a Path,
+    /// see [`Self::respelled`]
+    respelled: Vec<(PathBuf, PathBuf)>,
+}
+
+impl<'a> DirectoryCapture<'a> {
+    /// `live` is captured as `stored`, the source of `request` or a directory
+    /// in it. `managed` holds every active request.
+    pub fn new(
+        request: &'a FileRequest,
+        managed: &'a [FileRequest],
+        live: &'a Path,
+        stored: &'a Path,
+    ) -> Self {
+        let nested: Vec<_> = managed
+            .iter()
+            .filter(|other| {
+                other.group.is_some()
+                    && other.group == request.group
+                    && other.target != live
+                    && other.target.starts_with(live)
+            })
+            .collect();
+        let mut capture = Self {
+            request,
+            nested,
+            walking: vec![],
+            captured: vec![],
+            live,
+            stored,
+            respelled: vec![],
+        };
+        let walking = capture
+            .nested
+            .iter()
+            .copied()
+            .filter(|entry| matches!(entry.mode, FileMode::SymlinkEach | FileMode::Copy))
+            .sorted_by_key(|entry| entry.target.components().count())
+            .collect_vec();
+        for entry in walking {
+            // this looks at the entries around it, which are in the list by now
+            if capture.captures_source_of(entry) {
+                capture.walking.push(entry);
+            }
+        }
+        capture.captured = capture.captured_entries();
+        capture.respelled = capture.plan_respelled();
+        capture
+    }
+
+    /// The excluded paths an existing source holds, relative to it, which
+    /// replacing it must not lose. An excluded directory stands for everything
+    /// beneath it.
+    pub fn excluded_in_source(&self) -> Result<Vec<PathBuf>> {
+        Ok(self.split(self.stored, true)?.0)
+    }
+
+    /// The excluded paths the source holds right after a capture, which belong
+    /// in the live directory. Their names are still the live ones.
+    pub fn excluded_from_capture(&self) -> Result<Vec<PathBuf>> {
+        Ok(self.split(self.stored, false)?.0)
+    }
+
+    /// Whether a capture of single files leaves `rel`, in the live directory,
+    /// where it is. It would be stored as `stored`. See [`Self::split`].
+    pub fn leaves_out(&self, rel: &Path, stored: &Path, is_dir: bool) -> Result<bool> {
+        let live = self.live.join(rel);
+        let entry_inside = |e: &&FileRequest| e.target != live && e.target.starts_with(&live);
+        if is_dir && self.nested.iter().any(entry_inside) {
+            return Ok(false);
+        }
+        Ok(self.excludes(rel, &live)? || self.excludes(stored, &live)?)
+    }
+
+    /// Where the source holds, or would hold, the path `rel` in the live
+    /// directory: the opposite of [`Self::live_path`].
+    pub fn stored_path(&self, rel: &Path) -> PathBuf {
+        let mut live = PathBuf::new();
+        let mut stored = PathBuf::new();
+        for name in rel.components() {
+            let dotted = self.dot_prefix_in(&self.live.join(&live));
+            live.push(name);
+            let depth = live.components().count();
+            // an entry says how it is spelled, and so does one deeper in it
+            let declared = self
+                .captured
+                .iter()
+                .filter(|(entry, _)| *entry == live || dotted && entry.starts_with(&live))
+                .map(|(_, source)| source.components().take(depth).collect::<PathBuf>())
+                .find(|source| source.parent() == Some(&stored));
+            stored = declared.unwrap_or_else(|| {
+                stored.join(crate::dotfile_groups::source_rel_for(
+                    &self.stored.join(&stored),
+                    Path::new(name.as_os_str()),
+                    dotted,
+                ))
+            });
+        }
+        stored
+    }
+
+    /// Whether the live directory holds excluded files and no others.
+    pub fn holds_only_excluded(&self) -> Result<bool> {
+        let (excluded, others) = self.split(self.live, false)?;
+        Ok(!excluded.is_empty() && !others)
+    }
+
+    /// The other entries of the group that deploy something now in the live
+    /// directory. Applying `request` alone does not write their targets again.
+    pub fn deployed_entries(&self) -> Vec<FileRequest> {
+        self.nested
+            .iter()
+            .filter(|entry| {
+                self.captures_source_of(entry)
+                    && matches!(
+                        entry.mode,
+                        FileMode::Symlink
+                            | FileMode::SymlinkEach
+                            | FileMode::Copy
+                            | FileMode::Template
+                            | FileMode::Content
+                    )
+                    && entry.target.symlink_metadata().is_ok()
+            })
+            .map(|entry| (*entry).clone())
+            .collect()
+    }
+
+    /// The excluded paths in `dir`, which is `live` or `stored`, and whether it
+    /// holds a file that is not excluded. The paths in it have the names of the
+    /// source with `source_names`, and otherwise those of the live directory.
+    fn split(&self, dir: &Path, source_names: bool) -> Result<(Vec<PathBuf>, bool)> {
+        let mut excluded = vec![];
+        let mut others = false;
+        let mut walk = walkdir::WalkDir::new(dir).sort_by_file_name().into_iter();
+        while let Some(entry) = walk.next() {
+            let entry = entry?;
+            let rel = entry.path().strip_prefix(dir)?;
+            let is_dir = entry.file_type().is_dir();
+            let live = if source_names {
+                self.live_path(rel)
+            } else {
+                self.live.join(rel)
+            };
+            if !self.excludes(rel, &live)? {
+                others |= !is_dir;
+                continue;
+            }
+            let entry_inside = |e: &&FileRequest| e.target != live && e.target.starts_with(&live);
+            let source_inside =
+                |(_, source): &(PathBuf, PathBuf)| source != rel && source.starts_with(rel);
+            if is_dir
+                && (self.nested.iter().any(entry_inside)
+                    || source_names && self.captured.iter().any(source_inside))
+            {
+                // another entry deploys something in here, so each path beneath
+                // is judged on its own
+                continue;
+            }
+            excluded.push(rel.to_path_buf());
+            if is_dir {
+                walk.skip_current_dir();
+            }
+        }
+        Ok((excluded, others))
+    }
+
+    /// Where the path `rel` in the source deploys to. The entry that declares it
+    /// as its source decides, before `dot_prefix` does.
+    pub fn live_path(&self, rel: &Path) -> PathBuf {
+        let mut live = self.live.to_path_buf();
+        let mut source = PathBuf::new();
+        for name in rel.components() {
+            let name = Path::new(name.as_os_str());
+            source.push(name);
+            if self.dot_prefix_in(&live) {
+                live.push(undotted(name));
+            } else {
+                live.push(name);
+            }
+            let mut targets = self
+                .captured
+                .iter()
+                .filter(|(_, declared)| *declared == source)
+                .map(|(target, _)| self.live.join(target))
+                .peekable();
+            if let Some(first) = targets.peek().cloned()
+                && !targets.any(|target| target == live)
+            {
+                live = first;
+            }
+        }
+        live
+    }
+
+    /// Whether what deploys to the live directory `dir` has `dot_prefix`: the
+    /// innermost entry that walks it, or the request.
+    fn dot_prefix_in(&self, dir: &Path) -> bool {
+        self.walking
+            .iter()
+            .rfind(|entry| dir.starts_with(&entry.target))
+            .map_or(self.request.dot_prefix, |entry| entry.dot_prefix)
+    }
+
+    /// Where an excluded path the source held as `rel` belongs once the source
+    /// is replaced. A capture may have stored its directory `dot-name` as
+    /// `.name`, and one directory must not be kept under both names.
+    pub fn restored_path(&self, rel: &Path) -> Result<PathBuf> {
+        let (Some(parent), Some(name)) = (rel.parent(), rel.file_name()) else {
+            return Ok(rel.to_path_buf());
+        };
+        let mut dir = PathBuf::new();
+        for component in parent.components() {
+            let kept = dir.join(component);
+            let other = component.as_os_str().to_str().and_then(|name| {
+                name.strip_prefix("dot-")
+                    .map(|rest| format!(".{rest}"))
+                    .or_else(|| name.strip_prefix('.').map(|rest| format!("dot-{rest}")))
+            });
+            dir = match other.map(|name| dir.join(name)) {
+                Some(other)
+                    if self.live_path(&kept) == self.live_path(&other)
+                        && !self.stored.join(&kept).is_dir()
+                        && self.stored.join(&other).is_dir() =>
+                {
+                    other
+                }
+                _ => kept,
+            };
+        }
+        let restored = dir.join(name);
+        // a pattern may name the directory as it was spelled
+        if self.excludes(&restored, &self.live_path(&restored))? {
+            Ok(restored)
+        } else {
+            Ok(rel.to_path_buf())
+        }
+    }
+
+    /// Whether `rel`, in the directory or its source, is left out of a capture.
+    /// It deploys to `live`.
+    fn excludes(&self, rel: &Path, live: &Path) -> Result<bool> {
+        let owner = self
+            .nested
+            .iter()
+            .filter(|entry| live.starts_with(&entry.target))
+            .max_by_key(|entry| entry.target.components().count());
+        if owner.is_some_and(|owner| !self.captures_source_of(owner)) {
+            return Ok(true);
+        }
+        let (request, depth) = match owner {
+            Some(owner) if !matches!(owner.mode, FileMode::SymlinkEach | FileMode::Copy) => {
+                return Ok(false);
+            }
+            Some(owner) => (
+                *owner,
+                owner.target.strip_prefix(self.live)?.components().count(),
+            ),
+            None => (self.request, 0),
+        };
+        if rel.components().count() == depth {
+            return Ok(false);
+        }
+        // names are matched as the source holds them: a capture stores them as
+        // they are in the live directory, in a `dot_prefix` tree too, until it
+        // is respelled
+        let prefix = match owner {
+            Some(_) => PathBuf::new(),
+            None => self
+                .stored
+                .strip_prefix(&self.request.source)?
+                .to_path_buf(),
+        };
+        let matches = |rel: &Path| {
+            let rel = prefix.join(rel.components().skip(depth).collect::<PathBuf>());
+            is_excluded(&rel, &request.exclude)
+        };
+        Ok(matches(rel) || matches(&self.respelled_path(rel)))
+    }
+
+    /// Whether capturing the live target of `entry` writes the source it
+    /// deploys from. With `dot_prefix` that source may be `dot-name` for a live
+    /// `.name` (see [`Self::respelled`]).
+    fn captures_source_of(&self, entry: &FileRequest) -> bool {
+        // a declared source may be spelled with `..`
+        let source = lexical_normalize(&entry.source);
+        let (Ok(live), Ok(stored)) = (
+            entry.target.strip_prefix(self.live),
+            source.strip_prefix(lexical_normalize(self.stored)),
+        ) else {
+            return false;
+        };
+        let mut dir = self.live.to_path_buf();
+        let mut same_name = |live: &std::ffi::OsStr, stored: &std::ffi::OsStr| {
+            let dotted = self.request.dot_prefix || self.dot_prefix_in(&dir);
+            dir.push(live);
+            live == stored
+                || dotted
+                    && live
+                        .to_str()
+                        .and_then(|name| name.strip_prefix('.'))
+                        .zip(stored.to_str().and_then(|name| name.strip_prefix("dot-")))
+                        .is_some_and(|(live, stored)| live == stored)
+        };
+        live.components().count() == stored.components().count()
+            && live
+                .components()
+                .zip(stored.components())
+                .all(|(live, stored)| same_name(live.as_os_str(), stored.as_os_str()))
+    }
+
+    /// A capture stores names as they are in the live directory. These are the
+    /// paths in the source to rename, in order, for the entries that deploy
+    /// from another spelling of one.
+    pub fn respelled(&self) -> &[(PathBuf, PathBuf)] {
+        &self.respelled
+    }
+
+    fn captured_entries(&self) -> Vec<(PathBuf, PathBuf)> {
+        let stored = lexical_normalize(self.stored);
+        self.nested
+            .iter()
+            .filter(|entry| self.captures_source_of(entry))
+            .filter_map(|entry| {
+                let source = lexical_normalize(&entry.source);
+                Some((
+                    entry.target.strip_prefix(self.live).ok()?.to_path_buf(),
+                    source.strip_prefix(&stored).ok()?.to_path_buf(),
+                ))
+            })
+            .sorted_by_key(|(live, _)| live.components().count())
+            .collect()
+    }
+
+    /// A directory on the way to an entry's source is renamed as a whole, so
+    /// that what else is in it is not left under the other name. When entries
+    /// spell the directory they share differently, it is renamed whichever
+    /// comes first, and an entry that keeps the other name moves alone.
+    fn plan_respelled(&self) -> Vec<(PathBuf, PathBuf)> {
+        let stored = lexical_normalize(self.stored);
+        // the other name an entry in the directory `live` has for it, given
+        // where its parent is
+        let renamed = |live: &Path, parent: &Path| {
+            let depth = live.components().count();
+            self.captured
+                .iter()
+                .filter(|(entry, _)| entry.starts_with(live))
+                .map(|(_, source)| {
+                    stored.join(source.components().take(depth).collect::<PathBuf>())
+                })
+                .find(|dir| dir.parent() == Some(parent) && dir.file_name() != live.file_name())
+        };
+        let mut renames = vec![];
+        // where the renames so far leave each live path
+        let mut located = HashMap::from([(PathBuf::new(), stored.clone())]);
+        for (entry, source) in &self.captured {
+            let mut live = PathBuf::new();
+            for name in entry.components() {
+                let parent = located[&live].clone();
+                let dotted = self.dot_prefix_in(&self.live.join(&live));
+                live.push(name);
+                let is_entry = live == *entry;
+                if located.contains_key(&live) && !is_entry {
+                    continue;
+                }
+                let from = located
+                    .get(&live)
+                    .cloned()
+                    .unwrap_or_else(|| parent.join(name));
+                let to = if is_entry {
+                    stored.join(source)
+                } else if dotted {
+                    renamed(&live, &parent).unwrap_or_else(|| from.clone())
+                } else {
+                    // the rest of it would deploy under the new name
+                    from.clone()
+                };
+                if from != to {
+                    renames.push((from, to.clone()));
+                }
+                located.insert(live.clone(), to);
+            }
+        }
+        renames
+    }
+
+    /// The path the captured `rel` has once the source is respelled.
+    fn respelled_path(&self, rel: &Path) -> PathBuf {
+        let stored = lexical_normalize(self.stored);
+        let mut path = stored.join(rel);
+        for (from, to) in &self.respelled {
+            if let Ok(rest) = path.strip_prefix(from) {
+                path = if rest.as_os_str().is_empty() {
+                    to.clone()
+                } else {
+                    to.join(rest)
+                };
+            }
+        }
+        path.strip_prefix(&stored)
+            .map_or_else(|_| rel.to_path_buf(), Path::to_path_buf)
+    }
+}
+
 /// Whether a source-relative (or entry-relative) path is dropped by the
 /// entry's `exclude` patterns. A pattern without `/` matches any single
 /// path component, so `exclude = ["mise.toml"]` drops that file wherever
@@ -5686,7 +6154,7 @@ pub(crate) fn rooted_pattern(pattern: &str) -> Option<&str> {
 /// to leave out**, so a path only that older reading drops is still
 /// dropped, with a warning to write `**` instead. When this is removed,
 /// bump `history::tracked::MATCHER_VERSION`: exclusions then match less.
-pub(crate) fn is_excluded(rel: &Path, patterns: &[glob::Pattern]) -> bool {
+pub fn is_excluded(rel: &Path, patterns: &[glob::Pattern]) -> bool {
     if is_selected(rel, patterns) {
         return true;
     }
@@ -5773,8 +6241,8 @@ pub fn directory_source_files(req: &FileRequest) -> Result<Vec<(PathBuf, PathBuf
 
 /// `dot_prefix` renames paths inside a directory; a single file keeps the
 /// target its entry names, so the option would silently do nothing.
-fn dot_prefix_file_source(req: &FileRequest) -> eyre::Report {
-    eyre::eyre!(
+fn dot_prefix_file_source(req: &FileRequest) -> jdx_err::Report {
+    jdx_err::err!(
         "[dotfiles].\"{}\": dot_prefix requires the source to be a directory: {}",
         req.target_raw,
         req.source.display_user()
@@ -5783,9 +6251,15 @@ fn dot_prefix_file_source(req: &FileRequest) -> eyre::Report {
 
 /// The path under an entry's target that a source-relative path deploys to.
 pub(crate) fn target_rel(req: &FileRequest, rel: &Path) -> PathBuf {
-    if !req.dot_prefix {
-        return rel.to_path_buf();
+    if req.dot_prefix {
+        undotted(rel)
+    } else {
+        rel.to_path_buf()
     }
+}
+
+/// `rel` with every `dot-name` in it as `.name`.
+fn undotted(rel: &Path) -> PathBuf {
     rel.components()
         .map(|component| match component {
             std::path::Component::Normal(name) => {
@@ -6216,7 +6690,7 @@ fn git_tracked_paths(source: &Path) -> Result<Vec<GitTrackedPath>> {
                 .iter()
                 .position(|byte| *byte == b'\t')
                 .ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "unexpected git ls-files output for {}",
                         source.display_user()
                     )
@@ -9171,6 +9645,12 @@ fn print_dir_entry_diffs(config: &Config, req: &FileRequest) -> Result<()> {
                 _ => return Err(err.into()),
             }
         } else {
+            if let Some((current, desired)) = copy_mode_drift(&source, &target)? {
+                miseprintln!(
+                    "  permissions differ: {}: {current:04o} (current) -> {desired:04o} (desired)",
+                    target.display_user()
+                );
+            }
             match file::read(&target) {
                 Ok(current) if current != desired => {
                     print_file_diff(config, &target, Some(&source), &current, &desired)?
@@ -9899,13 +10379,26 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                         {
                             continue;
                         }
+                        // with the same content only the mode is set, which
+                        // also works on a target nobody may write to
+                        #[cfg(unix)]
+                        if check_copy(&source, &target).is_ok_and(|s| s == FileState::Applied)
+                            && let Some((_, desired)) = copy_mode_drift(&source, &target)?
+                        {
+                            chmod_no_follow(&target, desired)?;
+                            written.push(target);
+                            continue;
+                        }
                         overwrite_recorded(&source, &target, written)?;
                     } else {
                         match std::fs::symlink_metadata(&target) {
                             // absent: recorded once it exists, even if the
                             // copy that created it then failed
                             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                create_recorded(&target, written, || file::copy(&source, &target))?;
+                                create_recorded(&target, written, || {
+                                    file::copy(&source, &target)?;
+                                    restore_copied_mode(&source, &target)
+                                })?;
                             }
                             // something else is there (a directory, say):
                             // a copy that fails leaves it as it was, so it
@@ -9946,6 +10439,9 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                 #[cfg(unix)]
                 if let Some(permissions) = req.permissions {
                     set_mode(&req.target, permissions)?;
+                }
+                if req.permissions.is_none() {
+                    restore_copied_mode(&req.source, &req.target)?;
                 }
             }
         }
@@ -10075,6 +10571,20 @@ fn write_target(req: &FileRequest, rendered: Option<&str>) -> Result<()> {
         FileMode::Fnox => write_private(&req.target, rendered.expect("content fnox stores")),
         mode => unreachable!("{} entries do not write one file", mode.name()),
     }
+}
+
+/// Give the file just copied to `target` its source's mode where the copy did
+/// not keep it whole: `fs::copy` can lose the setuid and setgid bits (Linux
+/// clears them when the content is written, macOS when it clones the file),
+/// and the target would then differ right after apply.
+fn restore_copied_mode(source: &Path, target: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some((_, desired)) = copy_mode_drift(source, target)? {
+        set_mode(target, desired)?;
+    }
+    #[cfg(not(unix))]
+    let _ = (source, target);
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -10561,7 +11071,7 @@ fn link_path(
 /// the link's directory is itself reached through a symlink). Otherwise the
 /// path runs between the canonical locations, and if even that cannot be
 /// worked out the link stays absolute.
-fn relative_link_path(source: &Path, target: &Path) -> PathBuf {
+pub fn relative_link_path(source: &Path, target: &Path) -> PathBuf {
     let Some(parent) = target.parent() else {
         return source.to_path_buf();
     };
@@ -13491,6 +14001,112 @@ source = "oldrc""#,
                 .to_string();
             assert!(err.contains(expected), "{entry}: {err}");
         }
+    }
+
+    /// A copy takes its source's mode, so a source whose mode alone changed is
+    /// drift. In a directory copy only the mode is set: the target is not
+    /// rewritten, which a read-only one would refuse.
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_only_change_of_a_copy_source_is_applied() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        };
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        file::create_dir_all(source.join("bin"))?;
+        file::write(source.join("bin/hello"), "hi")?;
+        file::write(source.join("bin/other"), "other")?;
+        mode(&source.join("bin/hello"), 0o444)?;
+
+        let tree = link_req(&source, &dir.path().join("tree"), FileMode::Copy);
+        let single = link_req(
+            &source.join("bin/hello"),
+            &dir.path().join("single"),
+            FileMode::Copy,
+        );
+        for req in [&tree, &single] {
+            apply_one(req, None, &mut vec![])?;
+            assert_eq!(check_rendered(req, None)?, FileState::Applied);
+        }
+
+        mode(&source.join("bin/hello"), 0o755)?;
+        assert_eq!(
+            check_rendered(&tree, None)?,
+            FileState::Differs("permissions of bin/hello differ".into())
+        );
+        assert_eq!(
+            check_rendered(&single, None)?,
+            FileState::Differs("permissions differ".into())
+        );
+        let hello = tree.target.join("bin/hello");
+        let inode = std::fs::metadata(&hello)?.ino();
+        for (req, target) in [(&tree, &hello), (&single, &single.target)] {
+            let mut written = vec![];
+            apply_one(req, None, &mut written)?;
+            assert_eq!(&written, std::slice::from_ref(target));
+            assert_eq!(permission_bits(&std::fs::metadata(target)?), 0o755);
+            assert_eq!(file::read_to_string(target)?, "hi");
+            assert_eq!(check_rendered(req, None)?, FileState::Applied);
+        }
+        assert_eq!(std::fs::metadata(&hello)?.ino(), inode);
+        Ok(())
+    }
+
+    /// One apply leaves a copy with every bit of its source's mode, also the
+    /// ones `fs::copy` can lose.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_copy_keeps_the_setuid_bit_of_its_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        file::create_dir_all(&source)?;
+        file::write(source.join("tool"), "tool")?;
+        set_mode(&source.join("tool"), 0o4755)?;
+
+        let tree = link_req(&source, &dir.path().join("tree"), FileMode::Copy);
+        let single = link_req(
+            &source.join("tool"),
+            &dir.path().join("single"),
+            FileMode::Copy,
+        );
+        for (req, target) in [
+            (&tree, tree.target.join("tool")),
+            (&single, single.target.clone()),
+        ] {
+            apply_one(req, None, &mut vec![])?;
+            assert_eq!(permission_bits(&std::fs::metadata(target)?), 0o4755);
+            assert_eq!(check_rendered(req, None)?, FileState::Applied);
+        }
+        Ok(())
+    }
+
+    /// A FIFO where a directory copy puts a file is written through, not
+    /// replaced, so it keeps its own mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_leaves_the_mode_of_a_fifo_in_its_place() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        file::create_dir_all(&source)?;
+        file::write(source.join("pipe"), "content")?;
+        set_mode(&source.join("pipe"), 0o755)?;
+        let tree = link_req(&source, &dir.path().join("tree"), FileMode::Copy);
+        let fifo = tree.target.join("pipe");
+        file::create_dir_all(&tree.target)?;
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR)?;
+        set_mode(&fifo, 0o600)?;
+
+        let reader = std::thread::spawn({
+            let fifo = fifo.clone();
+            move || std::fs::read(fifo)
+        });
+        apply_one(&tree, None, &mut vec![])?;
+        assert_eq!(reader.join().unwrap()?, b"content");
+        restore_copied_mode(&source.join("pipe"), &fifo)?;
+        assert_eq!(permission_bits(&std::fs::symlink_metadata(&fifo)?), 0o600);
+        Ok(())
     }
 
     #[cfg(unix)]

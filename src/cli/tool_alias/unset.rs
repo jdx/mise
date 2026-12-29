@@ -1,8 +1,8 @@
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::args::BackendArg;
-use crate::config::Config;
-use crate::config::config_file::ConfigFile;
+use crate::config::config_file::{self, ConfigFile};
+use crate::config::{Config, global_config_path};
 
 /// Remove a backend alias or a version alias from the global config
 ///
@@ -32,7 +32,9 @@ pub(super) struct ToolAliasUnset {
 
 impl ToolAliasUnset {
     pub(super) async fn run(self) -> Result<()> {
-        let mut global_config = Config::get().await?.global_config()?;
+        let config = Config::get().await?;
+        let _lock = config_file::lock_for_edit(&global_config_path())?;
+        let mut global_config = config.global_config()?;
         match self.alias {
             None => {
                 global_config.remove_backend_alias(&self.tool)?;

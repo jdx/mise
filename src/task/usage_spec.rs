@@ -12,9 +12,9 @@ use crate::config::Config;
 use crate::env;
 use crate::env_diff::EnvMap;
 use crate::task::task_script_parser::TaskScriptParser;
-use eyre::Result;
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::Result;
 use std::iter::once;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -257,8 +257,9 @@ impl Task {
                 None => parser,
             }
         } else {
-            match task_source_checker::source_baseline_path(self, config).await {
-                Ok(baseline) => parser.with_baseline(baseline),
+            match task_source_checker::source_baseline(self, config).await {
+                Ok(Some(baseline)) => parser.with_baseline(baseline),
+                Ok(None) => parser,
                 Err(err) => {
                     // Without a baseline `only_changed` falls back to reporting
                     // every source, which is the safe direction.

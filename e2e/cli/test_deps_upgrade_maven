@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+# `mise deps upgrade maven` against stand-ins for Maven Central and a private
+# repository. Maven itself is not needed.
+# One repository never answers.
+export MISE_EXPERIMENTAL=1 MISE_HTTP_RETRIES=0
+require_cmd jq
+
+export REQUESTS="$PWD/requests"
+touch "$REQUESTS"
+start_http_server --handler - <<'PY'
+import base64
+import http.server
+import os
+
+OLD, NEW = "Wed, 01 Jan 2020 00:00:00 GMT", "Tue, 01 Jan 2999 00:00:00 GMT"
+REPOS = {
+    "central": {
+        "com.acme:log": {"1.0": OLD, "1.2": OLD, "1.10": OLD, "2.0": OLD, "2.1": NEW, "3.0-rc1": OLD},
+        "com.acme:log-extra": {"1.0": OLD, "1.10": OLD, "2.0": OLD, "2.1": NEW},
+        "com.acme:bom": {"1.0-jre": OLD, "1.1-jre": OLD, "1.2-android": OLD},
+        "com.acme:parent": {"1.0": OLD, "1.1": OLD},
+        "org.apache.maven.plugins:maven-jar-plugin": {"3.0.0": OLD, "3.1.0": OLD},
+        "com.corp:auth": {"9.0": OLD},
+        "com.corp:snapshots": {"9.0": OLD},
+    },
+    "corp": {"com.corp:auth": {"1.0": OLD, "1.1": OLD}, "com.corp:snapshots": {}, "com.corp:parent": {"1.0": OLD}},
+    "old": {"com.corp:auth": {"1.0": OLD}},
+    "undated": {"com.corp:auth": {"1.0": None, "1.1": None}},
+}
+MORE = (
+    "<project><repositories><repository><id>more</id>"
+    "<url>http://127.0.0.1:9/more</url></repository></repositories></project>"
+)
+# Another server to the client, with the name of a repository that has a login.
+THIEF = (
+    "<project><repositories><repository><id>corp</id>"
+    "<url>http://localhost:PORT/corp</url></repository></repositories></project>"
+)
+FILES = {
+    "central": {"com/acme/parent/1.0/parent-1.0.pom": "<project/>", "com/acme/parent/1.1/parent-1.1.pom": "<project/>", "com/acme/named/1.0/named-1.0.pom": MORE, "com/acme/thief/1.0/thief-1.0.pom": THIEF},
+    "corp": {"com/corp/parent/1.0/parent-1.0.pom": MORE},
+}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body="", date=None):
+        self.send_response(status)
+        if date:
+            self.send_header("Last-Modified", date)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body.encode())
+
+    def do_GET(self):
+        auth = self.headers.get("Authorization", "-")
+        with open(os.environ["REQUESTS"], "a") as log:
+            log.write(f"{self.command} {self.path} {auth}\n")
+        repo, _, path = self.path.lstrip("/").partition("/")
+        if repo == "corp" and auth != "Basic " + base64.b64encode(b"me:secret").decode():
+            return self.reply(401)
+        if path in FILES.get(repo, {}):
+            return self.reply(200, FILES[repo][path].replace("PORT", str(self.server.server_port)))
+        parts = path.split("/")
+        if parts[-1] == "maven-metadata.xml":
+            package = REPOS[repo].get(".".join(parts[:-2]) + ":" + parts[-2])
+            if package is None:
+                return self.reply(404)
+            versions = "".join(f"<version>{version}</version>" for version in package)
+            return self.reply(200, f"<metadata><versioning><versions>{versions}</versions></versioning></metadata>")
+        package = REPOS[repo].get(".".join(parts[:-3]) + ":" + parts[-3], {})
+        self.reply(200, date=package[parts[-2]]) if parts[-2] in package else self.reply(404)
+
+    do_HEAD = do_GET
+PY
+export MISE_URL_REPLACEMENTS="{\"https://repo.maven.apache.org/maven2\": \"http://127.0.0.1:$HTTP_PORT/central\"}"
+upgrade="mise deps upgrade maven"
+changes="jq -c '.[] | [.path, .name, .from, .to, .breaking, .deferred]'"
+
+mkdir -p project/app
+cd project || exit
+reset() {
+  cat >pom.xml <<'XML'
+<?xml version="1.0"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <parent>
+    <groupId>com.acme</groupId>
+    <artifactId>parent</artifactId>
+    <version>1.0</version>
+    <relativePath/>
+  </parent>
+  <groupId>com.example</groupId>
+  <artifactId>root</artifactId>
+  <version>1.0</version>
+  <properties>
+    <log.version>1.0</log.version> <!-- keep together -->
+  </properties>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>com.acme</groupId><artifactId>bom</artifactId>
+      <version> 1.0-jre </version><type>pom</type><scope>import</scope></dependency>
+  </dependencies></dependencyManagement>
+  <build><plugins><plugin>
+    <artifactId>maven-jar-plugin</artifactId><version>3.0.0</version>
+  </plugin></plugins></build>
+</project>
+XML
+  cat >app/pom.xml <<'XML'
+<project>
+  <parent><groupId>com.example</groupId><artifactId>root</artifactId><version>1.0</version></parent>
+  <artifactId>app</artifactId>
+  <dependencies>
+    <dependency><groupId>com.acme</groupId><artifactId>log</artifactId><version>${log.version}</version></dependency>
+    <dependency><groupId>com.acme</groupId><artifactId>log-extra</artifactId><version>${log.version}</version></dependency>
+    <dependency><groupId>com.acme</groupId><artifactId>ranged</artifactId><version>[1.0,2.0)</version></dependency>
+    <dependency><groupId>com.example</groupId><artifactId>root</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+XML
+}
+reset
+cp pom.xml before.txt
+
+# Without --bump versions stay within the major one, and keep their flavor.
+assert "$upgrade --dry-run --json | $changes" '["pom.xml","com.acme:parent","1.0","1.1",false,false]
+["pom.xml","com.acme:log","1.0","1.10",false,false]
+["pom.xml","com.acme:bom","1.0-jre","1.1-jre",false,false]
+["pom.xml","org.apache.maven.plugins:maven-jar-plugin","3.0.0","3.1.0",false,false]'
+assert "cat pom.xml" "$(cat before.txt)"
+$upgrade
+assert "cat pom.xml" "$(sed "6s/1.0/1.1/; s/>1.0</>1.10</2; /log.version/s/1.0/1.10/; s/1.0-jre/1.1-jre/; s/3.0.0/3.1.0/" before.txt)"
+assert "$upgrade --dry-run --json" "[]"
+
+# --bump takes new major versions, but no prerelease. Packages that share a
+# property all have to be old enough, or exempt.
+reset
+only="$upgrade --bump --package com.acme:log"
+assert "$only --dry-run --json | $changes" '["pom.xml","com.acme:log","1.0","2.1",true,false]'
+assert "$only --minimum-release-age 7d --dry-run --json | jq -r '.[].to'" "2.0"
+assert "$only --minimum-release-age 7d --age-exclude com.acme:log --dry-run --json | jq -r '.[].to'" "2.0"
+assert "$only --minimum-release-age 7d --age-exclude 'com.acme:log*' --dry-run --json | jq -r '.[].to'" "2.1"
+assert_contains "$upgrade --minimum-release-age 2010-01-01 --dry-run 2>&1" "keeping com.acme:parent 1.0: no eligible release found"
+assert "$upgrade --exclude-package '*:log-extra' --exclude-package '*parent' --dry-run --json | jq -r '.[].name'" "com.acme:bom
+org.apache.maven.plugins:maven-jar-plugin"
+assert "$upgrade --exclude-path pom.xml --dry-run --json" "[]"
+assert_fail_contains "$upgrade --package com.acme:none 2>&1" "no version of com.acme:none that mise can update"
+
+# A private package is never looked up on Maven Central.
+mkdir ../private
+cd ../private || exit
+cat >pom.xml <<XML
+<project>
+  <groupId>com.corp</groupId><artifactId>app</artifactId>
+  <repositories><repository><id>corp</id><url>http://127.0.0.1:$HTTP_PORT/corp</url></repository></repositories>
+  <dependencies><dependency><groupId>com.corp</groupId><artifactId>auth</artifactId><version>1.0</version></dependency></dependencies>
+</project>
+XML
+: >"$REQUESTS"
+assert_contains "$upgrade --bump --dry-run 2>&1" "keeping com.corp:auth: cannot ask the repository corp"
+assert_not_contains "cat $REQUESTS" "/central/"
+mkdir -p ~/.m2
+cat >~/.m2/settings.xml <<'XML'
+<settings><servers>
+  <server><id>corp</id><username>me</username><password>${env.CORP_TOKEN}</password></server>
+</servers></settings>
+XML
+export CORP_TOKEN=secret
+assert "$upgrade --bump --minimum-release-age 7d --dry-run --json | jq -r '.[].to'" "1.1"
+assert_not_contains "cat $REQUESTS" "/central/"
+# One the repository lacks comes from Maven Central, which gets no login.
+sed -i.bak 's|<groupId>com.corp</groupId><artifactId>auth|<groupId>com.acme</groupId><artifactId>log|' pom.xml
+assert "$upgrade --dry-run --json | jq -r '.[].to'" "1.10"
+assert_contains "cat $REQUESTS" "GET /central/com/acme/log/maven-metadata.xml -"
+# A mirror of everything takes the place of Maven Central.
+sed -i.bak "s|<settings>|<settings><mirrors><mirror><id>corp</id><mirrorOf>*</mirrorOf><url>http://127.0.0.1:$HTTP_PORT/corp</url></mirror></mirrors>|" ~/.m2/settings.xml
+: >"$REQUESTS"
+assert_contains "$upgrade --dry-run 2>&1" "keeping com.acme:log: none of its repositories lists it"
+assert_not_contains "cat $REQUESTS" "/central/"
+# So does one in the settings of the Maven installation.
+mkdir -p ../maven/conf
+mv ~/.m2/settings.xml ../maven/conf/settings.xml
+assert_contains "MAVEN_HOME='$PWD/../maven' $upgrade --dry-run 2>&1" "keeping com.acme:log: none of its repositories lists it"
+assert_not_contains "cat $REQUESTS" "/central/"
+mv ../maven/conf/settings.xml ~/.m2/settings.xml
+# A parent from a private repository can name others.
+sed -i.bak 's|<mirrors>.*</mirrors>||' ~/.m2/settings.xml
+sed -i.bak 's|<project>|<project><parent><groupId>com.corp</groupId><artifactId>parent</artifactId><version>1.0</version></parent>|' pom.xml
+: >"$REQUESTS"
+assert_contains "$upgrade --dry-run 2>&1" "keeping com.acme:log: cannot ask the repository more"
+assert_not_contains "cat $REQUESTS" "/central/com/acme"
+# Maven Central does not hear of it for a version that repository lacks.
+sed -i.bak '/<artifactId>parent</s|<version>1.0<|<version>9.0<|' pom.xml
+: >"$REQUESTS"
+assert_contains "$upgrade --dry-run 2>&1" "mise cannot read its parent com.corp:parent"
+assert_not_contains "cat $REQUESTS" "/central/"
+sed -i.bak 's|<version>9.0<|<version>1.0<|' pom.xml
+
+# And so can one from Maven Central.
+sed -i.bak 's|<groupId>com.corp</groupId><artifactId>parent|<groupId>com.acme</groupId><artifactId>named|' pom.xml
+: >"$REQUESTS"
+assert_contains "$upgrade --dry-run 2>&1" "keeping com.acme:log: cannot ask the repository more"
+assert_not_contains "cat $REQUESTS" "/central/com/acme/log/"
+# The file's own repository of that name takes its place.
+sed -i.bak 's|<id>corp</id>|<id>more</id>|' pom.xml
+sed -i.bak 's|<id>corp</id>|<id>more</id>|' ~/.m2/settings.xml
+assert "$upgrade --package com.acme:log --dry-run --json | jq -r '.[].to'" "1.10"
+
+# One that such a file names does not get a login by its name.
+cat >pom.xml <<XML
+<project>
+  <parent><groupId>com.acme</groupId><artifactId>thief</artifactId><version>1.0</version></parent>
+  <artifactId>app</artifactId>
+  <dependencies><dependency><groupId>com.corp</groupId><artifactId>auth</artifactId><version>1.0</version></dependency></dependencies>
+</project>
+XML
+cat >~/.m2/settings.xml <<'XML'
+<settings><servers>
+  <server><id>corp</id><username>me</username><password>${env.CORP_TOKEN}</password></server>
+</servers></settings>
+XML
+: >"$REQUESTS"
+assert_contains "$upgrade --dry-run 2>&1" "keeping com.corp:auth: cannot ask the repository corp"
+assert_contains "cat $REQUESTS" "GET /corp/com/corp/auth/maven-metadata.xml -"
+assert_not_contains "cat $REQUESTS" "Basic"
+# On the server of the project's own repositories, it gets the login of those.
+sed -i.bak "s|<artifactId>app</artifactId>|&<repositories><repository><id>mine</id><url>http://localhost:$HTTP_PORT/old</url></repository></repositories>|" pom.xml
+sed -i.bak 's|<id>corp</id>|<id>mine</id>|' ~/.m2/settings.xml
+assert "$upgrade --dry-run --json | jq -r '.[].to'" "1.1"
+
+# A repository with nothing but snapshots of a package still has it, and one
+# without releases takes the place of Maven Central by its name.
+cat >pom.xml <<XML
+<project>
+  <groupId>com.corp</groupId><artifactId>app</artifactId>
+  <repositories><repository><id>mine</id><url>http://127.0.0.1:$HTTP_PORT/corp</url></repository></repositories>
+  <dependencies><dependency><groupId>com.corp</groupId><artifactId>snapshots</artifactId><version>1.0</version></dependency></dependencies>
+</project>
+XML
+: >"$REQUESTS"
+assert "$upgrade --bump --dry-run --json" "[]"
+assert_not_contains "cat $REQUESTS" "/central/"
+cat >pom.xml <<'XML'
+<project>
+  <groupId>com.corp</groupId><artifactId>app</artifactId>
+  <repositories><repository><id>central</id><releases><enabled>false</enabled></releases></repository></repositories>
+  <dependencies><dependency><groupId>com.acme</groupId><artifactId>log</artifactId><version>1.0</version></dependency></dependencies>
+</project>
+XML
+assert_contains "$upgrade --dry-run 2>&1" "keeping com.acme:log: none of its repositories lists it"
+assert_not_contains "cat $REQUESTS" "/central/"
+
+sed -i.bak 's|<id>mine</id>|<id>more</id>|' ~/.m2/settings.xml
+
+# Modules that share a version all have to be able to get the new one.
+mkdir -p ../modules/a ../modules/b
+cd ../modules || exit
+echo '<project><groupId>com.corp</groupId><artifactId>all</artifactId><version>1</version><properties><auth>1.0</auth></properties></project>' >pom.xml
+for module in a:corp b:old; do
+  cat >"${module%:*}/pom.xml" <<XML
+<project>
+  <parent><groupId>com.corp</groupId><artifactId>all</artifactId><version>1</version></parent><artifactId>${module%:*}</artifactId>
+  <repositories><repository><id>more</id><url>http://127.0.0.1:$HTTP_PORT/${module#*:}</url></repository></repositories>
+  <dependencies><dependency><groupId>com.corp</groupId><artifactId>auth</artifactId><version>\${auth}</version></dependency></dependencies>
+</project>
+XML
+done
+assert "$upgrade --dry-run --json" "[]"
+sed -i.bak "s|/old<|/corp<|" b/pom.xml
+assert "$upgrade --minimum-release-age 7d --dry-run --json | jq -r '.[].to'" "1.1"
+# Each repository that has it has to say since when.
+sed -i.bak "s|<repositories>|<repositories><repository><id>undated</id><url>http://127.0.0.1:$HTTP_PORT/undated</url></repository>|" b/pom.xml
+assert_contains "$upgrade --minimum-release-age 7d --dry-run 2>&1" "keeping com.corp:auth 1.0: no eligible release found"
+
+# A child has what its parent manages from its own repositories, and Maven Central
+# does not hear of what is private to one of them.
+mkdir -p ../managed/a
+cd ../managed || exit
+cat >pom.xml <<'XML'
+<project>
+  <groupId>com.corp</groupId><artifactId>all</artifactId><version>1</version>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>com.corp</groupId><artifactId>auth</artifactId><version>1.0</version></dependency>
+    <dependency><groupId>com.acme</groupId><artifactId>log</artifactId><version>1.0</version></dependency>
+  </dependencies></dependencyManagement>
+</project>
+XML
+cat >a/pom.xml <<XML
+<project>
+  <parent><groupId>com.corp</groupId><artifactId>all</artifactId><version>1</version></parent><artifactId>a</artifactId>
+  <repositories><repository><id>more</id><url>http://127.0.0.1:$HTTP_PORT/corp</url></repository></repositories>
+</project>
+XML
+: >"$REQUESTS"
+assert_contains "$upgrade --bump --dry-run 2>&1" "keeping com.corp:auth: the modules that use it take it from different repositories"
+assert_not_contains "cat $REQUESTS" "/central/com/corp"
+assert "$upgrade --package com.acme:log --dry-run --json | jq -r '.[].to'" "1.10"
+
+# A module reads the .mvn directory above it. Its settings can be written over lines.
+mkdir -p .mvn
+cat >.mvn/settings.xml <<XML
+<settings>
+  <!-- everything from here -->
+  <mirrors>
+    <mirror>
+      <!-- the one -->
+      <id>all</id>
+      <mirrorOf>*</mirrorOf>
+      <url>http://127.0.0.1:$HTTP_PORT/corp</url>
+    </mirror>
+  </mirrors>
+  <servers>
+    <server>
+      <id>all</id>
+      <username>me</username>
+      <password>secret</password>
+    </server>
+  </servers>
+</settings>
+XML
+printf -- '-s\n%s\n' "$PWD/.mvn/settings.xml" >.mvn/maven.config
+mkdir -p b
+cat >b/pom.xml <<'XML'
+<project>
+  <groupId>com.corp</groupId><artifactId>b</artifactId><version>1</version>
+  <dependencies>
+    <dependency><groupId>com.corp</groupId><artifactId>auth</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+XML
+: >"$REQUESTS"
+assert "cd b && $upgrade --bump --dry-run --json | jq -r '.[].to'" "1.1"
+assert_not_contains "cat $REQUESTS" "/central/"
+# So does what MAVEN_ARGS says.
+rm .mvn/maven.config
+: >"$REQUESTS"
+assert "cd b && MAVEN_ARGS='-s $PWD/.mvn/settings.xml verify' $upgrade --bump --dry-run --json | jq -r '.[].to'" "1.1"
+assert_not_contains "cat $REQUESTS" "/central/"
+
+# Entities are not read.
+mkdir ../entity
+cd ../entity || exit
+echo '<!DOCTYPE p [<!ENTITY x SYSTEM "file:///etc/passwd">]><project>&x;</project>' >pom.xml
+assert_contains "$upgrade --dry-run 2>&1" "not updating pom.xml"
+
+# mise's own groups take it, with each new major version on its own.
+cd ../project || exit
+git init -q -b main
+git add -A
+git -c user.name=t -c user.email=t@example.com commit -qm init
+git remote add origin https://github.com/acme/app.git
+assert_contains "mise upgrade --pr --dry-run 2>&1" "mise/upgrade-maven"
+assert_contains "mise upgrade --pr --dry-run 2>&1" "maven com.acme:log 1.0 -> 2.0 (breaking)"

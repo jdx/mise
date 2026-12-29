@@ -46,7 +46,11 @@ echo "=== a version that cannot be reinstalled is moved as it is, and is not an 
 # the dummy plugin refuses to install this version
 mkdir -p "$installs/dummy/other-dummy/bin"
 echo kept >"$installs/dummy/other-dummy/marker"
+# Rebuilding aliases after the failed reinstall resolves the active legacy version.
+echo '[tools]' >mise.toml
+echo 'dummy = "other-dummy"' >>mise.toml
 assert_contains "mise installs migrate dummy@other-dummy 2>&1" "relocated dummy@other-dummy"
+: >mise.toml
 legacy_moved="$(readlink "$installs/dummy/other-dummy")"
 assert_matches "echo '$legacy_moved'" "^\.\./dummy-[a-z2-7]{8}\$"
 # the same files, now an identity installation behind the version link

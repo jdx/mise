@@ -16,7 +16,7 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use eyre::{Result, WrapErr, bail, eyre};
+use jdx_err::{Result, WrapErr, bail, err};
 use url::Url;
 
 pub use mise_config::repos::RepoTomlConfig;
@@ -609,7 +609,7 @@ fn finish_clone(request: &RepoRequest) -> Result<()> {
         // branch, and later steps such as dotfiles must not run against it
         // as if it were `ref`, even for an optional repo.
         git_run(&request.path, &["checkout", checkout_ref_for(git_ref)]).map_err(|err| {
-            eyre!("{err:#}; {request} was cloned but is not at {git_ref} yet, so the run stops")
+            err!("{err:#}; {request} was cloned but is not at {git_ref} yet, so the run stops")
         })?;
         if request.submodules {
             let args = submodule_update_args(request);
@@ -730,28 +730,26 @@ fn update_to_ref(request: &RepoRequest, git_ref: &str, dry_run: bool) -> Result<
 fn return_to_position(
     request: &RepoRequest,
     original: Option<Vec<String>>,
-    err: eyre::Report,
-) -> eyre::Report {
+    err: jdx_err::Report,
+) -> jdx_err::Report {
     let Some(original) = original else {
-        return eyre!(
-            "{err:#}; {request} had no commits, so it cannot be returned to where it was"
-        );
+        return err!("{err:#}; {request} had no commits, so it cannot be returned to where it was");
     };
     // returning would carry local changes made meanwhile onto the old ref
     match is_clean(&request.path) {
         Ok(true) => {}
         Ok(false) => {
-            return eyre!(
+            return err!(
                 "{err:#}; repos: {request} has local changes; commit, stash, or clean them before bootstrap"
             );
         }
         Err(clean) => {
-            return eyre!("{err:#}; and checking {request} for local changes failed: {clean:#}");
+            return err!("{err:#}; and checking {request} for local changes failed: {clean:#}");
         }
     }
     let original: Vec<&str> = original.iter().map(String::as_str).collect();
     if let Err(restore) = git_run(&request.path, &original) {
-        return eyre!("{err:#}; and returning {request} to where it was failed: {restore:#}");
+        return err!("{err:#}; and returning {request} to where it was failed: {restore:#}");
     }
     err
 }
@@ -774,7 +772,7 @@ fn checkout_is_at(path: &Path, git_ref: &str) -> bool {
 /// run, even for an optional repo.
 fn checkout_position(request: &RepoRequest) -> Result<Option<Vec<String>>> {
     read_checkout_position(request)
-        .map_err(|err| eyre!("repos: {request}: could not read where the checkout is: {err:#}"))
+        .map_err(|err| err!("repos: {request}: could not read where the checkout is: {err:#}"))
 }
 
 fn read_checkout_position(request: &RepoRequest) -> Result<Option<Vec<String>>> {
@@ -1286,8 +1284,8 @@ impl std::fmt::Display for GitFailure {
 
 impl std::error::Error for GitFailure {}
 
-fn git_failure(message: String) -> eyre::Report {
-    eyre::Report::new(GitFailure(message))
+fn git_failure(message: String) -> jdx_err::Report {
+    jdx_err::Report::new(GitFailure(message))
 }
 
 /// `git -C <path>`, for a checkout with a working tree.
@@ -2534,7 +2532,11 @@ config = ["a.b=c", "d.e=f"]"#,
             submodules: true,
             ..Default::default()
         };
-        assert!(!clone_command_parts(&request).contains(&"--recurse-submodules".to_string()));
+        assert!(
+            !clone_command_parts(&request)
+                .iter()
+                .any(|i| i == "--recurse-submodules")
+        );
     }
 
     #[test]

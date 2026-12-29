@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::path::PathBuf;
 
-use eyre::{Result, bail};
 #[cfg(unix)]
 use indexmap::IndexSet;
+use jdx_err::{Result, bail};
 
 #[cfg(unix)]
 use crate::config::Config;

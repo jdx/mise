@@ -1,16 +1,16 @@
 //! Locked cleanup of regular stores. A prefix is evidence to keep an
 //! object. No prefix, slot, receipt or flake cache is a deletion target.
 use super::{
-    NixRoot, check_locked_directory, open_directory, owned_by_mise, private, short_root,
-    validate_root,
+    NixRoot, check_locked_directory, leftover_hint, open_directory, owned_by_mise, private,
+    short_root, validate_root,
 };
 use crate::config::Settings;
 use crate::dirs;
-use eyre::{Result, WrapErr, ensure};
 use jdix_lib::nix::{
     Client, Object,
     gc::{Collected, Registry, Root, RootKind},
 };
+use jdx_err::{Result, WrapErr, ensure};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -36,6 +36,8 @@ impl NixRoot {
             std::env::var_os("MISE_NIX_ROOT").is_none(),
             "cannot collect a custom MISE_NIX_ROOT"
         );
+        // First, as it works on every file system, and what killed a build also stops the rest.
+        remove_unfinished_builds(&dirs::DATA, &short_root()?, dry_run)?;
         let client = Client::default();
         let purpose = Purpose::Cleanup(check_volume);
         let stores = Stores::lock(&dirs::DATA, &short_root()?, &client, purpose)?;
@@ -67,6 +69,30 @@ impl NixRoot {
         }
         Ok(())
     }
+}
+
+fn remove_unfinished_builds(data: &Path, short: &Path, dry_run: bool) -> Result<()> {
+    if !present(data)? {
+        return Ok(());
+    }
+    let data = data.canonicalize()?;
+    for root in [data.join("nix"), short.to_owned()] {
+        let local = root.join("runtime/local");
+        if root.is_symlink() || !present(&local)? || !owned_by_mise(&root, &data) {
+            continue;
+        }
+        // Not through a link, which could lead to files of the user.
+        if let Err(err) = private(&root.join("runtime")).and_then(|()| private(&local)) {
+            warn!("not looking for unfinished local Nix builds: {err:#}");
+            continue;
+        }
+        let count = super::super::flake::remove_unfinished(&local, dry_run)?;
+        if count > 0 {
+            let done = if dry_run { "[dryrun]" } else { "removed" };
+            info!("{} {done} unfinished builds: {count}", root.display());
+        }
+    }
+    Ok(())
 }
 
 fn removed(count: usize) -> String {
@@ -185,8 +211,9 @@ impl Store {
     ) -> Result<bool> {
         ensure!(
             !data.starts_with(path) && owned_by_mise(path, data),
-            "unowned Nix root at {}",
-            path.display()
+            "unowned Nix root at {}{}",
+            path.display(),
+            leftover_hint(path, data).map_or(String::new(), |hint| format!(". {hint}"))
         );
         let owner = path.join(".mise-data").symlink_metadata()?;
         ensure!(
@@ -303,26 +330,35 @@ impl Store {
     }
 }
 
-fn check_volume(path: &Path, parent: &File) -> Result<()> {
-    let volume = nix::sys::statfs::fstatfs(parent)?;
+/// Whether cleanup can trust the inode numbers of this file system.
+pub(super) fn can_clean_up(volume: &nix::sys::statfs::Statfs) -> bool {
     #[cfg(target_os = "linux")]
-    let supported = {
+    {
         use nix::sys::statfs::{EXT4_SUPER_MAGIC, FsType};
         // nix leaves XFS_SUPER_MAGIC out on musl, so spell out the magic
         // ("XFSB") to keep the musl release targets building.
         const XFS_SUPER_MAGIC: FsType = FsType(0x5846_5342);
+        matches!(volume.filesystem_type(), EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        volume.filesystem_type_name() == "apfs"
+    }
+}
+
+fn check_volume(path: &Path, parent: &File) -> Result<()> {
+    let volume = nix::sys::statfs::fstatfs(parent)?;
+    #[cfg(target_os = "linux")]
+    {
         let mounts = fs::read("/proc/self/mountinfo")?;
         let visible = crate::linux_mounts::visible(&mounts);
         ensure!(
             !visible.is_empty() && visible.iter().all(|m| !m.mount_point.starts_with(path)),
             "cannot collect a mounted Nix root or cross a nested mount"
         );
-        matches!(volume.filesystem_type(), EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC)
-    };
-    #[cfg(target_os = "macos")]
-    let supported = volume.filesystem_type_name() == "apfs";
+    }
     ensure!(
-        supported,
+        can_clean_up(&volume),
         "mise can only clean up a Nix store on ext4, XFS or APFS. {} is on another file system, \
          such as Btrfs, ZFS or the overlay of a container. Installed tools work there, but \
          unused packages stay on disk",

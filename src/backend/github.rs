@@ -22,7 +22,7 @@ use crate::toolset::{
 };
 use crate::{backend::Backend, forgejo, github, gitlab};
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use jiff::Timestamp;
 use regex::Regex;
 use std::borrow::Cow;
@@ -63,10 +63,10 @@ struct HiddenByCutoff {
 
 /// Why a candidate tag gave no asset. A release the cutoff hides counts as a
 /// tag that is not there, so the version's other spellings are tried.
-struct TagError(eyre::Report);
+struct TagError(jdx_err::Report);
 
-impl From<eyre::Report> for TagError {
-    fn from(err: eyre::Report) -> Self {
+impl From<jdx_err::Report> for TagError {
+    fn from(err: jdx_err::Report) -> Self {
         Self(err)
     }
 }
@@ -76,7 +76,7 @@ impl VerifiableError for TagError {
         self.0.is::<HiddenByCutoff>() || self.0.is_not_found()
     }
 
-    fn into_eyre(self) -> eyre::Report {
+    fn into_eyre(self) -> jdx_err::Report {
         self.0
     }
 }
@@ -204,7 +204,7 @@ impl<'a> GitBackendOptions<'a> {
             })
             .map(Some)
             .ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "invalid attestations_since {value}: expected a complete semantic version \
                      in quotes, such as \"1.2.0\""
                 )
@@ -275,7 +275,7 @@ impl<'a> GitBackendOptions<'a> {
             .plain_str("version_regex")
             .map(|pattern| {
                 Regex::new(&pattern)
-                    .map_err(|e| eyre::eyre!("invalid version_regex {pattern:?}: {e}"))
+                    .map_err(|e| jdx_err::err!("invalid version_regex {pattern:?}: {e}"))
             })
             .transpose()?;
         Ok(TagFilter {
@@ -667,7 +667,7 @@ fn ensure_required_provenance(
     verified: Option<&ProvenanceType>,
 ) -> Result<()> {
     match required {
-        Some(required) if verified != Some(required) => Err(eyre::eyre!(
+        Some(required) if verified != Some(required) => Err(jdx_err::err!(
             "mise registry or attestations_since requires {required} provenance for {tv} but {}. \
              This may indicate a downgrade attack.",
             verified.map_or_else(
@@ -702,10 +702,10 @@ async fn asset_download(
 
 /// `err`, a failed download of `asset`, with the reason when only workflow artifacts have it.
 fn explain_download_error(
-    err: eyre::Report,
+    err: jdx_err::Report,
     asset: &ReleaseAsset,
     opts: &GitBackendOptions<'_>,
-) -> eyre::Report {
+) -> jdx_err::Report {
     if workflow::is_artifact_url(&asset.url) {
         workflow::explain_download_error(err, &asset.name, &opts.api_url())
     } else {
@@ -725,7 +725,7 @@ impl asset_matcher::ChecksumSource for ForgeChecksumSource<'_> {
     async fn fetch_text(&self, file: &Asset) -> Result<String> {
         // Before the headers: finding a forge token can refresh it over the
         // network, and the download would be refused offline anyway.
-        eyre::ensure!(!Settings::get().offline(), "offline mode is enabled");
+        jdx_err::ensure!(!Settings::get().offline(), "offline mode is enabled");
         let forge_headers = |url: &str| {
             if self.backend.is_gitlab() {
                 gitlab::get_headers(url, &self.api_url)
@@ -1227,16 +1227,16 @@ struct AttestedFiles {
     _scratch: Option<tempfile::TempDir>,
 }
 
-fn github_attestations_disabled_for_tool_error(tv: &ToolVersion) -> eyre::Report {
-    eyre::eyre!(
+fn github_attestations_disabled_for_tool_error(tv: &ToolVersion) -> jdx_err::Report {
+    jdx_err::err!(
         "Lockfile requires github-attestations provenance for {tv} but \
          github_attestations is disabled for this tool. Re-run `mise lock` \
          to refresh the lockfile, or remove github_attestations = false."
     )
 }
 
-fn slsa_signer_missing_error(tv: &ToolVersion) -> eyre::Report {
-    eyre::eyre!(
+fn slsa_signer_missing_error(tv: &ToolVersion) -> jdx_err::Report {
+    jdx_err::err!(
         "Lockfile requires SLSA provenance for {tv}, but this tool has no expected signer. \
          Set slsa_signer_identity and slsa_signer_issuer in the tool options, \
          or refresh the lockfile after choosing another verification method."
@@ -1256,8 +1256,8 @@ fn forge_download_name(url: &str) -> String {
 /// without provenance it can verify is refused rather than installed unchecked:
 /// replacing the binary and deleting (or emptying) its provenance is exactly
 /// what the signer is there to catch.
-fn slsa_provenance_missing_error(tv: &ToolVersion, asset_name: &str) -> eyre::Report {
-    eyre::eyre!(
+fn slsa_provenance_missing_error(tv: &ToolVersion, asset_name: &str) -> jdx_err::Report {
+    jdx_err::err!(
         "slsa_signer_identity is set for {tv} but the release has no verifiable SLSA \
          provenance for {asset_name}. Remove the slsa_signer options if the tool does \
          not publish SLSA provenance."
@@ -1591,13 +1591,13 @@ impl Backend for UnifiedGitBackend {
         tv: &ToolVersion,
         target: &PlatformTarget,
         locked_platform: Option<&PlatformInfo>,
-    ) -> Option<eyre::Report> {
+    ) -> Option<jdx_err::Report> {
         let patterns = self
             .options(&tv.request.options())
             .additional_asset_patterns_for_target(target);
         self.locked_additional_artifacts_incomplete(tv, target, &patterns, locked_platform)
             .then(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "No matching complete lockfile artifact list found for {} on platform {} (--locked mode)",
                     tv.style(),
                     target.to_key()
@@ -1857,7 +1857,7 @@ impl Backend for UnifiedGitBackend {
     async fn latest_stable_version_info(
         &self,
         config: &Arc<Config>,
-    ) -> eyre::Result<Option<VersionInfo>> {
+    ) -> jdx_err::Result<Option<VersionInfo>> {
         if Settings::get().offline() {
             trace!("Skipping latest stable version due to offline mode");
             return Ok(None);
@@ -1947,7 +1947,7 @@ impl Backend for UnifiedGitBackend {
         &self,
         config: &Arc<Config>,
         version: &str,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         if Settings::get().offline() || self.is_gitlab() || self.is_forgejo() {
             return Ok(None);
         }
@@ -2079,7 +2079,7 @@ impl Backend for UnifiedGitBackend {
                         locked_platform,
                     ) =>
             {
-                eyre::bail!(
+                jdx_err::bail!(
                     "No matching complete lockfile artifact list found for {} on platform {} (--locked mode)",
                     tv.style(),
                     platform_key
@@ -2175,7 +2175,7 @@ impl Backend for UnifiedGitBackend {
                     self.create_symlink_bin_dir(&tv, bins)?;
                 }
             }
-            eyre::Ok(())
+            jdx_err::Ok(())
         })
     }
 
@@ -2482,7 +2482,7 @@ impl UnifiedGitBackend {
             // The registry describes releases on github.com, but the option was
             // set for this tool: refuse rather than install unchecked.
             if configured {
-                return Err(eyre::eyre!(
+                return Err(jdx_err::err!(
                     "attestations_since requires GitHub artifact attestations for {tv} but the \
                      configured api_url ({api_url}) does not serve attestations. Remove \
                      attestations_since or the custom api_url."
@@ -2685,7 +2685,7 @@ impl UnifiedGitBackend {
             }
         }
         first_release.ok_or_else(|| {
-            not_found.unwrap_or_else(|| eyre::eyre!("No matching release found for {version}"))
+            not_found.unwrap_or_else(|| jdx_err::err!("No matching release found for {version}"))
         })
     }
 
@@ -2752,7 +2752,7 @@ impl UnifiedGitBackend {
                                 "failed to create GitHub attestation source for {owner}/{repo_name}, skipping attestation provenance: {e}"
                             );
                         } else {
-                            return Err(eyre::eyre!(
+                            return Err(jdx_err::err!(
                                 "failed to create GitHub attestation source for {owner}/{repo_name}: {e}"
                             ));
                         }
@@ -2765,7 +2765,7 @@ impl UnifiedGitBackend {
                                 "GitHub attestation API query failed for {owner}/{repo_name}, skipping attestation provenance: {e}"
                             );
                         } else {
-                            return Err(eyre::eyre!(
+                            return Err(jdx_err::err!(
                                 "GitHub attestation API query failed for {owner}/{repo_name}: {e}"
                             ));
                         }
@@ -2893,7 +2893,7 @@ impl UnifiedGitBackend {
                         return Ok(Some(ProvenanceType::GithubAttestations));
                     }
                     Ok(false) => {
-                        return Err(eyre::eyre!(
+                        return Err(jdx_err::err!(
                             "GitHub artifact attestations verification returned false"
                         ));
                     }
@@ -2901,7 +2901,7 @@ impl UnifiedGitBackend {
                         debug!("no GitHub attestations found at lock time, trying SLSA");
                     }
                     Err(e) => {
-                        return Err(eyre::eyre!(
+                        return Err(jdx_err::err!(
                             "GitHub artifact attestations verification failed: {e}"
                         ));
                     }
@@ -2979,7 +2979,7 @@ impl UnifiedGitBackend {
                         }));
                     }
                     Ok(false) => {
-                        return Err(eyre::eyre!("SLSA provenance verification failed"));
+                        return Err(jdx_err::err!("SLSA provenance verification failed"));
                     }
                     Err(e) => {
                         if crate::github::sigstore::is_slsa_subject_mismatch(&e) {
@@ -3007,12 +3007,12 @@ impl UnifiedGitBackend {
                                     }));
                                 }
                                 Ok(false) => {
-                                    return Err(eyre::eyre!(
+                                    return Err(jdx_err::err!(
                                         "SLSA archive content verification failed"
                                     ));
                                 }
                                 Err(content_err) => {
-                                    return Err(eyre::eyre!(
+                                    return Err(jdx_err::err!(
                                         "SLSA archive content verification error: {content_err}"
                                     ));
                                 }
@@ -3020,7 +3020,7 @@ impl UnifiedGitBackend {
                         } else if is_slsa_format_issue(&e) {
                             debug!("SLSA provenance file not in verifiable format: {e}");
                         } else {
-                            return Err(eyre::eyre!("SLSA verification error: {e}"));
+                            return Err(jdx_err::err!("SLSA verification error: {e}"));
                         }
                     }
                 }
@@ -3030,7 +3030,7 @@ impl UnifiedGitBackend {
         if settings.slsa && settings.github.slsa && opts.slsa_signer().is_some() {
             return Err(slsa_provenance_missing_error(tv, &asset.name));
         }
-        Err(eyre::eyre!(
+        Err(jdx_err::err!(
             "provenance was detected but could not be verified at lock time"
         ))
     }
@@ -3406,7 +3406,7 @@ impl UnifiedGitBackend {
         if let Some(checksum) = &artifact.checksum {
             ctx.pr.set_message(format!("checksum {filename}"));
             let Some((algorithm, expected)) = checksum.split_once(':') else {
-                eyre::bail!("Invalid checksum: {checksum}");
+                jdx_err::bail!("Invalid checksum: {checksum}");
             };
             crate::hash::ensure_checksum(file_path, expected, Some(ctx.pr.as_ref()), algorithm)?;
         } else if Settings::get().lockfile_enabled() {
@@ -3418,7 +3418,7 @@ impl UnifiedGitBackend {
         if let Some(expected_size) = artifact.size {
             let actual_size = file_path.metadata()?.len();
             if actual_size != expected_size {
-                eyre::bail!(
+                jdx_err::bail!(
                     "Size mismatch for {}: expected {}, got {}",
                     filename,
                     expected_size,
@@ -3479,7 +3479,7 @@ impl UnifiedGitBackend {
             &file_path.file_name().unwrap_or_default().to_string_lossy(),
         );
         if !format.is_archive() {
-            eyre::bail!(
+            jdx_err::bail!(
                 "additional asset '{}' is not an archive",
                 file_path.display()
             );
@@ -3713,7 +3713,7 @@ impl UnifiedGitBackend {
                 let Some(hidden) = hidden.lock().unwrap().take() else {
                     return Err(err);
                 };
-                eyre::bail!(
+                jdx_err::bail!(
                     "refusing to install {}@{version}: minimum_release_age chose {version} by a release older than the cutoff, but the only release of it mise found is newer: {hidden}. \
                      Install it by naming the version exactly ({}@{version}), or wait until the release is older than minimum_release_age.",
                     self.ba(),
@@ -3755,7 +3755,7 @@ impl UnifiedGitBackend {
         };
         debug!("{repo}: {found}; trying the version's other tags");
         hidden.lock().unwrap().get_or_insert_with(|| found.clone());
-        Err(TagError(eyre::Report::new(found)))
+        Err(TagError(jdx_err::Report::new(found)))
     }
 
     /// The date the version list gives the release tagged `tag`. The asset is
@@ -3819,7 +3819,7 @@ impl UnifiedGitBackend {
             let asset = self
                 .pick_by_pattern(release.assets, &templated_pattern, |a| &a.name)
                 .ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "No matching asset found for pattern: {}{}\nAvailable assets: {}",
                         templated_pattern,
                         // `matching_regex` narrows the primary asset only, so
@@ -3867,7 +3867,7 @@ impl UnifiedGitBackend {
         let asset = self
             .find_asset_case_insensitive(&release.assets, &asset_name, |a| &a.name)
             .ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "Auto-detected asset not found: {}\nAvailable assets: {}",
                     asset_name,
                     Self::format_asset_list(available_assets.iter())
@@ -3937,7 +3937,7 @@ impl UnifiedGitBackend {
             let asset = self
                 .pick_by_pattern(release.assets.links, &templated_pattern, |a| &a.name)
                 .ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "No matching asset found for pattern: {}{}\nAvailable assets: {}",
                         templated_pattern,
                         // `matching_regex` narrows the primary asset only, so
@@ -3982,7 +3982,7 @@ impl UnifiedGitBackend {
         let asset = self
             .find_asset_case_insensitive(&release.assets.links, &asset_name, |a| &a.name)
             .ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "Auto-detected asset not found: {}\nAvailable assets: {}",
                     asset_name,
                     Self::format_asset_list(available_assets.iter())
@@ -4054,7 +4054,7 @@ impl UnifiedGitBackend {
             let asset = self
                 .pick_by_pattern(release.assets, &templated_pattern, |a| &a.name)
                 .ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "No matching asset found for pattern: {}{}\nAvailable assets: {}",
                         templated_pattern,
                         // `matching_regex` narrows the primary asset only, so
@@ -4099,7 +4099,7 @@ impl UnifiedGitBackend {
         let asset = self
             .find_asset_case_insensitive(&release.assets, &asset_name, |a| &a.name)
             .ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "Auto-detected asset not found: {}\nAvailable assets: {}",
                     asset_name,
                     Self::format_asset_list(available_assets.iter())
@@ -4500,7 +4500,7 @@ impl UnifiedGitBackend {
                 ProvenanceType::Slsa { .. } => Ok(!settings.slsa || !settings.github.slsa),
                 // The github backend only writes GithubAttestations and Slsa; reaching here means
                 // a lockfile was hand-edited or migrated incorrectly.
-                _ => Err(eyre::eyre!(
+                _ => Err(jdx_err::err!(
                     "Lockfile has unexpected provenance type {provenance} for github backend tool {tv}. \
                      Update the lockfile to remove the stale provenance entry."
                 )),
@@ -4524,14 +4524,14 @@ impl UnifiedGitBackend {
             }
             ProvenanceType::Slsa { .. } => !settings.slsa || !settings.github.slsa,
             _ => {
-                return Err(eyre::eyre!(
+                return Err(jdx_err::err!(
                     "Lockfile has unexpected provenance type {provenance} for github backend tool {tv}. \
                      Update the lockfile to remove the stale provenance entry."
                 ));
             }
         };
         if disabled {
-            return Err(eyre::eyre!(
+            return Err(jdx_err::err!(
                 "Lockfile requires {provenance} provenance for {tv} but the corresponding \
                  verification setting is disabled. This may indicate a downgrade attack. \
                  Enable the setting or update the lockfile."
@@ -4559,7 +4559,7 @@ impl UnifiedGitBackend {
         // Only verify for GitHub repos (not GitLab/Forgejo)
         if self.is_gitlab() || self.is_forgejo() {
             if let Some(expected) = expected_provenance {
-                return Err(eyre::eyre!(
+                return Err(jdx_err::err!(
                     "Lockfile requires {expected} provenance for {tv} but verification is not available \
                      for GitLab/Forgejo backends. This may indicate a downgrade attack."
                 ));
@@ -4586,7 +4586,7 @@ impl UnifiedGitBackend {
             && let Some(expected) = expected_provenance
             && expected.is_github_attestations()
         {
-            return Err(eyre::eyre!(
+            return Err(jdx_err::err!(
                 "Lockfile requires github-attestations provenance for {tv} but the \
                  configured api_url ({api_url}) does not serve attestations. \
                  Re-run `mise lock` to refresh the lockfile, or remove the custom api_url."
@@ -4623,7 +4623,7 @@ impl UnifiedGitBackend {
                     if let Some(expected) = expected_provenance
                         && !expected.is_github_attestations()
                     {
-                        return Err(eyre::eyre!(
+                        return Err(jdx_err::err!(
                             "Lockfile requires {expected} provenance for {tv} but github-attestations was verified. \
                              This may indicate a provenance type mismatch."
                         ));
@@ -4632,7 +4632,7 @@ impl UnifiedGitBackend {
                 }
                 Ok(false) => {
                     // Attestations exist but verification failed - hard error
-                    return Err(eyre::eyre!(
+                    return Err(jdx_err::err!(
                         "GitHub artifact attestations verification failed for {tv}"
                     ));
                 }
@@ -4645,7 +4645,7 @@ impl UnifiedGitBackend {
                         expected_provenance,
                         settings.provenance_api_failures_fatal,
                     ) {
-                        return Err(eyre::eyre!(
+                        return Err(jdx_err::err!(
                             "GitHub artifact attestations verification error for {tv}: {e}"
                         ));
                     }
@@ -4653,7 +4653,7 @@ impl UnifiedGitBackend {
                 }
                 Err(VerificationStatus::Error(e)) => {
                     // Error during verification - hard error
-                    return Err(eyre::eyre!(
+                    return Err(jdx_err::err!(
                         "GitHub artifact attestations verification error for {tv}: {e}"
                     ));
                 }
@@ -4671,7 +4671,7 @@ impl UnifiedGitBackend {
                     if let Some(expected) = expected_provenance
                         && !expected.is_slsa()
                     {
-                        return Err(eyre::eyre!(
+                        return Err(jdx_err::err!(
                             "Lockfile requires {expected} provenance for {tv} but slsa was verified. \
                              This may indicate a provenance type mismatch."
                         ));
@@ -4682,7 +4682,9 @@ impl UnifiedGitBackend {
                 }
                 Ok((false, _)) => {
                     // Provenance exists but verification failed - hard error
-                    return Err(eyre::eyre!("SLSA provenance verification failed for {tv}"));
+                    return Err(jdx_err::err!(
+                        "SLSA provenance verification failed for {tv}"
+                    ));
                 }
                 Err(VerificationStatus::NoAttestations) => {
                     // The signer is only set by a tool that publishes SLSA provenance,
@@ -4692,13 +4694,13 @@ impl UnifiedGitBackend {
                 }
                 Err(VerificationStatus::ApiError(e)) => {
                     if expected_provenance.is_some() || settings.provenance_api_failures_fatal {
-                        return Err(eyre::eyre!("SLSA verification error for {tv}: {e}"));
+                        return Err(jdx_err::err!("SLSA verification error for {tv}: {e}"));
                     }
                     warn!("SLSA provenance API failed for {tv}, skipping SLSA provenance: {e}");
                 }
                 Err(VerificationStatus::Error(e)) => {
                     // Error during verification - hard error
-                    return Err(eyre::eyre!("SLSA verification error for {tv}: {e}"));
+                    return Err(jdx_err::err!("SLSA verification error for {tv}: {e}"));
                 }
             }
         }
@@ -4706,7 +4708,7 @@ impl UnifiedGitBackend {
         // If the lockfile, the registry or the tool expects provenance but no verification
         // succeeded, it's a downgrade attack
         if let Some(expected) = expected_provenance {
-            return Err(eyre::eyre!(
+            return Err(jdx_err::err!(
                 "Lockfile, mise registry or attestations_since requires {expected} provenance for {tv} but verification \
                  was not performed. This may indicate a downgrade attack. Enable the corresponding \
                  verification setting or update the lockfile."
@@ -4791,7 +4793,7 @@ impl UnifiedGitBackend {
         };
 
         if !format.is_archive() {
-            return Err(eyre::eyre!(
+            return Err(jdx_err::err!(
                 "SLSA provenance subject mismatch and content-level fallback is only supported for archives"
             ));
         }
@@ -4828,7 +4830,7 @@ impl UnifiedGitBackend {
             signer,
         )
         .await
-        .map_err(|e| eyre::eyre!("content-level SLSA verification failed: {e}"))
+        .map_err(|e| jdx_err::err!("content-level SLSA verification failed: {e}"))
     }
 
     /// Try to verify SLSA provenance. Returns:
@@ -8296,7 +8298,10 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
         // That option vouches for its own URL only: an asset URL from a
         // lockfile or a release listing that names another tag adds nothing.
         let elsewhere = tags(&[("platform_linux_x64_url", &url)], "1.0.0", "v0.9.0");
-        assert!(!elsewhere.contains(&"v0.9.0".to_string()), "{elsewhere:?}");
+        assert!(
+            !elsewhere.iter().any(|i: &String| i == "v0.9.0"),
+            "{elsewhere:?}"
+        );
         assert_eq!(elsewhere.last().unwrap(), "build-42");
         // The option's tag is read after rendering it for the version.
         let templated =
@@ -8315,13 +8320,17 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
         // (that stays keyed by tool name + version) — `tool_alias` is the way to
         // install multiple binaries from one repo into distinct dirs.
         let keys = install_time_option_keys();
-        assert!(keys.contains(&"matching".to_string()));
-        assert!(keys.contains(&"matching_regex".to_string()));
+        assert!(keys.iter().any(|i| i == "matching"));
+        assert!(keys.iter().any(|i| i == "matching_regex"));
     }
 
     #[test]
     fn test_additional_asset_patterns_is_an_install_time_key() {
-        assert!(install_time_option_keys().contains(&"additional_asset_patterns".to_string()));
+        assert!(
+            install_time_option_keys()
+                .iter()
+                .any(|i| i == "additional_asset_patterns")
+        );
     }
 
     #[test]
@@ -8784,8 +8793,7 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             // (gitlab/forgejo inherit github's list via the routing in mod.rs).
             let itk = crate::backend::option_spec::install_time_option_keys_for_type(&backend_type);
             assert!(
-                itk.contains(&"matching".to_string())
-                    && itk.contains(&"matching_regex".to_string()),
+                itk.iter().any(|i| i == "matching") && itk.iter().any(|i| i == "matching_regex"),
                 "matching/matching_regex must be install-time keys for {backend_type:?}"
             );
             // ...including the per-platform `platforms.<target>.matching` form the

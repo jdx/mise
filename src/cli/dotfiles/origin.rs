@@ -1,4 +1,4 @@
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::system::history::sync::SyncMode;
 use crate::system::history::sync::origin;

@@ -430,7 +430,8 @@ fn written_homebrew_metadata_hands_the_cask_to_homebrew() -> Result<()> {
     file::create_dir_all(token_dir.join("2.40.0"))?;
     assert_eq!(homebrew_installed_version("example")?, None);
 
-    write_homebrew_metadata(&token_dir, "example", "2.40.0", true)?;
+    let appdir = Path::new("/Users/me/Applications");
+    write_homebrew_metadata(&token_dir, "example", "2.40.0", true, appdir)?;
 
     let versions = token_dir.join(".metadata/2.40.0");
     let stamps = std::fs::read_dir(&versions)?.collect::<Result<Vec<_>, _>>()?;
@@ -450,6 +451,11 @@ fn written_homebrew_metadata_hands_the_cask_to_homebrew() -> Result<()> {
     assert_eq!(receipt["arch"], "arm64");
     assert_eq!(receipt["source"]["tap"], "homebrew/cask");
     assert_eq!(receipt["source"]["version"], "2.40.0");
+    let config = mise_util::file::read_to_string(token_dir.join(".metadata/config.json"))?;
+    assert_eq!(
+        config,
+        r#"{"explicit":{"appdir":"/Users/me/Applications"}}"#
+    );
     // The install time is the version directory's, not the handoff time.
     let meta = token_dir.join("2.40.0").metadata()?;
     let created = meta.created().or_else(|_| meta.modified())?;
@@ -460,6 +466,149 @@ fn written_homebrew_metadata_hands_the_cask_to_homebrew() -> Result<()> {
         homebrew_installed_version("example")?.as_deref(),
         Some("2.40.0")
     );
+    Ok(())
+}
+
+#[test]
+fn homebrew_keeps_custom_appdir_unless_the_cask_hardcodes_applications() {
+    let default = Path::new("/Applications");
+    let custom = Path::new("/Users/me/Applications");
+    let keeps = |artifacts: serde_json::Value| {
+        let mut cask = test_cask("example", "1.0.0");
+        cask.artifacts = artifacts.as_array().unwrap().clone();
+        assert!(homebrew_keeps_app_dir(&cask, default));
+        homebrew_keeps_app_dir(&cask, custom)
+    };
+    // The API adds the default location beside every app stanza.
+    assert!(keeps(serde_json::json!([
+        {"app": ["Foo.app"], "target": "/Applications/Foo.app"},
+        {"binary": ["$APPDIR/Foo.app/Contents/MacOS/foo"]},
+        {"uninstall": [{"delete": "/Applications/Foo.app"}]},
+    ])));
+    assert!(!keeps(serde_json::json!([
+        {"app": ["Foo.app", {"target": "/Applications/Foo.app"}]},
+    ])));
+    assert!(!keeps(serde_json::json!([
+        {"app": ["Foo.app"]},
+        {"binary": ["/Applications/Foo.app/Contents/MacOS/foo"]},
+    ])));
+    // The pkg puts the app there itself, so the appdir does not matter.
+    assert!(keeps(serde_json::json!([
+        {"pkg": ["Foo.pkg"]},
+        {"binary": ["/Applications/Foo.app/Contents/MacOS/foo"]},
+    ])));
+}
+
+#[test]
+fn existing_install_is_handed_over_with_the_appdir_in_its_receipt() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    let mut cask = test_cask("example", "2.0.0");
+    // The setting moved since the install; the receipt still decides.
+    cask.appdir = Some(PathBuf::from("/Users/me/Elsewhere"));
+    cask.artifacts = vec![serde_json::json!({"app": ["Foo.app"]})];
+    let dir = |cask: &Cask, apps: &[&str]| -> Result<Option<PathBuf>> {
+        let receipt: CaskReceipt =
+            toml::from_str(&format!("version = \"1.0.0\"\napps = {apps:?}"))?;
+        Ok(installed_app_dir(cask, &receipt))
+    };
+    let some = |path: &str| Some(PathBuf::from(path));
+
+    let custom = "/Users/me/Applications";
+    let custom_app = "/Users/me/Applications/Foo.app";
+    assert_eq!(dir(&cask, &[custom_app])?, some(custom));
+    assert_eq!(
+        dir(&cask, &["/Applications/Foo.app"])?,
+        some("/Applications")
+    );
+    assert_eq!(dir(&cask, &["/Applications/Foo.app", custom_app])?, None);
+    assert_eq!(dir(&cask, &[])?, None);
+
+    // The API's shape for the same cask, with the default location beside it.
+    cask.artifacts = vec![serde_json::json!({
+        "app": ["Foo.app"], "target": "/Applications/Foo.app"
+    })];
+    assert_eq!(dir(&cask, &[custom_app])?, some(custom));
+    assert_eq!(
+        dir(&cask, &["/Applications/Foo.app"])?,
+        some("/Applications")
+    );
+    assert_eq!(
+        dir(&cask, &["/Applications/Mine/Foo.app"])?,
+        some("/Applications/Mine")
+    );
+    assert_eq!(dir(&cask, &["/Users/me/Applications/Old.app"])?, None);
+
+    // An appdir may be the prefix's own Applications directory.
+    let prefix_apps = tmp.path().canonicalize()?.join("Applications");
+    let prefix_app = prefix_apps.join("Foo.app");
+    assert_eq!(
+        dir(&cask, &[prefix_app.to_str().unwrap()])?,
+        Some(prefix_apps)
+    );
+    // An absolute target in a subdirectory is not taken for the appdir.
+    cask.artifacts = vec![
+        serde_json::json!({"app": ["Bar.app", {"target": "/Users/me/Applications/Sub/Bar.app"}]}),
+        serde_json::json!({"app": ["Foo.app"]}),
+    ];
+    let sub_app = "/Users/me/Applications/Sub/Bar.app";
+    assert_eq!(dir(&cask, &[sub_app, custom_app])?, some(custom));
+    assert_eq!(dir(&cask, &[custom_app, sub_app])?, some(custom));
+    assert_eq!(dir(&cask, &[sub_app])?, None);
+
+    cask.artifacts = vec![serde_json::json!({
+        "app": ["Foo.app", {"target": "/Applications/Sub/Foo.app"}]
+    })];
+    let default_app = "/Applications/Sub/Foo.app";
+    assert_eq!(dir(&cask, &[default_app])?, some("/Applications"));
+    assert_eq!(dir(&cask, &["/Users/me/Applications/Sub/Foo.app"])?, None);
+
+    // Any parent of this target reproduces it, so the appdir stays unknown.
+    cask.artifacts = vec![serde_json::json!({
+        "app": ["Foo.app", {"target": "/Users/me/Elsewhere/Sub/Foo.app"}]
+    })];
+    assert_eq!(dir(&cask, &["/Users/me/Elsewhere/Sub/Foo.app"])?, None);
+
+    // Nothing was placed in an appdir, so the current one is recorded.
+    cask.artifacts = vec![serde_json::json!({"font": ["Foo.ttf"]})];
+    assert_eq!(dir(&cask, &[])?, some("/Users/me/Elsewhere"));
+    Ok(())
+}
+
+#[test]
+fn receipt_records_whether_the_cask_is_official() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    let recorded = |cask: &Cask| -> Result<Option<bool>> {
+        let artifacts = CaskArtifacts::default();
+        write_receipt_with_flight_targets(
+            tmp.path(),
+            cask,
+            &artifacts,
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &[],
+        )?;
+        Ok(read_receipt(tmp.path())?.unwrap().official_tap)
+    };
+    let mut cask = test_cask("example", "1.0.0");
+    cask.raw_base = Some(HOMEBREW_CASK_RAW.to_string());
+    assert_eq!(recorded(&cask)?, Some(true));
+    cask.raw_base = Some(HOMEBREW_CASK_RAW.replace("Homebrew/", "homebrew/"));
+    assert_ne!(cask.raw_base.as_deref(), Some(HOMEBREW_CASK_RAW));
+    assert_eq!(recorded(&cask)?, Some(true));
+    cask.tap_name = Some(("vendor".to_string(), "tools".to_string()));
+    assert_eq!(recorded(&cask)?, Some(false));
+    // A dependency resolved from its parent's tap has no tap name of its own.
+    cask.tap_name = None;
+    cask.raw_base = Some("https://raw.githubusercontent.com/vendor/homebrew-tools/HEAD".into());
+    assert_eq!(recorded(&cask)?, Some(false));
+
+    let old: CaskReceipt = toml::from_str("version = \"1.0.0\"")?;
+    assert_eq!(old.official_tap, None);
     Ok(())
 }
 
@@ -1967,7 +2116,7 @@ fn structured_symlink_preserves_relative_source() -> Result<()> {
     file::create_dir_all(
         target
             .parent()
-            .ok_or_else(|| eyre!("missing target parent"))?,
+            .ok_or_else(|| err!("missing target parent"))?,
     )?;
     let step = FlightStep::Symlink {
         source: FlightPath {
@@ -2620,6 +2769,7 @@ fn interrupted_new_flight_target_preserves_completed_receipt() -> Result<()> {
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -2881,6 +3031,7 @@ fn receipt_flight_symlinks_exclude_standard_and_drifted_targets() -> Result<()> 
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
 
     assert_eq!(receipt_flight_symlink_targets(&receipt)?, vec![flight]);
@@ -2901,7 +3052,7 @@ fn staged_symlink_sources_become_caskroom_owned() -> Result<()> {
     file::create_dir_all(
         target
             .parent()
-            .ok_or_else(|| eyre!("missing target parent"))?,
+            .ok_or_else(|| err!("missing target parent"))?,
     )?;
     file::make_symlink(&source, &target)?;
     targets.record_installed(target.clone());
@@ -3323,7 +3474,7 @@ fn terminate_process_retries_with_direct_argv_and_nonfatal_exhaustion() -> Resul
         "1.2.3",
         |command, args, sudo| {
             calls.push((command.to_path_buf(), args.to_vec(), sudo));
-            Err(eyre!("still running"))
+            Err(err!("still running"))
         },
         |duration| sleeps.push(duration),
     )?;
@@ -3360,7 +3511,7 @@ fn terminate_process_name_mode_stops_after_success() -> Result<()> {
             assert_eq!(args, &["Example"]);
             assert!(!sudo);
             if attempts == 1 {
-                Err(eyre!("retry"))
+                Err(err!("retry"))
             } else {
                 Ok(())
             }
@@ -3387,7 +3538,7 @@ fn terminate_process_must_succeed_returns_final_error() {
         Path::new("/tmp/stage"),
         Path::new("/Applications"),
         "1.0.0",
-        |_, _, _| Err(eyre!("still running")),
+        |_, _, _| Err(err!("still running")),
         |_| {},
     )
     .unwrap_err();
@@ -5918,7 +6069,7 @@ fn parses_and_installs_generic_artifact() -> Result<()> {
         ],
         "target": "$HOMEBREW_PREFIX/include/cbl"
     });
-    let artifact = parse_generic_artifact(&value)?.ok_or_else(|| eyre!("missing artifact"))?;
+    let artifact = parse_generic_artifact(&value)?.ok_or_else(|| err!("missing artifact"))?;
     assert_eq!(
         artifact,
         GenericArtifact {
@@ -6152,8 +6303,8 @@ fn sudo_invoking_ids_are_trusted_only_for_effective_root() {
 
 #[test]
 fn permission_detection_follows_wrapped_error_sources() {
-    let err =
-        eyre::Report::from(nix::errno::Errno::EACCES).wrap_err("cannot create operation directory");
+    let err = jdx_err::Report::from(nix::errno::Errno::EACCES)
+        .wrap_err("cannot create operation directory");
 
     assert!(is_permission_denied(&err));
 }
@@ -7159,6 +7310,7 @@ fn installed_cask_version_uses_only_recorded_legacy_targets() -> Result<()> {
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     mise_util::file::write(
         caskroom.join(".mise-cask.toml"),
@@ -7196,6 +7348,7 @@ fn installed_cask_version_rejects_unknown_receipt_schema() -> Result<()> {
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -7468,6 +7621,7 @@ fn cask_prune_skips_configured_drifted_and_legacy_casks() -> Result<()> {
             prune_safe: false,
             prune_blocker: None,
             zap: None,
+            official_tap: None,
         })?,
     )?;
 
@@ -7951,6 +8105,7 @@ fn write_macos_app_claim(state_dir: &Path, token: &str, app: &Path) -> Result<()
             prune_safe: false,
             prune_blocker: None,
             zap: None,
+            official_tap: None,
         })?,
     )
 }
@@ -8161,6 +8316,7 @@ fn installed_cask_version_does_not_invent_wrapper_from_current_api() -> Result<(
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -9331,6 +9487,72 @@ fn ensure_trusted_appdir_stays_bound_after_same_uid_replacement() -> Result<()> 
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn discard_read_only_app_stage_without_following_symlinks() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let stage = tmp.path().join("stage");
+    let nested = stage.join("Example.app/Contents");
+    file::create_dir_all(&nested)?;
+    std::fs::write(nested.join("helper"), "")?;
+    let outside = tmp.path().join("outside");
+    file::create_dir_all(&outside)?;
+    std::os::unix::fs::symlink(&outside, nested.join("link"))?;
+    for path in [&nested, &stage.join("Example.app"), &outside] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555))?;
+    }
+    remove_app_stage_at(
+        std::fs::File::open(tmp.path())?,
+        std::ffi::OsStr::new("stage"),
+    )?;
+    assert!(!stage.exists());
+    assert_eq!(outside.metadata()?.permissions().mode() & 0o777, 0o555);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cask_app_allows_recursive_quarantine_removal_on_read_only_files() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = trusted_tempdir()?;
+    let base = tmp.path().canonicalize()?;
+    let parent = ensure_trusted_appdir(&base.join("Applications"))?;
+    let source = base.join("payload");
+    file::create_dir_all(source.join("Contents"))?;
+    let helper = source.join("Contents/helper");
+    let outside = base.join("outside");
+    for path in [&helper, &outside] {
+        std::fs::write(path, "")?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555))?;
+    }
+    std::os::unix::fs::symlink(&outside, source.join("link"))?;
+
+    ditto_into(
+        &source,
+        &parent.fd,
+        std::ffi::OsStr::new("Copied.app"),
+        CaskManager::BrewCask,
+    )?;
+    let mode = |path: &Path| -> Result<u32> { Ok(path.metadata()?.permissions().mode() & 0o777) };
+    assert_eq!(mode(&outside)?, 0o555);
+    assert_eq!(mode(&helper)?, 0o555);
+    let copied = base.join("Applications/Copied.app");
+    // xattr itself follows symlinks. Only test removal inside the copied bundle.
+    std::fs::remove_file(copied.join("link"))?;
+    assert!(
+        std::process::Command::new("/usr/bin/xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(&copied)
+            .status()?
+            .success()
+    );
+    assert_eq!(mode(&copied.join("Contents/helper"))?, 0o755);
+    Ok(())
+}
+
 // `ditto` only exists on macOS, and app artifacts are macOS-only in
 // practice (Linux cask support is font-only).
 #[cfg(target_os = "macos")]
@@ -9354,7 +9576,12 @@ fn ditto_into_stays_bound_after_directory_replacement() -> Result<()> {
     file::create_dir_all(&attacker)?;
     std::os::unix::fs::symlink(&attacker, &appdir)?;
 
-    ditto_into(&source, &parent.fd, std::ffi::OsStr::new("Copied.app"))?;
+    ditto_into(
+        &source,
+        &parent.fd,
+        std::ffi::OsStr::new("Copied.app"),
+        CaskManager::BrewCask,
+    )?;
     assert!(stashed.join("Copied.app/marker").is_file());
     assert!(!attacker.join("Copied.app").exists());
     Ok(())
@@ -9409,7 +9636,7 @@ fn ditto_into_rejects_preplanted_symlink_destination() -> Result<()> {
 
     // Fails at `mkdirat` (EEXIST) before `ditto` is ever spawned, so this
     // holds on platforms without `ditto` too.
-    let err = match ditto_into(&source, &parent.fd, tmp_name) {
+    let err = match ditto_into(&source, &parent.fd, tmp_name, CaskManager::BrewCask) {
         Ok(()) => panic!("expected pre-planted symlink destination to be refused"),
         Err(err) => err.to_string(),
     };
@@ -9632,6 +9859,7 @@ fn appdir_upgrade_removes_the_unchanged_previously_owned_app() -> Result<()> {
         prune_safe: true,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
 
     remove_obsolete_app_targets(&cask, Some(&receipt), &[root.join("new/Example.app")]);
@@ -9671,6 +9899,7 @@ fn appdir_upgrade_keeps_a_previously_owned_app_that_changed() -> Result<()> {
         prune_safe: true,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     file::write(old_target.join("Contents/version"), "changed")?;
 
@@ -9711,6 +9940,7 @@ fn appdir_upgrade_keeps_an_app_now_claimed_by_another_cask() -> Result<()> {
         prune_safe: true,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     let other = caskroom_version_dir(CaskManager::BrewCask, "other", "1.0.0");
     file::create_dir_all(&other)?;
@@ -9952,6 +10182,7 @@ fn installed_cask_version_does_not_invent_pkg_ids_from_current_api() -> Result<(
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     mise_util::file::write(
         caskroom.join(".mise-cask.toml"),
@@ -10053,6 +10284,7 @@ fn installed_cask_version_uses_metadata_token() -> Result<()> {
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -10128,7 +10360,7 @@ fn failed_activation_restores_caskroom_and_external_links() -> Result<()> {
     let err = replace_caskroom(&cask, &staged, &destination, || {
         file::make_symlink(&destination.join(relative), &target)?;
         file::make_symlink(&destination.join("bin/new-tool"), &new_target)?;
-        Err(eyre!("link failed"))
+        Err(err!("link failed"))
     })
     .unwrap_err();
     link_transaction.rollback()?;
@@ -10727,6 +10959,7 @@ fn auto_updates_pkg_cask_upgrade_consults_package_receipts() -> Result<()> {
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
 
     let reason = installed_skip_reason(
@@ -10833,6 +11066,7 @@ fn brew_cask_auto_update_appdir_relocation_checks_old_owned_bundle() -> Result<(
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
 
     assert_eq!(
@@ -10910,6 +11144,7 @@ fn brew_cask_install_preserves_same_version_when_appdir_changes() -> Result<()> 
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     assert_eq!(
         installed_skip_reason(
@@ -11834,6 +12069,7 @@ fn cask_ownership_does_not_follow_a_changed_target() -> Result<()> {
         prune_safe: true,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
 
     // The recorded target may be replaced: that is an ordinary upgrade.
@@ -11940,6 +12176,7 @@ fn app_target_ownership_does_not_follow_a_replaced_bundle_symlink() -> Result<()
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     file::create_dir_all(new.parent().unwrap())?;
     file::remove_all(&old)?;
@@ -12167,6 +12404,7 @@ fn macos_app_same_version_retarget_is_not_already_installed() -> Result<()> {
         prune_safe: true,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
 
     // The declaration now names Other.app, which that receipt does not cover.
@@ -12487,6 +12725,7 @@ fn adopt_is_suggested_only_for_a_first_install_over_an_unowned_app() -> Result<(
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     let owned = receipt(vec![target.to_path_buf()]);
     let elsewhere = receipt(vec![tmp.path().join("Other.app")]);
@@ -12659,6 +12898,7 @@ fn write_zap_test_cask(caskroom: &Path, token: &str, zap: Option<CaskZapRecord>)
         prune_safe: true,
         prune_blocker: None,
         zap,
+        official_tap: None,
     };
     file::write(
         version_dir.join(".mise-cask.toml"),

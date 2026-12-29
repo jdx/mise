@@ -14,7 +14,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use eyre::{Context, Result, bail, eyre};
+use jdx_err::{Context, Result, bail, err};
 
 use crate::config::Settings;
 use crate::config::config_file::{self, REQUIRE_EXPLICIT_TRUST_ENV};
@@ -60,7 +60,7 @@ pub(crate) async fn run(
         .map(Path::to_path_buf)
         .unwrap_or_default();
     let sha = Git::new(&toplevel).resolve_commit(rev)?.ok_or_else(|| {
-        eyre!(
+        err!(
             "mise run --at: {rev} is not a commit in {}",
             display_path(&toplevel)
         )
@@ -126,7 +126,7 @@ pub(crate) async fn run(
         let state = worktree
             .holder
             .parent()
-            .ok_or_else(|| eyre!("mise run --at: worktree holder has no parent"))?;
+            .ok_or_else(|| err!("mise run --at: worktree holder has no parent"))?;
         child.env(REPORT_FILE_ENV, writer.stage_child_report(state)?);
     } else {
         child.env_remove(REPORT_FILE_ENV);

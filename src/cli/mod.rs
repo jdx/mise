@@ -7,8 +7,8 @@ use crate::{Result, backend, request_exit};
 use crate::{cli::args::ToolArg, path::PathExt};
 use crate::{hook_env as hook_env_module, logger, migrate};
 use confique::Layer as _;
-use eyre::{Report, bail};
 use futures_util::future::LocalBoxFuture;
+use jdx_err::{Report, bail};
 use std::path::PathBuf;
 use usage_rs::config::{Layers, PropMeta, Registry as SettingsRegistry, Ty, Value};
 
@@ -1044,7 +1044,7 @@ fn preprocess_args_for_naked_run(cmd: &usage_rs::Command<'_>, args: &[String]) -
 
     // If there's already a '--' separator, let clap handle the naked task path.
     // escape_task_args will still protect task-side flags after the separator.
-    if args.contains(&"--".to_string()) {
+    if args.iter().any(|i| i == "--") {
         return args.to_vec();
     }
 
@@ -1295,11 +1295,25 @@ impl Cli {
         if init_miserc(args).is_err() {
             return false;
         }
-        if !hook_env_module::should_exit_early_fast() {
+        if hook_env_module::should_exit_early_fast() {
+            finish_hook_env_fast_exit();
+            return true;
+        }
+        hook_env_module::replay::try_replay(args)
+    }
+
+    /// Answers the lookup an agent plugin makes before each command with the last result, before
+    /// `main` starts the async runtime, when nothing has changed since. Otherwise `run` loads the
+    /// config as usual.
+    pub(crate) fn replay_agent_env(args: &[String]) -> bool {
+        if !hook_env_module::replay::is_agent_env(args)
+            || !crate::env::is_mise_binary(*crate::env::MISE_BIN_NAME)
+            || *crate::env::MISE_TOOL_STUB
+        {
             return false;
         }
-        finish_hook_env_fast_exit();
-        true
+        *crate::env::ARGS.write().unwrap() = args.to_vec();
+        init_miserc(args).is_ok() && hook_env_module::replay::try_replay_env(args)
     }
 
     /// Runs the command a wrapper shim ran last time, before `main` starts the
@@ -1795,6 +1809,9 @@ fn usage_error(argv: &[&std::ffi::OsStr], err: usage_rs::Error<'_, '_>) -> Repor
         }
         err => {
             let _ = calm_io::stderr!("{}", usage_rs::render_failure(spec, argv, &err));
+            if let Some(hint) = nix::usage_hint(argv, &err) {
+                let _ = calm_io::stderrln!("\n{hint}");
+            }
             request_exit(2)
         }
     }

@@ -2,8 +2,8 @@
 //! independent pin published by this installation authorizes local replay.
 use super::super::{gc, roots};
 use super::runtime;
-use eyre::{Result, WrapErr, ensure};
 use jdix_nix_build::LocalBuildReceipt;
+use jdx_err::{Result, WrapErr, ensure};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -14,12 +14,50 @@ const ID: usize = 16;
 const NAME_MAX: usize = 255;
 /// The extension of the record of which version relocated a retained build.
 pub(super) const TRANSFORM: &str = "transform";
+/// Beside the generations of a build: its tool works, so [take_inputs] may take the inputs.
+const SPENT: &str = ".spent";
+/// Beside them once that began. What is left cannot make the build again.
+const EMPTIED: &str = ".emptied";
 pub(super) const OFFLINE_MISS: &str =
     "missing signed flake build receipt and no independent local build pin in offline mode";
+
+/// How to get rid of a finished build that `pin` refers to, unless `err` says
+/// that the system refused to read or write. Then nothing is known to be wrong
+/// with that build, and a new one needs the same access.
+pub(super) fn from_scratch(pin: &Path, err: &jdx_err::Report) -> String {
+    use nix::errno::Errno::*;
+    let refused = err
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .filter_map(|cause| cause.raw_os_error().map(nix::errno::Errno::from_raw))
+        .any(|errno| {
+            matches!(
+                errno,
+                EACCES | EPERM | EIO | ENOSPC | EDQUOT | EROFS | EMFILE | ENFILE | ENOMEM
+            )
+        });
+    if refused {
+        return String::new();
+    }
+    format!(
+        ". To build it from scratch, delete {} and run this again with network access",
+        pin.display()
+    )
+}
 
 // Open the host pin without following links or blocking on special files.
 // It names one immutable generation and authenticates the entire receipt.
 fn read_pin(path: &Path) -> Result<Option<(String, [u8; 32])>> {
+    try_read_pin(path).map_err(|err| {
+        let hint = from_scratch(path, &err);
+        err.wrap_err(format!(
+            "cannot read the record of a finished local build in {}{hint}",
+            path.display()
+        ))
+    })
+}
+
+fn try_read_pin(path: &Path) -> Result<Option<(String, [u8; 32])>> {
     let mut file = match File::options()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
@@ -46,6 +84,150 @@ fn read_pin(path: &Path) -> Result<Option<(String, [u8; 32])>> {
         "invalid local Nix generation"
     );
     Ok(Some((String::from_utf8(generation.to_vec())?, pin)))
+}
+
+/// Note that nothing needs the inputs of the finished build in `generations` any more. The
+/// caller still holds the root.
+pub(super) fn mark_spent(generations: &Path) -> Result<()> {
+    if generations.try_exists()? {
+        File::create(generations.join(SPENT))?;
+    }
+    Ok(())
+}
+
+pub(super) fn is_spent(generations: &Path) -> bool {
+    generations.join(SPENT).exists()
+}
+
+/// Move the compilers, sources and intermediate results of a [spent](mark_spent) build into
+/// `trash` under names that start with `prefix`. The caller holds the root exclusively, so
+/// no build reads them. What an unfinished build left is not touched.
+pub(super) fn take_inputs(
+    data: &Path,
+    generations: &Path,
+    (trash, prefix): (&Path, &str),
+) -> Result<Vec<PathBuf>> {
+    let key = generations.file_name().unwrap_or_default();
+    let mut taken = Vec::new();
+    if let Some((id, _)) = read_pin(&data.join("nix-local-pins").join(key))? {
+        let work = generations.join(&id);
+        roots::private(&work)?;
+        // First: from here on this is no longer complete.
+        File::create(generations.join(EMPTIED))?;
+        gc::sync_dir(generations)?;
+        for name in ["store", "builds"] {
+            let target = trash.join(format!("{prefix}{id}-{name}"));
+            match fs::rename(work.join(name), &target) {
+                Ok(()) => taken.push(target),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    fs::remove_file(generations.join(SPENT))?;
+    Ok(taken)
+}
+
+/// Remove what builds in `local` left behind because mise was killed, which can be gigabytes,
+/// and return how many there were. The lock of [Entry] shows which builds still have a mise.
+/// The caller has checked that `local` itself is a private folder and no link.
+pub(in super::super) fn remove_unfinished(local: &Path, dry_run: bool) -> Result<usize> {
+    let entries = match fs::read_dir(local) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        other => other?,
+    };
+    let mut count = 0;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || !is_key(&entry.file_name()) {
+            continue;
+        }
+        let generations = entry.path();
+        // One bad folder must not keep the others, or the rest of a cleanup.
+        let removed = open_generations(&generations)
+            .map_err(jdx_err::Report::from)
+            .and_then(|lock| match lock.try_lock() {
+                Ok(()) => remove_unfinished_of(&generations, dry_run),
+                Err(_) => Ok(0),
+            });
+        match removed {
+            Ok(removed) => count += removed,
+            Err(err) => warn!(
+                "failed to look for unfinished local Nix builds in {}: {err:#}",
+                generations.display()
+            ),
+        }
+    }
+    Ok(count)
+}
+
+/// Whether [Entry] gives the folder of a build such a name, which is a SHA-256 in hex.
+fn is_key(name: &std::ffi::OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    name.len() == 64 && name.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The same for the generations of one build, whose lock the caller holds. One without a
+/// receipt never finished, so nothing was ever started from it, and nobody publishes what is in
+/// it. On Linux its sandbox ends with mise. On macOS its builder runs on. That works in folders
+/// of its own in `/tmp`, which this leaves alone, and only mise would have copied the result here.
+fn remove_unfinished_of(generations: &Path, dry_run: bool) -> Result<usize> {
+    let mut count = 0;
+    for entry in fs::read_dir(generations)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        let receipt = entry.path().join("receipt").symlink_metadata();
+        if name.len() != ID
+            || !name.iter().all(u8::is_ascii_alphanumeric)
+            || !entry.file_type()?.is_dir()
+            || !receipt.is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        if !dry_run && let Err(err) = crate::file::remove_all(entry.path()) {
+            warn!(
+                "failed to remove the unfinished local Nix build {}: {err}",
+                entry.path().display()
+            );
+            continue;
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn open_generations(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Forget a finished build whose inputs are gone, so that the next one starts from scratch.
+pub(super) fn forget_emptied(pin: &Path, generations: &Path) -> Result<()> {
+    if !generations.join(EMPTIED).try_exists()? {
+        return Ok(());
+    }
+    // The pin first, so that it never names a build that is gone. The mark goes
+    // last: if this is interrupted, the next one deletes the rest.
+    if read_pin(pin)?.is_some() {
+        fs::remove_file(pin)?;
+        gc::sync_dir(pin.parent().unwrap())?;
+    }
+    for entry in fs::read_dir(generations)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        if name.len() == ID
+            && name.iter().all(u8::is_ascii_alphanumeric)
+            && entry.file_type()?.is_dir()
+        {
+            crate::file::remove_all(entry.path())?;
+        }
+    }
+    fs::remove_file(generations.join(EMPTIED))?;
+    Ok(())
 }
 
 // TempDir alone may leave read-only Nix store trees behind on failure.
@@ -119,7 +301,7 @@ impl Entry {
                 .symlink_metadata()
                 .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
         {
-            eyre::bail!("{message}");
+            jdx_err::bail!("{message}");
         }
         let meta = data.metadata()?;
         ensure!(
@@ -147,10 +329,7 @@ impl Entry {
         gc::sync_dir(root)?;
         // The shared runtime lease covers the complete operation. Serialize
         // this selection only, without holding the signed cache writer lock.
-        let lock = File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
-            .open(&generations)?;
+        let lock = open_generations(&generations)?;
         lock.lock()?;
         Ok(Entry {
             _lock: lock,
@@ -177,17 +356,47 @@ impl Entry {
         // A previous commit may have made the pin visible before its sync failed.
         gc::sync_dir(self.pin.parent().unwrap())?;
         let work = self.generations.join(id);
-        roots::private(&work)?;
+        self.open(&work, pin).map(Some).map_err(|err| {
+            let hint = from_scratch(&self.pin, &err);
+            err.wrap_err(format!(
+                "cannot use the finished local build in {}{hint}",
+                work.display()
+            ))
+        })
+    }
+
+    fn open(&self, work: &Path, pin: [u8; 32]) -> Result<(LocalBuildReceipt, PathBuf, PathBuf)> {
+        roots::private(work)?;
         let store = work.join("store");
         let builds = work.join("builds");
+        if self.is_emptied()? {
+            runtime::private_dir(&store)?;
+            runtime::private_dir(&builds)?;
+        }
         roots::private(&store)?;
         roots::private(&builds)?;
         let receipt = LocalBuildReceipt::open(&work.join("receipt"), pin)?;
+        Ok((receipt, store, builds))
+    }
 
-        Ok(Some((receipt, store, builds)))
+    /// Whether only the relocated copy of the finished build is left.
+    pub(super) fn is_emptied(&self) -> Result<bool> {
+        Ok(self.generations.join(EMPTIED).try_exists()?)
+    }
+
+    /// Before a use that needs more than the relocated copy.
+    pub(super) fn need_inputs(&self, offline: bool) -> Result<()> {
+        ensure!(!offline || !self.is_emptied()?, OFFLINE_MISS);
+        forget_emptied(&self.pin, &self.generations)
     }
 
     pub(super) fn stage(&self) -> Result<(Staged, PathBuf, PathBuf)> {
+        // Before this one needs the space. A failure must not stop it.
+        let removed = remove_unfinished_of(&self.generations, false)
+            .and_then(|_| remove_unfinished(self.generations.parent().unwrap(), false));
+        if let Err(err) = removed {
+            debug!("not removing unfinished local Nix builds: {err:#}");
+        }
         let dir = tempfile::Builder::new()
             .prefix("")
             .rand_bytes(ID)
@@ -392,7 +601,7 @@ pub(super) fn hash_prefix_tree(root: &Path) -> Result<[u8; 32]> {
                 }
                 hasher.update(total.to_le_bytes());
             } else {
-                eyre::bail!(
+                jdx_err::bail!(
                     "unexpected non-regular entry in retained build prefix at {}",
                     path.display()
                 );
@@ -433,6 +642,89 @@ mod tests {
         assert!(read_pin(&pin).is_err());
         fs::write(&pin, "short")?;
         assert!(read_pin(&pin).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_finished_build_that_cannot_be_used_is_named() -> Result<()> {
+        let tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let dir = tmp.path().canonicalize()?;
+        let entry = Entry {
+            _lock: File::open(&dir)?,
+            generations: dir.clone(),
+            pin: dir.join("key"),
+        };
+        let pin = |bytes: &[u8]| -> Result<()> {
+            fs::write(&entry.pin, bytes)?;
+            Ok(fs::set_permissions(
+                &entry.pin,
+                fs::Permissions::from_mode(0o600),
+            )?)
+        };
+        let error = || format!("{:#}", entry.existing().err().unwrap());
+        let hint = format!("To build it from scratch, delete {}", entry.pin.display());
+        pin(&[b'a'; ID + 32])?;
+        let work = dir.join("a".repeat(ID));
+        let build = format!("the finished local build in {}", work.display());
+        let named = |cause: &str| {
+            let err = error();
+            assert!(err.contains(&build) && err.contains(&hint), "{err}");
+            assert!(err.ends_with(cause), "{err}");
+        };
+        // The whole folder, the receipt, and one that is not the pinned one.
+        named("No such file or directory (os error 2)");
+        for name in ["store", "builds"] {
+            runtime::private_dir(&work)?;
+            runtime::private_dir(&work.join(name))?;
+        }
+        named("No such file or directory (os error 2)");
+        let receipt = work.join("receipt");
+        fs::write(&receipt, "{}")?;
+        named("local build receipt digest mismatch");
+        // Deleting anything doesn't help here.
+        fs::set_permissions(&receipt, fs::Permissions::from_mode(0o000))?;
+        if File::open(&receipt).is_err() {
+            let err = error();
+            assert!(err.contains(&build) && !err.contains("delete"), "{err}");
+        }
+        pin(b"short")?;
+        let err = error();
+        assert!(
+            err.contains(&hint) && err.ends_with("Nix build pin"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn forgetting_an_emptied_build_continues_after_an_interruption() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let generations = dir.path().join("generations");
+        let work = generations.join("a".repeat(ID));
+        let pin = dir.path().join("key");
+        let setup = |with_pin: bool| -> Result<()> {
+            fs::create_dir_all(&work)?;
+            fs::write(work.join("receipt"), "{}")?;
+            if with_pin {
+                fs::write(&pin, [b'a'; ID + 32])?;
+                fs::set_permissions(&pin, fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        };
+        // Without the mark, the build still has its inputs.
+        setup(true)?;
+        forget_emptied(&pin, &generations)?;
+        assert!(pin.exists() && work.exists());
+        // The second time, an earlier attempt got only as far as the pin.
+        for with_pin in [true, false] {
+            setup(with_pin)?;
+            File::create(generations.join(EMPTIED))?;
+            forget_emptied(&pin, &generations)?;
+            assert!(!pin.exists());
+            assert_eq!(fs::read_dir(&generations)?.count(), 0);
+        }
         Ok(())
     }
 
@@ -515,6 +807,71 @@ mod tests {
         fs::write(r.join("pkg/bin/hello"), b"v2")?;
         let d3 = hash_prefix_tree(&r)?;
         assert_ne!(d1, d3);
+        Ok(())
+    }
+
+    #[test]
+    fn only_unfinished_builds_that_do_not_run_are_removed() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let local = tmp.path().join("local");
+        assert_eq!(remove_unfinished(&local, false)?, 0);
+        let make = |key: &str, id: &str| -> Result<PathBuf> {
+            let work = local.join(key).join(id);
+            fs::create_dir_all(work.join("store"))?;
+            fs::set_permissions(work.join("store"), fs::Permissions::from_mode(0o555))?;
+            Ok(work)
+        };
+        let (a, b) = (&"a".repeat(64), &"b".repeat(64));
+        let killed = make(a, &"a".repeat(ID))?;
+        let finished = make(a, &"b".repeat(ID))?;
+        fs::write(finished.join("receipt"), "")?;
+        let unknown = make(a, "store")?;
+        let running = make(b, &"a".repeat(ID))?;
+        let lock = open_generations(&local.join(b))?;
+        lock.lock()?;
+        // Not a folder of builds, and one that leads elsewhere.
+        fs::write(local.join("file"), "")?;
+        let photos = make("photos", &"a".repeat(ID))?;
+        // Another letter than the others, as macOS doesn't tell `A` from `a`.
+        let upper = make(&"E".repeat(64), &"a".repeat(ID))?;
+        let elsewhere = tmp.path().join("elsewhere").join("c".repeat(ID));
+        fs::create_dir_all(&elsewhere)?;
+        symlink(elsewhere.parent().unwrap(), local.join("c".repeat(64)))?;
+        symlink(&elsewhere, local.join(a).join("d".repeat(ID)))?;
+
+        assert_eq!(remove_unfinished(&local, true)?, 1);
+        assert!(killed.exists());
+        assert_eq!(remove_unfinished(&local, false)?, 1);
+        assert!(!killed.exists());
+        for kept in [&finished, &unknown, &running, &elsewhere, &photos, &upper] {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+        drop(lock);
+        assert_eq!(remove_unfinished(&local, false)?, 1);
+        assert!(!running.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_build_folder_does_not_keep_the_others() -> Result<()> {
+        if nix::unistd::geteuid().is_root() {
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let work = |key: char| {
+            tmp.path()
+                .join(key.to_string().repeat(64))
+                .join("a".repeat(ID))
+        };
+        for key in ['a', 'b', 'c'] {
+            fs::create_dir_all(work(key))?;
+        }
+        let closed = work('b').parent().unwrap().to_path_buf();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000))?;
+        let removed = remove_unfinished(tmp.path(), false);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(removed?, 2);
+        assert!(!work('a').exists() && work('b').exists() && !work('c').exists());
         Ok(())
     }
 

@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# Runs the real Go against a module proxy in a directory.
+export MISE_EXPERIMENTAL=1
+cat >mise.toml <<'TOML'
+[tools]
+go = "1.25.5"
+TOML
+mise install go
+
+source "$ROOT/e2e/fixtures/go/proxy.sh"
+
+# Stands in for OSV.dev, which has an advisory for two modules.
+OSV_LOG="$PWD/osv.log"
+touch "$OSV_LOG"
+start_http_server --handler - "$OSV_LOG" <<'PY'
+import http.server
+import json
+import sys
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, body):
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        name = self.path.rsplit("/", 1)[1].removeprefix("GO-")
+        ranges = [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.0.1"}]}]
+        affected = {"package": {"ecosystem": "Go", "name": f"example.com/{name}"}, "ranges": ranges}
+        self.send({"id": f"GO-{name}", "summary": "It is bad", "affected": [affected]})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        results = []
+        with open(sys.argv[1], "a") as f:
+            for query in body["queries"]:
+                name = query["package"]["name"].removeprefix("example.com/")
+                f.write(f"{name} {query['version']}\n")
+                bad = name in ("flawed", "stuck") and query["version"] == "1.0.0"
+                results.append({"vulns": [{"id": f"GO-{name}"}]} if bad else {})
+        self.send({"results": results})
+PY
+export MISE_URL_REPLACEMENTS="{\"https://api.osv.dev\": \"http://127.0.0.1:$HTTP_PORT\"}"
+
+old=2020-01-01T00:00:00Z mid=2022-01-01T00:00:00Z new=2024-06-01T00:00:00Z
+upgrade="mise deps upgrade go --minimum-release-age 2024-01-01T00:00:00Z"
+
+# The newest release is too young, and so is what the one before it needs.
+release example.com/a v1.0.0 $old
+release example.com/a v1.1.0 $mid 'require example.com/b v1.0.0'
+release example.com/a v1.2.0 $mid 'require example.com/b v1.5.0'
+release example.com/a v1.3.0 $new
+release example.com/b v1.0.0 $old
+release example.com/b v1.5.0 $new
+# This one has a release without a date.
+release example.com/undated v1.0.0 $old
+release example.com/undated v1.1.0 none
+release example.com/plain v1.0.0 $old
+release example.com/plain v1.1.0 $mid
+cat >app.go <<'GO'
+package app
+
+import (
+	_ "example.com/a"
+	_ "example.com/b"
+	_ "example.com/plain"
+	_ "example.com/undated"
+)
+GO
+go_mod example.com/a v1.0.0 example.com/b v1.0.0 example.com/plain v1.0.0 example.com/undated v1.0.0 >go.mod
+mise x -- go mod tidy
+cp go.mod go.mod.before
+cp go.sum go.sum.before
+reset() {
+  cp go.mod.before go.mod
+  cp go.sum.before go.sum
+}
+
+assert "$upgrade --dry-run" "go get -u -t ./... (release cutoff 2024-01-01T00:00:00Z)"
+assert_empty "diff go.mod.before go.mod"
+$upgrade >output.txt 2>&1
+assert_contains "cat output.txt" "example.com/a v1.3.0 (2024-06-01T00:00:00Z)"
+assert_contains "cat output.txt" "example.com/undated v1.1.0 (no date)"
+assert_contains "cat output.txt" "holding back example.com/a: example.com/b v1.5.0 is from 2024-06-01T00:00:00Z"
+assert "grep example.com/ go.mod | tail -4" "	example.com/a v1.1.0
+	example.com/b v1.0.0
+	example.com/plain v1.1.0
+	example.com/undated v1.0.0"
+assert "mise x -- go mod tidy -diff"
+assert "mise x -- go build ./..."
+
+# One module, and nothing left to do.
+reset
+$upgrade --package example.com/plain
+assert_contains "cat go.mod" "example.com/plain v1.1.0"
+assert_contains "cat go.mod" "example.com/a v1.0.0"
+assert_contains "$upgrade --package example.com/plain 2>&1" "no Go module has an update to take"
+assert_fail_contains "$upgrade --package example.com/other 2>&1" "example.com/other"
+assert_contains "$upgrade --package example.com/plain --dry-run" "go get example.com/plain@upgrade (release cutoff"
+
+# An exempt module may be of any age, or have none. One that an update needs is
+# still checked, unless it is exempt too.
+reset
+$upgrade --age-exclude example.com/undated --age-exclude example.com/b
+assert "grep example.com/ go.mod | tail -4" "	example.com/a v1.2.0
+	example.com/b v1.5.0
+	example.com/plain v1.1.0
+	example.com/undated v1.1.0"
+
+# An update that needs a newer release of an excluded module is held back too.
+reset
+$upgrade --exclude-package example.com/b --age-exclude example.com/b
+assert_contains "cat go.mod" "example.com/a v1.1.0"
+assert_contains "cat go.mod" "example.com/b v1.0.0"
+
+# A replaced module is built from elsewhere, so its date does not matter.
+reset
+mkdir local-b
+printf 'module example.com/b\n\ngo 1.21\n' >local-b/go.mod
+echo 'package lib' >local-b/lib.go
+echo 'replace example.com/b => ./local-b' >>go.mod
+$upgrade
+assert_contains "cat go.mod" "example.com/a v1.2.0"
+assert_contains "cat go.mod" "example.com/b v1.5.0"
+
+# Checksums are still verified, and a failure leaves both files as they were.
+reset
+release example.com/plain v1.1.1 $mid
+echo 'example.com/plain v1.1.1 h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' >>go.sum
+cp go.sum go.sum.bad
+assert_fail_contains "$upgrade --package example.com/plain 2>&1" "checksum mismatch"
+assert_empty "diff go.mod.before go.mod"
+assert_empty "diff go.sum.bad go.sum"
+
+# A private module is not asked of the proxy, and one that cannot be reached is
+# reported. Go itself takes it for one without updates.
+reset
+export GOPRIVATE=example.com/plain
+assert_contains "$upgrade 2>&1" "example.com/plain stays as it is, since its versions cannot be read"
+assert_contains "cat go.mod" "example.com/plain v1.0.0"
+assert_contains "cat go.mod" "example.com/a v1.1.0"
+assert_fail_contains "$upgrade --package example.com/plain 2>&1" "looking up the versions of example.com/plain"
+unset GOPRIVATE
+reset
+
+# A release can ask for a newer Go, which `go` would download and run right away.
+# mise checks the date of that release first.
+release example.com/newer v1.0.0 $old
+GO_LINE=1.99.0 release example.com/newer v1.1.0 $mid
+release example.com/wrap v1.0.0 $old 'require example.com/newer v1.0.0'
+release example.com/wrap v1.1.0 $mid 'require example.com/newer v1.1.0'
+mkdir newer && cd newer || exit 1
+printf 'package app\n\nimport _ "example.com/wrap"\n' >app.go
+go_mod example.com/wrap v1.0.0 >go.mod
+mise x -- go mod tidy
+cp go.mod go.mod.before
+cp go.sum go.sum.before
+for name in newer wrap; do
+  one="GOTOOLCHAIN=auto $upgrade --package example.com/$name 2>&1"
+  assert_contains "$one" "holding back example.com/$name: the release date of Go 1.99.0 is unknown"
+  for setting in local path; do
+    assert_contains "GOTOOLCHAIN=$setting ${one#* }" "holding back example.com/$name: it needs Go 1.99.0"
+  done
+done
+release golang.org/toolchain v0.0.1-go1.99.0.linux-amd64 $new
+assert_contains "GOTOOLCHAIN=auto $upgrade 2>&1" "holding back example.com/newer, example.com/wrap: Go 1.99.0 is from $new"
+assert_empty "diff go.mod.before go.mod"
+# Once it is old enough, Go gets to run it. The proxy does not have it.
+assert_fail_contains "GOTOOLCHAIN=auto ${upgrade/2024/2025} 2>&1" "download go1.99.0"
+assert_empty "diff go.mod.before go.mod"
+# With this setting, Go uses a release that is installed, and mise lets it.
+mkdir bin
+printf '#!/bin/sh\necho ran >>"%s/ran"\nexit 1\n' "$PWD" >bin/go1.99.0
+chmod +x bin/go1.99.0
+assert_fail "PATH=$PWD/bin:$PATH GOTOOLCHAIN=path $upgrade"
+assert_contains "cat ran" "ran"
+assert_empty "diff go.mod.before go.mod"
+assert_empty "diff go.sum.before go.sum"
+cd ..
+
+# A module that others only name to choose versions is not in go.mod. An update
+# that starts to use its package adds it, and then it has to be old enough.
+release example.com/named v1.0.0 $new
+NO_IMPORTS=1 release example.com/starts v1.0.0 $old 'require example.com/named v1.0.0'
+release example.com/starts v1.1.0 $mid 'require example.com/named v1.0.0'
+mkdir starts && cd starts || exit 1
+printf 'package app\n\nimport _ "example.com/starts"\n' >app.go
+go_mod example.com/starts v1.0.0 >go.mod
+mise x -- go mod tidy
+assert_not_contains "cat go.mod" "example.com/named"
+assert_contains "$upgrade 2>&1" "holding back example.com/starts: example.com/named v1.0.0 is from $new"
+assert_contains "cat go.mod" "example.com/starts v1.0.0"
+# Excluding it only keeps it at its version.
+$upgrade --age-exclude example.com/named --exclude-package example.com/named
+assert_contains "cat go.mod" "example.com/starts v1.1.0"
+assert_contains "cat go.mod" "example.com/named v1.0.0"
+cd ..
+
+# Before Go 1.17, go.mod does not name the modules that only others require.
+GO_LINE=1.16 release example.com/under v1.0.0 $old
+GO_LINE=1.16 release example.com/under v1.1.0 $mid
+GO_LINE=1.16 release example.com/under v1.2.0 $new
+GO_LINE=1.16 release example.com/top v1.0.0 $old 'require example.com/under v1.0.0'
+mkdir older && cd older || exit 1
+printf 'package app\n\nimport _ "example.com/top"\n' >app.go
+printf 'module example.com/app\n\ngo 1.16\n\nrequire example.com/top v1.0.0\n' >go.mod
+mise x -- go mod tidy
+assert_not_contains "cat go.mod" "example.com/under"
+$upgrade
+assert_contains "cat go.mod" "example.com/under v1.1.0 // indirect"
+cd ..
+
+# A release that fixes an advisory does not wait, but the one after it does, and so
+# does a fix that needs another release that is too young.
+release example.com/flawed v1.0.0 $old
+release example.com/flawed v1.0.1 $new
+release example.com/flawed v1.0.2 $new
+release example.com/stuck v1.0.0 $old
+release example.com/stuck v1.0.1 $new 'require example.com/b v1.5.0'
+go=$(mise which go)
+mkdir -p fixes/bin && cd fixes || exit 1
+# With a proxy of its own, a project's modules count as private. This says that the
+# one in the directory is Go's default.
+cat >bin/go <<SH
+#!/bin/sh
+case "\$*" in
+"env -json GOPROXY"*) "$go" "\$@" | sed 's|"GOPROXY": "[^"]*"|"GOPROXY": "https://proxy.golang.org,direct"|' ;;
+*) exec "$go" "\$@" ;;
+esac
+SH
+chmod +x bin/go
+printf '[env]\n_.path = ["./bin"]\n' >mise.toml
+printf 'package app\n\nimport (\n\t_ "example.com/b"\n\t_ "example.com/flawed"\n\t_ "example.com/stuck"\n)\n' >app.go
+go_mod example.com/b v1.0.0 example.com/flawed v1.0.0 example.com/stuck v1.0.0 >go.mod
+mise x -- go mod tidy
+cp go.mod go.mod.before
+cp go.sum go.sum.before
+# Nobody is asked about a private module.
+: >"$OSV_LOG"
+assert_succeed "GOPRIVATE=example.com GONOPROXY=none $upgrade"
+assert_empty "cat $OSV_LOG"
+assert_empty "diff go.mod.before go.mod"
+$upgrade >output.txt 2>&1
+assert_contains "cat output.txt" "example.com/stuck v1.0.1 fixes an advisory, but waits"
+assert_contains "cat go.mod" "example.com/flawed v1.0.1"
+assert_contains "cat go.mod" "example.com/stuck v1.0.0"
+assert_contains "cat go.mod" "example.com/b v1.0.0"
+# An update for advisories names the modules.
+cp go.mod.before go.mod
+cp go.sum.before go.sum
+$upgrade --package example.com/flawed
+assert_contains "cat go.mod" "example.com/flawed v1.0.1"
+cd ..
+
+# Update groups wait as well, also mise's own.
+assert_contains "mise upgrade --pr --dry-run 2>&1" "mise/upgrade-go"

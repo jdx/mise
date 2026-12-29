@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use regex::Regex;
 
 use crate::history::shadow::HistoryRepo;
@@ -18,6 +18,14 @@ const MAX_SCANNED_BYTES: u64 = 1 << 20;
 
 /// How far a templated path value is read: more is not a path.
 const MAX_PATH_BYTES: usize = 1024;
+
+/// Long lines in minified JS/CSS/source-map bundles are checked only for
+/// high-confidence token formats and private key blocks, not heuristic
+/// assignments like `password:e.password`.
+const MINIFIED_LINE_BYTES: usize = 2048;
+
+/// Maximum key name length echoed in a refusal message.
+const MAX_REPORTED_KEY_CHARS: usize = 64;
 
 /// Provider token formats, which are specific enough to flag anywhere.
 static TOKEN_FORMATS: LazyLock<Regex> = LazyLock::new(|| {
@@ -33,26 +41,140 @@ static TOKEN_FORMATS: LazyLock<Regex> = LazyLock::new(|| {
 /// substitution is not a secret.
 static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(?:[a-z0-9_.-]*[_.-](?:key|token|secret|password|passwd)|token|secret|password|passwd|apikey)["']?\s*[:=]\s*(?:"(?P<dq>[^"$`~/\s][^"]{7,})|'(?P<sq>[^'$`~/\s][^']{7,})|(?P<bare>[^\s"'$`~/#{(<\[;][^\s"';]{7,}|[^\s"'$`~/#{(<\[;][^\s"';]{0,6};[^\s"']{0,256}))"#,
+        r#"(?i)\b(?P<key>[a-z0-9_.-]*[_.-](?:key|token|secret|password|passwd)|token|secret|password|passwd|apikey)["']?\s*[:=]\s*(?:"(?P<dq>[^"$`~/\s][^"]{7,})|'(?P<sq>[^'$`~/\s][^']{7,})|(?P<bare>[^\s"'$`~/#{(<\[;][^\s"';]{7,}|[^\s"'$`~/#{(<\[;][^\s"';]{0,6};[^\s"']{0,256}))"#,
     )
     .unwrap()
 });
 
-/// A line that looks like it holds a secret. `allowed` are values the user
-/// vouched for (`history.allow_secret_values`). The line is judged as it is;
-/// a finding is set aside only when its whole value, or the whole token, is
-/// one of them. A key name, part of a longer value, or anything else on the
-/// line still counts.
-fn suspicious(line: &str, allowed: &[String]) -> bool {
-    // a shell line is several commands; judge each in turn, without nesting
-    let mut rest = line;
-    loop {
-        match scan(rest, allowed) {
-            Scan::Flagged => return true,
-            Scan::Clean => return false,
-            Scan::Next(from) => rest = &rest[from..],
+#[derive(Debug, PartialEq, Eq)]
+struct Finding {
+    /// Byte offset of the match in the scanned slice.
+    offset: usize,
+    /// Human-readable description of the rule and key name, never the value.
+    reason: String,
+    /// Byte length of the matched key name when this is an assignment finding;
+    /// verified against the full line before displaying the key name.
+    assignment_key_len: Option<usize>,
+}
+
+impl Finding {
+    fn assignment(offset: usize, key: &str) -> Self {
+        let shown = if key.chars().count() > MAX_REPORTED_KEY_CHARS {
+            let prefix: String = key.chars().take(MAX_REPORTED_KEY_CHARS).collect();
+            format!("{prefix}...")
+        } else {
+            key.to_string()
+        };
+        Self {
+            offset,
+            reason: format!("assignment to `{shown}`"),
+            assignment_key_len: Some(key.len()),
         }
     }
+
+    fn token_format(offset: usize, matched: &str) -> Self {
+        let label = if matched.starts_with("-----BEGIN ") {
+            "private key block"
+        } else if matched.starts_with("github_pat_") || matched.starts_with("gh") {
+            "GitHub token"
+        } else if matched.starts_with("glpat-") {
+            "GitLab token"
+        } else if matched.starts_with("sk-") {
+            "sk- token"
+        } else if matched.starts_with("AKIA") {
+            "AWS access key"
+        } else if matched.starts_with("xox") {
+            "Slack token"
+        } else {
+            "provider token"
+        };
+        Self {
+            offset,
+            reason: label.to_string(),
+            assignment_key_len: None,
+        }
+    }
+
+    fn shift(mut self, base: usize) -> Self {
+        self.offset += base;
+        self
+    }
+}
+
+/// Whether `key_start..key_end` sits at a structural key position on `line`
+/// (outside any enclosing quoted string and after a line, statement, or object
+/// boundary), so echoing the key name cannot leak text from inside a credential
+/// value such as `DATABASE_URL="postgres://user:secret_password=foo@localhost/db"`
+/// or `echo "hunter2_password=abcdefghijkl"`.
+fn is_structural_key(line: &str, key_start: usize, key_end: usize) -> bool {
+    let mut before = &line[..key_start];
+    // Only strip a leading quote when the matching closing quote immediately
+    // follows the key name (e.g. `"api_key": ...`), not when the key sits at
+    // the start of a quoted value (e.g. `echo "hunter2_password=..."`).
+    if let Some(q) = before
+        .chars()
+        .next_back()
+        .filter(|&q| matches!(q, '"' | '\'') && line[key_end..].starts_with(q))
+    {
+        before = &before[..before.len() - q.len_utf8()];
+    }
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for c in before.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match in_quote {
+            Some('"' | '`') if c == '\\' => escaped = true,
+            Some(q) if c == q => in_quote = None,
+            Some(_) => {}
+            None if matches!(c, '"' | '\'' | '`') => in_quote = Some(c),
+            None => {}
+        }
+    }
+    if in_quote.is_some() {
+        return false;
+    }
+    before
+        .chars()
+        .next_back()
+        .is_none_or(|c| c.is_whitespace() || matches!(c, ';' | '{' | ',' | '('))
+}
+
+/// First finding on a line that looks like it holds a secret. `allowed` are
+/// values the user vouched for (`history.allow_secret_values`). The line is
+/// judged as it is; a finding is set aside only when its whole value, or the
+/// whole token, is one of them. A key name, part of a longer value, or
+/// anything else on the line still counts.
+///
+/// When `flag_assignments` is `false` (used for very long minified JS/CSS/map
+/// lines), heuristic assignment matches are not flagged, while approved whole
+/// values still cover embedded tokens and unapproved provider token formats and
+/// private key blocks are still flagged.
+fn find_suspicious(line: &str, allowed: &[String], flag_assignments: bool) -> Option<Finding> {
+    // a shell line is several commands; judge each in turn, without nesting
+    let mut offset = 0;
+    loop {
+        match scan(&line[offset..], allowed, flag_assignments) {
+            Scan::Flagged(finding) => {
+                let mut finding = finding.shift(offset);
+                if let Some(key_len) = finding.assignment_key_len
+                    && !is_structural_key(line, finding.offset, finding.offset + key_len)
+                {
+                    finding.reason = "secret-like assignment".to_string();
+                }
+                return Some(finding);
+            }
+            Scan::Clean => return None,
+            Scan::Next(from) => offset += from,
+        }
+    }
+}
+
+#[cfg(test)]
+fn suspicious(line: &str, allowed: &[String]) -> bool {
+    find_suspicious(line, allowed, true).is_some()
 }
 
 /// Whether what follows a captured value ends it: nothing, or whitespace.
@@ -154,18 +276,30 @@ fn glued_to_value(from_closing_quote: &str, structured: bool) -> bool {
 
 /// What `scan` found in a line.
 enum Scan {
-    Flagged,
+    Flagged(Finding),
     Clean,
     /// Clean up to here; the rest of the line is another shell command.
     Next(usize),
 }
 
-fn scan(line: &str, allowed: &[String]) -> Scan {
+fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
     let approved = |found: &str| allowed.iter().any(|value| value == found);
+    // When assignments are not flagged and nothing is allowlisted, no covered
+    // ranges can be produced; skip straight to the high-confidence token scan.
+    if !flag_assignments && allowed.is_empty() {
+        return match TOKEN_FORMATS.find(line) {
+            Some(found) => Scan::Flagged(Finding::token_format(found.start(), found.as_str())),
+            None => Scan::Clean,
+        };
+    }
     // Where approved values sit, so a token format inside one is covered too.
     let mut covered = Vec::new();
     let mut end = line.len();
     let mut next_command = false;
+    // Cached `(comment_abs, trimmed_end)` for the next ` #` or `\t#` comment on
+    // `line`, advanced monotonically so repeated bare structured assignments
+    // avoid rescanning both the comment and any trailing whitespace.
+    let mut next_comment: Option<(usize, usize)> = None;
     for found in ASSIGNMENT.captures_iter(line) {
         let Some(value) = ["dq", "sq", "bare"]
             .iter()
@@ -175,6 +309,8 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
         };
         // inside a scalar that was approved as a whole
         let whole = found.get(0).map_or(0..0, |whole| whole.range());
+        let key = found.name("key").map_or("", |key| key.as_str());
+        let flag = || Scan::Flagged(Finding::assignment(whole.start, key));
         if covered
             .last()
             .is_some_and(|range: &std::ops::Range<usize>| {
@@ -192,7 +328,7 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
         // comma or closing bracket ends the value. In shell, `KEY="value",more`
         // is one word, so there only whitespace or `;` does. Spaces or a colon
         // around the separator are the evidence; a quoted name alone is not.
-        let before = &line[found.get(0).map_or(0, |whole| whole.start())..value.start()];
+        let before = &line[whole.start..value.start()];
         let before = before.strip_suffix(['"', '\'']).unwrap_or(before);
         let structured = before.contains(|c: char| c == ':' || c.is_whitespace());
         // a word that continues right after the value (`"changeme"-more`,
@@ -244,8 +380,8 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
         if let Some(path) = templated {
             // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. The
             // match may have been cut short, so judge what is inside it.
-            if suspicious(&line[path.clone()], allowed) {
-                return Scan::Flagged;
+            if let Some(inner) = find_suspicious(&line[path.clone()], allowed, flag_assignments) {
+                return Scan::Flagged(inner.shift(path.start));
             }
             // judged whole, token formats inside included
             covered.push(path);
@@ -254,24 +390,39 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
         if !bare && text.starts_with("{{") && !expressions_closed(text) {
             // the capture stopped at a quote inside an expression, so approving
             // it approves a fragment; only the whole value, matched above, counts
-            return Scan::Flagged;
+            if flag_assignments {
+                return flag();
+            }
+            continue;
         }
         if bare && structured {
             // a plain scalar may hold spaces and `;` and runs to the end of the
             // line or a ` #` comment; approving it takes the whole scalar
             let rest = &line[value.start()..];
-            // a comment starts at a `#` after a space or tab
-            let comment = rest
-                .match_indices('#')
-                .find(|(at, _)| rest[..*at].ends_with([' ', '\t']))
-                .map_or(rest.len(), |(at, _)| at);
-            let scalar = rest[..comment].trim_end();
+            // a comment starts at a `#` after a space or tab; reuse both the
+            // comment position and trimmed end so long lines stay O(N).
+            let (_, trimmed_end) = match next_comment {
+                Some(cached) if cached.0 >= value.start() => cached,
+                _ => {
+                    let comment_abs = rest
+                        .match_indices('#')
+                        .find(|(at, _)| rest[..*at].ends_with([' ', '\t']))
+                        .map_or(line.len(), |(at, _)| value.start() + at);
+                    let trimmed_end = line[..comment_abs].trim_end().len();
+                    next_comment = Some((comment_abs, trimmed_end));
+                    (comment_abs, trimmed_end)
+                }
+            };
+            let scalar = &line[value.start()..trimmed_end.max(value.start())];
             if approved(scalar) {
                 covered.push(value.start()..value.start() + scalar.len());
                 continue;
             }
             // the capture may be capped; only the whole scalar can be approved
-            return Scan::Flagged;
+            if flag_assignments {
+                return flag();
+            }
+            continue;
         }
         // a value approved whole,  and all, is not split
         let whole_approved = approved(text) && !continues && ends_value(&line[value.end()..]);
@@ -284,42 +435,44 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
             let first = text.split(';').next().unwrap_or_default();
             if approved(first) && !continues {
                 covered.push(value.start()..value.start() + first.len());
-            } else if first.chars().count() >= 8 {
-                return Scan::Flagged;
+            } else if first.chars().count() >= 8 && flag_assignments {
+                return flag();
             }
             // `password=abc;actual-secret` (ini, `.env`) keeps the `;` in the
             // value: a lone word that ends the command is not a command
             let rest = line.get(value.start() + first.len() + 1..).unwrap_or("");
             // `password=abcdefg;` is an 8 character value in ini and `.env`
             let tail = rest.trim_start();
-            if !approved(first)
+            if flag_assignments
+                && !approved(first)
                 && first.chars().count() + 1 >= 8
                 && (tail.is_empty() || tail.starts_with('#'))
             {
-                return Scan::Flagged;
+                return flag();
             }
             let word_end = rest
                 .find(|c: char| c == ';' || c.is_whitespace())
                 .unwrap_or(rest.len());
             let word = &rest[..word_end];
-            if (word_end == rest.len() || rest[word_end..].starts_with(';'))
+            if flag_assignments
+                && (word_end == rest.len() || rest[word_end..].starts_with(';'))
                 && word.chars().count() >= 8
                 && !word.contains('=')
             {
-                return Scan::Flagged;
+                return flag();
             }
             end = value.start() + first.len() + 1;
             next_command = true;
             break;
         } else if approved(text) && !continues {
             covered.push(value.range());
-        } else {
-            return Scan::Flagged;
+        } else if flag_assignments {
+            return flag();
         }
     }
     // both lists are in line order, so one forward cursor covers them
     let mut next = 0;
-    let flagged = TOKEN_FORMATS.find_iter(&line[..end]).any(|found| {
+    let flagged = TOKEN_FORMATS.find_iter(&line[..end]).find(|found| {
         while covered
             .get(next)
             .is_some_and(|range| range.end <= found.start())
@@ -331,8 +484,8 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
             .is_some_and(|range| range.start <= found.start() && found.end() <= range.end);
         !approved(found.as_str()) && !inside
     });
-    if flagged {
-        Scan::Flagged
+    if let Some(found) = flagged {
+        Scan::Flagged(Finding::token_format(found.start(), found.as_str()))
     } else if next_command {
         Scan::Next(end)
     } else {
@@ -340,17 +493,96 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
     }
 }
 
+/// File extensions that commonly appear as minified bundles, where very long
+/// lines contain code expressions like `password:e.password` rather than config
+/// assignments. High-confidence token formats and private key blocks are still
+/// checked on those lines.
+fn is_minified_candidate_path(path: &str) -> bool {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    if !file_name.trim_start_matches('.').contains('.') {
+        return false;
+    }
+    let Some(ext) = file_name.rsplit('.').next() else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "js" | "mjs" | "cjs" | "css" | "map"
+    )
+}
+
+struct AllowedPaths {
+    branch: Vec<globset::GlobMatcher>,
+    home: Vec<globset::GlobMatcher>,
+}
+
+impl AllowedPaths {
+    fn compile(patterns: &[String]) -> Result<Self> {
+        let mut branch = Vec::new();
+        let mut home = Vec::new();
+        for pattern in patterns {
+            if pattern.is_empty() {
+                continue;
+            }
+            if let Some(rest) = pattern.strip_prefix("~/") {
+                let glob = globset::GlobBuilder::new(rest)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|err| {
+                        jdx_err::err!(
+                            "invalid glob in `history.allow_secret_paths` ({pattern}): {err}"
+                        )
+                    })?;
+                home.push(glob.compile_matcher());
+            } else {
+                let glob = globset::GlobBuilder::new(pattern)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|err| {
+                        jdx_err::err!(
+                            "invalid glob in `history.allow_secret_paths` ({pattern}): {err}"
+                        )
+                    })?;
+                branch.push(glob.compile_matcher());
+            }
+        }
+        Ok(Self { branch, home })
+    }
+
+    fn matches(&self, branch_path: &str) -> bool {
+        if self.branch.iter().any(|m| m.is_match(branch_path)) {
+            return true;
+        }
+        if let Some(rel) = home_relative(branch_path) {
+            return self.home.iter().any(|m| m.is_match(rel));
+        }
+        false
+    }
+}
+
+fn home_relative(branch_path: &str) -> Option<&str> {
+    let (stem, rest) = branch_path.split_once('/')?;
+    if stem == "home" || stem.starts_with("home@") {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 /// Fail when a version that is not yet on the origin looks like it holds a
 /// secret. `upstream` is the origin's head; with none, every version counts.
 /// Anything the origin already has is not rescanned, so a leak that was
 /// published cannot block every later sync. Values are never printed.
-/// `allowed` lists values that are known to be harmless, such as a placeholder.
+/// `allowed_values` lists values that are known to be harmless, such as a placeholder.
+/// `allowed_paths` lists path globs skipped by the content scan.
 pub(crate) fn audit_unpublished(
     repo: &HistoryRepo,
     head: &str,
     upstream: Option<&str>,
-    allowed: &[String],
+    allowed_values: &[String],
+    allowed_paths: &[String],
 ) -> Result<()> {
+    let exempt_paths = AllowedPaths::compile(allowed_paths)?;
     let commits = match upstream {
         Some(upstream) => repo.rev_list_after(head, upstream)?,
         None => repo.rev_list(head, usize::MAX)?,
@@ -360,17 +592,28 @@ pub(crate) fn audit_unpublished(
     }
     // Contents the origin has anywhere in its history are already out, even
     // when they were removed and later saved again unchanged.
-    let mut seen: BTreeSet<String> = match upstream {
+    let published: BTreeSet<String> = match upstream {
         Some(upstream) => repo.reachable_objects(upstream)?,
         None => BTreeSet::new(),
     };
+    // Track local scans by (blob OID, minified_candidate) so a minified-mode
+    // scan on a `.js` copy never suppresses a full scan on a `.json` copy with
+    // identical content.
+    let mut scanned: BTreeSet<(String, bool)> = BTreeSet::new();
     // Oldest first, so the report names the commit that introduced the secret.
     for commit in commits.iter().rev() {
         for entry in repo.ls_tree(commit)? {
             if !matches!(entry.mode.as_str(), "100644" | "100755")
                 || entry.path.starts_with(".mise-history/")
                 || entry.size.is_some_and(|size| size > MAX_SCANNED_BYTES)
-                || !seen.insert(entry.oid.clone())
+                || exempt_paths.matches(&entry.path)
+                || published.contains(&entry.oid)
+            {
+                continue;
+            }
+            let minified_candidate = is_minified_candidate_path(&entry.path);
+            if scanned.contains(&(entry.oid.clone(), false))
+                || !scanned.insert((entry.oid.clone(), minified_candidate))
             {
                 continue;
             }
@@ -379,12 +622,23 @@ pub(crate) fn audit_unpublished(
                 continue;
             }
             let text = String::from_utf8_lossy(&bytes);
-            if let Some(line) = text.lines().position(|line| suspicious(line, allowed)) {
+            if let Some((line_idx, column, reason)) =
+                text.lines().enumerate().find_map(|(i, line)| {
+                    let flag_assignments =
+                        !(minified_candidate && line.len() > MINIFIED_LINE_BYTES);
+                    find_suspicious(line, allowed_values, flag_assignments).map(|finding| {
+                        let column = line[..finding.offset].chars().count() + 1;
+                        (i, column, finding.reason)
+                    })
+                })
+            {
                 bail!(
-                    "cannot publish: line {} of {} in saved version {} looks like a secret. Removing it from the file does not remove it from saved versions. Rotate the secret and remove that history (see https://mise.jdx.dev/dotfiles/encryption.html#remove-plaintext-from-history), then set `encrypt = true` on the file so later saves are protected, run `mise dot sync --allow-plaintext-history` to publish it anyway, or list a harmless value in `history.allow_secret_values`",
-                    line + 1,
+                    "cannot publish: line {} of {} in saved version {} looks like a secret (column {}, {}). Removing it from the file does not remove it from saved versions. Rotate the secret and remove that history (see https://mise.jdx.dev/dotfiles/encryption.html#remove-plaintext-from-history), then set `encrypt = true` on the file so later saves are protected, run `mise dot sync --allow-plaintext-history` to publish it anyway, list a harmless value in `history.allow_secret_values`, or exempt the path in `history.allow_secret_paths`",
+                    line_idx + 1,
                     entry.path,
-                    &commit[..commit.len().min(12)]
+                    &commit[..commit.len().min(12)],
+                    column,
+                    reason,
                 );
             }
         }
@@ -466,11 +720,15 @@ mod tests {
     }
 
     fn commit(repo: &HistoryRepo, parent: Option<&str>, body: &[u8]) -> String {
+        commit_path(repo, parent, "home/.bashrc", body)
+    }
+
+    fn commit_path(repo: &HistoryRepo, parent: Option<&str>, path: &str, body: &[u8]) -> String {
         let tree = repo
             .compose(
                 &repo.empty_object("tree").unwrap(),
                 &[Overlay {
-                    path: "home/.bashrc".into(),
+                    path: path.into(),
                     object: Some(("100644".into(), repo.hash_blob(body).unwrap())),
                 }],
             )
@@ -539,14 +797,18 @@ mod tests {
         let leaked = commit(&repo, None, b"export MY_TOKEN=abcdefghijkl\n");
         let removed = commit(&repo, Some(&leaked), b"alias ll=ls\n");
 
-        let err = audit_unpublished(&repo, &removed, None, &[]).unwrap_err();
+        let err = audit_unpublished(&repo, &removed, None, &[], &[]).unwrap_err();
         let message = err.to_string();
         assert!(message.contains("line 1 of home/.bashrc"), "{message}");
+        assert!(
+            message.contains("(column 8, assignment to `MY_TOKEN`)"),
+            "{message}"
+        );
         assert!(!message.contains("abcdefghijkl"), "{message}");
 
         // once the origin has the leaking version it no longer blocks
-        audit_unpublished(&repo, &removed, Some(&removed), &[]).unwrap();
-        audit_unpublished(&repo, &removed, Some(&leaked), &[]).unwrap();
+        audit_unpublished(&repo, &removed, Some(&removed), &[], &[]).unwrap();
+        audit_unpublished(&repo, &removed, Some(&leaked), &[], &[]).unwrap();
     }
 
     #[test]
@@ -560,7 +822,7 @@ mod tests {
         let published = commit(&repo, Some(&removed), b"alias la=ls\n");
         let resaved = commit(&repo, Some(&published), b"export MY_TOKEN=abcdefghijkl\n");
         // the origin has the leaking contents in an earlier commit, not its newest tree
-        audit_unpublished(&repo, &resaved, Some(&published), &[]).unwrap();
+        audit_unpublished(&repo, &resaved, Some(&published), &[], &[]).unwrap();
     }
 
     #[test]
@@ -570,9 +832,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let clean = commit(&repo, None, b"alias ll=ls\n");
-        audit_unpublished(&repo, &clean, None, &[]).unwrap();
+        audit_unpublished(&repo, &clean, None, &[], &[]).unwrap();
         let binary = commit(&repo, Some(&clean), b"\0export MY_TOKEN=abcdefghijkl\n");
-        audit_unpublished(&repo, &binary, Some(&clean), &[]).unwrap();
+        audit_unpublished(&repo, &binary, Some(&clean), &[], &[]).unwrap();
     }
 
     #[test]
@@ -709,7 +971,299 @@ mod tests {
             .unwrap()
             .unwrap();
         let saved = commit(&repo, None, b"KEY_X_TOKEN = \"placeholder-1\"\n");
-        assert!(audit_unpublished(&repo, &saved, None, &[]).is_err());
-        audit_unpublished(&repo, &saved, None, &["placeholder-1".to_string()]).unwrap();
+        assert!(audit_unpublished(&repo, &saved, None, &[], &[]).is_err());
+        audit_unpublished(&repo, &saved, None, &["placeholder-1".to_string()], &[]).unwrap();
+    }
+
+    #[test]
+    fn refusal_reports_column_and_rule_without_leaking_value() {
+        let cases = [
+            (
+                "API_KEY=test;DEPLOY_TOKEN=abcdefghijkl1234",
+                14,
+                "assignment to `DEPLOY_TOKEN`",
+                "abcdefghijkl1234",
+            ),
+            (
+                "echo café; password=hunter2hunter2",
+                12,
+                "assignment to `password`",
+                "hunter2hunter2",
+            ),
+            (
+                r#"ca_key: "{{ d }}/password=example-value""#,
+                18,
+                "secret-like assignment",
+                "example-value",
+            ),
+            (
+                r#"DATABASE_URL="postgres://user:hunter2_password=foo@localhost/db""#,
+                31,
+                "secret-like assignment",
+                "hunter2_password",
+            ),
+            (
+                "DATABASE_URL=postgres://user:hunter2_password=foo@localhost/db",
+                30,
+                "secret-like assignment",
+                "hunter2_password",
+            ),
+            (
+                r#"echo "hunter2_password=abcdefghijkl""#,
+                7,
+                "secret-like assignment",
+                "hunter2_password",
+            ),
+            (
+                r#"foo("hunter2_password=abcdefghijkl")"#,
+                6,
+                "secret-like assignment",
+                "hunter2_password",
+            ),
+            (
+                "const s = `pw hunter2_password=abcdefghijkl`;",
+                15,
+                "secret-like assignment",
+                "hunter2_password",
+            ),
+            (
+                "x=`password=abcdefghijkl`",
+                4,
+                "secret-like assignment",
+                "abcdefghijkl",
+            ),
+            (
+                "val = ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+                7,
+                "GitHub token",
+                "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            ),
+            (
+                "val = github_pat_1234567890abcdefghij",
+                7,
+                "GitHub token",
+                "github_pat_1234567890abcdefghij",
+            ),
+            (
+                "val = glpat-1234567890abcdefghij",
+                7,
+                "GitLab token",
+                "glpat-1234567890abcdefghij",
+            ),
+            (
+                "val = sk-1234567890abcdefghij",
+                7,
+                "sk- token",
+                "sk-1234567890abcdefghij",
+            ),
+            (
+                "AWS=AKIAABCDEFGHIJKLMNOP",
+                5,
+                "AWS access key",
+                "AKIAABCDEFGHIJKLMNOP",
+            ),
+            (
+                "slack = xoxb-1234567890-abcdef",
+                9,
+                "Slack token",
+                "xoxb-1234567890-abcdef",
+            ),
+            (
+                "-----BEGIN OPENSSH PRIVATE KEY-----",
+                1,
+                "private key block",
+                "OPENSSH",
+            ),
+        ];
+        for (line, expected_col, expected_reason, secret) in cases {
+            let finding = find_suspicious(line, &[], true).unwrap_or_else(|| panic!("{line}"));
+            let col = line[..finding.offset].chars().count() + 1;
+            assert_eq!(col, expected_col, "{line}");
+            assert_eq!(finding.reason, expected_reason, "{line}");
+            assert!(!finding.reason.contains(secret), "{line}");
+        }
+    }
+
+    #[test]
+    fn minified_js_long_lines_preserve_approved_whole_values_and_dedup_by_mode() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repo = HistoryRepo::open_or_init_in(temporary.path())
+            .unwrap()
+            .unwrap();
+        let pad = "a=1;".repeat(600); // > MINIFIED_LINE_BYTES
+        let bearer = "Bearer ghp_000000000000000000000000000000";
+
+        // Approved whole value covering an embedded token passes on a long .js line.
+        let approved_js = format!(r#"{pad}API_TOKEN="{bearer}";"#);
+        let saved = commit_path(
+            &repo,
+            None,
+            "home/.config/app/bundle.js",
+            approved_js.as_bytes(),
+        );
+        audit_unpublished(&repo, &saved, None, &[bearer.to_string()], &[]).unwrap();
+
+        // An unapproved token outside the approved whole value on the same line still fails.
+        let mixed_js =
+            format!(r#"{pad}API_TOKEN="{bearer}";const x="ghp_111111111111111111111111111111";"#);
+        let leaked = commit_path(
+            &repo,
+            None,
+            "home/.config/app/bundle.js",
+            mixed_js.as_bytes(),
+        );
+        let err = audit_unpublished(&repo, &leaked, None, &[bearer.to_string()], &[]).unwrap_err();
+        assert!(err.to_string().contains("GitHub token"), "{err}");
+
+        // Identical >2048-byte JSON blob at both home/a.js and home/b.json must still
+        // fail on home/b.json even though home/a.js is visited first in sorted tree order.
+        let long_json = format!(
+            "{{\"pad\":\"{}\",\"password\":\"hunter2hunter2\"}}\n",
+            "x".repeat(MINIFIED_LINE_BYTES)
+        );
+        let oid = repo.hash_blob(long_json.as_bytes()).unwrap();
+        let tree = repo
+            .compose(
+                &repo.empty_object("tree").unwrap(),
+                &[
+                    Overlay {
+                        path: "home/a.js".into(),
+                        object: Some(("100644".into(), oid.clone())),
+                    },
+                    Overlay {
+                        path: "home/b.json".into(),
+                        object: Some(("100644".into(), oid)),
+                    },
+                ],
+            )
+            .unwrap();
+        let dup_commit = repo.commit_tree(&tree, vec![], "save").unwrap();
+        let err = audit_unpublished(&repo, &dup_commit, None, &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("home/b.json"), "{err}");
+    }
+
+    #[test]
+    fn minified_js_long_lines_skip_assignments_but_flag_tokens() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repo = HistoryRepo::open_or_init_in(temporary.path())
+            .unwrap()
+            .unwrap();
+        let pad = "a=1;".repeat(600); // > MINIFIED_LINE_BYTES
+        let minified_clean = format!("// header\n{pad}password:e.password,username:e.username;\n");
+        let saved = commit_path(
+            &repo,
+            None,
+            "home/.config/doom/debug-adapters/js-debug/src/bootloader.js",
+            minified_clean.as_bytes(),
+        );
+        audit_unpublished(&repo, &saved, None, &[], &[]).unwrap();
+
+        // Normal-length line in a .js file is still scanned for assignments.
+        let short_js = commit_path(
+            &repo,
+            None,
+            "home/.config/app/config.js",
+            b"const api_key = \"hunter2hunter2\";\n",
+        );
+        let err = audit_unpublished(&repo, &short_js, None, &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("assignment to `api_key`"), "{err}");
+
+        // A provider token inside a minified .js long line is still caught.
+        let minified_token = format!("{pad}const t='ghp_abcdefghijklmnopqrstuvwxyz0123456789';\n");
+        let leaked_js = commit_path(
+            &repo,
+            None,
+            "home/.config/doom/debug-adapters/js-debug/src/bootloader.js",
+            minified_token.as_bytes(),
+        );
+        let err = audit_unpublished(&repo, &leaked_js, None, &[], &[]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("GitHub token"), "{msg}");
+        assert!(
+            !msg.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+            "{msg}"
+        );
+
+        // Long lines in non-minified config files (e.g. single-line JSON) are still scanned.
+        let long_json = format!(
+            "{{\"pad\":\"{}\",\"api_key\":\"hunter2hunter2\"}}\n",
+            "x".repeat(MINIFIED_LINE_BYTES)
+        );
+        let leaked_json = commit_path(
+            &repo,
+            None,
+            "home/.config/app/settings.json",
+            long_json.as_bytes(),
+        );
+        let err = audit_unpublished(&repo, &leaked_json, None, &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("assignment to `api_key`"), "{err}");
+    }
+
+    #[test]
+    fn allowed_paths_exempt_matching_files_only() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repo = HistoryRepo::open_or_init_in(temporary.path())
+            .unwrap()
+            .unwrap();
+        let body = b"export MY_TOKEN=abcdefghijkl\n";
+        let path = "home/.config/doom/debug-adapters/js-debug/src/bootloader.js";
+        let saved = commit_path(&repo, None, path, body);
+
+        // Exact branch path exempts it.
+        audit_unpublished(&repo, &saved, None, &[], &[path.to_string()]).unwrap();
+        // Glob branch path exempts it.
+        audit_unpublished(
+            &repo,
+            &saved,
+            None,
+            &[],
+            &["home/.config/doom/debug-adapters/js-debug/**".to_string()],
+        )
+        .unwrap();
+        // Tilde glob exempts both home/ and home@variant/.
+        audit_unpublished(
+            &repo,
+            &saved,
+            None,
+            &[],
+            &["~/.config/doom/debug-adapters/js-debug/**".to_string()],
+        )
+        .unwrap();
+        let variant = commit_path(
+            &repo,
+            None,
+            "home@macos/.config/doom/debug-adapters/js-debug/src/bootloader.js",
+            body,
+        );
+        audit_unpublished(
+            &repo,
+            &variant,
+            None,
+            &[],
+            &["~/.config/doom/debug-adapters/js-debug/**".to_string()],
+        )
+        .unwrap();
+
+        // A non-matching path is still refused.
+        let other = commit_path(&repo, None, "home/.bashrc", body);
+        assert!(
+            audit_unpublished(
+                &repo,
+                &other,
+                None,
+                &[],
+                &["~/.config/doom/debug-adapters/js-debug/**".to_string()],
+            )
+            .is_err()
+        );
+
+        // An invalid glob fails clearly.
+        let err =
+            audit_unpublished(&repo, &saved, None, &[], &["[unclosed".to_string()]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid glob in `history.allow_secret_paths`"),
+            "{err}"
+        );
     }
 }

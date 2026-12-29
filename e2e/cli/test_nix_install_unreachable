@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+
+# `mise install` with nothing to install works while neither the index nor nixpkgs can be
+# reached. Every request goes to a port that refuses it, so this needs no network. The
+# installed tool is made up, since a real one would have to be downloaded.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64) others=(linux-arm64 macos-arm64) ;;
+  linux-arm64) others=(linux-x64 macos-arm64) ;;
+  macos-arm64) others=(linux-arm64 linux-x64) ;;
+  *) exit 0 ;;
+esac
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_LOCKFILE_MODE=generate
+export HTTPS_PROXY="http://127.0.0.1:1" https_proxy="http://127.0.0.1:1"
+unset NO_PROXY no_proxy MISE_NIX_INDEX
+
+# The revision that mise pinned first, which it keeps accepting.
+url="https://github.com/NixOS/nixpkgs/archive/dd3cfcafd3168dacca0c76edcb40f60247041ade.tar.gz"
+checksum="sha256:4fc29407bd284cb0fd7e37823f4c92da03550f81625533daae7154b59cb8da82"
+record() {
+  printf 'nixpkgs-v1-sha256:%064d' "$1"
+}
+entry() {
+  printf '\n[tools."nix:made-up"."platforms.%s"]\n' "$1"
+  printf 'checksum = "%s"\nurl = "%s"\nnix_record = "%s"\n' "$checksum" "$url" "$(record "$2")"
+}
+lock() {
+  printf 'lockfile_version = 5\n\n[[tools."nix:made-up"]]\nversion = "1.2"\nbackend = "nix:made-up"\n'
+  printf 'specifiers = ["latest"]\nunsupported_platforms = ["windows-x64"]\n'
+  entry "${others[0]}" 1
+  entry "${1:-${others[1]}}" 2
+  entry "$MISE_PLATFORM" 3
+}
+printf '[tools]\n"nix:made-up" = "latest"\n' >mise.toml
+printf '[settings]\nlockfile_platforms = ["linux-x64", "linux-arm64", "macos-arm64", "windows-x64"]\n' >>mise.toml
+slot="$MISE_DATA_DIR/installs/nix-made-up/1.2"
+mkdir -p "$slot/bin" "$slot/.mise-nix"
+printf '%s\n%s' "$(record 3)" "$checksum" >"$slot/.mise-nix-record"
+
+lock >mise.lock
+assert_contains "mise install 2>&1" "kept lockfile entries without checking them, as their source can't be reached: nix:made-up@1.2 ("
+for platform in "${others[@]}" "$MISE_PLATFORM"; do
+  assert_contains "grep -A3 'platforms.$platform\"' mise.lock" "$checksum"
+done
+assert_contains "cat mise.lock" 'unsupported_platforms = ["windows-x64"]'
+cp mise.lock kept.lock
+
+# Nor is another address in a kept entry asked. That would fail here.
+python3 - <<'PY'
+other = 'additional_artifacts = [{ url = "https://example.com/other" }]\nnix_record = '
+text = open("kept.lock").read()
+open("mise.lock", "w").write(text.replace("nix_record = ", other, 1))
+PY
+assert_contains "cat mise.lock" "https://example.com/other"
+assert_contains "mise install 2>&1" "kept lockfile entries without checking them"
+cp kept.lock mise.lock
+
+# Offline mode doesn't even try, so there is nothing to say.
+assert_succeed "MISE_OFFLINE=1 mise install >offline.out 2>&1"
+assert_not_contains "cat offline.out" "lockfile"
+assert_succeed "cmp kept.lock mise.lock"
+
+# `mise lock` still has to check them.
+assert_fail_contains "mise lock" "its source can't be reached"
+assert_fail_contains "MISE_OFFLINE=1 mise lock" "its source can't be reached"
+assert_succeed "cmp kept.lock mise.lock"
+
+# A platform that has no entry yet is left out.
+python3 - "${others[1]}" <<'PY'
+import re, sys
+
+text = open("mise.lock").read()
+text, count = re.subn(rf'\[tools\."nix:made-up"\."platforms\.{sys.argv[1]}"\]\n(.+\n)+\n?', "", text)
+assert count == 1
+open("mise.lock", "w").write(text.rstrip("\n") + "\n")
+PY
+cp mise.lock partial.lock
+assert_contains "mise install 2>&1" "not in the lockfile yet, as their source can't be reached: nix:made-up@1.2 (${others[1]}). Run \`mise lock\`"
+assert_succeed "cmp partial.lock mise.lock"
+
+# An entry that mise can't use, for this platform or another one, is not kept.
+for platform in "$MISE_PLATFORM" "${others[0]}"; do
+  python3 - "$platform" <<'PY'
+import sys
+
+head, tail = open("kept.lock").read().split(f'platforms.{sys.argv[1]}"]\n', 1)
+tail = tail.replace("sha256:4fc29407", "sha256:00000000", 1)
+open("mise.lock", "w").write(head + f'platforms.{sys.argv[1]}"]\n' + tail)
+PY
+  cp mise.lock wrong.lock
+  assert_fail_contains "mise install" "nixpkgs"
+  assert_fail_contains "MISE_OFFLINE=1 mise install" "nixpkgs"
+  assert_succeed "cmp wrong.lock mise.lock"
+done
+cp kept.lock mise.lock
+
+# Neither is an installation that is not the locked one.
+printf '%s\n%s' "$(record 4)" "$checksum" >"$slot/.mise-nix-record"
+assert_fail_contains "mise install" "fetching pinned nixpkgs"
+assert_fail_contains "mise install --locked" "fetching pinned nixpkgs"
+assert_succeed "cmp kept.lock mise.lock"
+rm -r "$slot"
+
+# Reinstalling a tool from the index needs the saved index, which is not here.
+sed "s|$url|https://cache.nixos.org/00000000000000000000000000000000.narinfo|; s/nixpkgs-v1-/v1-/" kept.lock >mise.lock
+assert_fail_contains "mise install --locked 2>&1" "and the saved one can't be used"
+cp kept.lock mise.lock
+
+# What `rm -rf` leaves of a store has no marker any more. mise names the command to remove it
+# and doesn't touch the folder itself, as it may be somebody else's.
+export MISE_DATA_DIR="$PWD/d"
+mkdir -m 700 d d/nix
+mkdir -p d/nix/store/package/lib
+touch d/nix/store/package/lib/file
+chmod -R a-w d/nix/store/package
+root="$(cd d && pwd -P)/nix"
+command="chmod -R u+w $root && rm -rf $root"
+assert_fail_contains "mise implode --dry-run" "$command"
+assert_succeed "test -f d/nix/store/package/lib/file"
+# A folder with the marker of another mise installation is none of that.
+printf /somewhere/else >d/nix/.mise-data
+assert_fail_contains "mise implode --dry-run" "Move the unowned Nix directory"
+assert_not_contains "mise implode --dry-run 2>&1 || true" "rm -rf $root"
+rm d/nix/.mise-data
+assert_succeed "$command"
+assert_directory_not_exists "$root"
+assert_succeed "mise implode --dry-run"

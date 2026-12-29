@@ -13,8 +13,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use eyre::{Context, Result, bail};
 use flate2::read::GzDecoder;
+use jdx_err::{Context, Result, bail};
 use jdx_tar::{Archive, EntryUnpacker, UnpackOptions};
 use tempfile::TempDir;
 use walkdir::WalkDir;

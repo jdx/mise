@@ -5,9 +5,9 @@ use crate::tera::{contains_template_syntax, get_tera, render_str};
 use crate::ui::tree::TreeItem;
 use crate::{dirs, env, file};
 use console::{measure_text_width, truncate_str};
-use eyre::{Result, WrapErr};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr};
 use petgraph::prelude::*;
 use serde::Serialize;
 use std::borrow::Cow;
@@ -156,7 +156,7 @@ pub(crate) struct ParallelParent {
     pub output_sink: Option<ParallelOutputSink>,
     /// The task's source baseline, which `task_source_files(only_changed=true)` measures
     /// against. The script writes none of its own: the task's is advanced when it succeeds.
-    pub source_baseline: Option<PathBuf>,
+    pub(crate) source_baseline: Option<task_source_checker::SourceBaseline>,
     /// What `--secrets` or `--secrets-all` granted the task. The script is part of the task,
     /// so it receives the same grant, which its generated name would not find.
     pub cli_grant: Option<crate::secrets::SecretGrant>,
@@ -589,7 +589,7 @@ impl Task {
 
     /// True when the `task.skip` setting names this task. A parallel script is part of its task,
     /// not a configured task, so a skipped task that shares its generated name does not skip it.
-    pub(crate) fn skipped_by_setting(&self) -> bool {
+    pub fn skipped_by_setting(&self) -> bool {
         self.run_phase != TaskRunPhase::Script
             && config::Settings::get().task.skip.contains(&self.name)
     }
@@ -754,7 +754,7 @@ impl Task {
         false
     }
 
-    pub(crate) fn shell(&self) -> eyre::Result<Option<Vec<String>>> {
+    pub(crate) fn shell(&self) -> jdx_err::Result<Option<Vec<String>>> {
         let Some(shell) = self.shell.as_ref() else {
             return Ok(None);
         };

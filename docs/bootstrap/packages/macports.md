@@ -68,6 +68,13 @@ entry with a pin is skipped by `apply` with a warning.
 tree only; mise never runs `port selfupdate`, so it does not upgrade MacPorts
 itself.
 
+`port upgrade` stops at the first port that fails, for example one whose archive
+is not built yet when `macports.conf` sets `buildfromsource never`. When that
+happens, mise runs `port -N upgrade <port>` for each port in turn, so the others
+still upgrade, then exits with an error that names the ports that failed. mise
+does not use `port -p` for this, because it can exit successfully after a port
+failed.
+
 Only the active version of a port counts as installed. A port that is installed
 but inactive is reported as missing, and `port install` activates it again.
 

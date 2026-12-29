@@ -5,7 +5,7 @@ use crate::task::task_cache::{
     canonical_json,
 };
 use async_trait::async_trait;
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use jdx_tar::{Archive, Builder, EntryType, Header};
 use mise_cache_core::{
     BlobSource, BlobUpload, CLIENT_METADATA_MEDIA_TYPE, CacheDigest,
@@ -239,7 +239,7 @@ impl CompositeTaskCacheStore {
         self.local
             .get(key, action_size)
             .await?
-            .ok_or_else(|| eyre::eyre!("promoted task cache entry disappeared"))
+            .ok_or_else(|| jdx_err::err!("promoted task cache entry disappeared"))
     }
 }
 
@@ -301,7 +301,7 @@ impl TaskCacheStore for CompositeTaskCacheStore {
                 .local
                 .get(key, action.len() as u64)
                 .await?
-                .ok_or_else(|| eyre::eyre!("published local task cache entry disappeared"))?;
+                .ok_or_else(|| jdx_err::err!("published local task cache entry disappeared"))?;
             let remote_write = self.remote.begin_write(key)?;
             let remote_has_artifact = Self::copy_artifact(
                 entry.artifact.as_ref().map(TaskCacheStoreArtifact::path),
@@ -348,7 +348,7 @@ impl TaskCacheStore for CompositeTaskCacheStore {
             .await
             .map(|_| ())
             .map_err(|promote_err| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "failed to remove expired local cache entry: {remove_err}; \
                  failed to refresh it from remote: {promote_err}"
                 )
@@ -401,7 +401,7 @@ impl TaskCacheStore for HttpTaskCacheStore {
         let metadata = result
             .metadata
             .as_ref()
-            .ok_or_else(|| eyre!("remote action result is missing client metadata"))?;
+            .ok_or_else(|| err!("remote action result is missing client metadata"))?;
         let metadata_bytes = self
             .client
             .get_blob(metadata, CLIENT_METADATA_MEDIA_TYPE)
@@ -522,7 +522,7 @@ fn cache_name(path: &Path) -> Result<String> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| eyre!("remote cache paths must be valid UTF-8"))?;
+        .ok_or_else(|| err!("remote cache paths must be valid UTF-8"))?;
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
         bail!("invalid remote cache path component");
     }
@@ -617,7 +617,7 @@ fn archive_to_cas(path: &Path, staging_dir: &Path) -> Result<(CacheDigest, Vec<B
             let target = entry
                 .header()
                 .link_name()
-                .ok_or_else(|| eyre!("remote cache symlink is missing its target"))?
+                .ok_or_else(|| err!("remote cache symlink is missing its target"))?
                 .into_owned();
             validate_cache_symlink_target(&entry_path, &target)?;
             ArchiveNode::Symlink { mode, target }
@@ -671,7 +671,7 @@ fn archive_to_cas(path: &Path, staging_dir: &Path) -> Result<(CacheDigest, Vec<B
                     name,
                     target: target
                         .to_str()
-                        .ok_or_else(|| eyre!("remote cache symlink target must be valid UTF-8"))?
+                        .ok_or_else(|| err!("remote cache symlink target must be valid UTF-8"))?
                         .to_string(),
                 }),
             }
@@ -833,7 +833,7 @@ async fn materialize_remote_tree(
                 header.set_size(digest.size);
                 let file = downloaded
                     .get(&path)
-                    .ok_or_else(|| eyre!("remote cache file was not downloaded"))?;
+                    .ok_or_else(|| err!("remote cache file was not downloaded"))?;
                 archive.append_data(&mut header, path, File::open(file.path())?)?;
             }
             RestoredNode::Symlink { target, .. } => {

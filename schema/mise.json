@@ -214,6 +214,16 @@
             "description": {
               "type": "string",
               "description": "what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command"
+            },
+            "run_as": {
+              "description": "account the hook runs as when root runs `mise bootstrap`; without it, the hook runs as root there",
+              "oneOf": [
+                {
+                  "type": "string",
+                  "description": "the account that pull mode acts for (`mise bootstrap pull install --user`); a run by that account itself needs no switch",
+                  "const": "bootstrap-user"
+                }
+              ]
             }
           },
           "additionalProperties": true,
@@ -2061,6 +2071,14 @@
               "type": "string",
               "enum": ["symlink", "symlink-each", "copy", "template"]
             },
+            "exclude": {
+              "default": [],
+              "description": "Glob patterns of source paths to skip in every dotfiles directory mise deploys.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "relative_symlinks": {
               "default": false,
               "description": "Create dotfile symlinks with relative targets instead of absolute ones.",
@@ -2506,6 +2524,14 @@
               "default": false,
               "description": "Allow publishing or applying history that holds plaintext copies of files now marked for encryption, or publishing versions that look like they contain secrets.",
               "type": "boolean"
+            },
+            "allow_secret_paths": {
+              "default": [],
+              "description": "Path globs skipped by the secret scan of saved versions.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "allow_secret_values": {
               "default": [],
@@ -4017,6 +4043,11 @@
               "default": true,
               "description": "Remove the version that `mise upgrade` replaced once `upgrade.prune_after` has passed.",
               "type": "boolean"
+            },
+            "pr_forge": {
+              "description": "[experimental] Kind of server that `mise upgrade --pr` opens pull requests on, when it is a self-hosted one.",
+              "type": "string",
+              "enum": ["github", "gitlab", "forgejo"]
             },
             "prune_after": {
               "default": "24h",
@@ -6491,11 +6522,23 @@
           "allOf": [
             {
               "$ref": "#/$defs/tool"
+            },
+            {
+              "$ref": "#/$defs/tool_nix_options"
             }
           ],
           "type": "object"
         }
       ]
+    },
+    "tool_nix_options": {
+      "type": "object",
+      "properties": {
+        "build": {
+          "description": "build the tool on this machine if the Nix binary cache doesn't have it (default false)",
+          "$ref": "#/$defs/tool_bool_text"
+        }
+      }
     },
     "tool_npm": {
       "description": "a tool installed with the npm backend",
@@ -6640,6 +6683,10 @@
         "exclude_bins": {
           "description": "command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH",
           "$ref": "#/$defs/tool_command_names"
+        },
+        "shim": {
+          "description": "[experimental] \"static\" makes this tool's shims start its global version without running mise first, except in projects that declare the tool; only read from global config",
+          "enum": ["static"]
         },
         "prerelease": {
           "description": "include pre-release versions when listing versions and resolving latest",
@@ -7930,7 +7977,12 @@
           }
         },
         "composer": {
-          "$ref": "#/$defs/deps_provider"
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
         },
         "dart": {
           "$ref": "#/$defs/deps_provider"
@@ -7947,6 +7999,30 @@
           }
         },
         "cargo": {
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
+        },
+        "nuget": {
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
+        },
+        "maven": {
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
+        },
+        "gradle": {
           "type": "object",
           "$ref": "#/$defs/deps_provider",
           "unevaluatedProperties": false,
@@ -8896,7 +8972,7 @@
           },
           "exclude": {
             "type": "array",
-            "description": "glob patterns of source paths to skip, as for [dotfiles] exclude",
+            "description": "glob patterns of source paths to skip, as for [dotfiles] exclude, in addition to the dotfiles.exclude setting",
             "items": {
               "type": "string"
             }
@@ -12650,6 +12726,10 @@
                   }
                 },
                 "required": ["start", "count"]
+              },
+              "linger": {
+                "type": "boolean",
+                "description": "keep the user's systemd user manager running from boot, without a login session; Linux only"
               }
             },
             "allOf": [
@@ -12675,6 +12755,7 @@
                     "hidden": false,
                     "subuids": false,
                     "subgids": false,
+                    "linger": false,
                     "exclusive_groups": {
                       "const": false
                     },
@@ -12788,6 +12869,31 @@
                 "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*\\$?$"
               }
             },
+            "hardware_keys": {
+              "type": "object",
+              "description": "an SSH key each user holds in this machine's hardware, keyed by user name: the Secure Enclave on macOS, the TPM on Linux; created when missing, never replaced or deleted",
+              "additionalProperties": {
+                "type": "object",
+                "description": "an SSH key one user holds in this machine's hardware",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "file name of the key in the user's ~/.ssh; the public key is this name with .pub",
+                    "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                    "default": "id_hardware"
+                  },
+                  "os": {
+                    "description": "OS or OS/arch selectors; entries on other platforms are skipped",
+                    "$ref": "#/$defs/os_filter"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "propertyNames": {
+                "description": "a local user name",
+                "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*\\$?$"
+              }
+            },
             "config": {
               "type": "object",
               "description": "Host entries mise keeps in a marked region of the current user's ~/.ssh/config, keyed by the Host pattern, such as \"*\" or \"ci-* !ci-old\"",
@@ -12821,6 +12927,10 @@
                     "type": "boolean",
                     "description": "IdentitiesOnly: offer only the configured identity, not every key the agent holds"
                   },
+                  "security_key_provider": {
+                    "type": "string",
+                    "description": "SecurityKeyProvider: the library that reaches a security key; /usr/lib/ssh-keychain.dylib is the Mac's Secure Enclave"
+                  },
                   "os": {
                     "description": "OS or OS/arch selectors; entries on other platforms are skipped",
                     "$ref": "#/$defs/os_filter"
@@ -12844,6 +12954,9 @@
                   },
                   {
                     "required": ["identities_only"]
+                  },
+                  {
+                    "required": ["security_key_provider"]
                   }
                 ],
                 "additionalProperties": false
@@ -13772,7 +13885,7 @@
         },
         "automerge": {
           "type": "boolean",
-          "description": "turn on GitHub auto-merge for the pull request of every group that does not set its own automerge",
+          "description": "turn on auto-merge for the pull request of every group that does not set its own automerge",
           "default": false
         },
         "automerge_breaking": {
@@ -13795,7 +13908,7 @@
           "description": "the groups, each opening its own pull request on the branch named after it",
           "additionalProperties": {
             "type": "object",
-            "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
+            "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, composer, nuget, maven, gradle, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
             "properties": {
               "enabled": {
                 "type": "boolean",
@@ -13851,21 +13964,21 @@
               },
               "age_exclude": {
                 "type": "array",
-                "description": "packages exempt from minimum_release_age: crates, npm packages, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules",
+                "description": "packages exempt from minimum_release_age: crates, npm, Composer, NuGet, Maven and Gradle packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules",
                 "items": {
                   "type": "string"
                 }
               },
               "exclude_paths": {
                 "type": "array",
-                "description": "project-relative files or directories the docker, kubernetes, helm and terraform providers skip",
+                "description": "project-relative files or directories the nuget, maven, gradle, docker, kubernetes, helm and terraform providers skip",
                 "items": {
                   "type": "string"
                 }
               },
               "exclude_packages": {
                 "type": "array",
-                "description": "packages this group leaves as they are: globs of cargo, npm, go, bundler and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. uv and custom `run` providers update everything, so a group that takes one cannot set it",
+                "description": "packages this group leaves as they are: globs of cargo, npm, go, bundler, composer, nuget, maven, gradle, uv and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. Custom `run` providers update everything, so a group that takes one cannot set it",
                 "items": {
                   "type": "string"
                 }
@@ -13894,7 +14007,7 @@
               },
               "automerge": {
                 "type": "boolean",
-                "description": "turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = \"separate\" splits off waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge"
+                "description": "turn on auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase, or on GitLab as the project is set up; a breaking update that breaking = \"separate\" splits off waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge"
               },
               "automerge_breaking": {
                 "type": "boolean",

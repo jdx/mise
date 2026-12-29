@@ -7,9 +7,9 @@ use super::runtime;
 use super::{Config, Settings, SettingsExt, Target};
 #[cfg(test)]
 use crate::cmd::RunningPidGuard;
-use eyre::{Result, WrapErr};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{AppProgram, ResolvedInstallable};
+use jdx_err::{Result, WrapErr};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -32,7 +32,7 @@ pub async fn run(
     sandbox: bool,
     options: build::BuildOptions,
 ) -> Result<ExitStatus> {
-    eyre::ensure!(
+    jdx_err::ensure!(
         !sandbox || cfg!(target_os = "linux"),
         "sandboxed Nix apps require Linux"
     );
@@ -63,6 +63,7 @@ pub async fn run(
                 local,
                 runtime::transport(),
             )?;
+            super::super::certificates::update();
             run_app(app.command(args), &mut app.dir, guard).wrap_err("running verified flake app")
         },
     )

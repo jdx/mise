@@ -278,7 +278,7 @@ fn test_failure_output_tail_discards_oldest_output() {
         lines.first().unwrap(),
         super::FAILURE_OUTPUT_TRUNCATED_NOTICE
     );
-    assert!(!lines.contains(&"0000000".to_string()));
+    assert!(!lines.iter().any(|i| i == "0000000"));
     assert_eq!(lines.last().unwrap(), "0008192");
 }
 
@@ -1902,9 +1902,9 @@ fn a_busy_executable_is_given_up_on_after_about_ten_seconds() {
 #[test]
 fn a_command_does_not_inherit_overruled_certificates() {
     const NIX: &str = crate::env::NIX_SSL_CERT_FILE;
-    const OURS: &str = crate::env::MACOS_CERTIFICATES;
     let mut vars = crate::testing::EnvVarGuard::new();
-    vars.set(NIX, OURS)
+    let ours = crate::env::NIX_CERTIFICATES.to_str().unwrap();
+    vars.set(NIX, ours)
         .remove("SSL_CERT_FILE")
         .remove("SSL_CERT_DIR");
     let own = ("SSL_CERT_FILE", "/own.pem");
@@ -1916,6 +1916,6 @@ fn a_command_does_not_inherit_overruled_certificates() {
     assert_eq!(removes(new().envs([own])), cfg!(target_os = "macos"));
     assert!(!removes(new().envs([("OTHER", "1")])));
     // Decided for this command.
-    assert!(!removes(new().envs([own, (NIX, OURS)])));
+    assert!(!removes(new().envs([own, (NIX, ours)])));
     assert!(!removes(new().env_clear().envs([own])));
 }

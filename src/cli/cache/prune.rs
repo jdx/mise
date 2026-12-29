@@ -4,7 +4,7 @@ use crate::config::{Settings, SettingsExt};
 use crate::dirs::CACHE;
 use crate::toolset::env_cache::CachedEnv;
 use bytesize::ByteSize;
-use eyre::Result;
+use jdx_err::Result;
 
 /// Remove cache files that have not been accessed recently
 ///

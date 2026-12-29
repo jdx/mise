@@ -23,14 +23,14 @@ enum Commands {
 }
 
 impl Token {
-    pub(crate) fn run_git_credential(&self) -> Option<eyre::Result<()>> {
+    pub(crate) fn run_git_credential(&self) -> Option<jdx_err::Result<()>> {
         match &self.subcommand {
             Commands::Github(cmd) => cmd.git_credential.as_deref().map(git_credential::run),
             _ => None,
         }
     }
 
-    pub(crate) async fn run(self) -> eyre::Result<()> {
+    pub(crate) async fn run(self) -> jdx_err::Result<()> {
         match self.subcommand {
             Commands::Forgejo(cmd) => cmd.run(),
             Commands::Github(cmd) => cmd.run(),

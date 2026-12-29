@@ -384,12 +384,12 @@ fn detects_legacy_root_binary_layout() {
 
 #[test]
 fn legacy_fallback_only_accepts_registry_unavailability() {
-    let unavailable = eyre!(AquaRegistryError::RegistryNotAvailable(
+    let unavailable = err!(AquaRegistryError::RegistryNotAvailable(
         "network unavailable".into()
     ));
     assert!(AquaBackend::is_registry_unavailable(&unavailable));
 
-    let template = eyre!(AquaRegistryError::TemplateError(eyre!(
+    let template = err!(AquaRegistryError::TemplateError(err!(
         "missing required variable"
     )));
     assert!(!AquaBackend::is_registry_unavailable(&template));
@@ -2847,4 +2847,39 @@ fn every_tag_of_a_version_takes_its_newest_date() {
             tag("3.0.0", old),
         ]
     );
+}
+
+#[test]
+fn a_missing_build_under_one_tag_does_not_hide_another_failure() {
+    use crate::errors::Error;
+    let no_build = || no_build_for_target(NoReleaseAsset::default().into());
+    let no_release = || err!("HTTP status client error (404 Not Found) for url (x)");
+    let refused = || {
+        jdx_err::Report::new(AssetUrlNamesAnotherFile {
+            name: "tool".into(),
+            url: "https://example.test/other".into(),
+        })
+    };
+    // As `mise upgrade` reads it: a cause anywhere in the chain.
+    let missing = |prefixed, plain| {
+        both_tags_failed(prefixed, plain)
+            .chain()
+            .any(|e| matches!(e.downcast_ref(), Some(Error::UnsupportedTarget(_))))
+    };
+    assert!(missing(no_build(), no_build()));
+    assert!(missing(no_build(), no_release()));
+    assert!(missing(no_release(), no_build()));
+    assert!(!missing(no_build(), refused()));
+    assert!(!missing(refused(), no_build()));
+    assert!(!missing(no_release(), no_release()));
+
+    // Both failures are shown whichever is the cause.
+    for err in [
+        both_tags_failed(no_build(), refused()),
+        both_tags_failed(refused(), no_build()),
+    ] {
+        let shown = format!("{err:#}");
+        assert!(shown.contains("no asset found"), "{shown}");
+        assert!(shown.contains("names another file"), "{shown}");
+    }
 }

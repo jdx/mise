@@ -1,17 +1,24 @@
 use super::super::install;
 use super::cache::Cache;
-use eyre::{Result, WrapErr};
+use crate::ui::resolve_progress;
 use jdix_nix_build::{BuildError, FetchedSources, FlakeClosure, LocalFlake, Request};
 use jdix_store::{derivation::FixedHash, identity};
+use jdx_err::{Result, WrapErr};
 use std::io::{self, Read};
 
 pub(super) fn fetch_pinned(lock: &str, cache: &Cache, offline: bool) -> Result<FetchedSources> {
     use sha2::{Digest, Sha256};
+    let mut send = transport(offline);
     Ok(FetchedSources::fetch_with(
         lock,
         Sha256::digest(lock).into(),
         cache,
-        transport(offline),
+        |request: &Request<'_>| {
+            if !offline {
+                resolve_progress::status("downloading nixpkgs (only the first time)");
+            }
+            send(request)
+        },
     )?)
 }
 
@@ -34,7 +41,7 @@ pub(super) fn for_plan(
     }
     fetch(project, cache, offline)
         .map(Some)
-        .wrap_err("verifying locked flake inputs for a local build")
+        .wrap_err(Unverified)
 }
 
 /// Restore a recorded build with the inputs that `load` gets from [for_plan],
@@ -94,6 +101,17 @@ fn uses_input(lock: &str, closure: &FlakeClosure) -> Result<bool> {
         }))
 }
 
+/// Not having the inputs of a build, whether they are missing or wrong.
+#[derive(Debug, thiserror::Error)]
+#[error("verifying locked flake inputs for a local build")]
+struct Unverified;
+
+/// Whether `err` is about an input that isn't what the lock says, so that a new
+/// build would need it, too.
+pub(super) fn is_wrong(err: &jdx_err::Report) -> bool {
+    err.is::<Unverified>() && !is_missing(err)
+}
+
 /// An input that is not cached, in offline mode.
 #[derive(Debug, thiserror::Error)]
 #[error("missing locked flake input in offline mode")]
@@ -102,7 +120,7 @@ struct Missing;
 /// Whether `err`, from [for_plan], says that an input could not be had: it isn't
 /// cached, and mise is offline or got no answer. Nothing was received that could
 /// be wrong.
-pub(super) fn is_missing(err: &eyre::Report) -> bool {
+pub(super) fn is_missing(err: &jdx_err::Report) -> bool {
     err.chain()
         .any(|cause| match cause.downcast_ref::<BuildError>() {
             Some(BuildError::Fetch { source, .. }) => {
@@ -299,6 +317,11 @@ mod tests {
         let cache = Cache::new(dir.path().join("inputs"))?;
         cache.store(&hash, &nar)?;
         let empty = Cache::new(dir.path().join("empty"))?;
+        let damaged = Cache::new(dir.path().join("damaged"))?;
+        damaged.store(&hash, &nar)?;
+        for file in std::fs::read_dir(dir.path().join("damaged"))? {
+            std::fs::write(file?.path(), "damaged")?;
+        }
         let inputs = fetch(&snapshot, &cache, true)?;
         for (name, used) in [
             ("tree", true),
@@ -316,11 +339,14 @@ mod tests {
             let planned = for_plan(&snapshot, &cache, closure, true)?;
             assert_eq!(planned.is_some(), used, "{name}");
             // Without the input, only a build that uses it fails.
-            assert_eq!(
-                for_plan(&snapshot, &empty, closure, true).is_err(),
-                used,
-                "{name}"
-            );
+            for (cache, wrong) in [(&empty, false), (&damaged, true)] {
+                let failed = for_plan(&snapshot, cache, closure, true).err();
+                assert_eq!(failed.is_some(), used, "{name}");
+                if let Some(err) = failed {
+                    let err = err.wrap_err("context");
+                    assert_eq!(is_wrong(&err), wrong, "{err:#}");
+                }
+            }
         }
         Ok(())
     }
@@ -341,9 +367,9 @@ mod tests {
         ] {
             let url = "https://github.com/example/data".into();
             let err = BuildError::Fetch { url, source };
-            assert_eq!(is_missing(&eyre::Report::from(err)), missing);
+            assert_eq!(is_missing(&jdx_err::Report::from(err)), missing);
         }
-        assert!(!is_missing(&eyre::eyre!("missing")));
+        assert!(!is_missing(&jdx_err::err!("missing")));
     }
 
     #[test]
@@ -352,7 +378,7 @@ mod tests {
         let downloads = Cell::new(0);
         let missing = |offline: bool| {
             downloads.update(|count| count + usize::from(!offline));
-            Err(eyre::eyre!("missing input, offline: {offline}"))
+            Err(jdx_err::err!("missing input, offline: {offline}"))
         };
         for offline in [true, false] {
             let restored = restore(offline, missing, |inputs| {
@@ -362,7 +388,7 @@ mod tests {
             assert_eq!(restored.unwrap(), 42);
         }
         assert_eq!(downloads.get(), 0);
-        let changed = |_: Option<&FetchedSources>| Err::<(), _>(eyre::eyre!("changed receipt"));
+        let changed = |_: Option<&FetchedSources>| Err::<(), _>(jdx_err::err!("changed receipt"));
         for (offline, count) in [(true, 0), (false, 1)] {
             let failed = restore(offline, missing, changed).unwrap_err();
             let expected = format!("missing input, offline: {offline}");

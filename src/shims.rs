@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -19,16 +20,21 @@ use crate::toolset::{
     Toolset,
 };
 use crate::{backend, dirs, env, fake_asdf, file};
-use color_eyre::eyre::{Result, bail, eyre};
-use eyre::WrapErr;
 use heck::ToKebabCase;
 use indexmap::IndexMap;
 #[cfg(windows)]
 use indoc::formatdoc;
 use itertools::Itertools;
+use jdx_err::WrapErr;
+use jdx_err::{Result, bail, err};
 use path_absolutize::Absolutize;
 use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
+
+mod static_shims;
+
+pub use static_shims::ensure_static_shims;
+use static_shims::{ProjectUse, Providers, StaticShims};
 
 #[cfg(any(windows, test))]
 const NATIVE_SHIM_MARKER: &[u8] = include_bytes!("assets/native-shim-marker");
@@ -236,7 +242,7 @@ pub async fn backend_which_shim(
 /// surfaces the opaque `cannot find binary path`; symlink shims already get
 /// this message directly from `which_shim`. See discussion #11183.
 #[cfg(not(test))]
-pub async fn err_shim_not_found(bin_name: &str) -> color_eyre::Report {
+pub async fn err_shim_not_found(bin_name: &str) -> jdx_err::Report {
     // Windows exe shims are invoked as `<tool>.exe`; name `<tool>` in the message.
     let bin_stem = bin_name
         .strip_suffix(std::env::consts::EXE_SUFFIX)
@@ -248,7 +254,7 @@ pub async fn err_shim_not_found(bin_name: &str) -> color_eyre::Report {
         // err_no_version_set always returns Err; map its Ok arm defensively.
         err_no_version_set(&config, ts, bin_stem, tvs)
             .await
-            .map(|_| eyre!("cannot find binary path: {bin_stem}"))
+            .map(|_| err!("cannot find binary path: {bin_stem}"))
     };
     match build.await {
         Ok(report) | Err(report) => report,
@@ -439,7 +445,7 @@ fn write_bootstrap_shims(
     shims_dir: &Path,
     shims: &BTreeSet<String>,
     _prune_stale_windows_variants: bool,
-) -> Result<Option<eyre::Report>> {
+) -> Result<Option<jdx_err::Report>> {
     // Taking the lock writes a file, so a farm that is already complete must
     // not take it: `mise x` and wrapper shims run on read-only filesystems
     // (#15296).
@@ -554,13 +560,13 @@ fn validate_windows_shim_source(mise_bin: &Path) -> Result<()> {
     match effective_shim_mode(mise_bin).as_ref() {
         "exe" => {
             let source =
-                find_mise_shim_bin(mise_bin).ok_or_else(|| eyre!("mise-shim.exe not found"))?;
+                find_mise_shim_bin(mise_bin).ok_or_else(|| err!("mise-shim.exe not found"))?;
             fs::File::open(&source)
-                .wrap_err_with(|| eyre!("Failed to open shim source {}", display_path(&source)))?;
+                .wrap_err_with(|| err!("Failed to open shim source {}", display_path(&source)))?;
         }
         "hardlink" => {
             fs::metadata(mise_bin).wrap_err_with(|| {
-                eyre!("Failed to access shim source {}", display_path(mise_bin))
+                err!("Failed to access shim source {}", display_path(mise_bin))
             })?;
         }
         _ => {}
@@ -568,7 +574,7 @@ fn validate_windows_shim_source(mise_bin: &Path) -> Result<()> {
     Ok(())
 }
 
-fn is_permission_denied(err: &eyre::Report) -> bool {
+fn is_permission_denied(err: &jdx_err::Report) -> bool {
     err.chain().any(|cause| {
         cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
             matches!(
@@ -587,6 +593,17 @@ pub async fn reshim_for(
     force: bool,
     requested_scope: ShimScope,
 ) -> Result<()> {
+    reshim_reporting(config, ts, force, requested_scope).await?;
+    Ok(())
+}
+
+/// [`reshim_for`], returning why tools that ask for static shims did not get them.
+pub async fn reshim_reporting(
+    config: &Arc<Config>,
+    ts: &Toolset,
+    force: bool,
+    requested_scope: ShimScope,
+) -> Result<Vec<String>> {
     let user_shims = dirs::shims();
     let system_shims = dirs::system_shims();
     let collocated = file::storage_paths_eq(&user_shims, &system_shims);
@@ -612,7 +629,7 @@ pub async fn reshim_for(
         .lock();
 
     let Some(mise_bin) = shim_target()? else {
-        return Ok(());
+        return Ok(vec![]);
     };
 
     #[cfg(windows)]
@@ -663,9 +680,9 @@ pub async fn reshim_for(
             let configured = ConfiguredTools::load(config, &shims_dir, &mise_bin, scope).await?;
             let desired =
                 get_desired_shims(config, &configured, &mise_bin, ts, scope, force).await?;
-            (desired.into_iter().collect(), vec![])
+            (desired.names.into_iter().collect(), vec![])
         };
-        return crate::system_install::links(
+        crate::system_install::links(
             &shims_dir,
             desired
                 .into_iter()
@@ -673,20 +690,29 @@ pub async fn reshim_for(
                 .collect(),
             extra,
             vec![],
-        );
+        )?;
+        return Ok(vec![]);
     }
     file::create_dir_all(&shims_dir)?;
 
     let dedicated = is_dedicated_shims_dir(&shims_dir);
-    let (desired, launchers, shims_to_stage, known_owned, prune_entries) = if full_rebuild {
+    let (desired, launchers, statics, shims_to_stage, known_owned, prune_entries) = if full_rebuild
+    {
         let configured = ConfiguredTools::load(config, &shims_dir, &mise_bin, scope).await?;
         let desired = get_desired_shims(config, &configured, &mise_bin, ts, scope, force).await?;
+        let mut statics =
+            Box::pin(StaticShims::plan(config, &configured, &desired, &shims_dir)).await?;
+        let desired = desired.names;
         let launchers = plugin_launchers(scope, &desired, &configured.excluded)?;
+        for (name, _) in &launchers {
+            statics.remove(name);
+        }
         let shims_to_stage = desired.iter().cloned().collect();
         if dedicated {
             (
                 desired,
                 launchers,
+                statics,
                 shims_to_stage,
                 HashSet::new(),
                 HashSet::new(),
@@ -697,6 +723,7 @@ pub async fn reshim_for(
             (
                 desired,
                 launchers,
+                statics,
                 shims_to_stage,
                 actual.owned,
                 prune_entries,
@@ -707,6 +734,7 @@ pub async fn reshim_for(
         (
             diffs.desired,
             diffs.launchers,
+            diffs.statics,
             diffs.missing,
             diffs.owned,
             diffs.extra.into_iter().collect(),
@@ -717,6 +745,7 @@ pub async fn reshim_for(
         &mise_bin,
         &shims_to_stage,
         launchers,
+        &statics,
         &shim_mode,
         shim_version,
     )
@@ -731,12 +760,15 @@ pub async fn reshim_for(
         full_rebuild && dedicated,
     )?;
 
+    if scope != ShimScope::System {
+        statics.save(&shims_dir)?;
+    }
     if matches!(requested_scope, ShimScope::User | ShimScope::Both) {
         let mode_marker = shims_dir.join(".mode");
         sync_command_wrapper_shims(config, ts, &mise_bin, full_rebuild, &mode_marker).await?;
     }
 
-    Ok(())
+    Ok(statics.problems)
 }
 
 async fn stage_shim_farm(
@@ -744,6 +776,7 @@ async fn stage_shim_farm(
     mise_bin: &Path,
     to_stage: &BTreeSet<String>,
     launchers: Vec<(String, PathBuf)>,
+    statics: &StaticShims,
     shim_mode: &str,
     shim_version: &str,
 ) -> Result<tempfile::TempDir> {
@@ -758,7 +791,10 @@ async fn stage_shim_farm(
         })?;
     write_shim_metadata(staging.path(), shim_mode, shim_version)?;
     for shim in to_stage {
-        add_shim(mise_bin, &staging.path().join(shim), shim)?;
+        let path = staging.path().join(shim);
+        if !statics.write(shims_dir, shim, &path, mise_bin)? {
+            add_shim(mise_bin, &path, shim)?;
+        }
     }
     add_plugin_shims(staging.path(), launchers).await?;
     Ok(staging)
@@ -1089,6 +1125,89 @@ pub fn leads_to_shim(path: &Path) -> bool {
             .and_then(|name| name.to_str())
             .is_some_and(is_mise_dispatcher_name)
         || same_file::is_same_file(&resolved, &*env::MISE_BIN).unwrap_or(false)
+}
+
+/// Whether `program` is a rustup `rust-analyzer` proxy. What it runs depends on whether the active
+/// toolchain has that component, see [`rust_analyzer_proxy_path`].
+pub fn is_rust_analyzer_proxy(program: &Path) -> bool {
+    // A bare name is one no lookup resolved. The files of that name in the working directory are
+    // not what it would run.
+    let is_path = program
+        .parent()
+        .is_some_and(|dir| !dir.as_os_str().is_empty());
+    is_path
+        && program
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| command_name_without_exe_suffix(name) == RUST_ANALYZER)
+        && crate::plugins::core::rust::is_rustup_proxy(program, &rustup_beside(program))
+}
+
+const RUST_ANALYZER: &str = "rust-analyzer";
+
+fn rustup_beside(program: &Path) -> PathBuf {
+    program.with_file_name(format!("rustup{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// The `PATH` to run `proxy`, a rustup `rust-analyzer` proxy, with when its toolchain has no
+/// rust-analyzer: `path` without the directories where that name is one of mise's shims. None
+/// when `proxy` can run with `path` as it is.
+///
+/// Such a proxy runs the first other `rust-analyzer` on `PATH`. For mise's shim that is no
+/// fallback: the shim resolves to the same proxy, and the two start each other until rustup gives
+/// up. A proxy whose toolchain has the component keeps the shims, which rust-analyzer's own
+/// children may need.
+///
+/// Asks rustup with this process's environment, so call it once that is the program's. `args` are
+/// the proxy's, whose first may select a toolchain, as in `rust-analyzer +nightly`. A `sandboxed`
+/// proxy goes without the shims either way: asking would run rustup outside the sandbox.
+pub fn rust_analyzer_proxy_path(
+    proxy: &Path,
+    args: &[OsString],
+    sandboxed: bool,
+    path: &OsStr,
+) -> Option<OsString> {
+    let shimless = path_without_shims_of(RUST_ANALYZER, path)?;
+    let toolchain = args
+        .first()
+        .and_then(|arg| arg.to_str())
+        .and_then(|arg| arg.strip_prefix('+'));
+    if !sandboxed
+        && crate::plugins::core::rust::rustup_has_bin(
+            &rustup_beside(proxy),
+            toolchain,
+            RUST_ANALYZER,
+        )
+    {
+        return None;
+    }
+    debug!("hiding mise's rust-analyzer shim from rustup");
+    Some(shimless)
+}
+
+/// `path` without the directories where `name` is one of mise's shims, or None if it has none.
+/// Also None if it has no others: many programs take an empty `PATH` for the working directory.
+/// On Windows a shim is `name` with any of the extensions the shim modes give it.
+fn path_without_shims_of(name: &str, path: &OsStr) -> Option<OsString> {
+    let extensions: &[&str] = if cfg!(windows) {
+        &["", ".exe", ".cmd"]
+    } else {
+        &[""]
+    };
+    let dirs = std::env::split_paths(path).collect_vec();
+    let kept = dirs
+        .iter()
+        .filter(|dir| {
+            !extensions.iter().any(|ext| {
+                let bin = dir.join(format!("{name}{ext}"));
+                bin.is_file() && leads_to_shim(&bin)
+            })
+        })
+        .collect_vec();
+    if kept.is_empty() || kept.len() == dirs.len() {
+        return None;
+    }
+    std::env::join_paths(kept).ok()
 }
 
 /// Whether `path` is the native launcher of a `mise generate task-stubs` stub. The launcher is a
@@ -1740,7 +1859,7 @@ fn is_lock_os_error(err: &std::io::Error) -> bool {
     matches!(err.raw_os_error(), Some(5) | Some(32))
 }
 
-fn is_windows_lock_error(err: &eyre::Report) -> bool {
+fn is_windows_lock_error(err: &jdx_err::Report) -> bool {
     err.chain()
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
         .any(is_lock_os_error)
@@ -2002,10 +2121,10 @@ fn add_shim(mise_bin: &Path, symlink_path: &Path, shim: &str) -> Result<()> {
             // `.exe` magic, so emitting one is redundant and only pollutes WSL via
             // /mnt/c PATH interop (#10299).
             let mise_shim_bin =
-                find_mise_shim_bin(mise_bin).ok_or_else(|| eyre!("mise-shim.exe not found"))?;
+                find_mise_shim_bin(mise_bin).ok_or_else(|| err!("mise-shim.exe not found"))?;
             // Copy mise-shim.exe as <tool>.exe
             fs::copy(&mise_shim_bin, symlink_path).wrap_err_with(|| {
-                eyre!(
+                err!(
                     "Failed to copy {} to {}",
                     display_path(&mise_shim_bin),
                     display_path(symlink_path)
@@ -2015,7 +2134,7 @@ fn add_shim(mise_bin: &Path, symlink_path: &Path, shim: &str) -> Result<()> {
         }
         "file" => add_file_shim(symlink_path, shim),
         "hardlink" => fs::hard_link(mise_bin, symlink_path).wrap_err_with(|| {
-            eyre!(
+            err!(
                 "Failed to create hardlink from {} to {}",
                 display_path(mise_bin),
                 display_path(symlink_path)
@@ -2023,7 +2142,7 @@ fn add_shim(mise_bin: &Path, symlink_path: &Path, shim: &str) -> Result<()> {
         }),
         "symlink" => {
             std::os::windows::fs::symlink_file(mise_bin, symlink_path).wrap_err_with(|| {
-                eyre!(
+                err!(
                     "Failed to create symlink from {} to {}",
                     display_path(mise_bin),
                     display_path(symlink_path)
@@ -2047,13 +2166,13 @@ fn add_file_shim(symlink_path: &Path, shim: &str) -> Result<()> {
         None => bash_shim_script(shim),
     };
     file::write(symlink_path, body)
-        .wrap_err_with(|| eyre!("Failed to write shim {}", display_path(symlink_path)))
+        .wrap_err_with(|| err!("Failed to write shim {}", display_path(symlink_path)))
 }
 
 #[cfg(unix)]
 fn add_shim(mise_bin: &Path, symlink_path: &Path, _shim: &str) -> Result<()> {
     file::make_symlink(mise_bin, symlink_path).wrap_err_with(|| {
-        eyre!(
+        err!(
             "Failed to create symlink from {} to {}",
             display_path(mise_bin),
             display_path(symlink_path)
@@ -2066,8 +2185,16 @@ pub struct ShimDiffs {
     pub missing: BTreeSet<String>,
     pub extra: BTreeSet<String>,
     pub desired: HashSet<String>,
+    statics: StaticShims,
     launchers: Vec<(String, PathBuf)>,
     owned: HashSet<String>,
+}
+
+impl ShimDiffs {
+    /// Why tools that ask for static shims do not get them.
+    pub fn static_problems(&self) -> &[String] {
+        &self.statics.problems
+    }
 }
 
 struct ActualShims {
@@ -2140,17 +2267,30 @@ pub async fn get_shim_diffs(
         )
     );
     let (mut actual_shims, desired_shims) = (actual_shims?, desired_shims?);
+    let mut statics = Box::pin(StaticShims::plan(
+        config,
+        &configured,
+        &desired_shims,
+        shims_dir,
+    ))
+    .await?;
+    statics.keep_current(shims_dir);
+    let desired_shims = desired_shims.names;
     // A plugin launcher that reshim would no longer publish is not the shim its name needs.
     let launchers = plugin_launchers(scope, &desired_shims, &configured.excluded)?;
     let launcher_names: HashSet<String> = launchers
         .iter()
         .map(|(name, _)| shim_name_key(name))
         .collect();
+    for (name, _) in &launchers {
+        statics.remove(name);
+    }
     let stale: Vec<String> = desired_shims
         .iter()
         .filter(|name| {
             !launcher_names.contains(&shim_name_key(name))
-                && is_plugin_launcher(&shims_dir.join(name))
+                && (is_plugin_launcher(&shims_dir.join(name))
+                    || statics.is_stale(shims_dir, name, mise_bin))
         })
         .cloned()
         .collect();
@@ -2168,6 +2308,7 @@ pub async fn get_shim_diffs(
         missing,
         extra,
         desired: desired_shims,
+        statics,
         launchers,
         owned: actual_shims.owned,
     })
@@ -2427,6 +2568,35 @@ struct ConfiguredTools {
     /// Shims already in the directory that a lazy tool may need whose declaration this
     /// process cannot resolve. They are kept, never created.
     kept_lazy: HashSet<String>,
+    /// What the config of each project says, when these shims can be static and global config
+    /// asks for one.
+    projects: Option<Vec<ProjectUse>>,
+}
+
+/// The tools of `cf`, and when some could not be resolved, the names of those left out.
+///
+/// A tool whose version uses a template (such as `{{ vars.x }}`) may need the project's own
+/// context; the tools that do not are still known.
+fn readable_tools(cf: &dyn ConfigFile) -> (ToolRequestSet, Option<Vec<String>>) {
+    match cf.to_tool_request_set() {
+        Ok(set) => (set, None),
+        Err(_) => match cf.to_tool_request_set_skipping_templated() {
+            Ok(set) => (set, Some(cf.templated_tool_backends())),
+            Err(err) => {
+                debug!("ignoring tools of {}: {err:#}", display_path(cf.get_path()));
+                (ToolRequestSet::default(), Some(cf.tool_backends()))
+            }
+        },
+    }
+}
+
+/// The shims a directory should have.
+struct DesiredShims {
+    names: HashSet<String>,
+    /// The tools that provide each command, whether or not it gets a shim for them.
+    providers: Providers,
+    /// The tools whose commands could not be listed, so that they may provide any.
+    unlisted: BTreeSet<PathBuf>,
 }
 
 impl ConfiguredTools {
@@ -2461,29 +2631,17 @@ impl ConfiguredTools {
                 .iter()
                 .filter(|(path, _)| !config.config_files.contains_key(*path)),
         );
-        let mut files = vec![];
+        let mut files: Vec<(PathBuf, Arc<dyn ConfigFile>, ToolRequestSet)> = vec![];
+        let mut left_out = vec![];
         let mut lazy = vec![];
         let mut unresolved = vec![];
         let global_aliases = global_aliases(config);
         let mut excluded = ExcludedToolBins::default();
         let has_say = |path: &Path| scope != ShimScope::System || is_system_config(path);
         for (path, cf) in config_files {
-            // A tool whose version uses a template (such as `{{ vars.x }}`) may need the
-            // project's own context; keep the tools that do not, so their shims survive.
-            // The tools left out exclude nothing, as their options are not known.
-            let mut read = || match cf.to_tool_request_set() {
-                Ok(set) => (set, vec![]),
-                Err(_) => {
-                    unresolved.push(path);
-                    match cf.to_tool_request_set_skipping_templated() {
-                        Ok(set) => (set, cf.templated_tool_backends()),
-                        Err(err) => {
-                            debug!("ignoring tools of {}: {err:#}", display_path(path));
-                            (ToolRequestSet::default(), cf.tool_backends())
-                        }
-                    }
-                }
-            };
+            // Keep the tools that can be resolved, so their shims survive. The tools left out
+            // exclude nothing, as their options are not known.
+            let read = || readable_tools(cf.as_ref());
             // This project's aliases say nothing about the tools of another one. A request
             // takes in the options of its alias when it is built.
             let other = (!config.config_files.contains_key(path)).then(|| {
@@ -2494,6 +2652,10 @@ impl ConfiguredTools {
                 Some(project) => project.scope(read),
                 None => read(),
             };
+            if unknown.is_some() {
+                unresolved.push(path);
+            }
+            let unknown = unknown.unwrap_or_default();
             for request in set.tools.values().flatten() {
                 let request = match &other {
                     Some(project) => Cow::Owned(request.clone().in_project(project)),
@@ -2511,12 +2673,13 @@ impl ConfiguredTools {
                     );
                 }
             }
-            for short in unknown.into_iter().filter(|_| has_say(path)) {
+            for short in unknown.iter().filter(|_| has_say(path)) {
                 let ba = BackendArg::from(short.as_str());
                 let ba = ba.with_registry_install().unwrap_or(ba);
                 excluded.add_entry(ba.installs_path(), &BTreeSet::new());
             }
             files.push((path.clone(), cf.clone(), set));
+            left_out.push(unknown);
         }
         // A project this process cannot read, such as one trusted only through another
         // process's `MISE_TRUSTED_CONFIG_PATHS`, may be using a command the others exclude.
@@ -2546,11 +2709,49 @@ impl ConfiguredTools {
             in_scope && (!Settings::safe_mode() || crate::config::is_global_config(path))
         });
         let kept_lazy = existing_lazy_shims(&unresolved, &global_aliases, shims_dir, mise_bin)?;
+        // Working out what every project says about each command takes a while, so do it only
+        // when something needs to know. System shims are never static.
+        let global_sets = files
+            .iter()
+            .filter(|(path, ..)| static_shims::is_global(path))
+            .map(|(_, _, set)| set);
+        let mut projects = None;
+        if scope != ShimScope::System && static_shims::any_requested(global_sets) {
+            let mut found = vec![];
+            for ((path, cf, set), unknown) in files.iter().zip(&left_out) {
+                if static_shims::is_global(path) {
+                    continue;
+                }
+                let requests = set.tools.values().flatten();
+                found.push(if config.config_files.contains_key(path) {
+                    ProjectUse::new(cf.as_ref(), requests, unknown)
+                } else {
+                    let aliases =
+                        with_global_aliases(cf.aliases_without_versions(), &global_aliases);
+                    let project = other_project_tools(path, aliases);
+                    let requests = requests
+                        .map(|request| request.clone().in_project(&project))
+                        .collect_vec();
+                    project.scope(|| ProjectUse::new(cf.as_ref(), requests.iter(), unknown))
+                });
+            }
+            found.extend(
+                unread
+                    .keys()
+                    .filter(|path| {
+                        !config.config_files.contains_key(*path) && !static_shims::is_global(path)
+                    })
+                    .map(|path| static_shims::unread_project(path, &global_aliases)),
+            );
+            static_shims::add_miserc_projects(&mut found, static_shims::listed_projects(shims_dir));
+            projects = Some(found);
+        }
         Ok(Self {
             files,
             excluded,
             lazy,
             kept_lazy,
+            projects,
         })
     }
 }
@@ -2746,8 +2947,18 @@ async fn get_desired_shims(
     toolset: &Toolset,
     scope: ShimScope,
     strict_lazy_bins: bool,
-) -> Result<HashSet<String>> {
+) -> Result<DesiredShims> {
     let mut shims = HashSet::new();
+    let mut providers = Providers::new();
+    let mut unlisted = BTreeSet::new();
+    let mut provides = |tv: &ToolVersion, bins: &[String]| {
+        for bin in bins {
+            providers
+                .entry(shim_name_key(bin))
+                .or_default()
+                .insert(tv.ba().installs_path().to_path_buf());
+        }
+    };
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
     // `enable_tools`, `disable_tools`, `enable_backends` and `disable_backends` narrow what
     // this process uses, but the shims directory serves every process. A tool they exclude
@@ -2770,8 +2981,10 @@ async fn get_desired_shims(
             .await
             .unwrap_or_else(|e| {
                 warn!("Error listing bin paths for {}: {:#}", tv, e);
+                unlisted.insert(tv.ba().installs_path().to_path_buf());
                 Vec::new()
             });
+        provides(&tv, &bins);
         shims.extend(
             configured
                 .excluded
@@ -2867,8 +3080,10 @@ async fn get_desired_shims(
             .await
             .unwrap_or_else(|e| {
                 warn!("Error listing bin paths for {}: {:#}", tv, e);
+                unlisted.insert(tv.ba().installs_path().to_path_buf());
                 Vec::new()
             });
+        provides(&tv, &bins);
         shims.extend(
             configured
                 .excluded
@@ -2930,7 +3145,11 @@ async fn get_desired_shims(
     if !excluded.is_empty() {
         shims.retain(|name| !shim_name_excluded(excluded, name));
     }
-    Ok(shims)
+    Ok(DesiredShims {
+        names: shims,
+        providers,
+        unlisted,
+    })
 }
 
 /// Normalize a shim name so every variant [`platform_shim_names`] can generate for a
@@ -3151,12 +3370,10 @@ pub async fn err_no_version_set(
         // A shim left over from an older version: the configured tool may now ship the
         // executable under another name, which is more useful to say than "invalid shim".
         if let Some(msg) = unavailable_configured_tool_message(config, &ts, bin_name).await {
-            return Err(eyre!(msg));
+            return Err(err!(msg));
         }
         if is_active_command_wrapper(bin_name) {
-            return Err(eyre!(
-                reentered_wrapper_message(config, &ts, bin_name).await
-            ));
+            return Err(err!(reentered_wrapper_message(config, &ts, bin_name).await));
         }
         bail!(
             "{bin_name} is not a valid shim. This likely means you uninstalled a tool and the shim does not point to anything. Run `mise use <TOOL>` to reinstall the tool."
@@ -3173,15 +3390,15 @@ pub async fn err_no_version_set(
         let lacks = active_version_lacks_bin_message(&ts, bin_name, &missing_plugins, &tvs);
         // Naming the installed version that does provide the executable beats a generic hint.
         if let Some(msg) = lacks.as_ref().filter(|m| m.contains("is provided by:")) {
-            return Err(eyre!(msg.clone()));
+            return Err(err!(msg.clone()));
         }
         if let Some(msg) = unavailable_configured_tool_message(config, &ts, bin_name).await {
-            return Err(eyre!(msg));
+            return Err(err!(msg));
         }
         if let Some(msg) = lacks {
-            return Err(eyre!(msg));
+            return Err(err!(msg));
         }
-        Err(eyre!(no_version_message(bin_name, &tvs)))
+        Err(err!(no_version_message(bin_name, &tvs)))
     } else {
         let mut msg = format!(
             "Tool{} not installed for shim: {}\n",
@@ -3192,7 +3409,7 @@ pub async fn err_no_version_set(
             msg.push_str(&format!("Missing tool version: {t}\n"));
         }
         msg.push_str("Install all missing tools with: mise install\n");
-        Err(eyre!(msg.trim().to_string()))
+        Err(err!(msg.trim().to_string()))
     }
 }
 
@@ -5347,5 +5564,40 @@ mod tests {
         {
             assert_eq!(found, None);
         }
+    }
+
+    #[test]
+    fn a_path_without_a_command_shim_keeps_the_other_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let [shims, other_shim, system] =
+            ["shims", "other-shim", "system"].map(|name| root.path().join(name));
+        for dir in [&shims, &other_shim, &system] {
+            fs::create_dir(dir).unwrap();
+        }
+        let write_shim = |dir: &Path, name: &str| {
+            if cfg!(windows) {
+                // What `windows_shim_mode = "file"` writes: no file has the proxy's `.exe` name.
+                let shim = format!("{GENERATED_WINDOWS_CMD_SHIM_HEADER}mise x -- {name} %*\r\n");
+                fs::write(dir.join(format!("{name}.cmd")), shim).unwrap();
+            } else {
+                file::make_symlink(&env::MISE_BIN, &dir.join(name)).unwrap();
+            }
+        };
+        write_shim(&shims, "rust-analyzer");
+        write_shim(&other_shim, "node");
+        let program = format!("rust-analyzer{}", std::env::consts::EXE_SUFFIX);
+        fs::write(system.join(program), "system").unwrap();
+
+        let path = std::env::join_paths([&shims, &other_shim, &system]).unwrap();
+        let kept = std::env::join_paths([&other_shim, &system]).unwrap();
+        assert_eq!(
+            path_without_shims_of("rust-analyzer", &path),
+            Some(kept.clone())
+        );
+        assert_eq!(path_without_shims_of("rust-analyzer", &kept), None);
+        assert_eq!(
+            path_without_shims_of("rust-analyzer", shims.as_os_str()),
+            None
+        );
     }
 }

@@ -351,8 +351,8 @@ fn check(validator: &jsonschema::Validator, body: &str) -> Option<Outcome> {
     )
     .err()
     .map(|e| {
-        match e.downcast_ref::<crate::config::config_file::diagnostic::MiseDiagnostic>() {
-            Some(diagnostic) => format!("{e:#}: {}", diagnostic.detail),
+        match e.downcast_ref::<crate::config::config_file::diagnostic::TomlParseError>() {
+            Some(diagnostic) => format!("{e:#}: {}", diagnostic.message),
             None => format!("{e:#}"),
         }
     });

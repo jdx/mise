@@ -1088,7 +1088,6 @@ ESCAPED="line one\nline two\t\\\""
     }
 
     #[test]
-
     fn substitutes_names_with_underscores_and_shell_operators() {
         let parsed = parse_with_options(
             r"

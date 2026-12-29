@@ -52,6 +52,7 @@ run = "echo pre-tools"
 
 [bootstrap.hooks.post-tools]
 run = ["echo post-tools one", "echo post-tools two"]
+run_as = "bootstrap-user"
 TOML
 
 cd "$HOME/workdir"
@@ -63,6 +64,7 @@ for invalid_hook in \
   'pre-packages = ["echo valid", 1]' \
   'pre-packages = {}' \
   'pre-packages = { run = 1 }' \
+  'pre-packages = { run = "echo account", run_as = "root" }' \
   'pre-packages = { command = "echo missing run" }'; do
   cat >"$HOME/workdir/mise-bad-hooks.toml" <<TOML
 [bootstrap.hooks]

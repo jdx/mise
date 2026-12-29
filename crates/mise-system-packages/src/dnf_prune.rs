@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use mise_ui::sudo;
 
 use crate::pacman_prune::PrunePackage;
@@ -506,7 +506,7 @@ P\tgpg-pubkey\t(none)\t1-1
             "0:stray-1.0-1.x86_64",
         ] {
             assert!(
-                !removed(&["app", spec]).contains(&"stray.x86_64".to_string()),
+                !removed(&["app", spec]).iter().any(|i| i == "stray.x86_64"),
                 "{spec}"
             );
         }

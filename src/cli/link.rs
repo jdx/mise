@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
-use color_eyre::eyre::{Result, eyre};
 use console::style;
-use eyre::bail;
+use jdx_err::bail;
+use jdx_err::{Result, err};
 use path_absolutize::Absolutize;
 
 use crate::file::{make_symlink, remove_all};
@@ -102,7 +102,7 @@ impl Link {
                             remove_all(path)
                         })?;
                     } else {
-                        return Err(eyre!(
+                        return Err(err!(
                             "Tool version {} already exists, use {} to overwrite",
                             self.tool.style(),
                             style("--force").yellow().for_stderr()

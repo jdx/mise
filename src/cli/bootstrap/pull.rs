@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use eyre::{Result, WrapErr, bail, eyre};
+use jdx_err::{Result, WrapErr, bail, err};
 use serde_json::json;
 
 use crate::system::pull::{
@@ -134,9 +134,10 @@ struct BootstrapPullInstall {
     /// The bootstrap still runs as root, but sees this account as `SUDO_USER`
     /// and `MISE_BOOTSTRAP_USER`, as if the account had run
     /// `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew
-    /// packages, per-user macOS preferences, LaunchAgents, dotfiles, shell
-    /// activation, repositories and tools are applied as the account. Without
-    /// it, root acts for itself. Installing again keeps the pinned one.
+    /// packages, per-user macOS preferences, LaunchAgents, systemd user units,
+    /// user services, dotfiles, shell activation, repositories and tools are
+    /// applied as the account. Without it, root acts for itself. Installing
+    /// again keeps the pinned one.
     #[usage(long, value_name = "NAME", conflicts = "--no-user")]
     user: Option<String>,
 
@@ -787,7 +788,7 @@ fn repository(repo: &str) -> Result<String> {
     };
     path.to_str()
         .map(str::to_string)
-        .ok_or_else(|| eyre!("{} is not valid UTF-8", path.display()))
+        .ok_or_else(|| err!("{} is not valid UTF-8", path.display()))
 }
 
 /// The executable, and every directory above it, must be root's alone.
@@ -1434,7 +1435,7 @@ impl BootstrapPullRun {
                     Decision::Apply { principal } => principal,
                     Decision::Reject(reason) => {
                         state.record_failure(&commit, pin.interval(), pull::now_secs());
-                        return Err(rejected(eyre!("{commit}: {reason}")));
+                        return Err(rejected(err!("{commit}: {reason}")));
                     }
                     Decision::UpToDate | Decision::BackOff { .. } => {
                         unreachable!("a forced decision applies or rejects")
@@ -1473,11 +1474,11 @@ impl BootstrapPullRun {
                 ));
                 return Ok((Outcome::BackingOff, Some(commit)));
             }
-            Decision::Reject(reason) => return Err(rejected(eyre!("{commit}: {reason}"))),
+            Decision::Reject(reason) => return Err(rejected(err!("{commit}: {reason}"))),
             Decision::Apply { principal } => principal,
         };
         log.line(&format!("applying {commit}, signed by {principal}"));
-        let failed = |error: eyre::Report| RunFailure {
+        let failed = |error: jdx_err::Report| RunFailure {
             outcome: Outcome::Failed,
             commit: Some(commit.clone()),
             error,
@@ -1672,7 +1673,7 @@ fn scheduled_self_update(
         }
         ran?;
         after?;
-        Ok::<_, eyre::Report>(changed)
+        Ok::<_, jdx_err::Report>(changed)
     })();
     match updated {
         Ok(updated) => {
@@ -1783,7 +1784,7 @@ struct Bootstrap<'a> {
 struct RunFailure {
     outcome: Outcome,
     commit: Option<String>,
-    error: eyre::Report,
+    error: jdx_err::Report,
 }
 
 /// Runs `mise bootstrap --yes` from the checkout, trusted, with nobody to

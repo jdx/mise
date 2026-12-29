@@ -35,7 +35,7 @@ pub struct UpgradePrsConfig {
     /// author emails, such as a CI bot's, whose commits on top of mise's commit are fixups: mise keeps them while it has nothing new for the pull request and replaces them with its next update, instead of leaving the branch alone as it does for other commits. Matched without regard to case. A commit whose message ends with a `Mise-Upgrade-Fixup: <branch>` trailer is a fixup whoever made it
     #[serde(default)]
     pub fixup_authors: Vec<String>,
-    /// turn on GitHub auto-merge for the pull request of every group that does not set its own automerge
+    /// turn on auto-merge for the pull request of every group that does not set its own automerge
     #[serde(default)]
     pub automerge: bool,
     /// also turn on auto-merge for the pull request of each breaking update that breaking = "separate" splits off, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review
@@ -144,7 +144,7 @@ impl UpgradePrsConfig {
     }
 }
 
-/// one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes
+/// one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, composer, nuget, maven, gradle, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes
 // No deny_unknown_fields: the provider keys are the flattened map.
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct UpgradePrGroup {
@@ -169,13 +169,13 @@ pub struct UpgradePrGroup {
     pub dir: Option<String>,
     /// only upgrade to releases older than this duration (7d) or published before this date; overrides upgrade_prs.minimum_release_age
     pub minimum_release_age: Option<String>,
-    /// packages exempt from minimum_release_age: crates, npm packages, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules
+    /// packages exempt from minimum_release_age: crates, npm, Composer, NuGet, Maven and Gradle packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules
     #[serde(default)]
     pub age_exclude: Vec<String>,
-    /// project-relative files or directories the docker, kubernetes, helm and terraform providers skip
+    /// project-relative files or directories the nuget, maven, gradle, docker, kubernetes, helm and terraform providers skip
     #[serde(default)]
     pub exclude_paths: Vec<String>,
-    /// packages this group leaves as they are: globs of cargo, npm, go, bundler and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. uv and custom `run` providers update everything, so a group that takes one cannot set it
+    /// packages this group leaves as they are: globs of cargo, npm, go, bundler, composer, nuget, maven, gradle, uv and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. Custom `run` providers update everything, so a group that takes one cannot set it
     #[serde(default)]
     pub exclude_packages: Vec<String>,
     /// the versions this group may take of cargo or npm packages, by a glob of package names: a range as Cargo or npm writes one, such as typescript = "<7". Newer releases within the range still arrive. Only for groups that take no other provider
@@ -188,7 +188,7 @@ pub struct UpgradePrGroup {
     pub verify: Option<String>,
     /// the first line of this group's commit message and its pull request's title; overrides upgrade_prs.commit_message
     pub commit_message: Option<String>,
-    /// turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = "separate" splits off waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge
+    /// turn on auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase, or on GitLab as the project is set up; a breaking update that breaking = "separate" splits off waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge
     pub automerge: Option<bool>,
     /// also turn on auto-merge for the pull request of each breaking update that breaking = "separate" splits off, when the group has automerge; overrides upgrade_prs.automerge_breaking
     pub automerge_breaking: Option<bool>,
@@ -225,7 +225,7 @@ pub struct SharedUpgradePrs {
 impl SharedUpgradePrs {
     /// Reads a shared file, which holds an `[upgrade_prs]` table and nothing
     /// else, so that it brings no tools, env, hooks, tasks or settings.
-    pub fn parse(body: &str) -> eyre::Result<Self> {
+    pub fn parse(body: &str) -> jdx_err::Result<Self> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct File {
@@ -233,21 +233,21 @@ impl SharedUpgradePrs {
         }
         let config = toml::from_str::<File>(body)?.upgrade_prs;
         if config.extends.is_some() {
-            eyre::bail!("a shared file cannot use extends itself");
+            jdx_err::bail!("a shared file cannot use extends itself");
         }
         for (name, group) in &config.groups {
             // It goes on the command line of `mise run`.
             if let Some(task) = &group.verify
                 && (task.is_empty() || task.starts_with('-'))
             {
-                eyre::bail!(
+                jdx_err::bail!(
                     "[upgrade_prs.groups.{name}] verify: {task:?} is not the name of a task"
                 );
             }
         }
         let mut file = toml::from_str::<toml::Table>(body)?;
         let Some(toml::Value::Table(table)) = file.remove("upgrade_prs") else {
-            eyre::bail!("upgrade_prs is not a table");
+            jdx_err::bail!("upgrade_prs is not a table");
         };
         Ok(Self { table, config })
     }

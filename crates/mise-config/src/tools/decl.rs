@@ -122,6 +122,11 @@ pub struct ToolOptions {
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_command_names")]
     pub exclude_bins: Option<OneOrManyStrings>,
+    /// "static" makes this tool's shims start its global version without running mise first, except in projects that declare the tool; only read from global config
+    #[serde(default)]
+    #[schemars(schema_with = "tool_options_shim")]
+    #[schemars(transform = crate::experimental::STATIC_SHIMS.labels())]
+    pub shim: Option<String>,
     /// include pre-release versions when listing versions and resolving latest
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]
@@ -407,6 +412,14 @@ pub struct ToolGemOptions {
 }
 
 #[derive(JsonSchema)]
+pub struct ToolNixOptions {
+    /// build the tool on this machine if the Nix binary cache doesn't have it (default false)
+    #[serde(default)]
+    #[schemars(schema_with = "refs::tool_bool_text")]
+    pub build: Option<bool>,
+}
+
+#[derive(JsonSchema)]
 pub struct ToolGoOptions {
     /// build tags passed to go install -tags
     pub tags: Option<OneOrManyStrings>,
@@ -523,6 +536,10 @@ pub struct ToolCoreDotnetOptions {
     /// install a shared runtime instead of the sdk; the version is the runtime version
     #[schemars(extend("enum" = ["dotnet", "aspnetcore", "windowsdesktop"]))]
     pub runtime: Option<String>,
+}
+
+fn tool_options_shim(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["static"]})
 }
 
 fn tool_options_version_order(_: &mut SchemaGenerator) -> Schema {

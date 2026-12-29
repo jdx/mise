@@ -1,9 +1,9 @@
 use crate::cli::Cli;
 use crate::file;
 use crate::registry;
-use eyre::{ContextCompat, Result, ensure};
 use indoc::formatdoc;
 use itertools::Itertools;
+use jdx_err::{ContextCompat, Result, ensure};
 
 const IDIOMATIC_FILES_START: &str = "<!-- mise:idiomatic-version-files:start -->";
 const IDIOMATIC_FILES_END: &str = "<!-- mise:idiomatic-version-files:end -->";

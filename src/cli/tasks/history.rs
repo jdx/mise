@@ -1,5 +1,5 @@
 use comfy_table::Cell;
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::config::Config;
 use crate::task::task_history::{TaskHistory, TaskRun, TaskSummary};

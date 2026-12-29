@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# The task's first run installs yamllint. Its PATH must use the same uv graph
+# as the install, even if the invocation itself doesn't load mise.lint.toml.
+export MISE_PYTHON_COMPILE=0
+export MISE_PYTHON_GITHUB_ATTESTATIONS=0
+export MISE_PIPX_UVX=1
+export MISE_LOCKFILE=1
+
+cat >mise.toml <<'TOML'
+[tools]
+python = "3.13"
+uv = "latest"
+TOML
+cat >mise.lint.toml <<'TOML'
+[tools]
+"pipx:yamllint" = "1.38.0"
+TOML
+mkdir -p mise-tasks
+cat >mise-tasks/probe <<'TASK'
+#!/usr/bin/env bash
+#MISE mise_env="lint"
+command -v yamllint >found
+TASK
+chmod +x mise-tasks/probe
+
+detect_platform
+mise install
+MISE_ENV=lint mise lock --platform "$MISE_PLATFORM"
+assert_contains "cat mise.lint.lock" 'uv = {'
+MISE_LOCKED=1 mise run probe
+assert "cat found" "$(MISE_ENV=lint mise which yamllint)"

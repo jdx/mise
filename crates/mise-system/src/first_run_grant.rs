@@ -6,7 +6,7 @@
 //! one `NOPASSWD:ALL` rule for a plain account name. A file at the same path
 //! with anything else in it is reported and left alone.
 
-use eyre::Result;
+use jdx_err::Result;
 
 /// Where the grant lives. sudo skips files in `/etc/sudoers.d` whose names
 /// hold a `.`, so the temporary file it is written to first is never read.
@@ -128,7 +128,7 @@ fn inspect_as_root(path: &str) -> Result<Option<Option<String>>> {
         Some(0) => Ok(Some(Some(String::from_utf8(output.stdout)?))),
         Some(3) => Ok(None),
         Some(4) => Ok(Some(None)),
-        _ => eyre::bail!(
+        _ => jdx_err::bail!(
             "sudo could not look at {path}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ),
@@ -140,11 +140,11 @@ fn read(path: &str, prompt: bool) -> Result<String> {
         return Ok(content);
     }
     if !prompt && !mise_ui::sudo::elevates_without_prompt() {
-        eyre::bail!("reading it needs sudo, which would ask for a password");
+        jdx_err::bail!("reading it needs sudo, which would ask for a password");
     }
     let output = mise_ui::sudo::output("cat", &["--".to_string(), path.to_string()], &[])?;
     if !output.status.success() {
-        eyre::bail!(
+        jdx_err::bail!(
             "sudo cat {path} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
@@ -216,7 +216,7 @@ pub fn clean_up(dry_run: bool) -> Result<()> {
             warn!("{PATH} changed while mise was removing it; mise leaves it alone");
             Ok(())
         }
-        _ => eyre::bail!("could not remove {PATH} ({status})"),
+        _ => jdx_err::bail!("could not remove {PATH} ({status})"),
     }
 }
 
@@ -290,7 +290,7 @@ mod tests {
             Some(Found::NotOurs)
         );
         assert!(matches!(
-            interpret_inspection(PATH, Err(eyre::eyre!("boom"))),
+            interpret_inspection(PATH, Err(jdx_err::err!("boom"))),
             Some(Found::Unreadable(msg)) if msg.contains("boom")
         ));
     }

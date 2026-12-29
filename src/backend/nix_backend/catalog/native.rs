@@ -3,17 +3,34 @@
 use super::super::{admission::admit, hosted, install, nixpkgs};
 use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, target};
 use crate::backend::version_match::fuzzy_match_versions;
+use crate::ui::resolve_progress;
 use base64::{Engine, prelude::BASE64_STANDARD};
-use eyre::{Result, ensure, eyre};
 use itertools::Itertools;
+use jdix_lib::nix::InstallError;
 use jdix_lib::nix::nixpkgs::{
     LargeSource, Record as NixpkgsRecord, SelectError, Tool, select_tool,
 };
+use jdx_err::{Result, ensure, err};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 pub(super) const PREFIX: &str = "nixpkgs-v1-sha256:";
+/// The record of a package that the cache did not have, so that mise builds it. Older versions
+/// of mise refuse such an entry, and nobody can take it for one that the cache signed.
+pub(super) const BUILD_PREFIX: &str = "nixpkgs-build-v1-sha256:";
+
+/// The prefix of a record made by evaluating nixpkgs.
+fn record_prefix(record: &str) -> Option<&'static str> {
+    [PREFIX, BUILD_PREFIX]
+        .into_iter()
+        .find(|prefix| record.starts_with(prefix))
+}
+
+pub(in super::super) fn is_build(info: Option<&PlatformInfo>) -> bool {
+    info.and_then(|info| info.nix_record.as_deref())
+        .is_some_and(|record| record.starts_with(BUILD_PREFIX))
+}
 
 pub(super) fn checksum(hash: &str) -> Result<String> {
     Ok(format!("sha256:{}", hex::encode(nixpkgs::digest(hash)?)))
@@ -38,8 +55,8 @@ pub(super) struct Refused(String);
 
 /// A lookup in the pinned nixpkgs that followed a miss in the hosted index
 /// failed. Name both steps, unless the answer is about the tool itself.
-pub(super) fn fallback_error(error: eyre::Report) -> eyre::Report {
-    if error.is::<Refused>() {
+pub(in super::super) fn fallback_error(error: jdx_err::Report) -> jdx_err::Report {
+    if error.is::<Refused>() || error.is::<nixpkgs::NoSpace>() {
         return error;
     }
     error.wrap_err("no hosted Nix index entry available and pinned nixpkgs selection failed")
@@ -89,7 +106,7 @@ fn package_for(name: &str) -> Option<&'static str> {
 /// Say what is wrong with the tool the user named, where the evaluator only
 /// says what stopped it. `exists` tells whether nixpkgs provides a package, and is only
 /// asked about one to suggest.
-fn explain(attr: &str, error: SelectError, exists: impl FnOnce(&str) -> bool) -> eyre::Report {
+fn explain(attr: &str, error: SelectError, exists: impl FnOnce(&str) -> bool) -> jdx_err::Report {
     let reason = error.to_string();
     // The evaluator adds positions inside nixpkgs on later lines.
     let first = reason.lines().next().unwrap_or_default();
@@ -131,7 +148,7 @@ fn explain(attr: &str, error: SelectError, exists: impl FnOnce(&str) -> bool) ->
     } else if matches!(error, SelectError::InvalidOutput) {
         format!("mise cannot install nix:{attr} from nixpkgs. Use another backend for it")
     } else {
-        return eyre::Report::new(error).wrap_err(format!("cannot use nix:{attr}"));
+        return jdx_err::Report::new(error).wrap_err(format!("cannot use nix:{attr}"));
     };
     Refused(message).into()
 }
@@ -141,7 +158,7 @@ fn locked_source(info: &PlatformInfo) -> Result<nixpkgs::Source> {
         .checksum
         .as_deref()
         .and_then(|s| s.strip_prefix("sha256:"))
-        .ok_or_else(|| eyre!("missing nixpkgs checksum"))?;
+        .ok_or_else(|| err!("missing nixpkgs checksum"))?;
     let hash = format!("sha256-{}", BASE64_STANDARD.encode(hex::decode(hex)?));
     let source = nixpkgs::locked_source(&hash)?;
     ensure!(
@@ -157,12 +174,8 @@ pub(super) fn replay(source: Source, info: Option<&PlatformInfo>) -> Result<bool
     let Some(info) = info else {
         return Ok(source == Source::Nixpkgs);
     };
-    if info
-        .nix_record
-        .as_deref()
-        .is_some_and(|s| s.starts_with(PREFIX))
-    {
-        check_pin(Some(info), PREFIX)?;
+    if let Some(prefix) = info.nix_record.as_deref().and_then(record_prefix) {
+        check_pin(Some(info), prefix)?;
         locked_source(info)?;
         Ok(true)
     } else {
@@ -249,6 +262,7 @@ impl Tools {
         };
         self.share(&key, || {
             let _permit = admit();
+            resolve_progress::status("evaluating nixpkgs");
             let select = |attr: &str| select_tool(source, system, attr);
             select(attr).map_err(|error| explain(attr, error, |other| select(other).is_ok()))
         })
@@ -416,7 +430,7 @@ pub(super) async fn evaluate(
     let attr = name.to_owned();
     let source = locked.map(locked_source).transpose()?;
     let wanted = version.filter(|_| suggest).map(str::to_owned);
-    let ((tool, instead), url) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let ((tool, instead), url) = resolve_progress::spawn_blocking(move || -> Result<_> {
         let lookup = |source: &LargeSource<'_>| {
             static TOOLS: Tools = Tools::new();
             let tool = TOOLS.select(source, system, &attr)?;
@@ -457,7 +471,7 @@ pub(super) async fn evaluate(
 /// from another revision instead. While the hosted index can't be reached, it may have
 /// `version`. `pinned` is the lockfile entry whose nixpkgs was used instead of the current one.
 pub(in super::super) async fn left_out(
-    error: &eyre::Report,
+    error: &jdx_err::Report,
     name: &str,
     platform: &str,
     version: &str,
@@ -499,15 +513,25 @@ pub(in super::super) async fn left_out(
     ))
 }
 
-/// What to say about `error`, from installing `output`. If the cache has no build of it, the
-/// error says that and names an older release that the cache does have.
+/// What to say about `error`, from installing `output`: only the reason if the package has no
+/// program. If the cache has no build of it, the error says that and names an older release
+/// that the cache does have. With `build`, the user lets mise build the tool, but not the
+/// lockfile.
 pub(in super::super) async fn explain_not_built(
     output: &Output,
-    error: eyre::Report,
-) -> eyre::Report {
+    build: bool,
+    error: jdx_err::Report,
+) -> jdx_err::Report {
     let Record::Native(tool) = &output.record else {
         return error;
     };
+    if let Some(InstallError::Local(cause)) = error.downcast_ref() {
+        let cause = cause.to_string();
+        if cause.contains(" has no program to run") {
+            // The whole answer. That it was found while publishing does not matter.
+            return Refused(cause).into();
+        }
+    }
     if !error.is::<install::NotBuilt>() {
         return error;
     }
@@ -523,12 +547,28 @@ pub(in super::super) async fn explain_not_built(
         });
     Refused(format!(
         "pinned nixpkgs has no prebuilt package of nix:{}@{} for {}, and mise does not build \
-         it. Use {instead}another backend for it",
+         it. Use {instead}another backend for it. {}",
         output.name(),
         output.version(),
         output.platform,
+        if build {
+            format!(
+                "mise.lock expects a prebuilt one. To build it, run `mise lock nix:{}` first",
+                output.name()
+            )
+        } else {
+            to_build(output.name(), output.version())
+        },
     ))
     .into()
+}
+
+/// How to let mise build a tool.
+pub(in super::super) fn to_build(name: &str, version: &str) -> String {
+    format!(
+        "To build it on this machine, set `\"nix:{name}\" = {{ version = \"{version}\", \
+         build = true }}`. A build can take long and needs several GB of disk space"
+    )
 }
 
 /// The attribute and version of an older release of `tool` that the cache has.
@@ -596,6 +636,7 @@ fn from_tool(
         identity: format!("{PREFIX}{}", hex::encode(hash)),
         url,
         platform,
+        build: false,
     })
 }
 
@@ -754,7 +795,7 @@ mod tests {
         let (first, second) = std::thread::scope(|scope| -> Result<_> {
             let mut second = None;
             let first = tools.share(&key, || {
-                second = Some(scope.spawn(|| tools.share(&key, || Err(eyre!("evaluated again")))));
+                second = Some(scope.spawn(|| tools.share(&key, || Err(err!("evaluated again")))));
                 // The state, this lookup and the waiting one hold it.
                 let deadline = Instant::now() + Duration::from_secs(20);
                 while Arc::strong_count(&tools.state().running[0].1) < 3 {
@@ -799,7 +840,7 @@ mod tests {
             for i in 0..=MAX_TOOLS {
                 tools.share(&key(&i.to_string()), evaluate)?;
             }
-            let second = scope.spawn(|| tools.share(slow, || Err(eyre!("evaluated again"))));
+            let second = scope.spawn(|| tools.share(slow, || Err(err!("evaluated again"))));
             // If it does not wait, let it get ahead.
             std::thread::sleep(Duration::from_millis(20));
             drop(release);
@@ -828,7 +869,7 @@ mod tests {
                             std::thread::sleep(Duration::from_millis(1));
                             running.fetch_sub(1, SeqCst);
                             total.fetch_add(1, SeqCst);
-                            Err(eyre!("absent"))
+                            Err(err!("absent"))
                         });
                         assert!(result.is_err());
                     }
@@ -1018,6 +1059,22 @@ mod tests {
         let other = error("other");
         assert!(!other.is::<Refused>());
         assert!(format!("{other:#}").contains("some other failure"));
+    }
+
+    #[tokio::test]
+    async fn a_package_without_a_program_says_only_that() -> Result<()> {
+        let bytes = archive("1.3");
+        let hash = format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(&bytes)));
+        let source = LargeSource::verify(&bytes, &hash)?;
+        let tool = Arc::new(select_tool(&source, "x86_64-linux", "d")?);
+        let output = from_tool(tool, "linux-x64", None, None, None)?;
+        let publish = |reason: &str| InstallError::from(std::io::Error::other(reason.to_owned()));
+        let reason = "the package d has no program to run, so it can't be installed as a tool";
+        let error = explain_not_built(&output, false, publish(reason).into()).await;
+        assert_eq!(format!("{error:#}"), reason);
+        let error = explain_not_built(&output, false, publish("another problem").into()).await;
+        assert!(error.is::<InstallError>());
+        Ok(())
     }
 
     #[test]

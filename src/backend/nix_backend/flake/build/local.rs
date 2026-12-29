@@ -1,15 +1,15 @@
 use super::super::asked;
-use super::super::generation::{Entry, OFFLINE_MISS, RetainedBuild};
+use super::super::generation::{Entry, OFFLINE_MISS, RetainedBuild, from_scratch};
 use super::super::inputs;
 use super::super::runtime::Lease;
 use super::go;
 use super::{Local, output};
-use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::{Client, Report};
 use jdix_nix_build::{
     BuildDirs, BuildError, FetchedSources, LocalPackage, MissingOfflineInput, PlanOptions,
     ResolvedInstallable, SandboxCheck, check_sandbox,
 };
+use jdx_err::{Result, WrapErr, ensure, err};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::io::{self, Read};
@@ -45,11 +45,14 @@ impl Earlier {
     }
 
     /// Use this one if `err`, from making it again, is [Unavailable].
-    fn instead(self, logical: &str, err: eyre::Report) -> Result<(output::Prefix, PathBuf)> {
+    fn instead(self, logical: &str, err: jdx_err::Report) -> Result<(output::Prefix, PathBuf)> {
         if !err.is::<Unavailable>() {
+            let hint = match inputs::is_wrong(&err) {
+                true => String::new(),
+                false => from_scratch(&self.pin, &err),
+            };
             return Err(err.wrap_err(format!(
-                "could not relocate {logical} again. To build it from scratch, delete {}. The earlier output is {}",
-                self.pin.display(),
+                "could not relocate {logical} again{hint}. The earlier output is {}",
                 self.selected.display()
             )));
         }
@@ -137,14 +140,24 @@ impl Local<'_> {
         Ok(key.into())
     }
 
+    /// Where a finished build of this package is, if mise built it.
+    pub(super) fn generations(
+        &self,
+        root: &Path,
+        package: (&ResolvedInstallable, &str),
+    ) -> Result<PathBuf> {
+        let key = hex::encode(self.key(root, package)?);
+        Ok(root.join("runtime/local").join(key))
+    }
+
     /// `no_answer`, the error of asking the cache, if there is a finished build to use
     /// instead. This does not check that build.
     pub(super) fn finished(
         &self,
         root: &Path,
         package: (&ResolvedInstallable, &str),
-        no_answer: eyre::Report,
-    ) -> Result<eyre::Report> {
+        no_answer: jdx_err::Report,
+    ) -> Result<jdx_err::Report> {
         let pinned = self
             .key(root, package)
             .and_then(|key| Entry::pinned(self.data, key));
@@ -243,18 +256,20 @@ impl Local<'_> {
         let logical = &selection.resolved.closure.outputs()[selection.name];
         let store_name = logical
             .strip_prefix("/nix/store/")
-            .ok_or_else(|| eyre!("invalid Nix store path {logical}"))?;
+            .ok_or_else(|| err!("invalid Nix store path {logical}"))?;
         let entry = self.entry(root, (selection.resolved, selection.name), offline)?;
         let mut earlier = None;
         if entry.existing()?.is_some()
             && let Some(found) = earlier_build(&entry, root, logical, store_name, &dir.lease)?
         {
-            if found.current {
+            // Without its inputs, relocating it again would mean to build it again.
+            if found.current || entry.is_emptied()? {
                 return Ok((found.dir, found.selected));
             }
             info!("relocating {logical} again, as another version of mise did it last");
             earlier = Some(found);
         }
+        entry.need_inputs(offline)?;
         let lease = std::sync::Arc::clone(&dir.lease);
         let prefix = dir.path.join("r");
         let made = self.with_package_entry(
@@ -280,12 +295,12 @@ impl Local<'_> {
                     .path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .ok_or_else(|| eyre!("invalid flake build prefix name"))?;
+                    .ok_or_else(|| err!("invalid flake build prefix name"))?;
                 // Relocation shortens a name that leaves no room for the prefix.
                 let name = selected
                     .strip_prefix(&prefix)?
                     .to_str()
-                    .ok_or_else(|| eyre!("invalid flake build output name"))?;
+                    .ok_or_else(|| err!("invalid flake build output name"))?;
                 let build = RetainedBuild {
                     id: id.to_owned(),
                     digest,
@@ -322,6 +337,7 @@ impl Local<'_> {
         select: impl FnOnce(LocalPackage) -> Result<T>,
     ) -> Result<T> {
         let entry = self.entry(root, (selection.resolved, selection.name), offline)?;
+        entry.need_inputs(offline)?;
         self.with_package_entry(
             (entry, lease),
             selection,
@@ -397,7 +413,7 @@ impl Local<'_> {
 
         let (mut work, store, builds) = entry.stage()?;
         let missing = jdix_lib::narinfo_path(&closure.outputs()[name])
-            .ok_or_else(|| eyre!("invalid output path"))?;
+            .ok_or_else(|| err!("invalid output path"))?;
         // As in Nix, every definite narinfo miss is built or fetched. Any
         // other cache failure stops planning.
         let cache = |key: &str| {
@@ -430,6 +446,7 @@ impl Local<'_> {
                 );
                 // Planning can launch bin/go. Keep its generation and GC
                 // blocker if the supervisor cannot confirm completion.
+                let mut downloads = v.approvals.downloads(&builds);
                 let running = lease.before_launch()?;
                 work.disable_cleanup(true);
                 let plan = v.request.plan_trusted(
@@ -437,7 +454,7 @@ impl Local<'_> {
                     (&store, &builds),
                     Default::default(),
                     &cache,
-                    |url| v.downloads.request(url, &mut modules),
+                    |url| downloads.request(url, &mut modules),
                 );
                 // Cache/proxy work is synchronous and outside the child lifetime.
                 // A wait I/O failure, on the other hand, is ambiguous.
@@ -468,11 +485,20 @@ impl Local<'_> {
         let vendored = vendor.is_some();
         #[cfg(not(target_os = "linux"))]
         let vendored = false;
-        let realized = recorded.realize_trusted_with_downloads(go::upstream(
-            self.go.filter(|_| !vendored),
-            &mut modules,
-            super::super::runtime::download,
-        ));
+        let realized = match self.go.filter(|go| go.is_public()) {
+            Some(go) => go.realize_public(
+                recorded,
+                &builds,
+                &mut modules,
+                super::super::runtime::download,
+            ),
+            None => recorded.realize_trusted_with_downloads(go::upstream(
+                self.go.filter(|_| !vendored),
+                &builds,
+                &mut modules,
+                super::super::runtime::download,
+            )),
+        };
         if running.finish_if_stopped(&realized)? {
             work.disable_cleanup(false);
         }
@@ -504,7 +530,7 @@ impl Attempts {
     fn run<T>(
         &self,
         attempt: impl FnOnce() -> Result<T>,
-        missing: impl Fn(&eyre::Report) -> bool,
+        missing: impl Fn(&jdx_err::Report) -> bool,
     ) -> Result<T> {
         // jdix goes on after some failed checks: an object from the cache with
         // another hash than the pinned one is built instead, and then it is an
@@ -533,7 +559,7 @@ impl Attempts {
 }
 
 /// The system refused to write. No check has these errors.
-fn is_full(err: &eyre::Report) -> bool {
+fn is_full(err: &jdx_err::Report) -> bool {
     use io::ErrorKind::*;
     err.chain()
         .filter_map(|cause| cause.downcast_ref::<io::Error>())
@@ -547,7 +573,7 @@ fn is_full(err: &eyre::Report) -> bool {
 
 /// Whether restoring from the originals in `store` failed as one of them is not
 /// there.
-fn is_missing(err: &eyre::Report, store: &Path) -> bool {
+fn is_missing(err: &jdx_err::Report, store: &Path) -> bool {
     let is_gone = |path: &str| {
         path.strip_prefix("/nix/store/").is_some_and(|name| {
             // A dangling link is there.
@@ -597,7 +623,7 @@ mod tests {
         let unavailable = |err: BuildError| {
             let attempts = Attempts::default();
             let failed = attempts.run(
-                || Err::<(), _>(eyre::Report::from(err).wrap_err("context")),
+                || Err::<(), _>(jdx_err::Report::from(err).wrap_err("context")),
                 |err| is_missing(err, store.path()),
             );
             attempts.finish(failed).unwrap_err().is::<Unavailable>()
@@ -675,6 +701,44 @@ mod tests {
     }
 
     #[test]
+    fn only_a_wrong_build_is_to_be_deleted() -> Result<()> {
+        use crate::backend::nix_backend::flake::runtime::Lease;
+        let store = tempfile::tempdir()?;
+        let lease = std::sync::Arc::new(Lease::acquire(store.path())?);
+        let os = |errno: nix::errno::Errno| io::Error::from_raw_os_error(errno as i32);
+        let full = BuildError::Io(os(nix::errno::Errno::ENOSPC));
+        for (err, hint) in [
+            (BuildError::Invalid("hash".into()).into(), true),
+            (
+                BuildError::from(os(nix::errno::Errno::ENOTDIR)).into(),
+                true,
+            ),
+            (
+                BuildError::from(os(nix::errno::Errno::EACCES)).into(),
+                false,
+            ),
+            (BuildError::from(os(nix::errno::Errno::EIO)).into(), false),
+            (jdx_err::Report::from(full).wrap_err("syncing"), false),
+        ] {
+            let dir = output::Prefix::new(store.path(), &lease)?;
+            let earlier = Earlier {
+                selected: dir.path.join("r/output"),
+                dir,
+                digest: [0; 32],
+                current: false,
+                pin: "/pins/key".into(),
+            };
+            let output = earlier.selected.display().to_string();
+            let err: jdx_err::Report = err;
+            let err = earlier.instead("output", err).err().unwrap().to_string();
+            assert!(err.ends_with(&format!(". The earlier output is {output}")));
+            let says = err.contains("delete /pins/key and run this again with network access");
+            assert_eq!(says, hint, "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_build_that_changes_while_it_is_made_again_is_not_used() -> Result<()> {
         use crate::backend::nix_backend::flake::{generation::hash_prefix_tree, runtime::Lease};
         let store = tempfile::tempdir()?;
@@ -698,7 +762,7 @@ mod tests {
                 std::fs::write(&selected, "changed")?;
             }
             let full = io::Error::from(io::ErrorKind::StorageFull);
-            let full = eyre::Report::from(full).wrap_err(Unavailable);
+            let full = jdx_err::Report::from(full).wrap_err(Unavailable);
             let used = earlier.instead("output", full);
             if changes {
                 let err = used.map(|_| ()).unwrap_err();

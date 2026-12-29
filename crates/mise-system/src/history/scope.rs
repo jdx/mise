@@ -17,7 +17,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::checkpoint::{Draft, Outcome, Store};
 use super::journal::JournalEntry;
@@ -451,7 +451,7 @@ impl OperationScope {
     /// planned against, as this operation began.
     pub(crate) fn starting_head_is(&self, expected: Option<&str>) -> Result<bool> {
         let Some(shared) = self.writer() else {
-            eyre::bail!("incoming application requires an active recovery operation");
+            jdx_err::bail!("incoming application requires an active recovery operation");
         };
         let writer = lock_unpoisoned(&shared);
         Ok(writer.starting_head.as_deref() == expected)
@@ -768,7 +768,7 @@ impl Writer {
         self.operation_mut().journal.extend(entries);
         let seqs = first..self.operation().journal.len() as u32;
         self.write_pending()
-            .map_err(|err| eyre::eyre!("could not persist the operation journal: {err:#}"))?;
+            .map_err(|err| jdx_err::err!("could not persist the operation journal: {err:#}"))?;
         let mut protected = false;
         for seq in seqs.clone() {
             if self.kind() == OperationKind::Bootstrap

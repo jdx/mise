@@ -1,7 +1,7 @@
-use eyre::Result;
+use jdx_err::Result;
 
-use crate::config::Config;
-use crate::config::config_file::ConfigFile;
+use crate::config::config_file::{self, ConfigFile};
+use crate::config::{Config, global_config_path};
 
 /// Remove a shell alias from the global config
 ///
@@ -21,7 +21,9 @@ pub(super) struct ShellAliasUnset {
 
 impl ShellAliasUnset {
     pub(super) async fn run(self) -> Result<()> {
-        let mut global_config = Config::get().await?.global_config()?;
+        let config = Config::get().await?;
+        let _lock = config_file::lock_for_edit(&global_config_path())?;
+        let mut global_config = config.global_config()?;
         global_config.remove_shell_alias(&self.alias)?;
         global_config.save()
     }

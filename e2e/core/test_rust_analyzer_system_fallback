@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# rustup's rust-analyzer proxy runs the next rust-analyzer on PATH when the
+# toolchain has none. mise's shim must not be that one: it leads back to the proxy.
+# https://github.com/jdx/mise/issues/17692
+
+export CARGO_HOME="$PWD/cargo" RUSTUP_HOME="$PWD/rustup"
+# the fake toolchain cannot be installed
+export MISE_AUTO_INSTALL=0
+export TEST_SHIMS="$MISE_DATA_DIR/shims" TEST_SYSTEM="$PWD/system"
+mkdir -p "$CARGO_HOME/bin" "$RUSTUP_HOME" "$TEST_SYSTEM"
+touch "$RUSTUP_HOME/settings.toml"
+
+# Like rustup, one program that acts by the name it is run as. Only the toolchain
+# "with-ra" has the component, unless $RUSTUP_HOME/rust-analyzer gives it to all.
+cat >"$CARGO_HOME/bin/rustup" <<'PROXY'
+#!/usr/bin/env bash
+component="$RUSTUP_HOME/rust-analyzer"
+if [[ $* == *with-ra* ]]; then
+	component="$RUSTUP_HOME/with-ra"
+fi
+case "${0##*/}" in
+rustup)
+	echo "$*" >>"$RUSTUP_HOME/calls"
+	[[ $1 != which || -x $component ]]
+	exit
+	;;
+rust-analyzer)
+	if [[ -x $component ]]; then
+		exec "$component" "$@"
+	fi
+	export RUST_RECURSION_COUNT=$((${RUST_RECURSION_COUNT:-0} + 1))
+	if ((RUST_RECURSION_COUNT > 5)); then
+		echo "error: infinite recursion detected" >&2
+		exit 1
+	fi
+	IFS=: read -ra dirs <<<"$PATH"
+	for dir in "${dirs[@]}"; do
+		# the host's own rust-analyzer, if any, is not part of the test
+		[[ $dir == "$TEST_SHIMS" || $dir == "$TEST_SYSTEM" ]] || continue
+		bin="$dir/rust-analyzer"
+		if [[ -f $bin && ! $bin -ef $0 ]]; then
+			exec "$bin" "$@"
+		fi
+	done
+	echo "error: rust-analyzer is not installed" >&2
+	exit 1
+	;;
+esac
+PROXY
+chmod +x "$CARGO_HOME/bin/rustup"
+ln -s rustup "$CARGO_HOME/bin/rust-analyzer"
+cat >"$TEST_SYSTEM/rust-analyzer" <<'BIN'
+#!/usr/bin/env bash
+echo "system rust-analyzer $*"
+BIN
+chmod +x "$TEST_SYSTEM/rust-analyzer"
+
+mise link rust@1.80.0 "$CARGO_HOME/bin"
+cat >mise.toml <<'EOF_TOML'
+[tools]
+rust = "1.80.0"
+EOF_TOML
+mise reshim
+
+export PATH="$TEST_SHIMS:$PATH:$TEST_SYSTEM"
+assert "$TEST_SHIMS/rust-analyzer --version" "system rust-analyzer --version"
+assert "mise exec -- rust-analyzer --version" "system rust-analyzer --version"
+# an activated shell finds the proxy before the shim
+assert "PATH='$CARGO_HOME/bin:$PATH' rust-analyzer --version" "system rust-analyzer --version"
+
+# with no other rust-analyzer, rustup's own error is the answer
+rm "$TEST_SYSTEM/rust-analyzer"
+assert_fail_contains "$TEST_SHIMS/rust-analyzer" "rust-analyzer is not installed"
+
+# a toolchain that has the component runs it, with the shims still on PATH
+cat >"$RUSTUP_HOME/rust-analyzer" <<'BIN'
+#!/usr/bin/env bash
+echo "component $PATH"
+BIN
+chmod +x "$RUSTUP_HOME/rust-analyzer"
+assert_contains "$TEST_SHIMS/rust-analyzer" "component "
+assert_contains "$TEST_SHIMS/rust-analyzer" "$TEST_SHIMS"
+
+# +toolchain selects which toolchain has to have it
+mv "$RUSTUP_HOME/rust-analyzer" "$RUSTUP_HOME/with-ra"
+assert_contains "$TEST_SHIMS/rust-analyzer +with-ra" "$TEST_SHIMS"
+assert_fail_contains "$TEST_SHIMS/rust-analyzer +other" "rust-analyzer is not installed"
+
+# rustup is not asked outside the sandbox the command is to run in
+assert_contains "cat '$RUSTUP_HOME/calls'" "which --toolchain with-ra rust-analyzer"
+rm "$RUSTUP_HOME/calls"
+assert_contains "mise exec --deny-env --allow-env='*' -- rust-analyzer +with-ra" "component "
+assert_not_contains "cat '$RUSTUP_HOME/calls' 2>/dev/null || true" "which"
+mv "$RUSTUP_HOME/with-ra" "$RUSTUP_HOME/rust-analyzer"
+
+# An activated shell remembers what a command wrapper ran. That must not keep the
+# PATH that hides the shims once the toolchain gets the component.
+mv "$RUSTUP_HOME/rust-analyzer" component
+cat >>mise.toml <<'EOF_TOML'
+
+[wrappers.ra]
+command = "rust-analyzer"
+EOF_TOML
+cat >"$TEST_SYSTEM/rust-analyzer" <<'BIN'
+#!/usr/bin/env bash
+echo "system rust-analyzer $*"
+BIN
+chmod +x "$TEST_SYSTEM/rust-analyzer"
+mise reshim
+cat >wrapped.sh <<'SCRIPT'
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash)"
+# activation leaves the shims out while auto-install is off
+export PATH="$PATH:$TEST_SHIMS"
+ra first
+ra second
+mv component "$RUSTUP_HOME/rust-analyzer"
+ra third
+SCRIPT
+output="$(bash wrapped.sh)"
+assert_contains "echo '$output'" "system rust-analyzer second"
+assert_contains "echo '$output' | tail -1" "component "
+assert_contains "echo '$output' | tail -1" "$TEST_SHIMS"

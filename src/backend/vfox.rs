@@ -1,6 +1,6 @@
 use crate::{env, plugins::PluginEnum, timeout};
 use async_trait::async_trait;
-use eyre::{WrapErr, bail, eyre};
+use jdx_err::{WrapErr, bail, err};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
@@ -522,7 +522,7 @@ impl Backend for VfoxBackend {
         config: &Arc<Config>,
         tv: &ToolVersion,
         check_symlink: bool,
-    ) -> eyre::Result<bool> {
+    ) -> jdx_err::Result<bool> {
         if !self.is_version_installed(config, tv, check_symlink) {
             return Ok(false);
         }
@@ -565,7 +565,11 @@ impl Backend for VfoxBackend {
     /// When `MiseInstallSatisfied` rejects an existing install, run
     /// `PostInstall` on it again instead of downloading and extracting the
     /// version from scratch, so a failure leaves the working install in place.
-    async fn repair_install(&self, ctx: &InstallContext, tv: &ToolVersion) -> eyre::Result<bool> {
+    async fn repair_install(
+        &self,
+        ctx: &InstallContext,
+        tv: &ToolVersion,
+    ) -> jdx_err::Result<bool> {
         if self.is_backend_plugin() || !self.plugin_has_hook("mise_install_satisfied") {
             return Ok(false);
         }
@@ -589,7 +593,7 @@ impl Backend for VfoxBackend {
         &self,
         ctx: &InstallContext,
         tv: &ToolVersion,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         // Like the initial check, a hook error must not fail the install.
         let result = match self.mise_install_satisfied(&ctx.config, tv).await {
             Ok(result) => result,
@@ -613,7 +617,7 @@ impl Backend for VfoxBackend {
         Ok(())
     }
 
-    fn get_dependencies(&self) -> eyre::Result<Vec<&str>> {
+    fn get_dependencies(&self) -> jdx_err::Result<Vec<&str>> {
         let deps = self.metadata_deps.get_or_init(|| {
             self.load_metadata_deps().unwrap_or_else(|e| {
                 warn!(
@@ -677,7 +681,10 @@ impl Backend for VfoxBackend {
         &[]
     }
 
-    async fn _list_remote_versions(&self, config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
+    async fn _list_remote_versions(
+        &self,
+        config: &Arc<Config>,
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         let this = self;
         timeout::run_with_timeout_async(
             || async {
@@ -731,7 +738,7 @@ impl Backend for VfoxBackend {
         .await
     }
 
-    async fn resolve_dynamic_alias(&self, version: &str) -> eyre::Result<Option<String>> {
+    async fn resolve_dynamic_alias(&self, version: &str) -> jdx_err::Result<Option<String>> {
         if !self.is_backend_plugin() || !could_be_alias(version) {
             return Ok(None);
         }
@@ -759,7 +766,7 @@ impl Backend for VfoxBackend {
         &self,
         ctx: &InstallContext,
         tv: ToolVersion,
-    ) -> eyre::Result<ToolVersion> {
+    ) -> jdx_err::Result<ToolVersion> {
         let mut tv = tv;
         self.ensure_plugin_installed(&ctx.config).await?;
         let (mut vfox, _log_rx) = self.plugin.vfox();
@@ -877,7 +884,7 @@ impl Backend for VfoxBackend {
                 .and_then(|pi| pi.provenance.as_ref());
             if !got.is_some_and(|g| std::mem::discriminant(g) == std::mem::discriminant(expected)) {
                 if expected.is_slsa() {
-                    return Err(eyre!(
+                    return Err(err!(
                         "Lockfile requires SLSA provenance for {tv}, but the vfox plugin did not verify it. \
                          Add slsa_signer_identity and slsa_signer_issuer to the plugin's \
                          PreInstall attestation, or refresh the lockfile after choosing another verification method."
@@ -886,7 +893,7 @@ impl Backend for VfoxBackend {
                 let got_str = got
                     .map(|g| g.to_string())
                     .unwrap_or_else(|| "no verification".to_string());
-                return Err(eyre!(
+                return Err(err!(
                     "Lockfile requires {expected} provenance for {tv} but {got_str} was used. \
                      This may indicate a downgrade attack. Update the lockfile if the plugin's \
                      attestation configuration has intentionally changed."
@@ -908,7 +915,7 @@ impl Backend for VfoxBackend {
         &self,
         config: &Arc<Config>,
         tv: &ToolVersion,
-    ) -> eyre::Result<Vec<PathBuf>> {
+    ) -> jdx_err::Result<Vec<PathBuf>> {
         // `system` names a tool mise did not install, yet it always counts as
         // installed, so there is no install for a plugin hook to describe.
         if matches!(tv.request, ToolRequest::System { .. }) {
@@ -934,7 +941,7 @@ impl Backend for VfoxBackend {
         config: &Arc<Config>,
         _ts: &Toolset,
         tv: &ToolVersion,
-    ) -> eyre::Result<EnvMap> {
+    ) -> jdx_err::Result<EnvMap> {
         if matches!(tv.request, ToolRequest::System { .. }) {
             return Ok(EnvMap::new());
         }
@@ -955,7 +962,7 @@ impl Backend for VfoxBackend {
         config: &Arc<Config>,
         _pr: &dyn crate::ui::progress_report::SingleReport,
         tv: &ToolVersion,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         if !self.plugin.is_installed() {
             return Ok(());
         }
@@ -986,7 +993,7 @@ impl Backend for VfoxBackend {
         Ok(())
     }
 
-    async fn _idiomatic_filenames(&self) -> eyre::Result<Vec<String>> {
+    async fn _idiomatic_filenames(&self) -> jdx_err::Result<Vec<String>> {
         if let Some(snapshot) = self.plugin_metadata_snapshot()? {
             return Ok(snapshot.legacy_filenames);
         }
@@ -996,7 +1003,7 @@ impl Backend for VfoxBackend {
         Ok(metadata.legacy_filenames)
     }
 
-    async fn _parse_idiomatic_file(&self, path: &Path) -> eyre::Result<Vec<String>> {
+    async fn _parse_idiomatic_file(&self, path: &Path) -> jdx_err::Result<Vec<String>> {
         let (vfox, _log_rx) = self.plugin.vfox();
         let response = vfox.parse_legacy_file(&self.pathname, path).await?;
         if let Some(version) = response.version {
@@ -1009,7 +1016,7 @@ impl Backend for VfoxBackend {
         &self,
         tv: &ToolVersion,
         target: &PlatformTarget,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         let config = Config::get().await?;
         self.ensure_plugin_installed(&config).await?;
 
@@ -1033,7 +1040,7 @@ impl Backend for VfoxBackend {
         &self,
         tv: &ToolVersion,
         target: &PlatformTarget,
-    ) -> eyre::Result<PlatformInfo> {
+    ) -> jdx_err::Result<PlatformInfo> {
         // Backend plugins use backend_install and have no PreInstall hook;
         // fall back to the default implementation.
         if self.is_backend_plugin() {
@@ -1089,7 +1096,7 @@ impl VfoxBackend {
     async fn backend_aliases(
         &self,
         config: &Arc<Config>,
-    ) -> eyre::Result<BTreeMap<String, String>> {
+    ) -> jdx_err::Result<BTreeMap<String, String>> {
         static CACHES: OnceLock<std::sync::Mutex<AliasCaches>> = OnceLock::new();
         let cache = {
             let mut caches = CACHES.get_or_init(Default::default).lock().unwrap();
@@ -1168,10 +1175,10 @@ impl VfoxBackend {
         (os, arch)
     }
 
-    fn get_tool_name(&self) -> eyre::Result<&str> {
+    fn get_tool_name(&self) -> jdx_err::Result<&str> {
         self.tool_name
             .as_deref()
-            .ok_or_else(|| eyre::eyre!("VfoxBackend requires a tool name (plugin:tool format)"))
+            .ok_or_else(|| jdx_err::err!("VfoxBackend requires a tool name (plugin:tool format)"))
     }
 
     async fn cmd_env_for_tv(
@@ -1292,7 +1299,7 @@ impl VfoxBackend {
         &self,
         ctx: &InstallContext,
         tv: &ToolVersion,
-    ) -> eyre::Result<(indexmap::IndexMap<String, String>, ToolOptions)> {
+    ) -> jdx_err::Result<(indexmap::IndexMap<String, String>, ToolOptions)> {
         let mut cmd_env: indexmap::IndexMap<String, String> = self
             .dependency_env_for_install(ctx, tv)
             .await?
@@ -1372,7 +1379,7 @@ impl VfoxBackend {
         &self,
         config: &Arc<Config>,
         tv: &ToolVersion,
-    ) -> eyre::Result<vfox::MiseInstallSatisfiedResult> {
+    ) -> jdx_err::Result<vfox::MiseInstallSatisfiedResult> {
         let (mut vfox, log_rx) = self.plugin.vfox();
         Self::forward_plugin_logs(log_rx);
         vfox.cmd_env = Some(self.cmd_env_for_tv(config, tv).await);
@@ -1387,7 +1394,7 @@ impl VfoxBackend {
         Ok(result.unwrap_or_default())
     }
 
-    fn plugin_metadata_snapshot(&self) -> eyre::Result<Option<VfoxMetadataSnapshot>> {
+    fn plugin_metadata_snapshot(&self) -> jdx_err::Result<Option<VfoxMetadataSnapshot>> {
         let plugin_path = dirs::PLUGINS.join(&self.pathname);
         let installed = plugin_path.exists();
         if !installed && vfox::embedded_plugins::get_embedded_plugin(&self.pathname).is_none() {
@@ -1416,14 +1423,14 @@ impl VfoxBackend {
         Ok(Some(cache.get_or_try_init(load)?.clone()))
     }
 
-    fn load_metadata_deps(&self) -> eyre::Result<Vec<String>> {
+    fn load_metadata_deps(&self) -> jdx_err::Result<Vec<String>> {
         Ok(self
             .plugin_metadata_snapshot()?
             .map(|m| m.depends)
             .unwrap_or_default())
     }
 
-    fn load_system_deps(&self) -> eyre::Result<Vec<crate::system::deps::SystemDep>> {
+    fn load_system_deps(&self) -> jdx_err::Result<Vec<crate::system::deps::SystemDep>> {
         let Some(snapshot) = self.plugin_metadata_snapshot()? else {
             return Ok(vec![]);
         };
@@ -1444,7 +1451,7 @@ impl VfoxBackend {
         &self,
         config: &Arc<Config>,
         tv: &ToolVersion,
-    ) -> eyre::Result<BTreeMap<String, String>> {
+    ) -> jdx_err::Result<BTreeMap<String, String>> {
         let opts = match safe_mode_options(&tv.request) {
             Some(opts) => opts,
             None => self.tool_options_for_tv(config, tv).await,
@@ -1664,7 +1671,7 @@ impl VfoxBackend {
             .cloned()
     }
 
-    async fn ensure_plugin_installed(&self, config: &Arc<Config>) -> eyre::Result<()> {
+    async fn ensure_plugin_installed(&self, config: &Arc<Config>) -> jdx_err::Result<()> {
         self.plugin
             .ensure_installed(config, &MultiProgressReport::get(), false, false)
             .await
@@ -1701,7 +1708,7 @@ pub(crate) async fn download_with_plugin_headers(
     url: &str,
     path: &Path,
     headers: &reqwest::header::HeaderMap,
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     let url = Url::parse(url)?;
     let mut vfox = vfox::Vfox::new();
     vfox.set_url_rewriter(crate::http::apply_url_replacements);
@@ -1715,7 +1722,7 @@ pub(crate) async fn download_with_plugin_headers(
     tokio::time::timeout(limit, vfox.download_to(&url, path, Some(headers)))
         .await
         .map_err(|_| {
-            eyre!(
+            err!(
                 "timed out downloading from {} after {limit:?}",
                 url.origin().ascii_serialization()
             )

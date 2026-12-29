@@ -32,8 +32,8 @@ pub(crate) use yarn::YarnDepsProvider;
 
 use std::path::{Path, PathBuf};
 
-use eyre::Result;
 use glob::glob;
+use jdx_err::Result;
 
 use crate::deps::DepsCommand;
 use crate::deps::rule::DepsProviderConfig;

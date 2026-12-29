@@ -1,7 +1,7 @@
 use crate::file;
 use crate::file::display_path;
 use crate::task::Task;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use std::path::MAIN_SEPARATOR_STR;
 use toml_edit::{Item, Value};
 

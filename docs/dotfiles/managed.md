@@ -168,6 +168,13 @@ source had, repoints shared paths, and leaves unmanaged files alone.
 A directory `copy` is additive. It keeps target files whose sources you
 deleted or excluded, so remove those leftover copies yourself.
 
+A copied file takes its source's permissions as well as its content. When only
+the permissions differ, for example after `chmod +x` on the source, `status` and
+`diff` report it and the next apply sets them. To give the target permissions
+other than its source's, set
+[`permissions`](/dotfiles/lifecycle.html#permissions). Windows has no such
+permissions, so only the content is compared there.
+
 A symlink inside the source of a directory `copy` is recreated at the target
 with the same link text, like `cp -P`, whether it leads to a file, to a
 directory, or to nothing yet. With [`dot_prefix`](/dotfiles/groups.html), the
@@ -236,6 +243,12 @@ the change back to its source:
 $EDITOR ~/.config/starship.toml
 mise dot add ~/.config/starship.toml
 ```
+
+Run it again on a directory deployed with `symlink-each`, on its own or as part
+of a [group](/dotfiles/groups.html), to capture the files you created or
+replaced there since. Files that already link to their source stay as they are,
+and so do source files the directory does not have, such as excluded ones. To
+stop deploying a file, delete it from the source.
 
 When the source of a file in a directory `copy` is a symlink, `mise dot add`
 does not replace the link: it has nothing to capture while the target matches,

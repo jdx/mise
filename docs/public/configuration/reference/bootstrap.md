@@ -408,102 +408,31 @@ is `success` or `failure`.
 - `bootstrap.hooks.pre-packages.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
 - `bootstrap.hooks.pre-packages.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
 - `bootstrap.hooks.pre-packages.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.pre_packages` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.pre_packages.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.pre_packages.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.pre_packages.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.post-packages` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.post-packages.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.post-packages.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.post-packages.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.post_packages` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.post_packages.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.post_packages.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.post_packages.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.pre-repos` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.pre-repos.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.pre-repos.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.pre-repos.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.pre_repos` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.pre_repos.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.pre_repos.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.pre_repos.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.post-repos` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.post-repos.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.post-repos.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.post-repos.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.post_repos` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.post_repos.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.post_repos.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.post_repos.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.pre-dotfiles` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.pre-dotfiles.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.pre-dotfiles.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.pre-dotfiles.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.pre_dotfiles` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.pre_dotfiles.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.pre_dotfiles.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.pre_dotfiles.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.post-dotfiles` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.post-dotfiles.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.post-dotfiles.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.post-dotfiles.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.post_dotfiles` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.post_dotfiles.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.post_dotfiles.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.post_dotfiles.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.pre-defaults` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.pre-defaults.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.pre-defaults.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.pre-defaults.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.pre_defaults` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.pre_defaults.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.pre_defaults.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.pre_defaults.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.post-defaults` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.post-defaults.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.post-defaults.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.post-defaults.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.post_defaults` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.post_defaults.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.post_defaults.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.post_defaults.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.pre-user` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.pre-user.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.pre-user.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.pre-user.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.pre_user` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.pre_user.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.pre_user.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.pre_user.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.post-user` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.post-user.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.post-user.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.post-user.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.post_user` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.post_user.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.post_user.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.post_user.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.pre-tools` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.pre-tools.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.pre-tools.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.pre-tools.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.pre_tools` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.pre_tools.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.pre_tools.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.pre_tools.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.post-tools` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.post-tools.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.post-tools.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.post-tools.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.post_tools` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.post_tools.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.post_tools.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.post_tools.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.final` (`string | string[] | table`): command or commands to run for a bootstrap phase.
-- `bootstrap.hooks.final.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
-- `bootstrap.hooks.final.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
-- `bootstrap.hooks.final.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
+- `bootstrap.hooks.pre-packages.run_as` (`"bootstrap-user"`): account the hook runs as when root runs `mise bootstrap`; without it, the hook runs as root there.
+- `bootstrap.hooks.pre_packages` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.post-packages` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.post_packages` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.pre-repos` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.pre_repos` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.post-repos` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.post_repos` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.pre-dotfiles` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.pre_dotfiles` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.post-dotfiles` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.post_dotfiles` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.pre-defaults` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.pre_defaults` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.post-defaults` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.post_defaults` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.pre-user` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.pre_user` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.post-user` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.post_user` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.pre-tools` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.pre_tools` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.post-tools` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.post_tools` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
+- `bootstrap.hooks.final` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
 - `bootstrap.mise_shell_activate` (`table`): declarative mise shell activation snippets, applied with `mise bootstrap mise-shell-activate apply`.
 - `bootstrap.mise_shell_activate.bash` (`boolean | string | table`): manage the activation blocks in ~/.bash_profile (shims) and ~/.bashrc (activate); a mode applies to both files. Choices: `"activate"`, `"shims"`, `"auto"`.
 - `bootstrap.mise_shell_activate.bash.enabled` (`boolean`): whether to manage the activation block.
@@ -563,6 +492,7 @@ empty without `allow_empty`; fnox runs only when a template needs the value.
 - `bootstrap.users.<key>.subgids` (`table`): the user's only sub-GID range in /etc/subgid, for rootless containers; Linux only.
 - `bootstrap.users.<key>.subgids.start` (`integer`): first ID of the range.
 - `bootstrap.users.<key>.subgids.count` (`integer`): number of IDs in the range.
+- `bootstrap.users.<key>.linger` (`boolean`): keep the user's systemd user manager running from boot, without a login session; Linux only.
 - `bootstrap.ssh` (`table`): SSH trust: the keys that may log in as each user, and the current user's client Host entries.
 - `bootstrap.ssh.authorized_keys` (`table`): the public keys that may log in as each user, keyed by user name; written to that user's ~/.ssh/authorized_keys.
 - `bootstrap.ssh.authorized_keys.<key>` (`table`): the public keys that may log in as one user.
@@ -570,6 +500,10 @@ empty without `allow_empty`; fnox runs only when a template needs the value.
 - `bootstrap.ssh.authorized_keys.<key>.key_files` (`string[]`): files of authorized_keys lines, such as .pub files, relative to the declaring config file or starting with ~/; blank lines and # comments are skipped.
 - `bootstrap.ssh.authorized_keys.<key>.mode` (`"ensure" | "exact"`): "ensure" adds the declared keys and keeps the others; "exact" writes only the declared keys and removes every other one, after a backup.
 - `bootstrap.ssh.authorized_keys.<key>.os` (`string | string[]`): OS or OS/arch selectors; entries on other platforms are skipped.
+- `bootstrap.ssh.hardware_keys` (`table`): an SSH key each user holds in this machine's hardware, keyed by user name: the Secure Enclave on macOS, the TPM on Linux; created when missing, never replaced or deleted.
+- `bootstrap.ssh.hardware_keys.<key>` (`table`): an SSH key one user holds in this machine's hardware.
+- `bootstrap.ssh.hardware_keys.<key>.name` (`string`): file name of the key in the user's ~/.ssh; the public key is this name with .pub. Default: `"id_hardware"`.
+- `bootstrap.ssh.hardware_keys.<key>.os` (`string | string[]`): OS or OS/arch selectors; entries on other platforms are skipped.
 - `bootstrap.ssh.config` (`table`): Host entries mise keeps in a marked region of the current user's ~/.ssh/config, keyed by the Host pattern, such as "*" or "ci-* !ci-old".
 - `bootstrap.ssh.config.<key>` (`table`): one Host entry in ~/.ssh/config.
 - `bootstrap.ssh.config.<key>.hostname` (`string`): HostName: the real host name or address to connect to.
@@ -578,6 +512,7 @@ empty without `allow_empty`; fnox runs only when a template needs the value.
 - `bootstrap.ssh.config.<key>.identity_agent` (`string`): IdentityAgent: the agent socket to use, such as ~/.ssh/tpm-agent.sock; "secretive" and "1password" name those apps' macOS sockets, and "none" turns the agent off.
 - `bootstrap.ssh.config.<key>.identity_file` (`string`): IdentityFile: the key to offer; for a key held by an agent, the .pub file picks it.
 - `bootstrap.ssh.config.<key>.identities_only` (`boolean`): IdentitiesOnly: offer only the configured identity, not every key the agent holds.
+- `bootstrap.ssh.config.<key>.security_key_provider` (`string`): SecurityKeyProvider: the library that reaches a security key; /usr/lib/ssh-keychain.dylib is the Mac's Secure Enclave.
 - `bootstrap.ssh.config.<key>.os` (`string | string[]`): OS or OS/arch selectors; entries on other platforms are skipped.
 - `bootstrap.tools` (`table`): tools that mise bootstrap installs as another account, keyed by account name.
 - `bootstrap.tools.<account>` (`table`): tools that mise bootstrap installs as another account, with that account's home and environment.
@@ -1437,6 +1372,33 @@ os = ["macos"]
 key_files = ["keys/bamboo-tpm.pub"]
 ```
 
+### `bootstrap.ssh.hardware_keys`
+
+```toml
+[bootstrap.ssh.hardware_keys.deploy] # ~deploy/.ssh/id_hardware.pub
+```
+
+### `bootstrap.ssh.hardware_keys.<key>`
+
+```toml
+[bootstrap.ssh.hardware_keys.deploy]
+name = "id_ecdsa_tpm" # ~deploy/.ssh/id_ecdsa_tpm.pub
+```
+
+### `bootstrap.ssh.hardware_keys.<key>.name`
+
+```toml
+[bootstrap.ssh.hardware_keys.deploy]
+name = "id_ecdsa_tpm"
+```
+
+### `bootstrap.ssh.hardware_keys.<key>.os`
+
+```toml
+[bootstrap.ssh.hardware_keys.deploy]
+os = ["linux"]
+```
+
 ### `bootstrap.ssh.config`
 
 ```toml
@@ -1484,6 +1446,15 @@ identity_agent = "secretive" # or "1password", "none", or a socket path
 [bootstrap.ssh.config."mac-ci-*"]
 identity_agent = "~/.ssh/tpm-agent.sock"
 identity_file = "~/.ssh/id_ecdsa_tpm.pub"
+```
+
+### `bootstrap.ssh.config.<key>.security_key_provider`
+
+```toml
+[bootstrap.ssh.config."*"]
+os = ["macos"]
+identity_file = "~/.ssh/id_hardware"
+security_key_provider = "/usr/lib/ssh-keychain.dylib"
 ```
 
 ### `bootstrap.ssh.config.<key>.os`

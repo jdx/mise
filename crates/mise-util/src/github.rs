@@ -2,8 +2,8 @@ use crate::cache::{CacheManager, CacheManagerBuilder};
 use crate::redactions::strip_url_credentials_in_arg;
 use crate::tokens;
 use crate::{dirs, env};
-use eyre::{Result, WrapErr, bail};
 use heck::ToKebabCase;
+use jdx_err::{Result, WrapErr, bail};
 use mise_settings::Settings;
 use reqwest::IntoUrl;
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -443,7 +443,7 @@ async fn fetch_first_release_page(
 }
 
 /// Whether `err` is, or was caused by, an HTTP 5xx answer.
-fn is_server_error(err: &eyre::Report) -> bool {
+fn is_server_error(err: &jdx_err::Report) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<reqwest::Error>()
@@ -977,7 +977,7 @@ where
 
 /// The copy `cache` holds, whatever its age, in place of `err` when that is
 /// mise-versions being temporarily unavailable; otherwise `err`.
-fn stale_on_temporary_failure<T>(cache: &CacheManager<T>, err: eyre::Report) -> Result<T>
+fn stale_on_temporary_failure<T>(cache: &CacheManager<T>, err: jdx_err::Report) -> Result<T>
 where
     T: Clone + serde::Serialize + serde::de::DeserializeOwned,
 {
@@ -1013,7 +1013,7 @@ pub(crate) enum MirrorAnswer<T> {
     /// It timed out, lost the connection, or answered 429 or 5xx, so
     /// api.github.com is asked instead (see
     /// [`crate::versions_host::retries_on_github`]).
-    Unavailable(eyre::Report),
+    Unavailable(jdx_err::Report),
 }
 
 impl<T> MirrorAnswer<T> {
@@ -1730,7 +1730,7 @@ pub async fn canonical_repo(repo: &str) -> Result<String> {
     let original = url::Url::parse(&url)?;
     let mut replaced = original.clone();
     crate::http::apply_url_replacements(&mut replaced);
-    eyre::ensure!(
+    jdx_err::ensure!(
         replaced == original,
         "url_replacements reroutes {API_URL}; only GitHub can confirm a repository rename or transfer"
     );
@@ -1763,6 +1763,13 @@ pub struct RepoDir {
     pub private: bool,
 }
 
+/// Whether mise-versions serves the files of `commit`. It takes full SHA-1
+/// commits only and answers 400 for one of a SHA-256 repository, which is never
+/// retried on GitHub.
+fn mirrors_commit(commit: &str) -> bool {
+    commit.len() == 40 && is_full_commit_sha(commit)
+}
+
 /// The files of the skill in the directory `path` (empty for the root) of
 /// `repo` at `commit`, from mise-versions. `None` where it is not the source for
 /// this repository's files or serves no such skill, which is then read with
@@ -1774,9 +1781,7 @@ pub async fn mirrored_skill(
     commit: &str,
     path: &str,
 ) -> Result<Option<Vec<crate::versions_host::GithubSkillFile>>> {
-    // mise-versions takes SHA-1 commits only
-    if commit.len() != 40 || !is_full_commit_sha(commit) || !mirrors_github_metadata(api_url, repo)
-    {
+    if !mirrors_commit(commit) || !mirrors_github_metadata(api_url, repo) {
         return Ok(None);
     }
     // A `url_replacements` rule for the listing or the files makes that the
@@ -1801,6 +1806,7 @@ pub async fn mirrored_skill(
 /// List `path` in `repo` at `commit`, a full commit SHA; an empty `path` is
 /// the repository's root. From mise-versions
 /// whenever it applies; the files themselves are on raw.githubusercontent.com.
+/// A SHA-256 commit is listed by GitHub (see [`mirrors_commit`]).
 pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) -> Result<RepoDir> {
     let url = format!(
         "{api_url}/repos/{repo}/contents/{}?ref={commit}",
@@ -1808,9 +1814,13 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
     );
     // A `url_replacements` rule for this listing makes it the source, with
     // the files fetched as for a private repository.
-    if mirrors_github_metadata(api_url, repo)
-        && !crate::versions_host::github_api_url_is_replaced(&url)
-    {
+    let mirrored = mirrors_github_metadata(api_url, repo)
+        && !crate::versions_host::github_api_url_is_replaced(&url);
+    let source = ListingSource::of(commit, mirrored);
+    if source == ListingSource::TypedApi {
+        return typed_repo_dir_from_api(&url, api_url, repo, commit, path).await;
+    }
+    if source == ListingSource::Mirror {
         let what = match path {
             "" => format!("the root of {repo} at {commit}"),
             _ => format!("{path} in {repo} at {commit}"),
@@ -1831,15 +1841,7 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
         // directory is part of the tree a lock digests, so GitHub lists it.
         let mirrored = match mirrored {
             Err(err) if is_github_dir(path) && crate::versions_host::is_mirror_refusal(&err) => {
-                // Without credentials the repository can only be public (a
-                // private one would not have listed), so its files come from
-                // raw.githubusercontent.com as the rest of the tree's do. With
-                // credentials it may be private, which only the contents API
-                // can read.
-                let mut dir = repo_dir_from_api(&url, api_url, repo, path).await?;
-                dir.private = has_github_api_credentials();
-                retype_special_entries(api_url, repo, commit, path, &mut dir).await?;
-                return Ok(dir);
+                return typed_repo_dir_from_api(&url, api_url, repo, commit, path).await;
             }
             other => other,
         };
@@ -1853,6 +1855,28 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
         }
     }
     repo_dir_from_api(&url, api_url, repo, path).await
+}
+
+/// Where [`list_repo_dir`] asks first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListingSource {
+    /// mise-versions.
+    Mirror,
+    /// GitHub in its place, see [`typed_repo_dir_from_api`].
+    TypedApi,
+    /// GitHub, or what stands in for it, as mise-versions is not used.
+    Api,
+}
+
+impl ListingSource {
+    /// `mirrored` is whether mise-versions is asked about the repository.
+    fn of(commit: &str, mirrored: bool) -> Self {
+        match (mirrored, mirrors_commit(commit)) {
+            (true, true) => Self::Mirror,
+            (true, false) => Self::TypedApi,
+            (false, _) => Self::Api,
+        }
+    }
 }
 
 /// Whether `path` is the `.github` directory of a repository or inside it.
@@ -1870,11 +1894,30 @@ pub struct NotADirectory {
 
 /// Whether `err` is [`NotADirectory`], including from api.github.com after
 /// mise-versions failed.
-pub fn is_not_a_directory(err: &eyre::Report) -> bool {
+pub fn is_not_a_directory(err: &jdx_err::Report) -> bool {
     err.downcast_ref::<NotADirectory>().is_some()
         || err
             .downcast_ref::<crate::versions_host::GithubRetryFailed>()
             .is_some_and(|failed| failed.not_a_directory())
+}
+
+/// [`repo_dir_from_api`] for a listing mise-versions refuses, with the entry
+/// types it would have given.
+async fn typed_repo_dir_from_api(
+    url: &str,
+    api_url: &str,
+    repo: &str,
+    commit: &str,
+    path: &str,
+) -> Result<RepoDir> {
+    let mut dir = repo_dir_from_api(url, api_url, repo, path).await?;
+    // Without credentials the repository can only be public (a private one
+    // would not have listed), so its files come from raw.githubusercontent.com
+    // as those of a mirrored listing do. With credentials it may be private,
+    // which only the contents API can read.
+    dir.private = has_github_api_credentials();
+    retype_special_entries(api_url, repo, commit, path, &mut dir).await?;
+    Ok(dir)
 }
 
 /// [`list_repo_dir`] from the contents API `url`. The files are fetched
@@ -1955,7 +1998,7 @@ async fn read_tree(
     let tree: Tree = crate::http::HTTP_FETCH
         .json_with_headers(url, &headers)
         .await?;
-    eyre::ensure!(
+    jdx_err::ensure!(
         !tree.truncated,
         "/{dir} in {repo} has more entries than GitHub lists at once"
     );
@@ -2068,7 +2111,7 @@ pub async fn list_repo_files(api_url: &str, repo: &str, commit: &str) -> Result<
     let tree: Tree = crate::http::HTTP_FETCH
         .json_with_headers(url, &headers)
         .await?;
-    eyre::ensure!(
+    jdx_err::ensure!(
         !tree.truncated,
         "{repo} has more files than GitHub lists at once"
     );
@@ -2571,6 +2614,51 @@ fn may_send_token_with(url: &url::Url, api_url: &str, enterprise_hosts: &[String
     }
 }
 
+/// Whether `server` is known to be a GitHub Enterprise Server: the settings
+/// `github.enterprise_hosts` or `github.oauth_api_url` name it, or mise or the
+/// gh CLI has a token for it. A token stored for a host alone is for all its
+/// ports, as in [`resolve_token`]. With `any_port`, another port of the host is
+/// enough for the others too.
+pub fn is_known_server(server: &url::Url, any_port: bool) -> bool {
+    let settings = Settings::get();
+    let github = &settings.github;
+    let is_it = |name: &String| token_names_server(name, server, any_port);
+    is_named_server(
+        server,
+        any_port,
+        &github.enterprise_hosts,
+        &github.oauth_api_url,
+    ) || MISE_GITHUB_TOKENS.keys().any(is_it)
+        || (github.gh_cli_tokens && GH_HOSTS.keys().any(is_it))
+}
+
+/// Whether `name`, a key of a file of GitHub tokens, is `server`. One without a
+/// port is for every port of its host.
+fn token_names_server(name: &str, server: &url::Url, any_port: bool) -> bool {
+    // Read from the text: a parsed URL does not tell a scheme's own port, written
+    // out, from none.
+    let has_port = name
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()));
+    tokens::names_server(name, server, any_port || !has_port)
+}
+
+/// Whether one of the settings names `server`. A listed Enterprise host is that
+/// host on any port, as in [`may_send_token_with`].
+fn is_named_server(
+    server: &url::Url,
+    any_port: bool,
+    enterprise_hosts: &[String],
+    oauth_api_url: &str,
+) -> bool {
+    enterprise_hosts.iter().any(|listed| {
+        let listed = listed.trim().trim_end_matches('.');
+        (server.host_str())
+            .is_some_and(|host| listed.eq_ignore_ascii_case(host.trim_end_matches('.')))
+    }) || url::Url::parse(oauth_api_url)
+        .is_ok_and(|api| tokens::is_same_server(&api, server, any_port))
+}
+
 /// Max retries a browser asset request gets before switching to the API endpoint.
 pub const BROWSER_ASSET_MAX_RETRIES: i64 = 1;
 
@@ -2605,7 +2693,7 @@ pub async fn pick_reachable_release_link_url(
     headers: impl FnOnce(&str) -> Result<HeaderMap>,
 ) -> String {
     pick_reachable_url(browser_url, api_url, async {
-        eyre::ensure!(
+        jdx_err::ensure!(
             !crate::network::offline(&Settings::get()),
             "offline mode is enabled"
         );
@@ -2847,11 +2935,11 @@ async fn digests_for_checksum_note(repo: &str, tag: &str) -> Option<(GithubRelea
 /// Install failures are rendered with `{:#}`, which drops color-eyre sections,
 /// so the hint goes into the message itself.
 pub async fn with_checksum_mismatch_note(
-    err: eyre::Report,
+    err: jdx_err::Report,
     download_url: &str,
     file: &Path,
     from_lockfile: bool,
-) -> eyre::Report {
+) -> jdx_err::Report {
     if !err
         .chain()
         .any(|cause| cause.is::<crate::hash::ChecksumMismatch>())
@@ -2859,7 +2947,7 @@ pub async fn with_checksum_mismatch_note(
         return err;
     }
     match checksum_mismatch_note(download_url, file, from_lockfile).await {
-        Some(note) => eyre::eyre!("{err:#}\nhint: {note}"),
+        Some(note) => jdx_err::err!("{err:#}\nhint: {note}"),
         None => err,
     }
 }
