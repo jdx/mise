@@ -355,19 +355,6 @@ fn lock_runtime(root: &Path) -> Result<Option<File>> {
     }
     private(&path)?;
     let guard = exclusive(&path)?;
-    for entry in fs::read_dir(&path)? {
-        let marker = entry?.path();
-        // Liveness is not provable here, so only a person can clear a
-        // marker that an interrupted launcher left behind.
-        ensure!(
-            !marker
-                .file_name()
-                .is_some_and(|name| name.as_encoded_bytes().starts_with(b".mise-running-")),
-            "unfinished Nix workload, skipping cleanup. Once every program mise ran \
-             from the Nix store has exited, whichever mise command started it and \
-             including anything those programs started, remove {} and retry",
-            marker.display()
-        );
-    }
+    super::super::flake::check_no_markers(&path, "the Nix store can't be cleaned up")?;
     Ok(Some(guard))
 }

@@ -556,6 +556,9 @@ impl Session<'_> {
             "could not verify the build sandbox"
         );
         let inputs = super::inputs::for_plan(self.snapshot, self.cache, closure, offline)?;
+        // Until the last statement, so that an interrupted mise also cleans up.
+        #[cfg(target_os = "linux")]
+        let _build = runtime::interrupt::build();
         let (mut work, store, builds) = entry.stage()?;
         let recorded = self
             .snapshot

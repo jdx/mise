@@ -191,7 +191,27 @@ struct Limited<R> {
 
 impl<R: Read> Read for Limited<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        check_wanted()?;
         self.body.read(buf)
+    }
+}
+
+/// Fail once a signal ends a build, so that the build doesn't go on with its downloads.
+pub(super) fn check_wanted() -> io::Result<()> {
+    use mise_util::wind_down;
+    if wind_down::active() && wind_down::requested() {
+        return Err(io::Error::other("interrupted"));
+    }
+    Ok(())
+}
+
+/// A download that [check_wanted] ends.
+pub(super) struct Wanted<R>(pub(super) R);
+
+impl<R: Read> Read for Wanted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        check_wanted()?;
+        self.0.read(buf)
     }
 }
 
@@ -206,6 +226,7 @@ struct NixCache {
 impl NixCache {
     fn fetch(&self, origin: &str, key: &str) -> io::Result<Reader> {
         let permit = REQUESTS.acquire();
+        check_wanted()?;
         // The body keeps its own handle, so only the request needs this.
         let _runtime = self.runtime.enter();
         Ok(Box::new(Limited {

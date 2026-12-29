@@ -1,0 +1,415 @@
+//! Ends the sandboxes of a build when a signal ends mise, and proves that nothing of them
+//! is left. Only then may the marker of the build go, see [super::lease].
+//!
+//! The kernel ends all processes of a PID namespace with its first one, also those that
+//! detached themselves, and that first process stays visible until they are gone. mise is a
+//! child subreaper during a build. So what a dead parent leaves behind becomes a child of
+//! mise, and the first process of a sandbox always is a descendant of mise. If the whole
+//! process table has no living descendant of mise, no sandbox is left.
+//!
+//! macOS has neither of the two. A process there can leave its process group and its
+//! parent, and then nothing connects it with the build. So the marker stays there.
+use mise_util::wind_down;
+use nix::libc;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+const TICK: Duration = Duration::from_millis(50);
+
+static BUILDS: Mutex<Builds> = Mutex::new(Builds {
+    count: 0,
+    watched: false,
+    subreaper: Subreaper::Off,
+});
+static CHANGED: Condvar = Condvar::new();
+
+struct Builds {
+    count: usize,
+    watched: bool,
+    subreaper: Subreaper,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Subreaper {
+    Off,
+    /// For the builds only.
+    Ours,
+    /// Something else had made mise one.
+    Kept,
+}
+
+fn builds() -> MutexGuard<'static, Builds> {
+    BUILDS.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// A build with sandboxes. Make it before the first one starts, and drop it after what the
+/// build leaves behind is cleaned up: an interrupted mise waits for that.
+#[must_use]
+pub(in super::super) struct Build(#[allow(dead_code)] wind_down::Guard);
+
+pub(in super::super) fn build() -> Build {
+    let guard = wind_down::guard();
+    let mut builds = builds();
+    builds.count += 1;
+    if builds.count == 1 {
+        builds.subreaper = match nix::sys::prctl::get_child_subreaper() {
+            Ok(true) => Subreaper::Kept,
+            Ok(false) if nix::sys::prctl::set_child_subreaper(true).is_ok() => Subreaper::Ours,
+            _ => Subreaper::Off,
+        };
+    }
+    if !builds.watched {
+        // Without the thread a signal still ends mise, and the marker stays.
+        builds.watched = std::thread::Builder::new().spawn(watch).is_ok();
+    }
+    Build(guard)
+}
+
+impl Drop for Build {
+    fn drop(&mut self) {
+        let mut builds = builds();
+        builds.count -= 1;
+        if builds.count == 0 {
+            if builds.subreaper == Subreaper::Ours {
+                let _ = nix::sys::prctl::set_child_subreaper(false);
+            }
+            builds.subreaper = Subreaper::Off;
+            CHANGED.notify_all();
+        }
+    }
+}
+
+/// Runs while there is a build. Once a signal asks mise to stop, it ends every sandbox,
+/// also those that jdix still starts before it notices.
+fn watch() {
+    let mut asked = None;
+    let mut ended = Vec::new();
+    loop {
+        let (mut builds, _) = CHANGED
+            .wait_timeout_while(builds(), TICK, |builds| builds.count != 0)
+            .unwrap_or_else(|err| err.into_inner());
+        if builds.count == 0 {
+            builds.watched = false;
+            return;
+        }
+        drop(builds);
+        if !wind_down::requested() {
+            asked = None;
+            reap_watchers(&mut ended);
+            continue;
+        }
+        let asked = *asked.get_or_insert_with(Instant::now);
+        if let Ok(processes) = Processes::read() {
+            processes.end_sandboxes();
+        }
+        // Normally `main` does this. Whatever keeps it from that must not keep mise alive.
+        if asked.elapsed() > wind_down::LIMIT + Duration::from_secs(3) {
+            wind_down::exit_if_terminated();
+        }
+    }
+}
+
+/// Wait until no process that mise started is left, nor any that those started. The error
+/// says why that is not known.
+pub(super) fn confirm_gone() -> io::Result<()> {
+    if builds().subreaper == Subreaper::Off {
+        return Err(io::Error::other("processes could have detached themselves"));
+    }
+    let deadline = Instant::now() + wind_down::LIMIT;
+    // The first process of a sandbox is in every reading. A shell that starts one could
+    // hide in a single reading, by handing over to a child with a lower number.
+    let mut clean = 0;
+    while clean < 2 {
+        clean = if Processes::read()?.any_descendant() {
+            0
+        } else {
+            clean + 1
+        };
+        if Instant::now() > deadline {
+            return Err(io::Error::other("a process is still running"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+struct Process {
+    name: String,
+    state: char,
+    parent: i32,
+    session: i32,
+    started: u64,
+}
+
+impl Process {
+    fn read(pid: i32) -> io::Result<Self> {
+        let stat = fs::read(format!("/proc/{pid}/stat"))?;
+        Self::parse(&String::from_utf8_lossy(&stat))
+            .ok_or_else(|| io::Error::other(format!("unexpected /proc/{pid}/stat")))
+    }
+
+    // The name can have spaces and parentheses.
+    fn parse(stat: &str) -> Option<Self> {
+        let (head, fields) = stat.rsplit_once(") ")?;
+        let fields: Vec<_> = fields.split_ascii_whitespace().collect();
+        Some(Self {
+            name: head.split_once(" (")?.1.to_owned(),
+            state: fields.first()?.chars().next()?,
+            parent: fields.get(1)?.parse().ok()?,
+            session: fields.get(3)?.parse().ok()?,
+            started: fields.get(19)?.parse().ok()?,
+        })
+    }
+
+    /// Whether it has ended and waits for its parent. A process whose first thread ended
+    /// looks the same, but still has others.
+    fn is_dead(&self, pid: i32) -> bool {
+        matches!(self.state, 'Z' | 'X')
+            && fs::read_dir(format!("/proc/{pid}/task")).map_or(true, |tasks| tasks.count() <= 1)
+    }
+}
+
+/// How many PID namespaces a process is in, counted from the one of `/proc`.
+fn namespaces(pid: i32) -> Option<usize> {
+    let status = fs::read(format!("/proc/{pid}/status")).ok()?;
+    String::from_utf8_lossy(&status)
+        .lines()
+        .find_map(|line| line.strip_prefix("NSpid:"))
+        .map(|pids| pids.split_ascii_whitespace().count())
+}
+
+struct Processes {
+    own: i32,
+    all: BTreeMap<i32, Process>,
+}
+
+impl Processes {
+    fn read() -> io::Result<Self> {
+        let own = std::process::id() as i32;
+        // Another /proc numbers processes differently, and one with `hidepid` hides some.
+        if fs::read_link("/proc/self")?.as_os_str() != own.to_string().as_str()
+            || hides_processes(&fs::read_to_string("/proc/self/mountinfo")?)
+        {
+            return Err(io::Error::other("/proc does not show all processes"));
+        }
+        let mut all = BTreeMap::new();
+        for entry in fs::read_dir("/proc")? {
+            let name = entry?.file_name();
+            let Some(pid) = name.to_str().and_then(|name| name.parse().ok()) else {
+                continue;
+            };
+            match Process::read(pid) {
+                Ok(process) => {
+                    all.insert(pid, process);
+                }
+                // It ended after the folder was read.
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || err.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(Self { own, all })
+    }
+
+    /// Whether `pid` descends from mise. `None` if a parent has ended since it was read,
+    /// so that the process has another one by now.
+    fn descends(&self, pid: i32) -> Option<bool> {
+        let mut pid = pid;
+        // Numbers can be reused while the table is read, so there could be a circle.
+        for _ in 0..=self.all.len() {
+            let parent = self.all.get(&pid)?.parent;
+            if parent == self.own {
+                return Some(true);
+            }
+            if parent == 0 {
+                return Some(false);
+            }
+            pid = parent;
+        }
+        None
+    }
+
+    /// Whether a descendant of mise lives, or could.
+    fn any_descendant(&self) -> bool {
+        self.all
+            .iter()
+            .any(|(pid, process)| self.descends(*pid) != Some(false) && !process.is_dead(*pid))
+    }
+
+    /// Kill the first process of each sandbox that Bubblewrap made for this mise. Its
+    /// outer process then ends with a failure, as if the builder had failed.
+    fn end_sandboxes(&self) {
+        let Some(outside) = namespaces(self.own) else {
+            return;
+        };
+        for (pid, process) in &self.all {
+            if process.name == "bwrap"
+                && self.descends(*pid) == Some(true)
+                && !process.is_dead(*pid)
+                && namespaces(*pid) == Some(outside + 1)
+                && namespaces(process.parent) == Some(outside)
+            {
+                let _ = kill(*pid, process);
+            }
+        }
+    }
+}
+
+/// Whether a line of `mountinfo` says that `/proc` leaves out processes of others, or of
+/// this user in another user namespace.
+fn hides_processes(mountinfo: &str) -> bool {
+    mountinfo
+        .lines()
+        .filter(|line| line.split(' ').nth(4) == Some("/proc"))
+        .any(|line| line.contains("hidepid=") && !line.contains("hidepid=off"))
+}
+
+/// Kill exactly the process that was read, not one that got its number since.
+fn kill(pid: i32, expected: &Process) -> io::Result<()> {
+    // SAFETY: a new descriptor that nothing else owns.
+    let process = unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        OwnedFd::from_raw_fd(fd as i32)
+    };
+    if Process::read(pid)?.started != expected.started {
+        return Ok(());
+    }
+    // SAFETY: the descriptor is open, and a null siginfo is allowed.
+    let sent = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            process.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// jdix starts a small shell beside each sandbox, in a session of its own. It outlives its
+/// parent for a moment, so it becomes a child of mise, and nothing else would reap it.
+/// Commands that mise runs itself are reaped by who started them, long before the second
+/// time that this sees them.
+fn reap_watchers(ended: &mut Vec<(i32, u64)>) {
+    const EVERY: Duration = Duration::from_secs(5);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|err| err.into_inner());
+    if last.is_some_and(|last| last.elapsed() < EVERY) {
+        return;
+    }
+    *last = Some(Instant::now());
+    let Ok(processes) = Processes::read() else {
+        return;
+    };
+    let now: Vec<_> = processes
+        .all
+        .iter()
+        .filter(|(pid, process)| {
+            process.parent == processes.own
+                && process.session == **pid
+                && matches!(process.name.as_str(), "sh" | "bash" | "dash" | "busybox")
+                && process.is_dead(**pid)
+        })
+        .map(|(pid, process)| (*pid, process.started))
+        .collect();
+    for (pid, _) in now.iter().filter(|process| ended.contains(process)) {
+        // SAFETY: no status pointer. Never waits for a living process.
+        unsafe { libc::waitpid(*pid, std::ptr::null_mut(), libc::WNOHANG) };
+    }
+    *ended = now;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_process_with_a_strange_name() {
+        let stat = "42 (a) b (c) Z 7 42 43 0 -1 4 1 2 3 4 5 6 7 8 20 0 1 0 987 0 0";
+        let process = Process::parse(stat).unwrap();
+        assert_eq!(process.name, "a) b (c");
+        assert_eq!((process.state, process.parent), ('Z', 7));
+        assert_eq!((process.session, process.started), (43, 987));
+        assert!(Process::parse("42 (short) R 1").is_none());
+    }
+
+    #[test]
+    fn notices_a_proc_that_hides_processes() {
+        let line =
+            |options| format!("24 30 0:22 / /proc rw,nosuid shared:5 - proc proc {options}\n");
+        assert!(!hides_processes(&line("rw")));
+        assert!(!hides_processes(&line("rw,hidepid=off")));
+        assert!(hides_processes(&line("rw,hidepid=invisible")));
+        assert!(hides_processes(&line("rw,gid=5,hidepid=2")));
+        let other = "25 30 0:23 / /mnt/proc rw - proc proc rw,hidepid=2\n";
+        assert!(!hides_processes(&(line("rw") + other)));
+    }
+
+    fn process(parent: i32) -> Process {
+        Process {
+            name: "sh".into(),
+            state: 'S',
+            parent,
+            session: 1,
+            started: 1,
+        }
+    }
+
+    #[test]
+    fn a_process_without_a_known_parent_is_not_known_to_be_a_stranger() {
+        let own = i32::MAX - 1;
+        let table = |all| Processes { own, all };
+        let strangers = || BTreeMap::from([(1, process(0)), (2, process(1)), (own, process(1))]);
+        assert!(!table(strangers()).any_descendant());
+        for parent in [own, i32::MAX] {
+            let mut all = strangers();
+            all.insert(i32::MAX - 2, process(parent));
+            assert!(table(all).any_descendant());
+        }
+    }
+
+    // In a process of its own, as it looks at all children.
+    #[test]
+    fn a_detached_grandchild_counts_until_it_ends() {
+        const TASK: &str = "MISE_TEST_DETACHED_GRANDCHILD";
+        if std::env::var_os(TASK).is_none() {
+            let name = "a_detached_grandchild_counts_until_it_ends";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--test-threads=1"])
+                .env(TASK, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        // Before a build, nothing would show that it detached itself.
+        assert!(confirm_gone().is_err());
+        let build = build();
+        confirm_gone().unwrap();
+        let script = "setsid sh -c 'trap \"\" TERM INT HUP; echo $$; exec sleep 0.3' &";
+        let output = std::process::Command::new("sh")
+            .args(["-c", script])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(output.success());
+        assert!(Processes::read().unwrap().any_descendant());
+        let started = Instant::now();
+        confirm_gone().unwrap();
+        assert!(started.elapsed() > Duration::from_millis(100));
+        drop(build);
+        assert!(!nix::sys::prctl::get_child_subreaper().unwrap());
+    }
+}

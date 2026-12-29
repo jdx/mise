@@ -746,6 +746,13 @@ the same 7-day grace period, removing up to 32 objects per store per run.
 `--dry-run` counts reclaimable objects without deleting anything or advancing
 the grace timer. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
 
+If mise is killed, or the computer loses power, while a Nix build, program or shell runs, mise
+can't know whether parts of it still run and use the store. Cleanup then stops until you delete
+the file that the error names. Before you do, close every program that mise started from the Nix
+store and let other mise commands finish, or restart the computer. On Linux, Ctrl+C, `SIGTERM`
+and `SIGHUP` end a build in order, so they leave no such file. A second Ctrl+C exits without
+waiting for that.
+
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
 removed as usual, and a warning names it and says [what to do](#repair). The same happens to
 a package that only a newer mise can check. If mise can't tell what is still needed, for example

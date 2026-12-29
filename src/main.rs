@@ -176,6 +176,8 @@ fn main() -> ExitCode {
     } else {
         drop(runtime);
     }
+    #[cfg(unix)]
+    mise_util::wind_down::exit_if_terminated();
     if code == 0 {
         ExitCode::SUCCESS
     } else {

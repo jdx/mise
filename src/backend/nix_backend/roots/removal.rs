@@ -434,20 +434,10 @@ impl NixStoreRemoval {
     }
 
     fn check_no_running_markers(root: &Path, store: &Path) -> Result<()> {
-        for entry in fs::read_dir(store)? {
-            let marker = entry?.path();
-            ensure!(
-                !marker
-                    .file_name()
-                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b".mise-running-")),
-                "unfinished Nix workload, refusing to remove {}. Once every program mise ran \
-                 from the Nix store has exited, whichever mise command started it and \
-                 including anything those programs started, remove {} and retry",
-                root.display(),
-                marker.display()
-            );
-        }
-        Ok(())
+        super::super::flake::check_no_markers(
+            store,
+            &format!("{} can't be removed", root.display()),
+        )
     }
 }
 

@@ -129,6 +129,8 @@ impl<'a> Generator<'a> {
             return Ok((logical.to_owned(), source));
         }
         ensure!(!offline, "{missing}");
+        // Until the last statement, so that an interrupted mise also cleans up.
+        let _build = super::runtime::interrupt::build();
         let (mut work, store, builds) = entry.stage()?;
         let key = jdix_lib::narinfo_path(logical).ok_or_else(|| eyre!("invalid producer path"))?;
         let cache = |k: &str| {

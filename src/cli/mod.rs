@@ -1721,10 +1721,19 @@ impl Cli {
     }
 }
 
+/// Whether the command only failed because a signal ended a build it was waiting for.
+fn stopped_by_signal() -> bool {
+    #[cfg(unix)]
+    return mise_util::wind_down::interrupted();
+    #[cfg(not(unix))]
+    false
+}
+
 async fn run_with_exit_signal<T>(
     command: impl std::future::Future<Output = Result<T>>,
     exit_signal: impl std::future::Future<Output = i32>,
 ) -> Result<T> {
+    tokio::pin!(exit_signal);
     tokio::select! {
         // The exit signal goes first: its first poll installs the SIGINT
         // handler, and a command polled before that can start a child while
@@ -1733,8 +1742,17 @@ async fn run_with_exit_signal<T>(
         // was ignored when it started, and mise then waits forever for a task
         // that never sees the Ctrl-C it passes on.
         biased;
-        code = exit_signal => Err(request_exit(code)),
-        result = command => result,
+        code = &mut exit_signal => Err(request_exit(code)),
+        result = command => match result {
+            // The exit signal is on its way then. Not so if Ctrl-C only stops what a command
+            // runs, as in `mise run`.
+            Err(err) if stopped_by_signal() => {
+                tokio::time::timeout(std::time::Duration::from_millis(100), exit_signal)
+                    .await
+                    .map_or(Err(err), |code| Err(request_exit(code)))
+            }
+            result => result,
+        },
     }
 }
 
