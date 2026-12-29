@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-use eyre::{Result, eyre};
 use futures_util::StreamExt;
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Result, err};
 use regex::Regex;
 use serde::Deserialize;
 
@@ -121,7 +121,7 @@ async fn named(root: &Path, changes: &[LockChange]) -> Named {
                     ((path.clone(), name), is_public)
                 }));
             }
-            Ok::<_, eyre::Report>(named)
+            Ok::<_, jdx_err::Report>(named)
         };
     match tokio::time::timeout(PATIENCE, named).await {
         Ok(Ok(named)) => named,
@@ -286,7 +286,7 @@ async fn source_of(
         Source::Go => repository(&format!("https://{name}")),
         // Copies locked from repositories of their own cannot be told apart.
         Source::CratesIo => cargo
-            .ok_or_else(|| eyre!("cargo did not say"))?
+            .ok_or_else(|| err!("cargo did not say"))?
             .get(name)
             .and_then(|urls| urls.iter().exactly_one().ok())
             .and_then(|url| repository(url)),
@@ -684,13 +684,13 @@ fn in_sections(
 }
 
 /// Whether GitHub only said that it knows no such repository.
-fn is_missing(err: &eyre::Report) -> bool {
+fn is_missing(err: &jdx_err::Report) -> bool {
     err.to_string()
         .contains("Could not resolve to a Repository")
 }
 
 /// Whether GitHub turned down whoever asked, and not only this request.
-fn is_refused(err: &eyre::Report) -> bool {
+fn is_refused(err: &jdx_err::Report) -> bool {
     let err = err.to_string();
     ["401", "403", "429"]
         .iter()
@@ -1189,7 +1189,7 @@ mod tests {
             ("GitHub answered 502 Bad Gateway to POST x: 403", false),
             ("GitHub answered: Something went wrong", false),
         ] {
-            assert_eq!(is_refused(&eyre::eyre!(message)), refused, "{message}");
+            assert_eq!(is_refused(&jdx_err::err!(message)), refused, "{message}");
         }
     }
 
@@ -1226,7 +1226,7 @@ mod tests {
     fn a_package_has_its_own_tags_first() {
         let tags = tags(Source::Npm, "@babel/core", "7.1.0");
         assert_eq!(tags[0], "@babel/core@7.1.0");
-        assert!(tags.contains(&"core-v7.1.0".to_string()));
+        assert!(tags.iter().any(|i| i == "core-v7.1.0"));
         assert_eq!(tags[tags.len() - 2..], ["v7.1.0", "7.1.0"]);
     }
 
@@ -1391,6 +1391,7 @@ mod tests {
             to: "def".into(),
             shown: Some(("v4.0.0".into(), "v5.0.0".into())),
             release: Some("https://github.com/actions/cache/releases/tag/v5.0.0".into()),
+            planner: Some("github-actions"),
         };
         // Its own registry's packages are not looked up in the public one.
         let asked = |names: &[(&str, bool)]| {

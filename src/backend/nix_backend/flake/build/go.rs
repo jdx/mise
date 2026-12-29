@@ -1,13 +1,24 @@
 //! Only command-line approvals can authorize traffic. A flake, receipt,
-//! proxy environment variable or fixed-output URL cannot add a destination.
+//! `GOPROXY` or fixed-output URL cannot add a destination. An HTTP proxy of the user
+//! only carries the connections, as for other downloads.
+//! A package of mise's own nixpkgs needs no approval ([Approvals::public]).
 use super::super::super::install;
+use super::super::fetches;
 use super::{Settings, SettingsExt};
-use eyre::{Result, ensure, eyre};
+use hyper_util::client::proxy::matcher::{Intercept, Matcher};
+use jdix_nix_build::{
+    BuildError, GoProxyRequest, GoRefusal, GoSettings, LocalBuildReceipt, LocalFlake, LocalPackage,
+    PublicGoProxy, RecordedPlan,
+};
 #[cfg(target_os = "linux")]
 use jdix_nix_build::{FlakeClosure, GoVendorPackage};
-use jdix_nix_build::{LocalFlake, PublicGoProxy};
+use jdx_err::{Result, ensure, err};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Cursor, Read};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Explicit --public-go-module approvals on one command line.
@@ -15,8 +26,11 @@ const MAX_MODULES: usize = 128;
 /// Module versions approved through one reviewed go.sum. Large projects
 /// list hundreds, so this only guards against resource exhaustion.
 const MAX_REVIEWED_MODULES: usize = 10_000;
-const MAX_ZIP: u64 = 32 << 20;
-const MAX_TOTAL: u64 = 128 << 20;
+/// The limits that jdix has when it writes the `vendor` folder of a package. The
+/// first is Go's own limit for a module ZIP.
+const MAX_ZIP: u64 = 500 << 20;
+const MAX_MOD: u64 = 16 << 20;
+const MAX_TOTAL: u64 = 4 << 30;
 
 #[cfg(test)]
 pub(in super::super) type Fixture = fn(&str) -> io::Result<Vec<u8>>;
@@ -29,13 +43,15 @@ pub(in super::super) struct Approvals {
     pub(in super::super) policy: PublicGoProxy,
     urls: BTreeSet<String>,
     pub(super) versions: BTreeSet<String>,
+    /// Allow what the build asks for, unless these settings keep it private.
+    settings: Option<GoSettings>,
 }
 
 /// Vendoring runs the signed Go toolchain in the Linux program sandbox.
 #[cfg(target_os = "linux")]
 pub(super) struct Vendor<'a> {
     pub(super) request: GoVendorPackage<'a>,
-    pub(super) downloads: Downloads,
+    pub(super) approvals: &'a Approvals,
 }
 
 #[cfg(target_os = "linux")]
@@ -53,6 +69,72 @@ impl<'a> Vendor<'a> {
 }
 
 impl Approvals {
+    /// For a package of mise's own nixpkgs, whose sources and Go modules are public.
+    /// The names of modules that `settings` keep private are still never sent, and the
+    /// build stops if it needs one.
+    pub(super) fn public(settings: GoSettings) -> Self {
+        Self {
+            #[cfg(test)]
+            fixture: None,
+            reviewed_sum: None,
+            vendor: None,
+            // jdix asks [Self::choose] when it knows the modules.
+            policy: PublicGoProxy::undecided(),
+            urls: BTreeSet::new(),
+            versions: BTreeSet::new(),
+            settings: Some(settings),
+        }
+    }
+
+    pub(super) fn is_public(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    /// Run a plan that may get Go modules which [Self::choose] allows.
+    pub(super) fn realize_public<M: Read>(
+        &self,
+        plan: RecordedPlan,
+        dir: &Path,
+        mut modules: impl FnMut(&str) -> io::Result<M>,
+        mut other: impl FnMut(&str) -> io::Result<Box<dyn Read>>,
+    ) -> Result<(LocalPackage, LocalBuildReceipt), BuildError> {
+        let downloads = RefCell::new(self.downloads(dir));
+        plan.realize_trusted_choosing(
+            |request| {
+                if request.body.is_some() || !request.headers.is_empty() {
+                    return Err(io::Error::other("unsupported request for a source"));
+                }
+                let mut downloads = downloads.borrow_mut();
+                route(request.url, Some(&mut *downloads), &mut modules, &mut other)
+            },
+            |requests| {
+                let allowed = self.choose(requests)?;
+                let count = allowed.modules().count();
+                let (modules, names) = match count {
+                    1 => ("module", "its name"),
+                    _ => ("modules", "their names"),
+                };
+                info!(
+                    "getting {count} Go {modules} from proxy.golang.org, which learns {names}. \
+                     GOPRIVATE keeps names private"
+                );
+                let urls = allowed.modules().flat_map(urls);
+                downloads.borrow_mut().urls.extend(urls);
+                Ok(Some(allowed))
+            },
+        )
+    }
+
+    /// Which of the requested modules the public proxy may be asked for.
+    fn choose(&self, requests: &[GoProxyRequest]) -> Result<PublicGoProxy, BuildError> {
+        let settings = self.settings.as_ref().ok_or_else(|| {
+            BuildError::Unsupported("public Go proxy fetch requires host approval".into())
+        })?;
+        settings
+            .approve(requests, |_, _| false)
+            .map_err(|refusal| BuildError::Unsupported(explain(&refusal)))
+    }
+
     pub(super) fn for_snapshot(
         root: &LocalFlake,
         options: super::BuildOptions,
@@ -103,7 +185,7 @@ impl Approvals {
             modules.len()
         );
         let mut approvals = Self::from_versions(&modules, vendor)?
-            .ok_or_else(|| eyre!("missing Go module approvals"))?;
+            .ok_or_else(|| err!("missing Go module approvals"))?;
         approvals.reviewed_sum = Some(expected);
         Ok(Some(approvals))
     }
@@ -132,23 +214,15 @@ impl Approvals {
             .iter()
             .map(|arg| {
                 arg.split_once('@')
-                    .ok_or_else(|| eyre!("expected public Go module@version"))
+                    .ok_or_else(|| err!("expected public Go module@version"))
             })
             .collect::<Result<Vec<_>>>()?;
         let policy = PublicGoProxy::new(versions.iter().copied())?;
         let urls = versions
             .into_iter()
-            .flat_map(|(path, version)| {
-                // Generate the only permitted wire spelling from validated argv.
-                let mut url = String::from("https://proxy.golang.org/");
-                for ch in format!("{path}/@v/{version}").chars() {
-                    if ch.is_ascii_uppercase() {
-                        url.push('!');
-                    }
-                    url.push(ch.to_ascii_lowercase());
-                }
-                std::iter::once(format!("{url}.zip"))
-                    .chain(vendor.as_ref().map(|_| format!("{url}.mod")))
+            .flat_map(|module| {
+                let [zip, manifest, _] = urls(module);
+                std::iter::once(zip).chain(vendor.as_ref().map(|_| manifest))
             })
             .collect();
         Ok(Some(Self {
@@ -159,6 +233,7 @@ impl Approvals {
             policy,
             urls,
             versions: args.iter().cloned().collect(),
+            settings: None,
         }))
     }
 
@@ -174,18 +249,67 @@ impl Approvals {
         let request = GoVendorPackage::new(root, package, drv, toolchain, &self.policy)?;
         Ok(Some(Vendor {
             request,
-            downloads: self.downloads(),
+            approvals: self,
         }))
     }
 
-    pub(super) fn downloads(&self) -> Downloads {
+    /// What is downloaded is on the disk of `dir` until the build ends.
+    pub(super) fn downloads(&self, dir: &Path) -> Downloads {
         Downloads {
             #[cfg(test)]
             fixture: self.fixture,
             remaining: MAX_TOTAL,
             urls: self.urls.clone(),
             archives: BTreeMap::new(),
+            dir: dir.to_owned(),
+            spool: None,
         }
+    }
+}
+
+/// The only permitted wire spelling of the ZIP, `go.mod` and metadata of a validated
+/// module version.
+fn urls((path, version): (&str, &str)) -> [String; 3] {
+    let mut url = String::from("https://proxy.golang.org/");
+    for ch in format!("{path}/@v/{version}").chars() {
+        if ch.is_ascii_uppercase() {
+            url.push('!');
+        }
+        url.push(ch.to_ascii_lowercase());
+    }
+    ["zip", "mod", "info"].map(|kind| format!("{url}.{kind}"))
+}
+
+/// Why the user's Go settings stop the build of a tool, and what they can do.
+fn explain(refusal: &GoRefusal) -> String {
+    match refusal {
+        GoRefusal::Private {
+            module,
+            others,
+            setting,
+            ..
+        } => {
+            let more = match others {
+                0 => String::new(),
+                others => format!(" and {others} more"),
+            };
+            format!(
+                "{setting} says that the Go module {module}{more} is private, so mise did not ask \
+                 proxy.golang.org for it"
+            )
+        }
+        GoRefusal::Proxy { proxy, modules, .. } => {
+            let names = match modules {
+                1 => "the name of 1 module".into(),
+                modules => format!("the names of {modules} modules"),
+            };
+            format!(
+                "GOPROXY names {proxy} first, and mise gets the Go modules of a nix: tool only \
+                 from https://proxy.golang.org. If that may learn {names}, run this again with \
+                 GOPROXY=https://proxy.golang.org"
+            )
+        }
+        refusal => refusal.reason(),
     }
 }
 
@@ -194,7 +318,12 @@ pub(super) struct Downloads {
     fixture: Option<Fixture>,
     remaining: u64,
     urls: BTreeSet<String>,
-    archives: BTreeMap<String, Arc<[u8]>>,
+    /// Where each complete file is in `spool`.
+    archives: BTreeMap<String, Archive>,
+    dir: PathBuf,
+    /// All files one after the other. It has no name, so nothing of it is left
+    /// however the build ends.
+    spool: Option<Arc<File>>,
 }
 
 impl Downloads {
@@ -202,10 +331,10 @@ impl Downloads {
         &mut self,
         url: &str,
         get: impl FnOnce(&str) -> io::Result<R>,
-    ) -> io::Result<Cursor<Arc<[u8]>>> {
+    ) -> io::Result<Archive> {
         #[cfg(test)]
         if let Some(fixture) = self.fixture {
-            return self.request_inner(url, |url| fixture(url).map(Cursor::new));
+            return self.request_inner(url, |url| fixture(url).map(io::Cursor::new));
         }
         self.request_inner(url, get)
     }
@@ -214,34 +343,89 @@ impl Downloads {
         &mut self,
         url: &str,
         get: impl FnOnce(&str) -> io::Result<R>,
-    ) -> io::Result<Cursor<Arc<[u8]>>> {
+    ) -> io::Result<Archive> {
         // Different recursive hashes can pin the same module ZIP. Only
         // completed, bounded requests enter this execution's cache. Each
         // consumer gets a new reader and verifies its own fixed output.
-        if let Some(zip) = self.archives.get(url) {
-            return Ok(Cursor::new(Arc::clone(zip)));
+        if let Some(archive) = self.archives.get(url) {
+            return Ok(archive.clone());
         }
-        if self.remaining == 0 || !self.urls.remove(url) {
+        if self.remaining == 0 {
+            return Err(over_total(url));
+        }
+        if !self.urls.remove(url) {
             return Err(io::Error::other(
                 "unapproved or unavailable public Go module download",
             ));
         }
-        let limit = self.remaining.min(if url.ends_with(".mod") {
-            16 << 20
+        let own_limit = if url.ends_with(".mod") {
+            MAX_MOD
         } else {
             MAX_ZIP
-        });
-        let mut bytes = Vec::new();
-        get(url)?.take(limit + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(io::Error::other(
-                "public Go module download exceeds size limit",
-            ));
+        };
+        let limit = self.remaining.min(own_limit);
+        let body = get(url)?;
+        let file = match &self.spool {
+            Some(file) => file,
+            None => self
+                .spool
+                .insert(Arc::new(tempfile::tempfile_in(&self.dir)?)),
+        };
+        // What an incomplete download left is written over.
+        let start = MAX_TOTAL - self.remaining;
+        let mut spool = file.as_ref();
+        spool.seek(SeekFrom::Start(start))?;
+        let len = io::copy(&mut body.take(limit + 1), &mut spool)?;
+        if len > limit {
+            return Err(if limit < own_limit {
+                over_total(url)
+            } else {
+                io::Error::other(format!(
+                    "{} is over {} MiB, the most that a file of a Go module can have",
+                    file_name(url),
+                    own_limit >> 20
+                ))
+            });
         }
-        self.remaining -= bytes.len() as u64;
-        let bytes: Arc<[u8]> = bytes.into();
-        self.archives.insert(url.to_owned(), Arc::clone(&bytes));
-        Ok(Cursor::new(bytes))
+        self.remaining -= len;
+        let archive = Archive {
+            file: Arc::clone(file),
+            at: start,
+            end: start + len,
+        };
+        self.archives.insert(url.to_owned(), archive.clone());
+        Ok(archive)
+    }
+}
+
+fn over_total(url: &str) -> io::Error {
+    io::Error::other(format!(
+        "with {} the Go modules are over {} GiB, the most that one build can download",
+        file_name(url),
+        MAX_TOTAL >> 30
+    ))
+}
+
+/// The module and version that a file is of, as the proxy writes them.
+fn file_name(url: &str) -> &str {
+    url.strip_prefix("https://proxy.golang.org/").unwrap_or(url)
+}
+
+/// Reads one downloaded file. Others read the same spool at the same time.
+#[derive(Clone)]
+pub(super) struct Archive {
+    file: Arc<File>,
+    at: u64,
+    end: u64,
+}
+
+impl Read for Archive {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let left = usize::try_from(self.end - self.at).unwrap_or(usize::MAX);
+        let len = buffer.len().min(left);
+        let read = self.file.read_at(&mut buffer[..len], self.at)?;
+        self.at += read as u64;
+        Ok(read)
     }
 }
 
@@ -252,19 +436,27 @@ impl Downloads {
 /// redirect, as [super::super::runtime::download] does.
 pub(in super::super) fn upstream<'a, M: Read>(
     approvals: Option<&Approvals>,
+    dir: &Path,
     mut modules: impl FnMut(&str) -> io::Result<M> + 'a,
     mut other: impl FnMut(&str) -> io::Result<Box<dyn Read>> + 'a,
 ) -> impl FnMut(&str) -> io::Result<Box<dyn Read>> + 'a {
-    let mut downloads = approvals.map(Approvals::downloads);
-    move |url| {
-        let parsed = reqwest::Url::parse(url).map_err(io::Error::other)?;
-        if !super::super::runtime::is_go_proxy(&parsed) {
-            return other(url);
-        }
-        match downloads.as_mut() {
-            Some(downloads) => Ok(Box::new(downloads.request(url, &mut modules)?)),
-            None => Err(io::Error::other("unapproved public Go module download")),
-        }
+    let mut downloads = approvals.map(|approvals| approvals.downloads(dir));
+    move |url| route(url, downloads.as_mut(), &mut modules, &mut other)
+}
+
+fn route<M: Read>(
+    url: &str,
+    downloads: Option<&mut Downloads>,
+    modules: impl FnMut(&str) -> io::Result<M>,
+    mut other: impl FnMut(&str) -> io::Result<Box<dyn Read>>,
+) -> io::Result<Box<dyn Read>> {
+    let parsed = reqwest::Url::parse(url).map_err(io::Error::other)?;
+    if !super::super::runtime::is_go_proxy(&parsed) {
+        return other(url);
+    }
+    match downloads {
+        Some(downloads) => Ok(Box::new(downloads.request(url, modules)?)),
+        None => Err(io::Error::other("unapproved public Go module download")),
     }
 }
 
@@ -282,51 +474,122 @@ fn public_proxy_allowed(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> boo
 }
 
 pub(in super::super) fn get(url: &str) -> io::Result<impl Read + use<>> {
+    download(url, false)
+}
+
+/// `checked`: [Approvals::choose] compared the module with the user's Go settings.
+pub(super) fn download(url: &str, checked: bool) -> io::Result<impl Read + use<>> {
     if Settings::get().offline() {
         return Err(io::Error::other(
             "public Go module downloads disabled offline",
         ));
     }
-    if !public_proxy_allowed(|key| std::env::var_os(key)) {
+    if !checked && !public_proxy_allowed(|key| std::env::var_os(key)) {
         return Err(io::Error::other(
             "refusing public Go downloads under custom Go privacy or proxy settings",
         ));
     }
 
-    let client = mise_tls::build_client(|| {
-        reqwest::Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_gzip()
-            .no_zstd()
-            .timeout(Settings::get().http_download_timeout())
-    })
-    .map_err(io::Error::other)?;
-    let send = |url: reqwest::Url| {
+    Http::default().get(url)
+}
+
+/// How to reach the Go proxy and its storage: directly, or through the HTTP proxy that
+/// other downloads use. That one learns the host, not the module: everything else is in
+/// a TLS connection to the host, whose certificate is checked as always.
+struct Http {
+    routes: Matcher,
+    #[cfg(test)]
+    root: Option<reqwest::Certificate>,
+}
+
+impl Default for Http {
+    fn default() -> Self {
+        Self {
+            routes: Matcher::from_system(),
+            #[cfg(test)]
+            root: None,
+        }
+    }
+}
+
+impl Http {
+    fn get(&self, url: &str) -> io::Result<impl Read + use<>> {
+        let proxy = reqwest::Url::parse(url).map_err(io::Error::other)?;
+        let mut response = self.send(proxy.clone())?;
+        // The proxy serves large modules from its storage bucket. Follow that
+        // one hop only. The bytes are still size-capped and checked against
+        // the pinned hash, so the redirect cannot change what is accepted.
+        if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| io::Error::other("public Go proxy redirect without a location"))?;
+            response = self.send(storage_redirect(&proxy, location)?)?;
+        }
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(io::Error::other(format!(
+                "public Go proxy returned {}",
+                response.status()
+            )));
+        }
+        Ok(install::body(response))
+    }
+
+    fn send(&self, url: reqwest::Url) -> io::Result<reqwest::Response> {
+        // Each host has its own route, since `no_proxy` can name one of them.
+        let route = fetches::route(&self.routes, &url);
+        let proxy = (route.as_ref())
+            .map(fetches::reqwest_proxy)
+            .transpose()
+            .map_err(|_| io::Error::other("the HTTP proxy setting can't be used"))?;
+        let client = mise_tls::build_client(|| {
+            let builder = reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_gzip()
+                .no_zstd()
+                .timeout(Settings::get().http_download_timeout());
+            #[cfg(test)]
+            let builder = match &self.root {
+                Some(root) => builder.tls_certs_merge([root.clone()]),
+                None => builder,
+            };
+            match &proxy {
+                Some(proxy) => builder.proxy(proxy.clone()),
+                None => builder.no_proxy(),
+            }
+        })
+        .map_err(io::Error::other)?;
+        let host = url.host_str().unwrap_or_default().to_owned();
         install::wait(client.get(url).header("Accept-Encoding", "identity").send())?
-            .map_err(|_| io::Error::other("public Go proxy request failed"))
+            .map_err(|error| unreachable_host(&host, route.as_ref(), error))
+    }
+}
+
+/// Why `host` gave no answer. This names neither the URL, since that of the storage is
+/// signed, nor the credentials of the HTTP proxy.
+fn unreachable_host(host: &str, route: Option<&Intercept>, error: reqwest::Error) -> io::Error {
+    let through = match route.map(Intercept::uri) {
+        Some(proxy) => {
+            let scheme = proxy.scheme_str().unwrap_or("http");
+            let port = proxy.port().map(|port| format!(":{port}"));
+            format!(
+                " through the proxy {scheme}://{}{}",
+                proxy.host().unwrap_or_default(),
+                port.unwrap_or_default()
+            )
+        }
+        None => String::new(),
     };
-    let proxy = reqwest::Url::parse(url).map_err(io::Error::other)?;
-    let mut response = send(proxy.clone())?;
-    // The proxy serves large modules from its storage bucket. Follow that
-    // one hop only. The bytes are still size-capped and checked against
-    // the pinned hash, so the redirect cannot change what is accepted.
-    if response.status().is_redirection() {
-        let location = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| io::Error::other("public Go proxy redirect without a location"))?;
-        response = send(storage_redirect(&proxy, location)?)?;
+    let error = error.without_url();
+    let causes = std::iter::successors(std::error::Error::source(&error), |e| e.source());
+    let mut reason = causes.last().map_or(error.to_string(), ToString::to_string);
+    if reason == "tunnel error: unsuccessful" {
+        // Any answer but 200 and 407.
+        reason = "the proxy did not connect to it".into();
     }
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(io::Error::other(format!(
-            "public Go proxy returned {}",
-            response.status()
-        )));
-    }
-    Ok(install::body(response))
+    io::Error::other(format!("can't reach {host}{through}: {reason}"))
 }
 
 /// The host and bucket proxy.golang.org redirects large module ZIPs to.
@@ -398,6 +661,98 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    fn contents(mut archive: Archive) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        archive.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_module_can_be_as_large_as_go_allows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let names = ["a", "b", "c"].map(|name| format!("example.org/{name}@v1.0.0"));
+        let mut downloads = Approvals::new(&names, None)?.unwrap().downloads(dir.path());
+        let url = |name| format!("https://proxy.golang.org/example.org/{name}/@v/v1.0.0.zip");
+        // Larger than the old limit for a module.
+        let size = 33 << 20;
+        let mut archive = downloads.request(&url("a"), |_| Ok(io::repeat(7).take(size)))?;
+        assert_eq!(io::copy(&mut archive, &mut io::sink())?, size);
+        // It is not in memory, and nobody else sees the file.
+        assert_eq!(downloads.spool.as_ref().unwrap().metadata()?.len(), size);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        // The limit of a `.mod` file, since a test should not write a whole ZIP of 500 MiB.
+        let file = "https://proxy.golang.org/example.org/b/@v/v1.0.0.mod";
+        downloads.urls.insert(file.into());
+        let error = downloads.request(file, |_| Ok(io::repeat(7).take(MAX_MOD + 1)));
+        let error = error.err().unwrap().to_string();
+        assert_eq!(
+            error,
+            "example.org/b/@v/v1.0.0.mod is over 16 MiB, the most that a file of a Go module can have"
+        );
+        downloads.remaining = 3;
+        let error = downloads.request(&url("c"), |_| Ok(&b"more"[..]));
+        let error = error.err().unwrap().to_string();
+        assert_eq!(
+            error,
+            "with example.org/c/@v/v1.0.0.zip the Go modules are over 4 GiB, the most that one build can download"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_download_that_stops_is_written_over() -> Result<()> {
+        struct Full;
+        impl Read for Full {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let names = ["a", "b"].map(|name| format!("example.org/{name}@v1.0.0"));
+        let mut downloads = Approvals::new(&names, None)?.unwrap().downloads(dir.path());
+        let url = |name| format!("https://proxy.golang.org/example.org/{name}/@v/v1.0.0.zip");
+        let error = downloads.request(&url("a"), |_| Ok(b"half".chain(Full)));
+        assert_eq!(error.err().unwrap().kind(), io::ErrorKind::StorageFull);
+        let archive = downloads.request(&url("b"), |_| Ok(&b"b"[..]))?;
+        assert_eq!(contents(archive), b"b");
+        Ok(())
+    }
+
+    #[test]
+    fn a_nix_tool_only_gets_the_modules_that_were_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let approvals = Approvals::public(GoSettings::new("", "example.org/*", ""));
+        // Nothing before the modules are known, and never one that nobody listed.
+        let mut downloads = approvals.downloads(dir.path());
+        let [zip, manifest, info] = urls(("github.com/Azure/x", "v1.0.0"));
+        assert_eq!(
+            zip,
+            "https://proxy.golang.org/github.com/!azure/x/@v/v1.0.0.zip"
+        );
+        let mut sent = Vec::new();
+        let mut get = |downloads: &mut Downloads, url: &str| {
+            let send = |url: &str| {
+                sent.push(url.to_owned());
+                Ok(&b"x"[..])
+            };
+            route(url, Some(downloads), send, |_| unreachable!()).is_ok()
+        };
+        assert!(!get(&mut downloads, &zip));
+        downloads
+            .urls
+            .extend([zip.clone(), manifest.clone(), info.clone()]);
+        for url in [&zip, &manifest, &info] {
+            assert!(get(&mut downloads, url));
+        }
+        assert!(!get(
+            &mut downloads,
+            "https://proxy.golang.org/example.org/private/@v/v1.0.0.zip"
+        ));
+        assert_eq!(sent, [zip, manifest, info]);
+    }
 
     #[test]
     fn custom_privacy_or_proxy_settings_block_requests() {
@@ -416,6 +771,7 @@ mod tests {
 
     #[test]
     fn vendor_files_share_the_approved_download_budget() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
         let args = ["example.org/Library@v1.2.3".into()];
         let module = "https://proxy.golang.org/example.org/!library/@v/v1.2.3.mod";
         let zip = "https://proxy.golang.org/example.org/!library/@v/v1.2.3.zip";
@@ -423,13 +779,13 @@ mod tests {
         assert!(
             Approvals::new(&args, None)?
                 .unwrap()
-                .downloads()
+                .downloads(dir.path())
                 .request(module, denied)
                 .is_err()
         );
         let mut vendor = Approvals::new(&args, Some(("vendor".into(), "go".into())))?
             .unwrap()
-            .downloads();
+            .downloads(dir.path());
         assert!(
             vendor
                 .request(&module.replace("1.2.3", "1.2.4"), denied)
@@ -437,16 +793,14 @@ mod tests {
         );
         vendor.remaining = 5;
         vendor.request(module, |_| Ok(&b"mod"[..]))?;
-        assert_eq!(
-            vendor.request(module, denied)?.into_inner().as_ref(),
-            b"mod"
-        );
+        assert_eq!(contents(vendor.request(module, denied)?), b"mod");
         assert!(vendor.request(zip, |_| Ok(&b"zip"[..])).is_err());
         Ok(())
     }
 
     #[test]
     fn exact_cli_approvals_only() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
         assert!(Approvals::new(&[], None)?.is_none());
         for invalid in [
             "*",
@@ -464,7 +818,7 @@ mod tests {
             None,
         )?
         .unwrap();
-        let mut downloads = policy.downloads();
+        let mut downloads = policy.downloads(dir.path());
         let forbidden = |_: &str| -> io::Result<io::Empty> { panic!("unauthorized request") };
         let approved = "https://proxy.golang.org/github.com/!org/!repo/@v/v1.0.0.zip";
         for wrong in [
@@ -477,7 +831,7 @@ mod tests {
             assert!(downloads.request(wrong, forbidden).is_err());
         }
         let first = downloads.request(approved, |_| Ok(&b"ZIP"[..]))?;
-        assert_eq!(first.into_inner().as_ref(), b"ZIP");
+        assert_eq!(contents(first), b"ZIP");
         assert!(
             downloads
                 .request(&format!("{approved}?extra"), forbidden)
@@ -488,6 +842,7 @@ mod tests {
 
     #[test]
     fn reuses_only_complete_archives_within_one_execution() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
         let policy = Approvals::new(
             &["example.org/a@v1.0.0".into(), "example.org/b@v1.0.0".into()],
             None,
@@ -497,33 +852,33 @@ mod tests {
         let other = "https://proxy.golang.org/example.org/b/@v/v1.0.0.zip";
         let forbidden =
             |url: &str| -> io::Result<io::Empty> { panic!("unexpected request for {url}") };
-        let mut downloads = policy.downloads();
+        let mut downloads = policy.downloads(dir.path());
         downloads.remaining = 5;
         let mut first = downloads.request(url, |_| Ok(&b"ZIP"[..]))?;
         let mut bytes = Vec::new();
         first.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"ZIP");
         let repeated = downloads.request(url, forbidden)?;
-        assert_eq!(repeated.position(), 0);
-        assert_eq!(repeated.into_inner().as_ref(), b"ZIP");
+        assert_eq!(contents(repeated), b"ZIP");
         assert_eq!(downloads.remaining, 2);
         assert!(downloads.request(other, |_| Ok(&b"BIG"[..])).is_err());
         assert!(downloads.request(other, forbidden).is_err());
 
         // Exhaustion stops new traffic but never blocks an existing reader.
-        let mut next = policy.downloads();
+        let mut next = policy.downloads(dir.path());
         next.remaining = 3;
         let fresh = next.request(url, |_| Ok(&b"NEW"[..]))?;
-        assert_eq!(fresh.into_inner().as_ref(), b"NEW");
+        assert_eq!(contents(fresh), b"NEW");
         assert_eq!(next.remaining, 0);
         assert!(next.request(other, forbidden).is_err());
         let repeated = next.request(url, forbidden)?;
-        assert_eq!(repeated.into_inner().as_ref(), b"NEW");
+        assert_eq!(contents(repeated), b"NEW");
         Ok(())
     }
 
     #[test]
     fn upstream_sends_only_approved_proxy_urls_to_the_go_downloads() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
         let approved = Approvals::new(&["example.org/Lib@v1.2.3".into()], None)?.unwrap();
         let zip = "https://proxy.golang.org/example.org/!lib/@v/v1.2.3.zip";
         let tarball = "https://example.invalid/src.tar.gz";
@@ -539,7 +894,7 @@ mod tests {
 
         // Other fixed outputs use the generic downloader with or without
         // approvals. Every spelling of the proxy host goes to the approvals.
-        let mut get = upstream(Some(&approved), |_| Ok(&b"ZIP"[..]), other);
+        let mut get = upstream(Some(&approved), dir.path(), |_| Ok(&b"ZIP"[..]), other);
         assert_eq!(read(&mut get, tarball)?, b"tarball");
         assert_eq!(read(&mut get, zip)?, b"ZIP");
         for spelling in [
@@ -552,7 +907,7 @@ mod tests {
 
         // Without approvals the proxy is refused before any request.
         let forbidden = |_: &str| -> io::Result<io::Empty> { panic!("unapproved request") };
-        let mut get = upstream(None, forbidden, other);
+        let mut get = upstream(None, dir.path(), forbidden, other);
         assert_eq!(read(&mut get, tarball)?, b"tarball");
         let error = read(&mut get, zip).unwrap_err();
         assert!(error.to_string().contains("unapproved"), "{error}");
@@ -561,6 +916,7 @@ mod tests {
 
     #[test]
     fn a_reviewed_go_sum_approves_its_module_zips_without_vendoring() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
         use base64::prelude::*;
         use sha2::{Digest, Sha256};
 
@@ -583,7 +939,7 @@ mod tests {
         assert!(approvals.vendor.is_none());
         assert_eq!(approvals.versions, ["example.org/Lib@v1.2.3".into()].into());
         let url = "https://proxy.golang.org/example.org/!lib/@v/v1.2.3";
-        let mut downloads = approvals.downloads();
+        let mut downloads = approvals.downloads(dir.path());
         let forbidden = |_: &str| -> io::Result<io::Empty> { panic!("unapproved request") };
         // A shell never vendors, so only the module ZIP is allowed.
         assert!(downloads.request(&format!("{url}.mod"), forbidden).is_err());
@@ -603,12 +959,13 @@ mod tests {
 
     #[test]
     fn single_element_module_paths_are_approvable() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
         // Module paths such as go4.org have no slash. They are valid and
         // common in go.sum, so both approval forms must accept them.
         let version = "go4.org@v0.0.0-20230225012048-214862532bf5";
         let approvals = Approvals::new(&[version.into()], None)?.unwrap();
         let forbidden = |_: &str| -> io::Result<io::Empty> { panic!("unapproved request") };
-        let mut downloads = approvals.downloads();
+        let mut downloads = approvals.downloads(dir.path());
         let url = "https://proxy.golang.org/go4.org/@v/v0.0.0-20230225012048-214862532bf5.zip";
         assert!(
             downloads
@@ -617,6 +974,166 @@ mod tests {
         );
         downloads.request(url, |_| Ok(&b"ZIP"[..]))?;
         Ok(())
+    }
+
+    /// An HTTP proxy that answers each CONNECT itself, as the host that was asked for.
+    /// A request gets a redirect to the storage, or there a body. Returns its port, its
+    /// certificate, and what it saw outside of TLS.
+    fn connect_proxy(names: &[&str]) -> (u16, reqwest::Certificate, Arc<Mutex<Vec<String>>>) {
+        let names: Vec<_> = names.iter().map(ToString::to_string).collect();
+        let certified = rcgen::generate_simple_self_signed(names).unwrap();
+        let root = reqwest::Certificate::from_der(certified.cert.der()).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certified.cert.der().clone()], key.unwrap())
+            .unwrap();
+        let config = Arc::new(config);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let heads = Arc::clone(&seen);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let head = read_head(&mut stream);
+                let storage = head.starts_with("CONNECT storage.googleapis.com:443 ");
+                heads.lock().unwrap().push(head);
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                let session = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
+                let mut tls = rustls::StreamOwned::new(session, stream);
+                let path = read_head(&mut tls);
+                let answer = if storage && path.starts_with("GET /proxy-golang-org-prod/x?Sig=s ") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nZIP".to_owned()
+                } else {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: https://{GO_PROXY_STORAGE}{GO_PROXY_BUCKET}x?Sig=s\r\nContent-Length: 0\r\n\r\n"
+                    )
+                };
+                // The client is gone if it refused the certificate.
+                let _ = tls.write_all(answer.as_bytes()).and_then(|()| tls.flush());
+            }
+        });
+        (port, root, seen)
+    }
+
+    /// A request up to its empty line, byte by byte, as TLS can follow.
+    fn read_head(stream: &mut impl Read) -> String {
+        let (mut head, mut byte) = (Vec::new(), [0]);
+        while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+            head.extend(byte);
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    const MODULE: &str = "https://proxy.golang.org/example.org/secret/@v/v1.0.0.zip";
+
+    /// As in a build, which runs on a thread that may block.
+    fn get_module(http: &Http) -> io::Result<Vec<u8>> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let _entered = runtime.enter();
+        let mut body = Vec::new();
+        http.get(MODULE)?.read_to_end(&mut body)?;
+        Ok(body)
+    }
+
+    #[test]
+    fn an_http_proxy_carries_modules_without_learning_them() {
+        let names = ["proxy.golang.org", GO_PROXY_STORAGE];
+        let (port, root, seen) = connect_proxy(&names);
+        let routes = |user: &str| {
+            let proxy = format!("http://{user}localhost:{port}");
+            Matcher::builder().all(proxy).build()
+        };
+        let http = Http {
+            routes: routes("me:pass%40word@"),
+            root: Some(root),
+        };
+        assert_eq!(get_module(&http).unwrap(), b"ZIP");
+        let heads = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(heads.len(), 2);
+        for (head, host) in heads.iter().zip(names) {
+            assert!(head.starts_with(&format!("CONNECT {host}:443 ")), "{head}");
+            // me:pass@word
+            assert!(head.contains("Basic bWU6cGFzc0B3b3Jk"), "{head}");
+            assert!(!head.contains("secret"), "{head}");
+        }
+
+        // The proxy can't answer for the host itself.
+        for names in [&["other.example"][..], &names] {
+            let (port, root, _) = connect_proxy(names);
+            let proxy = format!("http://localhost:{port}");
+            let http = Http {
+                routes: Matcher::builder().all(proxy).build(),
+                // Of another authority for the right names.
+                root: Some(match names.len() {
+                    1 => root,
+                    _ => http.root.clone().unwrap(),
+                }),
+            };
+            let error = get_module(&http).unwrap_err().to_string();
+            assert!(error.contains("certificate"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_http_proxy_that_fails_is_named_without_its_credentials() {
+        // One that refuses, one that wants other credentials, and one that isn't there.
+        for (answer, reason) in [
+            (Some("403 Forbidden"), "the proxy did not connect to it"),
+            (Some("407 Proxy Authentication Required"), "authorization"),
+            (None, "refused"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = answer.map(|answer| {
+                std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    read_head(&mut stream);
+                    let _ = write!(stream, "HTTP/1.1 {answer}\r\n\r\n");
+                })
+            });
+            let proxy = format!("http://user:hunter2@127.0.0.1:{port}");
+            let http = Http {
+                routes: Matcher::builder().all(proxy).build(),
+                root: None,
+            };
+            let error = get_module(&http).unwrap_err();
+            let text = format!("{error} {error:?}");
+            let start =
+                format!("can't reach proxy.golang.org through the proxy http://127.0.0.1:{port}: ");
+            assert!(text.starts_with(&start) && text.contains(reason), "{text}");
+            for hidden in ["user", "hunter2", "secret"] {
+                assert!(!text.contains(hidden), "{text}");
+            }
+            if let Some(server) = server {
+                server.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn no_proxy_counts_for_each_host() {
+        let storage = format!("https://{GO_PROXY_STORAGE}{GO_PROXY_BUCKET}x");
+        for (no, module, zip) in [
+            ("", true, true),
+            ("proxy.golang.org", false, true),
+            ("example.org,.googleapis.com", true, false),
+            ("*", false, false),
+        ] {
+            let routes = Matcher::builder().all("http://localhost:9").no(no).build();
+            let routed = |url: &str| {
+                let url = reqwest::Url::parse(url).unwrap();
+                fetches::route(&routes, &url).is_some()
+            };
+            assert_eq!((routed(MODULE), routed(&storage)), (module, zip), "{no}");
+        }
     }
 
     #[test]

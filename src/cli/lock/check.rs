@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use console::style;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use mise_util::redactions::{redact_json, redact_output};
 
 use super::{Lock, LockInputs, LockSetup};
@@ -150,7 +150,7 @@ impl LockfileCheck {
 
 /// The first line of an error, without color: the hints that follow it are
 /// replaced by one hint for the whole check.
-fn first_line(err: &eyre::Report) -> String {
+fn first_line(err: &jdx_err::Report) -> String {
     let message = console::strip_ansi_codes(&err.to_string()).into_owned();
     message.lines().next().unwrap_or_default().to_string()
 }
@@ -280,7 +280,7 @@ impl Lock {
                 configured.push(python.ba().as_ref().clone());
                 pythons.push(python);
             }
-            eyre::Ok(())
+            jdx_err::Ok(())
         };
         let mut requests: Vec<ToolRequest> = Vec::new();
         let mut push = |request: ToolRequest| {
@@ -358,7 +358,7 @@ impl Lock {
         // Tool stubs that read their entries from this lockfile, as `mise
         // lock` locks them: no config file declares them.
         for (path, stub) in super::live_tool_stubs(lockfile_path, config_paths, None)? {
-            let skip = |err: eyre::Report| {
+            let skip = |err: jdx_err::Report| {
                 warn!(
                     "skipping tool stub {}: not a valid tool stub",
                     display_path(&path)

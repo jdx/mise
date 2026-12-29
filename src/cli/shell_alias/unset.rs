@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::config::config_file::{self, ConfigFile};
 use crate::config::{Config, global_config_path};

@@ -10,9 +10,9 @@ use super::super::{Request, Selection, Settings, SettingsExt, Target, evaluate_w
 use super::{DevelopOptions, GoApprovals, Session, prepared, signed_transport, slots};
 use crate::config::Config;
 use crate::toolset::FlakeEnv;
-use eyre::{Result, WrapErr};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{BuildError, DevShellEnv, DevShellPlan};
+use jdx_err::{Result, WrapErr};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -164,6 +164,7 @@ pub async fn prepare_layer(
                 },
             };
             let resolved = selection.into_resolved();
+            super::super::output::builds::clean(Some(snapshot.nar_hash()));
             let root = NixRoot::for_project(&project.root)?;
             let client = Client::default();
             let session = Session {

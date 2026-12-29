@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 use std::process::Command;
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -26,6 +26,8 @@ pub(super) struct GithubRepo {
     pub api_url: String,
     /// Whether the remote is an http(s) one, whose port is the web server's.
     web: bool,
+    /// Whether nothing says that the server is a GitHub one.
+    assumed: bool,
 }
 
 /// A comment as GitHub's API has it.
@@ -58,6 +60,13 @@ fn other_server(host: &str) -> &'static str {
         true => "",
         false => ". If it is not a GitHub server, set upgrade.pr_forge",
     }
+}
+
+/// What to say when a token goes to `host`, which nothing says is GitHub.
+fn assumed_message(host: &str) -> String {
+    format!(
+        "Set upgrade.pr_forge = \"github\" if {host} is a GitHub Enterprise Server, or to \"gitlab\" or \"forgejo\". Nothing says what kind of server it is, so mise takes it for a GitHub one and sends it a GitHub token."
+    )
 }
 
 /// Whether someone the repository let in wrote `comment`.
@@ -95,7 +104,6 @@ impl From<ApiPull> for PullRequest {
             user: pull.user,
             html_url: pull.html_url,
             body: pull.body,
-            closed: pull.state == "closed",
             id: pull.node_id,
             merges_automatically: pull.auto_merge.is_some_and(|a| !a.is_null()),
         }
@@ -165,7 +173,7 @@ impl GithubRepo {
         // The URL can carry a token, which must not reach a log.
         let shown = mise_util::redactions::redact_url_userinfo_in_arg(remote);
         let invalid = |hint| {
-            eyre!("cannot read a GitHub repository from the {REMOTE} remote URL {shown}{hint}")
+            err!("cannot read a GitHub repository from the {REMOTE} remote URL {shown}{hint}")
         };
         let address = Address::parse(remote).ok_or_else(|| invalid(""))?;
         let host = address.host;
@@ -187,6 +195,16 @@ impl GithubRepo {
             owner: owner.to_string(),
             name: name.to_string(),
             api_url,
+            assumed: false,
+        })
+    }
+
+    /// [`Self::from_remote_url`], for a server that is taken for a GitHub one
+    /// only because nothing says what it is.
+    pub(super) fn assumed_from_remote_url(remote: &str) -> Result<Self> {
+        Ok(Self {
+            assumed: true,
+            ..Self::from_remote_url(remote)?
         })
     }
 
@@ -230,6 +248,18 @@ impl GithubRepo {
     ) -> Result<T> {
         let client = crate::http::HTTP.reqwest()?;
         let headers = crate::github::get_headers(auth.clone(), &self.api_url)?;
+        if self.assumed && headers.contains_key(reqwest::header::AUTHORIZATION) {
+            let message = assumed_message(&self.host);
+            debug!("{message}");
+            // Not before mise versions that know upgrade.pr_forge are common:
+            // older ones refuse a config file that sets it.
+            deprecated_at!(
+                "2027.6.0",
+                "2028.6.0",
+                "upgrade-pr-assumed-github",
+                "{message}"
+            );
+        }
         let mut request = client
             .request(method.clone(), url.clone())
             .headers(headers)
@@ -346,7 +376,7 @@ impl GithubRepo {
         .into_iter()
         .find(|(setting, _, _)| settings[*setting] == true)
         .map(|(_, method, name)| (method, name))
-        .ok_or_else(|| eyre!("the repository allows no merge method"))?;
+        .ok_or_else(|| err!("the repository allows no merge method"))?;
         Ok((method, name))
     }
 
@@ -547,7 +577,7 @@ impl Forge for GithubRepo {
         let id = pull
             .id
             .as_deref()
-            .ok_or_else(|| eyre!("GitHub named no node id for pull request #{}", pull.number))?;
+            .ok_or_else(|| err!("GitHub named no node id for pull request #{}", pull.number))?;
         self.graphql(
             "mutation($id: ID!) { disablePullRequestAutoMerge(input: { pullRequestId: $id }) { clientMutationId } }",
             json!({ "id": id }),
@@ -626,6 +656,18 @@ impl Forge for GithubRepo {
         }
         let pull: ApiPull = self.request(Method::PATCH, url, Some(change)).await?;
         Ok(pull.into())
+    }
+
+    async fn add_label(&self, number: u64, label: &str) {
+        let added = async {
+            let url = self.url(&format!("issues/{number}/labels"))?;
+            let body = json!({ "labels": [label] });
+            self.request::<serde_json::Value>(Method::POST, url, Some(body))
+                .await
+        };
+        if let Err(err) = added.await {
+            warn!("could not label pull request #{number} {label}: {err:#}");
+        }
     }
 
     async fn open_pull(&self, branch: &str, base: &str) -> Result<Option<PullRequest>> {
@@ -740,7 +782,7 @@ impl Forge for GithubRepo {
         let pull: serde_json::Value = self.request(Method::GET, url, None).await?;
         let sha = pull["head"]["sha"].as_str();
         Ok(sha
-            .ok_or_else(|| eyre!("GitHub did not say what commit it is at"))?
+            .ok_or_else(|| err!("GitHub did not say what commit it is at"))?
             .to_string())
     }
 
@@ -848,7 +890,7 @@ impl Forge for GithubRepo {
             .await?;
         let login = data["viewer"]["login"]
             .as_str()
-            .ok_or_else(|| eyre!("GitHub did not say whose token this is"))?;
+            .ok_or_else(|| err!("GitHub did not say whose token this is"))?;
         let name = |login: &str| login.trim_end_matches("[bot]").to_ascii_lowercase();
         Ok(user.is_some_and(|user| name(&user.login) == name(login)))
     }
@@ -964,6 +1006,20 @@ mod tests {
         assert_eq!(
             repo("ssh://git@ssh.github.com:443/jdx/mise.git").host,
             "github.com"
+        );
+    }
+
+    #[test]
+    fn only_an_assumed_server_is_marked() {
+        let remote = "https://git.example.com/team/app.git";
+        assert!(!repo(remote).assumed);
+        let assumed = GithubRepo::assumed_from_remote_url(remote).unwrap();
+        assert!(assumed.assumed);
+        // It is the same repository all the same, as for the push URLs.
+        assert!(assumed.same_repository(&repo(remote)));
+        assert!(
+            assumed_message(&assumed.host)
+                .contains("upgrade.pr_forge = \"github\" if git.example.com")
         );
     }
 

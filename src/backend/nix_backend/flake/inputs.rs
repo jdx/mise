@@ -1,9 +1,9 @@
 use super::super::install;
 use super::cache::Cache;
 use crate::ui::resolve_progress;
-use eyre::{Result, WrapErr};
 use jdix_nix_build::{BuildError, FetchedSources, FlakeClosure, LocalFlake, Request};
 use jdix_store::{derivation::FixedHash, identity};
+use jdx_err::{Result, WrapErr};
 use std::io::{self, Read};
 
 pub(super) fn fetch_pinned(lock: &str, cache: &Cache, offline: bool) -> Result<FetchedSources> {
@@ -108,7 +108,7 @@ struct Unverified;
 
 /// Whether `err` is about an input that isn't what the lock says, so that a new
 /// build would need it, too.
-pub(super) fn is_wrong(err: &eyre::Report) -> bool {
+pub(super) fn is_wrong(err: &jdx_err::Report) -> bool {
     err.is::<Unverified>() && !is_missing(err)
 }
 
@@ -120,7 +120,7 @@ struct Missing;
 /// Whether `err`, from [for_plan], says that an input could not be had: it isn't
 /// cached, and mise is offline or got no answer. Nothing was received that could
 /// be wrong.
-pub(super) fn is_missing(err: &eyre::Report) -> bool {
+pub(super) fn is_missing(err: &jdx_err::Report) -> bool {
     err.chain()
         .any(|cause| match cause.downcast_ref::<BuildError>() {
             Some(BuildError::Fetch { source, .. }) => {
@@ -173,7 +173,18 @@ fn git_request(
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
 ) -> io::Result<reqwest::RequestBuilder> {
-    let invalid = || io::Error::other("expected a public GitHub upload-pack request");
+    let invalid = || {
+        // Only the host: the rest can have credentials.
+        let from = reqwest::Url::parse(url).ok();
+        let from = from.as_ref().and_then(reqwest::Url::host_str);
+        io::Error::other(match from {
+            Some(host) if host != "github.com" => format!(
+                "mise can use a flake's Git inputs only from public GitHub repositories, not from \
+                 {host}"
+            ),
+            _ => "expected a public GitHub upload-pack request".to_string(),
+        })
+    };
     let suffix = if body.is_some() {
         "/git-upload-pack"
     } else {
@@ -367,9 +378,9 @@ mod tests {
         ] {
             let url = "https://github.com/example/data".into();
             let err = BuildError::Fetch { url, source };
-            assert_eq!(is_missing(&eyre::Report::from(err)), missing);
+            assert_eq!(is_missing(&jdx_err::Report::from(err)), missing);
         }
-        assert!(!is_missing(&eyre::eyre!("missing")));
+        assert!(!is_missing(&jdx_err::err!("missing")));
     }
 
     #[test]
@@ -378,7 +389,7 @@ mod tests {
         let downloads = Cell::new(0);
         let missing = |offline: bool| {
             downloads.update(|count| count + usize::from(!offline));
-            Err(eyre::eyre!("missing input, offline: {offline}"))
+            Err(jdx_err::err!("missing input, offline: {offline}"))
         };
         for offline in [true, false] {
             let restored = restore(offline, missing, |inputs| {
@@ -388,7 +399,7 @@ mod tests {
             assert_eq!(restored.unwrap(), 42);
         }
         assert_eq!(downloads.get(), 0);
-        let changed = |_: Option<&FetchedSources>| Err::<(), _>(eyre::eyre!("changed receipt"));
+        let changed = |_: Option<&FetchedSources>| Err::<(), _>(jdx_err::err!("changed receipt"));
         for (offline, count) in [(true, 0), (false, 1)] {
             let failed = restore(offline, missing, changed).unwrap_err();
             let expected = format!("missing input, offline: {offline}");
@@ -500,6 +511,13 @@ mod tests {
         assert!(git_request(&client, &refs, &[protocol], Some(packet)).is_err());
         assert!(git_request(&client, &upload, &[protocol], None).is_err());
         assert!(git_request(&client, &refs, &[("Authorization", "bad")], None).is_err());
+        let elsewhere = refs.replace("github.com", "user:secret@codeberg.org");
+        let error = git_request(&client, &elsewhere, &[protocol], None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "mise can use a flake's Git inputs only from public GitHub repositories, not from \
+             codeberg.org"
+        );
         for bad in [
             refs.replace("https:", "http:"),
             refs.replace("github.com", "github.com.evil.invalid"),

@@ -12,8 +12,8 @@ use crate::task::task_source_checker::{remove_auto_output, task_cwd};
 use crate::task::{Task, TaskCacheAudit, TaskCacheOutput};
 use crate::ui::style;
 use duct::IntoExecutablePath;
-use eyre::{Context, Result, bail};
 use itertools::Itertools;
+use jdx_err::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::ops::Deref;
@@ -172,7 +172,7 @@ impl TaskExecutor {
         let mut inputs = Vec::with_capacity(cache.command_inputs.len());
         for command in &cache.command_inputs {
             if command.trim().is_empty() {
-                eyre::bail!(
+                jdx_err::bail!(
                     "task {} cache command input must not be empty: {command:?}",
                     task.name
                 );
@@ -187,7 +187,7 @@ impl TaskExecutor {
             // `run_task`), so there is nothing to exempt.
             #[cfg(windows)]
             if cmd_shell_cannot_use_dir(&program, &root) {
-                eyre::bail!("{}", unc_working_dir_error(&root));
+                jdx_err::bail!("{}", unc_working_dir_error(&root));
             }
             #[cfg(not(windows))]
             let _ = cmd_verbatim;
@@ -408,7 +408,7 @@ impl TaskExecutor {
         };
         // The sandbox does not grant the flake shell's inputs yet, so the
         // task could not run what the shell puts on its PATH.
-        eyre::ensure!(
+        jdx_err::ensure!(
             self.context_builder.flake.is_none() || !sandbox.is_active(),
             "task {} has sandbox restrictions, which --flake cannot be combined with yet",
             task.name
@@ -510,16 +510,21 @@ impl TaskExecutor {
         } else {
             (program, args.to_vec())
         };
-        // A retry decided before another task failed starts no command once the run is
-        // stopping for that failure. It fails like the attempt before it, not as an
-        // interruption: the task ran, and its cleanup and history still apply. A failure
-        // between this check and the spawn is caught once the command is registered, and
-        // the command is stopped as the failure's sweep stops the others.
-        let stop_waiting = self.run_failing(allow_during_interruption);
+        // Another task can fail while this one prepares its command. The sweep that stops
+        // running tasks finds nothing of this one then, so it is held back here instead, and
+        // counts as cancelled like a task the sweep stopped. A retry fails like the attempt
+        // before it: the task ran, and its cleanup and history still apply. A failure
+        // between this check and the spawn is caught once the command is registered.
         let run_failing = self.run_failing(allow_during_interruption);
-        let retry_stopped = move || retry && run_failing();
-        if retry_stopped() {
-            bail!("not retried: the run is stopping because another task failed");
+        if run_failing() {
+            if retry {
+                bail!("not retried: the run is stopping because another task failed");
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                mise_util::errors::StoppedBeforeStart,
+            )
+            .into());
         }
         if let Some(on_spawn) = on_spawn {
             on_spawn();
@@ -889,7 +894,7 @@ impl TaskExecutor {
         // reason to fail on where it would have run.
         #[cfg(windows)]
         if !self.dry_run && cmd_shell_cannot_use_dir(&requested_program, &dir) {
-            eyre::bail!("{}", unc_working_dir_error(&dir));
+            jdx_err::bail!("{}", unc_working_dir_error(&dir));
         }
         cmd = cmd.current_dir(dir);
         if self.dry_run {
@@ -919,10 +924,7 @@ impl TaskExecutor {
         let result = cmd
             // Cleanup the run owes keeps running when another task fails.
             .spare_from_failure_kill(allow_during_interruption)
-            .stop_once_registered_if(retry_stopped)
-            // A first attempt is left to start unless a failure's sweep has run since the
-            // runner was made, but not after waiting for its file.
-            .stop_waiting_if(stop_waiting)
+            .stop_once_registered_if(run_failing)
             .with_on_spawn(move || spawned_log.mark_spawned(logs_output))
             .execute_async_with_cancel_check(|| {
                 !allow_during_interruption && crate::ui::ctrlc::is_cancelled()

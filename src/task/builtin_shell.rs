@@ -19,7 +19,7 @@ use std::path::Path;
 use deno_task_shell::parser::{
     CommandInner, PipelineInner, Sequence, SequentialList, SimpleCommand, Word,
 };
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::config::Settings;
 use crate::env;
@@ -90,13 +90,13 @@ pub fn try_run(args: &[String]) -> Option<i32> {
 fn run(args: &[String]) -> Result<i32> {
     let (script, forwarded) = match args {
         [flag, script, rest @ ..] if flag == "-c" => (script.clone(), rest),
-        [flag] if flag == "-c" => eyre::bail!("-c: option requires an argument"),
+        [flag] if flag == "-c" => jdx_err::bail!("-c: option requires an argument"),
         [file, rest @ ..] => (
             std::fs::read_to_string(file)
-                .map_err(|err| eyre::eyre!("cannot read {file}: {err}"))?,
+                .map_err(|err| jdx_err::err!("cannot read {file}: {err}"))?,
             rest,
         ),
-        [] => eyre::bail!("usage: mise {SUBCOMMAND} -c SCRIPT [ARGS...] | FILE [ARGS...]"),
+        [] => jdx_err::bail!("usage: mise {SUBCOMMAND} -c SCRIPT [ARGS...] | FILE [ARGS...]"),
     };
     let list = match deno_task_shell::parser::parse(&script)
         .map_err(|err| err.to_string())

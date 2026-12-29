@@ -4518,7 +4518,14 @@ fn test_read_lockfile_at_only_promotes_when_primary_exists() {
         .insert("node".to_string(), vec![basic_tool("20.0.0", "core:node")]);
     legacy.save(&legacy_path).unwrap();
 
-    let legacy_only = read_lockfile_at(primary_path.clone(), Some(legacy_path.clone()), |_| true);
+    let cache = std::sync::Mutex::default();
+    let legacy_only = read_lockfile_at(
+        &cache,
+        primary_path.clone(),
+        Some(legacy_path.clone()),
+        None,
+        |_| true,
+    );
     assert_eq!(legacy_only.lockfile_version(), 0);
 
     let mut primary = Lockfile::default();
@@ -4539,7 +4546,7 @@ fn test_read_lockfile_at_only_promotes_when_primary_exists() {
     primary.save(&primary_path).unwrap();
     invalidate_caches();
 
-    let mixed = read_lockfile_at(primary_path, Some(legacy_path), |_| true);
+    let mixed = read_lockfile_at(&cache, primary_path, Some(legacy_path), None, |_| true);
     assert_eq!(mixed.lockfile_version(), CURRENT_LOCKFILE_VERSION);
     assert!(mixed.uses_request_bindings());
     assert!(
@@ -6133,7 +6140,7 @@ fn test_nearest_lockfile_decision_prefers_the_nearest_lockfile() {
 
     // A nearer lockfile that is ambiguous on its own does not block a clear pin.
     let ambiguous = |_: &Lockfile| -> Result<Option<String>> {
-        Err(eyre!(AmbiguousRequestBinding("ambiguous".into())))
+        Err(err!(AmbiguousRequestBinding("ambiguous".into())))
     };
     let mut calls = 0;
     let found = nearest_lockfile_decision(&[locked("2.8.1"), locked("2.7.0")], |lockfile| {

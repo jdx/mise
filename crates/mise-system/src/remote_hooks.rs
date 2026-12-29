@@ -11,7 +11,7 @@
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use eyre::{Result, WrapErr as _, bail, eyre};
+use jdx_err::{Result, WrapErr as _, bail, err};
 use mise_config::remote::RemoteHooksTomlConfig;
 
 use crate::host::Config;
@@ -292,11 +292,11 @@ impl ControllerHooks {
 /// Whether `error` is an interrupt, by the codes the fleet stops for. A remote
 /// apply also returns an exit request for an ordinary failed command, such as
 /// `ssh` exiting with 1, and that one must not stop the other hosts.
-fn is_interrupt(error: &eyre::Report) -> bool {
+fn is_interrupt(error: &jdx_err::Report) -> bool {
     interrupt_code_of(error).is_some()
 }
 
-fn interrupt_code_of(error: &eyre::Report) -> Option<i32> {
+fn interrupt_code_of(error: &jdx_err::Report) -> Option<i32> {
     mise_util::exit::requested_exit_code(error).filter(|code| matches!(code, 129 | 130 | 143))
 }
 
@@ -383,7 +383,7 @@ async fn run_command(
     let mut child = tokio::process::Command::from(cmd)
         .kill_on_drop(true)
         .spawn()
-        .map_err(|err| eyre!("failed to run it with {program}: {err}"))?;
+        .map_err(|err| err!("failed to run it with {program}: {err}"))?;
     let pid = child.id();
     let _tracked = mise_util::cmd::RunningPidGuard::new(pid);
     // whether the hook leads a process group of its own
@@ -675,7 +675,7 @@ pub(crate) mod tests {
             assert_eq!(ok, 1);
             let failed = hooks
                 .around_host(&host("good"), Some("good | "), async {
-                    Err::<(), _>(eyre!("apply broke"))
+                    Err::<(), _>(err!("apply broke"))
                 })
                 .await
                 .unwrap_err();
@@ -748,7 +748,7 @@ pub(crate) mod tests {
             let hooks = hooks("post-host = \"exit 130\"").for_run(false, vec!["good".into()]);
             let error = hooks
                 .around_host(&host("good"), None, async {
-                    Err::<(), _>(eyre!("apply broke"))
+                    Err::<(), _>(err!("apply broke"))
                 })
                 .await
                 .unwrap_err();
@@ -783,7 +783,7 @@ pub(crate) mod tests {
                 max_failures: None,
             };
             let fatal =
-                |error: &eyre::Report| mise_util::exit::requested_exit_code(error).is_some();
+                |error: &jdx_err::Report| mise_util::exit::requested_exit_code(error).is_some();
             let result = crate::remote_fleet::run_hosts(&names, schedule, fatal, |index| {
                 let hooks = &hooks;
                 let name = names[index].clone();

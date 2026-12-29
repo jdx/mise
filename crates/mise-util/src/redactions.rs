@@ -940,7 +940,7 @@ mod tests {
             "--a https://h/t --b \"https://h/u?token=1\"",
         ] {
             let names = url_query_param_names(text);
-            assert!(names.contains(&"token".to_string()), "{text:?}: {names:?}");
+            assert!(names.iter().any(|i| i == "token"), "{text:?}: {names:?}");
         }
     }
 
@@ -1372,13 +1372,13 @@ mod tests {
     fn test_secret_patterns_pem_lines() {
         let pem = "-----BEGIN KEY-----\nMIIEvQIBADAN\nZm9v\nabc\n}\n-----END KEY-----";
         let p = secret_patterns(pem);
-        assert!(p.contains(&pem.to_string()));
-        assert!(p.contains(&"Zm9v".to_string()));
-        assert!(p.contains(&"MIIEvQIBADAN".to_string()));
-        assert!(!p.contains(&"abc".to_string()));
-        assert!(!p.contains(&"}".to_string()));
+        assert!(p.iter().any(|i| i == pem));
+        assert!(p.iter().any(|i| i == "Zm9v"));
+        assert!(p.iter().any(|i| i == "MIIEvQIBADAN"));
+        assert!(!p.iter().any(|i| i == "abc"));
+        assert!(!p.iter().any(|i| i == "}"));
         let dashes = secret_patterns("-----\n-----\nxx");
-        assert!(!dashes.contains(&"-----".to_string()));
+        assert!(!dashes.iter().any(|i| i == "-----"));
     }
 
     #[test]
@@ -1393,7 +1393,7 @@ mod tests {
     #[test]
     fn test_secret_patterns_json_escaped_form() {
         let p = secret_patterns("a\nb\"c");
-        assert!(p.contains(&"a\\nb\\\"c".to_string()));
+        assert!(p.iter().any(|i| i == "a\\nb\\\"c"));
     }
 
     #[test]

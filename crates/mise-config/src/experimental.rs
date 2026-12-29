@@ -74,6 +74,8 @@ experimental! {
     NIX = "the nix backend", revisit "2027.12.0";
     /// Tools of the `spinel:` backend.
     SPINEL = "the spinel backend", revisit "2027.12.0";
+    /// `shim = "static"` on a tool.
+    STATIC_SHIMS = "static shims", revisit "2027.12.0";
     /// A task's `cache` and `[task_config].cache`.
     TASK_CACHE = "task artifact caching", revisit "2027.6.0";
     /// A task's `shard` and `mise run --shard`.

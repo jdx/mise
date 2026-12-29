@@ -1,1 +1,1 @@
-pub type Result<T> = eyre::Result<T>;
+pub type Result<T> = jdx_err::Result<T>;

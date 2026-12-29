@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde::Serialize;
 
 use super::checkpoint::{Store, annotate};

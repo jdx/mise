@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, err};
 use serde::Deserialize;
 
 use super::deps_upgrade::group::go_unquote;
@@ -252,7 +252,10 @@ fn packages(file: &str, contents: &str) -> Result<Packages> {
     };
     let mut packages = Packages::new();
     for (name, version, source) in locked {
-        packages.entry(name).or_default().insert(version, source);
+        // One that is also from elsewhere does not count as public.
+        let versions = packages.entry(name).or_default();
+        let known = versions.get(&version).is_none_or(Option::is_some);
+        versions.insert(version, source.filter(|_| known));
     }
     Ok(packages)
 }
@@ -380,7 +383,7 @@ fn js_packages(file: &str, contents: &str) -> Result<Vec<Locked>> {
         "yarn.lock" => aube_lockfile::LockfileKind::Yarn,
         "npm-shrinkwrap.json" => aube_lockfile::LockfileKind::NpmShrinkwrap,
         "package-lock.json" => aube_lockfile::LockfileKind::Npm,
-        _ => return Err(eyre!("unsupported lockfile {file}")),
+        _ => return Err(err!("unsupported lockfile {file}")),
     };
     let dir = tempfile::tempdir()?;
     std::fs::write(dir.path().join(file), contents)?;
@@ -523,6 +526,25 @@ mod tests {
         );
         assert!(table.contains("| `dep` | `7.6.0` | `7.6.1` | `Cargo.lock` |"));
         assert!(!table.contains("`app`"));
+    }
+
+    #[test]
+    fn a_package_that_is_also_from_elsewhere_is_not_public() {
+        let package = |registry: &str| {
+            format!(
+                "[[package]]\nname = \"dep\"\nversion = \"1.0\"\n\
+                 source = {{ registry = \"{registry}\" }}\n"
+            )
+        };
+        let public = package("https://pypi.org/simple");
+        let private = package("https://example.com/simple");
+        let count = |lock: String| {
+            let packages = public_packages(Path::new("uv.lock"), &lock);
+            packages.unwrap().len()
+        };
+        assert_eq!(count(format!("{public}{public}")), 1);
+        assert_eq!(count(format!("{public}{private}")), 0);
+        assert_eq!(count(format!("{private}{public}")), 0);
     }
 
     #[test]

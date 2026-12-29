@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 
 use crate::config::config_file::{self, ConfigFile, mise_toml::MiseToml};
 use crate::config::settings::SettingsExt;

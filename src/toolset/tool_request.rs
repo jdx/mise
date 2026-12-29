@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use xx::file;
 
 use crate::args::{BackendArg, ProjectTools};
@@ -118,7 +118,7 @@ pub enum ToolRequest {
 }
 
 impl ToolRequest {
-    pub fn new(backend: Arc<BackendArg>, s: &str, source: ToolSource) -> eyre::Result<Self> {
+    pub fn new(backend: Arc<BackendArg>, s: &str, source: ToolSource) -> jdx_err::Result<Self> {
         Self::new_with_options(backend, s, ToolVersionOptions::default(), source)
     }
 
@@ -127,7 +127,7 @@ impl ToolRequest {
         s: &str,
         request_options: ToolVersionOptions,
         source: ToolSource,
-    ) -> eyre::Result<Self> {
+    ) -> jdx_err::Result<Self> {
         let s = match s.split_once('-') {
             Some((ref_type @ ("ref" | "tag" | "branch" | "rev"), r)) => format!("{ref_type}:{r}"),
             _ => s.to_string(),
@@ -1053,7 +1053,11 @@ impl ToolRequest {
         )
     }
 
-    pub(crate) fn local_resolve(&self, config: &Config, v: &str) -> eyre::Result<Option<String>> {
+    pub(crate) fn local_resolve(
+        &self,
+        config: &Config,
+        v: &str,
+    ) -> jdx_err::Result<Option<String>> {
         if let Some(lt) = self.lockfile_resolve(config)? {
             return Ok(Some(lt.version));
         }
@@ -1424,8 +1428,8 @@ fn resolve_path(p: &str, source: &ToolSource) -> PathBuf {
 /// resolved by the caller first — there is nothing here to subtract from — which is what
 /// `tool_version::resolve_sub_base` exists for.
 pub(crate) fn version_sub(orig: &str, sub: &str) -> Result<String> {
-    fn not_numeric(orig: &str, sub: &str) -> eyre::Report {
-        eyre!("cannot subtract {sub} from {orig}: {orig} is not a numeric version")
+    fn not_numeric(orig: &str, sub: &str) -> jdx_err::Report {
+        err!("cannot subtract {sub} from {orig}: {orig} is not a numeric version")
     }
     fn numeric_components(version: &str) -> Option<Vec<u32>> {
         if version.is_empty() {
@@ -1446,7 +1450,7 @@ pub(crate) fn version_sub(orig: &str, sub: &str) -> Result<String> {
     }
 
     let mut version = numeric_components(orig).ok_or_else(|| not_numeric(orig, sub))?;
-    let sub_version = numeric_components(sub).ok_or_else(|| eyre!("invalid version: {sub}"))?;
+    let sub_version = numeric_components(sub).ok_or_else(|| err!("invalid version: {sub}"))?;
     while version.len() > sub_version.len() {
         version.pop();
     }
@@ -1871,7 +1875,7 @@ mod tests {
     }
 
     /// Rewrite then validate, in the order the `path:` arm does it.
-    fn accept_tool_path(p: &str) -> Result<String, eyre::Report> {
+    fn accept_tool_path(p: &str) -> Result<String, jdx_err::Report> {
         let p = super::windows_path_separators(p);
         super::validate_path_string(&p)?;
         Ok(p.into_owned())

@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use regex::Regex;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
@@ -120,10 +120,22 @@ impl From<MergeRequest> for PullRequest {
             user: request.author.map(Into::into),
             html_url: request.web_url,
             body: request.description,
-            // Merged ones too, and `locked` ones, which are being merged.
-            closed: request.state != "opened",
             id: None,
             merges_automatically: request.merge_when_pipeline_succeeds,
+        }
+    }
+}
+
+impl From<MergeRequest> for PullBranches {
+    fn from(request: MergeRequest) -> Self {
+        Self {
+            // Not a merged one, or a `locked` one, which is being merged.
+            open: request.state == "opened",
+            same_repository: request.same_project(),
+            body: request.description.unwrap_or_default(),
+            user: request.author.map(Into::into),
+            branch: request.source_branch,
+            base: request.target_branch,
         }
     }
 }
@@ -226,7 +238,7 @@ impl GitlabRepo {
     fn api_client(&self) -> Result<Api<'static>> {
         let token = self.token();
         let token =
-            token.ok_or_else(|| eyre!("there is no GitLab token for {}", self.address.server))?;
+            token.ok_or_else(|| err!("there is no GitLab token for {}", self.address.server))?;
         Ok(Api {
             service: "GitLab",
             token,
@@ -562,15 +574,7 @@ impl Forge for GitlabRepo {
     }
 
     async fn pull_branches(&self, number: u64) -> Result<PullBranches> {
-        let request = self.merge_request(number).await?;
-        Ok(PullBranches {
-            open: request.state == "opened",
-            same_repository: request.same_project(),
-            body: request.description.unwrap_or_default(),
-            user: request.author.map(Into::into),
-            branch: request.source_branch,
-            base: request.target_branch,
-        })
+        Ok(self.merge_request(number).await?.into())
     }
 
     async fn open_new_pull(
@@ -605,6 +609,17 @@ impl Forge for GitlabRepo {
         }
         let request: MergeRequest = self.request(Method::PUT, url, Some(change)).await?;
         Ok(request.into())
+    }
+
+    async fn add_label(&self, number: u64, label: &str) {
+        let added = async {
+            let url = self.url(&format!("merge_requests/{number}"))?;
+            let change = json!({ "add_labels": label });
+            self.request::<Value>(Method::PUT, url, Some(change)).await
+        };
+        if let Err(err) = added.await {
+            warn!("could not label {} {label}: {err:#}", self.label(number));
+        }
     }
 
     async fn open_pull(&self, branch: &str, base: &str) -> Result<Option<PullRequest>> {
@@ -851,11 +866,11 @@ mod tests {
 
     #[test]
     fn only_an_opened_merge_request_can_be_closed() {
-        for (state, closed) in [
-            ("opened", false),
-            ("closed", true),
-            ("merged", true),
-            ("locked", true),
+        for (state, open) in [
+            ("opened", true),
+            ("closed", false),
+            ("merged", false),
+            ("locked", false),
         ] {
             let request: MergeRequest = serde_json::from_value(serde_json::json!({
                 "iid": 1,
@@ -867,7 +882,7 @@ mod tests {
                 "target_project_id": 1,
             }))
             .unwrap();
-            assert_eq!(PullRequest::from(request).closed, closed, "{state}");
+            assert_eq!(PullBranches::from(request).open, open, "{state}");
         }
     }
 

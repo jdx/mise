@@ -233,6 +233,27 @@ assert_contains "mise bootstrap --dry-run --only packages" "exec(command="
 assert_contains "mise bootstrap --dry-run --only packages 2>&1" "exec() is disabled during dry run"
 assert_fail "test -e bootstrap-hook-template-effect"
 
+# [vars] and [env] are computed when the config loads, for a dry run too, and the
+# previews of hooks and tools use the values
+cat <<'EOF' >mise.toml
+[vars]
+loaded = "{{ exec(command='touch loaded-var-ran; echo 3.1.0') }}"
+
+[env]
+LOADED = "{{ exec(command='touch loaded-env-ran; echo loaded-env') }}"
+
+[tools]
+tiny = "{{ vars.loaded }}"
+
+[bootstrap.hooks.pre-tools]
+run = "echo var-{{ vars.loaded }} >loaded_hook_ran"
+EOF
+assert_contains "mise bootstrap --dry-run --only tools 2>&1" "echo var-3.1.0 >loaded_hook_ran"
+assert_contains "mise bootstrap --dry-run --only tools 2>&1" "tiny@3.1.0"
+assert_succeed "test -e loaded-var-ran"
+assert_succeed "test -e loaded-env-ran"
+assert_fail "test -e loaded_hook_ran"
+
 # with nothing unresolved and no exec() call, a hook template that cannot render fails the dry run
 cat <<'EOF' >mise.toml
 [bootstrap.hooks.post-packages]

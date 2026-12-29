@@ -4,8 +4,8 @@ use std::{
 };
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, err};
 use versions::Versioning;
 
 use crate::args::BackendArg;
@@ -83,7 +83,7 @@ impl BunPlugin {
         crate::hash::parse_shasums(&content)
             .get(filename)
             .map(|hash| Some(format!("sha256:{hash}")))
-            .ok_or_else(|| eyre!("{shasums_url} does not list a checksum for this archive"))
+            .ok_or_else(|| err!("{shasums_url} does not list a checksum for this archive"))
     }
 
     fn bun_bin(&self, tv: &ToolVersion) -> PathBuf {

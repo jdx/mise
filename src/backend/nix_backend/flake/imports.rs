@@ -2,22 +2,22 @@
 //! setup, dependency builders and arbitrary download URLs stay disabled.
 use super::super::roots::NixRoot;
 use super::fetches::Fetches;
-use super::generation::Entry;
+use super::generation::{Entry, Origin};
 use super::runtime::Runtime;
 use super::{Settings, SettingsExt, dirs, output, runtime};
-use eyre::{Result, ensure, eyre};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{
     BuildDirs, BuildError, FetchedSources, FlakeClosure, LocalFlake, PlanOptions, RecordedPlan,
     SandboxCheck, ShallowGitSources, check_sandbox,
 };
 use jdix_store::source::SourceSnapshot;
+use jdx_err::{Result, ensure, err};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use std::path::Path;
 
 pub(super) fn realize(
-    project: &Path,
+    (project, flake_dir): (&Path, &[u8]),
     snapshot: &LocalFlake,
     approvals: &[String],
     producer: &FlakeClosure,
@@ -32,7 +32,7 @@ pub(super) fn realize(
         let granted = Generator::approve(producer, approvals, trees)?;
         let root = NixRoot::for_project(project)?;
         granted.load(
-            project,
+            (project, flake_dir),
             snapshot,
             (&dirs::DATA, root.path()),
             (&Client::default(), fetched, inputs),
@@ -59,11 +59,11 @@ impl<'a> Generator<'a> {
         let name = producer
             .output_name
             .as_deref()
-            .ok_or_else(|| eyre!("missing output name"))?;
+            .ok_or_else(|| err!("missing output name"))?;
         let logical = producer
             .outputs()
             .get(name)
-            .ok_or_else(|| eyre!("missing output path"))?;
+            .ok_or_else(|| err!("missing output path"))?;
         let request = format!("{}^{name}", producer.drv_path);
         ensure!(
             approvals.contains(&request),
@@ -80,7 +80,7 @@ impl<'a> Generator<'a> {
 
     fn load<R: Read>(
         &self,
-        project: &Path,
+        (project, flake_dir): (&Path, &[u8]),
         snapshot: &LocalFlake,
         (data, path): (&Path, &Path),
         (client, fetched, inputs): (&Client, &Fetches<'_>, &FetchedSources),
@@ -113,6 +113,17 @@ impl<'a> Generator<'a> {
             key.into(),
             offline.then_some(missing.as_str()),
         )?;
+        // Its hash changes with what the generator is made of, its name doesn't.
+        let generator = request
+            .split_once('-')
+            .map_or(request.as_str(), |(_, name)| name);
+        let origin = Origin::new(
+            (project, flake_dir),
+            snapshot.nar_hash(),
+            generator,
+            "import",
+        )?;
+        let entry = entry.with_origin(origin);
 
         if let Some((receipt, store, builds)) = entry.existing()? {
             ensure!(
@@ -132,7 +143,7 @@ impl<'a> Generator<'a> {
         // Until the last statement, so that an interrupted mise also cleans up.
         let _build = super::runtime::interrupt::build();
         let (mut work, store, builds) = entry.stage()?;
-        let key = jdix_lib::narinfo_path(logical).ok_or_else(|| eyre!("invalid producer path"))?;
+        let key = jdix_lib::narinfo_path(logical).ok_or_else(|| err!("invalid producer path"))?;
         let cache = |k: &str| {
             fetch(k).map_err(|e| {
                 let e = output::cache_error(k, e);

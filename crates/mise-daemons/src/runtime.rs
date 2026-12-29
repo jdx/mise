@@ -1,6 +1,6 @@
 use super::ports::{PortClaim, claim_daemon, describe_claim, named_claim_key};
 use super::{DaemonSet, DaemonSettings, state_dir};
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use mise_util::cmd::CmdLineRunner;
 use mise_util::env_diff::EnvMap;
 use serde::{Deserialize, Serialize};
@@ -571,7 +571,7 @@ pub fn write_if_changed(path: &Path, content: &[u8]) -> Result<bool> {
     }
     let parent = path
         .parent()
-        .ok_or_else(|| eyre::eyre!("missing parent directory"))?;
+        .ok_or_else(|| jdx_err::err!("missing parent directory"))?;
     std::fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(content)?;
@@ -1564,7 +1564,7 @@ pub fn render(set: &DaemonSet, state: &State, named_depends: bool) -> Result<Str
                 .entry("env".to_string())
                 .or_insert(toml::Value::Table(toml::Table::new()))
                 .as_table_mut()
-                .ok_or_else(|| eyre::eyre!("daemon env must be a table"))?;
+                .ok_or_else(|| jdx_err::err!("daemon env must be a table"))?;
             env.insert(
                 "MISE_ENV".into(),
                 toml::Value::String(state.profile.join(",")),

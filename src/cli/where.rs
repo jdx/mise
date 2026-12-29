@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use super::configured_args::sole_configured;
 use crate::args::{BackendArg, ToolArg};
@@ -100,7 +100,7 @@ async fn active_install_dir(
     let request = tvl
         .os_supported_requests()
         .next()
-        .ok_or_else(|| eyre::eyre!("{ba} does not have an active version"))?;
+        .ok_or_else(|| jdx_err::err!("{ba} does not have an active version"))?;
     let tv = request.clone().resolve(config, &Default::default()).await?;
     if !tv.backend()?.is_version_installed(config, &tv, true) {
         return Err(not_installed(&tv));
@@ -205,7 +205,7 @@ fn named_install_dir(config: &Arc<Config>, tv: &ToolVersion) -> Result<Option<Pa
     installed_variant(tv)
 }
 
-fn not_installed(tv: &ToolVersion) -> eyre::Report {
+fn not_installed(tv: &ToolVersion) -> jdx_err::Report {
     Error::VersionNotInstalled(Box::new(tv.ba().clone()), tv.version.clone()).into()
 }
 
@@ -222,7 +222,7 @@ fn installed_variant(tv: &ToolVersion) -> Result<Option<PathBuf>> {
             .map(|dir| format!("  {}", crate::file::display_path(dir)))
             .collect::<Vec<_>>()
             .join("\n");
-        eyre::bail!(
+        jdx_err::bail!(
             "{} is installed with several sets of options:\n{list}\n\
              Run this where the configuration that sets them applies, or name them, \
              for example `{}[option=value]@{}`",

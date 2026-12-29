@@ -3,7 +3,7 @@ use crate::http::{Client, ClientKind, HTTP};
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::{dirs, duration};
 use aqua_registry::{AquaRegistryError, CompiledRegistry, ParsedRegistry, RegistryCache};
-use eyre::Result;
+use jdx_err::Result;
 use mise_util::network;
 use std::collections::HashMap;
 use std::path::PathBuf;

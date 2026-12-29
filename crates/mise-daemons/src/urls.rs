@@ -7,7 +7,7 @@
 //! `{{ env.API_URL }}` and never has to learn the port. Databases keep
 //! `port = "auto"`: the proxy speaks HTTP, and a Postgres client does not.
 use super::DaemonSettings;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 

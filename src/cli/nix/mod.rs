@@ -8,7 +8,7 @@ mod update;
 #[cfg(nix_store)]
 mod witness;
 
-use eyre::Result;
+use jdx_err::Result;
 #[cfg(nix_store)]
 pub(crate) use witness::run_if_witness;
 
@@ -108,7 +108,7 @@ struct Source {
     reference: Option<String>,
 
     /// Raise evaluation limits for large nixpkgs expressions. Each attempt
-    /// can use over 2 GiB of memory. Trust and build approvals still apply.
+    /// can use over 4 GiB of memory. Trust and build approvals still apply.
     #[usage(long)]
     large_eval: bool,
 
@@ -126,7 +126,7 @@ impl Source {
     /// same policy as every other local build.
     fn request(self, no_build: bool) -> Result<crate::backend::nix_flake::Request> {
         use crate::config::Settings;
-        eyre::ensure!(
+        jdx_err::ensure!(
             self.build_import.is_empty() || !no_build && Settings::get().nix.local_builds,
             "--build-import can build its generator locally, which --no-build and nix.local_builds = false disallow"
         );

@@ -39,6 +39,8 @@ pub const UPGRADE_PROVIDERS: &[&str] = &[
     "uv",
     "composer",
     "nuget",
+    "maven",
+    "gradle",
     "github-actions",
     "docker",
     "kubernetes",

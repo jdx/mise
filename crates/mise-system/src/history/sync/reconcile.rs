@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use eyre::Result;
+use jdx_err::Result;
 use serde::{Deserialize, Serialize};
 
 use super::state::{SyncRecord, SyncState};

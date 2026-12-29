@@ -147,22 +147,22 @@ pub enum AppDeclaration {
 /// could never be installed.
 ///
 /// Platform-independent for the same reason as [`validate_app_declaration`].
-pub fn validate_app_cask(name: &str, cask: &str, version: &str) -> eyre::Result<()> {
+pub fn validate_app_cask(name: &str, cask: &str, version: &str) -> jdx_err::Result<()> {
     let valid_token = !cask.is_empty()
         && cask.chars().all(|c| {
             c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.' | '@' | '+')
         })
         && !cask.starts_with('.');
     if cask.contains('/') {
-        eyre::bail!(
+        jdx_err::bail!(
             "macos-app:{name}: 'cask' must be an official Homebrew cask token, not a tap cask; got '{cask}'"
         );
     }
     if !valid_token {
-        eyre::bail!("macos-app:{name}: 'cask' must be a Homebrew cask token; got '{cask}'");
+        jdx_err::bail!("macos-app:{name}: 'cask' must be a Homebrew cask token; got '{cask}'");
     }
     if version != "latest" {
-        eyre::bail!(
+        jdx_err::bail!(
             "macos-app:{name}: 'version' cannot be set with 'cask'; mise installs the cask's current version"
         );
     }
@@ -196,7 +196,7 @@ pub fn validate_app_declaration<'a>(
     sha256: Option<&'a str>,
     artifact: Option<&'a str>,
     version: &str,
-) -> eyre::Result<(&'a str, &'a str)> {
+) -> jdx_err::Result<(&'a str, &'a str)> {
     // A plain http download is still integrity-checked, because `sha256` is
     // mandatory and verified, so this warns rather than refuses — an internal
     // mirror over http is a real case for this manager. It does not cover a
@@ -208,7 +208,7 @@ pub fn validate_app_declaration<'a>(
         );
     }
     let Some(sha256) = sha256 else {
-        eyre::bail!("macos-app:{name}: 'url' requires 'sha256'");
+        jdx_err::bail!("macos-app:{name}: 'url' requires 'sha256'");
     };
     // A URL ending in `.git` is cloned rather than downloaded, and a clone has
     // no archive to hash, so `fetch_and_stage` never reaches the checksum step.
@@ -217,7 +217,7 @@ pub fn validate_app_declaration<'a>(
     // entire integrity story is that digest. Checked against the interpolated
     // URL because that is the string the fetcher dispatches on.
     if url.replace("{{version}}", version).ends_with(".git") {
-        eyre::bail!(
+        jdx_err::bail!(
             "macos-app:{name}: 'url' must be a direct download of the artifact; a '.git' URL is cloned and cannot be verified against 'sha256'"
         );
     }
@@ -227,25 +227,27 @@ pub fn validate_app_declaration<'a>(
     // the verification this manager requires. Demanding a well-formed digest
     // also catches a truncated or mistyped one before the download, not after.
     if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
-        eyre::bail!("macos-app:{name}: 'sha256' must be a 64-character hex digest; got '{sha256}'");
+        jdx_err::bail!(
+            "macos-app:{name}: 'sha256' must be a 64-character hex digest; got '{sha256}'"
+        );
     }
     let Some(artifact) = artifact.map(str::trim).filter(|a| !a.is_empty()) else {
-        eyre::bail!("macos-app:{name}: 'url' requires 'artifact' naming the bundle to install");
+        jdx_err::bail!("macos-app:{name}: 'url' requires 'artifact' naming the bundle to install");
     };
     if version.trim().is_empty() {
-        eyre::bail!("macos-app:{name}: 'version' must not be blank");
+        jdx_err::bail!("macos-app:{name}: 'version' must not be blank");
     }
     // Rejected rather than trimmed: the version is interpolated into `url` and
     // joined into install-record paths, so a value that validates must be
     // exactly the value that gets used. Trimming here would let " latest "
     // past the check below and put the padded form on disk.
     if version != version.trim() {
-        eyre::bail!(
+        jdx_err::bail!(
             "macos-app:{name}: 'version' must not have leading or trailing whitespace; got '{version}'"
         );
     }
     if version == "latest" {
-        eyre::bail!(
+        jdx_err::bail!(
             "macos-app:{name}: 'url' requires an explicit 'version'; mise cannot discover versions for a direct download"
         );
     }
@@ -262,7 +264,7 @@ impl AppSpec {
         sha256: Option<&str>,
         artifact: Option<&str>,
         version: &str,
-    ) -> eyre::Result<Self> {
+    ) -> jdx_err::Result<Self> {
         let (sha256, artifact) = validate_app_declaration(name, url, sha256, artifact, version)?;
         Ok(Self {
             url: url.replace("{{version}}", version),

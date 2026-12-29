@@ -162,7 +162,7 @@ impl RemoteCacheClient {
                     .ok()
                     .filter(|limit| *limit > 0)
                     .ok_or_else(|| {
-                        eyre!("remote cache blob packs require a positive max_batch_items limit")
+                        err!("remote cache blob packs require a positive max_batch_items limit")
                     })?;
                 if capabilities.limits.max_pack_bytes == 0 {
                     bail!("remote cache blob packs require a positive max_pack_bytes limit");
@@ -265,7 +265,7 @@ impl RemoteCacheClient {
         });
         tokio::time::timeout(download_timeout, download)
             .await
-            .map_err(|_| eyre!("remote cache blob pack download timed out for {url}"))?
+            .map_err(|_| err!("remote cache blob pack download timed out for {url}"))?
     }
 
     pub async fn get_action_result(
@@ -369,7 +369,7 @@ impl RemoteCacheClient {
         });
         tokio::time::timeout(self.download_timeout, download)
             .await
-            .map_err(|_| eyre!("remote cache blob download timed out for {url}"))?
+            .map_err(|_| err!("remote cache blob download timed out for {url}"))?
     }
 
     pub async fn put_blob(&self, upload: &BlobUpload) -> Result<()> {

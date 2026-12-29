@@ -334,7 +334,7 @@ fn task_toml_names_script(toml_file: &TaskIncludeFile, root: &Path, path: &Path)
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use eyre::Result;
+    use jdx_err::Result;
     use std::fs;
     use tempfile::TempDir;
 

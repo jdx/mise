@@ -2,9 +2,9 @@
 use super::super::roots::NixRoot;
 use super::{Config, Selection, Settings, SettingsExt, Target, evaluate_with_trees};
 use super::{asked, output, runtime};
-use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{LocalFlake, ResolvedInstallable};
+use jdx_err::{Result, WrapErr, ensure, err};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,11 +15,14 @@ mod app;
 pub(super) use app::sandbox_program;
 pub(super) mod go;
 mod local;
+pub(in super::super) mod tool;
 
 #[derive(Clone, Copy)]
 pub(super) struct Local<'a> {
     snapshot: &'a LocalFlake,
     project: &'a Path,
+    // Below `project`.
+    flake_dir: &'a [u8],
     data: &'a Path,
     go: Option<&'a go::Approvals>,
     trees: Option<&'a jdix_nix_build::ShallowGitSources<'a>>,
@@ -119,30 +122,39 @@ pub async fn build(
         options,
         move |resolved, root, local| {
             let name = select(resolved, output.as_deref())?;
-            let path = realize(
-                resolved,
-                name,
-                root.path(),
-                &Client::default(),
-                Settings::get().offline(),
-                local,
-                runtime::transport(),
-            )
-            .wrap_err_with(|| format!("realizing {} output {name}", resolved.closure.attribute))?;
-            // Without a fresh record, cleanup could remove what was just built.
-            let cleanup = match keep_build(&path, None) {
-                Ok(()) => Some(root.path().to_owned()),
-                Err(err) => {
-                    debug!("not recording use of {}: {err:#}", path.display());
-                    None
-                }
-            };
-            // Taken while the build's own lease still keeps cleanup out.
-            let held = output::builds::hold(root.path()).wrap_err("locking the Nix root")?;
-            Ok((path, cleanup, held))
+            realize_held((resolved, name), root.path(), local)
         },
     )
     .await
+}
+
+/// Build or download `name` of `resolved`, for the result of [build].
+fn realize_held(
+    (resolved, name): (&ResolvedInstallable, &str),
+    root: &Path,
+    local: Option<Local<'_>>,
+) -> Result<(PathBuf, Option<PathBuf>, std::fs::File)> {
+    let path = realize(
+        resolved,
+        name,
+        root,
+        &Client::default(),
+        Settings::get().offline(),
+        local,
+        runtime::transport(),
+    )
+    .wrap_err_with(|| format!("realizing {} output {name}", resolved.closure.attribute))?;
+    // Without a fresh record, cleanup could remove what was just built.
+    let cleanup = match keep_build(&path, None) {
+        Ok(()) => Some(root.to_owned()),
+        Err(err) => {
+            debug!("not recording use of {}: {err:#}", path.display());
+            None
+        }
+    };
+    // Taken while the build's own lease still keeps cleanup out.
+    let held = output::builds::hold(root).wrap_err("locking the Nix root")?;
+    Ok((path, cleanup, held))
 }
 
 /// Where `-o path` makes its link: see [`output::builds::link_location`].
@@ -184,6 +196,9 @@ pub(super) async fn with_selection<T: Send + 'static>(
         move |root| go::Approvals::for_snapshot(root, options),
         move |selection, _, project, flake, (fetched, cache), go| {
             let trees = selection.build_trees(grant_count)?;
+            if matches!(target, Target::App) {
+                output::builds::clean(Some(flake.nar_hash()));
+            }
             let root = NixRoot::for_project(&project.root)?;
             finish(
                 selection.resolved(),
@@ -191,6 +206,7 @@ pub(super) async fn with_selection<T: Send + 'static>(
                 build_local.then_some(Local {
                     snapshot: flake,
                     project: &project.root,
+                    flake_dir: project.flake_bytes(),
                     data: &crate::dirs::DATA,
                     go: go.as_ref(),
                     trees: trees.as_ref(),
@@ -211,7 +227,7 @@ impl Selection {
             Self::Git(answer) if count > 0 && answer.pins().count() == count => {
                 Ok(Some(answer.sources()?))
             }
-            _ => Err(eyre!(
+            _ => Err(err!(
                 "--allow-shallow-git must match exactly the trees demanded by this build"
             )),
         }
@@ -224,7 +240,7 @@ fn select<'a>(resolved: &'a ResolvedInstallable, requested: Option<&str>) -> Res
     let name = requested
         .or(resolved.closure.output_name.as_deref())
         .ok_or_else(|| {
-            eyre!(
+            err!(
                 "no default output for {}. Select --output from [{}]",
                 resolved.closure.attribute,
                 available()
@@ -234,7 +250,7 @@ fn select<'a>(resolved: &'a ResolvedInstallable, requested: Option<&str>) -> Res
         .get_key_value(name)
         .map(|(name, _)| name.as_str())
         .ok_or_else(|| {
-            eyre!(
+            err!(
                 "no output {name:?} for {}. Select --output from [{}]",
                 resolved.closure.attribute,
                 available()
@@ -311,19 +327,21 @@ pub(super) fn stage<R: Read>(
         return Ok((dir, path));
     }
     let policy = local.ok_or_else(|| {
-        eyre!(
+        err!(
             "{logical} is missing from the signed Nix cache, and {}",
             no_local_builds_reason()
         )
     })?;
     let prepared = prepared.expect("local policy checked above");
+    let checked = policy.go.is_some_and(go::Approvals::is_public);
+    let modules = |url: &str| go::download(url, checked);
     let built = match purpose {
         output::Purpose::Run(app) => policy
-            .realize(prepared, root, client, &dir, offline, (fetch, go::get))
+            .realize(prepared, root, client, &dir, offline, (fetch, modules))
             .and_then(|report| Ok(app.path(&report, &dir.path.join("r"))?))
             .map(|path| (dir, path)),
         output::Purpose::Build(_) => {
-            policy.realize_build(prepared, root, client, dir, offline, (fetch, go::get))
+            policy.realize_build(prepared, root, client, dir, offline, (fetch, modules))
         }
     };
     match no_answer {

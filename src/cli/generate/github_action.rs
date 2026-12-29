@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use eyre::bail;
+use jdx_err::bail;
 use mise_config::upgrade_prs::DEFAULT_BRANCH_PREFIX;
 use xx::file;
 
@@ -16,6 +16,9 @@ const WEEKLY: &str = "0 6 * * 1";
 /// Every day, of which Monday runs all groups and the others the
 /// `--daily-group` ones.
 const DAILY: &str = "0 6 * * *";
+/// Every day after the one above, for `--daily-security`. It is another time so
+/// that a run can tell the two apart.
+const SECURITY: &str = "30 6 * * *";
 
 /// GitHub's page for a new token, with the access upgrade pull requests need.
 const TOKEN_URL: &str = "https://github.com/settings/personal-access-tokens/new?name=mise-upgrade&contents=write&pull_requests=write&workflows=write";
@@ -32,7 +35,8 @@ const TOKEN_URL: &str = "https://github.com/settings/personal-access-tokens/new?
 /// and on manual dispatch, through jdx/mise-action/upgrade. That opens pull requests for the project's tools, each
 /// package manager's dependencies, GitHub Actions and Docker images, or for the
 /// `[upgrade_prs]` groups when mise.toml has some, and --daily-group runs some
-/// groups on the other days too. With --task, for a mise.toml without groups,
+/// groups on the other days too. --daily-security adds a daily run that only
+/// updates packages with a known vulnerability. With --task, for a mise.toml without groups,
 /// it keeps one pull request open with the newest versions of the tools
 /// instead, and of the dependencies with --deps, which the task must pass
 /// before it is opened or updated.
@@ -94,6 +98,11 @@ pub(super) struct GithubAction {
     /// Also run the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them, on the other days of the week (repeatable)
     #[usage(long, requires = "upgrade_pr", value_name = "GLOB")]
     daily_group: Vec<String>,
+    /// Also run every day for packages with a known vulnerability only, which get pull requests of their own
+    ///
+    /// That run is `mise upgrade --pr --pr-security`.
+    #[usage(long, requires = "upgrade_pr")]
+    daily_security: bool,
 }
 
 impl GithubAction {
@@ -105,7 +114,7 @@ impl GithubAction {
         }
     }
 
-    pub(super) async fn run(self) -> eyre::Result<()> {
+    pub(super) async fn run(self) -> jdx_err::Result<()> {
         let mut dashboard = false;
         let output = if self.upgrade_pr {
             let config = Config::get().await?;
@@ -165,7 +174,7 @@ impl GithubAction {
         );
     }
 
-    fn generate(&self) -> eyre::Result<String> {
+    fn generate(&self) -> jdx_err::Result<String> {
         let branch = Git::new(Git::get_root()?).current_branch()?;
         let name = self.name();
         let task = self.task.as_deref().unwrap_or("ci");
@@ -208,7 +217,7 @@ jobs:
         prefix: Option<&str>,
         has_groups: bool,
         dashboard: bool,
-    ) -> eyre::Result<String> {
+    ) -> jdx_err::Result<String> {
         let name = self.name();
         if has_groups && (self.deps || self.task.is_some()) {
             bail!(
@@ -223,6 +232,9 @@ jobs:
         };
         if prefix.is_none() && !self.daily_group.is_empty() {
             bail!("--daily-group runs groups, and --task asks for one pull request; drop one");
+        }
+        if prefix.is_none() && self.daily_security {
+            bail!("--daily-security runs groups, and --task asks for one pull request; drop one");
         }
         // Another token publishes, so the workflow's own only reads. mise keeps
         // the publishing one from the tools it runs, and the action gives them
@@ -293,8 +305,40 @@ jobs:
                 }
                 globs.extend(split);
             }
-            inputs.push(("daily_groups", quote(&globs.join(","))));
+            let globs = globs.join(",");
+            let input = match self.daily_security {
+                // The action would take only these groups on the run for advisories.
+                true => {
+                    if globs.contains("}}") || globs.contains("${{") {
+                        bail!(
+                            "--daily-group {globs:?}: a glob with `}}}}` or `${{{{` cannot go in the workflow with --daily-security"
+                        );
+                    }
+                    format!(
+                        "${{{{ github.event.schedule != {} && {} || '' }}}}",
+                        quote(SECURITY),
+                        quote(&globs)
+                    )
+                }
+                false => globs,
+            };
+            inputs.push(("daily_groups", quote(&input)));
             DAILY
+        };
+        let security = match self.daily_security {
+            true => {
+                inputs.push((
+                    "args",
+                    format!(
+                        "${{{{ github.event.schedule == {} && '--pr-security' || '' }}}}",
+                        quote(SECURITY)
+                    ),
+                ));
+                format!(
+                    "\n    # Only packages with a known vulnerability.\n    - cron: \"{SECURITY}\""
+                )
+            }
+            false => String::new(),
         };
         let with = match inputs.is_empty() {
             true => String::new(),
@@ -312,7 +356,7 @@ jobs:
 on:
   workflow_dispatch:
   schedule:
-    - cron: "{cron}"
+    - cron: "{cron}"{security}
   # Merging one upgrade pull request can leave others with conflicts, which a
   # push to the default branch redoes.
   push:

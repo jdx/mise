@@ -7,7 +7,7 @@
 //! that format, keeping every checkpoint and its number. The original
 //! repository is kept beside the converted one.
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use mise_util::file::display_path;
 use mise_util::git::ObjectMap;
 
@@ -25,7 +25,7 @@ impl Store {
     pub(crate) fn convert_object_format(&self, format: &str, url: &str) -> Result<()> {
         let repo = self
             .repo()
-            .ok_or_else(|| eyre::eyre!("converting the history requires git"))?;
+            .ok_or_else(|| jdx_err::err!("converting the history requires git"))?;
         let _lock = self.lock()?;
         // another process may have converted it while this one waited
         let current = repo.object_format()?;
@@ -174,7 +174,7 @@ pub(crate) fn finish_locked(store: &Store) -> Result<()> {
     };
     let repo = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("converting the history requires git"))?;
+        .ok_or_else(|| jdx_err::err!("converting the history requires git"))?;
     if repo.object_format()? == pending.format {
         let state_dir = store.state_dir();
         remap_state(store, &pending.map, &pending.checkpoints)

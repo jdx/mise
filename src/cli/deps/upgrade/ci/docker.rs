@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
-use eyre::{ContextCompat, Result, WrapErr, bail};
+use jdx_err::{ContextCompat, Result, WrapErr, bail};
 use jiff::Timestamp;
 use mise_oci::tags::{MANIFESTS, MAX_PAGES, Repository, Tags, next_page};
 use mise_util::yaml::Value;
@@ -1069,7 +1069,7 @@ fn names(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<BTreeSet<Strin
 
 /// Whether the registry answered that there is no such image, or none it
 /// shows without a login, such as one that is only built on this machine.
-pub(in super::super) fn unavailable(err: &eyre::Report) -> bool {
+pub(in super::super) fn unavailable(err: &jdx_err::Report) -> bool {
     err.chain()
         .filter_map(|err| err.downcast_ref::<reqwest::Error>()?.status())
         .any(|status| matches!(status.as_u16(), 401 | 403 | 404))

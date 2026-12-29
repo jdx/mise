@@ -10,9 +10,9 @@
 
 use confique::Config;
 use confique::env::parse::{list_by_colon, list_by_comma};
-use eyre::{Result, bail};
 use indexmap::{IndexMap, indexmap};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use serde::ser::Error;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeSet, HashSet};
@@ -559,6 +559,22 @@ where
         .filter(|p| !p.as_os_str().is_empty())
         .collect())
 }
+
+/// A feature gated by the experimental setting.
+#[derive(Debug)]
+pub struct ExperimentalDisabled(pub String);
+
+impl Display for ExperimentalDisabled {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is experimental. Enable it with `mise settings experimental=true`",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ExperimentalDisabled {}
 
 mod accessors;
 mod cache;

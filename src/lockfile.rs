@@ -31,9 +31,9 @@ use crate::platform::Platform;
 use crate::toolset::tool_request::LockfileScope;
 use crate::toolset::{ToolRequest, ToolSource, ToolVersion, ToolVersionOptions, Toolset};
 use crate::ui::style::display_path_escaped;
-use eyre::{Report, Result, WrapErr, bail, eyre};
 use indexmap::IndexSet;
 use itertools::Itertools;
+use jdx_err::{Report, Result, WrapErr, bail, err};
 use mise_util::yaml;
 use path_absolutize::Absolutize;
 use serde::{Deserialize, Serialize};
@@ -54,8 +54,6 @@ use xx::regex;
 
 /// Global caches for lockfile data - declared here so invalidation can access them
 static ALL_LOCKFILES_CACHE: Lazy<Mutex<HashMap<Vec<PathBuf>, Arc<Lockfile>>>> =
-    Lazy::new(Default::default);
-static SINGLE_LOCKFILE_CACHE: Lazy<Mutex<HashMap<Vec<PathBuf>, Arc<Lockfile>>>> =
     Lazy::new(Default::default);
 type LockfilesByPrecedence = HashMap<Vec<PathBuf>, Arc<Vec<Arc<Lockfile>>>>;
 /// The lockfiles [`read_all_lockfiles`] merges, highest precedence first,
@@ -100,6 +98,23 @@ pub(crate) struct LockfileDiscovery {
     /// [`get_locked_backend_for_version`]'s answers. Every [`BackendArg::full`]
     /// asks, so a `mise run` asks thousands of times about a few dozen tools.
     locked_backends: Mutex<LockedBackends>,
+    /// Parsed files are shared, but only this config knows which lockfiles it
+    /// trusts. A task's `mise_env` may load an owner the invocation didn't.
+    single_lockfiles: Mutex<SingleLockfiles>,
+}
+
+#[derive(Default)]
+struct SingleLockfiles {
+    generation: u64,
+    by_path: HashMap<SingleLockfileKey, Arc<Lockfile>>,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct SingleLockfileKey {
+    primary: PathBuf,
+    legacy: Option<PathBuf>,
+    // A stub can have its own trusted config outside the loaded hierarchy.
+    stub: Option<PathBuf>,
 }
 
 /// Locked backends by tool, as the lockfiles read at [`CACHE_GENERATION`]
@@ -176,7 +191,7 @@ fn advance_generation_after(clear: impl FnOnce()) {
     CACHE_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Parsed files first, then the views built from them. A view is built while
+/// Parsed files first, then the shared views built from them. A view is built while
 /// its cache's lock is held, so clearing it waits for a build in progress and
 /// drops what that build stored, and a view built after the parsed files are
 /// cleared reads the files again. The precedence view is stored while the
@@ -186,9 +201,6 @@ fn clear_lockfile_caches() {
         cache.clear();
     }
     if let Ok(mut cache) = LEGACY_LOCKFILE_PATHS_CACHE.lock() {
-        cache.clear();
-    }
-    if let Ok(mut cache) = SINGLE_LOCKFILE_CACHE.lock() {
         cache.clear();
     }
     if let Ok(mut cache) = ALL_LOCKFILES_CACHE.lock() {
@@ -2117,7 +2129,7 @@ async fn locked_download_checksum(
 ) -> Result<()> {
     // Before the request: finding a forge token can refresh it over the
     // network.
-    eyre::ensure!(!Settings::get().offline(), "offline mode is enabled");
+    jdx_err::ensure!(!Settings::get().offline(), "offline mode is enabled");
     let (url, headers) = crate::backend::github::locked_download_request(download).await?;
     let dir = crate::backend::lock_scratch::download_dir()?;
     let path = dir.path().join("artifact");
@@ -2128,7 +2140,7 @@ async fn locked_download_checksum(
         if let Some((algorithm, hash)) = checksum.as_deref().and_then(|c| c.split_once(':')) {
             crate::hash::ensure_checksum(&path, hash, None, algorithm)?;
         }
-        eyre::Ok(())
+        jdx_err::Ok(())
     };
     fetched
         .await
@@ -2559,7 +2571,7 @@ impl TryFrom<toml::Value> for PlatformInfo {
                 let checksum_source = match t.remove("checksum_source") {
                     Some(value) => Some(
                         ChecksumSource::deserialize(value)
-                            .map_err(|e| eyre!("unrecognized checksum_source in lockfile: {e}"))?,
+                            .map_err(|e| err!("unrecognized checksum_source in lockfile: {e}"))?,
                     ),
                     None => None,
                 };
@@ -2602,7 +2614,7 @@ impl TryFrom<toml::Value> for PlatformInfo {
                     Some(toml::Value::String(s)) => {
                         let mut prov: ProvenanceType = s
                             .parse()
-                            .map_err(|_| eyre!("unrecognized provenance type {s:?} in lockfile"))?;
+                            .map_err(|_| err!("unrecognized provenance type {s:?} in lockfile"))?;
                         // Attach legacy provenance_url to SLSA if present
                         if let ProvenanceType::Slsa { ref mut url } = prov {
                             *url = legacy_provenance_url;
@@ -2699,7 +2711,7 @@ impl TryFrom<toml::Value> for PlatformInfo {
                 let tree_source = match t.remove("tree_source") {
                     Some(value) => Some(
                         ChecksumSource::deserialize(value)
-                            .map_err(|e| eyre!("unrecognized tree_source in lockfile: {e}"))?,
+                            .map_err(|e| err!("unrecognized tree_source in lockfile: {e}"))?,
                     ),
                     None => None,
                 };
@@ -3125,7 +3137,7 @@ impl TryFrom<toml::Value> for CondaPackageInfo {
                         toml::Value::String(s) => Some(s),
                         _ => None,
                     })
-                    .ok_or_else(|| eyre::eyre!("missing url in conda package info"))?;
+                    .ok_or_else(|| jdx_err::err!("missing url in conda package info"))?;
                 let checksum = match t.remove("checksum") {
                     Some(toml::Value::String(s)) => Some(s),
                     _ => None,
@@ -4062,7 +4074,7 @@ impl Lockfile {
         // Write alongside the real target so the rename stays on the same filesystem.
         let parent = target
             .parent()
-            .ok_or_else(|| eyre!("lockfile path has no parent: {}", display_path(&target)))?;
+            .ok_or_else(|| err!("lockfile path has no parent: {}", display_path(&target)))?;
         let mut tmp = tempfile::NamedTempFile::with_prefix_in(".mise.lock.", parent)?;
         tmp.as_file_mut().write_all(content.as_bytes())?;
         apply_lockfile_permissions(&tmp, &target)?;
@@ -4704,7 +4716,7 @@ impl Lockfile {
                     })?;
                 entries.get_mut(index)
             })
-            .ok_or_else(|| eyre!("missing lockfile entry for {short}@{version}"))?;
+            .ok_or_else(|| err!("missing lockfile entry for {short}@{version}"))?;
         let mut lock = lock;
         if let Some(old) = &entry.aube {
             lock.keep_path_from(old);
@@ -4740,7 +4752,7 @@ impl Lockfile {
                     })?;
                 entries.get_mut(index)
             })
-            .ok_or_else(|| eyre!("missing lockfile entry for {short}@{version}"))?;
+            .ok_or_else(|| err!("missing lockfile entry for {short}@{version}"))?;
         let mut lock = lock;
         if let Some(old) = &entry.uv {
             lock.keep_path_from(old);
@@ -4783,7 +4795,7 @@ impl Lockfile {
     /// rendered into the value before it gets here.
     fn ensure_no_credential_queries(&self) -> Result<()> {
         let refuse = |what: &str, field: &str, param: &str| {
-            eyre!(
+            err!(
                 "{what}: mise.lock does not record {field}, because the query string of its \
                  URL carries `{param}`, which looks like a credential. Send the credential \
                  with the tool's `headers` option or a netrc entry instead of the URL."
@@ -5240,7 +5252,7 @@ fn tool_stub_reference(lockfile_path: &Path, stub: &Path) -> Result<String> {
         .ancestors()
         .find(|ancestor| stub.starts_with(ancestor))
         .ok_or_else(|| {
-            eyre!(
+            err!(
                 "tool stub {} is outside the directory of {}",
                 display_path(&stub),
                 display_path(lockfile_path)
@@ -5264,7 +5276,7 @@ fn resolve_off_share(path: &Path) -> Result<PathBuf> {
     let dir = path
         .ancestors()
         .find(|dir| !config_is_on_share(dir))
-        .ok_or_else(|| eyre!("{} is on a network share", display_path(&path)))?;
+        .ok_or_else(|| err!("{} is on a network share", display_path(&path)))?;
     Ok(fs::canonicalize(dir)?.join(path.strip_prefix(dir)?))
 }
 
@@ -6617,7 +6629,7 @@ pub(crate) async fn update_lockfiles(
     // Return all provenance errors after all lockfiles have been saved
     provenance_errors.extend(login_errors);
     if !provenance_errors.is_empty() {
-        return Err(eyre!("{}", provenance_errors.join("\n")));
+        return Err(err!("{}", provenance_errors.join("\n")));
     }
 
     Ok(has_deferred_provenance)
@@ -7620,7 +7632,7 @@ pub(crate) async fn auto_lock_new_versions(
     }
 
     if !all_provenance_errors.is_empty() {
-        return Err(eyre!("{}", all_provenance_errors.join("\n")));
+        return Err(err!("{}", all_provenance_errors.join("\n")));
     }
 
     Ok(())
@@ -8029,7 +8041,7 @@ pub async fn apply_lock_result(
                 &platform_key,
                 info.provenance.as_ref(),
             ) {
-                return Err(eyre!("{err}"));
+                return Err(err!("{err}"));
             }
             if let Some(err) = check_replaced_artifact_provenance(
                 lockfile.tools_for(&short).map(Vec::as_slice),
@@ -8040,7 +8052,7 @@ pub async fn apply_lock_result(
                 &platform_key,
                 &info,
             ) {
-                return Err(eyre!("{err}"));
+                return Err(err!("{err}"));
             }
             if info.is_empty() {
                 let tool_exists = lockfile.tools_for(&short).is_some_and(|tools| {
@@ -8443,6 +8455,7 @@ fn derive_lockfile_discovery(config: &Config) -> LockfileDiscovery {
         outdated_warning_checked: AtomicBool::new(false),
         outdated_warning_suppressed: AtomicBool::new(false),
         locked_backends: Default::default(),
+        single_lockfiles: Default::default(),
     }
 }
 
@@ -9075,9 +9088,14 @@ fn read_lockfile_for(config: &Config, path: &Path) -> Arc<Lockfile> {
         .as_deref()
         .and_then(|root| legacy_lockfile_path_for_config(path, root));
 
-    read_lockfile_at(lockfile_path, legacy_path, |path| {
-        lockfile_is_trusted(config, path)
-    })
+    let discovery = config.lockfile_discovery(|| derive_lockfile_discovery(config));
+    read_lockfile_at(
+        &discovery.single_lockfiles,
+        lockfile_path,
+        legacy_path,
+        None,
+        |path| lockfile_is_trusted(config, path),
+    )
 }
 
 /// Read the lockfile at `path` uncached, merged with the legacy monorepo
@@ -9182,19 +9200,24 @@ pub(crate) fn read_lockfile_with_task_view(
 /// paths, and lookups ask for the same lockfile once per tool. A legacy file's
 /// plugin pins need it to be trusted itself.
 fn read_lockfile_at(
+    cache: &Mutex<SingleLockfiles>,
     lockfile_path: PathBuf,
     legacy_path: Option<PathBuf>,
+    stub: Option<&Path>,
     trusted: impl Fn(&Path) -> bool,
 ) -> Arc<Lockfile> {
-    let cache_key: Vec<PathBuf> = std::iter::once(lockfile_path.clone())
-        .chain(legacy_path.iter().cloned())
-        .collect();
-
-    // Use unwrap_or_else to recover from poisoned mutex (thread panicked while holding lock)
-    let mut cache = SINGLE_LOCKFILE_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(cached) = cache.get(&cache_key) {
+    let cache_key = SingleLockfileKey {
+        primary: lockfile_path.clone(),
+        legacy: legacy_path.clone(),
+        stub: stub.map(Path::to_owned),
+    };
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let generation = CACHE_GENERATION.load(Ordering::SeqCst);
+    if cache.generation != generation {
+        cache.by_path.clear();
+        cache.generation = generation;
+    }
+    if let Some(cached) = cache.by_path.get(&cache_key) {
         return Arc::clone(cached);
     }
 
@@ -9219,7 +9242,7 @@ fn read_lockfile_at(
         Arc::make_mut(&mut lockfile).drop_what_needs_trust(&lockfile_path);
     }
 
-    cache.insert(cache_key, Arc::clone(&lockfile));
+    cache.by_path.insert(cache_key, Arc::clone(&lockfile));
     lockfile
 }
 
@@ -9268,16 +9291,29 @@ pub(crate) fn read_lockfile_for_tool_source(
 
     // A stub run from elsewhere reads the lockfile of a config that is not
     // loaded, so that config's trust decides.
+    let stub = match source {
+        ToolSource::ToolStub(stub) => Some(stub.as_path()),
+        _ => None,
+    };
     let trusted = |path: &Path| {
         lockfile_is_trusted(config, path)
             || !Settings::safe_mode()
-                && matches!(source, ToolSource::ToolStub(stub)
-                if tool_stub_config(stub)
-                    .is_some_and(|(config_path, _)| crate::config::config_file::is_path_trusted(&config_path)))
+                && stub
+                    .and_then(tool_stub_config)
+                    .is_some_and(|(config_path, _)| {
+                        crate::config::config_file::is_path_trusted(&config_path)
+                    })
     };
-    Ok(read_lockfile_at(lockfile_path, legacy_path, trusted)
-        .as_ref()
-        .clone())
+    let discovery = config.lockfile_discovery(|| derive_lockfile_discovery(config));
+    Ok(read_lockfile_at(
+        &discovery.single_lockfiles,
+        lockfile_path,
+        legacy_path,
+        stub,
+        trusted,
+    )
+    .as_ref()
+    .clone())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -10457,11 +10493,19 @@ fn handle_lockfile_read_error(err: Report, lockfile_path: &Path) -> Lockfile {
         return Lockfile::default();
     }
     // For other errors (parse errors, permission issues), warn the user
-    // as this could indicate data loss or corruption
-    warn!(
-        "failed to read lockfile {} (possible corruption): {err:?}",
-        display_path(lockfile_path)
-    );
+    // as this could indicate data loss or corruption. Several caches read the
+    // same file, and each of them ends up here.
+    static WARNED: Lazy<Mutex<HashSet<PathBuf>>> = Lazy::new(Default::default);
+    let first = WARNED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(lockfile_path.to_path_buf());
+    if first {
+        warn!(
+            "failed to read lockfile {} (possible corruption): {err:?}",
+            display_path(lockfile_path)
+        );
+    }
     Lockfile::default()
 }
 
@@ -10880,9 +10924,10 @@ commit = "0fcd81954543cce79e4777fda01ad3d32872efcf"
 "#;
             let text = format!("lockfile_version = {BOOTSTRAP_PLUGINS_LOCKFILE_VERSION}\n{pin}");
             std::fs::write(&legacy, text).unwrap();
-            let lockfile = read_lockfile_at(primary, Some(legacy), |path| {
-                legacy_trusted || path.ends_with("primary.lock")
-            });
+            let lockfile =
+                read_lockfile_at(&Mutex::default(), primary, Some(legacy), None, |path| {
+                    legacy_trusted || path.ends_with("primary.lock")
+                });
             let pinned = lockfile
                 .locked_plugin("pinned", "https://example.com/p.git#v1", None, None)
                 .is_some();

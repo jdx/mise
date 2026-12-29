@@ -1,19 +1,22 @@
 //! arbitre owns release selection and editing. Keep its work in a
 //! scratch repo until every workflow and the optional lockfile agree.
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail};
+use mise_util::yaml;
 use regex::Regex;
 use serde::Deserialize;
 use std::sync::{Arc, LazyLock};
 
-use super::super::DepsUpgrade;
 use super::super::planner::{Change, Plan, Planner, Takes, cutoff};
+use super::super::{DepsUpgrade, advisories};
 use super::{files, workflow};
 use crate::args::ToolArg;
+use crate::audit::Release;
 use crate::cli::upgrade_pr::{SavedFiles, links, sidecar_dirs};
 use crate::config::Config;
 use crate::toolset::env_cache::CachedEnv;
@@ -74,41 +77,120 @@ pub(super) fn is_config(path: &Path) -> bool {
             .is_some_and(|name| CONFIGS.contains(&name))
 }
 
+/// What mise reads of arbitre's config file.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TagConfig {
+    extends: Vec<PathBuf>,
+    update: Option<TagUpdate>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "kebab-case")]
+struct TagUpdate {
+    include_tags: Option<Globs>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Globs {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// The deepest chain of config files that arbitre follows.
+const MAX_EXTENDS: usize = 10;
+
+/// `update.include-tags` of the arbitre config file at `path`, or else of the files
+/// it extends, the last one first.
+fn include_tags(path: &Path, depth: usize) -> Result<Option<Vec<String>>> {
+    if depth > MAX_EXTENDS {
+        bail!("{} extends too many files", path.display());
+    }
+    let read = || format!("reading {}", path.display());
+    let text = std::fs::read_to_string(path).wrap_err_with(read)?;
+    let config: Option<TagConfig> = mise_util::yaml::from_str(&text).wrap_err_with(read)?;
+    let config = config.unwrap_or_default();
+    match config.update.and_then(|update| update.include_tags) {
+        Some(Globs::One(glob)) => return Ok(Some(vec![glob])),
+        Some(Globs::Many(globs)) => return Ok(Some(globs)),
+        None => {}
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    for extended in config.extends.iter().rev() {
+        if let Some(globs) = include_tags(&dir.join(extended), depth + 1)? {
+            return Ok(Some(globs));
+        }
+    }
+    Ok(None)
+}
+
+/// The config file arbitre reads when a project has none.
+fn global_config() -> Option<PathBuf> {
+    let dir = crate::env::XDG_CONFIG_HOME.as_path();
+    let mut paths = CONFIGS.iter().map(|name| {
+        let program = name.split('.').next().unwrap_or_default();
+        dir.join(program).join(name)
+    });
+    paths.find(|path| path.is_file())
+}
+
+/// Which of `tags` the arbitre config file at `path` lets an update take. A tag
+/// given on the command line would replace that choice.
+fn allowed_tags(path: Option<&Path>, tags: [String; 2]) -> Result<Vec<String>> {
+    let globs = path.map(|path| include_tags(path, 0)).transpose()?;
+    let globs = globs.flatten().unwrap_or_default();
+    if globs.is_empty() {
+        return Ok(tags.into());
+    }
+    let mut set = globset::GlobSetBuilder::new();
+    for glob in &globs {
+        set.add(globset::Glob::new(glob)?);
+    }
+    let set = set.build()?;
+    Ok(tags.into_iter().filter(|tag| set.is_match(tag)).collect())
+}
+
 #[derive(Deserialize)]
 struct Finding {
     kind: String,
     message: String,
 }
 
-fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
-    static USE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
+/// A line that uses an action, with what is before it, its name, its reference
+/// and the version in the comment.
+static USE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
         r##"^([ \t]*(?:- )?uses:[ \t]*['"]?)([\w./-]+)@([^\s'"#]+)['"]?[ \t]*(?:#[ \t]*(v?[0-9][\w.+-]*))?"##
     ).unwrap()
-    });
+});
+
+/// Whether what follows an action's `@` is a commit rather than a tag.
+fn is_commit(reference: &str) -> bool {
+    reference.len() == 40
+}
+
+/// The version of the action that `USE` found in a line: the one the comment next
+/// to a commit gives, or else the tag. Next to a tag, a comment can say anything.
+fn version<'a>(uses: &regex::Captures<'a>) -> Option<&'a str> {
+    let found = if is_commit(&uses[3]) { 4 } else { 3 };
+    Some(uses.get(found)?.as_str())
+}
+
+fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
     let (Some(before), Some(after)) = (USE.captures(old), USE.captures(new)) else {
         bail!("unexpected {tool} edit in {}", path.display());
     };
     if before[1] != after[1] || before[2] != after[2] {
         bail!("{tool} changed an action name in {}", path.display());
     }
-    let is_commit = |reference: &str| reference.len() == 40;
     let major = |m: &regex::Captures<'_>| {
-        let version = match (m.get(4), is_commit(&m[3])) {
-            (Some(comment), _) => comment.as_str(),
-            // A commit without a version says nothing about breaking changes.
-            (None, true) => return None,
-            (None, false) => &m[3],
-        };
-        let part = version.trim_start_matches('v').split('.').next()?;
+        // A commit without a version says nothing about breaking changes.
+        let part = version(m)?.trim_start_matches('v').split('.').next()?;
         part.parse::<u64>().ok()
     };
     // A commit reads as the version its comment gives.
-    let shown = |m: &regex::Captures<'_>| match (m.get(4), is_commit(&m[3])) {
-        (Some(comment), true) => comment.as_str().to_owned(),
-        (None, true) => m[3][..7].to_owned(),
-        (_, false) => m[3].to_owned(),
-    };
+    let shown = |m: &regex::Captures<'_>| version(m).unwrap_or_else(|| &m[3][..7]).to_owned();
     let breaking = major(&before)
         .zip(major(&after))
         .is_some_and(|(a, b)| a != b);
@@ -125,6 +207,59 @@ fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
         shown: Some((shown(&before), shown(&after))),
         release,
     })
+}
+
+/// The actions that workflows and composite actions at `root` use, each with its
+/// version.
+pub(in crate::cli) fn references(root: &Path) -> Result<BTreeSet<(String, String)>> {
+    let mut used = BTreeSet::new();
+    for path in files(root, false) {
+        let path = path?;
+        if workflow(&path) || is_action(&path) {
+            let text = std::fs::read_to_string(root.join(&path))?;
+            let found = references_in(&text);
+            used.extend(found.wrap_err_with(|| format!("could not read {}", path.display()))?);
+        }
+    }
+    Ok(used)
+}
+
+/// The actions that the jobs and steps of a workflow or composite action use, such
+/// as `- {uses: a/b@v1}`, each with its version. For a commit, that is in the comment
+/// next to it, which the YAML does not have. A script can have such a line too, so
+/// each one gets a mark in place of its commit, and the YAML tells which are uses.
+fn references_in(text: &str) -> Result<BTreeSet<(String, String)>> {
+    const MARK: &str = "mise-line-";
+    let mut versions = vec![];
+    let lines = text.lines().map(|line| {
+        // Nothing but a commit, as what follows can be YAML: `uses: a/b@v1}`.
+        let is_hash = |at: &str| is_commit(at) && at.bytes().all(|b| b.is_ascii_hexdigit());
+        let uses = USE.captures(line).filter(|uses| is_hash(&uses[3]));
+        let Some((at, version)) = uses.and_then(|uses| Some((uses.get(3)?, version(&uses)?)))
+        else {
+            return line.to_string();
+        };
+        versions.push(version);
+        let index = versions.len() - 1;
+        format!("{}{MARK}{index}{}", &line[..at.start()], &line[at.end()..])
+    });
+    let marked = lines.collect_vec().join("\n");
+    let file = yaml::from_str::<Option<yaml::Value>>(&marked)?.unwrap_or(yaml::Value::Null);
+    let jobs = file.get("jobs").and_then(|jobs| jobs.as_mapping());
+    let jobs = jobs.into_iter().flatten().map(|(_, job)| job).collect_vec();
+    let steps = jobs.iter().copied().chain(file.get("runs"));
+    let steps = steps.filter_map(|job| job.get("steps")?.as_sequence());
+    let users = jobs.iter().copied().chain(steps.flatten());
+    let used = users
+        .filter_map(|user| user.get("uses")?.as_str())
+        .filter(|action| !action.starts_with("./") && !action.starts_with("docker://"))
+        .filter_map(|action| action.split_once('@'));
+    let used = used.map(|(name, at)| {
+        let index = at.strip_prefix(MARK).and_then(|index| index.parse().ok());
+        let version = index.and_then(|index: usize| versions.get(index).copied());
+        (name.to_string(), version.unwrap_or(at).to_string())
+    });
+    Ok(used.collect())
 }
 
 /// Whether a workflow or composite action at `root` uses an action of another
@@ -267,6 +402,176 @@ fn install<'a>(config: &Config, tools: impl Iterator<Item = &'a str>) -> Result<
     Ok(())
 }
 
+/// Runs `update`, arbitre, which edits the workflows of its directory. It fails
+/// on an action whose releases arbitre could not verify.
+fn run(tool: &str, mut update: Command) -> Result<()> {
+    let output = update
+        .output()
+        .wrap_err_with(|| format!("running {tool} update"))?;
+    if !output.status.success() {
+        bail!("{tool} update failed with {}", output.status);
+    }
+    for finding in
+        serde_json::from_slice::<Option<Vec<Finding>>>(&output.stdout)?.unwrap_or_default()
+    {
+        if finding.kind == "update-unverified" {
+            bail!("{}", finding.message);
+        }
+    }
+    Ok(())
+}
+
+/// `current` with the lines of `updated` that `takes` accepts, given the change
+/// from `before` and the current line. All three have the same lines but for the
+/// versions of actions.
+fn merge(
+    tool: &str,
+    path: &Path,
+    [before, current, updated]: [&str; 3],
+    takes: impl Fn(&Change, &str) -> bool,
+) -> Result<String> {
+    if updated == current {
+        return Ok(updated.to_string());
+    }
+    let mut result = String::new();
+    let mut lines = updated.split_inclusive('\n');
+    for (old, current) in before
+        .split_inclusive('\n')
+        .zip(current.split_inclusive('\n'))
+    {
+        let Some(new) = lines.next() else {
+            bail!("{tool} removed workflow lines")
+        };
+        let is_taken = current != new && takes(&changed(tool, path, old, new)?, current);
+        result.push_str(if is_taken { new } else { current });
+    }
+    if lines.next().is_some() {
+        bail!("{tool} added workflow lines")
+    }
+    Ok(result)
+}
+
+/// The action a line uses, and its version. A commit without one is its own.
+fn reference(line: &str) -> Option<(&str, &str)> {
+    let uses = USE.captures(line)?;
+    let version = version(&uses).or(uses.get(3).map(|m| m.as_str()))?;
+    Some((uses.get(2)?.as_str(), version))
+}
+
+/// For each repository of actions, a version that `files` use, as the last of
+/// each has it, and the release that fixes an advisory for it. A failed lookup
+/// only means that the fixes wait.
+async fn action_fixes(files: &[(PathBuf, String, String)]) -> BTreeSet<(String, String, String)> {
+    let lines = files.iter().flat_map(|(_, _, after)| after.lines());
+    let used = lines.filter_map(reference);
+    let used = used.map(|(name, version)| (name.to_string(), version.to_string()));
+    let used: BTreeSet<_> = used.collect();
+    match advisories::ActionAdvisories::read().await {
+        Ok(Some(known)) => known.fixes(&used),
+        Ok(None) => BTreeSet::new(),
+        Err(err) => {
+            warn_once!(
+                "could not look up advisories for GitHub Actions, so releases that fix one wait for the release age too: {err:#}"
+            );
+            BTreeSet::new()
+        }
+    }
+}
+
+/// An action in use at a version with an advisory.
+#[derive(Debug)]
+pub(in super::super) struct Vulnerable {
+    pub name: String,
+    pub version: String,
+    /// The release that fixes it, if one does.
+    pub fix: Option<String>,
+}
+
+/// The actions in the workflows at `root` whose version has an advisory, and whether
+/// that is known of every one.
+pub(in super::super) async fn vulnerable(root: &Path) -> Result<(Vec<Vulnerable>, bool)> {
+    let mut used = BTreeSet::new();
+    let mut is_complete = true;
+    for path in files(root, true) {
+        let path = path?;
+        if !is_config(&path) && (workflow(&path) || is_action(&path)) {
+            let text = std::fs::read_to_string(root.join(&path))?;
+            match references_in(&text) {
+                Ok(references) => used.extend(references),
+                Err(err) => {
+                    warn!(
+                        "could not read {}, so advisories for the actions it uses are not looked up: {err:#}",
+                        path.display()
+                    );
+                    is_complete = false;
+                }
+            }
+        }
+    }
+    if used.is_empty() {
+        return Ok((vec![], is_complete));
+    }
+    let known = advisories::ActionAdvisories::read().await;
+    let known = known.wrap_err("looking up advisories for GitHub Actions")?;
+    let Some(known) = known else {
+        bail!("mise is offline, so it cannot look up advisories");
+    };
+    let fixes = known.fixes(&used);
+    let fix = |name: &str, version: &str| {
+        let repo = advisories::action_repo(name);
+        let mut fixes = fixes.iter().filter(|(r, v, _)| r == repo && v == version);
+        fixes.next().map(|(.., fix)| fix.clone())
+    };
+    is_complete &= !used
+        .iter()
+        .any(|(name, version)| known.is_unknown(name, version));
+    let used = used.into_iter();
+    let vulnerable = used.filter(|(name, version)| known.is_affected(name, version));
+    let vulnerable = vulnerable.map(|(name, version)| Vulnerable {
+        fix: fix(&name, &version),
+        name,
+        version,
+    });
+    Ok((vulnerable.collect(), is_complete))
+}
+
+/// The versions of `name`, whose case GitHub ignores, that `text`, a workflow, uses.
+/// None when it cannot be read.
+pub(in super::super) fn versions_in(name: &str, text: &str) -> Option<BTreeSet<String>> {
+    let references = references_in(text).ok()?.into_iter();
+    let versions = references.filter(|(used, _)| used.eq_ignore_ascii_case(name));
+    Some(versions.map(|(_, version)| version).collect())
+}
+
+/// Whether `text`, a workflow, uses `name` only at versions that fix what is in
+/// `vulnerable`, or that have no advisory, as `is_affected` tells. Not when it does
+/// not use it: another workflow may have it now.
+pub(in super::super) fn is_fixed_in(
+    name: &str,
+    vulnerable: &[Vulnerable],
+    is_affected: impl Fn(&str) -> bool,
+    text: &str,
+) -> bool {
+    let release = |version: &str| Release::parse(advisories::ACTIONS, version);
+    let known = || {
+        vulnerable
+            .iter()
+            .filter(|v| v.name.eq_ignore_ascii_case(name))
+    };
+    let is_fix = |version: &str| {
+        let mut fixes = known().filter_map(|v| release(v.fix.as_ref()?));
+        release(version).is_some_and(|version| fixes.any(|fix| fix == version))
+    };
+    let is_bad = |version: &str| {
+        // Nothing says what a commit without a version has.
+        release(version).is_none()
+            || known().any(|v| v.version == version)
+            || (is_affected(version) && !is_fix(version))
+    };
+    versions_in(name, text)
+        .is_some_and(|versions| !versions.is_empty() && !versions.iter().any(|v| is_bad(v)))
+}
+
 async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let lock = root.join(LOCK);
     if lock.is_symlink() || (lock.try_exists()? && dunce::canonicalize(&lock)? != lock) {
@@ -351,25 +656,30 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     } else {
         "arbitre"
     };
-    let mut update = command(tool);
-    update.args(["update", "--apply", "--format=json"]);
-    // Without it, a reference that names a tag gets the new tag, and one that
-    // names a commit still gets a commit. The project's policy can ask for it.
-    if !opts.keep_tags {
-        update.arg("--freeze");
-    }
     let policy = configs.iter().min_by_key(|(path, _)| {
         CONFIGS
             .iter()
             .position(|name| path.file_name().is_some_and(|f| f == *name))
     });
-    if let Some((path, _)) = policy {
-        let mut arg = std::ffi::OsString::from("--config-file=");
-        arg.push(root.join(path));
-        update.arg(arg);
-    }
+    let arbitre = || {
+        let mut update = command(tool);
+        update.args(["update", "--apply", "--format=json"]);
+        // Without it, a reference that names a tag gets the new tag, and one that
+        // names a commit still gets a commit. The project's policy can ask for it.
+        if !opts.keep_tags {
+            update.arg("--freeze");
+        }
+        if let Some((path, _)) = policy {
+            let mut arg = std::ffi::OsString::from("--config-file=");
+            arg.push(root.join(path));
+            update.arg(arg);
+        }
+        update
+    };
+    let mut update = arbitre();
     let now = crate::duration::process_now();
-    if let Some(deadline) = cutoff(opts)? {
+    let deadline = cutoff(opts)?;
+    if let Some(deadline) = deadline {
         let day = 86_400_000_000_000_i128;
         let age = (now.as_nanosecond() - deadline.as_nanosecond()).max(0);
         update.arg(format!("--min-age={}", (age + day - 1) / day));
@@ -388,55 +698,95 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             regex::escape(name)
         ));
     }
-    let output = update
-        .output()
-        .wrap_err_with(|| format!("running {tool} update"))?;
-    if !output.status.success() {
-        bail!("{tool} update failed with {}", output.status);
+    // An update for advisories takes only what the runs below find.
+    if !opts.security {
+        run(tool, update)?;
     }
-    for finding in
-        serde_json::from_slice::<Option<Vec<Finding>>>(&output.stdout)?.unwrap_or_default()
-    {
-        if finding.kind == "update-unverified" {
-            bail!("{}", finding.message);
+    let takes = |change: &Change| {
+        (opts.package.is_empty() || opts.package.contains(&change.name))
+            && !opts.exclude_package.contains(&change.name)
+            && (opts.bump || !change.breaking)
+    };
+    let mut files = Vec::new();
+    for (path, before) in inputs {
+        let copy = work.join(&path);
+        let updated = std::fs::read_to_string(&copy)?;
+        let after = merge(tool, &path, [&before, &before, &updated], |change, _| {
+            takes(change)
+        })?;
+        std::fs::write(copy, &after)?;
+        files.push((path, before, after));
+    }
+    // A release that fixes an advisory does not wait, so each gets a run of its
+    // own that takes that release at any age, and no other.
+    if deadline.is_some() || opts.security {
+        let config = policy
+            .map(|(path, _)| root.join(path))
+            .or_else(global_config);
+        for (repo, vulnerable, fix) in action_fixes(&files).await {
+            let tags = [format!("v{fix}"), fix.clone()];
+            let tags = match allowed_tags(config.as_deref(), tags) {
+                Ok(tags) if tags.is_empty() => {
+                    warn!(
+                        "{repo} {fix} fixes an advisory, but `include-tags` in the {tool} config leaves it out"
+                    );
+                    continue;
+                }
+                Ok(tags) => tags,
+                Err(err) => {
+                    warn!(
+                        "{repo} {fix} fixes an advisory, but waits for the release age, as mise cannot tell whether the {tool} config allows it: {err:#}"
+                    );
+                    continue;
+                }
+            };
+            let mut update = arbitre();
+            let name = regex::escape(&repo);
+            update.args([
+                "--min-age=0".into(),
+                format!("--include-action=^{name}(/.*)?$"),
+                format!("--action-rule=^{name}[/@]=cooldown:0"),
+                match tags.as_slice() {
+                    [tag] => format!("--include-tag={tag}"),
+                    tags => format!("--include-tag={{{}}}", tags.join(",")),
+                },
+            ]);
+            if let Err(err) = run(tool, update) {
+                warn!(
+                    "{repo} {fix} fixes an advisory, but {tool} could not take it before the release age: {err:#}"
+                );
+                // It can have written a release that it then refused.
+                for (path, _, after) in &files {
+                    std::fs::write(work.join(path), after)?;
+                }
+                continue;
+            }
+            for (path, before, after) in &mut files {
+                let copy = work.join(&*path);
+                let updated = std::fs::read_to_string(&copy)?;
+                *after = merge(tool, path, [before, after, &updated], |change, current| {
+                    takes(change)
+                        && advisories::action_repo(&change.name) == repo
+                        && reference(current).is_some_and(|(_, version)| version == vulnerable)
+                        && Release::parse("GitHub Actions", change.shown_to())
+                            == Release::parse("GitHub Actions", &fix)
+                })?;
+                std::fs::write(copy, &*after)?;
+            }
         }
     }
     let mut plan = Plan::default();
     // The policy chose these pins: stop if it changes before they are written.
-    for (path, text) in configs {
-        plan.edit(root, &path, text.clone(), text);
+    for (path, text) in &configs {
+        plan.edit(root, path, text.clone(), text.clone());
     }
-    for (path, before) in inputs {
-        let copy = work.join(&path);
-        let updated = std::fs::read_to_string(&copy)?;
-        if updated == before {
-            plan.edit(root, &path, before, updated);
-            continue;
-        }
-        let mut result = String::new();
-        let mut lines = updated.split_inclusive('\n');
-        for old in before.split_inclusive('\n') {
-            let Some(new) = lines.next() else {
-                bail!("{tool} removed workflow lines")
-            };
+    for (path, before, after) in files {
+        for (old, new) in before.lines().zip(after.lines()) {
             if old != new {
-                let change = changed(tool, &path, old, new)?;
-                if (opts.package.is_empty() || opts.package.contains(&change.name))
-                    && !opts.exclude_package.contains(&change.name)
-                    && (opts.bump || !change.breaking)
-                {
-                    plan.changes.push(change);
-                    result.push_str(new);
-                    continue;
-                }
+                plan.changes.push(changed(tool, &path, old, new)?);
             }
-            result.push_str(old);
         }
-        if lines.next().is_some() {
-            bail!("{tool} added workflow lines")
-        }
-        std::fs::write(copy, &result)?;
-        plan.edit(root, &path, before, result);
+        plan.edit(root, &path, before, after);
     }
     if !opts.dry_run && !plan.changes.is_empty() && root.join(LOCK).try_exists()? {
         let original = std::fs::read_to_string(root.join(LOCK))?;
@@ -490,6 +840,104 @@ mod tests {
     }
 
     #[test]
+    fn every_way_to_write_a_use_is_found() {
+        let commit = "a".repeat(40);
+        let text = format!(
+            "jobs:
+  a:
+    uses: acme/flows/.github/workflows/a.yml@v1
+  b:
+    steps:
+      - {{uses: acme/scan/analyze@v3.27.0}}
+      - {{name: x, uses: \"acme/scan/init@{commit}\"}}
+      - uses:
+          acme/files@v45
+      # - uses: acme/old@v1
+      - uses: ./local
+        with:
+          uses: acme/input@v1
+        env: {{uses: acme/env@v1}}
+      - uses: docker://alpine@sha256
+      - run: 'echo uses: acme/text@v1'
+      - run: |
+          cat <<EOF
+
+          uses: acme/scan/init@{commit} # v3.28.3
+          EOF
+        name: y
+      - run: &script !!str |
+          uses: acme/scan/init@{commit} # v3.28.3
+      - uses: acme/last@v2
+"
+        );
+        let used = references_in(&text).unwrap();
+        let used = used
+            .iter()
+            .map(|(name, version)| format!("{name}@{version}"));
+        // Nothing gives the version of the commit in braces.
+        let unknown = format!("acme/scan/init@{commit}");
+        let expected = [
+            "acme/files@v45",
+            "acme/flows/.github/workflows/a.yml@v1",
+            "acme/last@v2",
+            "acme/scan/analyze@v3.27.0",
+            &unknown,
+        ];
+        assert_eq!(used.collect_vec(), expected);
+        // A comment gives the version of the commit next to it, and of no other.
+        let commented = format!("runs:\n steps:\n  - uses: acme/scan@{commit} # v3.28.3\n");
+        let used = references_in(&commented).unwrap();
+        assert_eq!(used, [("acme/scan".into(), "v3.28.3".into())].into());
+        let both = references_in(&format!("{commented}  - {{uses: acme/scan@{commit}}}\n"));
+        assert_eq!(both.unwrap().len(), 2);
+        let disabled = references_in(&format!("{commented}  # - uses: acme/scan@{commit} # v1\n"));
+        assert_eq!(disabled.unwrap(), used);
+        for at in ["v1.2.3", &commit] {
+            let split = format!("runs:\n steps:\n  - {{name: x,\n    uses: acme/scan@{at}}}\n");
+            let used = references_in(&split).unwrap();
+            assert_eq!(used, [("acme/scan".into(), at.to_string())].into());
+        }
+        // A script's line is no such comment, however the script and the use are written.
+        let uses = [
+            format!("{{uses: acme/scan@{commit}}}"),
+            format!("uses: \"acme/scan\\x40{commit}\""),
+            format!("uses: \"acme/scan@\\\n      {commit}\""),
+        ];
+        let blocks = [
+            "|",
+            ">-",
+            "&script |",
+            "\n      |",
+            "\n      !!str\n      |2-",
+        ];
+        for (uses, block) in uses.iter().cartesian_product(blocks) {
+            let script = format!("  - run: {block}\n        uses: acme/scan@{commit} # v3.28.3\n");
+            let text = format!("runs:\n steps:\n  - {uses}\n{script}");
+            let used = references_in(&text).unwrap();
+            assert_eq!(
+                used,
+                [("acme/scan".into(), commit.clone())].into(),
+                "{text}"
+            );
+        }
+        assert!(references_in("").unwrap().is_empty());
+        assert!(references_in("a: [").is_err());
+    }
+
+    #[test]
+    fn a_comment_next_to_a_tag_does_not_hide_a_new_major_version() {
+        let breaking = |old: &str| {
+            let new = "      - uses: a/b@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb # v2.0.0\n";
+            changed("arbitre", Path::new("ci.yml"), old, new)
+                .unwrap()
+                .breaking
+        };
+        assert!(breaking("      - uses: a/b@v1 # 2 jobs need it\n"));
+        assert!(breaking("      - uses: a/b@v1 # v2.0.0\n"));
+        assert!(!breaking("      - uses: a/b@v2 # 1 job needs it\n"));
+    }
+
+    #[test]
     fn changed_names_the_tool_in_errors() {
         let path = Path::new(".github/workflows/ci.yaml");
         let Err(err) = changed(
@@ -525,5 +973,90 @@ mod tests {
         .unwrap();
         assert!(!change.breaking);
         assert_eq!(change.shown, Some(("aaaaaaa".into(), "v2.0.0".into())));
+    }
+
+    #[test]
+    fn a_comment_gives_the_version_of_a_commit_only() {
+        let commit = "a".repeat(40);
+        let line = format!("      - uses: a/b@{commit} # v1.0.0\n");
+        assert_eq!(reference(&line), Some(("a/b", "v1.0.0")));
+        let line = "      - uses: a/b@v1.0.0 # 2026 upgrade\n";
+        assert_eq!(reference(line), Some(("a/b", "v1.0.0")));
+    }
+
+    #[test]
+    fn a_fix_has_to_be_a_tag_the_project_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        };
+        let allowed = |name: &str| {
+            let tags = ["v1.1.0".to_string(), "1.1.0".to_string()];
+            allowed_tags(Some(&dir.path().join(name)), tags).ok()
+        };
+        let both = Some(vec!["v1.1.0".to_string(), "1.1.0".to_string()]);
+        let one = Some(vec!["v1.1.0".to_string()]);
+        write("none.yaml", "rules: {}\n");
+        write("empty.yaml", "");
+        assert_eq!(allowed("none.yaml"), both);
+        assert_eq!(allowed("empty.yaml"), both);
+        write("line.yaml", "update:\n  include-tags: v1.0.*\n");
+        assert_eq!(allowed("line.yaml"), Some(vec![]));
+        write("list.yaml", "update:\n  include-tags: ['v{1,2}.*']\n");
+        assert_eq!(allowed("list.yaml"), one);
+        // The last file it extends wins, and the file itself over all of them.
+        write(
+            "extends.yaml",
+            "extends: [list.yaml, line.yaml, none.yaml]\n",
+        );
+        assert_eq!(allowed("extends.yaml"), Some(vec![]));
+        write(
+            "own.yaml",
+            "extends: [line.yaml]\nupdate:\n  include-tags: v1.*\n",
+        );
+        assert_eq!(allowed("own.yaml"), one);
+        // Nothing says what one that cannot be read allows.
+        write("broken.yaml", "extends: [missing.yaml]\n");
+        assert_eq!(allowed("broken.yaml"), None);
+        write("loop.yaml", "extends: [loop.yaml]\n");
+        assert_eq!(allowed("loop.yaml"), None);
+    }
+
+    #[test]
+    fn a_workflow_is_fixed_without_the_versions_that_have_an_advisory() {
+        let vulnerable = [Vulnerable {
+            name: "a/b".into(),
+            version: "v1.0.0".into(),
+            fix: Some("v1.0.1".into()),
+        }];
+        // An advisory came for v1.0.2 since, and v1.0.1 keeps an old one.
+        let is_affected = |version: &str| matches!(version, "v1.0.0" | "v1.0.1" | "v1.0.2");
+        let is_fixed = |steps: &str| {
+            let text = format!("jobs:\n  test:\n    steps:\n{steps}");
+            is_fixed_in("a/b", &vulnerable, is_affected, &text)
+        };
+        assert!(!is_fixed("      - uses: a/b@v1.0.2\n"));
+        assert!(is_fixed("      - uses: a/b@v1.0.3\n"));
+        assert!(!is_fixed(
+            "      - uses: a/b@v1.0.1\n      - uses: a/b@v1.0.0\n"
+        ));
+        assert!(is_fixed(
+            "      - uses: a/b@v1.0.1\n      - uses: a/c@v1.0.0\n"
+        ));
+        // It may have moved to another workflow.
+        assert!(!is_fixed("      - uses: a/c@v1.0.0\n"));
+        // GitHub ignores the case of a name.
+        assert!(!is_fixed("      - uses: A/B@v1.0.0\n"));
+        assert!(is_fixed("      - uses: A/B@v1.0.1\n"));
+        // A commit is known by the version in its comment.
+        let pinned = |version| format!("      - uses: a/b@{} # {version}\n", "a".repeat(40));
+        assert!(!is_fixed(&pinned("v1.0.0")));
+        assert!(is_fixed(&pinned("v1.0.1")));
+        // But not without one, and a use in braces counts like any other.
+        assert!(!is_fixed(&pinned("")));
+        let fixed = "      - uses: a/b@v1.0.1\n";
+        assert!(!is_fixed(&format!("{fixed}      - {{uses: a/b@v1.0.0}}\n")));
+        assert!(is_fixed(&format!("{fixed}      - {{uses: a/b@v1.0.3}}\n")));
+        assert!(!is_fixed("      - uses: [\n"));
     }
 }

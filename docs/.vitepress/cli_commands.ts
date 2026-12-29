@@ -70,7 +70,13 @@ export const commands: { [key: string]: Command } = {
       "__read-authorized-keys": {
         hide: true,
       },
+      "__run-hook": {
+        hide: true,
+      },
       "__service-exec": {
+        hide: true,
+      },
+      "__ssh-hardware-key": {
         hide: true,
       },
       accounts: {
@@ -452,6 +458,9 @@ export const commands: { [key: string]: Command } = {
       ssh: {
         hide: false,
         subcommands: {
+          agent: {
+            hide: false,
+          },
           apply: {
             hide: false,
           },

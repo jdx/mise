@@ -9,7 +9,7 @@ use crate::config::env_directive::EnvValue;
 use crate::file;
 use crate::hash;
 use crate::toolset::{CoreToolOptions, ToolRequest, ToolSource, ToolVersionOptions};
-use color_eyre::eyre::{Result, eyre};
+use jdx_err::{Result, err};
 use serde::{Deserialize, Deserializer};
 use toml::Value;
 
@@ -140,7 +140,7 @@ impl ToolStubFile {
         let stub_name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| eyre!("Invalid stub file name"))?
+            .ok_or_else(|| err!("Invalid stub file name"))?
             .to_string();
 
         // Check if this is a bootstrap script with embedded TOML

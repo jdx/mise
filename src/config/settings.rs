@@ -4,8 +4,8 @@ use crate::file::FindUp;
 use crate::platform::Platform;
 use crate::{dirs, env, file};
 use confique::{Config, Layer};
-use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use mise_util::network;
 use path_absolutize::Absolutize;
 use serde::{Deserialize, Serialize};
@@ -355,7 +355,7 @@ fn parse_settings_file_once(path: &Path) -> Result<SettingsPartial> {
     let cached = LOAD_PARSE_CACHE
         .with_borrow(|cache| cache.as_ref().and_then(|cache| cache.get(path).cloned()));
     if let Some(cached) = cached {
-        return cached.map_err(|err| eyre::eyre!(err));
+        return cached.map_err(|err| jdx_err::err!(err));
     }
     #[cfg(test)]
     PARSE_COUNTS.with_borrow_mut(|counts| *counts.entry(path.to_path_buf()).or_default() += 1);
@@ -1066,7 +1066,7 @@ fn settings_path_resolver<'a>(
                 return Ok(());
             }
             crate::tera::render_config_str(&mut tera, value, &context, path).map_err(|err| {
-                eyre!(
+                err!(
                     "failed to render {label} in {}: {err}",
                     file::display_path(path)
                 )
@@ -1279,20 +1279,20 @@ pub trait SettingsExt: Sized {
     /// [`Self::env_files`] as found from `dir`.
     fn env_files_from(&self, dir: &Path) -> Vec<PathBuf>;
 
-    fn as_dict(&self) -> eyre::Result<toml::Table>;
+    fn as_dict(&self) -> jdx_err::Result<toml::Table>;
 
     fn cache_prune_age_duration(&self) -> Option<Duration>;
 
     /// How long a tracked config or tool stub may go unused before mise
     /// forgets it, or `None` to keep it until the file is deleted.
-    fn prune_forget_unused_after_duration(&self) -> eyre::Result<Option<Duration>>;
+    fn prune_forget_unused_after_duration(&self) -> jdx_err::Result<Option<Duration>>;
 
-    fn upgrade_prune_after_duration(&self) -> eyre::Result<Duration>;
+    fn upgrade_prune_after_duration(&self) -> jdx_err::Result<Duration>;
 
-    fn tool_update_check_duration(&self) -> eyre::Result<Duration>;
+    fn tool_update_check_duration(&self) -> jdx_err::Result<Duration>;
 
     #[cfg(feature = "self_update")]
-    fn self_update_check_duration(&self) -> eyre::Result<Duration>;
+    fn self_update_check_duration(&self) -> jdx_err::Result<Duration>;
 
     fn fetch_remote_versions_timeout(&self) -> Duration;
 
@@ -1725,7 +1725,7 @@ impl SettingsExt for Settings {
         files.into_iter().rev().collect()
     }
 
-    fn as_dict(&self) -> eyre::Result<toml::Table> {
+    fn as_dict(&self) -> jdx_err::Result<toml::Table> {
         let s = toml::to_string(self)?;
         let mut table: toml::Table = toml::from_str(&s)?;
         table.insert(
@@ -1744,21 +1744,21 @@ impl SettingsExt for Settings {
         if age.is_zero() { None } else { Some(age) }
     }
 
-    fn prune_forget_unused_after_duration(&self) -> eyre::Result<Option<Duration>> {
+    fn prune_forget_unused_after_duration(&self) -> jdx_err::Result<Option<Duration>> {
         let age = duration::parse_duration(&self.prune.forget_unused_after)?;
         Ok((!age.is_zero()).then_some(age))
     }
 
-    fn upgrade_prune_after_duration(&self) -> eyre::Result<Duration> {
+    fn upgrade_prune_after_duration(&self) -> jdx_err::Result<Duration> {
         duration::parse_duration(&self.upgrade.prune_after)
     }
 
-    fn tool_update_check_duration(&self) -> eyre::Result<Duration> {
+    fn tool_update_check_duration(&self) -> jdx_err::Result<Duration> {
         duration::parse_duration(&self.tool_update.check_duration)
     }
 
     #[cfg(feature = "self_update")]
-    fn self_update_check_duration(&self) -> eyre::Result<Duration> {
+    fn self_update_check_duration(&self) -> jdx_err::Result<Duration> {
         let interval = self.self_update.auto.interval();
         duration::parse_duration(interval.unwrap_or(&self.self_update.check_duration))
     }
@@ -2144,7 +2144,7 @@ impl SettingsInternal for Settings {
             if let (Some(a), Some(b)) = (preferred.as_ref(), legacy.as_ref())
                 && a != b
             {
-                eyre::bail!("conflicting pypi.{name} and pipx.{name} settings");
+                jdx_err::bail!("conflicting pypi.{name} and pipx.{name} settings");
             }
             if preferred.is_none() {
                 *preferred = legacy.take();

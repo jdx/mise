@@ -2,7 +2,7 @@
 
 use std::process::ExitStatus;
 
-use eyre::Report;
+use jdx_err::Report;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -13,8 +13,8 @@ pub enum ProcessError {
     TaskInterrupted,
 }
 
-/// A command the stopping run kept from starting while it was still waiting for
-/// its busy executable. Carried inside the spawn's [`std::io::Error`].
+/// A command the stopping run kept from starting, while it was being prepared or
+/// was waiting for its busy executable. Carried inside a [`std::io::Error`].
 #[derive(Debug, Error)]
 #[error("not started: the run is stopping")]
 pub struct StoppedBeforeStart;

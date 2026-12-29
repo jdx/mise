@@ -18,7 +18,7 @@ console = "0.16"
 demand = "2"
 diffy = "0.5"
 dunce = "1"
-eyre = "0.6"
+jdx-err = "0.1"
 file-id = "0.2"
 fslock = "0.2"
 futures-util = "0.3"
@@ -120,10 +120,10 @@ windows-sys = { version = "0.101", features = [
 
 [build-dependencies]
 cc = "1"
-eyre = "0.6"
-
+jdx-err = "0.1"
 [dev-dependencies]
 minisign-verify = "0.3"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 schemars = "1"
 uuid = { version = "1", features = ["v4"] }
 

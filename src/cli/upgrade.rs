@@ -8,7 +8,7 @@ use crate::backend::ABackend;
 use crate::backend::pipx::PIPXBackend;
 use crate::config::config_file::ToolDeclaration;
 use crate::config::{Config, Settings, SettingsExt, config_file};
-use crate::errors::split_install_result;
+use crate::errors::{Error, split_install_result};
 use crate::file::display_path;
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::install_before::{
@@ -16,9 +16,13 @@ use crate::install_before::{
     resolve_cli_minimum_release_age,
 };
 use crate::install_context::install_dependency_declarations;
+use crate::lockfile::generate::LockfilesPreserved;
+use crate::lockfile::{self, LockResolutionStatus, LockfileTool};
+use crate::platform::Platform;
 use crate::semver::split_version_prefix;
 use crate::skills::{DeclaredUpgrade, SkillsScope};
 use crate::tool_uninstall_hooks;
+use crate::toolset::install_state::state_short;
 use crate::toolset::is_outdated_version;
 use crate::toolset::outdated_info::{
     ConfigBump, apply_config_bumps, compute_config_bumps, is_declared_as_loaded, lock_for_bump,
@@ -37,13 +41,14 @@ use crate::ui::progress_report::{ProgressIcon, SingleReport};
 use crate::{config, env, exit, runtime_symlinks, ui};
 use console::Term;
 use demand::DemandOption;
-use eyre::{Context, Result, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Context, Result, err};
 use jiff::Timestamp;
 
 use super::configured_args::ConfiguredArgs;
 use super::deps::upgrade as deps_upgrade;
+use super::lock::{LostPlatform, LostPlatforms};
 
 const MAX_OUT_OF_RANGE_UPDATES: usize = 5;
 
@@ -381,6 +386,20 @@ pub(crate) struct Upgrade {
     /// push to the default branch.
     #[usage(long, requires = "pr", conflicts = ["pr_rebase"])]
     pr_conflicts: bool,
+
+    /// With --pr, only update packages that have a known vulnerability
+    ///
+    /// Each group opens a pull request with the packages that an advisory on
+    /// OSV.dev affects and a release fixes, on a branch of its own that ends in
+    /// `--security`, or in `--security--<provider>/<package>` for a breaking
+    /// update that the group separates. The group's regular pull requests stay as they are, and an
+    /// update one of them has already is left out. The group's settings apply,
+    /// and a fix that one of them holds back is reported. Only cargo, npm, uv,
+    /// bundler, go and github-actions packages are looked up; for tools, see
+    /// `--vulnerable`. The workflow `mise generate github-action --upgrade-pr
+    /// --daily-security` writes runs this every day.
+    #[usage(long, requires = "pr", conflicts = ["pr_rebase", "pr_conflicts"])]
+    pr_security: bool,
 
     /// Branch the pull request targets [default: the current branch]
     #[usage(long, requires = "pr", value_name = "BRANCH")]
@@ -744,12 +763,12 @@ impl Upgrade {
 
     fn check_group_flags(&self) -> Result<()> {
         if let Some(flag) = self.group_flag() {
-            eyre::bail!(
+            jdx_err::bail!(
                 "{flag} cannot be combined with --pr while mise.toml has [upgrade_prs]: each group sets what it upgrades, its bump, release age, branch and verify task"
             );
         }
         if self.json && !self.dry_run {
-            eyre::bail!("--json requires --dry-run");
+            jdx_err::bail!("--json requires --dry-run");
         }
         Ok(())
     }
@@ -758,7 +777,7 @@ impl Upgrade {
         // A preview would untick the box without redoing anything. The flag
         // conflict misses `mise --dry-run upgrade` and `--dry-run-code`.
         if self.pr_rebase.is_some() && self.is_dry_run() {
-            eyre::bail!("--pr-rebase cannot be combined with a dry run");
+            jdx_err::bail!("--pr-rebase cannot be combined with a dry run");
         }
         if self.pr {
             super::upgrade_pr::check_job_token()?;
@@ -792,6 +811,7 @@ impl Upgrade {
                     rebase: self.pr_rebase.take(),
                     rebase_report: self.pr_rebase_report.take(),
                     conflicts: self.pr_conflicts,
+                    security: self.pr_security,
                     base: self.pr_base.take(),
                     dry_run: self.dry_run,
                     json: self.json,
@@ -831,15 +851,19 @@ impl Upgrade {
             self.check_group_flags()?;
             return Ok(declared);
         }
-        if !self.group.is_empty() || self.json {
-            let flag = if self.json { "--json" } else { "--group" };
-            eyre::bail!(
+        if !self.group.is_empty() || self.json || self.pr_security {
+            let flag = match self.json {
+                true => "--json",
+                false if self.pr_security => "--pr-security",
+                false => "--group",
+            };
+            jdx_err::bail!(
                 "{flag} works on groups, and {} asks for one pull request instead",
                 self.group_flag().unwrap_or("this run")
             );
         }
         if self.dry_run {
-            eyre::bail!(
+            jdx_err::bail!(
                 "--pr cannot be combined with --dry-run and {}, which asks for one pull request instead of groups",
                 self.group_flag().unwrap_or("other flags")
             );
@@ -860,7 +884,7 @@ impl Upgrade {
                 .as_deref()
                 .unwrap_or(super::upgrade_pr::DEFAULT_BRANCH);
             if request.branch != branch {
-                eyre::bail!(
+                jdx_err::bail!(
                     "{} is on {}, not {branch}, the branch this run updates; pass --pr-branch {} to rebase it",
                     request.label(),
                     request.branch,
@@ -907,6 +931,8 @@ impl Upgrade {
                 tools: true,
                 upgrades,
                 retire: false,
+                resolved: false,
+                label: None,
                 carries: vec![],
                 updates: vec![],
                 unplanned: false,
@@ -918,7 +944,7 @@ impl Upgrade {
                 automerge: false,
                 release_notes: self.release_notes,
             };
-            return super::upgrade_pr::run(opts, Box::pin(self.run_tools()))
+            return super::upgrade_pr::run(&opts, Box::pin(self.run_tools()))
                 .await
                 .map(drop);
         }
@@ -950,7 +976,7 @@ impl Upgrade {
             self.bump = true;
         }
         if self.monorepo {
-            eyre::bail!("--monorepo is not supported by mise upgrade yet");
+            jdx_err::bail!("--monorepo is not supported by mise upgrade yet");
         }
         if self.global && super::tool_update::needs_global_scope() {
             // Its own update would wait for the lock that update holds.
@@ -1562,16 +1588,16 @@ impl Upgrade {
         }
         checked.warn_unchecked();
         if self.fail_unchecked && !checked.unchecked.is_empty() {
-            eyre::bail!(
+            jdx_err::bail!(
                 "could not check {} for updates",
                 checked.unchecked.iter().unique().join(", ")
             );
         }
         if !skills.failed.is_empty() {
-            eyre::bail!("could not upgrade skills: {}", skills.failed.join(", "));
+            jdx_err::bail!("could not upgrade skills: {}", skills.failed.join(", "));
         }
         if !plugins_failed.is_empty() {
-            eyre::bail!("could not upgrade plugins: {}", plugins_failed.join(", "));
+            jdx_err::bail!("could not upgrade plugins: {}", plugins_failed.join(", "));
         }
         if (skills.upgraded > 0 || plugins_upgraded > 0) && self.dry_run_code {
             return Err(exit::request(1));
@@ -2077,6 +2103,8 @@ impl Upgrade {
 
         let mut successful_versions = vec![];
         let mut install_errors = vec![];
+        // The locked builds for this platform that the new releases lack.
+        let mut lost_builds = vec![];
         if !user_requests.is_empty() {
             let (installed, result) =
                 split_install_result(ts.install_all_versions(config, user_requests, &opts).await);
@@ -2099,10 +2127,23 @@ impl Upgrade {
                 install_errors.push(err);
             }
         }
+        // Only a group acts on a missing build. Read before the lockfile changes.
+        if self.fail_unchecked {
+            for err in &install_errors {
+                match missing_builds(config, &outdated, err).await {
+                    Some(lost) => lost_builds.extend(lost),
+                    // Something else failed as well, which the group reports.
+                    None => {
+                        lost_builds.clear();
+                        break;
+                    }
+                }
+            }
+        }
         let install_error = if install_errors.is_empty() {
             Ok(())
         } else {
-            Err(eyre!(
+            Err(err!(
                 "{}",
                 install_errors
                     .into_iter()
@@ -2154,7 +2195,7 @@ impl Upgrade {
                     Ok(locked) => locked,
                     Err(e) => {
                         let tools = updates.values().map(|(o, _)| &o.name).join(", ");
-                        config_file_errors.push(eyre!("Failed to update config for {tools}: {e}"));
+                        config_file_errors.push(err!("Failed to update config for {tools}: {e}"));
                         continue;
                     }
                 };
@@ -2169,7 +2210,7 @@ impl Upgrade {
                         }
                         Err(e) => {
                             config_file_errors
-                                .push(eyre!("Failed to update config for {}: {e:#}", o.name));
+                                .push(err!("Failed to update config for {}: {e:#}", o.name));
                             update_failed = true;
                             break;
                         }
@@ -2178,7 +2219,7 @@ impl Upgrade {
                     if let Err(e) =
                         latest.replace_versions(o.tool_request.ba(), vec![o.tool_request.clone()])
                     {
-                        config_file_errors.push(eyre!("Failed to update config for {}: {}", o.name, e));
+                        config_file_errors.push(err!("Failed to update config for {}: {}", o.name, e));
                         update_failed = true;
                         break;
                     }
@@ -2187,7 +2228,7 @@ impl Upgrade {
                     continue;
                 }
                 if let Err(e) = latest.save() {
-                    config_file_errors.push(eyre!(
+                    config_file_errors.push(err!(
                         "Failed to save config {}: {}",
                         display_path(&path),
                         e
@@ -2206,7 +2247,7 @@ impl Upgrade {
                     .map(|e| format!("{e:#}"))
                     .collect::<Vec<_>>()
                     .join("\n");
-                return Err(eyre!("Failed to update config files:\n{errors}"));
+                return Err(err!("Failed to update config files:\n{errors}"));
             }
 
             // Only process tools that were successfully installed
@@ -2542,8 +2583,27 @@ impl Upgrade {
             Self::print_summary(&outdated, &successful_versions)?;
         }
 
+        if !lost_builds.is_empty() {
+            // The failed installs also keep the lockfiles from being written. Any
+            // other error is reported with them: the run without these tools may
+            // not get this far again.
+            let only_lost_builds = match &post_install_result {
+                Ok(()) => true,
+                Err(post) => match post.downcast_ref() {
+                    Some(LostPlatforms(lost)) => {
+                        lost_builds.extend(lost.iter().cloned());
+                        true
+                    }
+                    None => post.chain().any(|e| e.is::<LockfilesPreserved>()),
+                },
+            };
+            if only_lost_builds {
+                return Err(LostPlatforms(lost_builds).into());
+            }
+        }
+
         match (install_error, post_install_result) {
-            (Err(install), Err(post)) => Err(eyre!("{install:#}\n{post:#}")),
+            (Err(install), Err(post)) => Err(err!("{install:#}\n{post:#}")),
             (Err(install), Ok(())) => Err(install),
             (Ok(()), post) => post,
         }
@@ -2588,7 +2648,7 @@ impl Upgrade {
             || !console::user_attended_stderr()
             || !std::io::IsTerminal::is_terminal(&std::io::stdin())
         {
-            eyre::bail!("--interactive requires an interactive terminal");
+            jdx_err::bail!("--interactive requires an interactive terminal");
         }
         ui::ctrlc::show_cursor_after_ctrl_c();
         let theme = crate::ui::theme::get_theme();
@@ -2603,7 +2663,7 @@ impl Upgrade {
             Ok(selected) => Ok(selected.into_iter().collect()),
             Err(e) => {
                 Term::stderr().show_cursor()?;
-                Err(eyre!(e))
+                Err(err!(e))
             }
         }
     }
@@ -2783,6 +2843,94 @@ fn recorded_request(outdated: &OutdatedInfo) -> ToolRequest {
     let mut request = outdated.tool_request.clone();
     request.record_in_lockfile();
     request
+}
+
+/// The locked builds for this platform that the failed installs of `err` were to
+/// replace, if every one failed because its release has no build for it. None if
+/// any failed for another reason, or that cannot be told.
+async fn missing_builds(
+    config: &Arc<Config>,
+    outdated: &[OutdatedInfo],
+    err: &jdx_err::Report,
+) -> Option<Vec<LostPlatform>> {
+    let Some(Error::InstallFailed {
+        failed_installations,
+        ..
+    }) = err.downcast_ref()
+    else {
+        return None;
+    };
+    let mut lost = vec![];
+    for (request, report) in failed_installations {
+        // A release that could not be read may well have the build.
+        if mise_util::http::is_unavailable(report) {
+            return None;
+        }
+        let o = outdated.iter().find(|o| {
+            o.tool_request.ba() == request.ba() && o.tool_request.version() == request.version()
+        })?;
+        let (path, _) = lockfile::lockfile_path_for_tool_source(config, &o.source)?;
+        let short = state_short(&request.ba().short);
+        let platform = Platform::current();
+        let lockfile = lockfile::read_lockfile_as_trusted(config, &path).ok()?;
+        let (key, locked) = locked_for(&platform, lockfile.tools_for(&short)?, &o.latest)?;
+        // Only an error that says so shows that the release has no build. A lookup
+        // that merely finds no file can hide any other error, such as an asset filter
+        // that matches nothing.
+        let mut missing = says_missing_build(report);
+        if !missing {
+            // Some backends say it only when they look for a build to lock.
+            let tv = ToolVersion::new(request.clone(), o.latest.clone());
+            let backend = tv.backend().ok()?;
+            let resolution = lockfile::resolve_tool_lock_info(
+                request.ba().as_ref().clone(),
+                tv,
+                platform,
+                Some(backend),
+            )
+            .await;
+            missing = resolution.7 == LockResolutionStatus::Unsupported;
+        }
+        if !missing {
+            return None;
+        }
+        lost.push(LostPlatform {
+            short: short.to_string(),
+            version: o.latest.clone(),
+            platform: key,
+            locked,
+            no_build: true,
+        });
+    }
+    Some(lost)
+}
+
+/// The key `platform` has in the lockfile entries `tools`, and the versions other
+/// than `latest` that are locked for it. `mise lock --platform` can also name a glibc
+/// host by its libc (`linux-x64-gnu`).
+fn locked_for(
+    platform: &Platform,
+    tools: &[LockfileTool],
+    latest: &str,
+) -> Option<(String, Vec<String>)> {
+    let mut keys = vec![platform.to_key()];
+    if platform.os == "linux" && platform.qualifier.is_none() {
+        keys.extend(["gnu", "glibc"].map(|libc| format!("{}-{libc}", platform.to_key())));
+    }
+    keys.into_iter().find_map(|key| {
+        let locked = tools
+            .iter()
+            .filter(|tool| tool.version != latest && tool.platforms.contains_key(&key))
+            .map(|tool| tool.version.clone())
+            .collect_vec();
+        (!locked.is_empty()).then_some((key, locked))
+    })
+}
+
+/// Whether `err` is that a release has no build for this platform.
+fn says_missing_build(err: &jdx_err::Report) -> bool {
+    err.chain()
+        .any(|e| matches!(e.downcast_ref(), Some(Error::UnsupportedTarget(_))))
 }
 
 /// Upgrade one tool within its global config request, for `auto_update`. Only
@@ -3046,9 +3194,11 @@ async fn configured_installed_version(
 mod tests {
     use super::{
         ExplicitConfigBump, current_version_satisfies_hidden_release,
-        explicit_bump_matches_successful, explicit_config_bump_line,
+        explicit_bump_matches_successful, explicit_config_bump_line, locked_for,
     };
     use crate::args::BackendArg;
+    use crate::lockfile::LockfileTool;
+    use crate::platform::Platform;
     use crate::toolset::outdated_info::OutdatedInfo;
     use crate::toolset::{ToolRequest, ToolSource, ToolVersion};
     use std::sync::Arc;
@@ -3059,6 +3209,33 @@ mod tests {
         assert!(current_version_satisfies_hidden_release("1.1.0", "1.1.0"));
         assert!(current_version_satisfies_hidden_release("1.2.0", "1.1.0"));
     }
+
+    #[test]
+    fn a_glibc_host_finds_its_builds_locked_under_a_libc() {
+        let locked = |version: &str, key: &str| -> LockfileTool {
+            toml::from_str(&format!("version = {version:?}\n[platforms.{key}]\n")).unwrap()
+        };
+        let found = |host: &str, tools: &[LockfileTool]| {
+            locked_for(&Platform::parse(host).unwrap(), tools, "2.0.0")
+        };
+        for key in ["linux-x64", "linux-x64-gnu", "linux-x64-glibc"] {
+            assert_eq!(
+                found("linux-x64", &[locked("1.0.0", key)]),
+                Some((key.to_string(), vec!["1.0.0".to_string()]))
+            );
+        }
+        let other = [
+            locked("1.0.0", "linux-x64-musl"),
+            locked("1.0.0", "linux-arm64-gnu"),
+            locked("2.0.0", "linux-x64"),
+        ];
+        assert_eq!(found("linux-x64", &other), None);
+        assert_eq!(
+            found("linux-x64-musl", &[locked("1.0.0", "linux-x64-gnu")]),
+            None
+        );
+    }
+
     #[test]
     fn test_explicit_bump_matches_its_successful_selector() {
         let backend = Arc::new(BackendArg::from("dummy"));

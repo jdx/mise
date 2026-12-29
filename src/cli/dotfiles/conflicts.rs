@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 
 use crate::file::display_path;
 use crate::system::history::shadow::HistoryRepo;
@@ -137,7 +137,7 @@ fn run_difftool(
 ) -> Result<()> {
     let local = side_file(repo, conflict.local.as_ref(), path, "local")?;
     let remote = side_file(repo, conflict.remote.as_ref(), path, "remote")?;
-    let git = crate::git::plumbing_binary().ok_or_else(|| eyre::eyre!("git is unavailable"))?;
+    let git = crate::git::plumbing_binary().ok_or_else(|| jdx_err::err!("git is unavailable"))?;
     let mut command = Command::new(git);
     crate::git::sanitize_git_command(&mut command);
     command
@@ -205,7 +205,7 @@ fn git_diff(
     path: &Path,
     color: bool,
 ) -> Result<std::process::Output> {
-    let git = crate::git::plumbing_binary().ok_or_else(|| eyre::eyre!("git is unavailable"))?;
+    let git = crate::git::plumbing_binary().ok_or_else(|| jdx_err::err!("git is unavailable"))?;
     let mut command = Command::new(git);
     crate::git::sanitize_git_command(&mut command);
     command.current_dir(repo.dir().parent().unwrap_or(repo.dir()));

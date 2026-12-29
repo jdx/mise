@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use eyre::{ContextCompat, Result, WrapErr, bail};
+use jdx_err::{ContextCompat, Result, WrapErr, bail};
 use jiff::Timestamp;
 use regex::Regex;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, LINK};

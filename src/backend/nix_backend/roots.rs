@@ -1,7 +1,7 @@
 // Without `nix`, only the store safety checks in `removal` are used.
 #![cfg_attr(not(nix_store), allow(dead_code))]
 use crate::dirs;
-use eyre::{Result, WrapErr, ensure};
+use jdx_err::{Result, WrapErr, ensure};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -95,7 +95,7 @@ pub(in crate::backend::nix_backend) fn check_locked_directory(
 
 /// Relocated store paths must fit below the root, so a long home directory
 /// can leave too few bytes for the shortest store path in a closure.
-pub(crate) fn hint_short_root(err: eyre::Report, root: &Path) -> eyre::Report {
+pub(crate) fn hint_short_root(err: jdx_err::Report, root: &Path) -> jdx_err::Report {
     if format!("{err:#}").contains("prefix cannot fit") {
         err.wrap_err(format!(
             "the Nix root {} is too long for this closure. Set MISE_NIX_ROOT to a short private directory",
@@ -109,10 +109,38 @@ pub(crate) fn hint_short_root(err: eyre::Report, root: &Path) -> eyre::Report {
 #[cfg(nix_store)]
 mod collection;
 #[cfg(nix_store)]
-pub(super) use collection::automatic;
+pub(super) use collection::{automatic, lock_runtime};
 mod removal;
+#[cfg(nix_store)]
+pub mod report;
 pub(crate) mod slots;
 pub use removal::NixStoreRemoval;
+
+/// The roots with flake builds that mise may clean, and the data directory. Never a
+/// custom root, or one of another mise installation.
+#[cfg(nix_store)]
+pub(super) fn with_builds() -> Result<(PathBuf, Vec<PathBuf>)> {
+    if std::env::var_os("MISE_NIX_ROOT").is_some() || !dirs::DATA.try_exists()? {
+        return Ok(Default::default());
+    }
+    let data = dirs::DATA.canonicalize()?;
+    let roots = [data.join("nix"), short_root()?];
+    let roots = roots.into_iter().filter(|root| {
+        // Not through a link, which could lead to files of the user.
+        private(root).is_ok()
+            && private(&root.join("runtime")).is_ok()
+            && owned_by_mise(root, &data)
+    });
+    let roots = roots.collect();
+    Ok((data, roots))
+}
+
+/// Lock the flake runtime store of `root` until the returned file is dropped. It is an
+/// error if a command uses it, or if one that mise lost track of may still run.
+#[cfg(nix_store)]
+pub(super) fn lock_workloads(root: &Path) -> Result<Option<File>> {
+    NixStoreRemoval::check_no_running_workloads(root)
+}
 
 fn validate_spelling(path: &Path) -> Result<()> {
     ensure!(
@@ -173,7 +201,7 @@ fn resolve_root(path: &Path) -> Result<PathBuf> {
                 expanded = Some(
                     parent
                         .parent()
-                        .ok_or_else(|| eyre::eyre!("invalid root directory"))?
+                        .ok_or_else(|| jdx_err::err!("invalid root directory"))?
                         .join(parent.read_link()?)
                         .join(path.strip_prefix(parent)?),
                 );
@@ -200,7 +228,7 @@ fn resolve_root(path: &Path) -> Result<PathBuf> {
             None => return Ok(path),
         }
     }
-    eyre::bail!("too many symbolic links in MISE_NIX_ROOT")
+    jdx_err::bail!("too many symbolic links in MISE_NIX_ROOT")
 }
 
 // The data path is also the public location for the short store. Never take
@@ -230,7 +258,7 @@ fn check_existing(path: &Path, data: &Path, custom: bool) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     if let Some(owner) = other_owner(path, data) {
-        eyre::bail!(
+        jdx_err::bail!(
             "{} belongs to the mise data in {}. Set MISE_NIX_ROOT to another private directory \
              for the data in {}",
             path.display(),
@@ -318,7 +346,7 @@ pub(super) fn installation_root(output: &super::Output, dry_run: bool) -> Result
         .max_prefix_bytes()
         .checked_sub(1 + PREFIX_LEN)
         .ok_or_else(|| {
-            eyre::eyre!("Nix catalog prefix limit is too short for a private installation")
+            jdx_err::err!("Nix catalog prefix limit is too short for a private installation")
         })?;
     select_root(Some((output.name(), limit)), dry_run)
 }
@@ -386,7 +414,7 @@ fn create_root(path: &Path, data: &Path, custom: bool) -> Result<()> {
         // next attempt never sees an unmarked default store.
         let parent = path
             .parent()
-            .ok_or_else(|| eyre::eyre!("invalid Nix root"))?;
+            .ok_or_else(|| jdx_err::err!("invalid Nix root"))?;
         let pending = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(parent)?;

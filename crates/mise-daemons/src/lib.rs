@@ -17,9 +17,9 @@ pub mod runtime;
 mod templates;
 pub mod urls;
 
-use eyre::{Result, bail};
 use host::ConfigMap;
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use mise_settings::Settings;
 use path_absolutize::Absolutize;
 use ports::{PortClaim, PortRequest};
@@ -1180,8 +1180,8 @@ fn build(
         }
     }
     if let Some(preset) = preset {
-        let version =
-            version.ok_or_else(|| eyre::eyre!("[daemons.{name}] requires version with preset"))?;
+        let version = version
+            .ok_or_else(|| jdx_err::err!("[daemons.{name}] requires version with preset"))?;
         let claim = match request {
             Some(PortRequest::Passthrough(_)) => bail!(
                 "[daemons.{name}].port must be an integer or \"auto\"; pitchfork's structured port is only available on custom daemons"
@@ -1259,7 +1259,7 @@ fn build(
             .entry("env".to_string())
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
             .as_table_mut()
-            .ok_or_else(|| eyre::eyre!("[daemons.{name}] env must be a table"))?
+            .ok_or_else(|| jdx_err::err!("[daemons.{name}] env must be a table"))?
             .insert(
                 DAEMON_TASK_MARKER.into(),
                 toml::Value::String("1".to_string()),
@@ -1540,7 +1540,7 @@ fn take_named_ports(
             ports::NamedPortRequest::Fixed(port) => PortClaim::fixed(port),
             ports::NamedPortRequest::Auto { base, stride } => {
                 let base = base.ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "[daemons.{name}].ports.{key} needs base, the port the primary checkout uses"
                     )
                 })?;
@@ -1739,7 +1739,7 @@ fn wants_main_checkout(name: &str, table: &toml::Table) -> Result<bool> {
 /// from the other project is allowed to fail softly.
 fn parse_import(local_name: &str, mut table: toml::Table) -> Result<Import> {
     let project = take_string(&mut table, "project")?
-        .ok_or_else(|| eyre::eyre!("[daemons.{local_name}].project must be a string"))?;
+        .ok_or_else(|| jdx_err::err!("[daemons.{local_name}].project must be a string"))?;
     let remote_name = take_string(&mut table, "name")?.unwrap_or_else(|| local_name.to_string());
     validate_name("daemon", &remote_name)?;
     if let Some(unexpected) = table.keys().next() {
@@ -2332,7 +2332,7 @@ fn take_string(table: &mut toml::Table, key: &str) -> Result<Option<String>> {
         .map(|v| {
             v.as_str()
                 .map(str::to_string)
-                .ok_or_else(|| eyre::eyre!("daemon {key} must be a string"))
+                .ok_or_else(|| jdx_err::err!("daemon {key} must be a string"))
         })
         .transpose()
 }

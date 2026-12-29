@@ -10,7 +10,7 @@ use crate::http::HTTP_FETCH;
 use crate::toolset::{ToolVersion, ToolVersionOptions};
 use crate::{backend::Backend, config::Config};
 use async_trait::async_trait;
-use eyre::eyre;
+use jdx_err::err;
 
 pub(crate) const EXPERIMENTAL: bool = false;
 
@@ -53,7 +53,7 @@ impl Backend for DotnetBackend {
         Some(crate::backend::OptionSpec::warn_only(&[]))
     }
 
-    fn get_dependencies(&self) -> eyre::Result<Vec<&str>> {
+    fn get_dependencies(&self) -> jdx_err::Result<Vec<&str>> {
         Ok(vec!["dotnet"])
     }
 
@@ -69,12 +69,15 @@ impl Backend for DotnetBackend {
     async fn remote_version_cache_context(
         &self,
         _config: &Arc<Config>,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         let registry_url = Settings::get().dotnet.registry_url.clone();
         Ok((registry_url != DEFAULT_NUGET_REGISTRY_URL).then_some(registry_url))
     }
 
-    async fn _list_remote_versions(&self, _config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
+    async fn _list_remote_versions(
+        &self,
+        _config: &Arc<Config>,
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         let feed_url = nuget_search_url().await?;
 
         let feed: NugetFeedSearch = HTTP_FETCH
@@ -91,14 +94,14 @@ impl Backend for DotnetBackend {
             .await?;
 
         if feed.total_hits == 0 {
-            return Err(eyre!("No tool found"));
+            return Err(err!("No tool found"));
         }
 
-        let data = feed.data.first().ok_or_else(|| eyre!("No data found"))?;
+        let data = feed.data.first().ok_or_else(|| err!("No data found"))?;
 
         // Because the nuget API is a search API we need to check name of the tool we are looking for
         if data.id.to_lowercase() != self.tool_name().to_lowercase() {
-            return Err(eyre!("Tool {} not found", &self.tool_name()));
+            return Err(err!("Tool {} not found", &self.tool_name()));
         }
 
         Ok(data
@@ -115,7 +118,7 @@ impl Backend for DotnetBackend {
         &self,
         _config: &Arc<Config>,
         version: &str,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         // NuGet allows legacy 4-part versions, which do not parse as semver
         // and keep using remote discovery. A full semver request is exact;
         // `dotnet tool install --version` fails when it does not exist
@@ -127,7 +130,7 @@ impl Backend for DotnetBackend {
         &self,
         ctx: &crate::install_context::InstallContext,
         tv: crate::toolset::ToolVersion,
-    ) -> eyre::Result<crate::toolset::ToolVersion> {
+    ) -> jdx_err::Result<crate::toolset::ToolVersion> {
         // Check if dotnet is available
         self.warn_if_dependency_missing(
             &ctx.config,
@@ -195,7 +198,7 @@ fn is_nuget_org_feed(registry_url: &str) -> bool {
     url::Url::parse(registry_url).is_ok_and(|url| url.host_str() == Some("api.nuget.org"))
 }
 
-async fn nuget_search_url() -> eyre::Result<String> {
+async fn nuget_search_url() -> jdx_err::Result<String> {
     let settings = Settings::get();
     let nuget_registry = settings.dotnet.registry_url.as_str();
 
@@ -211,7 +214,7 @@ async fn nuget_search_url() -> eyre::Result<String> {
                 .iter()
                 .find(|x| x.service_type == "SearchQueryService")
         })
-        .ok_or_else(|| eyre!("No SearchQueryService found"))?;
+        .ok_or_else(|| err!("No SearchQueryService found"))?;
 
     Ok(feed.id.clone())
 }
@@ -220,11 +223,11 @@ async fn nuget_search_url() -> eyre::Result<String> {
 pub(crate) async fn search_tools(
     query: &str,
     limit: usize,
-) -> eyre::Result<Vec<vfox::BackendTool>> {
+) -> jdx_err::Result<Vec<vfox::BackendTool>> {
     let feed_url = nuget_search_url().await?;
     let url = url::Url::parse_with_params(
         &feed_url,
-        &[
+        [
             ("q", query),
             ("packageType", "dotnettool"),
             ("take", &limit.to_string()),

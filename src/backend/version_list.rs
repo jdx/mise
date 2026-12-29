@@ -17,7 +17,7 @@
 /// - `version_date_expr`: Expression using expr-lang syntax to map each version to its release date
 use crate::backend::jq;
 use expr::{Context, Environment, Value};
-use eyre::Result;
+use jdx_err::Result;
 use regex::Regex;
 use reqwest::header::HeaderMap;
 use std::collections::{HashMap, HashSet};
@@ -251,12 +251,12 @@ pub(crate) async fn fetch_date_sources(
             return Ok(bodies);
         };
         if url::Url::parse(&next)?.origin() != origin {
-            eyre::bail!(
+            jdx_err::bail!(
                 "version_date_next_expr named {next}, which is not on the host of {first_url}"
             );
         }
         if next == url || bodies.len() >= MAX_DATE_PAGES {
-            eyre::bail!(
+            jdx_err::bail!(
                 "version_date_next_expr did not finish after {} pages of {first_url}",
                 bodies.len()
             );
@@ -275,7 +275,7 @@ fn next_date_url(expr_str: &str, body: &str, url: &str) -> Result<Option<String>
         Value::Nil => Ok(None),
         Value::String(next) if next.is_empty() => Ok(None),
         Value::String(next) => Ok(Some(next)),
-        _ => eyre::bail!("version_date_next_expr must return a url string or nil"),
+        _ => jdx_err::bail!("version_date_next_expr must return a url string or nil"),
     }
 }
 
@@ -321,11 +321,11 @@ pub(crate) fn eval_version_dates(
                     Value::Array(pair) if pair.len() == 2 => {
                         pairs.push((value_as_string(&pair[0]), value_as_string(&pair[1])));
                     }
-                    _ => eyre::bail!("version_date_expr must return [version, date] pairs"),
+                    _ => jdx_err::bail!("version_date_expr must return [version, date] pairs"),
                 }
             }
         }
-        _ => eyre::bail!("version_date_expr must return [version, date] pairs or a map"),
+        _ => jdx_err::bail!("version_date_expr must return [version, date] pairs or a map"),
     }
 
     let known: HashSet<&str> = versions.iter().map(String::as_str).collect();
@@ -573,9 +573,9 @@ mod tests {
         .unwrap();
         // Keys may not be in order, so just check we got all versions
         assert_eq!(versions.len(), 3);
-        assert!(versions.contains(&"0.1.0".to_string()));
-        assert!(versions.contains(&"0.2.0".to_string()));
-        assert!(versions.contains(&"1.0.0".to_string()));
+        assert!(versions.iter().any(|i| i == "0.1.0"));
+        assert!(versions.iter().any(|i| i == "0.2.0"));
+        assert!(versions.iter().any(|i| i == "1.0.0"));
     }
 
     #[test]

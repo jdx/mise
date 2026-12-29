@@ -18,7 +18,7 @@
 //! metadata or mise's metadata-only Ruby shim. mise never shells out to `brew`.
 
 use async_trait::async_trait;
-use eyre::{WrapErr, bail};
+use jdx_err::{WrapErr, bail};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use std::sync::Arc;
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use crate::options::ManagerPackageOptions;
 use caveats::Caveats;
-use eyre::Result;
+use jdx_err::Result;
 use mise_settings::Settings;
 use mise_ui::multi_progress_report::MultiProgressReport;
 use mise_ui::progress_report::{ProgressIcon, QuietReport, SingleReport};

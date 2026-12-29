@@ -8,9 +8,9 @@ use crate::env;
 use crate::env_diff::EnvMap;
 use crate::path_env::PathEnv;
 use crate::tera::contains_template_syntax;
-use crate::toolset::{ProjectToolsOnly, Toolset, ToolsetBuilder};
-use eyre::Result;
+use crate::toolset::{FullEnv, ProjectToolsOnly, Toolset, ToolsetBuilder};
 use indexmap::IndexMap;
+use jdx_err::Result;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -382,9 +382,17 @@ impl Task {
         BTreeSet<String>,
         crate::task::task_context_builder::TaskEnvKeys,
     )> {
-        let mut tera_ctx = ts.tera_ctx(config).await?.clone();
-        let (mut env, mut env_remove, mut mise_keys) =
-            ts.full_env_with_removals_and_keys(config).await?;
+        let FullEnv {
+            mut env,
+            mut env_remove,
+            keys: mut mise_keys,
+            mut redaction_exclusions,
+        } = ts.full_env_for_task(config).await?;
+        let mut tera_ctx = ts.tera_ctx_without_env(config);
+        let mut template_env = env.clone();
+        ts.certificates(config)
+            .decide(&mut template_env, &mut env_remove.clone());
+        tera_ctx.insert("env", &template_env);
         if let Some(root) = &config.project_root {
             tera_ctx.insert("config_root", &root.to_string_lossy());
         }
@@ -421,9 +429,9 @@ impl Task {
             .chain(env_results.redactions.iter().cloned());
         // Config-level exclusions are resolved separately from task env, so carry them over
         // here or a `redact = false` variable the task merely declares `required` would be
-        // registered anyway. A task *assignment* still overrides the config-level exclusion.
-        let mut redaction_exclusions = config.env_results().await?.redaction_exclusions.clone();
-        for key in env_results.env.keys() {
+        // registered anyway. A task *assignment* still overrides the config-level exclusion, as
+        // does a task's own `redact = true`.
+        for key in env_results.env.keys().chain(&env_results.redactions) {
             crate::config::env_directive::remove_name(&mut redaction_exclusions, key);
         }
         redaction_exclusions.extend(env_results.redaction_exclusions.iter().cloned());

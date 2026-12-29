@@ -88,6 +88,7 @@ assert_contains "$upgrade --daily-group cargo" 'cron: "0 6 * * *"'
 assert "$(inputs "$upgrade --daily-group cargo")" "        with:
           daily_groups: 'cargo'"
 assert_fail_contains "$upgrade --task test --daily-group cargo" "drop one"
+assert_fail_contains "$upgrade --task test --daily-security" "drop one"
 
 # With [upgrade_prs], the groups set what to upgrade.
 cat >mise.toml <<'TOML'
@@ -111,6 +112,21 @@ assert_fail_contains "$upgrade --daily-group 'cargo-{a,b}'" "name each group ins
 assert_fail_contains "$upgrade --daily-group ','" "names no group"
 assert_fail_contains "$upgrade --task test" "drop --deps and --task"
 assert_fail_contains "$upgrade --deps" "drop --deps and --task"
+
+# --daily-security adds a run that the action tells apart by its time. It takes
+# every group, also with --daily-group.
+assert_contains "$upgrade --daily-security" '    - cron: "0 6 * * 1"
+    # Only packages with a known vulnerability.
+    - cron: "30 6 * * *"'
+assert "$(inputs "$upgrade --daily-security")" "        with:
+          branch_prefix: 'deps/'
+          args: \${{ github.event.schedule == '30 6 * * *' && '--pr-security' || '' }}"
+assert "$(inputs "$upgrade --daily-security --daily-group tools")" "        with:
+          branch_prefix: 'deps/'
+          daily_groups: '\${{ github.event.schedule != ''30 6 * * *'' && ''tools'' || '''' }}'
+          args: \${{ github.event.schedule == '30 6 * * *' && '--pr-security' || '' }}"
+assert_not_contains "$upgrade" "pr-security"
+assert_fail "mise generate github-action --daily-security"
 
 # A dependency dashboard is an issue, which the token that publishes writes.
 assert_not_contains "$upgrade" "issues:"

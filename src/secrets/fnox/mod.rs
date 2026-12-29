@@ -5,8 +5,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use tokio::io::AsyncReadExt;
 
 use super::config::SelectedSource;
@@ -102,7 +102,7 @@ impl FnoxSource {
             );
         };
         let root = dunce::canonicalize(&selected.root).map_err(|e| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "mise secrets: cannot access {}: {e}",
                 display_path(&selected.root)
             )
@@ -277,7 +277,7 @@ impl SecretSource for FnoxSource {
     async fn describe(&self) -> Result<Catalog> {
         let args = self.describe_argv();
         let mut child = self.command(&args).spawn().map_err(|e| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "mise secrets: could not run fnox ({}): {e}",
                 display_path(&self.bin)
             )
@@ -293,7 +293,7 @@ impl SecretSource for FnoxSource {
                 let _ = child.kill().await;
                 return Ok(None);
             }
-            Ok::<_, eyre::Report>(Some(child.wait().await?))
+            Ok::<_, jdx_err::Report>(Some(child.wait().await?))
         };
         let status = match tokio::time::timeout(DESCRIBE_TIMEOUT, run).await {
             Ok(res) => res?,
@@ -946,12 +946,12 @@ mod tests {
     fn a_stuck_daemon_adds_no_daemon_but_not_non_interactive() {
         let s = source(None);
         let fresh = s.resolve_argv(&sel(&["A"]), true);
-        assert!(!fresh.contains(&"--no-daemon".to_string()));
-        assert!(!fresh.contains(&"--non-interactive".to_string()));
+        assert!(!fresh.iter().any(|i| i == "--no-daemon"));
+        assert!(!fresh.iter().any(|i| i == "--non-interactive"));
         s.mark_daemon_stuck();
         let stuck = s.resolve_argv(&sel(&["A"]), true);
-        assert!(stuck.contains(&"--no-daemon".to_string()));
-        assert!(!stuck.contains(&"--non-interactive".to_string()));
+        assert!(stuck.iter().any(|i| i == "--no-daemon"));
+        assert!(!stuck.iter().any(|i| i == "--non-interactive"));
     }
 
     #[test]
@@ -1170,7 +1170,8 @@ mod tests {
         assert!(
             !source(None)
                 .resolve_argv(&KeySelection::AllInScope, true)
-                .contains(&"--keys".to_string())
+                .iter()
+                .any(|i| i == "--keys")
         );
     }
 

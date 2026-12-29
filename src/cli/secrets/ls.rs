@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 use serde_json::{Value, json};
 use tabled::Tabled;
 

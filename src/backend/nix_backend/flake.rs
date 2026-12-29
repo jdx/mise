@@ -14,6 +14,7 @@ mod imports;
 mod inputs;
 mod lock;
 mod output;
+pub(super) use output::builds::{clean as clean_local_builds, collect_local_builds};
 mod project;
 mod revision;
 mod run;
@@ -22,6 +23,7 @@ pub(super) use runtime::check_no_markers;
 mod shallow;
 
 pub use super::certificates::update as update_certificates;
+pub(super) use build::tool::{Package, build as build_tool};
 pub use build::{
     BuildOptions, build, clean_builds, keep_build, link_location, local_builds_enabled,
 };
@@ -33,6 +35,7 @@ pub use lock::{InputChange, LockMode, LockRequest, LockedAt, Relock, lock, reloc
 #[cfg(target_os = "linux")]
 pub use run::cleanup::maybe_reap_workers;
 pub use run::run;
+pub(in crate::backend::nix_backend) use runtime::system_store;
 pub use runtime::{close_system_store, forget_receipt, reopen_system_store, system_store_closed};
 
 pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources> {
@@ -44,17 +47,17 @@ pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources>
 
 /// Whether `error` says that an input could not be had: it isn't cached, and mise is offline
 /// or got no answer.
-pub(super) fn is_missing_input(error: &eyre::Report) -> bool {
+pub(super) fn is_missing_input(error: &jdx_err::Report) -> bool {
     inputs::is_missing(error)
 }
 
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
 use crate::file::display_path;
-use eyre::{Result, WrapErr, bail, ensure, eyre};
 use jdix_nix_build::{
     ClosureProfile, Installable, LocalFlake, ResolvedInstallable, ShallowGitResolution,
 };
+use jdx_err::{Result, WrapErr, bail, ensure, err};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -116,7 +119,7 @@ fn system() -> Result<&'static str> {
         ("aarch64", "linux") => Ok("aarch64-linux"),
         ("x86_64", "macos") => Ok("x86_64-darwin"),
         ("aarch64", "macos") => Ok("aarch64-darwin"),
-        (arch, os) => Err(eyre!("unsupported flake host {arch}-{os}")),
+        (arch, os) => Err(err!("unsupported flake host {arch}-{os}")),
     }
 }
 
@@ -610,10 +613,10 @@ fn root_node(lock: &Path) -> String {
 /// Add what the user can do about a flake of `project` that failed. jdix
 /// reports a lock that lacks inputs and exceeded limits only as text.
 fn explain(
-    error: eyre::Report,
+    error: jdx_err::Report,
     project: &project::Project,
     can_raise_limits: bool,
-) -> eyre::Report {
+) -> jdx_err::Report {
     // Collected again, since joining an empty directory adds a slash.
     let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
     let text = format!("{error:#}");
@@ -638,7 +641,7 @@ fn explain(
         } else if !lock_is_used {
             format!(
                 "{lock_name} is not in the Git index, so the flake cannot use it. Run \
-                 `git -C {shell_dir} add flake.lock`"
+                 `git -C {shell_dir} add -f flake.lock`"
             )
         } else {
             format!(
@@ -650,7 +653,7 @@ fn explain(
     if can_raise_limits && text.contains("evaluator limits") {
         return error.wrap_err(format!(
             "the flake in {} needs a larger evaluation. Retry with --large-eval, which can use \
-             over 2 GiB of memory",
+             over 4 GiB of memory",
             display_path(&dir)
         ));
     }
@@ -760,125 +763,172 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         // Everything below runs for a trusted project only, also the builders
         // that [runtime::plan_options] gives network access.
         let (project, output) = open_project(&config, &reference, prompt_trust)?;
-        let system = system()?;
-        let profile = if large_eval {
-            ClosureProfile::Nixpkgs
-        } else {
-            ClosureProfile::Standard
-        };
-        // `--flake` has no --large-eval, and it alone prompts for trust.
-        let explained = |error| explain(error, &project, !large_eval && !prompt_trust);
-        let root = project.snapshot(profile).map_err(explained)?;
-        if let Some(grants) = &grants {
-            grants.check_root(&root)?;
-        }
-        // Snapshot-bound grants must be checked before any locked input
-        // fetch, generated import or evaluation, including on offline replay.
-        let approvals = preflight(&root)?;
-        let cache_dir = dirs::CACHE.join("nix-inputs");
-        ensure!(
-            super::roots::outside_project(&project.root, &cache_dir)?,
-            "the flake input cache must be outside the project"
-        );
-        let cache = cache::Cache::new(cache_dir)?;
-        let verify_inputs = || {
-            inputs::fetch(&root, &cache, Settings::get().offline())
-                .wrap_err("verifying locked flake inputs")
-        };
-        // Sources the evaluated code locks itself (fetchTarball, fetchTree),
-        // as pure Nix allows. Unlocked fetches stay refused. The same trees
-        // are planned with any local build of this selection.
-        let fetched = fetches::locked(
-            &cache,
-            fetches::Mode::new(Settings::get().offline(), downloads),
-        );
-        let selection = match target {
-            Target::Package => Installable::Package(output),
-            Target::App => Installable::App((!output.is_empty()).then_some(output)),
-            Target::DevShell => Installable::DevShell((!output.is_empty()).then_some(output)),
-        };
-        let resolved = if let Some(grants) = grants {
-            let offline = Settings::get().offline();
-            let inputs = verify_inputs()?;
-            let resolved = root.resolve_with_sources_trusted_with_fetches(
-                &inputs,
-                system,
-                selection,
-                (grants.policy(&cache), &fetched),
-                grants.transport(offline),
-                |producer, _trees| {
-                    #[cfg(target_os = "linux")]
-                    {
-                        imports::realize(
-                            &project.root,
-                            &root,
-                            &build_import,
-                            producer,
-                            (Some(_trees), &fetched, &inputs),
-                        )
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    Err(jdix_nix_build::BuildError::Unsupported(format!(
-                        "generated input {} requires Linux",
-                        producer.drv_path
-                    )))
-                },
-            );
-            Selection::Git(resolved.map_err(|error| explained(error.into()))?)
-        } else {
-            let evaluate = || {
-                let inputs = verify_inputs()?;
-                #[cfg(target_os = "linux")]
-                let traced = root.resolve_with_imports_traced(
-                    &inputs,
-                    system,
-                    selection,
-                    &fetched,
-                    |producer| {
-                        imports::realize(
-                            &project.root,
-                            &root,
-                            &build_import,
-                            producer,
-                            (None, &fetched, &inputs),
-                        )
-                    },
-                );
-                #[cfg(not(target_os = "linux"))]
-                let traced =
-                    root.resolve_installable_traced(&inputs, system, selection, Some(&fetched));
-                traced.map_err(|error| explained(error.into()))
-            };
-            let (resolved, reads) = if build_import.is_empty() {
-                evaluations::resolve(
-                    &project.root,
-                    &root,
-                    (system, selection),
-                    downloads,
-                    evaluate,
-                )?
-            } else {
-                // The approvals are for this run only.
-                let traced = evaluate()?;
-                let reads = evaluations::Reads::new(traced.reads());
-                (traced.into_resolved(), reads)
-            };
-            Selection::Plain(resolved, reads)
-        };
-        let ignored = &resolved.resolved().ignored_nix_config;
-        if !ignored.is_empty() {
-            warn!("Ignored untrusted flake settings {}", ignored.join(", "));
-        }
-        finish(
-            resolved,
-            system,
-            &project,
-            &root,
-            (&fetched, &cache),
-            approvals,
+        evaluate_project(
+            (&project, output),
+            target,
+            Evaluation {
+                large_eval,
+                build_import,
+                downloads,
+                prompt_trust,
+                grants,
+            },
+            preflight,
+            finish,
         )
     })
     .await?
+}
+
+/// How to evaluate a project that may be evaluated.
+struct Evaluation {
+    large_eval: bool,
+    build_import: Vec<String>,
+    downloads: bool,
+    prompt_trust: bool,
+    grants: Option<shallow::Grants>,
+}
+
+/// Evaluate `output` of a project that the user trusts, or that mise wrote itself. Call this
+/// on the blocking pool.
+fn evaluate_project<T, A>(
+    (project, output): (&project::Project, &str),
+    target: Target,
+    options: Evaluation,
+    preflight: impl FnOnce(&LocalFlake) -> Result<A>,
+    finish: impl FnOnce(
+        Selection,
+        &str,
+        &project::Project,
+        &LocalFlake,
+        (&fetches::Fetches<'_>, &cache::Cache),
+        A,
+    ) -> Result<T>,
+) -> Result<T> {
+    let Evaluation {
+        large_eval,
+        build_import,
+        downloads,
+        prompt_trust,
+        grants,
+    } = options;
+    let system = system()?;
+    let profile = if large_eval {
+        ClosureProfile::Nixpkgs
+    } else {
+        ClosureProfile::Standard
+    };
+    // `--flake` has no --large-eval, and it alone prompts for trust.
+    let explained = |error| explain(error, project, !large_eval && !prompt_trust);
+    let root = project.snapshot(profile).map_err(explained)?;
+    if let Some(grants) = &grants {
+        grants.check_root(&root)?;
+    }
+    // Snapshot-bound grants must be checked before any locked input
+    // fetch, generated import or evaluation, including on offline replay.
+    let approvals = preflight(&root)?;
+    let cache_dir = dirs::CACHE.join("nix-inputs");
+    ensure!(
+        super::roots::outside_project(&project.root, &cache_dir)?,
+        "the flake input cache must be outside the project"
+    );
+    let cache = cache::Cache::new(cache_dir)?;
+    let verify_inputs = || {
+        inputs::fetch(&root, &cache, Settings::get().offline())
+            .wrap_err("verifying locked flake inputs")
+    };
+    // Sources the evaluated code locks itself (fetchTarball, fetchTree),
+    // as pure Nix allows. Unlocked fetches stay refused. The same trees
+    // are planned with any local build of this selection.
+    let fetched = fetches::locked(
+        &cache,
+        fetches::Mode::new(Settings::get().offline(), downloads),
+    );
+    let selection = match target {
+        Target::Package => Installable::Package(output),
+        Target::App => Installable::App((!output.is_empty()).then_some(output)),
+        Target::DevShell => Installable::DevShell((!output.is_empty()).then_some(output)),
+    };
+    let resolved = if let Some(grants) = grants {
+        let offline = Settings::get().offline();
+        let inputs = verify_inputs()?;
+        let resolved = root.resolve_with_sources_trusted_with_fetches(
+            &inputs,
+            system,
+            selection,
+            (grants.policy(&cache), &fetched),
+            grants.transport(offline),
+            |producer, _trees| {
+                #[cfg(target_os = "linux")]
+                {
+                    imports::realize(
+                        (&project.root, project.flake_bytes()),
+                        &root,
+                        &build_import,
+                        producer,
+                        (Some(_trees), &fetched, &inputs),
+                    )
+                }
+                #[cfg(not(target_os = "linux"))]
+                Err(jdix_nix_build::BuildError::Unsupported(format!(
+                    "generated input {} requires Linux",
+                    producer.drv_path
+                )))
+            },
+        );
+        Selection::Git(resolved.map_err(|error| explained(error.into()))?)
+    } else {
+        let evaluate = || {
+            let inputs = verify_inputs()?;
+            #[cfg(target_os = "linux")]
+            let traced = root.resolve_with_imports_traced(
+                &inputs,
+                system,
+                selection,
+                &fetched,
+                |producer| {
+                    imports::realize(
+                        (&project.root, project.flake_bytes()),
+                        &root,
+                        &build_import,
+                        producer,
+                        (None, &fetched, &inputs),
+                    )
+                },
+            );
+            #[cfg(not(target_os = "linux"))]
+            let traced =
+                root.resolve_installable_traced(&inputs, system, selection, Some(&fetched));
+            traced.map_err(|error| explained(error.into()))
+        };
+        let (resolved, reads) = if build_import.is_empty() {
+            evaluations::resolve(
+                &project.root,
+                &root,
+                (system, selection),
+                downloads,
+                evaluate,
+            )?
+        } else {
+            // The approvals are for this run only.
+            let traced = evaluate()?;
+            let reads = evaluations::Reads::new(traced.reads());
+            (traced.into_resolved(), reads)
+        };
+        Selection::Plain(resolved, reads)
+    };
+    let ignored = &resolved.resolved().ignored_nix_config;
+    if !ignored.is_empty() {
+        warn!("Ignored untrusted flake settings {}", ignored.join(", "));
+    }
+    finish(
+        resolved,
+        system,
+        project,
+        &root,
+        (&fetched, &cache),
+        approvals,
+    )
 }
 
 #[cfg(test)]

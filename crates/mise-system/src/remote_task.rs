@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use eyre::{Context, Result, bail, eyre};
+use jdx_err::{Context, Result, bail, err};
 
 use crate::remote::{
     FORWARDED_SECRETS_SCRIPT, RemoteArtifactResolver, RemoteHost, SshSession,
@@ -79,7 +79,7 @@ impl TaskHost {
         given_up: std::sync::Arc<tokio::sync::Notify>,
     ) -> Result<Self> {
         let ssh = mise_util::file::which_spawnable("ssh")
-            .ok_or_else(|| eyre!("required command 'ssh' not found"))?;
+            .ok_or_else(|| err!("required command 'ssh' not found"))?;
         let control_directory = if cfg!(unix) {
             Some(
                 tempfile::Builder::new()
@@ -104,7 +104,7 @@ impl TaskHost {
         let opened = tokio::select! {
             opened = this.open() => opened,
             () = given_up.notified() => {
-                Err(eyre!("the run ended before remote host '{name}' was ready"))
+                Err(err!("the run ended before remote host '{name}' was ready"))
             }
         };
         if let Err(err) = opened {
@@ -365,7 +365,7 @@ impl TaskHost {
         let session = self.session(true);
         if !self.staging.is_empty() {
             self.stop(None).await;
-            let mut cleanup = Err(eyre!("remote cleanup not attempted"));
+            let mut cleanup = Err(err!("remote cleanup not attempted"));
             for _ in 0..2 {
                 cleanup = session.cleanup(&self.staging).await;
                 if cleanup.is_ok() {

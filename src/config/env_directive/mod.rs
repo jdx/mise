@@ -9,9 +9,9 @@ use crate::tera::{
     TeraEngine, contains_template_syntax, get_tera, render_config_str, tera_exec, tera1_exec,
 };
 use crate::toolset::Toolset;
-use eyre::{Context, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Context, err};
 use mise_util::env::env_key_eq;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{Debug, Formatter};
@@ -68,6 +68,8 @@ pub struct EnvResults {
     /// decrypted (age, sops) value, or a redacted one unless `env_cache_redacted` is on,
     /// none of which may be written to the env cache
     pub has_uncacheable: bool,
+    /// Read from the env cache, so an earlier run may have resolved it
+    pub from_cache: bool,
 }
 
 pub(super) struct EnvDirectiveContext<'a> {
@@ -88,7 +90,7 @@ pub(super) struct EnvDirectiveContext<'a> {
 }
 
 impl EnvDirectiveContext<'_> {
-    fn parse_template(&mut self, origin: &str, input: &str) -> eyre::Result<String> {
+    fn parse_template(&mut self, origin: &str, input: &str) -> jdx_err::Result<String> {
         self.results.parse_template(
             self.tera_ctx,
             self.tera,
@@ -119,7 +121,7 @@ impl EnvDirectiveContext<'_> {
     /// directory once it is split off, so a `$` the entry writes before a template still forms
     /// a variable with what the template renders, as without a glob: `${{ 'D' }}/*.env` reads
     /// the directory `$D` names.
-    fn parse_path_template(&mut self, origin: &str, input: &str) -> eyre::Result<EnvPath> {
+    fn parse_path_template(&mut self, origin: &str, input: &str) -> jdx_err::Result<EnvPath> {
         let shell_expand = Settings::get().env_shell_expand;
         if !writes_a_star(input, shell_expand) {
             let path = self.parse_template(origin, input)?;
@@ -147,7 +149,7 @@ impl EnvDirectiveContext<'_> {
     }
 
     /// [`Self::parse_template`] without the `$VAR` expansion.
-    fn render_template(&mut self, input: &str) -> eyre::Result<String> {
+    fn render_template(&mut self, input: &str) -> jdx_err::Result<String> {
         self.results
             .render_template(self.tera_ctx, self.tera, self.source, self.exec_env, input)
     }
@@ -490,7 +492,7 @@ impl SubstitutionMarks {
     ///
     /// `None` when the written text holds no `*`, or the markers do not pair up or a NUL is
     /// left over.
-    fn split_glob(&self, rendered: &str) -> eyre::Result<Option<(String, String)>> {
+    fn split_glob(&self, rendered: &str) -> jdx_err::Result<Option<(String, String)>> {
         let Some(segments) = self.segments(rendered) else {
             return Ok(None);
         };
@@ -544,7 +546,7 @@ impl SubstitutionMarks {
             } else {
                 format!("after {dir:?}")
             };
-            eyre::bail!(
+            jdx_err::bail!(
                 "a template or $VAR is part of the glob, which starts {start}. A substitution \
                  can name the directory a glob is matched in, but not be part of the glob: move \
                  it ahead of the last `/` before the first wildcard, as in \
@@ -934,7 +936,7 @@ impl EnvResults {
         initial: &EnvMap,
         input: Vec<(EnvDirective, PathBuf)>,
         resolve_opts: EnvResolveOptions,
-    ) -> eyre::Result<Self> {
+    ) -> jdx_err::Result<Self> {
         Self::resolve_with_toolset(config, ctx, initial, input, resolve_opts, None).await
     }
 
@@ -947,7 +949,7 @@ impl EnvResults {
         input: Vec<(EnvDirective, PathBuf)>,
         resolve_opts: EnvResolveOptions,
         toolset: Option<&Toolset>,
-    ) -> eyre::Result<Self> {
+    ) -> jdx_err::Result<Self> {
         // trace!("resolve: input: {:#?}", &input);
         let mut env = initial
             .iter()
@@ -1084,7 +1086,7 @@ impl EnvResults {
             ctx.insert("vars", &vars);
             let redact = directive.options().redact;
             if !resolve_opts.vars && directive.options().prompt.is_some() {
-                eyre::bail!("`prompt` is only supported in [vars], not [env]");
+                jdx_err::bail!("`prompt` is only supported in [vars], not [env]");
             }
             if resolve_opts.vars
                 && directive.options().prompt.is_some()
@@ -1093,7 +1095,7 @@ impl EnvResults {
                     EnvDirective::Default(..) | EnvDirective::Required(..)
                 )
             {
-                eyre::bail!("`prompt` needs a `default` or `required` on the same var");
+                jdx_err::bail!("`prompt` needs a `default` or `required` on the same var");
             }
             // trace!("resolve: ctx.get('env'): {:#?}", &ctx.get("env"));
             match directive {
@@ -1289,8 +1291,7 @@ impl EnvResults {
                             r.parse_template(&ctx, &mut tera, &source, &env_vars, k, &decrypted_v)?
                         }
                         Err(e) if Settings::get().age.strict => {
-                            return Err(e)
-                                .wrap_err(eyre!("[experimental] Failed to decrypt {}", k));
+                            return Err(e).wrap_err(err!("[experimental] Failed to decrypt {}", k));
                         }
                         Err(e) => {
                             debug!(
@@ -1604,6 +1605,7 @@ impl EnvResults {
             r.has_uncacheable = true;
         }
 
+        r.watch_files.extend(crate::tera::tera_accessed_files());
         Ok(r)
     }
 
@@ -1615,7 +1617,7 @@ impl EnvResults {
         oci_env_keys: &BTreeSet<String>,
         warn_mode: bool,
         vars_mode: bool,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         let mut required_vars = Vec::new();
         // `[vars]` are not environment variables, so their names are always exact.
         let same_name = |a: &str, b: &str| {
@@ -1696,7 +1698,7 @@ impl EnvResults {
                 if warn_mode {
                     warn!("{}", message);
                 } else {
-                    return Err(eyre!("{}", message));
+                    return Err(err!("{}", message));
                 }
             }
         }
@@ -1723,7 +1725,7 @@ impl EnvResults {
         exec_env: &EnvMap,
         origin: &str,
         input: &str,
-    ) -> eyre::Result<String> {
+    ) -> jdx_err::Result<String> {
         // Step 1: Tera template expansion
         let output = self.render_template(ctx, tera, path, exec_env, input)?;
         // Step 2: Shell-style $VAR expansion
@@ -1738,7 +1740,7 @@ impl EnvResults {
         path: &Path,
         exec_env: &EnvMap,
         input: &str,
-    ) -> eyre::Result<String> {
+    ) -> jdx_err::Result<String> {
         let mut output = input.to_string();
         if contains_template_syntax(input) {
             trust_check(path)?;
@@ -1765,7 +1767,7 @@ impl EnvResults {
             output = render_config_str(tera, input, ctx, path).wrap_err_with(|| {
                 // a glob's substitutions are marked; show the template as written
                 let input = SubstitutionMarks::strip_any(input);
-                eyre!("failed to parse template: '{input}'")
+                err!("failed to parse template: '{input}'")
             })?;
         }
         Ok(output)
@@ -2239,7 +2241,7 @@ mod tests {
         input: &str,
         ctx: &tera::Context,
         shell_expand: bool,
-    ) -> eyre::Result<Option<(String, String)>> {
+    ) -> jdx_err::Result<Option<(String, String)>> {
         let env: BTreeMap<String, String> = ctx
             .get("env")
             .and_then(|v| serde::Deserialize::deserialize(v.clone()).ok())
@@ -2889,7 +2891,12 @@ mod tests {
 
         assert!(!results.env.contains_key("ASC_KEY_ID"));
         assert!(results.caller_env_keys.contains("ASC_KEY_ID"));
-        assert!(results.redactions.contains(&"ASC_KEY_ID".to_string()));
+        assert!(
+            results
+                .redactions
+                .iter()
+                .any(|i: &String| i == "ASC_KEY_ID")
+        );
         assert_eq!(
             results.redactable_env(&initial).get("ASC_KEY_ID"),
             Some(&"caller_key".to_string())
@@ -2986,7 +2993,12 @@ mod tests {
         .unwrap();
 
         assert!(results.redaction_exclusions.contains("ASC_KEY_ID"));
-        assert!(!results.redactions.contains(&"ASC_KEY_ID".to_string()));
+        assert!(
+            !results
+                .redactions
+                .iter()
+                .any(|i: &String| i == "ASC_KEY_ID")
+        );
     }
 
     /// A bare `required = true` with no `redact` of its own assigns nothing, so it expresses no
@@ -3103,7 +3115,7 @@ mod tests {
     async fn resolve_env(
         initial: &[(&str, &str)],
         directives: Vec<EnvDirective>,
-    ) -> eyre::Result<EnvResults> {
+    ) -> jdx_err::Result<EnvResults> {
         let config = Config::get().await.unwrap();
         let initial = initial
             .iter()
@@ -3165,7 +3177,7 @@ mod tests {
         if cfg!(windows) {
             assert!(!results.env.contains_key("Temp"));
             assert_eq!(results.env["COPY"].0, "shell");
-            assert!(results.redactions.contains(&"Temp".to_string()));
+            assert!(results.redactions.iter().any(|i: &String| i == "Temp"));
             assert!(results.caller_env_keys.contains("TEMP"));
         } else {
             assert_eq!(results.env["Temp"].0, "fallback");

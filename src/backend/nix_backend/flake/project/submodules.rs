@@ -1,8 +1,8 @@
 //! Verify initialized gitlinks locally. Git configuration and .gitmodules
 //! never select a transport, an executable or a file for the archive.
+use super::super::quoted;
 use super::{ClosureProfile, LocalFlake, entry_type, index_path, revision, worktree_kind};
 use base64::prelude::*;
-use eyre::{Result, WrapErr, ensure, eyre};
 use gix::hash::Kind::Sha1;
 use gix::index::entry::{Mode, Stage};
 use gix::objs::{
@@ -10,6 +10,7 @@ use gix::objs::{
     tree::{Entry as TreeEntry, EntryKind},
 };
 use jdix_store::source::Entry;
+use jdx_err::{Result, WrapErr, ensure, err};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -47,6 +48,18 @@ pub(super) fn expand(
         revision::revision_count(repo, &commit)?,
         &sri,
     )?)
+}
+
+const COMMIT_FIRST: &str = "A flake with `inputs.self.submodules` is read only when every change \
+     to a tracked file is committed";
+
+/// The command that checks out all submodules of the repository at `root`, also
+/// those that .gitmodules leaves out with `update = none`.
+fn update(root: &Path) -> String {
+    format!(
+        "`git -C {} submodule update --init --recursive --checkout`",
+        quoted(&root.to_string_lossy())
+    )
 }
 
 #[derive(Default)]
@@ -102,7 +115,7 @@ impl Selection {
             let mode = entry
                 .mode
                 .to_tree_entry_mode()
-                .ok_or_else(|| eyre!("invalid Git mode"))?;
+                .ok_or_else(|| err!("invalid Git mode"))?;
             push(&mut pending, bytes, mode, entry.id);
             if link {
                 children.push((relative, entry.id));
@@ -122,13 +135,25 @@ impl Selection {
         };
         ensure!(
             tree == commit.tree_id()?.detach(),
-            "Git index differs from HEAD at {}",
+            "Git index differs from HEAD at {}. {COMMIT_FIRST}",
             root.display()
         );
         for (relative, expected) in children {
             let dir = root.join(relative);
+            let kind = worktree_kind(root, relative)?;
+            // Git leaves an empty directory where it checked out nothing.
             ensure!(
-                worktree_kind(root, relative)?.is_some_and(|k| k.is_dir()),
+                match kind {
+                    Some(kind) => !kind.is_dir() || entry_type(&dir.join(".git"))?.is_some(),
+                    None => false,
+                },
+                "Git submodule {} is not checked out, and flake.nix asks for submodules with \
+                 `inputs.self.submodules`. Run {}",
+                dir.display(),
+                update(root)
+            );
+            ensure!(
+                kind.is_some_and(|kind| kind.is_dir()),
                 "missing or replaced Git submodule {}",
                 dir.display()
             );
@@ -137,8 +162,11 @@ impl Selection {
             let head = child.head_commit()?;
             ensure!(
                 head.id == expected,
-                "Git submodule HEAD differs from gitlink at {}",
-                dir.display()
+                "Git submodule HEAD differs from gitlink at {}. Run {} to check out the \
+                 recorded commit, or commit the new one in {}",
+                dir.display(),
+                update(root),
+                root.display()
             );
             self.collect(&dir, &prefix.join(relative), &child, &head)?;
         }
@@ -180,12 +208,16 @@ impl Selection {
             };
             ensure!(
                 self.files.remove(path) == Some(actual),
-                "dirty tracked Git path {}",
+                "dirty tracked Git path {}. {COMMIT_FIRST}, and not if a filter such as Git LFS \
+                 changes the file on checkout",
                 path.display()
             );
         }
         if let Some(path) = self.files.keys().next() {
-            eyre::bail!("missing tracked Git path {}", path.display());
+            jdx_err::bail!(
+                "missing tracked Git path {}. {COMMIT_FIRST}",
+                path.display()
+            );
         }
         Ok(())
     }
@@ -223,7 +255,7 @@ fn checkout(parent: &gix::Repository, dir: &Path) -> Result<gix::Repository> {
         let bytes = fs::read(marker)?;
         let raw = bytes
             .strip_prefix(b"gitdir: ")
-            .ok_or_else(|| eyre!("invalid gitdir file"))?;
+            .ok_or_else(|| err!("invalid gitdir file"))?;
         let path = dir
             .join(OsStr::from_bytes(raw.strip_suffix(b"\n").unwrap_or(raw)))
             .canonicalize()?;

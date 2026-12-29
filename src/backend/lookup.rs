@@ -19,7 +19,7 @@ use crate::file;
 use crate::plugins::core::CORE_PLUGINS;
 use crate::registry::{REGISTRY, tool_enabled};
 use crate::toolset::{ToolVersionOptions, install_state};
-use eyre::Result;
+use jdx_err::Result;
 
 static TOOLS: Mutex<Option<Arc<BackendMap>>> = Mutex::new(None);
 /// Whether TOOLS has been extended with every installed tool. Enumerating the

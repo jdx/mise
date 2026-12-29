@@ -55,21 +55,22 @@ and cross major versions. To keep a request such as `node = "24"`,
 [start with a restricted group](/dev-tools/update-migration.html#pilot).
 Otherwise, mise considers the following groups when their inputs exist.
 
-| Pull request                  | What it updates                                                                                                      |
-| ----------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `mise/upgrade-tools`          | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html), even with no tools   |
-| `mise/upgrade-cargo`, `-npm`  | Dependencies, including new major versions, when a manifest and lockfile exist in the project directory              |
-| `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, including [new major versions](/dev-tools/deps.html#go-major-versions)        |
-| `mise/upgrade-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                                |
-| `mise/upgrade-composer`       | [PHP packages](/dev-tools/deps.html#composer) in `composer.lock` and `composer.json`, including new major versions   |
-| `mise/upgrade-nuget`          | [NuGet packages](/dev-tools/deps.html#nuget) in project files and the files they share, including new major versions |
-| `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                                 |
-| `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                           |
-| `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                         |
-| `mise/upgrade-helm`           | [Charts a Helm chart depends on](/dev-tools/deps.html#helm), in `Chart.yaml` and `Chart.lock`                        |
-| `mise/upgrade-git-submodule`  | [Submodules](/dev-tools/deps.html#git-submodules), to a newer tag or the newest commit of their branch               |
-| `mise/upgrade-nix`            | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS                                    |
-| `mise/upgrade-terraform`      | [Terraform and OpenTofu](/dev-tools/deps.html#terraform) providers and modules, including new major versions         |
+| Pull request                  | What it updates                                                                                                                               |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mise/upgrade-tools`          | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html), even with no tools                            |
+| `mise/upgrade-<manager>`      | Dependencies of `cargo`, `npm`, `bundler` and `uv`, including new major versions, when a manifest and lockfile exist in the project directory |
+| `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, including [new major versions](/dev-tools/deps.html#go-major-versions)                                 |
+| `mise/upgrade-composer`       | [PHP packages](/dev-tools/deps.html#composer) in `composer.lock` and `composer.json`, including new major versions                            |
+| `mise/upgrade-nuget`          | [NuGet packages](/dev-tools/deps.html#nuget) in project files and the files they share, including new major versions                          |
+| `mise/upgrade-maven`          | [Maven packages](/dev-tools/deps.html#maven), including new major versions                                                                    |
+| `mise/upgrade-gradle`         | [Gradle packages](/dev-tools/deps.html#gradle) and the Gradle wrapper, including new major versions                                           |
+| `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                                                          |
+| `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                                                    |
+| `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                                                  |
+| `mise/upgrade-helm`           | [Charts a Helm chart depends on](/dev-tools/deps.html#helm), in `Chart.yaml` and `Chart.lock`                                                 |
+| `mise/upgrade-git-submodule`  | [Submodules](/dev-tools/deps.html#git-submodules), to a newer tag or the newest commit of their branch                                        |
+| `mise/upgrade-nix`            | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS                                                             |
+| `mise/upgrade-terraform`      | [Terraform and OpenTofu](/dev-tools/deps.html#terraform) providers and modules, including new major versions                                  |
 
 With these built-in groups:
 
@@ -85,6 +86,8 @@ With these built-in groups:
   follow the branch `flake.nix` names. Cargo before 1.97 cannot hold back
   releases either: it takes the newest release with a warning unless you set
   `minimum_release_age` explicitly, which it then reports as an error.
+- Planning the `bundler` group runs the project's `Gemfile`, which is Ruby code,
+  also in a preview.
 - Images in Kubernetes manifests are left alone; [add a `kubernetes`
   group](/dev-tools/deps.html#kubernetes) for them.
 - An action or Docker image that names a tag moves to the new tag, and one that
@@ -206,6 +209,10 @@ name each group instead.
 ```sh
 mise generate github-action --upgrade-pr --daily-group 'aube,cargo-jdx' --token-secret UPGRADE_TOKEN --write
 ```
+
+Pass `--daily-security` to also look for
+[security fixes every day](/dev-tools/update-automation.html#security-only), in
+pull requests of their own.
 
 ### If the first run surprises you
 
@@ -395,7 +402,7 @@ only does this and is a collaborator of the repository with write access. Give i
 these scopes:
 
 - `write:repository` for the push over HTTPS, the pull requests and auto-merge
-- `write:issue` for comments and the dashboard
+- `write:issue` for comments, the dashboard and the label of security fixes
 - `read:user`, so that mise knows which comments are its own
 
 Store it as an Actions secret named `MISE_FORGEJO_TOKEN`. The token a job has by
@@ -519,7 +526,8 @@ with `FORGEJO_SERVER_URL` in place of `GITLAB_HOST`. A server under a path, such
 | Whose rebase box or dashboard counts  | The pull request's author; owners, members, collaborators | The merge request's author; members with the Developer role or higher                     | The pull request's author; the repository's owner and collaborators                                          |
 | Release notes comment                 | From GitHub releases                                      | From GitHub releases, with a GitHub token                                                 | From GitHub releases, with a GitHub token                                                                    |
 | Dependency dashboard                  | An issue                                                  | An issue                                                                                  | An issue                                                                                                     |
-| Labels, reviewers, assignees          | No                                                        | No                                                                                        | No                                                                                                           |
+| Label for security fixes              | `security`                                                | `security`                                                                                | `security`                                                                                                   |
+| Other labels, reviewers, assignees    | No                                                        | No                                                                                        | No                                                                                                           |
 | Generated CI configuration            | `mise generate github-action --upgrade-pr`                | Copy the [job above](#gitlab-ci)                                                          | Copy the [workflow above](#forgejo-workflow)                                                                 |
 
 ## Split updates into groups {#split-updates-into-groups}
@@ -592,8 +600,32 @@ When you run `mise upgrade --pr` locally, GitHub API calls use the token mise
 finds the [usual way](/dev-tools/github-tokens.html), such as `GITHUB_TOKEN`.
 Git pushes with its own credentials and falls back to that token on
 `github.com`. The `origin` remote names the repository, and every push URL on
-`origin` must point to that same repository. Any host other than `github.com`
-is treated as GitHub Enterprise Server and needs git credentials of its own.
+`origin` must point to that same repository. A GitHub Enterprise Server needs git
+credentials of its own.
+
+#### Name your GitHub Enterprise Server {#github-enterprise-server}
+
+mise knows a GitHub Enterprise Server when it runs the GitHub Actions job, when
+[`github.enterprise_hosts`](/dev-tools/github-tokens.html#enterprise-hosts) or
+`github.oauth_api_url` names it, or when `github_tokens.toml` or the gh CLI has a
+token for it. For any other, set
+[`upgrade.pr_forge`](/configuration/settings.html#upgrade.pr_forge):
+
+```toml [mise.toml]
+[settings.upgrade]
+pr_forge = "github"
+```
+
+mise versions before this setting refuse a config file that has it. While some of
+your machines have one, set `MISE_UPGRADE_PR_FORGE=github` where you run
+`mise upgrade --pr` instead.
+
+::: warning Deprecated
+Without any of these, mise takes a server it cannot identify for a GitHub
+Enterprise Server and sends it your GitHub token, whatever it is. That is
+deprecated: mise warns about it from 2027.6.0, and stops in 2028.6.0. `github.com`
+and `*.ghe.com` need no setting.
+:::
 
 When updating project dependencies or running `[upgrade_prs]` or built-in
 groups, mise removes GitHub token variables from the environment of package
@@ -625,7 +657,7 @@ them, the old and new versions:
   backend provides them, and any advisories [`mise audit`](/cli/audit.html)
   reports for the old version but not the new one.
 - Packages in a lockfile list the advisories from [OSV.dev](https://osv.dev)
-  that affect only the old version.
+  that affect only the old version. GitHub Actions with a version do too.
 - Lockfile updates (`Cargo.lock`, `uv.lock`, `Gemfile.lock`, `go.mod`, and
   JavaScript lockfiles) include a table of packages whose versions moved, so an
   update touching only a lockfile still shows what changed.
@@ -766,7 +798,8 @@ Run `mise upgrade --pr` only in trusted projects and in a dedicated checkout:
 - It opens pull requests on GitHub (`github.com` or GitHub Enterprise Server)
   and on Forgejo or Gitea (`codeberg.org` or self-hosted), and merge requests on
   GitLab (`gitlab.com` or self-managed). Bitbucket and others are not supported.
-- It sets no labels, reviewers or assignees, and does not sign its commits.
+- It sets no reviewers or assignees, and no label but `security` on
+  [security fixes](/dev-tools/update-automation.html#security-only), and does not sign its commits.
 - `mise generate github-action --upgrade-pr` writes a workflow for GitHub only.
 - On GitLab, it does not start a pipeline when a rebase box is ticked by itself;
   [set that up](#gitlab-rebase-box). It cannot open merge requests with

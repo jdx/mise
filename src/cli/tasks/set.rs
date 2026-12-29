@@ -1,4 +1,4 @@
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use toml_edit::{Item, Table, Value};
 
 use super::write::{self, Action, Definition, Kind, Report, TargetArgs, TaskFields};

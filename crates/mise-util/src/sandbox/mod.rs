@@ -200,7 +200,7 @@ fn is_within<I: PartialEq>(
 /// from a template. Containment is decided by file identity, not by comparing
 /// spellings, which a case-insensitive volume would defeat.
 #[cfg(unix)]
-fn check_symlinks_stay_in_roots(path: &std::path::Path, roots: &[PathBuf]) -> eyre::Result<()> {
+fn check_symlinks_stay_in_roots(path: &std::path::Path, roots: &[PathBuf]) -> jdx_err::Result<()> {
     check_symlinks_stay_in_roots_by(path, roots, file_identity)
 }
 
@@ -211,7 +211,7 @@ fn check_symlinks_stay_in_roots_by<I: PartialEq>(
     path: &std::path::Path,
     roots: &[PathBuf],
     identity: impl Fn(&std::path::Path) -> Option<I> + Copy,
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     use std::path::Component;
     let roots: Vec<(&PathBuf, I)> = roots
         .iter()
@@ -242,7 +242,7 @@ fn check_symlinks_stay_in_roots_by<I: PartialEq>(
                             is_within(link_dir, root, identity)
                                 && !is_within(&target, root, identity)
                         }) {
-                            eyre::bail!(
+                            jdx_err::bail!(
                                 "sandbox: {} leads out of {} through the symlink {} -> {}.\n\
                                  A project can ship such a link to widen what the sandbox allows. \
                                  To allow the target anyway, name it directly: {}",
@@ -338,7 +338,7 @@ impl SandboxConfig {
     /// always one. An allowed path that a symlink inside one of them leads out
     /// of it is refused: a checkout that ships `dist -> /` would otherwise turn
     /// `--allow-write=./dist` into write access to everything.
-    pub fn resolve_paths(&mut self, project_roots: &[&std::path::Path]) -> eyre::Result<()> {
+    pub fn resolve_paths(&mut self, project_roots: &[&std::path::Path]) -> jdx_err::Result<()> {
         let cwd = std::env::current_dir().unwrap_or_default();
         #[cfg(unix)]
         let roots = symlink_check_roots(&cwd, project_roots);
@@ -354,7 +354,7 @@ impl SandboxConfig {
         // inside the sandbox will use, and macOS has to let a walk take that
         // route — see `symlinked_allow_paths`.
         let mut symlinked = Vec::new();
-        let mut resolve = |paths: &mut Vec<PathBuf>| -> eyre::Result<()> {
+        let mut resolve = |paths: &mut Vec<PathBuf>| -> jdx_err::Result<()> {
             paths.retain(|p| !p.as_os_str().is_empty());
             for p in paths.iter_mut() {
                 *p = replace_path(&*p);
@@ -420,13 +420,13 @@ impl SandboxConfig {
         self.deny_env || !self.allow_env.is_empty()
     }
 
-    pub fn validate_connect_ports(&self) -> eyre::Result<()> {
+    pub fn validate_connect_ports(&self) -> jdx_err::Result<()> {
         if !self.allow_connect_port.is_empty() {
             if !cfg!(target_os = "linux") {
-                eyre::bail!("--allow-connect-port is only supported on Linux");
+                jdx_err::bail!("--allow-connect-port is only supported on Linux");
             }
             if self.deny_net || !self.allow_net.is_empty() {
-                eyre::bail!(
+                jdx_err::bail!(
                     "--allow-connect-port conflicts with other network restrictions (--deny-net, --deny-all, or --allow-net)"
                 );
             }
@@ -452,14 +452,14 @@ impl SandboxConfig {
     /// network address`. Fail before building anything rather than run a
     /// command whose sandbox cannot start.
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
-    pub fn reject_allow_net(&self) -> eyre::Result<()> {
+    pub fn reject_allow_net(&self) -> jdx_err::Result<()> {
         if !self.allow_net.is_empty() {
             let platform = if cfg!(target_os = "macos") {
                 "macOS"
             } else {
                 "Linux"
             };
-            eyre::bail!(
+            jdx_err::bail!(
                 "per-host network filtering (--allow-net=<host>) is not supported on {platform}. \
                  Use --deny-net to block all network, or remove --allow-net."
             );
@@ -473,9 +473,9 @@ impl SandboxConfig {
     /// running without the restriction would hand the command the very access
     /// it was asked to lose.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn reject_unix_sockets(&self) -> eyre::Result<()> {
+    pub fn reject_unix_sockets(&self) -> jdx_err::Result<()> {
         if self.effective_deny_unix() {
-            eyre::bail!(
+            jdx_err::bail!(
                 "Unix socket restrictions (--deny-unix, --allow-unix) are only supported on Linux 7.1 or later"
             );
         }
@@ -616,7 +616,7 @@ impl SandboxConfig {
         &self,
         program: &str,
         args: &[String],
-    ) -> eyre::Result<Option<SandboxedCommand>> {
+    ) -> jdx_err::Result<Option<SandboxedCommand>> {
         if !self.is_active() {
             return Ok(None);
         }
@@ -678,7 +678,7 @@ impl SandboxConfig {
     }
 
     #[cfg(target_os = "linux")]
-    fn apply_linux(&self, program: &str) -> eyre::Result<()> {
+    fn apply_linux(&self, program: &str) -> jdx_err::Result<()> {
         if self.needs_landlock() {
             let executables = self.launch_executables(std::path::Path::new(program), None);
             landlock::apply_landlock(self, &executables)?;
@@ -696,7 +696,7 @@ impl SandboxConfig {
         &self,
         program: &str,
         args: &[String],
-    ) -> eyre::Result<Option<SandboxedCommand>> {
+    ) -> jdx_err::Result<Option<SandboxedCommand>> {
         self.reject_allow_net()?;
         self.reject_unix_sockets()?;
         let profile = macos::generate_seatbelt_profile(self, Some(std::path::Path::new(program)));
@@ -742,10 +742,10 @@ pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// child. The flag stays for the rest of this mise process; `execve` resets
 /// it, so the commands mise starts are unaffected.
 #[cfg(target_os = "linux")]
-pub fn hide_environment_from_children() -> eyre::Result<()> {
+pub fn hide_environment_from_children() -> jdx_err::Result<()> {
     let ret = unsafe { nix::libc::prctl(nix::libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     if ret != 0 {
-        eyre::bail!(
+        jdx_err::bail!(
             "sandbox: failed to hide mise's environment from the sandboxed command: {}",
             std::io::Error::last_os_error()
         );
@@ -755,7 +755,7 @@ pub fn hide_environment_from_children() -> eyre::Result<()> {
 
 /// Check that the running kernel's Landlock can enforce `config` (Linux only).
 #[cfg(target_os = "linux")]
-pub fn landlock_check(config: &SandboxConfig) -> eyre::Result<()> {
+pub fn landlock_check(config: &SandboxConfig) -> jdx_err::Result<()> {
     landlock::check_kernel_support(config)
 }
 
@@ -764,25 +764,27 @@ pub fn landlock_check(config: &SandboxConfig) -> eyre::Result<()> {
 pub fn landlock_apply(
     config: &SandboxConfig,
     executables: &[std::path::PathBuf],
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     landlock::apply_landlock(config, executables)
 }
 
 /// Apply the seccomp filter: terminal input injection always, network and processes as asked (Linux only).
 #[cfg(target_os = "linux")]
-pub fn seccomp_apply(config: &SandboxConfig) -> eyre::Result<()> {
+pub fn seccomp_apply(config: &SandboxConfig) -> jdx_err::Result<()> {
     seccomp::apply_seccomp_filter(seccomp_network_policy(config), config.deny_process)
 }
 
 /// The filters `seccomp_apply` would install, built ahead of a fork so that
 /// `pre_exec` only has to install them.
 #[cfg(target_os = "linux")]
-pub(crate) fn seccomp_build(config: &SandboxConfig) -> eyre::Result<Vec<seccompiler::BpfProgram>> {
+pub(crate) fn seccomp_build(
+    config: &SandboxConfig,
+) -> jdx_err::Result<Vec<seccompiler::BpfProgram>> {
     seccomp::build_filters(seccomp_network_policy(config), config.deny_process)
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn seccomp_install(filters: &[seccompiler::BpfProgram]) -> eyre::Result<()> {
+pub(crate) fn seccomp_install(filters: &[seccompiler::BpfProgram]) -> jdx_err::Result<()> {
     seccomp::install_filters(filters)
 }
 

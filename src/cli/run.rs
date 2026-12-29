@@ -33,9 +33,9 @@ use crate::toolset::{
 };
 use crate::ui::{ctrlc, info, style};
 use bytesize::ByteSize;
-use eyre::{Context, Result, bail, eyre};
 use futures_util::FutureExt;
 use itertools::Itertools;
+use jdx_err::{Context, Result, bail, err};
 use serde::Serialize;
 use std::panic::AssertUnwindSafe;
 use tokio::sync::Mutex;
@@ -1957,6 +1957,9 @@ impl Run {
                 ts.install_missing_versions(&mut config, &opts),
             )
             .await?;
+            if !self.dry_run && !installed.is_empty() {
+                self.context_builder.note_env_change();
+            }
             // Lazy tools stay uninstalled until a task runs one of their commands, which
             // only works if their bootstrap shims exist. A hand-edited `lazy = true`
             // entry has none until the farm is rebuilt (discussion #12678).
@@ -1969,17 +1972,20 @@ impl Run {
         } else {
             Vec::new()
         };
+        if !self.dry_run {
+            Box::pin(crate::shims::ensure_static_shims(&config)).await;
+        }
 
         // Every task gets the flake shell as the top layer of its
         // environment. Its inputs stay in place until the run ends, and
         // every task inherits their lock in case mise exits first. A dry run
         // builds and captures nothing.
-        eyre::ensure!(
+        jdx_err::ensure!(
             !self.flake.hook,
             "--hook is not supported by mise run yet: use mise x --flake --hook -- mise run"
         );
         // The sandbox does not grant the flake shell's inputs yet.
-        eyre::ensure!(
+        jdx_err::ensure!(
             !(self.sandbox_flags() && self.flake.explicit(&config)),
             "--flake and MISE_FLAKE cannot be combined with sandbox restrictions yet"
         );
@@ -2019,7 +2025,13 @@ impl Run {
 
         // Run auto-enabled deps steps (unless --no-deps)
         if let Some(engine) = deps_engine {
-            let (mut env, mut env_remove) = ts.env_with_path_and_removals(&config).await?;
+            // Only an automatic step reads it, and resolving it can run commands.
+            let (mut env, mut env_remove) =
+                if engine.list_providers().iter().any(|step| step.is_auto()) {
+                    ts.env_with_path_and_removals(&config).await?
+                } else {
+                    Default::default()
+                };
             // Setup is not limited by the task that started this run, and neither is a
             // `mise x` or shim in a deps command.
             env.remove(PROJECT_TOOLS_ONLY_ENV);
@@ -2043,9 +2055,19 @@ impl Run {
                 // Boxed: this future is close to the stack limit.
                 Box::pin(engine.warn_if_skip_if_lacks_tools(&config, &ts)).await;
             }
+            // A `skip_if` is a command too, whether or not it skipped its step.
+            if asked_skip_if.load(Ordering::Relaxed) {
+                self.context_builder.note_env_change();
+            }
             for step in result?.steps {
-                if let DepsStepResult::WouldRun(id, reason) = step {
-                    info!("[dry-run] Would install dependency: {id} ({reason})");
+                match step {
+                    DepsStepResult::WouldRun(id, reason) => {
+                        info!("[dry-run] Would install dependency: {id} ({reason})");
+                    }
+                    DepsStepResult::Ran(_) | DepsStepResult::Failed(_) => {
+                        self.context_builder.note_env_change();
+                    }
+                    DepsStepResult::Fresh(_) | DepsStepResult::Skipped(_) => {}
                 }
             }
         }
@@ -2117,7 +2139,7 @@ impl Run {
                             debug!("task history: {err}");
                         }
                     }
-                    Err(eyre!("mise run timed out after {:?}", timeout))
+                    Err(err!("mise run timed out after {:?}", timeout))
                 }
             }
         } else {
@@ -2191,7 +2213,7 @@ impl Run {
         // not started; see the note in docs/daemons.md.
         if !self.skip_deps {
             let scheduled: Vec<Task> = tasks.all_in_creation_order().into_iter().cloned().collect();
-            otel::TaskRunTelemetry::phase(
+            let started = otel::TaskRunTelemetry::phase(
                 self.telemetry.as_ref(),
                 "start daemons",
                 crate::daemons::tasks::start(
@@ -2206,6 +2228,9 @@ impl Run {
                 ),
             )
             .await?;
+            if started {
+                self.context_builder.note_env_change();
+            }
         }
         if let Some(report) = &self.run_report {
             for task in tasks.all_in_creation_order() {
@@ -2500,10 +2525,12 @@ impl Run {
             {
                 Ok(result) => (result, false),
                 Err(payload) => (
-                    Err(eyre!("task panicked: {}", panic_payload_message(&payload))),
+                    Err(err!("task panicked: {}", panic_payload_message(&payload))),
                     true,
                 ),
             };
+            // Whatever it did, a task that starts now has to see it.
+            this.context_builder.note_env_change();
             let abandoned = result.as_ref().is_err_and(never_started);
             if abandoned && let (Some(history), Some(id)) = (&this.task_history, history_run) {
                 history.discard(id);
@@ -2675,7 +2702,7 @@ impl Run {
         config: &Config,
         task: Task,
         deps_for_remove: Arc<Mutex<Deps>>,
-        err: eyre::Report,
+        err: jdx_err::Report,
     ) {
         let prefix = task.estyled_prefix();
         if Settings::get().verbose {
@@ -3128,7 +3155,7 @@ fn history_status(
 /// Whether the task was abandoned before it started, so the run never reached it. A
 /// Ctrl-C that ends the wait for a busy cache input command says so with a different
 /// error than one that ends the wait for the task's own command.
-fn never_started(err: &eyre::Report) -> bool {
+fn never_started(err: &jdx_err::Report) -> bool {
     Error::is_task_interrupted_before_start(err)
         || (ctrlc::is_cancelled() && Error::is_stopped_before_start(err))
 }

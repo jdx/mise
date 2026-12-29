@@ -376,10 +376,10 @@ version = "2026.5.3"
 dependencies = [
  "blake3",
  "expr-lang",
- "eyre",
  "heck",
  "indexmap 2.15.0",
  "itertools 0.16.0",
+ "jdx-err",
  "log",
  "rkyv",
  "serde",
@@ -2283,19 +2283,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "color-eyre"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5920befb47832a6d61ee3a3a846565cfa39b331331e68a3b1d1116630f2f26d"
-dependencies = [
- "backtrace",
- "eyre",
- "indenter",
- "once_cell",
- "owo-colors",
-]
-
-[[package]]
 name = "color-print"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2419,7 +2406,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dec64a10a1f3012c9950a1759c99e09444a61087441a9b1ced0039c21365f859"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.2.17",
+ "cpufeatures 0.3.2",
  "proptest",
  "serde_core",
 ]
@@ -3644,17 +3631,6 @@ dependencies = [
  "pest_derive",
  "regex",
  "serde_json",
-]
-
-[[package]]
-name = "eyre"
-version = "0.6.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c08309dbcc659c5549a24ddb9b27027640641b282ef5768267c7e675558986a3"
-dependencies = [
- "autocfg",
- "indenter",
- "once_cell",
 ]
 
 [[package]]
@@ -6307,28 +6283,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 
 [[package]]
-name = "jdix-brew"
-version = "1.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4eca772385ec585ab876b65017ff9999d2fdceff0fd9172d945117215b9d1eff"
-dependencies = [
- "flate2",
- "hex",
- "jdix-core",
- "object 0.41.1",
- "rustix 1.1.6",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tar",
- "tempfile",
-]
-
-[[package]]
 name = "jdix-conda"
-version = "1.9.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "778dbfba2b8aae8ac3b1296b134f8ad7e8344ebaba428be11461d8395b002dd2"
+checksum = "2f26585f6f7333080d670c43cad43aef301186e531097f96400d3cf11c868107"
 dependencies = [
  "bzip2",
  "hex",
@@ -6347,9 +6305,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-core"
-version = "1.9.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b58a07a246d4f1319de270104666a53e6ea53002e211d1be8a40a33c134cb74"
+checksum = "d5bef75ee79bfabeb712ee40d7f168123d605f738fbd7f90067f95d70e373728"
 dependencies = [
  "http",
  "rustix 1.1.6",
@@ -6358,18 +6316,19 @@ dependencies = [
 
 [[package]]
 name = "jdix-env"
-version = "1.9.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de36ad56b15fa5ea2b3379109a78cd8d83e09250883c333e22d4a827c1d51b61"
+checksum = "a23847313676032a5919e60da2a003ec13a97d7dd58a7cfcedf22a3f28753846"
 dependencies = [
  "jdix-core",
+ "sha2 0.11.3",
 ]
 
 [[package]]
 name = "jdix-index"
-version = "1.9.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2769abe81c428195c4e18db490acd929c26e4aa9ec3ae4b56c8a48c480a6eccf"
+checksum = "64df0b0f35362965fa08435e748da84a10eec40e181a577b0b9053c4f72a6312"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -6382,31 +6341,29 @@ dependencies = [
 
 [[package]]
 name = "jdix-lib"
-version = "1.9.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6cce05265f9244b34f1ad9c6b052f5be8bbc7640aa5e124dde636289adf7fe4"
+checksum = "6db3b5e25dbdf426cc02b4c1982ac3f0532794d4e83a699ae90bb3824b637dcd"
 dependencies = [
  "getrandom 0.4.4",
- "jdix-brew",
- "jdix-conda",
  "jdix-core",
  "jdix-env",
  "jdix-index",
  "jdix-nix-eval",
  "jdix-relocate",
  "jdix-store",
- "rattler_conda_types",
  "rustix 1.1.6",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "jdix-nix-build"
-version = "1.9.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08dc15388d1ed99b57d9ea7d2f643d49a1b51fdd0d7718738156f7b2e5ab1db2"
+checksum = "f1df82cecfe872f517d59e8aeddfec48ce65aca578d33644eb03b0147c330efa"
 dependencies = [
  "agent-bridle-fdguard",
  "base64 0.23.1",
@@ -6416,7 +6373,6 @@ dependencies = [
  "hex",
  "jdix-core",
  "jdix-nix-eval",
- "jdix-nix-runtime",
  "jdix-relocate",
  "jdix-store",
  "md-5",
@@ -6435,9 +6391,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-nix-eval"
-version = "1.9.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aabe110ee81908e8e9aa48ceb5bc96ca66a4daaef991a0537034d913c0ca7497"
+checksum = "ed661d575d33ca01a3fe3eec2267392c74af16dcf879670dbf1587c970b8a574"
 dependencies = [
  "hex",
  "jdix-core",
@@ -6452,26 +6408,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "jdix-nix-runtime"
-version = "1.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "461da43f6e1810d68ee15cb77e2c2f83c39901757bb45ca543832296efb08ccb"
-dependencies = [
- "agent-bridle-fdguard",
- "jdix-core",
- "lzma-rust2 0.26.1",
- "rustix 1.1.6",
- "serde_json",
- "sha2 0.11.3",
- "tar",
- "tempfile",
-]
-
-[[package]]
 name = "jdix-relocate"
-version = "1.9.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebb37d48ed3c8b6d2bb4630a66688f92c6911b1dfcf9311362b2cec84c375c9a"
+checksum = "2889c7c88dadf69b04a329e0dd0f07655d6c8ca3660e24b29ba5a3b5d8055960"
 dependencies = [
  "crc32fast",
  "data-encoding",
@@ -6491,9 +6431,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-store"
-version = "1.9.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ecec3552591f21b175d15c1d90da1141a275cd4dae584d672d759d915129d90"
+checksum = "76586da4e2583e76abb0445c4964a3697254ac46af20af765cfd765d9010f8bc"
 dependencies = [
  "base64 0.23.1",
  "bzip2",
@@ -6509,6 +6449,26 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "zstd",
+]
+
+[[package]]
+name = "jdx-err"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdf6150648e230cd41f5b18062c9043c4d2ac3eb7e773f83d448a268665c3459"
+dependencies = [
+ "jdx-err-derive",
+]
+
+[[package]]
+name = "jdx-err-derive"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "851098d7d4fc8736059811aef005f0e56b53b0f37686621cdfe6fc3d30e5d271"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -7313,7 +7273,6 @@ dependencies = [
  "calm_io",
  "cfg_aliases",
  "chacha20poly1305 0.11.0",
- "color-eyre",
  "color-print",
  "comfy-table",
  "confique",
@@ -7329,7 +7288,6 @@ dependencies = [
  "ed25519-dalek",
  "exec",
  "expr-lang",
- "eyre",
  "flate2",
  "fnox-client",
  "fslock",
@@ -7356,6 +7314,7 @@ dependencies = [
  "jdix-nix-build",
  "jdix-relocate",
  "jdix-store",
+ "jdx-err",
  "jdx-tar",
  "jiff 0.2.46",
  "jiff 1.1.1",
@@ -7390,6 +7349,7 @@ dependencies = [
  "opentelemetry_sdk",
  "packslip",
  "path-absolutize",
+ "pep440_rs",
  "petgraph",
  "phf 0.14.0",
  "phf_codegen 0.14.0",
@@ -7493,8 +7453,8 @@ name = "mise-bootstrap"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
- "eyre",
  "indexmap 2.15.0",
+ "jdx-err",
  "serde",
  "serde_json",
 ]
@@ -7503,7 +7463,7 @@ dependencies = [
 name = "mise-brew-metadata"
 version = "0.1.0"
 dependencies = [
- "eyre",
+ "jdx-err",
  "serde",
  "serde_json",
 ]
@@ -7512,7 +7472,7 @@ dependencies = [
 name = "mise-brew-relocation"
 version = "0.1.0"
 dependencies = [
- "eyre",
+ "jdx-err",
  "log",
  "tempfile",
  "walkdir 3.1.1",
@@ -7525,10 +7485,10 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
- "eyre",
  "futures-util",
  "hex",
  "httpdate",
+ "jdx-err",
  "log",
  "mise-tls",
  "mockito",
@@ -7549,10 +7509,10 @@ dependencies = [
 name = "mise-config"
 version = "0.1.0"
 dependencies = [
- "eyre",
  "globset",
  "heck",
  "indexmap 2.15.0",
+ "jdx-err",
  "jsonschema",
  "mise-bootstrap",
  "schemars 1.2.3",
@@ -7571,11 +7531,11 @@ name = "mise-daemons"
 version = "0.1.0"
 dependencies = [
  "bytesize",
- "eyre",
  "fslock",
  "futures-util",
  "hex",
  "indexmap 2.15.0",
+ "jdx-err",
  "log",
  "mise-config",
  "mise-settings",
@@ -7635,10 +7595,10 @@ name = "mise-oci"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
- "eyre",
  "flate2",
  "futures-util",
  "indexmap 2.15.0",
+ "jdx-err",
  "jdx-tar",
  "jiff 1.1.1",
  "log",
@@ -7666,10 +7626,10 @@ name = "mise-settings"
 version = "2026.9.0"
 dependencies = [
  "confique",
- "eyre",
  "heck",
  "indexmap 2.15.0",
  "itertools 0.16.0",
+ "jdx-err",
  "log",
  "mise-cache-core",
  "mise-config",
@@ -7724,7 +7684,6 @@ dependencies = [
  "demand",
  "diffy",
  "dunce",
- "eyre",
  "file-id",
  "fslock",
  "futures-util",
@@ -7735,6 +7694,7 @@ dependencies = [
  "indexmap 2.15.0",
  "ipnet",
  "itertools 0.16.0",
+ "jdx-err",
  "jdx-tar",
  "jiff 1.1.1",
  "junction",
@@ -7750,6 +7710,7 @@ dependencies = [
  "notify",
  "notify-debouncer-full",
  "once_cell",
+ "p256",
  "path-absolutize",
  "pathdiff",
  "plist",
@@ -7790,13 +7751,13 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "calm_io",
- "eyre",
  "flate2",
  "fslock",
  "futures-util",
  "glob",
  "hex",
  "indoc",
+ "jdx-err",
  "jdx-tar",
  "jiff 1.1.1",
  "log",
@@ -7848,8 +7809,8 @@ dependencies = [
  "comfy-table",
  "console",
  "demand",
- "eyre",
  "itertools 0.16.0",
+ "jdx-err",
  "log",
  "mise-settings",
  "mise-util",
@@ -7884,7 +7845,6 @@ dependencies = [
  "digest 0.11.3",
  "duct",
  "dunce",
- "eyre",
  "flate2",
  "fslock",
  "futures-util",
@@ -7898,6 +7858,7 @@ dependencies = [
  "indoc",
  "insta",
  "itertools 0.16.0",
+ "jdx-err",
  "jdx-tar",
  "jiff 1.1.1",
  "jsonc-parser",
@@ -8961,7 +8922,7 @@ dependencies = [
  "aes-gcm 0.11.1",
  "aes-kw",
  "argon2",
- "base64 0.21.7",
+ "base64 0.23.1",
  "bitfields",
  "block-padding",
  "blowfish",
@@ -9453,7 +9414,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -11055,7 +11016,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
 dependencies = [
  "annotate-snippets",
- "base64 0.21.7",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",

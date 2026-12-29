@@ -7,7 +7,7 @@ use crate::config::{Config, ConfigMap, Settings, SettingsExt, is_global_config};
 use crate::env::PRISTINE_ENV;
 use crate::file::{canonicalize_or_self, display_path, replace_path};
 use crate::toolset::FlakeEnv;
-use eyre::Result;
+use jdx_err::Result;
 use mise_config::flake::FlakeShell;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -79,6 +79,17 @@ pub fn selection_in(files: &ConfigMap) -> Option<Selection> {
         reference: reference(&root, &shell)?,
         project: Some(root),
     })
+}
+
+/// Whether `config` or `MISE_FLAKE` asks for a flake's shell.
+#[cfg_attr(not(nix_store), allow(dead_code))]
+pub fn wanted(config: &Config) -> bool {
+    let named = PRISTINE_ENV
+        .get(FLAKE_ENV)
+        .is_some_and(|value| !value.trim().is_empty());
+    !turned_off()
+        && (named
+            || declared(&config.config_files).is_some_and(|(_, shell)| shell != FlakeShell::Off))
 }
 
 /// Why mise ignores the `[flake]` that `config` has, for a command that would
@@ -252,7 +263,9 @@ impl FlakeLayer {
 
 #[cfg(not(nix_store))]
 pub fn no_backend<T>(what: &str) -> Result<T> {
-    eyre::bail!("{what} requires mise's Nix backend (Linux or macOS, built with the `nix` feature)")
+    jdx_err::bail!(
+        "{what} requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+    )
 }
 
 #[cfg(nix_store)]
@@ -292,7 +305,7 @@ pub async fn selected_layer(
     #[cfg(nix_store)]
     {
         use crate::backend::nix_flake;
-        use eyre::WrapErr;
+        use jdx_err::WrapErr;
         let last = match nix_flake::last_layer(config, selection) {
             Ok(last) => last,
             // A command that prepares nothing works without the shell too.

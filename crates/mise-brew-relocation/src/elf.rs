@@ -18,10 +18,10 @@
 
 use std::path::Path;
 
-use eyre::bail;
+use jdx_err::bail;
 use log::debug;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use super::{Replacement, memmem, replace_text};
 
@@ -77,7 +77,7 @@ fn rd_bytes<const N: usize>(b: &[u8], off: usize) -> Result<[u8; N]> {
     let s = off
         .checked_add(N)
         .and_then(|end| b.get(off..end))
-        .ok_or_else(|| eyre::eyre!("truncated ELF"))?;
+        .ok_or_else(|| jdx_err::err!("truncated ELF"))?;
     Ok(s.try_into()?)
 }
 
@@ -134,7 +134,7 @@ fn read_phdrs(content: &[u8]) -> Result<Vec<Phdr>> {
                 off.checked_add(PHDR_SIZE)
                     .is_some_and(|end| end <= content.len())
             })
-            .ok_or_else(|| eyre::eyre!("truncated ELF program header"))?;
+            .ok_or_else(|| jdx_err::err!("truncated ELF program header"))?;
         phdrs.push(Phdr {
             p_type: rd_u32(content, off)?,
             p_offset: rd_u64(content, off + 8)?,
@@ -158,11 +158,11 @@ fn vaddr_to_offset(phdrs: &[Phdr], vaddr: u64) -> Option<usize> {
 fn read_cstr(content: &[u8], off: usize) -> Result<Vec<u8>> {
     let bytes = content
         .get(off..)
-        .ok_or_else(|| eyre::eyre!("string offset out of bounds"))?;
+        .ok_or_else(|| jdx_err::err!("string offset out of bounds"))?;
     let end = bytes
         .iter()
         .position(|&b| b == 0)
-        .ok_or_else(|| eyre::eyre!("unterminated string in ELF"))?;
+        .ok_or_else(|| jdx_err::err!("unterminated string in ELF"))?;
     Ok(bytes[..end].to_vec())
 }
 
@@ -170,7 +170,7 @@ fn read_cstr(content: &[u8], off: usize) -> Result<Vec<u8>> {
 /// segment that lies in the file.
 fn read_interp(content: &[u8], p: &Phdr) -> Result<Vec<u8>> {
     let start =
-        usize::try_from(p.p_offset).map_err(|_| eyre::eyre!("string offset out of bounds"))?;
+        usize::try_from(p.p_offset).map_err(|_| jdx_err::err!("string offset out of bounds"))?;
     let end = usize::try_from(p.p_filesz)
         .ok()
         .and_then(|sz| start.checked_add(sz))
@@ -247,7 +247,7 @@ pub(super) fn patch(content: &mut Vec<u8>, opts: &LinkageOpts, path: &Path) -> R
     // segment never decide whether, or how, it is rewritten
     let old_interp = match &interp {
         Some(p) => Some(read_interp(content, p).map_err(|e| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "cannot relocate {}: its interpreter does not lie inside PT_INTERP ({e})",
                 path.display()
             )
@@ -307,7 +307,7 @@ pub(super) fn patch(content: &mut Vec<u8>, opts: &LinkageOpts, path: &Path) -> R
             usize::try_from(rp)
                 .ok()
                 .and_then(|rp| st.checked_add(rp))
-                .ok_or_else(|| eyre::eyre!("string offset out of bounds"))?,
+                .ok_or_else(|| jdx_err::err!("string offset out of bounds"))?,
         ),
         _ => None,
     };
@@ -322,7 +322,7 @@ pub(super) fn patch(content: &mut Vec<u8>, opts: &LinkageOpts, path: &Path) -> R
     };
     let old_rpath = match rpath_off {
         Some(off) => Some(read_cstr(&content[..table_end], off).map_err(|e| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "cannot relocate {}: its rpath does not lie inside the dynamic string table \
                  ({e})",
                 path.display()

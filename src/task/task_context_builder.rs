@@ -6,12 +6,14 @@ use crate::env;
 use crate::task::Task;
 use crate::task::task_helpers::canonicalize_path;
 use crate::task::task_tool_scope;
-use crate::toolset::{ProjectToolsOnly, ResolveOptions, Toolset, ToolsetBuilder};
-use eyre::{Result, WrapErr};
+use crate::toolset::env_cache::CachedEnv;
+use crate::toolset::{FullEnv, ProjectToolsOnly, ResolveOptions, Toolset, ToolsetBuilder};
 use indexmap::IndexMap;
+use jdx_err::{Result, WrapErr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock as Lazy;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 type EnvResolutionResult = (
@@ -29,6 +31,19 @@ pub(crate) struct TaskEnvKeys {
     pub(crate) mise: BTreeSet<String>,
     /// keys whose task-env `default` directive rendered (and did not yield to a value)
     pub(crate) rendered_defaults: BTreeSet<String>,
+}
+
+/// Where a task's env comes from, as [`TaskContextBuilder::resolve_task_env_with_config`]
+/// found it.
+struct TaskEnvSource<'a> {
+    /// The config files of the task's own hierarchy; `None` for the current project's.
+    files: Option<&'a crate::config::ConfigMap>,
+    /// The view of a `mise_env` task.
+    view: Option<&'a Arc<Config>>,
+    /// The view of the daemons the current config left out.
+    left_out: Option<&'a Config>,
+    config_path: &'a Path,
+    hierarchy_dir: &'a Path,
 }
 
 /// The config-level `[env]` of a monorepo task's own hierarchy, for a secrets source.
@@ -55,6 +70,49 @@ type ToolsetCacheKey = (PathBuf, PathBuf, ProjectToolsOnly, Option<String>);
 /// The last part says whether the project's flake shell is in the env, which a sandboxed task
 /// goes without.
 type EnvKey = (PathBuf, PathBuf, bool, Option<String>, bool);
+
+/// The env of the tasks that share an [`EnvKey`], resolved by the first of them, and the
+/// [`CurrentEnv::changes`] there were when it started.
+type EnvCell = (usize, Arc<tokio::sync::OnceCell<EnvResolutionResult>>);
+
+/// The current config's `[env]` for the tasks of one run.
+///
+/// Loading the config resolved it, and most runs need nothing else. A task that starts after
+/// something ran must see what that changed, such as a file a value reads, so `[env]` is then
+/// resolved again, once for all the tasks that start before the next change. The same goes for
+/// one that may come from the env cache, which can hold what an earlier run resolved.
+#[derive(Default)]
+struct CurrentEnv {
+    /// How many times something ran that may have changed what `[env]` resolves to.
+    changes: AtomicUsize,
+    /// The config resolved after that many changes.
+    latest: std::sync::Mutex<(usize, Arc<tokio::sync::OnceCell<Arc<Config>>>)>,
+}
+
+impl CurrentEnv {
+    async fn config(&self, config: &Arc<Config>) -> Result<Arc<Config>> {
+        let (changes, cell) = {
+            let mut latest = self.latest.lock().unwrap();
+            let changes = self.changes.load(Ordering::SeqCst);
+            if changes == 0 && !CachedEnv::is_enabled() {
+                return Ok(config.clone());
+            }
+            if latest.0 != changes {
+                *latest = (changes, Default::default());
+            }
+            (changes, latest.1.clone())
+        };
+        cell.get_or_try_init(|| async {
+            // What the load resolved itself is current until something changes.
+            match config.env_results().await? {
+                env if changes == 0 && !env.from_cache => Ok(config.with_env_uncached(env)),
+                _ => config.with_env_resolved_again().await,
+            }
+        })
+        .await
+        .cloned()
+    }
+}
 
 type ViewCache = IndexMap<(PathBuf, Option<String>), Arc<tokio::sync::OnceCell<Arc<Config>>>>;
 
@@ -106,7 +164,9 @@ pub struct TaskContextBuilder {
     /// Keyed like `toolset_cache`, plus whether the env came from the task's own config
     /// hierarchy: a task of the same config that runs in the project root (`dir = "{{cwd}}"`)
     /// takes the current project's env instead, so the two must not share an entry.
-    env_resolution_cache: RwLock<IndexMap<EnvKey, EnvResolutionResult>>,
+    env_resolution_cache: RwLock<IndexMap<EnvKey, EnvCell>>,
+    /// Shared by the clones: the executor's builder is one, and what runs is noted on either.
+    current_env: Arc<CurrentEnv>,
     /// The config-level `[env]` results of a monorepo hierarchy, run once per hierarchy: the
     /// task's own env preparation and the secrets source env both consume it, so a
     /// `_.source`/module script (a credential refresher, say) is not executed twice.
@@ -131,6 +191,7 @@ impl Clone for TaskContextBuilder {
                 self.tool_request_set_cache.read().unwrap().clone(),
             ),
             env_resolution_cache: RwLock::new(self.env_resolution_cache.read().unwrap().clone()),
+            current_env: self.current_env.clone(),
             hierarchy_env_cache: RwLock::new(self.hierarchy_env_cache.read().unwrap().clone()),
             backend_aliases_cache: RwLock::new(self.backend_aliases_cache.read().unwrap().clone()),
             flake: self.flake.clone(),
@@ -146,12 +207,19 @@ impl TaskContextBuilder {
             toolset_cache: RwLock::new(IndexMap::new()),
             tool_request_set_cache: RwLock::new(IndexMap::new()),
             env_resolution_cache: RwLock::new(IndexMap::new()),
+            current_env: Default::default(),
             hierarchy_env_cache: RwLock::new(IndexMap::new()),
             backend_aliases_cache: RwLock::new(IndexMap::new()),
             flake: None,
             project_shells: None,
             host_shells: None,
         }
+    }
+
+    /// Note that something ran that may have changed what `[env]` resolves to: a task, a tool
+    /// install, a `[deps]` step or a daemon. A task that starts later has it resolved again.
+    pub fn note_env_change(&self) {
+        self.current_env.changes.fetch_add(1, Ordering::SeqCst);
     }
 
     /// `resolve_env_directives` for a monorepo hierarchy's config entries, shared only between
@@ -892,13 +960,7 @@ impl TaskContextBuilder {
         task: &Task,
         task_cf: Option<&Arc<dyn ConfigFile>>,
         ts: &Toolset,
-    ) -> Result<(
-        BTreeMap<String, String>,
-        Vec<(String, String)>,
-        Option<IndexMap<String, String>>,
-        BTreeSet<String>,
-        TaskEnvKeys,
-    )> {
+    ) -> Result<EnvResolutionResult> {
         // Load task config files for monorepo and `mise_env` tasks (reused for both vars and
         // env resolution)
         let task_config_files = self.task_config_files(config, task, task_cf).await?;
@@ -909,30 +971,9 @@ impl TaskContextBuilder {
             Some(_) => config.clone(),
             None => Self::env_config(config, task).await?,
         };
+        // A redirected config was resolved just now, for this task.
+        let is_current = Arc::ptr_eq(config, &env_config);
         let config = &env_config;
-
-        // Get env entries - load the FULL config hierarchy for monorepo tasks
-        let all_config_env_entries: Vec<(EnvDirective, PathBuf)> =
-            if let Some(ref task_config_files) = task_config_files {
-                // Extract env entries from all config files in the task's hierarchy
-                let dir = Box::pin(Self::files_dir(config, task, task_cf)).await?;
-                Self::hierarchy_env_entries(task_config_files, &dir, left_out.as_deref())?
-            } else {
-                // For regular tasks OR monorepo tasks that run in cwd:
-                // Use ALL config files from the current project (including MISE_ENV-specific ones)
-                // This fixes env inheritance for tasks with dir="{{cwd}}"
-                config
-                    .config_files
-                    .iter()
-                    .rev()
-                    .filter_map(|(source, cf)| {
-                        cf.env_entries()
-                            .ok()
-                            .map(|entries| entries.into_iter().map(move |e| (e, source.clone())))
-                    })
-                    .flatten()
-                    .collect()
-            };
 
         // Early return if no special context needed
         // Check using task_cf entries for compatibility with existing logic
@@ -957,7 +998,30 @@ impl TaskContextBuilder {
             ts.flake.is_some(),
         );
 
-        // Check cache first if task has no task-specific env directives or tools
+        let resolve = || async {
+            let config = &match task_config_files {
+                None if is_current && view.is_none() => self.current_env.config(config).await?,
+                _ => config.clone(),
+            };
+            self.resolve_config_and_task_env(
+                config,
+                task,
+                task_cf,
+                ts,
+                TaskEnvSource {
+                    files: task_config_files.as_ref(),
+                    view: view.as_ref(),
+                    left_out: left_out.as_deref(),
+                    config_path: &config_path,
+                    hierarchy_dir: &hierarchy_dir,
+                },
+            )
+            .await
+        };
+
+        // Tasks without env directives or tools of their own share one env. Those that start
+        // together wait for the first to resolve it. One that starts after a change does not
+        // wait for a resolution that may have read the old values.
         if left_out.is_none()
             && task.env.0.is_empty()
             && task.inherited_env.0.is_empty()
@@ -965,24 +1029,52 @@ impl TaskContextBuilder {
             && task.tools.is_empty()
             && task.enable_tools.is_none()
         {
-            let cache = self
-                .env_resolution_cache
-                .read()
-                .expect("env_resolution_cache RwLock poisoned");
-            if let Some(cached) = cache.get(&cache_key) {
+            let cell = {
+                let changes = self.current_env.changes.load(Ordering::SeqCst);
+                let mut cache = self
+                    .env_resolution_cache
+                    .write()
+                    .expect("env_resolution_cache RwLock poisoned");
+                let shared = cache.entry(cache_key).or_default();
+                if shared.0 != changes && !shared.1.initialized() {
+                    *shared = (changes, Default::default());
+                }
+                shared.1.clone()
+            };
+            if cell.initialized() {
                 trace!(
                     "task {} using cached env resolution from {}",
                     task.name,
                     config_path.display()
                 );
-                return Ok(cached.clone());
             }
+            return Box::pin(cell.get_or_try_init(resolve)).await.cloned();
         }
+        Box::pin(resolve()).await
+    }
+
+    /// The env of `task` from the config it was found to use, for
+    /// [`Self::resolve_task_env_with_config`].
+    async fn resolve_config_and_task_env(
+        &self,
+        config: &Arc<Config>,
+        task: &Task,
+        task_cf: Option<&Arc<dyn ConfigFile>>,
+        ts: &Toolset,
+        source: TaskEnvSource<'_>,
+    ) -> Result<EnvResolutionResult> {
+        let TaskEnvSource {
+            files: task_config_files,
+            view,
+            left_out,
+            config_path,
+            hierarchy_dir,
+        } = source;
 
         // A task of another project starts from the process env and its own toolset, not
         // from the current project's env: its own hierarchy's `[env]` is resolved below.
         // A `mise_env` task takes it all from its view instead, as `mise -E` would.
-        let base = match task_config_files.as_ref().filter(|_| view.is_none()) {
+        let base = match task_config_files.filter(|_| view.is_none()) {
             Some(files) => {
                 // the task's own wrappers, which the shims written for the current project
                 // may not include
@@ -991,81 +1083,62 @@ impl TaskContextBuilder {
                     Some(task_cf) if task.mise_env().is_none() => {
                         task_cf.get_path().parent().unwrap_or(task_cf.get_path())
                     }
-                    _ => hierarchy_dir.as_path(),
+                    _ => hierarchy_dir,
                 };
                 Some(ts.task_base_env(config, files, task_dir).await?)
             }
             None => None,
         };
-        let (mut env, mut env_remove, mut mise_keys) = match (&base, &view) {
-            (Some(base), _) => (base.env.clone(), BTreeSet::new(), base.keys.clone()),
+        let FullEnv {
+            mut env,
+            mut env_remove,
+            keys: mut mise_keys,
+            mut redaction_exclusions,
+        } = match (&base, view) {
+            (Some(base), _) => FullEnv {
+                env: base.env.clone(),
+                env_remove: BTreeSet::new(),
+                keys: base.keys.clone(),
+                redaction_exclusions: BTreeSet::new(),
+            },
             (None, Some(view)) => {
-                if let Some(files) = &task_config_files {
+                if let Some(files) = task_config_files {
                     crate::shims::ensure_command_wrapper_shims_for(files, ts)?;
                 }
                 // scripts the view already ran are not run again
-                ts.full_env_with_removals_and_keys(view).await?
+                ts.full_env_for_task(view).await?
             }
-            (None, None) => ts.full_env_with_removals_and_keys(config).await?,
+            // the config's `[env]` is in it, as in the env of any other command
+            (None, None) => ts.full_env_for_task(config).await?,
         };
         // env directives run with the task's environments, as its command does
         if let Some(envs) = task.environments() {
             envs.insert_child_vars(&mut env);
         }
         let (tera_ctx, resolved_vars) = self
-            .build_tera_context(task, task_cf, ts, config, task_config_files.as_ref())
+            .build_tera_context(task, task_cf, ts, config, task_config_files)
             .await?;
 
-        // Resolve config-level env from ALL config files, not just task_cf
-        //
-        // This path replays config directives to resolve them relative to the task's
-        // config hierarchy. Start that replay with caller values that the already
-        // resolved config removed: a `required` directive must still be able to
-        // validate the original caller value before a later directive removes it.
-        // The replay's EnvResults and env_remove set keep those values out of the
-        // final task environment.
-        let mut config_resolution_env = env.clone();
-        for key in &env_remove {
-            if let Some(value) = env::PRISTINE_ENV.get(key) {
-                config_resolution_env.insert(key.clone(), value.clone());
-            }
-        }
-        let config_env_results = if let Some(view) = &view {
-            // Already in `env`, so only what the task env below still reads from it
-            EnvResults {
-                redaction_exclusions: view.env_results().await?.redaction_exclusions.clone(),
-                ..Default::default()
-            }
-        } else if task_config_files.is_some() {
-            self.hierarchy_env_results(
-                config,
-                &config_path,
-                &tera_ctx,
-                &config_resolution_env,
-                all_config_env_entries,
-            )
-            .await?
-        } else {
-            self.resolve_env_directives(
-                config,
-                &tera_ctx,
-                &config_resolution_env,
-                all_config_env_entries,
-            )
-            .await?
-        };
         let flake_leading: Vec<PathBuf> = ts
             .explicit_flake()
             .into_iter()
             .flat_map(|layer| layer.path())
             .collect();
-        Self::apply_env_results_with_leading(
-            &mut env,
-            &mut env_remove,
-            &config_env_results,
-            &flake_leading,
-        );
-        if let Some(ref base) = base {
+        // The `[env]` of a task of another project comes from all the config files of its own
+        // hierarchy. That of the current project, or of the view, is in `env` already:
+        // resolving it once more on top of itself would run its commands again and apply a
+        // value that extends its own variable twice.
+        if let (Some(base), Some(files)) = (&base, task_config_files) {
+            let entries = Self::hierarchy_env_entries(files, hierarchy_dir, left_out)?;
+            let config_env_results = self
+                .hierarchy_env_results(config, config_path, &tera_ctx, &env, entries)
+                .await?;
+            Self::apply_env_results_with_leading(
+                &mut env,
+                &mut env_remove,
+                &config_env_results,
+                &flake_leading,
+            );
             let path = if config_env_results.env.contains_key(&*env::PATH_KEY) {
                 // the hierarchy set PATH itself, usually around `{{ env.PATH }}`, which holds the
                 // base path (wrappers, tool paths, then the inherited entries): keep it and put
@@ -1106,16 +1179,17 @@ impl TaskContextBuilder {
                 )
             };
             env.insert(env::PATH_KEY.to_string(), path);
-        }
-        mise_keys.extend(config_env_results.env.keys().cloned());
+            mise_keys.extend(config_env_results.env.keys().cloned());
 
-        // Register config-level redactions resolved through the task context
-        if !config_env_results.redactions.is_empty() {
-            config.add_redactions_excluding(
-                config_env_results.redactions.iter().cloned(),
-                &env,
-                &config_env_results.redaction_exclusions,
-            );
+            // Register config-level redactions resolved through the task context
+            if !config_env_results.redactions.is_empty() {
+                config.add_redactions_excluding(
+                    config_env_results.redactions.iter().cloned(),
+                    &env,
+                    &config_env_results.redaction_exclusions,
+                );
+            }
+            redaction_exclusions = config_env_results.redaction_exclusions;
         }
 
         // An explicit flake shell is the top layer, over the hierarchy's env too, so the
@@ -1159,44 +1233,15 @@ impl TaskContextBuilder {
             .into_iter()
             .chain(hierarchy_redact_keys)
             .chain(task_env_results.redactions.iter().cloned());
-        let mut redaction_exclusions = config_env_results.redaction_exclusions.clone();
-        for key in task_env_results.env.keys() {
+        for key in task_env_results
+            .env
+            .keys()
+            .chain(&task_env_results.redactions)
+        {
             crate::config::env_directive::remove_name(&mut redaction_exclusions, key);
         }
         redaction_exclusions.extend(task_env_results.redaction_exclusions.iter().cloned());
         config.add_redactions_excluding(task_redact_keys, &env, &redaction_exclusions);
-
-        // Cache the result if no task-specific env directives or tools
-        if left_out.is_none()
-            && task.env.0.is_empty()
-            && task.inherited_env.0.is_empty()
-            && task.overlay_env.is_empty()
-            && task.tools.is_empty()
-            && task.enable_tools.is_none()
-        {
-            let mut cache = self
-                .env_resolution_cache
-                .write()
-                .expect("env_resolution_cache RwLock poisoned");
-            // Double-check: another thread may have populated while we were resolving
-            cache.entry(cache_key).or_insert_with(|| {
-                trace!(
-                    "task {} cached env resolution to {}",
-                    task.name,
-                    config_path.display()
-                );
-                (
-                    env.clone(),
-                    task_env.clone(),
-                    resolved_vars.clone(),
-                    env_remove.clone(),
-                    TaskEnvKeys {
-                        mise: mise_keys.clone(),
-                        rendered_defaults: rendered_defaults.clone(),
-                    },
-                )
-            });
-        }
 
         Ok((
             env,
@@ -1250,7 +1295,8 @@ impl TaskContextBuilder {
         config: &Arc<Config>,
         task_config_files: Option<&IndexMap<PathBuf, Arc<dyn ConfigFile>>>,
     ) -> Result<(tera::Context, Option<IndexMap<String, String>>)> {
-        let mut tera_ctx = ts.tera_ctx(config).await?.clone();
+        // Without an env: resolving directives with it adds the one they start from.
+        let mut tera_ctx = ts.tera_ctx_without_env(config);
         if let Some(root) = task_cf
             .and_then(|cf| cf.project_root())
             .or_else(|| task.config_root.clone())

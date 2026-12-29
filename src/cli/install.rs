@@ -22,8 +22,8 @@ use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::ProgressIcon;
 use crate::ui::resolve_progress;
 use crate::{config, env, exit, hooks};
-use eyre::{Result, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, err};
 use jiff::Timestamp;
 use path_absolutize::Absolutize;
 use std::path::PathBuf;
@@ -197,20 +197,20 @@ pub(crate) fn reject_os_excluded(requests: Vec<ToolRequest>) -> Result<Vec<ToolR
             if tr.os().is_none()
                 && let Some(os) = tr.ba().alias_metadata().os
             {
-                eyre::bail!(
+                jdx_err::bail!(
                     "{} is not available on {}: the `os` of its [tool_alias] lists {}",
                     tr.ba().short,
                     *crate::platform::OS,
                     os.join(", ")
                 );
             }
-            eyre::bail!(
+            jdx_err::bail!(
                 "{} is not available on {}",
                 tr.ba().short,
                 *crate::platform::OS
             );
         }
-        eyre::bail!(
+        jdx_err::bail!(
             "{} is not available on {}: its `os` option lists {os}",
             tr.ba().short,
             *crate::platform::OS
@@ -270,13 +270,13 @@ impl Install {
             })
             .await?;
             if !scopes.is_empty() {
-                eyre::ensure!(
+                jdx_err::ensure!(
                     Settings::get().lockfile_enabled(),
                     "native packages require lockfile = true"
                 );
                 if !locked && !config.lockfile_creation_enabled() {
                     for scope in &scopes {
-                        eyre::ensure!(
+                        jdx_err::ensure!(
                             crate::lockfile::generate::has_previous_file(&config, &scope.path),
                             "missing native package lockfile {}. Run `mise lock` or set lockfile = true in config",
                             scope.path.display()
@@ -886,7 +886,7 @@ impl Install {
         config: Arc<Config>,
         mut task_requests: Vec<ToolRequest>,
         packages_pending: bool,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         let mut monorepo_union = if self.monorepo {
             Some(config.monorepo_install_union().await?)
         } else {
@@ -1012,6 +1012,10 @@ impl Install {
             }
             measure!("run_postinstall_hook", {
                 info!("all tools are installed");
+                if !self.is_dry_run() {
+                    // No reshim follows, and this may be the first mise sees of the project.
+                    Box::pin(crate::shims::ensure_static_shims(&install_config)).await;
+                }
                 // Nothing was installed, but postinstall still runs (idempotent
                 // project setup relies on it); MISE_INSTALLED_TOOLS is [] so hooks
                 // can guard on actual installs. (#10574)
@@ -1236,7 +1240,7 @@ fn configured_versions(installed: &[ToolVersion], ts: &Toolset) -> Vec<ToolVersi
 /// error would replace the reason the tool failed to install.
 pub(super) fn combine_install_and_rebuild(install: Result<()>, rebuild: Result<()>) -> Result<()> {
     match (install, rebuild) {
-        (Err(install), Err(rebuild)) => Err(eyre!("{install:#}\n{rebuild:#}")),
+        (Err(install), Err(rebuild)) => Err(err!("{install:#}\n{rebuild:#}")),
         (Err(install), Ok(())) => Err(install),
         (Ok(()), rebuild) => rebuild,
     }
@@ -1254,7 +1258,7 @@ fn combine_with_skills(install: Result<()>, failed: &[String]) -> Result<()> {
             warn!("{skills}");
             Err(install)
         }
-        Ok(()) => Err(eyre!(skills)),
+        Ok(()) => Err(err!(skills)),
     }
 }
 

@@ -6,7 +6,7 @@ use crate::daemons::{
 };
 use crate::file::display_path;
 use crate::ui::prompt::{self, Confirmation};
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use std::path::PathBuf;
 
 /// [experimental] Manage project daemons with pitchfork
@@ -310,7 +310,7 @@ impl Daemons {
         let root = config
             .project_root
             .as_deref()
-            .ok_or_else(|| eyre::eyre!("mise daemons requires a project configuration"))?;
+            .ok_or_else(|| jdx_err::err!("mise daemons requires a project configuration"))?;
         // The dashboard is global to the supervisor, not one invocation per daemon root.
         if action == "tui" {
             if args.first().is_some_and(|arg| !arg.starts_with('-')) {
@@ -1291,7 +1291,7 @@ fn split_args(action: &str, args: &[String]) -> Result<(Vec<String>, Vec<String>
                 Some(value) => value.to_string(),
                 None => args
                     .next()
-                    .ok_or_else(|| eyre::eyre!("--group requires a value"))?
+                    .ok_or_else(|| jdx_err::err!("--group requires a value"))?
                     .clone(),
             };
             if value.is_empty() {
@@ -1304,7 +1304,7 @@ fn split_args(action: &str, args: &[String]) -> Result<(Vec<String>, Vec<String>
         if takes_value(action, arg) {
             let value = args
                 .next()
-                .ok_or_else(|| eyre::eyre!("{arg} requires a value"))?;
+                .ok_or_else(|| jdx_err::err!("{arg} requires a value"))?;
             flags.push(value.clone());
         } else if action == "start"
             && arg == "--bump"

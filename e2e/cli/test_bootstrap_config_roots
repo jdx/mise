@@ -292,3 +292,27 @@ assert_succeed "mise bootstrap dotfiles add '$nested_tree' --path '$root_a/mise.
 duplicate_target="$PWD/duplicate.conf"
 echo duplicate >"$duplicate_target"
 assert_succeed "mise bootstrap dotfiles add '$duplicate_target' '$PWD/roots/../duplicate.conf' --path '$root_b/mise.toml' --no-apply --dry-run --yes"
+
+# A dry run leaves out a root's config that a dotfile entry removes, as a real run does,
+# also when the entry names it through a symlinked folder
+absent_root="$PWD/absent-root"
+mkdir -p "$absent_root" kept-root
+echo '[vars]' >kept-root/mise.toml
+ln -s absent-root absent-link
+cat <<'TOML' >"$absent_root/mise.toml"
+[dotfiles]
+"~/.from-absent-root" = { content = "x", requires_tools = true }
+TOML
+cat <<TOML >mise.toml
+[bootstrap]
+config_roots = ["absent-root", "kept-root"]
+TOML
+assert_contains "mise bootstrap --only dotfiles --dry-run" ".from-absent-root"
+cat <<TOML >>mise.toml
+
+[dotfiles]
+"$PWD/absent-link/mise.toml" = { mode = "absent" }
+TOML
+assert_not_contains "mise bootstrap --only dotfiles --dry-run" ".from-absent-root"
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert_fail "test -e ~/.from-absent-root"

@@ -3,7 +3,7 @@
 //! Keep a shared lock on the same directory as the mise-pkg installer. Any
 //! future collector must take it exclusively and reject unfinished workloads.
 use super::super::super::gc;
-use eyre::{Result, bail, ensure};
+use jdx_err::{Result, bail, ensure};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};

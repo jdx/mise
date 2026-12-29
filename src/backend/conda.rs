@@ -18,12 +18,12 @@ use crate::{backend::Backend, dirs, parallel};
 use crate::{file, hash};
 use async_trait::async_trait;
 use base64::{Engine, prelude::BASE64_STANDARD};
-use eyre::{Result, WrapErr};
 use http::header::{
     ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, HeaderValue, TRANSFER_ENCODING,
 };
 use http::{Extensions, Method, StatusCode};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr};
 use mise_util::untrusted_hosts::{current_tool_scope, in_tool_scope};
 use rattler::install::{InstallDriver, InstallOptions, PythonInfo, link_package};
 use rattler_conda_types::package::{
@@ -138,7 +138,7 @@ struct HttpPolicyMiddleware {
 
 /// A `url_replacements` rewrite that [`HttpPolicyMiddleware`] refused to send.
 ///
-/// `reqwest_middleware` wants a `std::error::Error`, which `eyre::Report` is not.
+/// `reqwest_middleware` wants a `std::error::Error`, which `jdx_err::Report` is not.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct UrlReplacementRefused(String);
@@ -317,7 +317,7 @@ impl Middleware for HttpPolicyMiddleware {
         }
         let original = request.url().clone();
         let method = request.method().clone();
-        let refused = |err: eyre::Report| {
+        let refused = |err: jdx_err::Report| {
             reqwest_middleware::Error::middleware(UrlReplacementRefused(format!("{err:#}")))
         };
         // The client decodes no `Content-Encoding`, so that the bytes a
@@ -415,7 +415,7 @@ impl<'a> CondaOptions<'a> {
         let root_dir = std::env::current_dir().unwrap_or_else(|_| dirs::HOME.to_path_buf());
         let config = ChannelConfig::default_with_root_dir(root_dir);
         Channel::from_str(&name, &config)
-            .map_err(|e| eyre::eyre!("invalid conda channel '{}': {}", name, e))
+            .map_err(|e| jdx_err::err!("invalid conda channel '{}': {}", name, e))
     }
 
     fn lockfile_options(&self) -> BTreeMap<String, String> {
@@ -460,7 +460,7 @@ impl CondaBackend {
     /// The conda platform of the running host
     pub(crate) fn current_conda_platform() -> Result<CondaPlatform> {
         CondaPlatform::current()
-            .ok_or_else(|| eyre::eyre!("conda backend does not support this platform"))
+            .ok_or_else(|| jdx_err::err!("conda backend does not support this platform"))
     }
 
     pub(crate) fn detect_virtual_packages(
@@ -472,7 +472,7 @@ impl CondaBackend {
             Some(&dirs::CACHE.join("conda")),
         )
         .map(|vp| vp.into_generic_virtual_packages().collect())
-        .map_err(|e| eyre::eyre!("failed to detect conda virtual packages: {e}"))
+        .map_err(|e| jdx_err::err!("failed to detect conda virtual packages: {e}"))
     }
 
     /// Deduplicate records that share the same archive identifier
@@ -573,7 +573,7 @@ impl CondaBackend {
             .query([channel], [platform, CondaPlatform::NoArch], specs.to_vec())
             .recursive(true)
             .await
-            .map_err(|e| eyre::eyre!("failed to fetch repodata: {}", gateway.failure(e)))?
+            .map_err(|e| jdx_err::err!("failed to fetch repodata: {}", gateway.failure(e)))?
             .to_vec();
         Ok(repodata)
     }
@@ -594,7 +594,7 @@ impl CondaBackend {
                 [MatchSpec::from(name)],
             )
             .await
-            .map_err(|e| eyre::eyre!("{}", gateway.failure(e)))?;
+            .map_err(|e| jdx_err::err!("{}", gateway.failure(e)))?;
         Ok(repodata.to_vec())
     }
 
@@ -611,11 +611,11 @@ impl CondaBackend {
         cutoff: Option<ReleaseCutoff>,
     ) -> Result<Vec<RepoDataRecord>> {
         let fetched = fetch.await.map_err(|_| {
-            eyre::eyre!("failed to fetch conda repodata for {tool_name} for {target}")
+            jdx_err::err!("failed to fetch conda repodata for {tool_name} for {target}")
         })?;
         Self::solve_records(fetched, specs, platform, cutoff).map_err(|_| {
             let before = cutoff.map(|c| c.before);
-            eyre::eyre!("{}", lock_solve_failure(tool_name, target, before))
+            jdx_err::err!("{}", lock_solve_failure(tool_name, target, before))
         })
     }
 
@@ -633,13 +633,13 @@ impl CondaBackend {
         let start = Self::released_before(&records, &specs, cutoff);
         let Some(cutoff) = cutoff else {
             return Self::solve_available(start, &specs, &virtual_packages)
-                .map_err(|e| eyre::eyre!("conda solve failed: {}", e));
+                .map_err(|e| jdx_err::err!("conda solve failed: {}", e));
         };
         let has_newer_builds = start
             .iter()
             .any(|record| !cutoff.is_old_enough(&record.package_record));
         let failed = |e: SolveError| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "conda solve failed under the minimum_release_age cutoff {}: {e}",
                 cutoff.before
             )
@@ -826,14 +826,14 @@ impl CondaBackend {
         main_url: &str,
     ) -> Result<()> {
         if Self::channel_root(&package.url) != Self::channel_root(main_url) {
-            eyre::bail!(
+            jdx_err::bail!(
                 "refusing the conda package {key} in mise.lock: its url is not in the channel of the tool, which all its dependencies come from. Run `mise lock` to resolve the tool again"
             );
         }
         match key.rsplit_once('@') {
             Some((_, tag)) => {
                 if tag != Self::channel_tag(&package.url) {
-                    eyre::bail!(
+                    jdx_err::bail!(
                         "refusing the conda package {key} in mise.lock: its key names another channel than its url. Run `mise lock` to resolve the tool again"
                     );
                 }
@@ -872,7 +872,7 @@ impl CondaBackend {
             return Ok(true);
         };
         let Some((algo, expected_hex)) = expected.split_once(':') else {
-            eyre::bail!(
+            jdx_err::bail!(
                 "invalid checksum {expected:?} for {}: expected <algorithm>:<hex>",
                 path.display()
             );
@@ -1090,7 +1090,7 @@ impl CondaBackend {
             // The file name, not the URL: a channel can carry its token in the path.
             let path = url.split(['?', '#']).next().unwrap_or(url);
             let filename = path.rsplit('/').next().unwrap_or(path);
-            return Err(eyre::eyre!(
+            return Err(jdx_err::err!(
                 "checksum mismatch for {filename}: expected {display_checksum}"
             ));
         }
@@ -1129,7 +1129,7 @@ impl CondaBackend {
             .wrap_err_with(|| format!("failed to extract {}", archive.display()))?;
         rattler_package_streaming::tokio::fs::extract(archive, dest)
             .await
-            .map_err(|e| eyre::eyre!("failed to extract {}: {}", archive.display(), e))?;
+            .map_err(|e| jdx_err::err!("failed to extract {}: {}", archive.display(), e))?;
         Ok(())
     }
 
@@ -1342,7 +1342,7 @@ impl CondaBackend {
                     .is_some_and(|first| first.eq_ignore_ascii_case(CLOBBERS_DIR))
             });
             if !path.to_str().is_some_and(file::is_safe_relative_path) || in_clobbers {
-                eyre::bail!(
+                jdx_err::bail!(
                     "refusing to install conda package {}: it has the unsafe path {}, which is not a plain path inside the environment",
                     archive.display(),
                     path.display()
@@ -1352,7 +1352,7 @@ impl CondaBackend {
         let name = index_json.name.as_normalized();
         let clobbers = prefix.path().join(CLOBBERS_DIR).join(name);
         if !file::is_plain_file_name(name) || clobbers.symlink_metadata().is_ok() {
-            eyre::bail!(
+            jdx_err::bail!(
                 "refusing to install conda package {}: it cannot be linked under the name {name:?}, which is not a plain file name or is already used by another package in the environment",
                 archive.display()
             );
@@ -1441,7 +1441,7 @@ impl CondaBackend {
             };
             paths = link_package(package_dir, prefix, driver, install_options)
                 .await
-                .map_err(|e| eyre::eyre!("failed to link {}: {}", archive.display(), e))?;
+                .map_err(|e| jdx_err::err!("failed to link {}: {}", archive.display(), e))?;
             file::ensure_symlinks_stay_within(prefix.path()).wrap_err_with(|| {
                 format!(
                     "refusing to install conda package {}: together with the packages linked before it, it has a symlink that leads outside the environment",
@@ -1460,7 +1460,7 @@ impl CondaBackend {
         };
         let files = link_package(package_dir, prefix, driver, install_options)
             .await
-            .map_err(|e| eyre::eyre!("failed to link {}: {}", archive.display(), e))?;
+            .map_err(|e| jdx_err::err!("failed to link {}: {}", archive.display(), e))?;
         paths.extend(files);
         Ok(InstalledPackage {
             index: index_json,
@@ -1581,7 +1581,7 @@ impl CondaBackend {
         let main_record = main_vec
             .into_iter()
             .next()
-            .ok_or_else(|| eyre::eyre!("main package {} not found in solve result", tool_name))?;
+            .ok_or_else(|| jdx_err::err!("main package {} not found in solve result", tool_name))?;
 
         // Build ordered list: deps first, main last
         let mut all_records = dep_records;
@@ -1606,7 +1606,7 @@ impl CondaBackend {
         file::remove_all(&install_path)?;
         file::create_dir_all(&install_path)?;
         let prefix = Prefix::create(&install_path)
-            .map_err(|e| eyre::eyre!("failed to create conda prefix: {}", e))?;
+            .map_err(|e| jdx_err::err!("failed to create conda prefix: {}", e))?;
         let driver = InstallDriver::default();
 
         let mut packages = Vec::new();
@@ -1672,9 +1672,9 @@ impl CondaBackend {
         tool: &str,
         platform_key: &str,
         checksum: Option<&str>,
-    ) -> Option<eyre::Report> {
+    ) -> Option<jdx_err::Report> {
         let checksum = checksum.filter(|c| !hash::is_well_formed_checksum(c))?;
-        Some(eyre::eyre!(
+        Some(jdx_err::err!(
             "Invalid lockfile checksum {checksum:?} for {tool} on platform {platform_key} (--locked mode)\n\
             hint: Run `mise lock` to record checksums"
         ))
@@ -1691,10 +1691,10 @@ impl CondaBackend {
         main_url: &str,
         deps: &[String],
         require_checksum: bool,
-    ) -> Option<eyre::Report> {
+    ) -> Option<jdx_err::Report> {
         for key in deps {
             let Some(package) = lockfile.get_conda_package(platform_key, key) else {
-                return Some(eyre::eyre!(
+                return Some(jdx_err::err!(
                     "conda package {key} of {tool} is not in the [conda-packages] section of mise.lock for platform {platform_key} (--locked mode)\n\
                     hint: Run `mise lock` to record it"
                 ));
@@ -1704,13 +1704,13 @@ impl CondaBackend {
             }
             match package.checksum.as_deref() {
                 Some(checksum) if !hash::is_well_formed_checksum(checksum) => {
-                    return Some(eyre::eyre!(
+                    return Some(jdx_err::err!(
                         "Invalid lockfile checksum {checksum:?} for conda package {key} of {tool} on platform {platform_key} (--locked mode)\n\
                         hint: Run `mise lock` to record checksums"
                     ));
                 }
                 None if require_checksum => {
-                    return Some(eyre::eyre!(
+                    return Some(jdx_err::err!(
                         "No lockfile checksum found for conda package {key} of {tool} on platform {platform_key} (--locked mode)\n\
                         hint: Run `mise lock` to record checksums, or set locked_require_checksum = false"
                     ));
@@ -1748,12 +1748,12 @@ impl CondaBackend {
         let platform_info = tv
             .lock_platforms
             .get(platform_key)
-            .ok_or_else(|| eyre::eyre!("no lock info for platform {}", platform_key))?;
+            .ok_or_else(|| jdx_err::err!("no lock info for platform {}", platform_key))?;
 
         let main_url = platform_info
             .url
             .as_ref()
-            .ok_or_else(|| eyre::eyre!("no URL in lockfile for {}", self.tool_name()))?
+            .ok_or_else(|| jdx_err::err!("no URL in lockfile for {}", self.tool_name()))?
             .clone();
         let main_checksum = platform_info.checksum.clone();
 
@@ -1771,7 +1771,7 @@ impl CondaBackend {
                 Self::check_locked_dependency(basename, pkg_info, &main_url)?;
                 downloads.push((pkg_info.url.clone(), pkg_info.checksum.clone()));
             } else {
-                return Err(eyre::eyre!(
+                return Err(jdx_err::err!(
                     "conda package {} not found in lockfile for {}",
                     basename,
                     platform_key
@@ -1799,7 +1799,7 @@ impl CondaBackend {
         file::remove_all(&install_path)?;
         file::create_dir_all(&install_path)?;
         let prefix = Prefix::create(&install_path)
-            .map_err(|e| eyre::eyre!("failed to create conda prefix: {}", e))?;
+            .map_err(|e| jdx_err::err!("failed to create conda prefix: {}", e))?;
         let driver = InstallDriver::default();
 
         let mut packages = Vec::new();
@@ -2532,7 +2532,7 @@ impl Backend for CondaBackend {
         tv: &ToolVersion,
         platform_key: &str,
         locked_platform: Option<&PlatformInfo>,
-    ) -> Option<eyre::Report> {
+    ) -> Option<jdx_err::Report> {
         let locked_platform = locked_platform?;
         if let Some(err) = Self::locked_main_checksum_problem(
             &tv.style(),
@@ -2587,7 +2587,7 @@ impl Backend for CondaBackend {
         let tool_name = self.tool_name();
         let repodata = Self::query_package(conda_package_name(&tool_name)?, channel)
             .await
-            .map_err(|e| eyre::eyre!("failed to list versions for '{tool_name}': {e}"))?;
+            .map_err(|e| jdx_err::err!("failed to list versions for '{tool_name}': {e}"))?;
 
         let versions = collect_version_infos(
             repodata
@@ -2706,7 +2706,7 @@ impl Backend for CondaBackend {
         }
 
         let main = main_record.ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "conda solve for {tool_name} on {} did not return the requested package",
                 target.to_key()
             )
@@ -2782,7 +2782,7 @@ fn cmd_escape_value(value: &str) -> String {
 fn conda_package_name(tool_name: &str) -> Result<rattler_conda_types::PackageName> {
     use std::str::FromStr;
     rattler_conda_types::PackageName::from_str(tool_name)
-        .map_err(|e| eyre::eyre!("invalid conda package name '{tool_name}': {e}"))
+        .map_err(|e| jdx_err::err!("invalid conda package name '{tool_name}': {e}"))
 }
 
 /// Search the `conda.channel` channel for packages matching `query`.
@@ -2807,7 +2807,7 @@ pub(crate) async fn search_tools(query: &str, limit: usize) -> Result<Vec<vfox::
         // The error can quote a channel URL with a token in it, so it is dropped.
         let repodata = CondaBackend::query_package(name.clone(), channel)
             .await
-            .map_err(|_| eyre::eyre!("failed to fetch repodata from the conda channel"))?;
+            .map_err(|_| jdx_err::err!("failed to fetch repodata from the conda channel"))?;
         if repodata.iter().any(|data| !data.is_empty()) {
             tools.push(vfox::BackendTool {
                 name: name.as_normalized().to_string(),
@@ -2856,7 +2856,7 @@ async fn search_anaconda(query: &str, owner: &str) -> Result<Vec<vfox::BackendTo
         package_types: Vec<String>,
     }
 
-    let url = url::Url::parse_with_params(ANACONDA_SEARCH_URL, &[("name", query)])?;
+    let url = url::Url::parse_with_params(ANACONDA_SEARCH_URL, [("name", query)])?;
     let packages: Vec<SearchPackage> = HTTP_FETCH.json(url).await?;
     Ok(packages
         .into_iter()
@@ -2889,8 +2889,9 @@ fn rank_search_results(tools: &mut [vfox::BackendTool], query: &str) {
 fn exact_match_spec(tool_name: &str, version: &str) -> Result<MatchSpec> {
     use rattler_conda_types::{EqualityOperator, StrictRangeOperator, VersionSpec};
     let name = conda_package_name(tool_name)?;
-    let invalid =
-        |reason: String| eyre::eyre!("invalid conda version '{version}' for {tool_name}: {reason}");
+    let invalid = |reason: String| {
+        jdx_err::err!("invalid conda version '{version}' for {tool_name}: {reason}")
+    };
     let spec = VersionSpec::from_str(&format!("=={version}"), ParseStrictness::Lenient)
         .map_err(|e| invalid(e.to_string()))?;
     if !matches!(
@@ -3255,7 +3256,7 @@ mod tests {
         new.package_record.subdir = "noarch".to_string();
         let cutoff: jiff::Timestamp = "2024-06-01T00:00:00Z".parse().unwrap();
         let spec = || vec![exact_match_spec("vim", "9.2.0").unwrap()];
-        let lock = |fetched: eyre::Result<Vec<_>>, before: Option<jiff::Timestamp>| {
+        let lock = |fetched: jdx_err::Result<Vec<_>>, before: Option<jiff::Timestamp>| {
             CondaBackend::lock_records(
                 async { fetched },
                 spec(),
@@ -3278,7 +3279,7 @@ mod tests {
         // A fetch failure says so, with nothing of the fetch's own error, chain
         // included, left to print a channel token.
         let err = lock(
-            Err(eyre::eyre!("https://example.invalid/conda?token=secret")),
+            Err(jdx_err::err!("https://example.invalid/conda?token=secret")),
             Some(cutoff),
         )
         .await
@@ -3355,7 +3356,7 @@ mod tests {
 
     /// What an exact request for `vim` `version` solves to from `records`, under
     /// a cutoff between [`OLD`] and [`NEW`].
-    fn solve_exact(records: Vec<RepoDataRecord>, version: &str) -> eyre::Result<Vec<String>> {
+    fn solve_exact(records: Vec<RepoDataRecord>, version: &str) -> jdx_err::Result<Vec<String>> {
         let solved = CondaBackend::solve_records(
             records,
             vec![super::exact_match_spec("vim", version).unwrap()],
@@ -3768,7 +3769,7 @@ mod tests {
         file::write(&target, "\x7fELF-ish binary").unwrap();
 
         CondaBackend::place_bin_entry(&prefix, &target, &dst, false, |_, _| {
-            Err(eyre::eyre!("read-only or symlink-hostile filesystem"))
+            Err(jdx_err::err!("read-only or symlink-hostile filesystem"))
         })
         .unwrap();
 
@@ -3860,7 +3861,7 @@ mod tests {
         file::write(&src, "-isystem <CFGDIR>/../include\n").unwrap();
 
         CondaBackend::place_bin_entry(&prefix, &src, &dst, true, |_, _| {
-            Err(eyre::eyre!("read-only or symlink-hostile filesystem"))
+            Err(jdx_err::err!("read-only or symlink-hostile filesystem"))
         })
         .unwrap();
 
@@ -4160,7 +4161,7 @@ mod tests {
 
     /// Links the packages into a fresh prefix in the given order, as an install does.
     #[cfg(unix)]
-    async fn link_packages(dir: &Path, archives: &[&Path]) -> eyre::Result<()> {
+    async fn link_packages(dir: &Path, archives: &[&Path]) -> jdx_err::Result<()> {
         link_packages_within(dir, archives, ExtractLimit::of(u64::MAX)).await
     }
 
@@ -4171,7 +4172,7 @@ mod tests {
         dir: &Path,
         archives: &[&Path],
         limit: ExtractLimit,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         use rattler::install::{InstallDriver, PythonInfo};
         use rattler_conda_types::prefix::Prefix;
         use rattler_conda_types::{Subdir, Version};
@@ -4786,7 +4787,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let prefix = dir.join("prefix");
-        let error = |result: eyre::Result<()>| format!("{:#}", result.unwrap_err());
+        let error = |result: jdx_err::Result<()>| format!("{:#}", result.unwrap_err());
 
         // links that stay inside are linked, and so is a file that two packages have
         let links = [("lib/libfoo.so", "libfoo.so.1"), ("doc", "share")];

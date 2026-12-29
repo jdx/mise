@@ -107,7 +107,7 @@ const BACKENDS: &[Backend] = &[
         def: "tool_nix",
         pattern: "^nix:",
         description: "a tool installed from the Nix binary cache",
-        options: &[],
+        options: &["tool_nix_options"],
         platforms: None,
     },
     Backend {

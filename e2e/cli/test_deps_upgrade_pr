@@ -19,11 +19,13 @@ REMOTE="$PWD/git/acme/app.git"
 start_http_server --handler - "$API_LOG" "$PWD/git" <<'PY'
 import datetime
 import http.server
+import io
 import json
 import os
 import subprocess
 import sys
 import urllib.parse
+import zipfile
 
 LOG = sys.argv[1]
 GIT_ROOT = sys.argv[2]
@@ -122,7 +124,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ["git", "-C", f"{GIT_ROOT}/acme/app.git", "rev-list", "--count", f"refs/heads/{base}..refs/heads/{pull['head']}"],
                 capture_output=True, text=True,
             ).stdout.strip()
-            return self.send(200, dict(pull, commits=int(count or 0)))
+            head = {"ref": pull["head"], "repo": {"full_name": "acme/app"}}
+            return self.send(200, dict(pull, commits=int(count or 0), head=head))
         if self.path == "/index/de/mo/demo-lib":
             now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             dates = {"1.0.0": "2020-01-01T00:00:00Z", "1.0.1": now, "1.0.2": now}
@@ -132,6 +135,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             return self.wfile.write(data)
+        if self.path == "/osv-export/GitHub%20Actions/all.zip":
+            affected = {
+                "package": {"ecosystem": "GitHub Actions", "name": "owner/test"},
+                "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.3.0"}]}],
+            }
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as archive:
+                entry = {"id": "GHSA-act", "summary": "It leaks", "affected": [affected]}
+                archive.writestr("GHSA-act.json", json.dumps(entry))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data.getvalue())))
+            self.end_headers()
+            return self.wfile.write(data.getvalue())
         if self.path == "/osv/v1/vulns/RUSTSEC-1":
             events = [{"introduced": "0"}, {"fixed": "1.0.1"}]
             affected = {
@@ -274,7 +290,10 @@ assert "cat README.md" "readme"
 assert_not_contains "cat $API_LOG" '"POST"'
 
 # An action update goes to its own branch with the workflow and the relocked
-# actions.lock, and the checkout is left as it was.
+# actions.lock, and the checkout is left as it was. The description names the
+# advisory it fixes.
+osv_export="\"https://osv-vulnerabilities.storage.googleapis.com\": \"http://127.0.0.1:$HTTP_PORT/osv-export\""
+export MISE_URL_REPLACEMENTS="{$osv_export}"
 assert_contains "mise deps upgrade github-actions --pr" "https://github.example/acme/app/pull/1"
 assert "git -C $REMOTE diff --name-only mise/deps-github-actions^ mise/deps-github-actions" ".github/workflows/actions.lock
 .github/workflows/ci.yaml"
@@ -289,6 +308,7 @@ assert "cat .github/workflows/actions.lock" "old"
 assert_empty "git status --porcelain"
 assert_contains "grep '\"POST\"' $API_LOG" '"head": "mise/deps-github-actions"'
 assert_contains "grep '\"POST\"' $API_LOG" '| owner/test | v1.2 | v1.3 | [v1.3](https://github.com/owner/test/releases/tag/v1.3) | `.github/workflows/ci.yaml` |'
+assert_contains "grep '\"POST\"' $API_LOG" '[GHSA-act](https://osv.dev/vulnerability/GHSA-act) in owner/test@v1.2: It leaks'
 assert_contains "grep '\"POST\"' $API_LOG" 'Opened by `mise deps upgrade --pr`'
 
 # A second run updates the same pull request.
@@ -465,7 +485,7 @@ git add crates
 git commit -qm "add cargo project"
 git push -q "$REMOTE" HEAD:main
 mise trust -q crates
-export MISE_URL_REPLACEMENTS="{\"https://index.crates.io\": \"http://127.0.0.1:$HTTP_PORT/index\", \"https://api.osv.dev\": \"http://127.0.0.1:$HTTP_PORT/osv\"}"
+export MISE_URL_REPLACEMENTS="{\"https://index.crates.io\": \"http://127.0.0.1:$HTTP_PORT/index\", \"https://api.osv.dev\": \"http://127.0.0.1:$HTTP_PORT/osv\", $osv_export}"
 crates="mise --cd crates deps upgrade cargo --minimum-release-age 7d --pr 2>&1"
 assert_contains "$crates" "changed nothing"
 touch "$API_LOG.advisory"

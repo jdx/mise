@@ -9,7 +9,7 @@ include = ["src/**/*", "presets/*.toml", "build.rs"]
 
 [dependencies]
 bytesize = "2"
-eyre = "0.6"
+jdx-err = "0.1"
 fslock = "0.2"
 futures-util = "0.3"
 hex = "0.4"
@@ -63,6 +63,6 @@ windows-sys = { version = "0.101", features = [
 strum = { version = "0.28", features = ["derive"] }
 
 [build-dependencies]
-eyre = "0.6"
+jdx-err = "0.1"
 regex = "1"
 toml = "1"

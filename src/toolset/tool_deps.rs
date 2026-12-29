@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use mise_util::redactions::redact_output_in_arg;
 use tokio::sync::mpsc;
 

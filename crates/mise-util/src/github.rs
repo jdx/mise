@@ -2,8 +2,8 @@ use crate::cache::{CacheManager, CacheManagerBuilder};
 use crate::redactions::strip_url_credentials_in_arg;
 use crate::tokens;
 use crate::{dirs, env};
-use eyre::{Result, WrapErr, bail};
 use heck::ToKebabCase;
+use jdx_err::{Result, WrapErr, bail};
 use mise_settings::Settings;
 use reqwest::IntoUrl;
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -443,7 +443,7 @@ async fn fetch_first_release_page(
 }
 
 /// Whether `err` is, or was caused by, an HTTP 5xx answer.
-fn is_server_error(err: &eyre::Report) -> bool {
+fn is_server_error(err: &jdx_err::Report) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<reqwest::Error>()
@@ -977,7 +977,7 @@ where
 
 /// The copy `cache` holds, whatever its age, in place of `err` when that is
 /// mise-versions being temporarily unavailable; otherwise `err`.
-fn stale_on_temporary_failure<T>(cache: &CacheManager<T>, err: eyre::Report) -> Result<T>
+fn stale_on_temporary_failure<T>(cache: &CacheManager<T>, err: jdx_err::Report) -> Result<T>
 where
     T: Clone + serde::Serialize + serde::de::DeserializeOwned,
 {
@@ -1013,7 +1013,7 @@ pub(crate) enum MirrorAnswer<T> {
     /// It timed out, lost the connection, or answered 429 or 5xx, so
     /// api.github.com is asked instead (see
     /// [`crate::versions_host::retries_on_github`]).
-    Unavailable(eyre::Report),
+    Unavailable(jdx_err::Report),
 }
 
 impl<T> MirrorAnswer<T> {
@@ -1730,7 +1730,7 @@ pub async fn canonical_repo(repo: &str) -> Result<String> {
     let original = url::Url::parse(&url)?;
     let mut replaced = original.clone();
     crate::http::apply_url_replacements(&mut replaced);
-    eyre::ensure!(
+    jdx_err::ensure!(
         replaced == original,
         "url_replacements reroutes {API_URL}; only GitHub can confirm a repository rename or transfer"
     );
@@ -1894,7 +1894,7 @@ pub struct NotADirectory {
 
 /// Whether `err` is [`NotADirectory`], including from api.github.com after
 /// mise-versions failed.
-pub fn is_not_a_directory(err: &eyre::Report) -> bool {
+pub fn is_not_a_directory(err: &jdx_err::Report) -> bool {
     err.downcast_ref::<NotADirectory>().is_some()
         || err
             .downcast_ref::<crate::versions_host::GithubRetryFailed>()
@@ -1998,7 +1998,7 @@ async fn read_tree(
     let tree: Tree = crate::http::HTTP_FETCH
         .json_with_headers(url, &headers)
         .await?;
-    eyre::ensure!(
+    jdx_err::ensure!(
         !tree.truncated,
         "/{dir} in {repo} has more entries than GitHub lists at once"
     );
@@ -2111,7 +2111,7 @@ pub async fn list_repo_files(api_url: &str, repo: &str, commit: &str) -> Result<
     let tree: Tree = crate::http::HTTP_FETCH
         .json_with_headers(url, &headers)
         .await?;
-    eyre::ensure!(
+    jdx_err::ensure!(
         !tree.truncated,
         "{repo} has more files than GitHub lists at once"
     );
@@ -2614,6 +2614,51 @@ fn may_send_token_with(url: &url::Url, api_url: &str, enterprise_hosts: &[String
     }
 }
 
+/// Whether `server` is known to be a GitHub Enterprise Server: the settings
+/// `github.enterprise_hosts` or `github.oauth_api_url` name it, or mise or the
+/// gh CLI has a token for it. A token stored for a host alone is for all its
+/// ports, as in [`resolve_token`]. With `any_port`, another port of the host is
+/// enough for the others too.
+pub fn is_known_server(server: &url::Url, any_port: bool) -> bool {
+    let settings = Settings::get();
+    let github = &settings.github;
+    let is_it = |name: &String| token_names_server(name, server, any_port);
+    is_named_server(
+        server,
+        any_port,
+        &github.enterprise_hosts,
+        &github.oauth_api_url,
+    ) || MISE_GITHUB_TOKENS.keys().any(is_it)
+        || (github.gh_cli_tokens && GH_HOSTS.keys().any(is_it))
+}
+
+/// Whether `name`, a key of a file of GitHub tokens, is `server`. One without a
+/// port is for every port of its host.
+fn token_names_server(name: &str, server: &url::Url, any_port: bool) -> bool {
+    // Read from the text: a parsed URL does not tell a scheme's own port, written
+    // out, from none.
+    let has_port = name
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()));
+    tokens::names_server(name, server, any_port || !has_port)
+}
+
+/// Whether one of the settings names `server`. A listed Enterprise host is that
+/// host on any port, as in [`may_send_token_with`].
+fn is_named_server(
+    server: &url::Url,
+    any_port: bool,
+    enterprise_hosts: &[String],
+    oauth_api_url: &str,
+) -> bool {
+    enterprise_hosts.iter().any(|listed| {
+        let listed = listed.trim().trim_end_matches('.');
+        (server.host_str())
+            .is_some_and(|host| listed.eq_ignore_ascii_case(host.trim_end_matches('.')))
+    }) || url::Url::parse(oauth_api_url)
+        .is_ok_and(|api| tokens::is_same_server(&api, server, any_port))
+}
+
 /// Max retries a browser asset request gets before switching to the API endpoint.
 pub const BROWSER_ASSET_MAX_RETRIES: i64 = 1;
 
@@ -2648,7 +2693,7 @@ pub async fn pick_reachable_release_link_url(
     headers: impl FnOnce(&str) -> Result<HeaderMap>,
 ) -> String {
     pick_reachable_url(browser_url, api_url, async {
-        eyre::ensure!(
+        jdx_err::ensure!(
             !crate::network::offline(&Settings::get()),
             "offline mode is enabled"
         );
@@ -2890,11 +2935,11 @@ async fn digests_for_checksum_note(repo: &str, tag: &str) -> Option<(GithubRelea
 /// Install failures are rendered with `{:#}`, which drops color-eyre sections,
 /// so the hint goes into the message itself.
 pub async fn with_checksum_mismatch_note(
-    err: eyre::Report,
+    err: jdx_err::Report,
     download_url: &str,
     file: &Path,
     from_lockfile: bool,
-) -> eyre::Report {
+) -> jdx_err::Report {
     if !err
         .chain()
         .any(|cause| cause.is::<crate::hash::ChecksumMismatch>())
@@ -2902,7 +2947,7 @@ pub async fn with_checksum_mismatch_note(
         return err;
     }
     match checksum_mismatch_note(download_url, file, from_lockfile).await {
-        Some(note) => eyre::eyre!("{err:#}\nhint: {note}"),
+        Some(note) => jdx_err::err!("{err:#}\nhint: {note}"),
         None => err,
     }
 }

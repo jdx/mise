@@ -207,8 +207,9 @@ definition.
 
 On Linux, user services run in your systemd user manager, which starts when you
 log in and stops when your last session ends. To keep them running on a server
-without a login session, enable lingering once with
-`sudo loginctl enable-linger $USER`; mise does not do this for you. `restart`
+without a login session, set
+[`linger = true`](/bootstrap/accounts.html#linger) on your account in
+`[bootstrap.users]`, or run `sudo loginctl enable-linger $USER` once. `restart`
 maps to systemd's `Restart=`, with five seconds between attempts.
 
 On macOS, `restart` maps to launchd's `KeepAlive`, and `"on-failure"` uses

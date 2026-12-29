@@ -8,8 +8,8 @@ use crate::platform::Platform;
 use crate::toolset::ToolVersion;
 use crate::toolset::ToolVersionOptions;
 use crate::ui::progress_report::SingleReport;
-use eyre::{Result, WrapErr, bail};
 use indexmap::IndexSet;
+use jdx_err::{Result, WrapErr, bail};
 use reqwest::header::HeaderMap;
 use std::collections::HashMap;
 use std::path::Path;
@@ -165,7 +165,7 @@ async fn fetch_published_checksum(
 }
 
 /// Whether `e` is an HTTP 404 response, by its status rather than its message.
-pub(crate) fn is_not_found(e: &eyre::Report) -> bool {
+pub(crate) fn is_not_found(e: &jdx_err::Report) -> bool {
     e.chain().any(|cause| {
         cause
             .downcast_ref::<reqwest::Error>()
@@ -298,10 +298,10 @@ pub(crate) fn is_strong_pin(checksum: &str) -> bool {
 
 pub(crate) trait VerifiableError: Sized + Send + Sync + 'static {
     fn is_not_found(&self) -> bool;
-    fn into_eyre(self) -> eyre::Report;
+    fn into_eyre(self) -> jdx_err::Report;
 }
 
-impl VerifiableError for eyre::Report {
+impl VerifiableError for jdx_err::Report {
     fn is_not_found(&self) -> bool {
         // The release was found; its checksum could not be read, and the
         // message may quote that download's 404.
@@ -332,7 +332,7 @@ impl VerifiableError for eyre::Report {
         })
     }
 
-    fn into_eyre(self) -> eyre::Report {
+    fn into_eyre(self) -> jdx_err::Report {
         self
     }
 }
@@ -536,7 +536,7 @@ where
     }
     Err(errors
         .pop()
-        .unwrap_or_else(|| eyre::eyre!("No matching release found for {version}")))
+        .unwrap_or_else(|| jdx_err::err!("No matching release found for {version}")))
 }
 
 thread_local! {
@@ -1367,7 +1367,7 @@ pub(crate) fn install_artifact(
     opts: &ToolVersionOptions,
     layout: ArchiveLayout,
     pr: Option<&dyn SingleReport>,
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     // `bin_path` is rendered, so it reads the escaped options; every other
     // option here names a file or a count and reads the plain text.
     let template_opts = opts;
@@ -1554,7 +1554,7 @@ fn may_clean_archive_binary(layout: ArchiveLayout, opts: &ToolVersionOptions) ->
         && lookup_value_with_fallback(opts, "rename_exe").is_none()
 }
 
-fn auto_clean_single_archive_binary(dir: &Path, tool_name: &str) -> eyre::Result<()> {
+fn auto_clean_single_archive_binary(dir: &Path, tool_name: &str) -> jdx_err::Result<()> {
     // Only act on an unambiguously single-binary archive: exactly one file after
     // dropping obvious non-binaries (hidden files, LICENSE/README, and known doc
     // extensions via should_skip_file). Any other companion file makes the
@@ -1826,7 +1826,7 @@ pub(crate) fn rename_executable_in_dir(
     dir: &Path,
     new_name: &str,
     tool_name: Option<&str>,
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     // This helper is shared by `bin`, which may be a nested path within the
     // install directory, and scalar `rename_exe`, which is validated as a plain
     // file name by apply_rename_exe before reaching here.
@@ -1971,7 +1971,7 @@ pub(crate) fn apply_rename_exe(
     search_dir: &Path,
     value: &toml::Value,
     tool_name: Option<&str>,
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     match value {
         toml::Value::Table(entries) => {
             // Validate every target before renaming anything, so a bad entry
@@ -2031,7 +2031,7 @@ pub(crate) fn apply_rename_exe(
 /// exact file name (preferred) or a glob such as `ols-*`. Consuming the match
 /// keeps one file from satisfying two mappings and keeps a rename output from
 /// being re-matched by a later pattern.
-fn take_matching(available: &mut Vec<PathBuf>, pattern: &str) -> eyre::Result<Option<PathBuf>> {
+fn take_matching(available: &mut Vec<PathBuf>, pattern: &str) -> jdx_err::Result<Option<PathBuf>> {
     // An exact file name honors the user's explicit choice, even for files a glob
     // heuristic would skip.
     let exact = std::ffi::OsStr::new(pattern);
@@ -2043,7 +2043,7 @@ fn take_matching(available: &mut Vec<PathBuf>, pattern: &str) -> eyre::Result<Op
     // …) the same way the string-form rename path does, so e.g. `ols-*` grabs the
     // real binary rather than `ols-license.txt`, which would sort first.
     let glob = glob::Pattern::new(pattern)
-        .map_err(|e| eyre::eyre!("invalid rename_exe pattern '{pattern}': {e}"))?;
+        .map_err(|e| jdx_err::err!("invalid rename_exe pattern '{pattern}': {e}"))?;
     if let Some(idx) = available.iter().position(|p| {
         p.file_name()
             .map(|n| {
@@ -2090,7 +2090,7 @@ pub(crate) fn read_archive_metadata(path: &Path) -> Result<String> {
 /// Rejects `bin`/`rename_exe` names that are not plain file names (`../tool`,
 /// `/abs/tool`, `bin/tool`), which would otherwise be joined onto the install
 /// or search directory and place the binary outside it.
-pub(crate) fn ensure_plain_bin_name(option: &str, name: &str) -> eyre::Result<()> {
+pub(crate) fn ensure_plain_bin_name(option: &str, name: &str) -> jdx_err::Result<()> {
     if !file::is_plain_file_name(name) {
         bail!(
             "{option}: '{name}' must be a plain file name \
@@ -2104,7 +2104,7 @@ pub(crate) fn ensure_plain_bin_name(option: &str, name: &str) -> eyre::Result<()
 /// from the forge's release JSON (a GitLab link label is free text) and is
 /// joined onto a download directory, so `../tool` or `/abs/tool` would
 /// otherwise write the download outside it.
-pub(crate) fn ensure_plain_asset_name(name: &str) -> eyre::Result<()> {
+pub(crate) fn ensure_plain_asset_name(name: &str) -> jdx_err::Result<()> {
     if !file::is_plain_file_name(name) {
         bail!(
             "release asset name {name:?} must be a plain file name \
@@ -2116,7 +2116,7 @@ pub(crate) fn ensure_plain_asset_name(name: &str) -> eyre::Result<()> {
 
 /// Rejects a configured binary path that is absolute or contains parent
 /// components, while preserving the established `bin = "bin/tool"` form.
-pub(crate) fn ensure_safe_relative_bin_path(option: &str, path: &str) -> eyre::Result<()> {
+pub(crate) fn ensure_safe_relative_bin_path(option: &str, path: &str) -> jdx_err::Result<()> {
     if !file::is_safe_relative_path(path) {
         bail!(
             "{option}: '{path}' must be a safe relative path \
@@ -2131,7 +2131,7 @@ pub(crate) fn ensure_safe_relative_bin_path(option: &str, path: &str) -> eyre::R
 /// PATH, so `/abs/dir` or `../dir` would otherwise put any directory there.
 /// Unlike `bin` it names a directory, so `.` (the install directory itself) and
 /// a leading `./` are allowed.
-pub(crate) fn ensure_safe_relative_bin_dir(option: &str, path: &str) -> eyre::Result<()> {
+pub(crate) fn ensure_safe_relative_bin_dir(option: &str, path: &str) -> jdx_err::Result<()> {
     let normalized = path.replace('\\', "/");
     let rest = normalized.trim_start_matches("./");
     if !rest.is_empty() && rest != "." && !file::is_safe_relative_path(rest) {
@@ -2146,7 +2146,7 @@ pub(crate) fn ensure_safe_relative_bin_dir(option: &str, path: &str) -> eyre::Re
 /// Renders the `bin_path` option, checking what it rendered to rather than the
 /// template. See [`ensure_safe_relative_bin_dir`]. Laying out a Windows
 /// install on another OS, a `\` separates directories as it does on Windows.
-pub(crate) fn render_bin_path(template: &str, tv: &ToolVersion) -> eyre::Result<String> {
+pub(crate) fn render_bin_path(template: &str, tv: &ToolVersion) -> jdx_err::Result<String> {
     let bin_path = template_string(template, tv);
     ensure_safe_relative_bin_dir("bin_path", &bin_path)?;
     Ok(windows_separators(bin_path))
@@ -2167,7 +2167,7 @@ fn windows_separators(path: String) -> String {
 /// target (two mappings pointing at the same name, or the archive already
 /// containing that name) is unsatisfiable, so it fails the install loudly rather
 /// than silently dropping a binary and reporting success.
-fn finish_rename(dir: &Path, path: &Path, file_name: &str, target: &str) -> eyre::Result<()> {
+fn finish_rename(dir: &Path, path: &Path, file_name: &str, target: &str) -> jdx_err::Result<()> {
     let target_path = keep_required_extensions(dir, file_name, target, dir.join(target));
     // Ensure the binary is executable whether or not we move it: ZIP archives drop
     // the exec bit, and the file may already carry the desired name.
@@ -2196,7 +2196,7 @@ fn finish_rename(dir: &Path, path: &Path, file_name: &str, target: &str) -> eyre
 /// another directory (out of a `.app` bundle, or into the one a nested `bin`
 /// names) the same relative target names another path, which can be outside the
 /// install directory. Later install steps write and chmod through that path.
-fn move_executable(path: &Path, target_path: &Path) -> eyre::Result<()> {
+fn move_executable(path: &Path, target_path: &Path) -> jdx_err::Result<()> {
     if path.parent() != target_path.parent() && path.is_symlink() {
         bail!(
             "cannot move the symlink {} to {}: from there its target would name a different path. \
@@ -2213,7 +2213,7 @@ fn rename_executable_in_app_bundle(
     macos_dir: &Path,
     target_path: &Path,
     tool_name: Option<&str>,
-) -> eyre::Result<bool> {
+) -> jdx_err::Result<bool> {
     // Find the first executable in the Contents/MacOS directory
     for path in file::ls(macos_dir)? {
         if path.is_file() && is_executable(&path) {
@@ -3578,15 +3578,9 @@ Path      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip
 
         let platforms = list_available_platforms_with_key(&opts, "url");
 
-        assert!(platforms.contains(&"lnux-x64".to_string()), "{platforms:?}");
-        assert!(
-            platforms.contains(&"linux_x64".to_string()),
-            "{platforms:?}"
-        );
-        assert!(
-            platforms.contains(&"plan9-mips".to_string()),
-            "{platforms:?}"
-        );
+        assert!(platforms.iter().any(|i| i == "lnux-x64"), "{platforms:?}");
+        assert!(platforms.iter().any(|i| i == "linux_x64"), "{platforms:?}");
+        assert!(platforms.iter().any(|i| i == "plan9-mips"), "{platforms:?}");
     }
 
     #[test]
@@ -3604,7 +3598,7 @@ Path      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip
         let platforms = list_available_platforms_with_key(&opts, "url");
 
         for expected in ["linux-x64", "macos-arm64", "windows-x64"] {
-            assert!(platforms.contains(&expected.to_string()), "{platforms:?}");
+            assert!(platforms.iter().any(|i| i == expected), "{platforms:?}");
         }
     }
 
@@ -3690,9 +3684,9 @@ Path      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip
 
         let platforms = list_available_platforms_with_key(&tool_opts, "url");
 
-        assert!(platforms.contains(&"lnux-x64".to_string()), "{platforms:?}");
+        assert!(platforms.iter().any(|i| i == "lnux-x64"), "{platforms:?}");
         assert!(
-            platforms.contains(&"macos-arm64".to_string()),
+            platforms.iter().any(|i| i == "macos-arm64"),
             "{platforms:?}"
         );
     }
@@ -3723,11 +3717,11 @@ Path      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip
         let platforms = list_available_platforms_with_key(&tool_opts, "url");
 
         // Should convert only the OS/arch separator underscore to dash
-        assert!(platforms.contains(&"macos-x86_64".to_string()));
-        assert!(!platforms.contains(&"macos-x86-64".to_string()));
+        assert!(platforms.iter().any(|i| i == "macos-x86_64"));
+        assert!(!platforms.iter().any(|i| i == "macos-x86-64"));
 
-        assert!(platforms.contains(&"linux-x64".to_string()));
-        assert!(platforms.contains(&"windows-arm64".to_string()));
+        assert!(platforms.iter().any(|i| i == "linux-x64"));
+        assert!(platforms.iter().any(|i| i == "windows-arm64"));
     }
 
     #[test]
@@ -4544,8 +4538,8 @@ bin = "tool.exe"
                 return Ok(tag);
             }
             let github = reqwest::get(&url).await?.error_for_status().unwrap_err();
-            let mirror = eyre::eyre!("HTTP status server error (502 Bad Gateway)");
-            Err(eyre::Report::from(
+            let mirror = jdx_err::err!("HTTP status server error (502 Bad Gateway)");
+            Err(jdx_err::Report::from(
                 mise_util::versions_host::GithubRetryFailed::new(
                     "GitHub release o/r@v0.3.2",
                     &mirror,
@@ -4565,7 +4559,7 @@ bin = "tool.exe"
         // is the only candidate that names the tag it came from.
         let candidates = tag_candidates("a-1.2.3", Some("a-"), Some("test/repo"));
         assert_eq!(candidates.first().map(String::as_str), Some("a-a-1.2.3"));
-        assert!(candidates.contains(&"a-1.2.3".to_string()));
+        assert!(candidates.iter().any(|i| i == "a-1.2.3"));
     }
 
     #[test]
@@ -4674,7 +4668,7 @@ bin = "tool.exe"
                     if found {
                         Ok(candidate)
                     } else {
-                        Err(eyre::eyre!("404 Not Found"))
+                        Err(jdx_err::err!("404 Not Found"))
                     }
                 }
             },
@@ -4718,11 +4712,11 @@ bin = "tool.exe"
             |candidate| {
                 tried.lock().unwrap().push(candidate.clone());
                 let result = if candidate == "1.2.3" {
-                    Err(eyre::eyre!("no asset found for linux-x64"))
+                    Err(jdx_err::err!("no asset found for linux-x64"))
                 } else if Some(candidate.as_str()) == working_tag {
                     Ok(candidate)
                 } else {
-                    Err(eyre::eyre!("404 Not Found"))
+                    Err(jdx_err::err!("404 Not Found"))
                 };
                 async move { result }
             },
@@ -4788,7 +4782,7 @@ bin = "tool.exe"
                     if candidate == "a-a-1.2.3" {
                         Ok(candidate)
                     } else {
-                        Err(eyre::eyre!("404 Not Found"))
+                        Err(jdx_err::err!("404 Not Found"))
                     }
                 }
             },

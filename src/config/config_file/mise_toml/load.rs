@@ -2,8 +2,8 @@
 //! cannot run code, and merging remote `include` fragments.
 
 use crate::system::BootstrapMerge;
-use eyre::eyre;
 use indexmap::IndexMap;
+use jdx_err::err;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,7 +23,7 @@ use super::template::toml_document_has_template;
 use super::{MiseToml, declared_tool_names};
 
 impl MiseToml {
-    fn enforce_min_version_fallback(body: &str) -> eyre::Result<()> {
+    fn enforce_min_version_fallback(body: &str) -> jdx_err::Result<()> {
         if let Ok(val) = toml::from_str::<toml::Value>(body)
             && let Some(min_val) = val.get("min_version")
         {
@@ -67,7 +67,7 @@ impl MiseToml {
         rf
     }
 
-    pub fn from_file(path: &Path) -> eyre::Result<Self> {
+    pub fn from_file(path: &Path) -> jdx_err::Result<Self> {
         let body = file::read_config_to_string(path)?;
         let mut rf = Self::from_str(&body, path)?;
         // Only disk-backed configs keep their text; synthetic configs created via
@@ -85,12 +85,12 @@ impl MiseToml {
     pub(crate) fn with_remote_fragments(
         &self,
         fragments: Vec<(PathBuf, String)>,
-    ) -> eyre::Result<Self> {
+    ) -> jdx_err::Result<Self> {
         let mut merged = self.clone();
-        for (cache, body) in fragments.iter().rev() {
-            let fragment = Self::parse_remote_fragment(body, &self.path, Some(cache))?;
+        for (cache, body) in fragments.into_iter().rev() {
+            let fragment = Self::parse_remote_fragment(&body, &self.path, Some(&cache))?;
             merged.merge_fragment_below(fragment);
-            merged.included_paths.push(cache.clone());
+            merged.included.push((cache, Arc::new(body)));
         }
         Ok(merged)
     }
@@ -107,7 +107,7 @@ impl MiseToml {
         body: &str,
         including: &Path,
         source: Option<&Path>,
-    ) -> eyre::Result<Self> {
+    ) -> jdx_err::Result<Self> {
         if let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(body) {
             // Only what is resolved from the merged config. `[settings]` and the
             // monorepo keys are read before any include exists, tasks are
@@ -130,7 +130,7 @@ impl MiseToml {
             ];
             for key in table.keys() {
                 if !ALLOWED.contains(&key.as_str()) {
-                    eyre::bail!(
+                    jdx_err::bail!(
                         "`{key}` is not supported in a config include (supported: {}; share \
                          tasks with `task_config.includes`)",
                         ALLOWED[1..].join(", ")
@@ -204,7 +204,7 @@ impl MiseToml {
     /// Decode a proposed configuration without trusting, evaluating, or
     /// activating it. Only static declarations may be inspected on this
     /// value; normal loading still goes through `from_str` and its trust gate.
-    pub(crate) fn for_history_preflight(body: &str, path: &Path) -> eyre::Result<Self> {
+    pub(crate) fn for_history_preflight(body: &str, path: &Path) -> jdx_err::Result<Self> {
         let mut parsed: Self = toml::from_str(body)?;
         // read `[bootstrap.settings.macos]` as normal loading does, rejecting what it would
         if let Some(bootstrap) = parsed.bootstrap.as_mut() {
@@ -218,7 +218,7 @@ impl MiseToml {
     /// trusting or evaluating it, applying the same legacy
     /// `experimental_monorepo_root` alias as normal loading. The deprecation
     /// warning is left to normal loading.
-    pub(crate) fn for_monorepo_inspection(body: &str, path: &Path) -> eyre::Result<Self> {
+    pub(crate) fn for_monorepo_inspection(body: &str, path: &Path) -> jdx_err::Result<Self> {
         let mut parsed = Self::for_history_preflight(body, path)?;
         if let Some(legacy_monorepo_root) = parsed.experimental_monorepo_root.take() {
             parsed.monorepo_root.get_or_insert(legacy_monorepo_root);
@@ -226,7 +226,7 @@ impl MiseToml {
         Ok(parsed)
     }
 
-    pub fn from_str(body: &str, path: &Path) -> eyre::Result<Self> {
+    pub fn from_str(body: &str, path: &Path) -> jdx_err::Result<Self> {
         Self::parse_body(body, path, Some(path), true)
     }
 
@@ -237,7 +237,7 @@ impl MiseToml {
         path: &Path,
         source: Option<&Path>,
         check_trust: bool,
-    ) -> eyre::Result<Self> {
+    ) -> jdx_err::Result<Self> {
         let Some(source) = source else {
             return Self::parse_body_reporting(
                 body,
@@ -256,7 +256,10 @@ impl MiseToml {
             &mut |field| {
                 let segments = super::super::unknown_key::segments(field);
                 // Counts in a scan of all tracked configs that does not list problems.
-                crate::config::report_tracked_problem(&unknown.message(&segments));
+                crate::config::tracked_configs::report_tracked_cause(
+                    "unknown field",
+                    &unknown.message(&segments),
+                );
                 if let [field] = segments.as_slice() {
                     unknown_field.get_or_insert_with(|| field.clone());
                 }
@@ -273,9 +276,9 @@ impl MiseToml {
     pub(super) fn reject_unreadable_macos_settings(
         moved: &mise_config::bootstrap::MacosSettingsMove,
         path: &Path,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         match &moved.error {
-            Some(err) => Err(eyre!(
+            Some(err) => Err(err!(
                 "invalid [bootstrap.settings.macos] in {}: {err}",
                 display_path(path)
             )),
@@ -286,7 +289,7 @@ impl MiseToml {
     fn report_macos_settings_move(
         moved: mise_config::bootstrap::MacosSettingsMove,
         path: &Path,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         Self::reject_unreadable_macos_settings(&moved, path)?;
         if moved.legacy {
             // The new spelling is ignored by mise versions before it, so warn only once
@@ -300,9 +303,12 @@ impl MiseToml {
             );
         }
         for key in moved.unknown {
-            crate::config::tracked_warn!(
-                "unknown key in {}: bootstrap.settings.macos.{key}",
-                display_path(path)
+            crate::config::tracked_configs::report_tracked_cause(
+                "unknown field",
+                &format!(
+                    "unknown key in {}: bootstrap.settings.macos.{key}",
+                    display_path(path)
+                ),
             );
         }
         Ok(())
@@ -318,8 +324,8 @@ impl MiseToml {
         on_unknown: &mut dyn FnMut(&serde_ignored::Path),
         on_macos_move: &mut dyn FnMut(
             mise_config::bootstrap::MacosSettingsMove,
-        ) -> eyre::Result<()>,
-    ) -> eyre::Result<Self> {
+        ) -> jdx_err::Result<()>,
+    ) -> jdx_err::Result<Self> {
         if check_trust && !Self::is_trust_exempt(body, path) {
             trust_check(path)?;
         }

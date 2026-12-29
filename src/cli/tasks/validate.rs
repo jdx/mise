@@ -13,9 +13,9 @@ use crate::task::{
 use crate::tera::contains_template_syntax;
 use crate::ui::style;
 use console::style as console_style;
-use eyre::{Result, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Result, err};
 use serde::Serialize;
 
 /// Check task definitions for errors
@@ -187,7 +187,7 @@ impl TasksValidate {
 
         // Exit with error if there are errors
         if results.errors > 0 {
-            return Err(eyre!("Validation failed with {} error(s)", results.errors));
+            return Err(err!("Validation failed with {} error(s)", results.errors));
         }
 
         Ok(())
@@ -262,7 +262,7 @@ impl TasksValidate {
             {
                 Some(task) => tasks.push(task),
                 None => {
-                    return Err(eyre!(
+                    return Err(err!(
                         "Task '{}' not found. Available tasks: {}",
                         name,
                         all_tasks.keys().map(style::ecyan).join(", ")
@@ -499,7 +499,7 @@ impl TasksValidate {
         // Resolve in the task's own project, the scope a run uses. In a
         // monorepo the daemon may be declared by a subproject, or a same-named
         // one in the caller's project may not be the one that would start.
-        let invalid = |err: eyre::Report| {
+        let invalid = |err: jdx_err::Report| {
             vec![ValidationIssue {
                 task: task.name.clone(),
                 severity: Severity::Error,
@@ -523,7 +523,7 @@ impl TasksValidate {
         };
         let set = match scoped.daemons() {
             Ok(set) => set,
-            Err(err) => return invalid(eyre::eyre!("{err}")),
+            Err(err) => return invalid(jdx_err::err!("{err}")),
         };
         daemons
             .names()

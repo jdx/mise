@@ -2,8 +2,9 @@
 //! `ssh`, `services`, `firewall`, `compose`, and `secrets`.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::BootstrapFollowUp;
 
@@ -175,6 +176,9 @@ struct BootstrapFilesStatus {
 /// config does not declare, after saving the old file next to it.
 /// `[bootstrap.ssh.config]` keeps `Host` entries in a marked region of your
 /// `~/.ssh/config` and leaves the rest of the file alone.
+/// `[bootstrap.ssh.hardware_keys.<user>]` creates a key for a user in the
+/// Mac's Secure Enclave or in the TPM on Linux, unless it exists, and prints
+/// its public half.
 ///
 /// Over SSH, or under sudo, an exact entry for the user you log in as is
 /// refused when none of its keys is authorized now (or, when sshd exposes it,
@@ -200,11 +204,41 @@ pub(super) struct BootstrapSsh {
 
 #[derive(Debug, usage_rs::Subcommands)]
 pub(super) enum BootstrapSshCommands {
+    Agent(BootstrapSshAgent),
     Apply(BootstrapSshApply),
     Status(BootstrapSshStatus),
 }
 
-/// Write the configured authorized keys and ~/.ssh/config Host entries
+/// Serve this machine's TPM keys to ssh
+///
+/// ssh can only use a key that a TPM holds through an agent. This one serves
+/// every key in your `~/.ssh` that `[bootstrap.ssh.hardware_keys]` created on
+/// Linux, until you stop it. Point ssh at its socket with
+/// `identity_agent = "~/.ssh/tpm-agent.sock"` in `[bootstrap.ssh.config]`.
+///
+/// It reads the keys anew for each request, so a key that is added later needs
+/// no restart. It holds no secrets and refuses to add or remove keys.
+///
+/// On macOS ssh reaches the Secure Enclave without an agent.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap ssh agent",
+        help = "Listen on ~/.ssh/tpm-agent.sock until stopped"
+    )
+)]
+pub(super) struct BootstrapSshAgent {
+    /// The socket to listen on, ~/.ssh/tpm-agent.sock by default
+    #[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath)]
+    socket: Option<PathBuf>,
+
+    /// Set by `mise bootstrap --dry-run`
+    #[usage(skip)]
+    pub(super) dry_run: bool,
+}
+
+/// Write the configured authorized keys and ~/.ssh/config Host entries, and create missing hardware keys
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example(
@@ -229,7 +263,7 @@ pub(super) struct BootstrapSshApply {
     #[usage(long)]
     force: bool,
 
-    /// Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries
+    /// Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries or hardware keys
     #[usage(long)]
     authorized_keys: bool,
 
@@ -238,7 +272,7 @@ pub(super) struct BootstrapSshApply {
     except_user: Vec<String>,
 }
 
-/// Show the state of the configured authorized keys and ~/.ssh/config Host entries
+/// Show the state of the configured authorized keys, ~/.ssh/config Host entries, and hardware keys
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example(
@@ -562,9 +596,20 @@ struct BootstrapSecretsStatus {
 impl BootstrapSsh {
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
+            BootstrapSshCommands::Agent(command) => command.run().await,
             BootstrapSshCommands::Apply(command) => command.run().await,
             BootstrapSshCommands::Status(command) => command.run().await,
         }
+    }
+}
+
+impl BootstrapSshAgent {
+    async fn run(self) -> Result<()> {
+        // it only ever waits for connections, each on its own thread
+        tokio::task::spawn_blocking(move || {
+            system::ssh::hardware_keys::serve_agent(self.socket, self.dry_run)
+        })
+        .await?
     }
 }
 

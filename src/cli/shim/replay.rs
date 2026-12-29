@@ -173,7 +173,7 @@ impl Plan {
         serde_json::from_slice(&raw).ok()
     }
 
-    fn write(&self, path: &Path) -> eyre::Result<()> {
+    fn write(&self, path: &Path) -> jdx_err::Result<()> {
         if let Some(dir) = path.parent() {
             file::create_dir_all(dir)?;
         }
@@ -745,6 +745,6 @@ mod tests {
         .unwrap();
         assert_eq!(plan.remove, BTreeSet::from(["FOO".to_string()]));
         assert!(plan.matches(&inherited, "cargo"));
-        assert!(plan.watched.contains(&"FOO".to_string()));
+        assert!(plan.watched.iter().any(|i| i == "FOO"));
     }
 }

@@ -8,8 +8,8 @@ use crate::file::{display_path, remove_file};
 use crate::toolset::{ResolveOptions, ToolsetBuilder};
 use crate::ui::style::{self, display_path_escaped};
 use crate::{backend, config, dirs, env, file};
-use eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use path_absolutize::Absolutize;
 use std::sync::Arc;
 
@@ -478,8 +478,8 @@ fn paranoid_project(path: &Path, named_dir: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// The error for `mise trust --ignore` of global config, which trust does not apply to.
-fn global_config_ignore_refused(path: &Path) -> eyre::Report {
-    eyre::eyre!(
+fn global_config_ignore_refused(path: &Path) -> jdx_err::Report {
+    jdx_err::err!(
         "{} is global config, which cannot be ignored with `mise trust --ignore`. \
          Use the `ignored_config_paths` setting instead.",
         display_path_escaped(path)
@@ -1028,7 +1028,7 @@ impl Trust {
     /// to, so a dot-named link to a file in the project, such as `.deploy`, is judged as config
     /// by its name. The link leads nowhere outside the project, and a script is approved by the
     /// file it leads to, so naming that file approves the script the task runs.
-    fn with_script_target_hint(&self, err: eyre::Report, path: &Path) -> eyre::Report {
+    fn with_script_target_hint(&self, err: jdx_err::Report, path: &Path) -> jdx_err::Report {
         let in_project_link = self.named_file()
             && Settings::get().paranoid.config()
             && !config::has_own_config_filename(path)
@@ -1036,7 +1036,7 @@ impl Trust {
         let written = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         match dunce::canonicalize(path) {
             Ok(target) if in_project_link && target.is_file() && target != written => {
-                eyre::eyre!("{err}\n{}", script_target_hint(&target, cfg!(windows)))
+                jdx_err::err!("{err}\n{}", script_target_hint(&target, cfg!(windows)))
             }
             _ => err,
         }

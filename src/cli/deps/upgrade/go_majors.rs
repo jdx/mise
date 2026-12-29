@@ -10,8 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 
 use super::go::{Go, GoMod, MAX_STEPS, NewerGo, Refused, Target, Targets, go_version, is_crossing};
 use super::go_imports::{Import, imports, is_generated, rewrite};
@@ -93,6 +93,7 @@ impl MajorPlan {
                 to: major.to.clone(),
                 shown: None,
                 release: links::page(links::Source::Go, &major.new, &major.to),
+                planner: None,
             })
             .collect()
     }
@@ -403,7 +404,9 @@ impl ProjectLock {
     }
 
     /// The newest major version of each module in `names` that is newer than
-    /// the one it is at, and old enough.
+    /// the one it is at, and old enough. An update for advisories takes only a
+    /// release that fixes one, which has the same path: advisories do not say what
+    /// another path fixes.
     fn newer_majors(
         &self,
         go: &Go,
@@ -431,6 +434,14 @@ impl ProjectLock {
         }
         let mut failed = vec![];
         self.find_incompatible(go, &mut searches)?;
+        if self.security.is_some() {
+            for (name, search) in &mut searches {
+                search.done = true;
+                search
+                    .found
+                    .retain(|(_, version)| self.is_fix(name, version));
+            }
+        }
         while searches.values().any(|search| !search.done) {
             let mut asked: BTreeMap<String, &str> = BTreeMap::new();
             for (name, search) in searches.iter().filter(|(_, search)| !search.done) {

@@ -86,8 +86,8 @@ pub struct MiseToml {
     unknown_field: Option<String>,
     include: Vec<String>,
     /// The cache files of the remote `include` fragments merged into this
-    /// config, so `hook-env` notices when one is refreshed.
-    included_paths: Vec<PathBuf>,
+    /// config, so `hook-env` notices when one is refreshed, and their text.
+    included: Vec<(PathBuf, Arc<String>)>,
     env_file: Vec<String>,
     dotenv: Vec<String>,
     env: EnvList,
@@ -222,7 +222,7 @@ impl ConfigFile for MiseToml {
         Some(&self.settings)
     }
 
-    fn plugins(&self) -> eyre::Result<HashMap<String, String>> {
+    fn plugins(&self) -> jdx_err::Result<HashMap<String, String>> {
         self.plugins
             .clone()
             .into_iter()
@@ -252,7 +252,7 @@ impl ConfigFile for MiseToml {
         self.daemon_groups.clone()
     }
 
-    fn env_entries(&self) -> eyre::Result<Vec<EnvDirective>> {
+    fn env_entries(&self) -> jdx_err::Result<Vec<EnvDirective>> {
         self.warn_deprecated_env_keys();
         let env_entries = self.env.0.iter().cloned();
         let path_entries = self
@@ -274,7 +274,7 @@ impl ConfigFile for MiseToml {
         Ok(all)
     }
 
-    fn vars_entries(&self) -> eyre::Result<Vec<EnvDirective>> {
+    fn vars_entries(&self) -> jdx_err::Result<Vec<EnvDirective>> {
         Ok(self.vars.0.clone())
     }
 
@@ -286,15 +286,15 @@ impl ConfigFile for MiseToml {
         self.task_templates.0.clone()
     }
 
-    fn remove_tool(&self, fa: &BackendArg) -> eyre::Result<()> {
+    fn remove_tool(&self, fa: &BackendArg) -> jdx_err::Result<()> {
         self.remove_tool_entry(fa)
     }
 
-    fn replace_versions(&self, ba: &BackendArg, versions: Vec<ToolRequest>) -> eyre::Result<()> {
+    fn replace_versions(&self, ba: &BackendArg, versions: Vec<ToolRequest>) -> jdx_err::Result<()> {
         self.write_tool_versions(ba, versions)
     }
 
-    fn save(&self) -> eyre::Result<()> {
+    fn save(&self) -> jdx_err::Result<()> {
         // never write a file that would then fail to load
         let count: usize = self
             .tools
@@ -320,7 +320,7 @@ impl ConfigFile for MiseToml {
         Ok(())
     }
 
-    fn dump(&self) -> eyre::Result<String> {
+    fn dump(&self) -> jdx_err::Result<String> {
         Ok(self.doc()?.to_string())
     }
 
@@ -357,7 +357,7 @@ impl ConfigFile for MiseToml {
         self.loaded_text.as_ref().map(|text| text.as_str())
     }
 
-    fn to_tool_request_set(&self) -> eyre::Result<ToolRequestSet> {
+    fn to_tool_request_set(&self) -> jdx_err::Result<ToolRequestSet> {
         self.build_tool_request_set(|_, _| true)
     }
 
@@ -365,11 +365,11 @@ impl ConfigFile for MiseToml {
         self.declared_tools.clone()
     }
 
-    fn to_tool_request_set_skipping_templated(&self) -> eyre::Result<ToolRequestSet> {
+    fn to_tool_request_set_skipping_templated(&self) -> jdx_err::Result<ToolRequestSet> {
         self.build_tool_request_set(|_, tool| !tool_has_template(tool))
     }
 
-    fn to_tool_request_set_of(&self, shorts: &[String]) -> eyre::Result<ToolRequestSet> {
+    fn to_tool_request_set_of(&self, shorts: &[String]) -> jdx_err::Result<ToolRequestSet> {
         self.build_tool_request_set(|ba, _| shorts.contains(&ba.short))
     }
 
@@ -492,7 +492,7 @@ impl ConfigFile for MiseToml {
         combined
     }
 
-    fn aliases(&self) -> eyre::Result<AliasMap> {
+    fn aliases(&self) -> jdx_err::Result<AliasMap> {
         // Emit deprecation warning if [alias] is used
         if !self.alias.is_empty() {
             deprecated!(
@@ -517,9 +517,9 @@ impl ConfigFile for MiseToml {
                     .into_iter()
                     .map(|(k, v)| {
                         let v = self.parse_template(&v)?;
-                        Ok::<(String, String), eyre::Report>((k, v))
+                        Ok::<(String, String), jdx_err::Report>((k, v))
                     })
-                    .collect::<eyre::Result<IndexMap<_, _>>>()?;
+                    .collect::<jdx_err::Result<IndexMap<_, _>>>()?;
                 Ok((
                     k.clone(),
                     Alias {
@@ -532,7 +532,7 @@ impl ConfigFile for MiseToml {
             .collect()
     }
 
-    fn shell_aliases(&self) -> eyre::Result<IndexMap<String, String>> {
+    fn shell_aliases(&self) -> jdx_err::Result<IndexMap<String, String>> {
         self.shell_alias
             .iter()
             .map(|(k, v)| {
@@ -542,7 +542,7 @@ impl ConfigFile for MiseToml {
             .collect()
     }
 
-    fn command_wrappers(&self) -> eyre::Result<IndexMap<String, CommandWrapper>> {
+    fn command_wrappers(&self) -> jdx_err::Result<IndexMap<String, CommandWrapper>> {
         Ok(self.wrappers.clone())
     }
 
@@ -575,7 +575,7 @@ impl ConfigFile for MiseToml {
         &self.include
     }
 
-    fn remote_includes(&self, cwd: Option<&Path>) -> eyre::Result<Vec<String>> {
+    fn remote_includes(&self, cwd: Option<&Path>) -> jdx_err::Result<Vec<String>> {
         let context = match cwd {
             // As when mise loads this file there: no vars are resolved yet, and those of
             // the current directory are not this file's.
@@ -595,17 +595,24 @@ impl ConfigFile for MiseToml {
     fn with_remote_fragments(
         &self,
         fragments: Vec<(PathBuf, String)>,
-    ) -> eyre::Result<Option<Arc<dyn ConfigFile>>> {
+    ) -> jdx_err::Result<Option<Arc<dyn ConfigFile>>> {
         Ok(Some(Arc::new(MiseToml::with_remote_fragments(
             self, fragments,
         )?)))
     }
 
     fn included_paths(&self) -> Vec<PathBuf> {
-        self.included_paths.clone()
+        self.included.iter().map(|(path, _)| path.clone()).collect()
     }
 
-    fn task_config_includes(&self) -> eyre::Result<Option<Vec<String>>> {
+    fn included_texts(&self) -> Vec<(&Path, &str)> {
+        self.included
+            .iter()
+            .map(|(path, text)| (path.as_path(), text.as_str()))
+            .collect()
+    }
+
+    fn task_config_includes(&self) -> jdx_err::Result<Option<Vec<String>>> {
         self.task_config
             .includes
             .as_ref()
@@ -618,7 +625,7 @@ impl ConfigFile for MiseToml {
             .transpose()
     }
 
-    fn task_config_excludes(&self) -> eyre::Result<Option<Vec<String>>> {
+    fn task_config_excludes(&self) -> jdx_err::Result<Option<Vec<String>>> {
         self.task_config
             .excludes
             .as_ref()
@@ -643,7 +650,7 @@ impl ConfigFile for MiseToml {
         &self.redactions
     }
 
-    fn watch_files(&self) -> eyre::Result<Vec<WatchFile>> {
+    fn watch_files(&self) -> jdx_err::Result<Vec<WatchFile>> {
         self.watch_files
             .iter()
             .map(|wf| {
@@ -652,7 +659,7 @@ impl ConfigFile for MiseToml {
                         .patterns
                         .iter()
                         .map(|p| self.parse_template(p))
-                        .collect::<eyre::Result<Vec<String>>>()?,
+                        .collect::<jdx_err::Result<Vec<String>>>()?,
                     run: wf
                         .run
                         .as_ref()
@@ -673,7 +680,7 @@ impl ConfigFile for MiseToml {
             .collect()
     }
 
-    fn hooks(&self) -> eyre::Result<Vec<Hook>> {
+    fn hooks(&self) -> jdx_err::Result<Vec<Hook>> {
         Ok(self
             .hooks
             .iter()
@@ -682,9 +689,9 @@ impl ConfigFile for MiseToml {
                 for hook in hooks.iter_mut() {
                     hook.render_templates(|s| self.parse_template(s))?;
                 }
-                eyre::Ok(hooks)
+                jdx_err::Ok(hooks)
             })
-            .collect::<eyre::Result<Vec<_>>>()?
+            .collect::<jdx_err::Result<Vec<_>>>()?
             .into_iter()
             .flatten()
             .collect())
@@ -697,7 +704,7 @@ impl ConfigFile for MiseToml {
         self.packages.clone()
     }
 
-    fn deps_config(&self) -> eyre::Result<Option<DepsConfig>> {
+    fn deps_config(&self) -> jdx_err::Result<Option<DepsConfig>> {
         let Some(decl) = self.deps.clone() else {
             return Ok(None);
         };
@@ -749,7 +756,7 @@ impl ConfigFile for MiseToml {
     fn render_doctor_check(
         &self,
         check: &crate::config::doctor::DoctorCheck,
-    ) -> eyre::Result<crate::config::doctor::DoctorCheck> {
+    ) -> jdx_err::Result<crate::config::doctor::DoctorCheck> {
         let mut check = check.clone();
         check.description = check
             .description
@@ -764,7 +771,7 @@ impl ConfigFile for MiseToml {
         Ok(check)
     }
 
-    fn render_doctor_command(&self, command: &str) -> eyre::Result<String> {
+    fn render_doctor_command(&self, command: &str) -> jdx_err::Result<String> {
         self.parse_template(command)
     }
 
@@ -842,7 +849,7 @@ impl MiseToml {
     }
 }
 
-fn resolve_plugin_source_path(config_path: &Path, source: String) -> eyre::Result<String> {
+fn resolve_plugin_source_path(config_path: &Path, source: String) -> jdx_err::Result<String> {
     let source_path = Path::new(&source);
     let is_explicit_relative = matches!(
         source_path.components().next(),
@@ -908,7 +915,7 @@ impl Clone for MiseToml {
             loaded_text: self.loaded_text.clone(),
             unknown_field: self.unknown_field.clone(),
             include: self.include.clone(),
-            included_paths: self.included_paths.clone(),
+            included: self.included.clone(),
             env_file: self.env_file.clone(),
             dotenv: self.dotenv.clone(),
             env: self.env.clone(),

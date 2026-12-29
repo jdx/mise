@@ -5,8 +5,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 
 use crate::hash::hash_sha256_to_str;
 
@@ -181,6 +181,7 @@ mod tests {
                 to: to.to_string(),
                 shown: None,
                 release: None,
+                planner: None,
             })
             .collect_vec();
         Updates::new(Path::new(""), &[], &BTreeSet::new(), &[], &changes, &[])

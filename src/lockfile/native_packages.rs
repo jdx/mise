@@ -6,7 +6,7 @@ pub(super) use trust::trusted_inherited_local;
 use super::Lockfile;
 use crate::config::{Config, config_file::config_root::project_by_name};
 use crate::packages::NativeLocks;
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use std::path::{Path, PathBuf};
 
 impl Lockfile {
@@ -185,7 +185,7 @@ pub(super) fn merge_legacy(
                 .ok()
         })
         .filter(|dir| dir.to_str().is_some())
-        .ok_or_else(|| eyre!("cannot determine native package scope for legacy lockfile"))?;
+        .ok_or_else(|| err!("cannot determine native package scope for legacy lockfile"))?;
     let dir = crate::packages::scope_dir(dir)?;
     for (platform, scopes) in other {
         let kept = root.entry(platform).or_default();

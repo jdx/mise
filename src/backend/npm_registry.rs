@@ -19,8 +19,8 @@ use std::sync::{Arc, LazyLock as Lazy, Mutex};
 use aube_registry::NetworkMode;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::NpmConfig;
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 use serde::Deserialize;
 use url::Url;
 
@@ -147,7 +147,7 @@ pub(crate) fn serves_unrevalidated_packuments() -> bool {
 
 impl RegistryContext {
     fn client(&self) -> Result<&RegistryClient> {
-        self.client.as_ref().map_err(|err| eyre::eyre!("{err}"))
+        self.client.as_ref().map_err(|err| jdx_err::err!("{err}"))
     }
 }
 
@@ -188,13 +188,14 @@ pub(crate) async fn list_versions(config: &Arc<Config>, name: &str) -> Result<Ve
 
 /// The packages among `names` that the project with `lockfile` gets from the
 /// public registry and that anyone can see there. The name of any other package is
-/// nobody else's to know.
+/// nobody else's to know. Also whether that is all of them: false when it could not
+/// be checked for some.
 pub async fn public_names(
     env: &BTreeMap<String, String>,
     removed: &BTreeSet<String>,
     lockfile: &Path,
     names: BTreeSet<String>,
-) -> Result<BTreeSet<String>> {
+) -> Result<(BTreeSet<String>, bool)> {
     let names = names_from_public_registry(env, removed, lockfile, names).await?;
     Ok(visible_names(PUBLIC_REGISTRY, names).await)
 }
@@ -361,8 +362,12 @@ impl OtherRegistries {
 const PUBLIC_REGISTRY: &str = "https://registry.npmjs.org";
 
 /// The packages among `names` that `registry` shows without a login. Only a
-/// package with a scope can be private there, so only those are asked about.
-async fn visible_names(registry: &'static str, names: BTreeSet<String>) -> BTreeSet<String> {
+/// package with a scope can be private there, so only those are asked about. Also
+/// whether each of those got an answer.
+async fn visible_names(
+    registry: &'static str,
+    names: BTreeSet<String>,
+) -> (BTreeSet<String>, bool) {
     static SEEN: Lazy<Mutex<HashMap<String, bool>>> = Lazy::new(Default::default);
     let (scoped, mut visible): (BTreeSet<_>, BTreeSet<_>) =
         names.into_iter().partition(|name| name.starts_with('@'));
@@ -401,10 +406,13 @@ async fn visible_names(registry: &'static str, names: BTreeSet<String>) -> BTree
         };
         Ok((is_visible, name))
     });
-    let asked = asked.await.unwrap_or_default();
+    let asked = asked.await;
+    let mut is_complete = asked.is_ok();
+    let asked = asked.unwrap_or_default();
     let unsure = asked.iter().filter(|(answer, _)| answer.is_none());
     let unsure = unsure.map(|(_, name)| name.as_str()).collect_vec();
     if !unsure.is_empty() {
+        is_complete = false;
         warn!(
             "could not check whether these packages are public, so their advisories are not looked up: {}",
             unsure.join(", ")
@@ -418,7 +426,7 @@ async fn visible_names(registry: &'static str, names: BTreeSet<String>) -> BTree
             visible.insert(name);
         }
     }
-    visible
+    (visible, is_complete)
 }
 
 /// Look up project requirements with the same .npmrc as embedded aube.
@@ -552,7 +560,7 @@ pub(crate) async fn get_text_for_package(
     name: &str,
     url: &str,
 ) -> Result<String> {
-    eyre::ensure!(!Settings::get().offline(), "offline mode is enabled");
+    jdx_err::ensure!(!Settings::get().offline(), "offline mode is enabled");
     let context = context(config).await?;
     let response = context
         .client()?
@@ -584,7 +592,7 @@ pub(crate) async fn download_tarball(
     let metadata = client.fetch_single_version_metadata(name, version).await?;
     let dist = metadata
         .dist
-        .ok_or_else(|| eyre::eyre!("npm package {name}@{version} has no dist metadata"))?;
+        .ok_or_else(|| jdx_err::err!("npm package {name}@{version} has no dist metadata"))?;
     let bytes = client.fetch_tarball_bytes(&dist.tarball, false).await?;
     crate::file::write(path, bytes)?;
     Ok(())
@@ -708,7 +716,9 @@ mod tests {
         let registry: &'static str = Box::leak(server.url().into_boxed_str());
         // An answer is kept, so the second time asks nothing.
         for _ in 0..2 {
-            let visible = visible_names(registry, names.map(str::to_string).into()).await;
+            let names = names.map(str::to_string).into();
+            let (visible, is_complete) = visible_names(registry, names).await;
+            assert!(is_complete);
             assert_eq!(
                 visible,
                 ["@visible/public", "visible"].map(str::to_string).into()
@@ -728,13 +738,16 @@ mod tests {
             .with_status(501)
             .create_async()
             .await;
-        assert!(visible_names(registry, names()).await.is_empty());
+        assert_eq!(
+            visible_names(registry, names()).await,
+            (Default::default(), false)
+        );
         failing.remove_async().await;
         server
             .mock("HEAD", "/@flaky%2fpackage")
             .create_async()
             .await;
-        assert_eq!(visible_names(registry, names()).await, names());
+        assert_eq!(visible_names(registry, names()).await, (names(), true));
     }
 
     #[test]

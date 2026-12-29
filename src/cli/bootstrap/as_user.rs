@@ -6,11 +6,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 
 use super::{BootstrapFollowUp, BootstrapPart, bootstrap_part_name};
+use crate::config::{Config, Settings};
 use crate::hash;
 use crate::system::bootstrap_user::{self, BootstrapUser};
+use crate::system::hooks::BootstrapHook;
 use crate::system::restart_gate;
 
 /// The exit code of a part that finished but left settings a person has to
@@ -28,6 +30,10 @@ const WAITING_EXIT_CODE: i32 = 76;
 /// what waits for the account's tools (`requires_tools`). The first one leaves
 /// it out.
 const AFTER_TOOLS_ENV: &str = "__MISE_BOOTSTRAP_AFTER_TOOLS";
+
+/// The account's copy of the configuration, in `bootstrap-user` in mise's state
+/// directory.
+const COPY_DIR: &str = "config";
 
 /// Whether this mise applies what waited for the tools.
 pub(super) fn after_tools() -> bool {
@@ -74,13 +80,18 @@ pub(super) fn applied() -> impl Fn(&str) -> bool {
 /// and streams a copy of its configuration on stdin. The first part of each
 /// root run replaces `bootstrap-user/config` in mise's state directory,
 /// which only this account can read, with the copy, and `mise bootstrap --only <PART>` runs there, trusted,
-/// without hooks: the root bootstrap runs those.
+/// without hooks: the root bootstrap runs those, and starts this with `--hook`
+/// for one that belongs to the account.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
 pub(super) struct BootstrapAsUser {
     /// The part to apply, as `--only` names it
-    #[usage(long, value_name = "PART")]
-    part: String,
+    #[usage(long, value_name = "PART", required_unless = "hook")]
+    part: Option<String>,
+
+    /// The hook to run instead of a part, as JSON
+    #[usage(long, value_name = "HOOK", conflicts = "part")]
+    hook: Option<String>,
 
     /// Show what would change without changing anything
     #[usage(long)]
@@ -109,6 +120,48 @@ pub(super) struct BootstrapAsUser {
     /// The root run this part belongs to; its first part replaces the copy
     #[usage(long, value_name = "ID")]
     run: String,
+}
+
+/// Run one bootstrap hook in the account's copy of the configuration
+///
+/// `mise bootstrap __as-user --hook` starts this there.
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+pub(super) struct BootstrapRunHook {
+    /// The hook, as JSON
+    #[usage(value_name = "HOOK")]
+    hook: String,
+
+    /// Print the command instead of running it
+    #[usage(long)]
+    dry_run: bool,
+}
+
+impl BootstrapRunHook {
+    pub(super) async fn run(self) -> Result<()> {
+        if crate::system::sudo::is_root() {
+            bail!("this runs as the account a root bootstrap acts for, not as root");
+        }
+        let mut hook: BootstrapHook = serde_json::from_str(&self.hook)?;
+        // root names the file as it is in the checkout
+        let dir = std::env::current_dir()?;
+        hook.config_path = dir.join(hook.config_path);
+        let config = Config::get().await?;
+        if !self.dry_run {
+            return hook.run(&*config).await;
+        }
+        // this is `<base>/<staging>/config`, gone after the dry run; the real
+        // run uses `<base>/config`
+        let staging = dir.parent().unwrap_or(&dir);
+        let base = staging.parent().unwrap_or(staging);
+        let command = hook
+            .preview(&*config)?
+            .replace(&*staging.to_string_lossy(), &base.to_string_lossy());
+        // root set this one to the account's name
+        let user = std::env::var("USER").unwrap_or_default();
+        miseprintln!("{command} # as {user}");
+        Ok(())
+    }
 }
 
 /// The flags of the root bootstrap that a part run as the account keeps.
@@ -317,9 +370,17 @@ impl BootstrapAsUser {
             .prefix(".config-")
             .tempdir_in(&ceiling)
             .wrap_err("creating a directory for the configuration")?;
+        // a dry run uses this copy, so it has the name of the real one: a
+        // template can ask for that
+        let staged = if self.dry_run {
+            staging.path().join(COPY_DIR)
+        } else {
+            staging.path().to_path_buf()
+        };
+        std::fs::create_dir_all(&staged)?;
         #[cfg(unix)]
-        bootstrap_user::unpack_tree(std::io::stdin().lock(), staging.path())?;
-        let config = ceiling.join("config");
+        bootstrap_user::unpack_tree(std::io::stdin().lock(), &staged)?;
+        let config = ceiling.join(COPY_DIR);
         // The first part of a root run replaces the copy. A later part lays
         // root's copy over it: what a root hook has changed in root's
         // checkout since is refreshed, and what an earlier part did stays,
@@ -342,11 +403,7 @@ impl BootstrapAsUser {
             config.is_dir() && std::fs::read_to_string(&run_file).is_ok_and(|run| run == self.run);
         // A dry run previews from the staging copy: dotfiles linked into the
         // live copy must not change before a real apply.
-        let workdir = if self.dry_run {
-            staging.path().to_path_buf()
-        } else {
-            config.clone()
-        };
+        let workdir = if self.dry_run { staged } else { config.clone() };
         let mut now = Digests::new();
         if !self.dry_run {
             now = digests_of(staging.path());
@@ -397,13 +454,25 @@ impl BootstrapAsUser {
             after_tools: false,
         };
         let mut command = Command::new(std::env::current_exe()?);
-        if self.after_tools {
-            command.env(AFTER_TOOLS_ENV, "1");
+        command.arg("bootstrap");
+        if let Some(hook) = &self.hook {
+            // a mise that the hook starts is the account's own, not a part
+            command
+                .args(["__run-hook", hook])
+                .env_remove(bootstrap_user::AS_USER_ENV);
+            if self.dry_run {
+                command.arg("--dry-run");
+            }
+        } else {
+            command
+                .args(["--yes", "--only", self.part.as_deref().unwrap_or_default()])
+                .args(flags.args())
+                .env(APPLIED_FILE_ENV, &applied_file);
+            if self.after_tools {
+                command.env(AFTER_TOOLS_ENV, "1");
+            }
         }
-        command.env(APPLIED_FILE_ENV, &applied_file);
         let status = command
-            .args(["bootstrap", "--yes", "--only", &self.part])
-            .args(flags.args())
             .current_dir(&workdir)
             .stdin(Stdio::null())
             // the copy is what the root bootstrap trusted
@@ -417,13 +486,21 @@ impl BootstrapAsUser {
             )
             .status()
             .wrap_err("running mise bootstrap")?;
+        let Some(part) = &self.part else {
+            // the hook's mise has printed the error, and its code means nothing here
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(crate::request_exit(1))
+            };
+        };
         if status.code() == Some(DEFERRED_EXIT_CODE) {
             return Err(crate::request_exit(DEFERRED_EXIT_CODE));
         }
         if !status.success() {
-            bail!("mise bootstrap --only {} failed with {status}", self.part);
+            bail!("mise bootstrap --only {part} failed with {status}");
         }
-        if self.part == bootstrap_part_name(&BootstrapPart::Dotfiles)
+        if *part == bootstrap_part_name(&BootstrapPart::Dotfiles)
             && !self.after_tools
             && std::fs::read_to_string(&applied_file)
                 .is_ok_and(|applied| applied.lines().any(|line| line == WAITING))
@@ -498,11 +575,11 @@ pub(super) fn run_part_deferring(
     user: &BootstrapUser,
     part: BootstrapPart,
     flags: PartFlags,
-) -> Result<Option<eyre::Report>> {
+) -> Result<Option<jdx_err::Report>> {
     let name = bootstrap_part_name(&part);
     match run_part_status(user, part, flags)? {
         0 => Ok(None),
-        DEFERRED_EXIT_CODE => Ok(Some(eyre::eyre!(
+        DEFERRED_EXIT_CODE => Ok(Some(jdx_err::err!(
             "bootstrap {name} as {} left settings unapplied; see the errors above",
             user.name
         ))),
@@ -510,23 +587,62 @@ pub(super) fn run_part_deferring(
     }
 }
 
+/// Runs `hook` as `user` in the account's copy of the checkout, and waits for
+/// it. A dry run prints the command as the account would run it.
+pub(super) fn run_hook(user: &BootstrapUser, hook: &BootstrapHook, dry_run: bool) -> Result<()> {
+    let mut hook = hook.clone();
+    // the account finds the file in its copy
+    if let Ok(path) = hook.config_path.strip_prefix(std::env::current_dir()?) {
+        hook.config_path = path.to_path_buf();
+    }
+    let name = format!("{} hook", hook.phase);
+    let mut args = vec!["--hook".to_string(), serde_json::to_string(&hook)?];
+    if dry_run {
+        args.push("--dry-run".to_string());
+    }
+    run_status(user, &name, &args, |_| {}).map(drop)
+}
+
 /// Runs `part` as `user` and returns its exit code: 0, or one of those above.
 fn run_part_status(user: &BootstrapUser, part: BootstrapPart, flags: PartFlags) -> Result<i32> {
     let name = bootstrap_part_name(&part);
+    let args = ["--part", &name]
+        .into_iter()
+        .chain(flags.args())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    run_status(user, &name, &args, |command| {
+        if restart_gate::forced() {
+            command.env(restart_gate::FORCE_ENV, "1");
+        }
+    })
+}
+
+/// Starts `mise bootstrap __as-user` with `args` as `user`, sends it the
+/// checkout, and returns its exit code: 0, or one of those above. `name` is
+/// what messages call it.
+fn run_status(
+    user: &BootstrapUser,
+    name: &str,
+    args: &[String],
+    prepare: impl FnOnce(&mut Command),
+) -> Result<i32> {
     info!("bootstrap: {name} as {}", user.name);
     let root = std::env::current_dir()?;
     let mut command = user.command(&std::env::current_exe()?)?;
     command
-        .args(["bootstrap", "__as-user", "--part", &name, "--run", run_id()])
-        .args(flags.args())
+        .args(["bootstrap", "__as-user", "--run", run_id()])
+        .args(args)
         .envs(crate::env::mise_env_for_child())
         .stdin(Stdio::piped());
-    if restart_gate::forced() {
-        command.env(restart_gate::FORCE_ENV, "1");
+    // set by a flag or a config file, so it is not in the environment
+    if Settings::get().verbose {
+        command.env("MISE_VERBOSE", "1");
     }
+    prepare(&mut command);
     let mut child = command.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::PermissionDenied {
-            eyre::eyre!(
+            jdx_err::err!(
                 "{} cannot run {}; install mise where every account can run it, such as /usr/local/bin/mise",
                 user.name,
                 std::env::current_exe()
@@ -534,7 +650,7 @@ fn run_part_status(user: &BootstrapUser, part: BootstrapPart, flags: PartFlags) 
                     .unwrap_or_else(|_| "mise".to_string())
             )
         } else {
-            eyre::eyre!("running mise as {}: {err}", user.name)
+            jdx_err::err!("running mise as {}: {err}", user.name)
         }
     })?;
     let stdin = child.stdin.take().expect("stdin is piped");
@@ -548,7 +664,7 @@ fn run_part_status(user: &BootstrapUser, part: BootstrapPart, flags: PartFlags) 
     let status = child.wait().wrap_err("running mise bootstrap")?;
     let written = writer
         .join()
-        .unwrap_or_else(|_| Err(eyre::eyre!("copying the configuration panicked")));
+        .unwrap_or_else(|_| Err(jdx_err::err!("copying the configuration panicked")));
     let code = status
         .code()
         .filter(|code| [0, DEFERRED_EXIT_CODE, WAITING_EXIT_CODE].contains(code));

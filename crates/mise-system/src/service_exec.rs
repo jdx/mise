@@ -17,7 +17,7 @@
 //! the service, which inherits it. The launcher, service and its ordinary
 //! console children therefore stay off the desktop.
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use std::path::Path;
 

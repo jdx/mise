@@ -26,8 +26,8 @@ use crate::ui::progress_report::SingleReport;
 use crate::{backend::Backend, plugins::PluginEnum, timeout};
 use crate::{dirs, env, file};
 use async_trait::async_trait;
-use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use console::style;
+use jdx_err::{Result, WrapErr, bail, err};
 
 /// This represents a plugin installed to ~/.local/share/mise/plugins
 pub(crate) struct AsdfBackend {
@@ -372,7 +372,7 @@ impl Backend for AsdfBackend {
                 cache
                     .get_or_try_init(|| self.plugin.fetch_latest_stable(&sm))
                     .wrap_err_with(|| {
-                        eyre!(
+                        err!(
                             "Failed fetching latest stable version for plugin {}",
                             style(&self.name).blue().for_stderr(),
                         )
@@ -401,7 +401,7 @@ impl Backend for AsdfBackend {
             .alias_cache
             .get_or_try_init(|| self.plugin.fetch_aliases())
             .wrap_err_with(|| {
-                eyre!(
+                err!(
                     "Failed fetching aliases for plugin {}",
                     style(&self.name).blue().for_stderr(),
                 )
@@ -422,7 +422,7 @@ impl Backend for AsdfBackend {
         self.idiomatic_filename_cache
             .get_or_try_init(|| self.plugin.fetch_idiomatic_filenames())
             .wrap_err_with(|| {
-                eyre!(
+                err!(
                     "Failed fetching idiomatic filenames for plugin {}",
                     style(&self.name).blue().for_stderr(),
                 )
@@ -523,7 +523,7 @@ impl Backend for AsdfBackend {
         config: &Arc<Config>,
         ts: &Toolset,
         tv: &ToolVersion,
-    ) -> eyre::Result<EnvMap> {
+    ) -> jdx_err::Result<EnvMap> {
         let total_start = std::time::Instant::now();
         if matches!(tv.request, ToolRequest::System { .. }) {
             return Ok(BTreeMap::new());

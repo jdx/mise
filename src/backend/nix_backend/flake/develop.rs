@@ -5,12 +5,12 @@ use super::build::go;
 use super::project::Project;
 use super::runtime::{self, Runtime};
 use super::{Config, Settings, SettingsExt, Target, evaluate_with_trees};
-use eyre::{Result, WrapErr, ensure};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{
     BuildDirs, DevShellReceipt, FetchedSources, LocalFlake, PlanOptions, ResolvedInstallable,
     check_sandbox,
 };
+use jdx_err::{Result, WrapErr, ensure};
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitStatus;
@@ -118,6 +118,7 @@ pub async fn develop(
                 // A detached macOS command has no dependency on the host cwd.
                 project.root.clone()
             };
+            super::output::builds::clean(Some(snapshot.nar_hash()));
             let root = NixRoot::for_project(&project.root)?;
             let client = Client::default();
             #[cfg(target_os = "linux")]
@@ -458,6 +459,16 @@ impl Session<'_> {
         .into())
     }
 
+    /// The shell that its local builds are of, whatever the sources.
+    fn origin(&self) -> Result<super::generation::Origin> {
+        super::generation::Origin::new(
+            (&self.project.root, self.project.flake_bytes()),
+            self.snapshot.nar_hash(),
+            &self.resolved.closure.attribute,
+            "shell",
+        )
+    }
+
     /// Whether an earlier local build of this shell is pinned. An unreadable
     /// pin counts as none here: the signed cache can still supply the shell.
     fn local_pinned(&self) -> bool {
@@ -483,7 +494,8 @@ impl Session<'_> {
             self.root,
             self.local_key()?,
             None,
-        )?;
+        )?
+        .with_origin(self.origin()?);
         let Some((receipt, store, builds)) = entry.existing()? else {
             return Ok(None);
         };
@@ -546,7 +558,8 @@ impl Session<'_> {
             self.root,
             self.local_key()?,
             offline.then_some(OFFLINE_LOCAL_MISS),
-        )?;
+        )?
+        .with_origin(self.origin()?);
         if let Some((receipt, store, builds)) = entry.existing()? {
             return self.restore_receipt(&receipt, client, (&store, &builds), offline);
         }
@@ -577,7 +590,7 @@ impl Session<'_> {
             closure,
             // Only reviewed public modules reach the Go proxy. Every
             // other fixed output is downloaded by its pinned hash.
-            go::upstream(self.go, go::get, runtime::download),
+            go::upstream(self.go, &builds, go::get, runtime::download),
         );
         if running.finish_if_stopped(&realized)? {
             work.disable_cleanup(false);

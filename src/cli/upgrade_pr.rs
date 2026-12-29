@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 
 use crate::backend::ABackend;
 use crate::config::{Config, Settings};
@@ -156,6 +156,8 @@ pub(super) const REBASE_MARKER: &str = "<!-- mise rebase -->";
 const CLOSE_COMMENT: &str = "Every file this pull request changes is already the same on {base} at {commit}, so mise closed it. A later run opens a new pull request when there is something to update.";
 /// Posted on a pull request that a run of its group no longer plans.
 const RETIRE_COMMENT: &str = "mise no longer plans this update on a branch of its own: it is no longer a breaking update, another pull request of the group or another group now takes it, or there is nothing left to update. A later run opens a new pull request when there is something to update.";
+/// Posted on a pull request for advisories once the base has none of them.
+const RESOLVED_COMMENT: &str = "None of the packages this group may update has a known vulnerability with a fix any more on {base}, so mise closed this. A later run opens a new pull request when there is one.";
 /// The commit trailer that marks a commit as mise's, naming its branch. A
 /// branch whose tip lacks it has someone else's work on it.
 const TRAILER: &str = "Mise-Upgrade-Branch";
@@ -208,6 +210,11 @@ pub(super) struct PrOptions {
     /// when it has nothing to update even if the update has not landed, as
     /// long as mise's commit for `group` is still all it has.
     pub retire: bool,
+    /// Close the branch's pull request, as what it is for has gone from the base:
+    /// nothing in the group has an advisory any more.
+    pub resolved: bool,
+    /// The label a new pull request gets.
+    pub label: Option<&'static str>,
     /// With `retire`, the updates (see `update_id`) the group's other pull
     /// requests published in this run: one closes before it lands only if
     /// they hold every breaking update its commit names (or every update, if
@@ -255,7 +262,7 @@ pub(super) struct FixedAdvisory {
     pub id: String,
     pub tool: String,
     pub version: String,
-    /// The lockfile that no longer has the version. `None` for a tool.
+    /// The lockfile that no longer has the version. `None` for a tool or an action.
     pub lockfile: Option<PathBuf>,
     pub summary: String,
     pub url: String,
@@ -493,7 +500,7 @@ pub(super) enum Outcome {
     LeftAlone,
 }
 
-pub(super) async fn run<F>(opts: PrOptions, run: F) -> Result<Outcome>
+pub(super) async fn run<F>(opts: &PrOptions, run: F) -> Result<Outcome>
 where
     F: std::future::Future<Output = Result<()>>,
 {
@@ -512,7 +519,7 @@ where
     let base = match opts.base.clone() {
         Some(base) => base,
         None => git.current_branch()?.ok_or_else(|| {
-            eyre!("HEAD is not on a branch; pass --pr-base to name the branch the pull request targets")
+            err!("HEAD is not on a branch; pass --pr-base to name the branch the pull request targets")
         })?,
     };
     let branch = opts
@@ -548,7 +555,7 @@ where
     git.check_unflagged(command)?;
 
     let config = Config::get().await?;
-    let before = Snapshot::take(&config, &opts, &git.root).await?;
+    let before = Snapshot::take(&config, opts, &git.root).await?;
     let mut known = before.source_paths(&config);
     known.extend(config_paths(&config, &git.root));
     let project = opts.project_files(&git)?;
@@ -650,7 +657,7 @@ where
     let named = std::cell::RefCell::new(vec![]);
     let notes = std::cell::RefCell::new(None);
     let result = publish(
-        &opts,
+        opts,
         &git,
         repo,
         &target,
@@ -720,8 +727,8 @@ where
             failures.iter().map(|f| format!("  {f}")).join("\n")
         );
         return Err(match result {
-            Err(err) => eyre!("{err:#}\n\n{restoring}"),
-            Ok(_) => eyre!(restoring),
+            Err(err) => err!("{err:#}\n\n{restoring}"),
+            Ok(_) => err!(restoring),
         });
     }
     result.map(|pr| match (left_alone.get(), pr, turned_down.get()) {
@@ -761,7 +768,7 @@ impl RebaseRequest {
         git.check_push_urls(&*repo)?;
         repo.check_token("--pr-rebase")?;
         let pull = repo.pull_branches(number).await?;
-        let refuse = |why: &str| eyre!("{} {why}, so it was not rebased", repo.label(number));
+        let refuse = |why: &str| err!("{} {why}, so it was not rebased", repo.label(number));
         if !pull.open {
             return Err(refuse("is not open"));
         }
@@ -871,7 +878,7 @@ fn remote_repo(base: Option<&str>, what: &str) -> Result<(GitRepo, Box<dyn Forge
     let base = match base {
         Some(base) => base.to_string(),
         None => git.current_branch()?.ok_or_else(|| {
-            eyre!("HEAD is not on a branch; pass --pr-base to name the branch the pull requests target")
+            err!("HEAD is not on a branch; pass --pr-base to name the branch the pull requests target")
         })?,
     };
     let repo = forge::from_remote_url(&git.remote_url(REMOTE)?)?;
@@ -895,6 +902,106 @@ pub(super) async fn conflicting(
         }
     }
     Ok(branches)
+}
+
+/// Open pull requests of mise, to read files as they have them.
+pub(super) struct OpenPulls {
+    git: GitRepo,
+    pulls: Vec<PullTip>,
+}
+
+struct PullTip {
+    /// What messages call it.
+    label: String,
+    branch: String,
+    commit: String,
+    /// The tree that merging it leaves. None when it has conflicts, or when it cannot
+    /// be told where its changes started.
+    merged: Option<String>,
+}
+
+/// One of [`OpenPulls`].
+pub(super) struct OpenPull<'a> {
+    git: &'a GitRepo,
+    pull: &'a PullTip,
+}
+
+impl OpenPulls {
+    /// The ones on the branches that `wanted` accepts, to `base`, or without one to
+    /// the current branch. `authors` are whose commits can be fixups.
+    pub(super) async fn read(
+        base: Option<&str>,
+        authors: &[String],
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
+        let (git, repo, base) = remote_repo(base, "--pr-security")?;
+        git.check_push_urls(&*repo)?;
+        let mut pulls = vec![];
+        let open = repo.open_mise_pulls(&base).await?;
+        // The checkout can differ from the branch they go to.
+        let base = match git.remote_tip(&*repo, &base)? {
+            Some(tip) => git.fetch_tip(&*repo, &base, &tip)?,
+            None => bail!("the remote has no branch {base}"),
+        };
+        for (number, branch) in open {
+            if !wanted(&branch) {
+                continue;
+            }
+            if let Some(tip) = git.remote_tip(&*repo, &branch)? {
+                let commit = git.fetch_tip(&*repo, &branch, &tip)?;
+                let start = match git.git(&["merge-base", &base, &commit]) {
+                    Ok(start) => Some(start),
+                    // A shallow checkout can lack it, but not mise's commit.
+                    Err(_) => git
+                        .own_commit(&*repo, &branch, &commit, authors)?
+                        .map(|own| format!("{}^", own.commit)),
+                };
+                let merged = start.and_then(|start| git.merge(&start, &base, &commit));
+                pulls.push(PullTip {
+                    label: repo.label(number),
+                    branch,
+                    commit,
+                    merged,
+                });
+            }
+        }
+        Ok(Self { git, pulls })
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = OpenPull<'_>> {
+        let git = &self.git;
+        self.pulls.iter().map(move |pull| OpenPull { git, pull })
+    }
+}
+
+impl OpenPull<'_> {
+    /// What messages call it.
+    pub(super) fn label(&self) -> &str {
+        &self.pull.label
+    }
+
+    pub(super) fn branch(&self) -> &str {
+        &self.pull.branch
+    }
+
+    /// The file at `path` in the checkout, as the pull request has it.
+    pub(super) fn file(&self, path: &Path) -> Option<String> {
+        self.file_at(&self.pull.commit, path)
+    }
+
+    /// The file at `path` in the checkout, as merging the pull request would leave it on
+    /// the branch it goes to. None when it cannot be merged, for whatever file.
+    pub(super) fn merged(&self, path: &Path) -> Option<String> {
+        self.file_at(self.pull.merged.as_ref()?, path)
+    }
+
+    fn file_at(&self, commit: &str, path: &Path) -> Option<String> {
+        let path = canonical(path);
+        let path = path.strip_prefix(canonical(&self.git.root)).ok()?;
+        let path = path.to_str()?.replace('\\', "/");
+        let object = format!("{commit}:{path}");
+        self.git.git(&["cat-file", "blob", &object]).ok()
+    }
 }
 
 /// The branches on the remote whose names start with `prefix`.
@@ -1368,7 +1475,9 @@ where
             // With fixups, their files have to be on the base too.
             let landed = !base.is_empty() && git.same_files(&tip_files, tip, &base)?;
             // Fixups another pull request does not carry stay until they land.
-            let close = landed || (retire && fixups == 0);
+            // The checkout can have fixes that the base lacks.
+            let resolved = opts.resolved && start.head.commit == base;
+            let close = landed || ((retire || resolved) && fixups == 0);
             if retire && !landed && fixups > 0 {
                 info!(
                     "{} has fixup commits that are not on {}, so its pull request stays open",
@@ -1437,8 +1546,11 @@ where
                     "closing {}, which has nothing left to update",
                     repo.label(pull.number)
                 );
-                let Some(bodies) = repo.close(pull.number).await? else {
-                    info!("{} was closed already", repo.label(pull.number));
+                let Some(bodies) = repo.close(pull.number, &target.base).await? else {
+                    info!(
+                        "{} was closed already, or goes to another branch now",
+                        repo.label(pull.number)
+                    );
                     return Ok(None);
                 };
                 // GitHub cannot make the close depend on the branch tips, so
@@ -1451,6 +1563,7 @@ where
                             true => CLOSE_COMMENT
                                 .replace("{base}", &target.base)
                                 .replace("{commit}", &base),
+                            false if resolved => RESOLVED_COMMENT.replace("{base}", &target.base),
                             false => RETIRE_COMMENT.to_string(),
                         };
                         repo.comment(pull.number, &body).await?;
@@ -1527,6 +1640,7 @@ where
         .iter()
         .flat_map(|planned| planned.changes.iter().cloned())
         .collect_vec();
+    advisories.extend(fixed_action_advisories(&root, &changes).await);
     let lock_changes = lockfile_changes(git, &start.head.commit, &files, &start.project.locks);
     // A planned change names its file relative to the project.
     let project = canonical(&std::env::current_dir()?);
@@ -1859,20 +1973,17 @@ where
         // One request is good for one push. A box that stayed ticked after it
         // would let a later run replace commits made since. Only the boxes the
         // check found are unticked: one ticked since is another request.
-        if repo.github().is_none() {
-            let label = repo.label(number);
-            for comment in &asked.boxes {
-                let unticked = repo.untick_comment(number, comment).await;
-                if !unticked.wrap_err_with(|| {
-                    format!("could not untick the rebase box of {label}, so it was not rebased")
-                })? {
-                    bail!(
-                        "the rebase box of {label} changed during the run, so it was not rebased"
-                    );
-                }
+        let label = repo.label(number);
+        for comment in &asked.boxes {
+            let unticked = repo.untick_comment(number, comment).await;
+            if !unticked.wrap_err_with(|| {
+                format!("could not untick the rebase box of {label}, so it was not rebased")
+            })? {
+                bail!("the rebase box of {label} changed during the run, so it was not rebased");
             }
-            boxes.clear();
         }
+        let ticked = |comment: &Comment| comment.body.as_deref().is_some_and(rebase_ticked);
+        boxes.retain(|comment| !ticked(comment));
     }
     // Auto-merge turned on earlier merges whatever is pushed. Unless the
     // checkout is the base's tip or behind it, the push carries its other
@@ -1915,6 +2026,9 @@ where
     else {
         return Ok(None);
     };
+    if let Some(label) = opts.label.filter(|_| known.is_none() && pull.is_mise()) {
+        repo.add_label(pull.number, label).await;
+    }
     if opts.rebasable() {
         repo.offer_rebase(&pull, &target.base, &boxes).await;
     }
@@ -2415,7 +2529,7 @@ async fn fixed_advisories(
     let scan = async {
         let old = crate::audit::scan(old).await?;
         let new = crate::audit::scan(new).await?;
-        Ok::<_, eyre::Report>((old, new))
+        Ok::<_, jdx_err::Report>((old, new))
     };
     let (old, new) = match scan.await {
         Ok(reports) => reports,
@@ -2784,6 +2898,46 @@ async fn fixed_package_advisories(
         }
     }
     fixed
+}
+
+/// The advisories for GitHub Actions that the update fixes.
+async fn fixed_action_advisories(
+    root: &Path,
+    changes: &[deps_upgrade::PlannedChange],
+) -> Vec<FixedAdvisory> {
+    let actions = changes
+        .iter()
+        .filter(|change| change.planner == Some("github-actions"))
+        .map(|change| {
+            let (from, to) = change.shown();
+            (change.name.as_str(), from, to)
+        })
+        .unique()
+        .collect_vec();
+    if actions.is_empty() {
+        return vec![];
+    }
+    let fixed = async {
+        let used = deps_upgrade::action_references(root)?;
+        deps_upgrade::advisories::fixed_actions(actions, &used).await
+    };
+    match fixed.await {
+        Ok(found) => found
+            .into_iter()
+            .map(|found| FixedAdvisory {
+                id: found.advisory.id,
+                tool: found.package,
+                version: found.version,
+                lockfile: None,
+                summary: found.advisory.summary,
+                url: found.advisory.url,
+            })
+            .collect(),
+        Err(err) => {
+            warn!("could not look up advisories for GitHub Actions: {err:#}");
+            vec![]
+        }
+    }
 }
 
 /// Whether `body` has its rebase box ticked.
@@ -3449,6 +3603,36 @@ impl GitRepo {
         Ok(None)
     }
 
+    /// The tree that merging `theirs`, which started from `start`, into `ours` leaves.
+    /// None when there are conflicts, or when Git cannot say.
+    fn merge(&self, start: &str, ours: &str, theirs: &str) -> Option<String> {
+        let start = format!("--merge-base={start}");
+        let mut cmd = self.cmd();
+        cmd.args(["merge-tree", "--write-tree", &start, ours, theirs]);
+        let (code, output) = match cmd.output() {
+            Ok(output) => (output.status.code(), output),
+            Err(err) => {
+                warn!("could not run git merge-tree: {err}");
+                return None;
+            }
+        };
+        match code {
+            Some(0) => Some(String::from_utf8_lossy(&output.stdout).trim().to_string()),
+            Some(1) => {
+                debug!("{theirs} does not merge into {ours}");
+                None
+            }
+            _ => {
+                let error = String::from_utf8_lossy(&output.stderr);
+                debug!("git merge-tree: {}", error.trim());
+                warn_once!(
+                    "could not tell whether open pull requests can be merged, so a security fix that one of them has can get another pull request. This needs Git 2.40 or newer"
+                );
+                None
+            }
+        }
+    }
+
     /// Whether `files` are the same in commits `a` and `b`.
     fn same_files(&self, files: &[String], a: &str, b: &str) -> Result<bool> {
         if files.is_empty() {
@@ -4048,6 +4232,7 @@ mod tests {
             to: to.into(),
             shown: None,
             release: None,
+            planner: None,
         }
     }
 
