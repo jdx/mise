@@ -12,7 +12,7 @@ mise use tiny@2.0.0 dummy@2.0.0
 mise install tiny@1.0.0
 # As an uninstall leaves it that could not delete every file.
 mkdir -p "$MISE_STATE_DIR/incomplete-installs/tiny/1.0.0"
-touch "$MISE_STATE_DIR/incomplete-installs/tiny/1.0.0/incomplete"
+printf '%s' "$installs/tiny/1.0.0" >"$MISE_STATE_DIR/incomplete-installs/tiny/1.0.0/incomplete"
 assert_not_contains "mise ls --installed tiny" "1.0.0"
 
 # Without a marker, nothing says that mise left these behind.
@@ -46,7 +46,7 @@ assert_contains "mise prune --dry-run tiny 2>&1" "installs/tiny/1.0.0"
 assert_not_contains "MISE_PRUNE_EXCLUDE=tiny mise prune --dry-run 2>&1" "installs/tiny/1.0.0"
 # A full backend name excludes the same tool.
 mkdir -p "$installs/dummy/1.0.0" "$MISE_STATE_DIR/incomplete-installs/dummy/1.0.0"
-touch "$MISE_STATE_DIR/incomplete-installs/dummy/1.0.0/incomplete"
+printf '%s' "$installs/dummy/1.0.0" >"$MISE_STATE_DIR/incomplete-installs/dummy/1.0.0/incomplete"
 assert_contains "mise prune --dry-run 2>&1" "installs/dummy/1.0.0"
 assert_not_contains "MISE_PRUNE_EXCLUDE=asdf:dummy mise prune --dry-run 2>&1" "installs/dummy/1.0.0"
 # A failed install that is kept to look at.
@@ -78,6 +78,37 @@ assert_fail "ls '$MISE_STATE_DIR/incomplete-installs/tiny/1.0.0/incomplete'"
 assert "ls -d '$installs/tiny/.tmpNew456' '$installs/tiny/.mine' '$installs/tiny/2.0.0' '$installs/dummy/2.0.0'"
 assert_succeed "mise prune --dry-run-code"
 
+echo "=== an install that fails ==="
+plugin="$MISE_DATA_DIR/plugins/halfdone"
+mkdir -p "$plugin/bin"
+cat >"$plugin/bin/list-all" <<'SH'
+#!/usr/bin/env bash
+echo 1.0.0 1.1.0
+SH
+cat >"$plugin/bin/install" <<'SH'
+#!/usr/bin/env bash
+mkdir -p "$ASDF_INSTALL_PATH/bin"
+[ -z "$HALFDONE_FAILS" ]
+SH
+chmod +x "$plugin/bin/list-all" "$plugin/bin/install"
+fails="HALFDONE_FAILS=1 MISE_ALWAYS_KEEP_INSTALL=1"
+half_marker="$MISE_STATE_DIR/incomplete-installs/halfdone"
+mise use halfdone@1.0.0
+assert_fail "$fails mise install halfdone@1.1.0"
+assert "cat '$half_marker/1.1.0/incomplete'" "$installs/halfdone/1.1.0"
+assert "mise prune --yes"
+assert_fail "ls -d '$installs/halfdone/1.1.0'"
+# The marker of a shared copy is not about the user's complete one.
+assert_fail "$fails mise install --force --shared '$PWD/shared' halfdone@1.0.0"
+assert "cat '$half_marker/1.0.0/incomplete'" "$PWD/shared/halfdone/1.0.0"
+assert "mise prune --yes"
+assert "ls -d '$installs/halfdone/1.0.0'"
+# Nor does one of an older mise say which copy it is about.
+: >"$half_marker/1.0.0/incomplete"
+assert "mise prune --yes"
+assert "ls -d '$installs/halfdone/1.0.0'"
+mise unuse halfdone
+
 echo "=== identity layout ==="
 export MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity
 mise use tiny@3.0.0
@@ -94,6 +125,10 @@ mkdir -p "$marker"
 touch "$marker/incomplete"
 # Another tool's is not pruned with this one.
 assert_not_contains "mise prune --dry-run dummy 2>&1" "$(basename "$half")"
+# The backend it was installed from excludes it, also when the tool has another one now.
+moved="MISE_BACKENDS_TINY=asdf:mise-plugins/mise-tiny"
+assert_contains "$moved mise prune --dry-run 2>&1" "$(basename "$half")"
+assert_not_contains "$moved MISE_PRUNE_EXCLUDE=vfox:tiny mise prune --dry-run 2>&1" "$(basename "$half")"
 
 assert_contains "mise prune --dry-run 2>&1" "$(basename "$half"): an install or uninstall that did not finish"
 assert_kept_for_script "$installs/tiny/1.1.0" "$half"

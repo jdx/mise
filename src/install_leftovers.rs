@@ -15,7 +15,8 @@ use crate::args::BackendArg;
 use crate::backend::tool_directory_name;
 use crate::config::Settings;
 use crate::install_layout::{catalog, catalog::Catalog, resolver};
-use crate::toolset::{RunningProcess, install_state, is_excluded_from_pruning};
+use crate::toolset::install_state::{self, IncompleteMarker};
+use crate::toolset::{RunningProcess, is_excluded_from_pruning};
 use crate::{dirs, file, runtime_symlinks, tool_uninstall_hooks};
 
 /// A partial installation.
@@ -54,9 +55,10 @@ pub fn find(tools: &[&BackendArg]) -> Result<Leftovers> {
     }
     let catalog = Catalog::new(&**dirs::INSTALLS);
     let mut by_path = BTreeMap::<PathBuf, Vec<String>>::new();
-    for (tool, version) in install_state::incomplete_markers()? {
-        let path = path_of(&catalog, &tool, &version);
-        by_path.entry(path).or_default().push(tool);
+    for marker in install_state::incomplete_markers()? {
+        if let Some(path) = path_of(&catalog, &marker) {
+            by_path.entry(path).or_default().push(marker.tool);
+        }
     }
     let mut leftovers = Leftovers::default();
     for (path, marked_by) in by_path {
@@ -64,14 +66,15 @@ pub fn find(tools: &[&BackendArg]) -> Result<Leftovers> {
             || tools
                 .iter()
                 .any(|ba| marked_by.contains(&ba.tool_dir_name()));
-        if !named || marked_by.iter().any(|tool| is_excluded(tool)) {
+        if !named {
             continue;
         }
         let leftover = Leftover {
             path,
             tools: marked_by,
         };
-        if is_partial(&leftover) && !is_locked(&leftover.path) {
+        if is_partial(&leftover) && !is_excluded(&leftover, &catalog) && !is_locked(&leftover.path)
+        {
             leftovers.found.push(leftover);
         }
     }
@@ -95,6 +98,13 @@ pub fn remove(leftover: &Leftover) -> Result<Removal> {
         return Ok(Removal::Unknown);
     }
     let hooks = tool_uninstall_hooks::record_of(path);
+    // Another spelling of the tool can link it too, without a marker of its own.
+    let mut linked_from = leftover.tool_dirs();
+    linked_from.extend(
+        resolver::version_links(path)
+            .into_iter()
+            .filter_map(|(link, _)| Some(link.parent()?.to_path_buf())),
+    );
     file::remove_all(path)?;
     if resolver::is_primary_install(path) {
         catalog::drop_receipt(path)?;
@@ -102,7 +112,7 @@ pub fn remove(leftover: &Leftover) -> Result<Removal> {
     }
     tool_uninstall_hooks::forget_removed(&hooks, path);
     install_state::clear_incomplete_markers_of(&leftover.tools, path)?;
-    for dir in leftover.tool_dirs() {
+    for dir in linked_from {
         runtime_symlinks::remove_missing_symlinks_in_dir_holding(&dir, &[path])?;
     }
     Ok(Removal::Removed)
@@ -123,22 +133,52 @@ impl Leftover {
     }
 }
 
-/// The directory that the incomplete marker `version` of `tool` is about: in the identity
-/// layout it is the name of the installation.
-fn path_of(catalog: &Catalog, tool: &str, version: &str) -> PathBuf {
-    if resolver::has_hash_suffix(version) && catalog.is_reserved(version) {
-        catalog.store().join(version)
-    } else {
-        dirs::INSTALLS.join(tool).join(version)
+/// The directory in the user's own installs directory that `marker` is about, if any. In the
+/// identity layout its version is the name of the installation.
+fn path_of(catalog: &Catalog, marker: &IncompleteMarker) -> Option<PathBuf> {
+    let version = &marker.version;
+    let installation = (resolver::has_hash_suffix(version) && catalog.is_reserved(version))
+        .then(|| catalog.store().join(version));
+    let legacy = catalog.root().join(&marker.tool).join(version);
+    match &marker.path {
+        Some(path) => {
+            (*path == legacy || Some(path) == installation.as_ref()).then(|| path.clone())
+        }
+        // One of an older mise, which can be about a copy elsewhere, or about a version of
+        // the legacy layout that has the name of an installation.
+        None => installation.filter(|_| !legacy.is_dir()),
     }
 }
 
-/// Whether the tool with the directory name `tool` is in `prune.exclude`, by its short or
-/// its full name.
-fn is_excluded(tool: &str) -> bool {
-    let named = |name: &String| tool_directory_name(name) == tool;
-    Settings::get().prune.exclude.iter().any(named)
-        || is_excluded_from_pruning(&install_state::tool_of_dir(tool))
+/// Whether `prune.exclude` names a tool of `leftover`, by its short or its full name. The
+/// full name can be the one it was installed from, when the tool has another backend now.
+fn is_excluded(leftover: &Leftover, catalog: &Catalog) -> bool {
+    let exclude = &Settings::get().prune.exclude;
+    if exclude.is_empty() {
+        return false;
+    }
+    let mut installed_from = leftover
+        .tools
+        .iter()
+        .filter_map(|tool| install_state::recorded_full(tool))
+        .map(|full| resolver::canonical_backend(&full))
+        .collect::<Vec<_>>();
+    if resolver::is_primary_install(&leftover.path) {
+        installed_from.extend(
+            catalog
+                .records()
+                .into_iter()
+                .filter(|record| catalog.install_dir(record) == leftover.path)
+                .map(|record| record.identity.backend),
+        );
+    }
+    exclude.iter().any(|name| {
+        let full = resolver::canonical_backend(&BackendArg::from(name.as_str()).full());
+        leftover.tools.contains(&tool_directory_name(name)) || installed_from.contains(&full)
+    }) || leftover
+        .tools
+        .iter()
+        .any(|tool| is_excluded_from_pruning(&install_state::tool_of_dir(tool)))
 }
 
 /// Whether `leftover` is a directory of mise's that is still marked and no complete
@@ -185,4 +225,50 @@ fn keep_running(leftovers: &mut Leftovers) {
         }
         None => true,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::install_layout::identity::InstallIdentity;
+
+    #[test]
+    fn a_marker_is_about_the_directory_it_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog = Catalog::with_store(tmp.path().join("installs"), tmp.path().join("i"));
+        let record = catalog
+            .allocate(&InstallIdentity {
+                backend: "aqua:test/leftover".into(),
+                version: "1.0.0".into(),
+                platform: "linux-x64".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let path = |version: &str, path: Option<PathBuf>| {
+            let marker = IncompleteMarker {
+                tool: "leftover".into(),
+                version: version.into(),
+                path,
+            };
+            path_of(&catalog, &marker)
+        };
+        let legacy = |version: &str| catalog.root().join("leftover").join(version);
+        let installation = catalog.install_dir(&record);
+
+        assert_eq!(path("1.0.0", Some(legacy("1.0.0"))), Some(legacy("1.0.0")));
+        assert_eq!(
+            path(&record.dir, Some(installation.clone())),
+            Some(installation.clone())
+        );
+        // A shared copy of the same version.
+        let shared = tmp.path().join("shared").join("leftover").join("1.0.0");
+        assert_eq!(path("1.0.0", Some(shared)), None);
+
+        // Those of an older mise do not say which copy of a version they are about.
+        assert_eq!(path("1.0.0", None), None);
+        assert_eq!(path("other-abcdefgh", None), None);
+        assert_eq!(path(&record.dir, None), Some(installation));
+        std::fs::create_dir_all(legacy(&record.dir)).unwrap();
+        assert_eq!(path(&record.dir, None), None);
+    }
 }

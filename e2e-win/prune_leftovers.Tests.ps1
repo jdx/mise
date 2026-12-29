@@ -40,6 +40,10 @@ Describe 'prune after an uninstall that failed because the tool was running' {
             $script:held.WaitForExit()
         }
         if ($script:held) { $script:held.Dispose() }
+        if ($script:viaLink -and -not $script:viaLink.HasExited) {
+            $script:viaLink.Kill()
+            $script:viaLink.WaitForExit()
+        }
         Set-Location $script:originalPath
         foreach ($name in $script:originalEnv.Keys) {
             if ($null -eq $script:originalEnv[$name]) {
@@ -62,9 +66,30 @@ Describe 'prune after an uninstall that failed because the tool was running' {
         Test-Path -LiteralPath $script:installDir | Should -BeTrue
     }
 
-    It 'deletes it and every link to it once the tool has exited' {
+    It 'keeps it for a script that was started through a link to it' {
         $script:held.Kill()
         $script:held.WaitForExit()
+        $link = Join-Path $script:toolDir 'through-link'
+        New-Item -ItemType Junction -Path $link -Target $script:installDir | Out-Null
+        'Start-Sleep -Seconds 120' | Out-File -FilePath (Join-Path $script:installDir 'loop.ps1') -Encoding utf8NoBOM
+        $pwsh = (Get-Process -Id $PID).Path
+        $loop = Join-Path $link 'loop.ps1'
+        $script:viaLink = Start-Process -FilePath $pwsh -ArgumentList '-NoProfile', '-File', "`"$loop`"" -PassThru -WindowStyle Hidden
+        Start-Sleep -Seconds 1
+        $script:viaLink.HasExited | Should -BeFalse
+
+        # The second time, the first may have removed the link.
+        foreach ($attempt in 1, 2) {
+            $out = & mise prune 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -Match "is kept: still running as pid $($script:viaLink.Id) "
+            Test-Path -LiteralPath $script:installDir | Should -BeTrue
+        }
+    }
+
+    It 'deletes it and every link to it once the tool has exited' {
+        $script:viaLink.Kill()
+        $script:viaLink.WaitForExit()
 
         $out = & mise prune 2>&1 | Out-String
         $LASTEXITCODE | Should -Be 0 -Because $out

@@ -1649,8 +1649,10 @@ pub(crate) fn is_incomplete(ba: &BackendArg, v: &str) -> bool {
     is_incomplete_in(marker_dir_name(ba), v)
 }
 
-/// Marks `v` of `ba` as mid-install until [`clear_incomplete_marker`].
-pub(crate) fn mark_incomplete(ba: &BackendArg, v: &str) -> Result<()> {
+/// Marks `v` of `ba` as mid-install until [`clear_incomplete_marker`]. The marker says that
+/// `install_path` is the directory it is about: the version alone does not, since the user's
+/// copy of it, a shared one and one at an explicit destination go by the same marker.
+pub(crate) fn mark_incomplete(ba: &BackendArg, v: &str, install_path: &Path) -> Result<()> {
     let path = incomplete_marker(marker_dir_name(ba), v);
     if let Some(parent) = path.parent() {
         file::create_dir_all(parent)?;
@@ -1661,6 +1663,7 @@ pub(crate) fn mark_incomplete(ba: &BackendArg, v: &str) -> Result<()> {
     // one ending in `nul`. Unwrapped it was a bare `The system cannot find the
     // path specified. (os error 3)` naming neither the file nor the operation.
     file::create(&path)?;
+    file::write(&path, install_path.to_string_lossy().as_bytes())?;
     forget_installed_checks();
     Ok(())
 }
@@ -1803,14 +1806,34 @@ pub(crate) fn clear_incomplete_markers(ba: &BackendArg) -> Result<()> {
     cleared
 }
 
-/// Every incomplete marker: the directory name of its tool, and the version or
-/// identity-layout installation it is for.
-pub(crate) fn incomplete_markers() -> Result<Vec<(String, String)>> {
+/// The directory an incomplete marker is about. `None` for one of mise 2026.12.21 and
+/// earlier, which is empty.
+fn marked_path(marker: &Path) -> Option<PathBuf> {
+    let path = std::fs::read_to_string(marker).ok()?;
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// An incomplete marker.
+pub(crate) struct IncompleteMarker {
+    /// The directory name of the tool.
+    pub(crate) tool: String,
+    /// The version, or the name of the installation in the identity layout.
+    pub(crate) version: String,
+    /// The directory it is about, when it says so.
+    pub(crate) path: Option<PathBuf>,
+}
+
+pub(crate) fn incomplete_markers() -> Result<Vec<IncompleteMarker>> {
     let mut markers = vec![];
     for tool in file::dir_subdirs(&dirs::STATE.join("incomplete-installs"))? {
         for version in file::dir_subdirs(&incomplete_markers_dir(&tool))? {
-            if incomplete_marker(&tool, &version).exists() {
-                markers.push((tool.clone(), version));
+            let marker = incomplete_marker(&tool, &version);
+            if marker.exists() {
+                markers.push(IncompleteMarker {
+                    tool: tool.clone(),
+                    version,
+                    path: marked_path(&marker),
+                });
             }
         }
     }
@@ -1818,12 +1841,18 @@ pub(crate) fn incomplete_markers() -> Result<Vec<(String, String)>> {
 }
 
 /// Whether one of `tools`, by directory name, has an incomplete marker for the
-/// installation `path`.
+/// installation `path`. One that does not say which directory it is about counts in the
+/// identity layout only, where the name of an installation is its own.
 pub(crate) fn is_marked_incomplete(tools: &[String], path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
         let name = name.to_string_lossy();
         tools.iter().any(|tool| {
-            incomplete_marker(tool, &name).exists()
+            let marker = incomplete_marker(tool, &name);
+            marker.exists()
+                && marked_path(&marker).map_or_else(
+                    || crate::install_layout::resolver::is_primary_install(path),
+                    |marked| marked == path,
+                )
                 // A directory recorded for another spelling is not what the marker is about.
                 && recorded_short(tool)
                     .is_none_or(|short| crate::backend::tool_directory_name(&short) == *tool)
@@ -1842,11 +1871,19 @@ pub(crate) fn clear_incomplete_markers_of(tools: &[String], path: &Path) -> Resu
     Ok(())
 }
 
-/// The short name recorded for the tool directory called `dir_name`.
-fn recorded_short(dir_name: &str) -> Option<String> {
+/// What is recorded for the tool directory called `dir_name`.
+fn recorded_tool(dir_name: &str) -> Option<ManifestTool> {
     read_tool_manifest_from(&dirs::INSTALLS.join(dir_name).join(".mise.backend.toml"))
         .or_else(|| root_manifest().get(dir_name).cloned())
-        .map(|tool| tool.short)
+}
+
+fn recorded_short(dir_name: &str) -> Option<String> {
+    recorded_tool(dir_name).map(|tool| tool.short)
+}
+
+/// The full name of the backend recorded for the tool directory called `dir_name`.
+pub(crate) fn recorded_full(dir_name: &str) -> Option<String> {
+    recorded_tool(dir_name)?.full
 }
 
 /// The tool whose directory is called `dir_name`: the one recorded for it, else the one
@@ -2453,7 +2490,7 @@ explicit_backend = true
         let marker = incomplete_marker(&tool_dir_name, "1.0.0");
         assert!(!marker.starts_with(*crate::dirs::CACHE));
 
-        mark_incomplete(&ba, "1.0.0").unwrap();
+        mark_incomplete(&ba, "1.0.0", std::path::Path::new("/installs/1.0.0")).unwrap();
         let _ = std::fs::remove_dir_all(ba.cache_path());
         assert!(is_incomplete(&ba, "1.0.0"));
         clear_incomplete_marker(&ba, "1.0.0").unwrap();
@@ -2693,7 +2730,7 @@ mod credential_tests {
         let ba = BackendArg::from("cargo:https://host/acme/claim-test.git");
         let clean = crate::backend::tool_directory_name(&ba.short);
         let path = std::path::Path::new("/nonexistent/claim-test");
-        super::mark_incomplete(&ba, "9.9.9").unwrap();
+        super::mark_incomplete(&ba, "9.9.9", std::path::Path::new("/installs/9.9.9")).unwrap();
         assert!(super::claim_complete_install(&clean, path, "9.9.9").is_none());
         super::clear_incomplete_marker(&ba, "9.9.9").unwrap();
         assert!(super::claim_complete_install(&clean, path, "9.9.9").is_some());

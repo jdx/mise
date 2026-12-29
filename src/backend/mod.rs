@@ -3825,7 +3825,7 @@ pub trait Backend: Debug + Send + Sync {
             self.check_install_resources(tv)?;
             // A removal in progress leaves a directory that is not the install it was, which a
             // check that takes no lock must not read as complete; the marker is cleared below.
-            install_state::mark_incomplete(tv.ba(), &tv.state_key())?;
+            install_state::mark_incomplete(tv.ba(), &tv.state_key(), &install_path)?;
         }
         let removed_with_sudo = if dryrun {
             false
@@ -3994,7 +3994,7 @@ pub trait Backend: Debug + Send + Sync {
         // write is what reports it, naming the path.
         let was_incomplete = install_state::is_incomplete(tv.ba(), &tv.state_key());
         self.check_install_resources(tv)?;
-        install_state::mark_incomplete(tv.ba(), &tv.state_key())?;
+        install_state::mark_incomplete(tv.ba(), &tv.state_key(), &tv.install_path())?;
         // An incompatible install may be replaced without a prior uninstall.
         self.cleanup_install_resources(tv)?;
         // An identity-layout receipt lives outside the directory about to be
@@ -4090,7 +4090,7 @@ pub trait Backend: Debug + Send + Sync {
             .await
             && self.verify_repaired_install(ctx, tv).await.is_ok();
         if !usable {
-            let _ = install_state::mark_incomplete(tv.ba(), &tv.state_key());
+            let _ = install_state::mark_incomplete(tv.ba(), &tv.state_key(), &tv.install_path());
         }
     }
 

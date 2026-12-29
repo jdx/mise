@@ -7717,7 +7717,8 @@ long-running program keeps its files.
 
 It also deletes partial installations in your installs directory: what an install
 or uninstall that did not finish left behind, for example because a program in it
-was still running. They stay when `always_keep_install` is set.
+was still running. Only directories that mise marked as unfinished are deleted, and
+they stay when `always_keep_install` is set.
 
 It also forgets tracked, trusted, and ignored config files that no longer
 exist; without it, mise forgets a missing tracked file a week after its last

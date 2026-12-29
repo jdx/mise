@@ -303,6 +303,7 @@ macOS, it deletes nothing. Run `mise ls --prunable` or
 `mise prune` also deletes partial installations, which an install or uninstall that did not
 finish leaves behind. On Windows, for example, `mise upgrade --prune` cannot delete the files
 of a tool that is still running. Once the tool has exited, `mise prune` deletes the rest.
+It only deletes directories that mise marked as unfinished.
 With `mise prune node` it only looks at that tool, it leaves tools in
 [`prune.exclude`](/configuration/settings.html#prune.exclude) alone, and it keeps partial
 installations when [`always_keep_install`](/configuration/settings.html#always_keep_install)

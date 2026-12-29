@@ -1106,7 +1106,7 @@ mod tests {
     /// Leaves version `v` of `backend` the way an interrupted install does:
     /// the incomplete marker is still in place.
     fn interrupted_install(backend: &Arc<dyn Backend>, v: &str) -> Result<InterruptedInstall> {
-        install_state::mark_incomplete(backend.ba(), v)?;
+        install_state::mark_incomplete(backend.ba(), v, &backend.ba().installs_path().join(v))?;
         Ok(InterruptedInstall(backend.ba().clone(), v.to_string()))
     }
 

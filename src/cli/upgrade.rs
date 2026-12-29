@@ -2514,9 +2514,11 @@ impl Upgrade {
                                 e
                             );
                             // It may be half deleted, and then no other command lists it.
-                            // `mise prune` only looks in the user's own installs directory.
+                            // `mise prune` only looks in the user's own installs directory, and
+                            // not with `always_keep_install`.
                             let path = old_tv.install_path();
-                            if env::install_path_category(&path) == env::InstallPathCategory::Local
+                            if !Settings::get().always_keep_install
+                                && env::install_path_category(&path) == env::InstallPathCategory::Local
                                 && file::entry_exists(&path)
                             {
                                 info!(
