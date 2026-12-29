@@ -313,7 +313,6 @@ impl ForgejoRepo {
             user: pull.user.map(Into::into),
             html_url: pull.html_url,
             body: pull.body,
-            closed: pull.state == "closed",
             id: None,
             merges_automatically: scheduled,
         })
@@ -631,6 +630,33 @@ impl Forge for ForgejoRepo {
         }
         let pull: ApiPull = self.request(Method::PATCH, url, Some(change)).await?;
         self.complete(pull).await
+    }
+
+    async fn add_label(&self, number: u64, label: &str) {
+        #[derive(Deserialize)]
+        struct Label {
+            id: u64,
+            name: String,
+        }
+        let added = async {
+            // The server takes only labels it has.
+            let labels: Vec<Label> = self.all("labels", &[]).await?;
+            let id = match labels.into_iter().find(|known| known.name == label) {
+                Some(known) => known.id,
+                None => {
+                    let new = json!({ "name": label, "color": "#d73a4a" });
+                    let url = self.url("labels")?;
+                    let new: Label = self.request(Method::POST, url, Some(new)).await?;
+                    new.id
+                }
+            };
+            let url = self.url(&format!("issues/{number}/labels"))?;
+            let body = json!({ "labels": [id] });
+            self.request::<Value>(Method::POST, url, Some(body)).await
+        };
+        if let Err(err) = added.await {
+            warn!("could not label {} {label}: {err:#}", self.label(number));
+        }
     }
 
     async fn open_pull(&self, branch: &str, base: &str) -> Result<Option<PullRequest>> {

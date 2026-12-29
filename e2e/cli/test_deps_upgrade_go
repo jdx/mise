@@ -31,7 +31,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         name = self.path.rsplit("/", 1)[1].removeprefix("GO-")
-        ranges = [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.0.1"}]}]
+        fixed = "2.0.1+incompatible" if name == "major" else "1.0.1"
+        ranges = [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": fixed}]}]
         affected = {"package": {"ecosystem": "Go", "name": f"example.com/{name}"}, "ranges": ranges}
         self.send({"id": f"GO-{name}", "summary": "It is bad", "affected": [affected]})
 
@@ -42,7 +43,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for query in body["queries"]:
                 name = query["package"]["name"].removeprefix("example.com/")
                 f.write(f"{name} {query['version']}\n")
-                bad = name in ("flawed", "stuck") and query["version"] == "1.0.0"
+                bad = name in ("flawed", "stuck", "major") and query["version"] == "1.0.0"
                 results.append({"vulns": [{"id": f"GO-{name}"}]} if bad else {})
         self.send({"results": results})
 PY
@@ -256,6 +257,26 @@ cp go.mod.before go.mod
 cp go.sum.before go.sum
 $upgrade --package example.com/flawed
 assert_contains "cat go.mod" "example.com/flawed v1.0.1"
+# So does mise's own group, which also takes new major versions, in a run for them only.
+cp go.mod.before go.mod
+cp go.sum.before go.sum
+assert "mise upgrade --pr --pr-security --dry-run --json | jq -r '.[] | .branch + \" \" + (.packages | map(.name) | join(\",\"))'" "mise/upgrade-go--security example.com/flawed,example.com/stuck"
+cd ..
+
+# A fix in a new major version at the same path gets a pull request of its own. It
+# takes that release, not the newest major version, and changes nothing else.
+incompatible() { printf '' | NO_GO_MOD=1 "$HOME/mkproxy" "$PROXY" example.com/major "$1" "$2"; }
+incompatible v1.0.0 $old
+incompatible v2.0.0+incompatible $old
+incompatible v2.0.1+incompatible $new
+incompatible v3.0.0+incompatible $old
+mkdir major && cp -R fixes/bin fixes/mise.toml major && cd major || exit 1
+printf 'package app\n\nimport (\n\t_ "example.com/flawed"\n\t_ "example.com/major"\n)\n' >app.go
+go_mod example.com/flawed v1.0.0 example.com/major v1.0.0 >go.mod
+mise trust -q
+mise x -- go mod tidy
+assert "mise upgrade --pr --pr-security --dry-run --json | jq -r '.[] | .branch + (.packages[] | \" \(.name) \(.to) \(.breaking)\")'" "mise/upgrade-go--security example.com/flawed null false
+mise/upgrade-go--security--go/example.com-major-05686137 example.com/major v2.0.1+incompatible true"
 cd ..
 
 # Update groups wait as well, also mise's own.
