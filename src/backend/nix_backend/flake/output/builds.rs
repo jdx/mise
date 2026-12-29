@@ -5,7 +5,7 @@
 use super::super::generation::TRANSFORM;
 use super::retained::MARKER;
 use crate::backend::nix_backend::{gc, roots};
-use eyre::{Result, ensure};
+use eyre::{Result, WrapErr, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -150,43 +150,56 @@ pub(in super::super) fn link_location(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Remove unused outputs, and local builds that others replaced. Never turns a finished
-/// build into a failure.
+/// [clean], if mise manages `root`. Never turns a finished build into a failure.
 pub(in super::super) fn auto_collect(root: &Path) {
-    use roots::automatic;
-    if !automatic::enabled() || !automatic::manages(root) {
+    if roots::automatic::manages(root) {
+        clean();
+    }
+}
+
+/// Remove unused outputs, and local builds that nobody needs any more. Runs after everything
+/// that installs, removes or builds, and before a flake's shell or app starts: afterwards
+/// mise may be gone, or the command keeps the root in use for days. When nothing is due it
+/// only looks at a few files. An error only means that a later pass does it.
+pub(in super::super::super) fn clean() {
+    if !roots::automatic::enabled() {
         return;
     }
-    let data = &crate::dirs::DATA;
-    if let Err(err) = collect(root, data, SystemTime::now()) {
-        debug!(
-            "Skipping cleanup of Nix build outputs at {}: {err:#}",
-            root.display()
-        );
+    let now = SystemTime::now();
+    let (data, roots) = match roots::with_builds() {
+        Ok(found) => found,
+        Err(err) => return debug!("Skipping cleanup of Nix builds: {err:#}"),
+    };
+    for root in roots {
+        let pass = generations::Pass::Automatic;
+        let removed = (collect(&root, &data, now))
+            .and_then(|_| generations::collect(&root, &data, now, pass));
+        if let Err(err) = removed {
+            debug!(
+                "Skipping cleanup of Nix builds at {}: {err:#}",
+                root.display()
+            );
+        }
     }
-    collect_replaced(root);
 }
 
-/// Remove the local builds that others replaced, before a shell or an app of a flake
-/// starts. Afterwards mise may be gone, or the command keeps the root in use for days.
-pub(in super::super) fn before_command() {
-    // The root is let go here, as cleanup needs it to itself.
-    let root = roots::NixRoot::existing().map(|root| root.map(|root| root.path().to_owned()));
-    if let Ok(Some(root)) = root
-        && roots::automatic::enabled()
-        && roots::automatic::manages(&root)
+/// Remove, or with `dry_run` list, all local builds that nobody needs any more. Returns
+/// whether there is a root with local builds.
+pub(in super::super::super) fn collect_local_builds(dry_run: bool) -> Result<bool> {
+    let (data, roots) = roots::with_builds()?;
+    let mut found = false;
+    for root in roots
+        .iter()
+        .filter(|root| root.join("runtime/local").is_dir())
     {
-        collect_replaced(&root);
+        found = true;
+        let pass = generations::Pass::OnDemand { dry_run };
+        let count = generations::collect(root, &data, SystemTime::now(), pass)
+            .wrap_err_with(|| format!("cannot clean up local Nix builds at {}", root.display()))?;
+        let done = if dry_run { "[dryrun]" } else { "removed" };
+        info!("{} {done} {count} old local builds", root.display());
     }
-}
-
-fn collect_replaced(root: &Path) {
-    if let Err(err) = generations::collect(root, &crate::dirs::DATA, SystemTime::now()) {
-        debug!(
-            "Skipping cleanup of replaced local Nix builds at {}: {err:#}",
-            root.display()
-        );
-    }
+    Ok(found)
 }
 
 fn older(path: &Path, now: SystemTime, age: Duration) -> Result<bool> {
@@ -195,7 +208,28 @@ fn older(path: &Path, now: SystemTime, age: Duration) -> Result<bool> {
         .is_ok_and(|elapsed| elapsed >= age))
 }
 
+/// Whether [collect] did not run for [INTERVAL].
+fn is_due(root: &Path, now: SystemTime) -> Result<bool> {
+    let records = root.join("runtime/builds");
+    if !records.is_dir() {
+        return Ok(false);
+    }
+    match older(&records.join(STAMP), now, INTERVAL) {
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(true)
+        }
+        due => due,
+    }
+}
+
 fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize> {
+    if !is_due(root, now)? {
+        return Ok(0);
+    }
     // Every build holds the root shared until it is done, so nothing is
     // being written or reused while this runs.
     let guard = open_dir(root)?;
@@ -207,16 +241,11 @@ fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize> {
     // in `data`.
     ensure!(roots::owned_by_mise(root, data), "unowned Nix root");
     let records = Records::open(root)?;
-    let stamp = records.dir.join(STAMP);
-    match older(&stamp, now, INTERVAL) {
-        Ok(false) => return Ok(0),
-        Ok(true) => {}
-        Err(err)
-            if err
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
-        Err(err) => return Err(err),
+    // Another one may have done it since.
+    if !is_due(root, now)? {
+        return Ok(0);
     }
+    let stamp = records.dir.join(STAMP);
     File::create(&stamp)?.set_modified(now)?;
 
     let mut doomed = Vec::new();

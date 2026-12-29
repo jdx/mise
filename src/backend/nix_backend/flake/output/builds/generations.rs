@@ -1,10 +1,14 @@
 //! Automatic cleanup of what local builds keep in `runtime/local`: the sources, tools and
 //! outputs of each one, often hundreds of megabytes. Every edit of a project makes another.
 //!
-//! A finished build goes once the same package or shell was built from other sources, and
-//! nothing used this one for [GRACE] since. So the last one always stays, for offline use
-//! and to relocate its output again. One without a record, from a mise that made none,
-//! stays too, and so does one with a time in the future, from a clock that was wrong.
+//! A finished build goes if nothing used it for [GRACE], and
+//!
+//! - the same package or shell was built from other sources, and that one was used later, or
+//! - the folder of the project is gone.
+//!
+//! So the last one stays as long as its project, for offline use and to relocate its output
+//! again. One without a record, from a mise that made none, stays too, and so does one with
+//! a time in the future, from a clock that was wrong.
 use super::super::super::generation::{self, Origin};
 use super::{GRACE, REMOVING, Records, TRANSFORM, older, open_dir, points_into};
 use crate::backend::nix_backend::{gc, roots};
@@ -15,7 +19,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Trees deleted per pass. A pass can run after each new build, so it keeps up.
+/// Builds removed per automatic pass. One can run after each new build, so it keeps up.
 const BATCH: usize = 8;
 
 /// A directory in `runtime/local`, for one version of the sources.
@@ -53,6 +57,18 @@ impl Selection {
             pinned,
             used,
         })
+    }
+
+    fn describe(&self, reason: &Reason) -> String {
+        match (reason, &self.used) {
+            (Reason::Replaced, Some((origin, _))) => {
+                format!("a build of {origin}, which was built from newer sources since")
+            }
+            (Reason::Gone, Some((origin, _))) => {
+                format!("a build of {origin}, as that folder is gone")
+            }
+            _ => format!("unfinished builds in {}", self.dir.display()),
+        }
     }
 
     fn is_finished(&self) -> bool {
@@ -125,38 +141,40 @@ impl Selection {
     }
 }
 
-/// Remove local builds in `root` that others replaced. Returns how many trees that were.
-/// Without exclusive access it does nothing.
-pub(super) fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize> {
-    let local = root.join("runtime/local");
-    if !local.is_dir() {
-        return Ok(0);
-    }
-    // Whoever builds, or uses a build here, holds the root shared until done.
-    let guard = open_dir(root)?;
-    if guard.try_lock().is_err() {
-        return Ok(0);
-    }
-    roots::check_locked_directory(&guard, root)?;
-    ensure!(roots::owned_by_mise(root, data), "unowned Nix root");
-    // A command can outlive a mise that was killed. Then its marker is still there.
-    let workloads = roots::lock_workloads(root)?;
-    let records = Records::open(root)?;
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Pass {
+    /// Does a little, says nothing, and nothing at all while something uses the root.
+    Automatic,
+    /// Does everything and lists it.
+    OnDemand { dry_run: bool },
+}
 
-    let mut doomed = Vec::new();
-    for entry in fs::read_dir(&records.dir)? {
-        let entry = entry?;
-        if (entry.file_name().as_encoded_bytes()).starts_with(REMOVING.as_bytes()) {
-            doomed.push(entry.path());
-        }
-    }
-    doomed.truncate(BATCH);
+enum Reason {
+    Replaced,
+    Gone,
+    Unfinished,
+}
 
+/// Why `selection` can go, and what of it.
+type Due<'a> = (&'a Selection, Reason, Vec<PathBuf>);
+
+fn selections(root: &Path, data: &Path, now: SystemTime) -> Result<Vec<Selection>> {
     let pins = data.join("nix-local-pins");
     let mut selections = Vec::new();
-    for entry in fs::read_dir(&local)? {
+    let local = root.join("runtime/local");
+    if !local.is_dir() {
+        return Ok(selections);
+    }
+    // Not through a link, which could lead to files of the user.
+    roots::private(&local)?;
+    for entry in fs::read_dir(local)? {
         selections.extend(Selection::read(entry?.path(), &pins, now));
     }
+    Ok(selections)
+}
+
+/// What can go, as far as the files show that belong to the builds.
+fn due(selections: &[Selection], now: SystemTime) -> Result<Vec<Due<'_>>> {
     // Of each package or shell, the finished build that was used last.
     let mut last: BTreeMap<&str, &(Origin, SystemTime)> = BTreeMap::new();
     for used in (selections.iter())
@@ -170,37 +188,111 @@ pub(super) fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize
             *newest = used;
         }
     }
-    let is_replaced = |(origin, used): &(Origin, SystemTime)| {
+    let reason = |(origin, used): &(Origin, SystemTime)| {
+        if !now.duration_since(*used).is_ok_and(|age| age >= GRACE) {
+            return None;
+        }
         let newest = last.get(origin.selection.as_str());
-        newest.is_some_and(|(newer, later)| newer.source != origin.source && later > used)
+        if newest.is_some_and(|(newer, later)| newer.source != origin.source && later > used) {
+            return Some(Reason::Replaced);
+        }
+        origin.is_gone().then_some(Reason::Gone)
     };
+    let mut due = Vec::new();
+    for selection in selections {
+        let used = selection.used.as_ref();
+        if let Some(reason) = used.filter(|_| selection.is_finished()).and_then(reason) {
+            due.push((selection, reason, vec![selection.dir.clone()]));
+            continue;
+        }
+        let trees = selection.leftovers(now)?;
+        if !trees.is_empty() {
+            due.push((selection, Reason::Unfinished, trees));
+        }
+    }
+    Ok(due)
+}
+
+/// What an interrupted removal left in the folder `records`.
+fn interrupted(records: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(records) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if (entry.file_name().as_encoded_bytes()).starts_with(REMOVING.as_bytes()) {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
+}
+
+/// Remove the local builds in `root` that nobody needs any more. Returns how many.
+pub(super) fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usize> {
+    // Without a lock, as there is nothing to do nearly every time.
+    if interrupted(&root.join("runtime/builds"))?.is_empty()
+        && due(&selections(root, data, now)?, now)?.is_empty()
+    {
+        return Ok(0);
+    }
+    // Whoever builds, or uses a build here, holds the root shared until done.
+    let guard = open_dir(root)?;
+    if guard.try_lock().is_err() {
+        ensure!(
+            pass == Pass::Automatic,
+            "another mise command uses them. Try again when it is done"
+        );
+        return Ok(0);
+    }
+    roots::check_locked_directory(&guard, root)?;
+    ensure!(roots::owned_by_mise(root, data), "unowned Nix root");
+    if pass != Pass::Automatic {
+        // For its error, which is about cleanup.
+        drop(roots::lock_runtime(root)?);
+    }
+    // A command can outlive a mise that was killed. Then its marker is still there.
+    let workloads = roots::lock_workloads(root)?;
+    let records = Records::open(root)?;
+
+    let mut doomed = interrupted(&records.dir)?;
+    if pass == Pass::Automatic {
+        doomed.truncate(BATCH);
+    }
     let mut removed = 0;
-    for selection in &selections {
-        if doomed.len() >= BATCH {
+    for (selection, reason, trees) in due(&selections(root, data, now)?, now)? {
+        if pass == Pass::Automatic && doomed.len() >= BATCH {
             break;
         }
-        let replaced = selection.is_finished()
-            && selection.used.as_ref().is_some_and(|used| {
-                now.duration_since(used.1).is_ok_and(|age| age >= GRACE) && is_replaced(used)
-            })
-            && !selection.is_linked(root, &records);
-        let trees = if replaced {
+        let finished = !matches!(reason, Reason::Unfinished);
+        if finished && selection.is_linked(root, &records) {
+            continue;
+        }
+        removed += 1;
+        if let Pass::OnDemand { dry_run } = pass {
+            let done = if dry_run { "[dryrun]" } else { "removing" };
+            info!("{} {done} {}", root.display(), selection.describe(&reason));
+            if dry_run {
+                continue;
+            }
+        }
+        if finished {
             selection.forget()?;
-            vec![selection.dir.clone()]
-        } else {
-            selection.leftovers(now)?
-        };
-        for tree in trees.into_iter().take(BATCH - doomed.len()) {
+        }
+        for tree in trees {
             // Any version of mise deletes what has this name.
             let meta = tree.symlink_metadata()?;
             let name = format!("{REMOVING}local-{}-{}", meta.dev(), meta.ino());
             let removing = records.dir.join(name);
             fs::rename(&tree, &removing)?;
             doomed.push(removing);
-            removed += 1;
         }
     }
-    gc::sync_dir(&local)?;
+    if pass == (Pass::OnDemand { dry_run: true }) {
+        return Ok(removed);
+    }
+    gc::sync_dir(&root.join("runtime/local"))?;
     // As for outputs: no build can reach them any more, so builds can run meanwhile.
     drop((records, workloads));
     guard.unlock()?;

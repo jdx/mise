@@ -175,13 +175,12 @@ impl Local<'_> {
             self.key(root, package)?,
             offline.then_some(OFFLINE_MISS),
         )?;
-        let selection = (
-            "package",
-            self.flake_dir,
+        let origin = Origin::new(
+            (self.project, self.flake_dir),
+            self.snapshot.nar_hash(),
             &package.0.closure.attribute,
-            package.1,
-        );
-        let origin = Origin::new(self.project, self.snapshot.nar_hash(), selection)?;
+            ("package", package.1),
+        )?;
         Ok(entry.with_origin(origin))
     }
 

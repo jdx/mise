@@ -118,7 +118,7 @@ pub async fn develop(
                 // A detached macOS command has no dependency on the host cwd.
                 project.root.clone()
             };
-            super::output::builds::before_command();
+            super::output::builds::clean();
             let root = NixRoot::for_project(&project.root)?;
             let client = Client::default();
             #[cfg(target_os = "linux")]
@@ -461,12 +461,12 @@ impl Session<'_> {
 
     /// The shell that its local builds are of, whatever the sources.
     fn origin(&self) -> Result<super::generation::Origin> {
-        let selection = (
-            "shell",
-            self.project.flake_bytes(),
+        super::generation::Origin::new(
+            (&self.project.root, self.project.flake_bytes()),
+            self.snapshot.nar_hash(),
             &self.resolved.closure.attribute,
-        );
-        super::generation::Origin::new(&self.project.root, self.snapshot.nar_hash(), selection)
+            "shell",
+        )
     }
 
     /// Whether an earlier local build of this shell is pinned. An unreadable

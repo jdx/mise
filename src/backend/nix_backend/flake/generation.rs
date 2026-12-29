@@ -5,8 +5,10 @@ use super::runtime;
 use eyre::{Result, WrapErr, ensure};
 use jdix_nix_build::LocalBuildReceipt;
 use serde::{Deserialize, Serialize};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -126,27 +128,65 @@ pub(super) fn pinned_generation(pin: &Path) -> Result<Option<String>> {
 }
 
 /// What a local build was made from, for its cleanup only. The time of the file is that of
-/// the last use. See [super::output::builds].
+/// the last use. See [super::output::builds]. It has a path of this computer, so nothing
+/// else may take it over, such as a lock or a receipt.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Origin {
     /// The same for every build of one package or shell in one project.
     pub(super) selection: String,
     /// The project's sources, of which every edit makes others.
     pub(super) source: String,
+    /// The folder of the project. An OsString, unlike a path, is stored even if not UTF-8.
+    project: OsString,
+    /// The disk it is on, if known.
+    device: Option<u64>,
+    /// The folder of the flake below `project`.
+    flake: OsString,
+    /// What people call this package or shell.
+    name: String,
 }
 
 impl Origin {
-    const FILE: &str = "origin.json";
+    const FILE: &str = ".origin.json";
 
-    /// `selection` is what tells this package or shell from others in `project`, such as
-    /// those of a flake in another folder of it.
-    pub(super) fn new(project: &Path, source: &str, selection: impl Serialize) -> Result<Self> {
+    /// `selection` tells this package or shell from others of the flake in the folder
+    /// `flake_dir` of `project`. `name` is its part that people know.
+    pub(super) fn new(
+        (project, flake_dir): (&Path, &[u8]),
+        source: &str,
+        name: &str,
+        selection: impl Serialize,
+    ) -> Result<Self> {
         use sha2::{Digest, Sha256};
-        let project = project.as_os_str().as_encoded_bytes();
-        let selection = Sha256::digest(serde_json::to_vec(&(project, selection))?);
+        let path = project.as_os_str().as_encoded_bytes();
+        let selection = Sha256::digest(serde_json::to_vec(&(path, flake_dir, name, selection))?);
         Ok(Self {
             selection: hex::encode(selection),
             source: source.to_owned(),
+            project: project.as_os_str().to_owned(),
+            device: project.metadata().ok().map(|meta| meta.dev()),
+            flake: OsStr::from_bytes(flake_dir).to_owned(),
+            name: name.to_owned(),
+        })
+    }
+
+    /// Whether the project's folder was deleted, moved or renamed. If its disk may only be
+    /// missing for now, it is not.
+    pub(super) fn is_gone(&self) -> bool {
+        let project = Path::new(&self.project);
+        let (true, Some(parent)) = (project.is_absolute(), project.parent()) else {
+            return false;
+        };
+        // Any other error doesn't say so.
+        if !(project.symlink_metadata()).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
+            return false;
+        }
+        // Without its disk, the folder above is gone too, or an empty mount point. The number
+        // of a disk can change with a restart, so another number alone says nothing.
+        parent.metadata().is_ok_and(|meta| {
+            meta.is_dir()
+                && (Some(meta.dev()) == self.device
+                    || fs::read_dir(parent).is_ok_and(|mut entries| entries.next().is_some()))
         })
     }
 
@@ -162,7 +202,7 @@ impl Origin {
             return None;
         }
         let mut bytes = Vec::new();
-        (&mut file).take(4096).read_to_end(&mut bytes).ok()?;
+        (&mut file).take(64 * 1024).read_to_end(&mut bytes).ok()?;
         Some((serde_json::from_slice(&bytes).ok()?, meta.modified().ok()?))
     }
 
@@ -172,6 +212,15 @@ impl Origin {
         serde_json::to_writer(&temp, self)?;
         temp.persist(generations.join(Self::FILE))?;
         Ok(())
+    }
+}
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let flake = Path::new(&self.project).join(&self.flake);
+        // Without the slash that joining an empty path adds.
+        let flake = flake.components().collect::<PathBuf>();
+        write!(f, "{}#{}", flake.display(), self.name)
     }
 }
 

@@ -164,7 +164,7 @@ pub async fn prepare_layer(
                 },
             };
             let resolved = selection.into_resolved();
-            super::super::output::builds::before_command();
+            super::super::output::builds::clean();
             let root = NixRoot::for_project(&project.root)?;
             let client = Client::default();
             let session = Session {

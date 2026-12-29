@@ -11,6 +11,7 @@ struct Fixture {
     root: PathBuf,
     data: PathBuf,
     pins: PathBuf,
+    projects: PathBuf,
     now: SystemTime,
 }
 
@@ -36,6 +37,8 @@ impl Fixture {
         let base = temp.path().canonicalize()?;
         let (root, data) = (base.join("root"), base.join("data"));
         let pins = data.join("nix-local-pins");
+        let projects = base.join("projects");
+        fs::create_dir_all(projects.join("default"))?;
         for dir in [&root, &data, &pins] {
             private_dir(dir)?;
         }
@@ -47,6 +50,7 @@ impl Fixture {
             root,
             data,
             pins,
+            projects,
             now: SystemTime::now(),
         })
     }
@@ -72,8 +76,20 @@ impl Fixture {
     }
 
     fn build(&self, key: u8, name: &str, source: &str, days_ago: u32) -> Result<PathBuf> {
+        self.build_in("default", key, name, source, days_ago)
+    }
+
+    fn build_in(
+        &self,
+        project: &str,
+        key: u8,
+        name: &str,
+        source: &str,
+        days_ago: u32,
+    ) -> Result<PathBuf> {
         let dir = self.finished(key)?;
-        Origin::new(Path::new("/project"), source, name)?.write(&dir)?;
+        let project = self.projects.join(project);
+        Origin::new((&project, b""), source, name, "package")?.write(&dir)?;
         self.used(&dir, days_ago)?;
         Ok(dir)
     }
@@ -81,7 +97,7 @@ impl Fixture {
     fn used(&self, dir: &Path, days_ago: u32) -> Result<()> {
         let file = fs::File::options()
             .write(true)
-            .open(dir.join("origin.json"))?;
+            .open(dir.join(".origin.json"))?;
         file.set_modified(self.now - DAY * days_ago)?;
         self.read(dir, days_ago)
     }
@@ -98,7 +114,7 @@ impl Fixture {
     }
 
     fn collect(&self) -> Result<usize> {
-        collect(&self.root, &self.data, self.now)
+        collect(&self.root, &self.data, self.now, Pass::Automatic)
     }
 
     fn removing(&self) -> Result<usize> {
@@ -139,9 +155,8 @@ fn keeps_the_last_build_of_everything() -> Result<()> {
         fixture.build(4, "same", "one", 80)?,
     ];
     // Of another project, or without a record.
-    let elsewhere = fixture.finished(5)?;
-    Origin::new(Path::new("/other"), "one", "other")?.write(&elsewhere)?;
-    fixture.used(&elsewhere, 90)?;
+    fs::create_dir(fixture.projects.join("second"))?;
+    let elsewhere = fixture.build_in("second", 5, "other", "one", 90)?;
     kept.extend([elsewhere, fixture.finished(6)?]);
     assert_eq!(fixture.collect()?, 0);
     assert!(kept.iter().all(|dir| dir.exists()));
@@ -189,7 +204,7 @@ fn a_time_in_the_future_neither_removes_nor_is_removed() -> Result<()> {
     let future = fixture.build(2, "default", "two", 0)?;
     let file = fs::File::options()
         .write(true)
-        .open(future.join("origin.json"))?;
+        .open(future.join(".origin.json"))?;
     file.set_modified(fixture.now + DAY * 400)?;
     assert_eq!(fixture.collect()?, 0);
     assert!(last.exists() && future.exists());
@@ -241,7 +256,10 @@ fn finishes_an_interrupted_cleanup() -> Result<()> {
     assert_eq!(fixture.removing()?, 0);
     assert!(unpinned.join("a".repeat(16)).exists());
     let later = fixture.now + DAY * 8;
-    assert_eq!(collect(&fixture.root, &fixture.data, later)?, 1);
+    assert_eq!(
+        collect(&fixture.root, &fixture.data, later, Pass::Automatic)?,
+        1
+    );
     assert!(!unpinned.join("a".repeat(16)).exists());
     assert!(last.exists() && fixture.pin(&last).exists());
     Ok(())
@@ -292,5 +310,103 @@ fn removes_a_batch_at_a_time() -> Result<()> {
     assert_eq!(fixture.collect()?, BATCH);
     assert_eq!(fixture.collect()?, 1);
     assert_eq!(fixture.collect()?, 0);
+    Ok(())
+}
+
+#[test]
+fn on_demand_removes_everything_and_a_dry_run_nothing() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for key in 0..=BATCH as u8 {
+        fixture.build(key, "default", &key.to_string(), 90)?;
+    }
+    fixture.build(100, "default", "last", 0)?;
+    let run = |dry_run| {
+        let pass = Pass::OnDemand { dry_run };
+        collect(&fixture.root, &fixture.data, fixture.now, pass)
+    };
+    let kept = || {
+        fs::read_dir(fixture.root.join("runtime/local"))
+            .unwrap()
+            .count()
+    };
+    assert_eq!((run(true)?, kept()), (BATCH + 1, BATCH + 2));
+    // It says so if it can't.
+    let held = hold(&fixture.root)?;
+    assert!(run(false).is_err());
+    drop(held);
+    assert_eq!((run(false)?, kept()), (BATCH + 1, 1));
+    // With nothing to do it needs no lock.
+    let _held = hold(&fixture.root)?;
+    assert_eq!(run(false)?, 0);
+    Ok(())
+}
+
+#[test]
+fn removes_the_last_build_of_a_deleted_project() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let project = |name: &str| fixture.projects.join(name);
+    for name in ["deleted", "recent", "moved", "file", "link", "future"] {
+        fs::create_dir(project(name))?;
+    }
+    let deleted = fixture.build_in("deleted", 1, "default", "one", 7)?;
+    let recent = fixture.build_in("recent", 2, "default", "one", 6)?;
+    let moved = fixture.build_in("moved", 3, "default", "one", 7)?;
+    let kept = [
+        fixture.build(4, "default", "one", 300)?,
+        fixture.build_in("file", 5, "default", "one", 300)?,
+        fixture.build_in("link", 6, "default", "one", 300)?,
+        fixture.build_in("future", 7, "default", "one", 0)?,
+    ];
+    let file = fs::File::options()
+        .write(true)
+        .open(kept[3].join(".origin.json"))?;
+    file.set_modified(fixture.now + DAY * 400)?;
+    fs::rename(project("moved"), project("new-name"))?;
+    for name in ["deleted", "recent", "file", "link", "future"] {
+        fs::remove_dir(project(name))?;
+    }
+    fs::write(project("file"), "")?;
+    symlink("nowhere", project("link"))?;
+    assert_eq!(fixture.collect()?, 2);
+    assert!(!deleted.exists() && !moved.exists());
+    assert!(recent.exists() && kept.iter().all(|dir| dir.exists()));
+    fixture.used(&recent, 7)?;
+    assert_eq!(fixture.collect()?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_project_that_may_only_be_out_of_reach_is_not_deleted() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let disk = fixture.projects.join("disk");
+    let project = disk.join("project");
+    fs::create_dir_all(&project)?;
+    let build = fixture.build_in("disk/project", 1, "default", "one", 90)?;
+    // No access to the folder above, which root has anyway.
+    if !nix::unistd::geteuid().is_root() {
+        fs::set_permissions(&disk, fs::Permissions::from_mode(0o000))?;
+        let removed = fixture.collect();
+        fs::set_permissions(&disk, fs::Permissions::from_mode(0o755))?;
+        assert_eq!(removed?, 0);
+    }
+    // The folder above is gone too, as with a disk that the system mounts by its name.
+    fs::remove_dir_all(&disk)?;
+    assert_eq!(fixture.collect()?, 0);
+    // An empty mount point, which is on another disk than the project was.
+    fs::create_dir(&disk)?;
+    let record = build.join(".origin.json");
+    let text = fs::read_to_string(&record)?;
+    let mut origin: serde_json::Value = serde_json::from_str(&text)?;
+    let device = origin["device"].as_u64().unwrap();
+    origin["device"] = (device + 1).into();
+    fs::write(&record, origin.to_string())?;
+    fixture.used(&build, 90)?;
+    assert_eq!(fixture.collect()?, 0);
+    assert!(build.exists());
+    // On the same disk, an empty folder is just empty.
+    origin["device"] = device.into();
+    fs::write(&record, origin.to_string())?;
+    fixture.used(&build, 90)?;
+    assert_eq!(fixture.collect()?, 1);
     Ok(())
 }

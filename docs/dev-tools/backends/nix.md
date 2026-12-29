@@ -729,32 +729,37 @@ mise cleans up unused store data automatically in the background:
 - After Nix installs and tool removals, mise checks eligible stores it created
   and removes up to 8 unreferenced objects per store per day after a 7-day
   grace period.
-- After `mise nix build`, at most once a day, mise removes up to 8 build
-  outputs that have gone unused for 7 days and have no tracked `--out-link`
-  pointing into them. Use `-o` / `--out-link` to keep a build output; a printed
-  path or a symlink you created or moved yourself is not tracked.
-- After `mise nix build`, and before `mise nix dev`, `mise nix run` or a
-  [flake shell](#flake-layer) starts, mise removes the inputs that it kept of
-  up to 8 older local builds. It keeps the sources, tools and libraries of each
-  local build, often hundreds of megabytes, and every change to a project makes
-  another set. A set goes after 7 unused days, once you have built the same
-  package or shell of that project from newer sources. The last one always
-  stays, and so does one that an older mise made and that was not used since.
-  If you go back to old sources whose set is gone, mise downloads and builds
-  them again.
+- After Nix installs, tool removals and `mise nix build`, and before
+  `mise nix dev`, `mise nix run` or a [flake shell](#flake-layer) starts, mise
+  also cleans up after flakes:
+  - At most once a day, it removes up to 8 build outputs that have gone unused
+    for 7 days and have no tracked `--out-link` pointing into them. Use `-o` /
+    `--out-link` to keep a build output; a printed path or a symlink you created
+    or moved yourself is not tracked.
+  - It removes up to 8 old local builds. mise keeps the sources, tools and
+    libraries of each local build, often hundreds of megabytes, and every change
+    to a project makes another set. A set goes after 7 unused days if you have
+    built the same package or shell from newer sources, or if the project's
+    folder is gone. While the project is there, its last build stays.
+
+If you go back to old sources whose set is gone, mise downloads and builds them
+again. The same happens after you move or rename a project. If the folder may only be
+missing because its disk isn't connected, mise keeps the build as far as it can tell. Sets that
+mise 2026.12.21 or older made stay until a newer mise uses them again.
 
 So the first cleanup after you remove a tool usually frees nothing. It only notes which
 objects are unused, and a cleanup at least 7 days later removes them.
 
 Cleanup of store objects needs a store on ext4, XFS or APFS. On another file system, such as
 Btrfs, ZFS or the overlay of a container, `mise nix store gc` stops with an error, and the
-automatic cleanup only removes old build outputs. Tools install and run there as usual, but
+automatic cleanup only removes old build outputs and local builds. Tools install and run there as usual, but
 unused packages stay on disk.
 
 [`mise nix store gc`](/cli/nix/store/gc.html) runs store cleanup on demand with
 the same 7-day grace period, removing up to 32 objects per store per run.
 `--dry-run` counts reclaimable objects without deleting anything or advancing
-the grace timer. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
+the grace timer. It also removes all old local builds that the automatic cleanup would, and
+lists them. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
 
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
 removed as usual, and a warning names it and says [what to do](#repair). The same happens to

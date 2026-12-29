@@ -14,6 +14,7 @@ mod imports;
 mod inputs;
 mod lock;
 mod output;
+pub(super) use output::builds::{clean as clean_local_builds, collect_local_builds};
 mod project;
 mod revision;
 mod run;

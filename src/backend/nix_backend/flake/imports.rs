@@ -118,9 +118,10 @@ impl<'a> Generator<'a> {
             .split_once('-')
             .map_or(request.as_str(), |(_, name)| name);
         let origin = Origin::new(
-            project,
+            (project, flake_dir),
             snapshot.nar_hash(),
-            ("import", flake_dir, generator),
+            generator,
+            "import",
         )?;
         let entry = entry.with_origin(origin);
 

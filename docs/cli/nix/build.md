@@ -44,9 +44,9 @@ or moved yourself does not. Outputs built by earlier mise versions are
 never removed. Set MISE_NIX_AUTO_GC=0 to disable this. A custom
 MISE_NIX_ROOT is never cleaned.
 
-It also removes the sources and tools it kept of older local builds, once
-the same package was built from newer sources and nothing used the older
-build for seven days. The last build always stays.
+It also removes the sources and tools it kept of older local builds that
+nothing used for seven days, once the same package was built from newer
+sources or the project's folder is gone.
 
 An older mise sharing the root does not record what it links or reuses.
 Before cleanup runs again, repeat those builds with --out-link using this
