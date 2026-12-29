@@ -410,7 +410,7 @@ impl ProjectLock {
         let ids = audit::advisory_ids(&releases).await?;
         let vulnerable = releases.into_iter().zip(ids);
         let vulnerable = vulnerable.filter(|(_, ids)| !ids.is_empty());
-        self.limits
+        Arc::make_mut(&mut self.limits)
             .refuse(vulnerable.map(|((package, version), _)| (package.name, version)));
         Ok(())
     }

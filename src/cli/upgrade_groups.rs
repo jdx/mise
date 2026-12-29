@@ -1439,8 +1439,8 @@ async fn run_groups(
         }
         // As with --pr-security, when no regular one is among them.
         let is_security = |branch: &String| {
-            owner(branch)
-                .is_some_and(|name| is_security_branch(&group_branch(&config, &name), branch))
+            owning_group(&config, branch)
+                .is_ok_and(|name| is_security_branch(&group_branch(&config, &name), branch))
         };
         if branches.keys().all(is_security) {
             config.groups.values_mut().for_each(only_advisories);
