@@ -882,15 +882,17 @@ it's still the same computer and that the store is on a local disk (ext4, XFS or
 not certain in most containers, on a network or shared folder, without a valid
 `/etc/machine-id` on Linux, or for a file that an older mise left. Delete the file yourself then.
 
-On Linux, Ctrl+C, `SIGTERM`
-and `SIGHUP` end a build in order, so they leave no such file. A second Ctrl+C exits without
-waiting for that. While such a file is older than a day, mise warns about it at most once a day.
+If a file like this is older than a day and no mise command uses the store, mise warns about it
+at most once a day.
+
+On Linux, Ctrl+C, `SIGTERM` and `SIGHUP` end a build in order, so they leave no such file. A
+second Ctrl+C exits without waiting for that.
 
 `mise nix run` passes `SIGTERM` and `SIGHUP` on to the program and waits until it has ended,
 however long that takes. So does `mise nix dev` on Linux. If the program ignores the signal, send
-it again to make mise exit without waiting. The file then stays, as it does if the program leaves
-something running in the background, until that has ended too. Closing the terminal ends both in
-order as well. On macOS, `mise nix dev` with your own `/nix/store` can still leave the file.
+it again to make mise exit without waiting. The file then stays. Closing the terminal ends both in
+order as well. If the program leaves something running in the background on Linux, mise removes
+the file once that has ended too. On macOS, `mise nix dev` with your own `/nix/store` can still leave the file.
 
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
 removed as usual, and a warning names it and says [what to do](#repair). The same happens to
