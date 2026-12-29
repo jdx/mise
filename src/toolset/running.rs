@@ -76,6 +76,7 @@ pub(crate) fn processes_running_from(tvs: &[&ToolVersion]) -> Running {
                 path,
                 links_dirs,
                 links_may_be_gone: false,
+                shared_links_root: None,
             }
         })
         .collect::<Vec<_>>();
@@ -92,6 +93,8 @@ pub(crate) fn processes_running_in(dirs: Vec<(PathBuf, Vec<PathBuf>)>) -> Runnin
     let candidates = dirs
         .into_iter()
         .map(|(path, links_dirs)| Candidate {
+            shared_links_root: crate::install_layout::resolver::is_primary_install(&path)
+                .then(|| crate::dirs::INSTALLS.to_path_buf()),
             path,
             links_dirs,
             links_may_be_gone: true,
@@ -177,6 +180,11 @@ pub(super) struct Candidate {
     /// one still runs, as they are for a partial installation. A path through a link that
     /// is gone then counts as one into `path`.
     pub(super) links_may_be_gone: bool,
+    /// The directory of the tool directories, when any of them can have linked to `path`:
+    /// every spelling of a tool links the same identity-layout installation, and the
+    /// directory of a spelling goes away with its last link. A path through a link that is
+    /// gone from any of them then counts as one into `path`.
+    pub(super) shared_links_root: Option<PathBuf>,
 }
 
 /// What the platform could read about one process.
@@ -204,6 +212,7 @@ struct Install<'a> {
     // resolved paths as well as the ones mise uses.
     roots: Vec<PathBuf>,
     links_dirs: Vec<PathBuf>,
+    shared_links_roots: Vec<PathBuf>,
 }
 
 impl Install<'_> {
@@ -268,6 +277,11 @@ pub(super) fn scan(candidates: &[Candidate]) -> Running {
                 .iter()
                 .flat_map(|dir| with_resolved(dir))
                 .collect(),
+            shared_links_roots: candidate
+                .shared_links_root
+                .iter()
+                .flat_map(|dir| with_resolved(dir))
+                .collect(),
         })
         .collect::<Vec<_>>();
     let version_files = VersionFiles::default();
@@ -317,6 +331,21 @@ fn runs_from(
     started: &dyn Fn() -> Option<SystemTime>,
 ) -> bool {
     if exe.is_some_and(|exe| install.contains(exe)) || args.iter().any(|a| install.contains(a)) {
+        return true;
+    }
+    let through_a_gone_link = args.iter().any(|arg| {
+        install.shared_links_roots.iter().any(|root| {
+            let Some((tool_dir, _)) = split_at_child(arg, root) else {
+                return false;
+            };
+            let Some((entry, rest)) = split_at_child(arg, &tool_dir) else {
+                return false;
+            };
+            matches!(follow_link(&entry), Followed::Missing)
+                && !exe.is_some_and(|exe| version_files.contains(&tool_dir, &rest, exe))
+        })
+    });
+    if through_a_gone_link {
         return true;
     }
     args.iter().any(|arg| {
@@ -415,6 +444,7 @@ fn follow_link(path: &Path) -> Followed {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
+    use std::io::BufRead;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, SystemTime};
@@ -532,6 +562,7 @@ mod tests {
             path: path.to_path_buf(),
             links_dirs: vec![path.parent().unwrap().to_path_buf()],
             links_may_be_gone: false,
+            shared_links_root: None,
         }
     }
 
@@ -744,6 +775,51 @@ mod tests {
     }
 
     #[test]
+    fn keeps_what_a_removed_tool_directory_may_have_linked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let installs = tmp.path().join("installs");
+        let install = installs.join("tool-abcdefgh");
+        install_with_script(&install);
+        let spelling = installs.join("aqua-owner-tool");
+        std::fs::create_dir_all(&spelling).unwrap();
+        std::os::unix::fs::symlink("../tool-abcdefgh", spelling.join("1.0.0")).unwrap();
+        std::fs::write(install.join("bin/tool.sh"), "echo started\nread -r line\n").unwrap();
+        let mut child = spawn(
+            Command::new("sh")
+                .arg(spelling.join("1.0.0/bin/tool.sh"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped()),
+        );
+        // The shell must have opened the script before the link to it goes away.
+        let mut started = String::new();
+        std::io::BufReader::new(child.0.stdout.take().unwrap())
+            .read_line(&mut started)
+            .unwrap();
+        assert_eq!(started, "started\n");
+        std::fs::remove_dir_all(&spelling).unwrap();
+
+        let known_links_only = Candidate {
+            links_dirs: vec![installs.join("tool")],
+            links_may_be_gone: true,
+            ..candidate(&install)
+        };
+        assert_eq!(
+            pids(&scan_processes(&[known_links_only]), &install),
+            Vec::<u32>::new()
+        );
+        let any_spelling = Candidate {
+            links_dirs: vec![installs.join("tool")],
+            links_may_be_gone: true,
+            shared_links_root: Some(installs),
+            ..candidate(&install)
+        };
+        assert_eq!(
+            pids(&scan_processes(&[any_spelling]), &install),
+            vec![child.0.id()]
+        );
+    }
+
+    #[test]
     fn an_executable_started_through_a_retargeted_link_keeps_only_its_version() {
         let tmp = binary_tempdir();
         let tool = tmp.path().join("installs/tool");
@@ -844,6 +920,7 @@ mod windows_tests {
             path: path.to_path_buf(),
             links_dirs: vec![path.parent().unwrap().to_path_buf()],
             links_may_be_gone: false,
+            shared_links_root: None,
         }
     }
 

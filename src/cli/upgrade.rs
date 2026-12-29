@@ -9,7 +9,7 @@ use crate::backend::pipx::PIPXBackend;
 use crate::config::config_file::ToolDeclaration;
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::errors::{Error, split_install_result};
-use crate::file::{self, display_path};
+use crate::file::display_path;
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::install_before::{
     effective_minimum_release_age_for_tool, format_hidden_release_details,
@@ -2514,13 +2514,10 @@ impl Upgrade {
                                 e
                             );
                             // It may be half deleted, and then no other command lists it.
-                            // `mise prune` only looks in the user's own installs directory, and
-                            // not with `always_keep_install`.
-                            let path = old_tv.install_path();
-                            if !Settings::get().always_keep_install
-                                && env::install_path_category(&path) == env::InstallPathCategory::Local
-                                && file::entry_exists(&path)
-                            {
+                            if crate::install_leftovers::is_prunable(
+                                old_tv.ba(),
+                                &old_tv.install_path(),
+                            ) {
                                 info!(
                                     "run `mise prune` to delete what is left of it once nothing uses it"
                                 );

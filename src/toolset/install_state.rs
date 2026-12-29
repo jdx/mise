@@ -1851,7 +1851,7 @@ pub(crate) fn is_marked_incomplete(tools: &[String], path: &Path) -> bool {
             marker.exists()
                 && marked_path(&marker).map_or_else(
                     || crate::install_layout::resolver::is_primary_install(path),
-                    |marked| marked == path,
+                    |marked| crate::install_layout::resolver::same_path(&marked, path),
                 )
                 // A directory recorded for another spelling is not what the marker is about.
                 && recorded_short(tool)

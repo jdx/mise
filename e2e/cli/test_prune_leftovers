@@ -114,6 +114,9 @@ export MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity
 mise use tiny@3.0.0
 mise install tiny@1.1.0
 half="$(mise where tiny@1.1.0)"
+# Another spelling of the tool links the same installation, and gets no marker below.
+mise install vfox:tiny@1.1.0
+assert "readlink -f '$installs/vfox-tiny/1.1.0'" "$(readlink -f "$half")"
 [[ $(dirname "$half") == "$installs" ]] || fail "not in the identity layout: $half"
 kept="$(mise where tiny@3.0.0)"
 rm "$installs/.mise-receipts/$(basename "$half")"
@@ -131,6 +134,9 @@ assert_contains "$moved mise prune --dry-run 2>&1" "$(basename "$half")"
 assert_not_contains "$moved MISE_PRUNE_EXCLUDE=vfox:tiny mise prune --dry-run 2>&1" "$(basename "$half")"
 
 assert_contains "mise prune --dry-run 2>&1" "$(basename "$half"): an install or uninstall that did not finish"
+assert_kept_for_script "$installs/vfox-tiny/1.1.0" "$half"
+mkdir -p "$installs/tiny"
+ln -sfn "../$(basename "$half")" "$installs/tiny/1.1.0"
 assert_kept_for_script "$installs/tiny/1.1.0" "$half"
 assert "mise prune --yes"
 assert_fail "ls -d '$half'"

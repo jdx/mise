@@ -6,7 +6,7 @@
 //! listing shows it and pruning by version never reaches it. Only the incomplete
 //! marker, written before the first file is touched, still names it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use jdx_err::Result;
@@ -17,7 +17,7 @@ use crate::config::Settings;
 use crate::install_layout::{catalog, catalog::Catalog, resolver};
 use crate::toolset::install_state::{self, IncompleteMarker};
 use crate::toolset::{RunningProcess, is_excluded_from_pruning};
-use crate::{dirs, file, runtime_symlinks, tool_uninstall_hooks};
+use crate::{dirs, env, file, runtime_symlinks, tool_uninstall_hooks};
 
 /// A partial installation.
 #[derive(Debug)]
@@ -25,6 +25,9 @@ pub struct Leftover {
     pub path: PathBuf,
     /// The directory names of the tools whose incomplete marker names it.
     tools: Vec<String>,
+    /// The tool directories that link to it, or did. A script is run by an interpreter from
+    /// elsewhere, and often through one of those links.
+    links_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -69,14 +72,18 @@ pub fn find(tools: &[&BackendArg]) -> Result<Leftovers> {
         if !named {
             continue;
         }
-        let leftover = Leftover {
+        if !is_partial(&path, &marked_by) || is_locked(&path) {
+            continue;
+        }
+        let backends = installed_from(&catalog, &path, &marked_by);
+        if is_excluded(&marked_by, &backends) {
+            continue;
+        }
+        leftovers.found.push(Leftover {
+            links_dirs: links_dirs_of(&path, &marked_by, &backends)?,
             path,
             tools: marked_by,
-        };
-        if is_partial(&leftover) && !is_excluded(&leftover, &catalog) && !is_locked(&leftover.path)
-        {
-            leftovers.found.push(leftover);
-        }
+        });
     }
     keep_running(&mut leftovers);
     Ok(leftovers)
@@ -87,7 +94,7 @@ pub fn find(tools: &[&BackendArg]) -> Result<Leftovers> {
 pub fn remove(leftover: &Leftover) -> Result<Removal> {
     let path = &leftover.path;
     let lock = install_state::try_lock_install_path(path)?;
-    if lock.is_none() || !is_partial(leftover) {
+    if lock.is_none() || !is_partial(path, &leftover.tools) {
         return Ok(Removal::Taken);
     }
     let mut running = crate::toolset::processes_running_in(vec![leftover.with_links_dirs()]);
@@ -98,13 +105,6 @@ pub fn remove(leftover: &Leftover) -> Result<Removal> {
         return Ok(Removal::Unknown);
     }
     let hooks = tool_uninstall_hooks::record_of(path);
-    // Another spelling of the tool can link it too, without a marker of its own.
-    let mut linked_from = leftover.tool_dirs();
-    linked_from.extend(
-        resolver::version_links(path)
-            .into_iter()
-            .filter_map(|(link, _)| Some(link.parent()?.to_path_buf())),
-    );
     file::remove_all(path)?;
     if resolver::is_primary_install(path) {
         catalog::drop_receipt(path)?;
@@ -112,24 +112,23 @@ pub fn remove(leftover: &Leftover) -> Result<Removal> {
     }
     tool_uninstall_hooks::forget_removed(&hooks, path);
     install_state::clear_incomplete_markers_of(&leftover.tools, path)?;
-    for dir in linked_from {
-        runtime_symlinks::remove_missing_symlinks_in_dir_holding(&dir, &[path])?;
+    for dir in &leftover.links_dirs {
+        runtime_symlinks::remove_missing_symlinks_in_dir_holding(dir, &[path])?;
     }
     Ok(Removal::Removed)
 }
 
-impl Leftover {
-    fn tool_dirs(&self) -> Vec<PathBuf> {
-        self.tools
-            .iter()
-            .map(|tool| dirs::INSTALLS.join(tool))
-            .collect()
-    }
+/// Whether `mise prune` can delete what a failed removal left of the installation `path` of
+/// `ba`, once nothing uses it.
+pub fn is_prunable(ba: &BackendArg, path: &Path) -> bool {
+    !Settings::get().always_keep_install
+        && env::install_path_category(path) == env::InstallPathCategory::Local
+        && is_partial(path, &[ba.tool_dir_name()])
+}
 
-    /// With the directories whose links a process can have been started through: a script
-    /// is run by an interpreter from elsewhere, and often through an alias such as `1`.
+impl Leftover {
     fn with_links_dirs(&self) -> (PathBuf, Vec<PathBuf>) {
-        (self.path.clone(), self.tool_dirs())
+        (self.path.clone(), self.links_dirs.clone())
     }
 }
 
@@ -141,56 +140,81 @@ fn path_of(catalog: &Catalog, marker: &IncompleteMarker) -> Option<PathBuf> {
         .then(|| catalog.store().join(version));
     let legacy = catalog.root().join(&marker.tool).join(version);
     match &marker.path {
-        Some(path) => {
-            (*path == legacy || Some(path) == installation.as_ref()).then(|| path.clone())
-        }
+        Some(path) if resolver::same_path(path, &legacy) => Some(legacy),
+        Some(path) => installation.filter(|dir| resolver::same_path(path, dir)),
         // One of an older mise, which can be about a copy elsewhere, or about a version of
         // the legacy layout that has the name of an installation.
         None => installation.filter(|_| !legacy.is_dir()),
     }
 }
 
-/// Whether `prune.exclude` names a tool of `leftover`, by its short or its full name. The
-/// full name can be the one it was installed from, when the tool has another backend now.
-fn is_excluded(leftover: &Leftover, catalog: &Catalog) -> bool {
-    let exclude = &Settings::get().prune.exclude;
-    if exclude.is_empty() {
-        return false;
-    }
-    let mut installed_from = leftover
-        .tools
+/// The canonical backends that the installation `path`, marked by `tools`, can be from: the
+/// recorded ones, since a tool can have another backend now.
+fn installed_from(catalog: &Catalog, path: &Path, tools: &[String]) -> Vec<String> {
+    let mut backends = tools
         .iter()
         .filter_map(|tool| install_state::recorded_full(tool))
         .map(|full| resolver::canonical_backend(&full))
         .collect::<Vec<_>>();
-    if resolver::is_primary_install(&leftover.path) {
-        installed_from.extend(
+    if resolver::is_primary_install(path) {
+        backends.extend(
             catalog
                 .records()
                 .into_iter()
-                .filter(|record| catalog.install_dir(record) == leftover.path)
+                .filter(|record| catalog.install_dir(record) == path)
                 .map(|record| record.identity.backend),
         );
     }
-    exclude.iter().any(|name| {
+    backends
+}
+
+/// The tool directories whose links can lead to the installation `path`. In the identity
+/// layout every spelling of a tool links the same one, and only the spelling that was
+/// removed has a marker. Those links may be gone already, so the backend counts too.
+fn links_dirs_of(path: &Path, tools: &[String], backends: &[String]) -> Result<Vec<PathBuf>> {
+    let mut found = tools
+        .iter()
+        .map(|tool| dirs::INSTALLS.join(tool))
+        .collect::<BTreeSet<_>>();
+    if resolver::is_primary_install(path) {
+        found.extend(
+            resolver::version_links(path)
+                .into_iter()
+                .filter_map(|(link, _)| Some(link.parent()?.to_path_buf())),
+        );
+        found.extend(
+            file::dir_subdirs(&dirs::INSTALLS)?
+                .into_iter()
+                .filter(|tool| {
+                    install_state::recorded_full(tool)
+                        .is_some_and(|full| backends.contains(&resolver::canonical_backend(&full)))
+                })
+                .map(|tool| dirs::INSTALLS.join(tool)),
+        );
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// Whether `prune.exclude` names one of `tools`, by its short or its full name, or one of
+/// the `backends` it was installed from.
+fn is_excluded(tools: &[String], backends: &[String]) -> bool {
+    Settings::get().prune.exclude.iter().any(|name| {
         let full = resolver::canonical_backend(&BackendArg::from(name.as_str()).full());
-        leftover.tools.contains(&tool_directory_name(name)) || installed_from.contains(&full)
-    }) || leftover
-        .tools
+        tools.contains(&tool_directory_name(name)) || backends.contains(&full)
+    }) || tools
         .iter()
         .any(|tool| is_excluded_from_pruning(&install_state::tool_of_dir(tool)))
 }
 
-/// Whether `leftover` is a directory of mise's that is still marked and no complete
+/// Whether `path` is a directory that is still marked by one of `tools` and no complete
 /// installation.
-fn is_partial(leftover: &Leftover) -> bool {
-    let path = &leftover.path;
+fn is_partial(path: &Path, tools: &[String]) -> bool {
     path.is_dir()
         && !file::is_symlink_or_junction(path)
         // A Nix installation owns files outside its directory, which only the Nix backend
         // can release.
         && !file::entry_exists(path.join(".mise-nix"))
-        && install_state::is_marked_incomplete(&leftover.tools, path)
+        && install_state::is_marked_incomplete(tools, path)
         && (!resolver::is_primary_install(path)
             || (catalog::read_receipt(path).is_none() && !catalog::receipt_hidden(path)))
 }
