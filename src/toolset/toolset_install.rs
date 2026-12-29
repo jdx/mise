@@ -1271,6 +1271,11 @@ impl Toolset {
                 }
         };
         let not_hidden = self.not_hidden_by_flake(bin_name);
+        // Commands of the flake shell get here on each call of their shim. Without a tool
+        // above the shell there is nothing to install, so don't read all installed versions.
+        if !(self.list_current_versions().iter()).any(|(_, tv)| not_hidden(tv)) {
+            return Ok(None);
+        }
         // Registry bin metadata is the only provider signal available before a tool has ever
         // been installed. Prefer those configured providers, applying registry override order,
         // before falling back to executable discovery from existing installs.
@@ -1294,15 +1299,6 @@ impl Toolset {
             .collect::<Result<Vec<_>>>()?;
         Self::sort_by_overrides(&mut registry_providers)?;
         plugins.extend(registry_providers.into_iter().map(|(backend, _)| backend));
-
-        // Commands of the flake shell get here on each call of their shim. Reading all
-        // installed versions is only worth it if there is something to install.
-        if plugins.is_empty()
-            && (self.flake.as_ref()).is_some_and(|flake| flake.provides(bin_name))
-            && !(self.list_missing_versions(config).await.iter()).any(&not_hidden)
-        {
-            return Ok(None);
-        }
 
         // Check currently active installed versions.
         for (p, tv) in self.list_current_installed_versions(config) {
