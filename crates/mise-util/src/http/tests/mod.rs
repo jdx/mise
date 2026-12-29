@@ -934,6 +934,45 @@ fn test_concurrent_pinned_keeps_record_every_url() {
     }
 }
 
+/// A source archive is found again under whichever of its URLs served it.
+#[test]
+fn test_kept_archive_url_is_the_one_that_served_it() {
+    const BROWSER: &str = "https://github.com/o/r/archive/refs/tags/v1.0.0.tar.gz";
+    const CODELOAD: &str = "https://codeload.github.com/o/r/tar.gz/refs/tags/v1.0.0";
+    const API: &str = "https://api.github.com/repos/o/r/tarball/refs/tags/v1.0.0";
+    let _settings = set_test_http_retries(0);
+    for served_by in [BROWSER, CODELOAD, API] {
+        let cache = tempfile::tempdir().unwrap();
+        *cas::TEST_ROOT.lock().unwrap() = Some(cache.path().to_path_buf());
+        let path = cache.path().join("artifact");
+        std::fs::write(&path, b"hello").unwrap();
+        let pin = format!(
+            "sha256:{}",
+            crate::hash::file_hash_prog::<sha2::Sha256>(&path, None).unwrap()
+        );
+        let kept = || crate::github::kept_archive_url(BROWSER, API, &pin);
+        assert_eq!(kept(), None);
+        cas::store(
+            &path,
+            cas::Keep {
+                request_hash: "archive",
+                url: served_by,
+                pin: Some(&pin),
+                validator: None,
+                effective_filename: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(kept().as_deref(), Some(served_by));
+        let other_pin = format!("sha256:{}", "0".repeat(64));
+        assert_eq!(
+            crate::github::kept_archive_url(BROWSER, API, &other_pin),
+            None
+        );
+    }
+    *cas::TEST_ROOT.lock().unwrap() = None;
+}
+
 /// The pin index keeps no part of a URL's login or token on disk, and still
 /// hands the download back for that URL.
 #[test]

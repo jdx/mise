@@ -24,3 +24,10 @@ assert_not_contains_text "$output" "Checksum mismatch"
 export MISE_URL_REPLACEMENTS='{"https://github.com/":"http://127.0.0.1:9/"}'
 assert_succeed "mise install --locked"
 assert_contains "mise x -- bats --version" "1.14.0"
+
+# The archive is kept under the codeload URL, and a later offline install finds
+# it there.
+assert_succeed "mise uninstall aqua:bats-core/bats-core@1.14.0"
+rm -rf "$MISE_DATA_DIR/downloads"
+MISE_OFFLINE=1 assert_succeed "mise install --locked"
+assert_contains "mise x -- bats --version" "1.14.0"

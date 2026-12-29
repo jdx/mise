@@ -312,6 +312,13 @@ fn cache_allowed(pin: Option<&str>) -> bool {
         && (pin.is_some() || !(settings.locked || settings.paranoid.provenance()))
 }
 
+/// Whether a download of `url` pinned to `pin` would be answered from the store,
+/// which needs no request. A kept file is found only under the URL it came from.
+pub(crate) fn is_download_kept(url: &str, pin: &str) -> bool {
+    cache_allowed(Some(pin))
+        && Url::parse(url).is_ok_and(|url| cas::lookup_pin(pin, url.as_str()).is_some())
+}
+
 /// How a download may use the store of finished downloads.
 #[derive(Clone, Copy)]
 struct CacheMode<'a> {

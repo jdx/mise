@@ -2704,14 +2704,27 @@ fn archive_codeload_url(browser_url: &str) -> Option<String> {
     ))
 }
 
+/// The URL a source archive with the checksum `pin` was already downloaded
+/// from and kept under, if it was. [`pick_reachable_asset_url`] can have picked
+/// any of the three, and picking the same one again takes no request, so it
+/// also works offline. `None` for a `browser_url` that is no source archive.
+pub fn kept_archive_url(browser_url: &str, api_url: &str, pin: &str) -> Option<String> {
+    let codeload_url = archive_codeload_url(browser_url)?;
+    [browser_url, &codeload_url, api_url]
+        .into_iter()
+        .find(|url| crate::http::is_download_kept(url, pin))
+        .map(str::to_string)
+}
+
 /// [`pick_reachable_asset_url`] for a source archive.
 ///
 /// The API's tarball holds the same files under another top directory, so it
 /// never has the checksum of the archive at `browser_url`. It is used only once
 /// GitHub has answered that it does not serve the archive publicly, as for a
-/// private repository. While github.com cannot be reached, `codeload_url`
-/// serves the same bytes, and if that is down too `browser_url` is kept: its
-/// download has the full `http_retries` budget, and its error names the outage.
+/// private repository: a 401, a 404 or a login page. While github.com cannot be
+/// reached, `codeload_url` serves the same bytes, and if that fails too
+/// `browser_url` is kept: its download has the full `http_retries` budget (none
+/// with `prefer_offline`), and its error names the outage.
 async fn pick_reachable_archive_url(
     browser_url: &str,
     codeload_url: &str,
@@ -2730,13 +2743,16 @@ async fn pick_reachable_archive_url(
                 debug!("{url} returned HTML (likely an auth page), using the API tarball");
                 return api_url.to_string();
             }
-            Err(e) if crate::http::is_unavailable(&e) => {
-                debug!("could not reach {url} ({e})");
-            }
-            Err(e) => {
-                debug!("HEAD on {url} failed ({e}), using the API tarball");
+            Err(e)
+                if !crate::http::is_unavailable(&e)
+                    && matches!(crate::http::error_code(&e), Some(401 | 404)) =>
+            {
+                debug!("{url} is not public ({e}), using the API tarball");
                 return api_url.to_string();
             }
+            // An outage, or a refusal such as a proxy's 403, does not say
+            // whether the archive is public.
+            Err(e) => debug!("could not get {url} ({e})"),
         }
     }
     browser_url.to_string()

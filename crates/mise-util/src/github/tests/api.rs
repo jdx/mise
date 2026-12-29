@@ -771,6 +771,9 @@ async fn test_pick_reachable_asset_url_for_an_archive() {
         (503, Some(200), CODELOAD),
         (503, Some(404), API),
         (503, Some(503), BROWSER),
+        // A proxy's refusal says nothing about the archive.
+        (503, Some(403), BROWSER),
+        (403, Some(200), CODELOAD),
     ] {
         let mut server = mockito::Server::new_async().await;
         let mut settings = <mise_settings::SettingsPartial as confique::Layer>::empty();
