@@ -25,12 +25,9 @@ jobs:
     uses: $/.github/workflows/test-vfox-impl.yml
     with:
       trusted: true
-    # Pull requests run their own scripts, so an ordinary one doesn't get the token that
-    # only main and the release branch need. It uses the token pool instead: without
-    # it, busy hours run into GitHub's rate limits.
+    # Ordinary pull requests use the read-only job token.
     secrets:
       MISE_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || github.head_ref == 'release') && secrets.MISE_GH_TOKEN || '' }}
-      MISE_VERSIONS_API_SECRET: ${{ secrets.MISE_VERSIONS_API_SECRET }}
 
   untrusted:
     if: ${{ (github.actor != 'jdx' && github.actor != 'mise-en-dev') || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev'))) }}

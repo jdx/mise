@@ -23,13 +23,6 @@ ignores:
     job: release-plz
     reason: the release-plz task pushes tags with the persisted checkout credential
 
-  # fetch-token exports a pool token for the job's later steps. It first requires the
-  # whole value to match ^gh[a-z]_[A-Za-z0-9_]+$, so it can't hold a line break that
-  # would add another variable.
-  - rule: github-env
-    file: .github/actions/fetch-token/action.yml
-    reason: the token must match GitHub's token format before it is exported
-
   # The jdx/mise repo installs mise with its own installer from mise.run. The
   # packaging and deploy jobs below have no mise yet and run only on releases.
   - rule: unverified-download
