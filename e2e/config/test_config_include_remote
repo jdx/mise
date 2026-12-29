@@ -130,6 +130,7 @@ git -C gitsrc -c user.email=e2e@example.com -c user.name=e2e commit -q -m other
 GIT_SHA="$(git -C gitsrc rev-parse HEAD)"
 clones() {
   mise cache clear >/dev/null 2>&1
+  set -o pipefail
   MISE_DEBUG=1 mise tasks ls 2>&1 | grep -c "cloning https://example.test/org/platform.git"
 }
 export -f clones
@@ -145,7 +146,17 @@ TOML
 assert "clones" "1"
 assert "version_of tiny" "3"
 assert "version_of shellcheck" "0.9"
-assert "mise run shared-task" "shared"
+assert "MISE_TASK_RUN_AUTO_INSTALL=0 mise run shared-task" "shared"
+# a file the commit lacks fails alone: the shared clone stays for the others
+mkdir -p missing
+cat >missing/mise.toml <<TOML
+include = ["git::https://example.test/org/platform.git//base/missing.toml?ref=$GIT_SHA"]
+TOML
+assert_fail_contains "mise -C missing ls" "base/missing.toml"
+rm -r missing
+rm -r "$MISE_CACHE_DIR/config-includes"
+assert_not_contains "MISE_DEBUG=1 mise tasks ls 2>&1" "cloning https://example.test"
+assert "version_of tiny" "3"
 cat >mise.toml <<TOML
 include = [
   "git::https://example.test/org/platform.git//base/mise.toml?ref=main",
@@ -155,6 +166,13 @@ TOML
 assert "clones" "1"
 assert "version_of tiny" "3"
 assert "version_of shellcheck" "0.9"
+# and a refresh still picks up new commits on the branch, for each file
+sed -i.bak 's/"3"/"2"/' gitsrc/base/mise.toml
+sed -i.bak 's/"0.9"/"0.10"/' gitsrc/base/other.toml
+git -C gitsrc -c user.email=e2e@example.com -c user.name=e2e commit -q -am update
+assert_succeed "MISE_FETCH_REMOTE_VERSIONS_CACHE=0s mise config ls"
+assert "version_of tiny" "2"
+assert "version_of shellcheck" "0.10"
 
 # A git include must point at a .toml file (checked before any fetch).
 cat >mise.toml <<TOML

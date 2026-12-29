@@ -2,6 +2,7 @@ use crate::Result;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use jdx_err::WrapErr;
 
 use crate::{
     dirs, env,
@@ -92,7 +93,82 @@ pub(crate) fn validate_remote_git_path(
     )
 }
 
+/// Reads the file `source` names from the checkout that every remote task and include of the
+/// same repository and ref shares, cloning it first when needed. That checkout is never
+/// refreshed, so `source` should be pinned to a commit.
+pub(crate) fn read_cached_git_file(source: RemoteGitSource) -> Result<String> {
+    let provider = RemoteTaskGitBuilder::new().with_cache(true).build();
+    provider.read_shared_file(&source.into())
+}
+
 impl RemoteTaskGit {
+    /// Unlike a task, the file is only read, so it is not made executable. Others may be using
+    /// the checkout, so a path that is no good here never removes it.
+    fn read_shared_file(&self, repo_structure: &GitRepoStructure) -> Result<String> {
+        let checkout = self.storage_path.join(self.get_cache_key(repo_structure));
+        let path = checkout.join(&repo_structure.path);
+        // Held until the file is read, as another process may replace the checkout.
+        let _lock = match Self::lock_checkout(&checkout) {
+            Ok(lock) => Some(lock),
+            // A sandbox may only let mise read the cache.
+            Err(err) if path.exists() => {
+                debug!("reading {} without a lock: {err:#}", display_path(&path));
+                None
+            }
+            Err(err) => return Err(err),
+        };
+        if path.symlink_metadata().is_err() {
+            Self::clone_into_cache(repo_structure, &checkout)?;
+        }
+        validate_remote_git_path(&checkout, &path)?;
+        file::read_to_string(&path)
+    }
+
+    fn lock_checkout(checkout: &Path) -> Result<fslock::LockFile> {
+        LockFile::new(checkout)
+            .with_callback(|l| {
+                debug!(
+                    "waiting for lock on remote git task cache: {}",
+                    display_path(l)
+                );
+            })
+            .lock()
+    }
+
+    /// Puts a fresh clone in place of `destination`, whose lock the caller holds. A clone that
+    /// lacks the wanted path replaces nothing, so what is there keeps working for others.
+    fn clone_into_cache(repo_structure: &GitRepoStructure, destination: &Path) -> Result<()> {
+        let mut tmp_destination = destination.as_os_str().to_os_string();
+        tmp_destination.push(".clone-tmp");
+        let tmp_destination = PathBuf::from(tmp_destination);
+        if tmp_destination.exists() {
+            crate::file::remove_all(&tmp_destination)?;
+        }
+
+        let result = Self::clone_to(repo_structure, &tmp_destination).and_then(|()| {
+            let path = tmp_destination.join(&repo_structure.path);
+            validate_remote_git_path(&tmp_destination, &path).wrap_err_with(|| {
+                format!(
+                    "cannot use {} from {}",
+                    repo_structure.path, repo_structure.url_without_path
+                )
+            })?;
+            if destination.exists() {
+                crate::file::remove_all(destination)?;
+            }
+            std::fs::rename(&tmp_destination, destination).map_err(|e| {
+                jdx_err::err!(
+                    "failed to move cloned repo into cache at {}: {e}",
+                    display_path(destination)
+                )
+            })
+        });
+        if result.is_err() {
+            let _ = crate::file::remove_all(&tmp_destination);
+        }
+        result
+    }
+
     /// Make fetched task files executable while leaving task include directories intact.
     fn prepare_remote_path(checkout_root: &Path, path: &Path) -> Result<()> {
         if validate_remote_git_path(checkout_root, path)?
@@ -153,7 +229,7 @@ impl RemoteTaskGit {
     fn fetch_to_destination(
         &self,
         repo_structure: &GitRepoStructure,
-        destination: &PathBuf,
+        destination: &Path,
         reuse_existing: bool,
     ) -> Result<PathBuf> {
         let repo_file_path = repo_structure.path.clone();
@@ -161,15 +237,7 @@ impl RemoteTaskGit {
 
         debug!("Repo structure: {:?}", repo_structure);
 
-        let lock = LockFile::new(destination)
-            .with_callback(|l| {
-                debug!(
-                    "waiting for lock on remote git task cache: {}",
-                    display_path(l)
-                );
-            })
-            .lock();
-        let _lock = match lock {
+        let _lock = match Self::lock_checkout(destination) {
             Ok(lock) => lock,
             // The lock is a file in the cache directory, which a sandbox may only let mise
             // read. A checkout that is already there can still be used.
@@ -191,35 +259,7 @@ impl RemoteTaskGit {
             return Ok(full_path);
         }
 
-        let mut tmp_destination = destination.as_os_str().to_os_string();
-        tmp_destination.push(".clone-tmp");
-        let tmp_destination = PathBuf::from(tmp_destination);
-        if tmp_destination.exists() {
-            crate::file::remove_all(&tmp_destination)?;
-        }
-
-        match Self::clone_to(repo_structure, &tmp_destination) {
-            Ok(()) => {
-                if destination.exists()
-                    && let Err(e) = crate::file::remove_all(destination)
-                {
-                    let _ = crate::file::remove_all(&tmp_destination);
-                    return Err(e);
-                }
-                if let Err(e) = std::fs::rename(&tmp_destination, destination) {
-                    let _ = crate::file::remove_all(&tmp_destination);
-                    return Err(jdx_err::err!(
-                        "failed to move cloned repo into cache at {}: {e}",
-                        display_path(destination)
-                    ));
-                }
-            }
-            Err(e) => {
-                let _ = crate::file::remove_all(&tmp_destination);
-                return Err(e);
-            }
-        }
-
+        Self::clone_into_cache(repo_structure, destination)?;
         Self::prepare_cached_path(destination, &full_path)?;
         Ok(full_path)
     }
@@ -407,6 +447,39 @@ mod tests {
 
         assert!(error.to_string().contains("escapes its Git checkout"));
         assert!(!destination.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_shared_file_is_read_without_changing_the_checkout() {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let storage = tempfile::tempdir().unwrap();
+        let provider = RemoteTaskGit {
+            storage_path: storage.path().to_path_buf(),
+            is_cached: true,
+        };
+        // no such repository, so a clone fails
+        let url = storage.path().join("missing.git").display().to_string();
+        let source = |path: &str| GitRepoStructure::new(&url, path, None);
+        let checkout = storage.path().join(provider.get_cache_key(&source("")));
+        fs::create_dir(&checkout).unwrap();
+        let config = checkout.join("base.toml");
+        fs::write(&config, "[tools]\n").unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o444)).unwrap();
+        symlink(&config, checkout.join("link.toml")).unwrap();
+
+        let read = |path: &str| provider.read_shared_file(&source(path));
+        assert_eq!(read("base.toml").unwrap(), "[tools]\n");
+        assert_eq!(
+            fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        // neither a link nor a missing file costs the others their checkout
+        assert!(read("link.toml").is_err());
+        assert!(read("missing.toml").is_err());
+        assert_eq!(read("base.toml").unwrap(), "[tools]\n");
     }
 
     #[test]

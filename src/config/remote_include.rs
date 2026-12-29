@@ -31,7 +31,7 @@ use crate::http::BodyTooLarge;
 use crate::remote_source::{RemoteGitSource, RemoteSource};
 use crate::task::task_file_providers::{
     OCI_INCLUDE_PREFIX, TaskFileArtifact, TaskFileProvidersBuilder, ZIP_INCLUDE_PREFIX,
-    validate_remote_git_path,
+    read_cached_git_file, validate_remote_git_path,
 };
 use crate::tera::contains_template_syntax;
 use crate::{dirs, hash};
@@ -526,34 +526,36 @@ fn is_due(pin: Pin, age: Option<Duration>, ttl: Option<Duration>) -> bool {
 type Checkouts = HashMap<(String, Option<String>), TaskFileArtifact>;
 
 async fn fetch(reference: &str, pin: Pin, checkouts: &mut Checkouts) -> Result<String> {
-    // The providers' own cache is keyed by repository and ref and never refreshed. That suits
-    // a commit sha, so every file at one commit, and the task includes from it, share a clone.
-    // Anything else bypasses it: the artifact is temporary and removed when it is dropped.
     let git = RemoteSource::parse_git(reference);
-    let use_cache = pin == Pin::Immutable && git.is_some();
-    let providers = TaskFileProvidersBuilder::new()
-        .with_cache(use_cache)
-        .build();
-    let Some(provider) = providers.get_provider(reference) else {
-        bail!("unsupported config include: {reference}");
-    };
-    if let Some(git) = git.as_ref().filter(|_| !use_cache)
+    // A commit never changes, so every file at one commit, and the task includes from it,
+    // share the cached clone that task includes use.
+    if pin == Pin::Immutable
+        && let Some(git) = git
+    {
+        return read_cached_git_file(git);
+    }
+    // The providers' own cache is bypassed for the rest: it is keyed by reference and never
+    // refreshed. The artifact is temporary and removed when it is dropped.
+    if let Some(git) = &git
         && let Some(checkout) = checkouts.get(&checkout_key(git))
     {
         let path = checkout.path.join(&git.path);
         validate_remote_git_path(&checkout.path, &path)?;
         return read_fragment(&path);
     }
+    let providers = TaskFileProvidersBuilder::new().with_cache(false).build();
+    let Some(provider) = providers.get_provider(reference) else {
+        bail!("unsupported config include: {reference}");
+    };
     let artifact = provider.get_local_artifact(reference).await?;
-    if let Some(git) = &git {
-        // A cached checkout has no cleanup path, and needs no sharing here.
-        if let Some(root) = artifact.cleanup_path() {
-            checkouts.insert(checkout_key(git), artifact.with_path(root.to_path_buf()));
-        }
-        return read_fragment(&artifact.path);
+    let Some(git) = git else {
+        // An oci:: or zip:: include is a directory that holds the fragment.
+        return read_fragment(&artifact.path.join(FRAGMENT_FILE));
+    };
+    if let Some(root) = artifact.cleanup_path() {
+        checkouts.insert(checkout_key(&git), artifact.with_path(root.to_path_buf()));
     }
-    // An oci:: or zip:: include is a directory that holds the fragment.
-    read_fragment(&artifact.path.join(FRAGMENT_FILE))
+    read_fragment(&artifact.path)
 }
 
 fn checkout_key(git: &RemoteGitSource) -> (String, Option<String>) {
