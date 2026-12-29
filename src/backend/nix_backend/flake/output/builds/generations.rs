@@ -4,9 +4,10 @@
 //! A finished build goes if nothing used it for [GRACE], and
 //!
 //! - a build of the same package or shell from other sources was used later, or
-//! - the folder of the project is gone.
+//! - the folder of the project is gone, or
+//! - it was for a `nix:` tool, and no installed one links to it.
 //!
-//! So the last one stays as long as its project, for offline use and to relocate its output
+//! So of a flake the last one stays as long as its project, for offline use and to relocate its output
 //! again. One without a record, from a mise that made none, stays too, and so does one with
 //! a time in the future, from a clock that was wrong.
 use super::super::super::generation::{self, Origin};
@@ -66,6 +67,10 @@ impl Selection {
             }
             (Reason::Gone, Some((origin, _))) => {
                 format!("a build of {origin}, as that folder is gone")
+            }
+            (Reason::Tool, Some((origin, _))) => {
+                let output = origin.output.as_deref().unwrap_or("a tool");
+                format!("the build of {output}, as no installed tool uses it")
             }
             _ => format!("what an interrupted cleanup left in {}", self.dir.display()),
         }
@@ -139,6 +144,8 @@ impl Selection {
 enum Reason {
     Replaced,
     Gone,
+    /// The caller has to check that nothing links to it.
+    Tool,
     Unpinned,
 }
 
@@ -163,6 +170,7 @@ fn selections(root: &Path, data: &Path, now: SystemTime) -> Result<Vec<Selection
 /// What can go, as far as the files show that belong to the builds.
 fn due<'a>(
     selections: &'a [Selection],
+    data: &Path,
     now: SystemTime,
     using: Option<&str>,
 ) -> Result<Vec<Due<'a>>> {
@@ -188,6 +196,9 @@ fn due<'a>(
         let newest = last.get(origin.selection.as_str());
         if newest.is_some_and(|(newer, later)| newer.source != origin.source && later > used) {
             return Some(Reason::Replaced);
+        }
+        if origin.is_tool(data) {
+            return Some(Reason::Tool);
         }
         origin.is_gone().then_some(Reason::Gone)
     };
@@ -249,6 +260,30 @@ fn is_needed(
     linked.contains(&name) && !all.iter().any(is_later)
 }
 
+/// What can go: that is [due], and no link needs it.
+fn unneeded<'a>(
+    (root, data): (&Path, &Path),
+    records: Option<&Records>,
+    selections: &'a [Selection],
+    now: SystemTime,
+    using: Option<&str>,
+) -> Result<Vec<Due<'a>>> {
+    let mut due = due(selections, data, now, using)?;
+    if due.is_empty() {
+        return Ok(due);
+    }
+    let linked = match records {
+        Some(records) => linked(root, records)?,
+        None => BTreeSet::new(),
+    };
+    due.retain(|(selection, reason, _)| {
+        matches!(reason, Reason::Unpinned)
+            || !(selection.may_be_linked(root, records)
+                || is_needed(selection, &linked, selections, now))
+    });
+    Ok(due)
+}
+
 /// What an interrupted removal left in the folder `records`.
 pub(super) fn interrupted(records: &Path) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(records) {
@@ -274,11 +309,13 @@ pub(super) fn collect(
     pass: Pass,
 ) -> Result<usize> {
     let dry_run = pass.is_dry_run();
-    // Without a lock, as there is nothing to do nearly every time.
-    if interrupted(&root.join("runtime/builds"))?.is_empty()
-        && due(&selections(root, data, now)?, now, using)?.is_empty()
-    {
-        return Ok(0);
+    // Without the root, as there is nothing to do nearly every time.
+    if interrupted(&root.join("runtime/builds"))?.is_empty() {
+        let records = Records::existing(root)?;
+        let selections = selections(root, data, now)?;
+        if unneeded((root, data), records.as_ref(), &selections, now, using)?.is_empty() {
+            return Ok(0);
+        }
     }
     let Some(guard) = pass.lock(root, data)? else {
         return Ok(0);
@@ -289,10 +326,6 @@ pub(super) fn collect(
         true => Records::existing(root)?,
         false => Some(Records::open(root)?),
     };
-    let linked = match &records {
-        Some(records) => linked(root, records)?,
-        None => BTreeSet::new(),
-    };
 
     let mut doomed = interrupted(&root.join("runtime/builds"))?;
     if pass == Pass::Automatic {
@@ -300,17 +333,13 @@ pub(super) fn collect(
     }
     let mut removed = 0;
     let selections = selections(root, data, now)?;
-    for (selection, reason, trees) in due(&selections, now, using)? {
+    for (selection, reason, trees) in
+        unneeded((root, data), records.as_ref(), &selections, now, using)?
+    {
         if pass == Pass::Automatic && doomed.len() >= BATCH {
             break;
         }
         let finished = !matches!(reason, Reason::Unpinned);
-        if finished
-            && (selection.may_be_linked(root, records.as_ref())
-                || is_needed(selection, &linked, &selections, now))
-        {
-            continue;
-        }
         removed += 1;
         pass.log(root, selection.describe(&reason));
         if dry_run {

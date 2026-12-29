@@ -373,8 +373,14 @@ pub(super) async fn install_built(
     let built = super::flake::build_tool(package, env)
         .await
         .wrap_err_with(|| format!("building {name}"))?;
-    let path = built.path.as_path();
-    check_program(path, &record.main_program).wrap_err_with(|| format!("checking {name}"))?;
+    let linked = link_built(output, slot, &built.path, (&name, &record.main_program));
+    // Also after an error: another try needs only the finished build.
+    built.finish();
+    linked
+}
+
+fn link_built(output: &Output, slot: &Path, path: &Path, (name, main): (&str, &str)) -> Result<()> {
+    check_program(path, main).wrap_err_with(|| format!("checking {name}"))?;
     let prefix = path
         .ancestors()
         .nth(2)
@@ -388,9 +394,7 @@ pub(super) async fn install_built(
         .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
     link_siblings(path, slot)?;
     symlink(path.join("bin"), slot.join("bin"))?;
-    gc::sync_dir(slot)?;
-    built.finish();
-    Ok(())
+    gc::sync_dir(slot)
 }
 
 /// Where an installed signed package has its cache metadata.

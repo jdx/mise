@@ -18,7 +18,9 @@ const ID: usize = 16;
 const NAME_MAX: usize = 255;
 /// The extension of the record of which version relocated a retained build.
 pub(super) const TRANSFORM: &str = "transform";
-/// Beside the generations of a build: its tool works, so [take_inputs] may take the inputs.
+/// The folder below mise's data with the flakes that mise writes to build tools.
+pub(super) const TOOLS: &str = "nix-tools";
+/// Beside the generations of a build: only its result is needed, so [take_inputs] may take the inputs.
 const SPENT: &str = ".spent";
 /// Beside them once that began. What is left cannot make the build again.
 const EMPTIED: &str = ".emptied";
@@ -214,10 +216,11 @@ pub(super) fn forget_emptied(pin: &Path, generations: &Path) -> Result<()> {
         return Ok(());
     }
     if let Some((id, _)) = read_pin(pin)? {
-        // The pin last: without it nobody finds the build again after an interruption.
-        crate::file::remove_all(generations.join(id))?;
+        // The pin first: with it but without the build, [Entry::existing] would refuse. What an
+        // interruption leaves, [super::output::builds] removes later.
         fs::remove_file(pin)?;
         gc::sync_dir(pin.parent().unwrap())?;
+        crate::file::remove_all(generations.join(id))?;
     }
     fs::remove_file(generations.join(EMPTIED))?;
     Ok(())
@@ -313,6 +316,11 @@ impl Origin {
     pub(super) fn with_output(mut self, output: String) -> Self {
         self.output = Some(output);
         self
+    }
+
+    /// Whether mise built this for a `nix:` tool, with a flake that nobody else uses.
+    pub(super) fn is_tool(&self, data: &Path) -> bool {
+        Path::new(&self.project).parent() == Some(&data.join(TOOLS))
     }
 
     /// Whether the project's folder was deleted, moved or renamed. If its disk may only be

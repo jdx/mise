@@ -29,7 +29,7 @@ pub(in crate::backend::nix_backend) struct Built {
 }
 
 impl Built {
-    /// The tool works and has a link to the build. Clean up what only the build needed.
+    /// The tool has a link to the build, or can't have one. Clean up what only the build needed.
     pub(in crate::backend::nix_backend) fn finish(self) {
         if let Err(err) = generation::mark_spent(&self.inputs) {
             debug!("keeping the inputs of {}: {err:#}", self.path.display());
@@ -125,7 +125,7 @@ fn write_flake(package: &Package) -> Result<Project> {
         key.update(part);
     }
     roots::prepare_data()?;
-    let parent = dirs::DATA.canonicalize()?.join("nix-tools");
+    let parent = dirs::DATA.canonicalize()?.join(generation::TOOLS);
     runtime::private_dir(&parent)?;
     let dir = parent.join(hex::encode(key.finalize()));
     runtime::private_dir(&dir)?;

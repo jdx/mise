@@ -577,3 +577,37 @@ fn on_demand_takes_the_inputs_of_a_tool_that_works() -> Result<()> {
     assert_eq!(run(false)?, 0);
     Ok(())
 }
+
+#[test]
+fn a_build_for_a_tool_goes_once_nothing_links_to_it() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let flake = fixture.data.join(generation::TOOLS).join("b".repeat(64));
+    fs::create_dir_all(&flake)?;
+    let logical = "/nix/store/11111111111111111111111111111111-tool";
+    let tool = fixture.finished(1)?;
+    let origin = Origin::new((&flake, b""), "one", "default", "package")?;
+    origin.with_output(logical.into()).write(&tool)?;
+    let cache = Runtime::open(&fixture.root, "output:test")?;
+    let mut prefix = super::super::super::Prefix::new(&fixture.root, &cache.lease)?;
+    prefix.retain(logical)?;
+    let output = prefix.path.clone();
+    drop((prefix, cache));
+    let link = fixture.data.join("installed");
+    keep(&output, Some(&link))?;
+    symlink(&output, &link)?;
+    fixture.used(&tool, 90)?;
+    assert_eq!(fixture.collect()?, 0);
+    // An installed one doesn't make each pass lock the root.
+    let place = (&*fixture.root, &*fixture.data);
+    let held = hold(&fixture.root)?;
+    let on_demand = Pass::OnDemand { dry_run: false };
+    assert_eq!(collect(place, fixture.now, None, on_demand)?, 0);
+    drop(held);
+    fs::remove_file(&link)?;
+    fixture.used(&tool, 6)?;
+    assert_eq!(fixture.collect()?, 0);
+    fixture.used(&tool, 7)?;
+    assert_eq!(fixture.collect()?, 1);
+    assert!(!tool.exists() && !fixture.pin(&tool).exists() && flake.exists());
+    Ok(())
+}
