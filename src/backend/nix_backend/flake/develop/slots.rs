@@ -11,6 +11,7 @@
 //! shell's record names (see super::prepared) does not count among those: the
 //! user's shells use it without a lock.
 use jdix_nix_build::BuildError;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -34,7 +35,7 @@ const MAX: usize = 100;
 /// Keeps a slot's inputs in place until dropped and, after [Self::inherit],
 /// until every child that inherited the lock has exited or closed it.
 #[derive(Debug)]
-pub(crate) struct Hold {
+pub struct Hold {
     lock: File,
     inputs: PathBuf,
 }
@@ -63,6 +64,32 @@ impl Hold {
             self.lock.as_raw_fd()
         );
         Ok(())
+    }
+}
+
+/// Names the inputs that a [Hold] keeps in place, for a process that runs the
+/// same command again.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Inputs {
+    root: PathBuf,
+    slot: usize,
+    identity: String,
+}
+
+impl Inputs {
+    pub(super) fn new(root: &Path, hold: &Hold, identity: &str) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            slot: hold.slot(),
+            identity: identity.to_string(),
+        }
+    }
+
+    /// Hold them for this process and the programs it starts, unless the slot
+    /// has other inputs now.
+    pub fn share_with_children(&self) -> Option<Hold> {
+        let hold = hold(&self.root, self.slot, &self.identity)?;
+        hold.inherit().ok().map(|()| hold)
     }
 }
 

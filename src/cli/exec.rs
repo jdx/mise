@@ -286,8 +286,8 @@ impl Exec {
             "--flake and MISE_FLAKE cannot be combined with sandbox restrictions yet"
         );
         if self.sandbox_config().is_active() && !self.flake.no_flake {
-            if crate::flake::selection(&config).is_some() {
-                crate::flake::left_out_of_sandbox("the command");
+            if let Some(selection) = crate::flake::selection(&config) {
+                crate::flake::left_out_of_sandbox("the command", &selection);
             }
             self.flake.no_flake = true;
         }
@@ -683,6 +683,10 @@ impl Exec {
                     crate::shims::ACTIVE_WRAPPERS_ENV.into(),
                     active_wrappers.clone(),
                 );
+            }
+            // Or its shims would repeat the messages about the flake shell.
+            if let Ok(shown) = env::var(crate::flake::SHOWN_ENV) {
+                env.insert(crate::flake::SHOWN_ENV.into(), shown);
             }
         }
         // The grants go in after the sandbox filter: under deny-env it copies allow_env names

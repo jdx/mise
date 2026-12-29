@@ -123,6 +123,17 @@ impl Toolset {
         self.flake.as_ref().filter(|flake| flake.is_explicit())
     }
 
+    /// Whether a tool's `bin` is not hidden by the flake shell's: a tool below a
+    /// shell that has the command is neither run nor installed for it.
+    pub fn not_hidden_by_flake(&self, bin: &str) -> impl Fn(&ToolVersion) -> bool + use<> {
+        let flake = self.flake.clone().filter(|flake| flake.provides(bin));
+        move |tv| {
+            flake
+                .as_ref()
+                .is_none_or(|flake| !flake.is_above(tv.request.source()))
+        }
+    }
+
     /// The flake shell when it is the base of the project's environment.
     fn project_flake(&self) -> Option<&Arc<FlakeEnv>> {
         self.flake.as_ref().filter(|flake| !flake.is_explicit())
@@ -1010,7 +1021,9 @@ impl Toolset {
         config: &Arc<Config>,
         bin_name: &str,
     ) -> Option<(Arc<dyn Backend>, ToolVersion)> {
+        let not_hidden = self.not_hidden_by_flake(bin_name);
         let mut installed = self.list_current_installed_versions(config);
+        installed.retain(|(_, tv)| not_hidden(tv));
         Self::sort_by_overrides(&mut installed).unwrap();
         for (p, tv) in installed {
             match Box::pin(p.which(config, &tv, bin_name)).await {

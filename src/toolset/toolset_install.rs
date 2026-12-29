@@ -75,10 +75,12 @@ impl Toolset {
                     .registry_tool()
                     .is_some_and(|tool| tool.provides_bin(bin_name))
         };
+        let not_hidden = self.not_hidden_by_flake(bin_name);
         let mut providers = self
             .list_missing_versions_checking(config, may_provide)
             .await
             .into_iter()
+            .filter(&not_hidden)
             .filter_map(|tv| {
                 let options = tv.request.options();
                 if options.lazy == Some(true) {
@@ -232,8 +234,12 @@ impl Toolset {
         config: &Arc<Config>,
         bin_name: &str,
     ) -> Result<bool> {
+        let not_hidden = self.not_hidden_by_flake(bin_name);
         let mut providers = vec![];
         for (backend, tv) in self.list_current_versions() {
+            if !not_hidden(&tv) {
+                continue;
+            }
             if backend.is_version_installed(config, &tv, true) {
                 if backend
                     .which(config, &tv, bin_name)
@@ -1143,6 +1149,8 @@ impl Toolset {
         missing: Vec<ToolVersion>,
         bin_name: &str,
     ) -> Vec<ToolVersion> {
+        let mut missing = missing;
+        missing.retain(self.not_hidden_by_flake(bin_name));
         let (mut providers, unmatched): (Vec<_>, Vec<_>) = missing.into_iter().partition(|tv| {
             tv.ba().matches_bin_name(bin_name)
                 || tv
@@ -1262,6 +1270,7 @@ impl Toolset {
                     None => true,
                 }
         };
+        let not_hidden = self.not_hidden_by_flake(bin_name);
         // Registry bin metadata is the only provider signal available before a tool has ever
         // been installed. Prefer those configured providers, applying registry override order,
         // before falling back to executable discovery from existing installs.
@@ -1279,6 +1288,7 @@ impl Toolset {
             .await
             .into_iter()
             .filter(provides_bin)
+            .filter(&not_hidden)
             .filter(may_install)
             .map(|tv| jdx_err::Ok((tv.backend()?, tv)))
             .collect::<Result<Vec<_>>>()?;
@@ -1323,6 +1333,7 @@ impl Toolset {
                 .await
                 .into_iter()
                 .filter(|tv| tv.ba() == &**plugin.ba())
+                .filter(&not_hidden)
                 .filter(may_install)
                 .map(|tv| tv.request)
                 .collect_vec();

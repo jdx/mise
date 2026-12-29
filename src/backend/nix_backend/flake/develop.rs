@@ -28,6 +28,7 @@ pub(crate) mod slots;
 
 pub use layer::{FlakeLayer, Prepare, last_layer, prepare_layer};
 pub(crate) use prepared::{activate, watched_by};
+pub use slots::Inputs;
 
 /// Per-invocation opt-ins. None are persisted in the shell receipt.
 #[derive(Clone, Copy, Default)]

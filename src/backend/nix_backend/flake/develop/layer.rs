@@ -49,6 +49,11 @@ impl FlakeLayer {
         Ok(self.hold.inherit()?)
     }
 
+    /// The inputs, for a later process to keep in place the same way.
+    pub fn inputs(&self) -> slots::Inputs {
+        slots::Inputs::new(self._root.path(), &self.hold, &self.env.shell)
+    }
+
     /// An empty, private directory for the hook launcher's files, removed
     /// when dropped. It is made under the Nix root's private runtime
     /// directory, not `TMPDIR`: the launcher refuses a directory with an

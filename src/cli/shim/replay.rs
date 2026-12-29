@@ -14,6 +14,7 @@
 
 use crate::cli::exec::child_env_diff;
 use crate::config::{CommandWrapper, Config, Settings, load_command_wrappers};
+use crate::flake::{FlakeLayer, Inputs};
 use crate::hash::hash_to_str;
 use crate::shims::{
     ACTIVE_WRAPPERS_ENV, TASK_TOOL_ARGS_ENV, command_name_without_exe_suffix, same_command_name,
@@ -27,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 /// Bumped when a plan written by this code must not be read by code that differs from it.
-const PLAN_VERSION: u32 = 2;
+const PLAN_VERSION: u32 = 3;
 const DIFF_ENV: &str = "__MISE_DIFF";
 const SESSION_ENV: &str = "__MISE_SESSION";
 const SHIM_ENV: &str = "__MISE_SHIM";
@@ -56,6 +57,7 @@ struct Recording {
     /// Variables the dispatch sets or removes, whether or not that changes them.
     managed: BTreeSet<String>,
     diff: Option<DiffInputs>,
+    flake: Option<Inputs>,
 }
 
 static RECORDING: Mutex<Option<Recording>> = Mutex::new(None);
@@ -82,6 +84,8 @@ struct Plan {
     /// Set when the dispatch gave its command a `__MISE_DIFF`, which is built again on replay:
     /// it holds values the shell had before activation, so it is not written here.
     diff: Option<DiffInputs>,
+    /// What the command uses of its flake shell, which has to stay in place while it runs.
+    flake: Option<Inputs>,
     /// Variables whose inherited values `fingerprint` covers.
     watched: Vec<String>,
     fingerprint: String,
@@ -275,6 +279,14 @@ pub(crate) fn try_exec(args: &[String]) {
     let Some(child) = plan.child_env(&inherited.env, &env::PRISTINE_ENV) else {
         return;
     };
+    // As in the full dispatch, the command inherits the lock on its flake shell's files.
+    let _held = match &plan.flake {
+        Some(inputs) => match inputs.share_with_children() {
+            Some(held) => Some(held),
+            None => return,
+        },
+        None => None,
+    };
     let touched: Vec<(&String, Option<OsString>)> = child
         .set
         .keys()
@@ -337,6 +349,7 @@ pub(crate) fn arm(
     ts: &Toolset,
     shim: &str,
     wrapper: &CommandWrapper,
+    layer: Option<&FlakeLayer>,
     completing: bool,
 ) {
     let Some(inherited) = INHERITED.get() else {
@@ -385,6 +398,7 @@ pub(crate) fn arm(
         literal,
         managed: BTreeSet::new(),
         diff: None,
+        flake: layer.map(FlakeLayer::inputs),
     });
 }
 
@@ -489,6 +503,7 @@ fn plan_for(
         set,
         remove,
         diff,
+        flake: recording.flake,
         fingerprint: fingerprint(&inherited.env, &watched),
         watched,
         files: inherited.files.clone(),
@@ -531,6 +546,7 @@ mod tests {
             literal: literal.iter().map(|key| key.to_string()).collect(),
             managed: managed.iter().map(|key| key.to_string()).collect(),
             diff: None,
+            flake: None,
         }
     }
 
@@ -664,6 +680,7 @@ mod tests {
                 keys,
                 remove: BTreeSet::new(),
             }),
+            flake: None,
             watched: vec![],
             fingerprint: String::new(),
             files: String::new(),

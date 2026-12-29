@@ -238,6 +238,13 @@ impl FlakeEnv {
             .unwrap_or_default()
     }
 
+    /// Whether the shell has the command `bin`.
+    pub fn provides(&self, bin: &str) -> bool {
+        let cwd = crate::dirs::CWD.clone().unwrap_or_default();
+        std::env::join_paths(self.path())
+            .is_ok_and(|path| which::which_in(bin, Some(path), cwd).is_ok())
+    }
+
     /// Set the layer's variables over `env`, everything mise composed for
     /// the command below it, and take them out of `env_remove`: the layer
     /// wins over an `[env]` removal too. `PATH` is left to the caller, which
