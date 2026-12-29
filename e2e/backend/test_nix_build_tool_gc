@@ -109,3 +109,18 @@ unused_for 8
 assert_contains "echo '$(gc)'" "mise-e2e-sample-6.0, as no installed tool uses it"
 [[ $(inputs) == 0 ]] || fail "the inputs of an uninstalled tool are still there"
 assert_contains "$slot/4.0/bin/sample" "sample 4.0"
+
+# A folder of a build that can't be read stops neither the other builds nor the store cleanup.
+if [[ $EUID != 0 ]]; then
+  want 8.0
+  assert_succeed "mise install"
+  bad=$(find "$local_builds" -mindepth 1 -maxdepth 1 ! -exec test -e {}/.spent \; -print -quit)
+  good=$(gc --dry-run)
+  chmod 300 "$bad"
+  assert_fail_contains "mise nix store gc --dry-run" "$bad"
+  out=$(gc)
+  chmod 700 "$bad"
+  assert_contains "echo '$out'" "removing what only the build of /nix/store/"
+  [[ $good != *"Nix objects"* || $out == *"Nix objects"* ]] || fail "no store cleanup: $out"
+  [[ $(inputs) == 0 ]] || fail "the inputs of another tool are still there"
+fi

@@ -139,14 +139,14 @@ pub(super) fn take_inputs(
 }
 
 /// Remove what builds in `local` left behind because mise was killed, which can be gigabytes,
-/// and return how many there were. The lock of [Entry] shows which builds still have a mise.
+/// and return how many there were, and what failed. The lock of [Entry] shows which builds still have a mise.
 /// The caller has checked that `local` itself is a private folder and no link.
-pub(super) fn remove_unfinished(local: &Path, dry_run: bool) -> Result<usize> {
+pub(super) fn remove_unfinished(local: &Path, dry_run: bool) -> Result<(usize, Vec<eyre::Report>)> {
+    let (mut count, mut errors) = (0, Vec::new());
     let entries = match fs::read_dir(local) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((count, errors)),
         other => other?,
     };
-    let mut count = 0;
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() || !is_key(&entry.file_name()) {
@@ -157,18 +157,18 @@ pub(super) fn remove_unfinished(local: &Path, dry_run: bool) -> Result<usize> {
         let removed = open_generations(&generations)
             .map_err(eyre::Report::from)
             .and_then(|lock| match lock.try_lock() {
-                Ok(()) => remove_unfinished_of(&generations, dry_run),
+                Ok(()) => remove_unfinished_of(&generations, dry_run, &mut errors),
                 Err(_) => Ok(0),
             });
         match removed {
             Ok(removed) => count += removed,
-            Err(err) => warn!(
-                "failed to look for unfinished local Nix builds in {}: {err:#}",
+            Err(err) => errors.push(err.wrap_err(format!(
+                "failed to look for unfinished local Nix builds in {}",
                 generations.display()
-            ),
+            ))),
         }
     }
-    Ok(count)
+    Ok((count, errors))
 }
 
 /// Whether [Entry] gives the folder of a build such a name, which is a SHA-256 in hex.
@@ -181,7 +181,11 @@ fn is_key(name: &std::ffi::OsStr) -> bool {
 /// receipt never finished, so nothing was ever started from it, and nobody publishes what is in
 /// it. On Linux its sandbox ends with mise. On macOS its builder runs on. That works in folders
 /// of its own in `/tmp`, which this leaves alone, and only mise would have copied the result here.
-fn remove_unfinished_of(generations: &Path, dry_run: bool) -> Result<usize> {
+fn remove_unfinished_of(
+    generations: &Path,
+    dry_run: bool,
+    errors: &mut Vec<eyre::Report>,
+) -> Result<usize> {
     let mut count = 0;
     for entry in fs::read_dir(generations)? {
         let entry = entry?;
@@ -196,10 +200,10 @@ fn remove_unfinished_of(generations: &Path, dry_run: bool) -> Result<usize> {
             continue;
         }
         if !dry_run && let Err(err) = crate::file::remove_all(entry.path()) {
-            warn!(
-                "failed to remove the unfinished local Nix build {}: {err}",
+            errors.push(err.wrap_err(format!(
+                "failed to remove the unfinished local Nix build {}",
                 entry.path().display()
-            );
+            )));
             continue;
         }
         count += 1;
@@ -555,9 +559,14 @@ impl Entry {
 
     pub(super) fn stage(&self) -> Result<(Staged, PathBuf, PathBuf)> {
         // Before this one needs the space. A failure must not stop it.
-        let removed = remove_unfinished_of(&self.generations, false)
+        let mut errors = Vec::new();
+        let removed = remove_unfinished_of(&self.generations, false, &mut errors)
             .and_then(|_| remove_unfinished(self.generations.parent().unwrap(), false));
-        if let Err(err) = removed {
+        match removed {
+            Ok((_, others)) => errors.extend(others),
+            Err(err) => errors.push(err),
+        }
+        for err in errors {
             debug!("not removing unfinished local Nix builds: {err:#}");
         }
         let dir = tempfile::Builder::new()
@@ -980,7 +989,7 @@ mod tests {
     fn only_unfinished_builds_that_do_not_run_are_removed() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let local = tmp.path().join("local");
-        assert_eq!(remove_unfinished(&local, false)?, 0);
+        assert_eq!(remove_unfinished(&local, false)?.0, 0);
         let make = |key: &str, id: &str| -> Result<PathBuf> {
             let work = local.join(key).join(id);
             fs::create_dir_all(work.join("store"))?;
@@ -1005,15 +1014,15 @@ mod tests {
         symlink(elsewhere.parent().unwrap(), local.join("c".repeat(64)))?;
         symlink(&elsewhere, local.join(a).join("d".repeat(ID)))?;
 
-        assert_eq!(remove_unfinished(&local, true)?, 1);
+        assert_eq!(remove_unfinished(&local, true)?.0, 1);
         assert!(killed.exists());
-        assert_eq!(remove_unfinished(&local, false)?, 1);
+        assert_eq!(remove_unfinished(&local, false)?.0, 1);
         assert!(!killed.exists());
         for kept in [&finished, &unknown, &running, &elsewhere, &photos, &upper] {
             assert!(kept.exists(), "{}", kept.display());
         }
         drop(lock);
-        assert_eq!(remove_unfinished(&local, false)?, 1);
+        assert_eq!(remove_unfinished(&local, false)?.0, 1);
         assert!(!running.exists());
         Ok(())
     }
@@ -1036,7 +1045,8 @@ mod tests {
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o000))?;
         let removed = remove_unfinished(tmp.path(), false);
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o700))?;
-        assert_eq!(removed?, 2);
+        let (count, errors) = removed?;
+        assert_eq!((count, errors.len()), (2, 1));
         assert!(!work('a').exists() && work('b').exists() && !work('c').exists());
         Ok(())
     }

@@ -98,6 +98,25 @@ impl Record {
     }
 }
 
+/// What failed for single builds, which must not keep the others.
+#[derive(Default)]
+struct Errors(Vec<String>);
+
+impl Errors {
+    /// The value of `result`, or `None` after noting its error, which is about `dir`.
+    fn note<T>(&mut self, dir: &Path, result: Result<T>) -> Option<T> {
+        result
+            .map_err(|err| self.0.push(format!("{}: {err:#}", dir.display())))
+            .ok()
+    }
+
+    /// `value`, if nothing failed.
+    fn result<T>(self, value: T) -> Result<T> {
+        ensure!(self.0.is_empty(), "{}", self.0.join("\n"));
+        Ok(value)
+    }
+}
+
 /// The record directory, locked against other writers of records.
 struct Records {
     dir: PathBuf,
@@ -260,9 +279,12 @@ pub(in super::super::super) fn clean(using: Option<&str>) {
         Err(err) => return debug!("Skipping cleanup of Nix builds: {err:#}"),
     };
     for root in roots {
-        let unfinished = remove_unfinished(&root, false).err();
-        let (_, errors) = remove_finished(&root, &data, now, using, Pass::Automatic);
-        for err in unfinished.into_iter().chain(errors) {
+        let mut errors = match remove_unfinished(&root, false) {
+            Ok((_, errors)) => errors,
+            Err(err) => vec![err],
+        };
+        errors.extend(remove_finished(&root, &data, now, using, Pass::Automatic).1);
+        for err in errors {
             debug!(
                 "Skipping cleanup of Nix builds at {}: {err:#}",
                 root.display()
@@ -319,8 +341,12 @@ pub(in super::super::super) fn collect_local_builds(dry_run: bool) -> Result<boo
     // First, as this works while other builds run, which stop the rest.
     for root in &roots {
         match remove_unfinished(root, dry_run) {
-            Ok(0) => {}
-            Ok(count) => info!("{} {done} unfinished builds: {count}", root.display()),
+            Ok((count, errs)) => {
+                if count > 0 {
+                    info!("{} {done} unfinished builds: {count}", root.display());
+                }
+                errors.extend(errs.into_iter().map(|err| failed(root, err)));
+            }
             Err(err) => errors.push(failed(root, err)),
         }
     }
@@ -349,10 +375,10 @@ fn older(path: &Path, now: SystemTime, age: Duration) -> Result<bool> {
 }
 
 /// Remove what killed builds left in `root`, which [roots::with_builds] checked.
-fn remove_unfinished(root: &Path, dry_run: bool) -> Result<usize> {
+fn remove_unfinished(root: &Path, dry_run: bool) -> Result<(usize, Vec<eyre::Report>)> {
     let local = root.join("runtime/local");
     if !local.is_dir() {
-        return Ok(0);
+        return Ok(Default::default());
     }
     // Not through a link, which could lead to files of the user.
     roots::private(&local)?;
@@ -387,16 +413,14 @@ fn remove_inputs(root: &Path, data: &Path, pass: Pass) -> Result<usize> {
     }
     let records = Records::open(root)?;
     let mut doomed = Vec::new();
+    let mut errors = Errors::default();
     for dir in &dirs {
-        doomed.extend(generation::take_inputs(
-            data,
-            dir,
-            (&records.dir, REMOVING),
-        )?);
+        let taken = generation::take_inputs(data, dir, (&records.dir, REMOVING));
+        doomed.extend(errors.note(dir, taken).unwrap_or_default());
     }
     drop(records);
     delete(&guard, doomed)?;
-    Ok(dirs.len())
+    errors.result(dirs.len())
 }
 
 /// Delete trees that no build can reach any more. That is slow and needs neither lock. The
