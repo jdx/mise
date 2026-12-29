@@ -68,7 +68,7 @@ records() { cat "$MISE_NIX_ROOT"/runtime/shells/*.json; }
 
 assert_contains "mise install 2>&1" "building 1 in the sandbox"
 builds() { find "$MISE_NIX_ROOT/runtime/local" -mindepth 1 -maxdepth 1 | wc -l; }
-[[ $(builds) == 1 ]] || fail "there are $(builds) builds"
+(($(builds) == 1)) || fail "there are $(builds) builds"
 
 # Commands without an edit, and edits that the shell doesn't depend on.
 use sh -c 'cat $LABEL/label'
@@ -90,7 +90,7 @@ commit edits
 use true
 reused
 assert "mise x --flake=. -- sh -c 'cat \$LABEL/label'" "one"
-[[ $(builds) == 1 ]] || fail "there are $(builds) builds"
+(($(builds) == 1)) || fail "there are $(builds) builds"
 # The prompt knows the last evaluation, not the first.
 assert_not_contains "mise hook-env -s bash 2>&1" "out of date"
 
