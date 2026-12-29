@@ -535,10 +535,11 @@ pub(in super::super) async fn vulnerable(root: &Path) -> Result<(Vec<Vulnerable>
     Ok((vulnerable.collect(), is_complete))
 }
 
-/// The versions of `name` that `text`, a workflow, uses. None when it cannot be read.
+/// The versions of `name`, whose case GitHub ignores, that `text`, a workflow, uses.
+/// None when it cannot be read.
 pub(in super::super) fn versions_in(name: &str, text: &str) -> Option<BTreeSet<String>> {
     let references = references_in(text).ok()?.into_iter();
-    let versions = references.filter(|(used, _)| used == name);
+    let versions = references.filter(|(used, _)| used.eq_ignore_ascii_case(name));
     Some(versions.map(|(_, version)| version).collect())
 }
 
@@ -551,7 +552,11 @@ pub(in super::super) fn is_fixed_in(
     text: &str,
 ) -> bool {
     let release = |version: &str| Release::parse(advisories::ACTIONS, version);
-    let known = || vulnerable.iter().filter(|v| v.name == name);
+    let known = || {
+        vulnerable
+            .iter()
+            .filter(|v| v.name.eq_ignore_ascii_case(name))
+    };
     let is_fix = |version: &str| {
         let mut fixes = known().filter_map(|v| release(v.fix.as_ref()?));
         release(version).is_some_and(|version| fixes.any(|fix| fix == version))
@@ -1036,6 +1041,9 @@ mod tests {
         assert!(is_fixed(
             "      - uses: a/b@v1.0.1\n      - uses: a/c@v1.0.0\n"
         ));
+        // GitHub ignores the case of a name.
+        assert!(!is_fixed("      - uses: A/B@v1.0.0\n"));
+        assert!(is_fixed("      - uses: A/B@v1.0.1\n"));
         // A commit is known by the version in its comment.
         let pinned = |version| format!("      - uses: a/b@{} # {version}\n", "a".repeat(40));
         assert!(!is_fixed(&pinned("v1.0.0")));
