@@ -1268,13 +1268,18 @@ impl Runtime {
     /// reads `pitchfork exited with non-zero status`, then the version and a
     /// pointer to `--verbose`, none of which the user can act on.
     pub async fn exec(&self, root: &Path, args: Vec<String>) -> Result<()> {
+        self.exec_with(root, args, false).await
+    }
+
+    async fn exec_with(&self, root: &Path, args: Vec<String>, to_stderr: bool) -> Result<()> {
         let mut runner = CmdLineRunner::new(&self.bin)
             .args(args)
             .envs(&self.env)
             .env_remove("PITCHFORK_CONFIG")
             .env_remove(mise_util::env::PROJECT_TOOLS_ONLY_ENV)
             .current_dir(root)
-            .raw(true);
+            .raw(true)
+            .raw_stdout_to_stderr(to_stderr);
         for k in inherited_secret_env_names() {
             runner = runner.env_remove(k);
         }
@@ -1296,14 +1301,18 @@ impl Runtime {
     /// project recorded. Pitchfork reports a busy port in its own words, which
     /// cannot know that mise chose the number and that it can be pinned
     /// somewhere else, so mise adds that once pitchfork has said its part.
+    ///
+    /// Pitchfork prints the URLs of what it started to stdout. With `to_stderr` they go to
+    /// stderr, for a caller whose stdout belongs to a command that runs next.
     pub async fn start(
         &self,
         root: &Path,
         args: Vec<String>,
         ids: &[String],
         ports: &BTreeMap<String, PortClaim>,
+        to_stderr: bool,
     ) -> Result<()> {
-        let result = self.exec(root, args).await;
+        let result = self.exec_with(root, args, to_stderr).await;
         if result.is_err() {
             for (name, claim) in self.taken_auto_ports(root, ids, ports).await {
                 warn!(

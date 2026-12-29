@@ -785,7 +785,9 @@ env.OLLAMA_HOST = "http://127.0.0.1:{{ env.OLLAMA_PORT }}"
 
 A daemon that is already running is reused, and it keeps running after the command exits:
 stop it with `mise daemons stop`. There is no `stop = "after"` as there is for tasks.
-If a daemon does not start, the command does not run.
+If a daemon does not start, the command does not run. Waiting for a daemon that is
+running but not ready yet, for example because an earlier call was interrupted, needs
+pitchfork 2.34.0 or later; an older one runs the command at once.
 
 Names mean the daemons of the project you call the wrapper in, wherever the wrapper is
 declared. The command gets that project's environment too, so when a subproject overrides

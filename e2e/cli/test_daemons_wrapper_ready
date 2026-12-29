@@ -3,7 +3,7 @@
 # waited for it was interrupted
 export MISE_EXPERIMENTAL=1
 
-# pitchfork 2.30 and older answer a second start at once, ready or not.
+# pitchfork 2.33 and older answer a second start at once, ready or not.
 mise install pitchfork@2.42.0 --minimum-release-age 0s
 export PITCHFORK_STATE_DIR="$TMPDIR/pf"
 export PITCHFORK_CONFIG_DIR="$TMPDIR/pf-config"
@@ -26,7 +26,7 @@ cat >mise.toml <<'TOML'
 pitchfork = "system"
 
 [daemons.slow]
-run = "sleep 5; touch ready; exec sleep 600"
+run = "until test -e gate; do sleep 0.1; done; touch ready; exec sleep 600"
 ready_cmd = "test -e ready"
 
 [wrappers.mycli]
@@ -50,6 +50,8 @@ done
 kill "$start"
 assert "status" "running"
 assert "test -e ready || echo not yet" "not yet"
-assert_contains "mycli hi" "ready:yes args:hi"
+# The daemon gets ready only during the call.
+(sleep 3 && touch gate) &
+assert_contains "timeout 60 mycli hi" "ready:yes args:hi"
 # Once it is ready, a call says nothing about it.
 assert_not_contains "mycli again 2>&1" "already running"

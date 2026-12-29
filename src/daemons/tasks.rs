@@ -468,7 +468,8 @@ pub async fn start_for_wrapper(
     Ok(())
 }
 
-/// With `hide_running`, nothing is printed for daemons that are all running and ready.
+/// With `for_wrapper`, what pitchfork prints goes to stderr, because stdout is the wrapped
+/// command's, and nothing is printed for daemons that are all running and ready.
 /// Pitchfork says so on every start, `--quiet` or not, and a wrapped command is called over
 /// and over by a user who did not ask about daemons.
 async fn start_required(
@@ -477,7 +478,7 @@ async fn start_required(
     dry_run: bool,
     install_tools: bool,
     quiet: bool,
-    hide_running: bool,
+    for_wrapper: bool,
     stop_after: &StopAfter,
 ) -> Result<bool> {
     // A daemon root can be shared by several projects, so collect the whole
@@ -768,7 +769,7 @@ async fn start_required(
             args.push("--quiet".into());
         }
         // With the dependencies too, which a start would bring back.
-        let mut running = hide_running;
+        let mut running = for_wrapper;
         for id in &checked {
             running = running && rt.is_running(&root, id).await;
         }
@@ -776,7 +777,7 @@ async fn start_required(
         // One that runs may not be ready yet, when the start that waited for it was
         // interrupted.
         if !(running && rt.already_ready(&root, &args).await) {
-            rt.start(&root, args, &checked, &ports).await?;
+            rt.start(&root, args, &checked, &ports, for_wrapper).await?;
         }
         // Only a successful start can cancel another run's cleanup. The
         // project lock still excludes that run's stop until this is done.
