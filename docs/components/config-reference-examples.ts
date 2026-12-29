@@ -1233,6 +1233,12 @@ run = "helm dependency build chart"
 sources = ["chart/Chart.lock"]
 outputs = ["chart/charts/*.tgz"]
 `,
+  "deps.maven": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.maven]
+run = "mvn --batch-mode dependency:go-offline"
+sources = ["**/pom.xml"]
+`,
   "deps.nix": toml`
 # Optional installation hook, independent of the built-in upgrade command
 [deps.nix]

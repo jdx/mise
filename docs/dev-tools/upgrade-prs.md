@@ -4,8 +4,8 @@ description: "Keep tools, lockfiles and project dependencies current with pull r
 
 # Automated update pull requests <Badge type="warning" text="experimental" />
 
-Let mise open pull requests on GitHub, or merge requests on GitLab, for the
-same tools and dependencies you update locally. Keep the policy in `mise.toml`,
+Let mise open pull requests on GitHub, Forgejo and Gitea, or merge requests on
+GitLab, for the same tools and dependencies you update locally. Keep the policy in `mise.toml`,
 check the planned branches on your machine and let CI run the updates on a
 schedule.
 
@@ -18,8 +18,9 @@ schedule.
 
 On GitHub.com you can generate the workflow below. For GitHub Enterprise Server,
 [run the command in your own workflow](#local-runs-github-enterprise-server-and-read-only-tokens).
-On GitLab.com or a self-managed GitLab server, [add a CI job](#gitlab). This page
-says "pull request" for merge requests too.
+On GitLab.com or a self-managed GitLab server, [add a CI job](#gitlab), and on
+Codeberg or another Forgejo or Gitea server, [a workflow](#forgejo). This page says
+"pull request" for merge requests too.
 
 ::: warning Experimental
 Update pull requests are experimental. Enable them with `experimental = true`
@@ -54,20 +55,21 @@ and cross major versions. To keep a request such as `node = "24"`,
 [start with a restricted group](/dev-tools/update-migration.html#pilot).
 Otherwise, mise considers the following groups when their inputs exist.
 
-| Pull request                  | What it updates                                                                                                                                         |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mise/upgrade-tools`          | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html), even with no tools                                      |
-| `mise/upgrade-<manager>`      | Dependencies of `cargo`, `npm`, `bundler`, `poetry` and `uv`, including new major versions, when a manifest and lockfile exist in the project directory |
-| `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, including [new major versions](/dev-tools/deps.html#go-major-versions)                                           |
-| `mise/upgrade-composer`       | [PHP packages](/dev-tools/deps.html#composer) in `composer.lock` and `composer.json`, including new major versions                                      |
-| `mise/upgrade-nuget`          | [NuGet packages](/dev-tools/deps.html#nuget) in project files and the files they share, including new major versions                                    |
-| `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                                                                    |
-| `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                                                              |
-| `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                                                            |
-| `mise/upgrade-helm`           | [Charts a Helm chart depends on](/dev-tools/deps.html#helm), in `Chart.yaml` and `Chart.lock`                                                           |
-| `mise/upgrade-git-submodule`  | [Submodules](/dev-tools/deps.html#git-submodules), to a newer tag or the newest commit of their branch                                                  |
-| `mise/upgrade-nix`            | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS                                                                       |
-| `mise/upgrade-terraform`      | [Terraform and OpenTofu](/dev-tools/deps.html#terraform) providers and modules, including new major versions                                            |
+| Pull request | What it updates |
+| --- | --- |
+| `mise/upgrade-tools` | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html), even with no tools |
+| `mise/upgrade-<manager>` | Dependencies of `cargo`, `npm`, `bundler`, `poetry` and `uv`, including new major versions, when a manifest and lockfile exist in the project directory |
+| `mise/upgrade-go` | Dependencies in `go.mod` and `go.sum`, including [new major versions](/dev-tools/deps.html#go-major-versions) |
+| `mise/upgrade-composer` | [PHP packages](/dev-tools/deps.html#composer) in `composer.lock` and `composer.json`, including new major versions |
+| `mise/upgrade-nuget` | [NuGet packages](/dev-tools/deps.html#nuget) in project files and the files they share, including new major versions |
+| `mise/upgrade-maven` | [Maven packages](/dev-tools/deps.html#maven), including new major versions |
+| `mise/upgrade-<name>` | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project |
+| `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions) |
+| `mise/upgrade-docker` | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag |
+| `mise/upgrade-helm` | [Charts a Helm chart depends on](/dev-tools/deps.html#helm), in `Chart.yaml` and `Chart.lock` |
+| `mise/upgrade-git-submodule` | [Submodules](/dev-tools/deps.html#git-submodules), to a newer tag or the newest commit of their branch |
+| `mise/upgrade-nix` | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS |
+| `mise/upgrade-terraform` | [Terraform and OpenTofu](/dev-tools/deps.html#terraform) providers and modules, including new major versions |
 
 With these built-in groups:
 
@@ -233,7 +235,7 @@ you supply in your own repository.
 `mise upgrade --pr` and `mise deps upgrade --pr` open merge requests when the
 `origin` remote is on GitLab. Groups, breaking updates, release notes, the
 dashboard and the checks that protect your commits work as they do on GitHub.
-[What differs](#gitlab-differences) is listed below.
+[What differs](#forge-differences) is listed below.
 
 ### Token {#gitlab-token}
 
@@ -378,28 +380,149 @@ read at `https://<host>` unless `GITLAB_HOST` or the CI job says otherwise. A
 GitLab server under a path, such as `https://example.com/gitlab`, is not
 supported.
 
-### Differences from GitHub {#gitlab-differences}
-
-| Feature                               | GitHub                                                    | GitLab                                                                                    |
-| ------------------------------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| Open, update and close                | Yes                                                       | Yes, as merge requests                                                                    |
-| Groups and split-off breaking updates | Yes                                                       | Yes                                                                                       |
-| Commits                               | Pushed with git, unsigned, with mise's trailers           | The same                                                                                  |
-| Protecting commits mise did not make  | Yes                                                       | Yes, by the same trailers and tree                                                        |
-| Closed pull requests stay closed      | Yes                                                       | Yes                                                                                       |
-| `automerge`                           | When required checks pass, or at once if there are none   | When the pipeline succeeds. Refused with a warning unless the project requires a pipeline |
-| Merge method                          | Squash, else merge commit, else rebase                    | What the project's merge request settings say                                             |
-| Redoing conflicts (`--pr-conflicts`)  | Yes                                                       | Yes                                                                                       |
-| Rebase box                            | Starts the generated workflow                             | Needs a [pipeline you start or a webhook](#gitlab-rebase-box)                             |
-| Whose rebase box or dashboard counts  | The pull request's author; owners, members, collaborators | The merge request's author; members with the Developer role or higher                     |
-| Release notes comment                 | From GitHub releases                                      | From GitHub releases, with a GitHub token                                                 |
-| Dependency dashboard                  | An issue                                                  | An issue                                                                                  |
-| Labels, reviewers, assignees          | No                                                        | No                                                                                        |
-| Generated CI configuration            | `mise generate github-action --upgrade-pr`                | Copy the [job above](#gitlab-ci)                                                          |
-
 GitLab runs lines that begin with a slash, such as `/merge`, as commands. mise
 escapes that slash in everything it writes, since some of the text comes from
 other projects.
+
+## Forgejo and Gitea {#forgejo}
+
+`mise upgrade --pr` and `mise deps upgrade --pr` open pull requests when the
+`origin` remote is on codeberg.org or on another Forgejo or Gitea server.
+[What differs](#forge-differences) from GitHub is listed below.
+
+### Token {#forgejo-token}
+
+Create an access token under **Settings > Applications**, best of an account that
+only does this and is a collaborator of the repository with write access. Give it
+these scopes:
+
+- `write:repository` for the push over HTTPS, the pull requests and auto-merge
+- `write:issue` for comments and the dashboard
+- `read:user`, so that mise knows which comments are its own
+
+Store it as an Actions secret named `MISE_FORGEJO_TOKEN`. The token a job has by
+itself is not meant for this: what is opened with it may not start your
+checks.
+
+### Scheduled workflow {#forgejo-workflow}
+
+`mise generate github-action` writes a workflow for GitHub only, so add this one.
+On Gitea, put it in `.gitea/workflows/`. Its `concurrency` block needs Forgejo 14
+or Gitea 1.26. On an older server two runs can overlap: neither overwrites the
+other's branch, but one of them can fail. Gitea, like GitHub, can drop a waiting
+run for a newer one. If a ticked rebase box does nothing, untick it and tick it
+again.
+
+```yaml [.forgejo/workflows/mise-upgrade.yml]
+name: mise upgrade
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+  # Merging one pull request can leave others with conflicts.
+  push:
+    branches: [main]
+  # A ticked rebase box.
+  issue_comment:
+    types: [edited]
+
+# Runs wait for each other.
+concurrency:
+  group: mise-upgrade
+  cancel-in-progress: false
+
+jobs:
+  upgrade:
+    if: >-
+      github.event_name != 'issue_comment' ||
+      github.event.comment.user.id == github.event.issue.user.id &&
+      contains(github.event.comment.body, '- [x] <!-- mise rebase -->')
+    # A label of your runner, whose image needs git, curl and Node.js.
+    runs-on: docker
+    timeout-minutes: 30
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v6
+        with:
+          ref: main
+          persist-credentials: false
+      - run: curl -fsSL https://mise.run | MISE_VERSION=v2026.12.22 sh
+      - env:
+          MISE_EXPERIMENTAL: "1"
+          MISE_FORGEJO_TOKEN: ${{ secrets.MISE_FORGEJO_TOKEN }}
+          # A GitHub token without any permissions, for release notes.
+          MISE_GITHUB_TOKEN: ${{ secrets.MISE_GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          # Runners put the job's token here, which GitHub must not get.
+          unset GITHUB_TOKEN
+          case "$EVENT" in
+            issue_comment) set -- --pr-rebase "$NUMBER" ;;
+            push) set -- --pr-conflicts --pr-base main ;;
+            *) set -- --pr-base main ;;
+          esac
+          ~/.local/bin/mise upgrade --pr "$@"
+```
+
+Replace `main` if your default branch has another name, and set `MISE_VERSION` to
+the release you want, 2026.12.22 or later.
+
+The workflow looks at the comment only to decide whether to run. mise reads the
+pull request again and does nothing unless it opened that pull request and the
+box is ticked in its author's own comment.
+
+A CI checkout has no git identity, so mise commits as the token's user. Set
+`GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and
+`GIT_COMMITTER_EMAIL` to use another.
+
+### Which token goes where {#forgejo-hosts}
+
+mise sends a Forgejo or Gitea token only to the server the token is for, and never
+follows a redirect with it:
+
+- `MISE_FORGEJO_TOKEN`, `FORGEJO_TOKEN` and `MISE_FORGEJO_ENTERPRISE_TOKEN` name no
+  server. They go to the one `FORGEJO_SERVER_URL` names, for example
+  `FORGEJO_SERVER_URL=https://git.example.com`. Without it, they go to the server
+  that runs the Actions job, and outside of one to codeberg.org
+  (`MISE_FORGEJO_ENTERPRISE_TOKEN` never goes to codeberg.org).
+- Tokens from [`forgejo_tokens.toml`](/dev-tools/github-tokens.html), the fj CLI, a
+  [credential command](/dev-tools/github-tokens.html#credential-command) or git's
+  credential helpers belong to a host already. For a server with a port of its own,
+  use the name with the port, such as `"git.example.com:3000"`,
+  [as with GitLab](#gitlab-hosts).
+- A server with plain `http` gets none of them, unless it is on the same computer or
+  `FORGEJO_SERVER_URL` names it with `http://`. In an Actions job, the server that runs
+  the job counts as named, since runners set that variable themselves.
+- In an Actions job, `GITHUB_TOKEN` holds the job's own token for the Forgejo or
+  Gitea server. mise stops rather than send that to github.com for release notes.
+
+mise takes a server for Forgejo or Gitea when `FORGEJO_SERVER_URL` names it, when
+it runs the Actions job, or when `forgejo_tokens.toml` or fj has a token for it.
+For any other server set [`upgrade.pr_forge`](/configuration/settings.html#upgrade.pr_forge)
+to `forgejo`, which is for Gitea too.
+
+SSH remotes and credentials git already has work [as with GitLab](#gitlab-hosts),
+with `FORGEJO_SERVER_URL` in place of `GITLAB_HOST`. A server under a path, such as
+`https://example.com/git`, is not supported.
+
+## Differences between services {#forge-differences}
+
+| Feature                               | GitHub                                                    | GitLab                                                                                    | Forgejo and Gitea                                                                                            |
+| ------------------------------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Open, update and close                | Yes                                                       | Yes, as merge requests                                                                    | Yes                                                                                                          |
+| Groups and split-off breaking updates | Yes                                                       | Yes                                                                                       | Yes                                                                                                          |
+| Commits                               | Pushed with git, unsigned, with mise's trailers           | The same                                                                                  | The same                                                                                                     |
+| Protecting commits mise did not make  | Yes                                                       | Yes, by the same trailers and tree                                                        | Yes, by the same trailers and tree                                                                           |
+| Closed pull requests stay closed      | Yes                                                       | Yes                                                                                       | Yes                                                                                                          |
+| `automerge`                           | When required checks pass, or at once if there are none   | When the pipeline succeeds. Refused with a warning unless the project requires a pipeline | When the required checks pass. Refused with a warning unless the base branch is protected with status checks |
+| Merge method                          | Squash, else merge commit, else rebase                    | What the project's merge request settings say                                             | Squash, else merge commit, else rebase                                                                       |
+| Redoing conflicts (`--pr-conflicts`)  | Yes                                                       | Yes                                                                                       | Yes                                                                                                          |
+| Rebase box                            | Starts the generated workflow                             | Needs a [pipeline you start or a webhook](#gitlab-rebase-box)                             | Starts the [workflow above](#forgejo-workflow)                                                               |
+| Whose rebase box or dashboard counts  | The pull request's author; owners, members, collaborators | The merge request's author; members with the Developer role or higher                     | The pull request's author; the repository's owner and collaborators                                          |
+| Release notes comment                 | From GitHub releases                                      | From GitHub releases, with a GitHub token                                                 | From GitHub releases, with a GitHub token                                                                    |
+| Dependency dashboard                  | An issue                                                  | An issue                                                                                  | An issue                                                                                                     |
+| Labels, reviewers, assignees          | No                                                        | No                                                                                        | No                                                                                                           |
+| Generated CI configuration            | `mise generate github-action --upgrade-pr`                | Copy the [job above](#gitlab-ci)                                                          | Copy the [workflow above](#forgejo-workflow)                                                                 |
 
 ## Split updates into groups {#split-updates-into-groups}
 
@@ -627,7 +750,8 @@ Run `mise upgrade --pr` only in trusted projects and in a dedicated checkout:
 - mise strips GitHub token environment variables from package managers and from
   verification tasks when updating project dependencies or running groups
   (tool-only single-PR runs with `--pr-verify` keep the environment's tokens).
-  For a repository on GitLab, it strips the GitLab ones too. `CI_JOB_TOKEN` stays,
+  For a repository on GitLab, Forgejo or Gitea, it strips those of that service
+  too. GitLab's `CI_JOB_TOKEN` stays,
   as package registries in the same GitLab server need it; it cannot push unless
   the project allows that.
 - When updating project dependencies, mise disables Git hooks while publishing.
@@ -642,9 +766,10 @@ Run `mise upgrade --pr` only in trusted projects and in a dedicated checkout:
 ## What it does not do
 
 - It opens pull requests on GitHub (`github.com` or GitHub Enterprise Server)
-  and merge requests on GitLab (`gitlab.com` or self-managed) only. Forgejo,
-  Gitea and Bitbucket are not supported.
+  and on Forgejo or Gitea (`codeberg.org` or self-hosted), and merge requests on
+  GitLab (`gitlab.com` or self-managed). Bitbucket and others are not supported.
 - It sets no labels, reviewers or assignees, and does not sign its commits.
+- `mise generate github-action --upgrade-pr` writes a workflow for GitHub only.
 - On GitLab, it does not start a pipeline when a rebase box is ticked by itself;
   [set that up](#gitlab-rebase-box). It cannot open merge requests with
   `CI_JOB_TOKEN`.
