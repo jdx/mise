@@ -118,6 +118,7 @@ echo "$*" >>bundle.calls
 for arg; do case $arg in --lockfile=*) lock=${arg#*=} ;; esac; done
 [ -z "$MISE_GEMFILE" ] || printf '1\tdemo\trelaxed\n' >"$(dirname "$BUNDLE_GEMFILE")/calls"
 case "$*" in
+  *" missing"*) exit 1 ;;
   *"--update demo"*) [ ! -e bundle-fails ] || exit 1 ;;
 esac
 case "$*" in
@@ -247,6 +248,8 @@ assert_contains "$upgrade bundler 2>&1" "leaving demo as locked"
 touch bundle-fails
 assert_fail_contains "$upgrade bundler --package demo" "updating "
 rm bundle-fails
+assert_fail_contains "$upgrade bundler --package missing" "updating "
+assert_fail_contains "$upgrade bundler --package demo --package missing" "updating "
 assert_contains "cat Gemfile.lock" "demo (1.0.0.1)"
 : >Gemfile
 

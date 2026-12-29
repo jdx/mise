@@ -1519,8 +1519,10 @@ pub(in crate::cli) async fn run_all(
             verified = Some(lock);
         }
     }
-    if !after_bump.is_empty() {
-        run_updates(&after_bump, &[], pr).await?;
+    for lock in after_bump {
+        if let Some(lock) = lock.without_gone_gems()? {
+            run_updates(&[lock], &[], pr).await?;
+        }
     }
     Ok(verified)
 }

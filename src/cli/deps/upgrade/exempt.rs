@@ -361,6 +361,24 @@ impl ProjectLock {
         Ok(young.map(|p| (p.name, p.version, p.registry)).collect())
     }
 
+    /// This update, without the gems it names that Gemfile.lock has no longer since a
+    /// bump ran. None when it was only for those.
+    pub(super) fn without_gone_gems(mut self) -> Result<Option<Self>> {
+        let locked = std::fs::read_to_string(&self.lockfile)?;
+        let locked = all_packages(&self.lockfile, &locked)?;
+        let is_gone = |gem: &&str| !locked.iter().any(|(name, _)| name == gem);
+        let gone = named_gems(&self.command).filter(is_gone);
+        let gone: BTreeSet<_> = gone.map(String::from).collect();
+        if gone.is_empty() {
+            return Ok(Some(self));
+        }
+        if named_gems(&self.command).count() == gone.len() {
+            return Ok(None);
+        }
+        self.command = without_gems(&self.command, &gone);
+        Ok(Some(self))
+    }
+
     /// Runs `cmd`, a Bundler update, for the lockfile at `copy`, and takes the gems
     /// with a fix.
     pub(super) async fn update_gems(
@@ -401,7 +419,6 @@ impl ProjectLock {
             return Err(err);
         };
         let locked = all_packages(copy, &before)?;
-        let asked = named_gems(cmd).count();
         let cmd = &naming_gems(cmd, locked.into_iter().map(|(name, _)| name).collect());
         let public = public_packages(copy, &before)?;
         let named: BTreeSet<_> = named_gems(cmd).collect();
@@ -425,8 +442,7 @@ impl ProjectLock {
             .filter_map(std::future::ready)
             .collect()
             .await;
-        // One it was asked for can be gone from the lockfile.
-        if young.is_empty() && named_gems(cmd).count() >= asked {
+        if young.is_empty() {
             return Err(err);
         }
         crate::file::write(copy, &before)?;
@@ -759,15 +775,12 @@ async fn gem_dates(name: &str) -> Result<BTreeMap<String, Timestamp>> {
     Ok(dates)
 }
 
-/// `cmd`, a Bundler update, with those of the `locked` gems it is for by name. Bundler
-/// fails with one that it has no longer.
+/// `cmd`, a Bundler update, with the names of all `locked` gems when it has none.
 fn naming_gems(cmd: &DepsCommand, locked: BTreeSet<String>) -> DepsCommand {
-    let named: BTreeSet<_> = named_gems(cmd).map(String::from).collect();
-    if !named.is_empty() {
-        return without_gems(cmd, &named.difference(&locked).cloned().collect());
-    }
     let mut cmd = cmd.clone();
-    if let Some(at) = cmd.args.iter().position(|arg| arg == "--update") {
+    if named_gems(&cmd).next().is_none()
+        && let Some(at) = cmd.args.iter().position(|arg| arg == "--update")
+    {
         cmd.args.splice(at + 1..at + 1, locked);
     }
     cmd
@@ -1665,10 +1678,8 @@ mod tests {
             let locked = locked.iter().map(|name| name.to_string()).collect();
             naming_gems(cmd, locked).args.join(" ")
         };
-        assert_eq!(
-            naming(&cmd, &["b", "c"]),
-            "lock --cooldown=7 --update b --conservative"
-        );
+        // Bundler says that it does not know a.
+        assert_eq!(naming(&cmd, &["b", "c"]), cmd.args.join(" "));
         let mut all = cmd.clone();
         all.args = ["lock", "--cooldown=7", "--update"]
             .map(str::to_string)
@@ -1679,6 +1690,26 @@ mod tests {
             without(&["a", "b"]),
             "lock --cooldown=7 --conservative | bundle lock (release cutoff x)"
         );
+    }
+
+    #[test]
+    fn a_refresh_after_a_bump_leaves_out_the_gems_that_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gems = lock(dir.path(), &[]);
+        gems.provider = "bundler";
+        gems.lockfile = dir.path().join("Gemfile.lock");
+        let text = "GEM\n  remote: https://rubygems.org/\n  specs:\n    a (1.0)\n    b (1.0)\n";
+        std::fs::write(&gems.lockfile, text).unwrap();
+        let left = |names: &[&str]| {
+            let mut gems = gems.clone();
+            let args = ["lock", "--update"].iter().chain(names);
+            gems.command.args = args.map(|arg| arg.to_string()).collect();
+            let left = gems.without_gone_gems().unwrap();
+            left.map(|gems| gems.command.args.join(" "))
+        };
+        assert_eq!(left(&["a", "c"]).as_deref(), Some("lock --update a"));
+        assert_eq!(left(&["c"]), None);
+        assert_eq!(left(&[]).as_deref(), Some("lock --update"));
     }
 
     #[test]
