@@ -36,11 +36,14 @@ impl Config {
             .iter()
             .filter_map(|map| map.config_root.as_deref())
             .collect_vec();
-        let mut main_config_files = config.config_files.clone();
-        main_config_files
-            .retain(|path, _| !bootstrap_roots.iter().any(|root| path.starts_with(root)));
+        let main_files_of = |files: &ConfigMap| -> ConfigMap {
+            let mut files = files.clone();
+            files.retain(|path, _| !bootstrap_roots.iter().any(|root| path.starts_with(root)));
+            files
+        };
+        let main_config_files = main_files_of(&config.config_files);
         let vars = bootstrap_dry_run_vars(
-            Some(&self.config_files),
+            Some(&main_files_of(&self.config_files)),
             self.vars_results_cached(),
             &main_config_files,
             DryRunVars::default(),
@@ -61,6 +64,10 @@ impl Config {
         }
         for map in &mut config_mut.bootstrap_config_maps {
             let original_config_files = map.config_files.clone();
+            // a file of a root that `self` does not hold is one the simulation knows nothing about
+            map.config_files.retain(|path, _| {
+                config_mut.config_files.contains_key(path) || !self.config_files.contains_key(path)
+            });
             for (path, simulated) in &config_mut.config_files {
                 let belongs_to_map = match &map.config_root {
                     Some(root) => path.starts_with(root),
@@ -319,18 +326,24 @@ fn bootstrap_dry_run_vars(
     existing_results: Option<&EnvResults>,
     config_files: &ConfigMap,
     mut vars: DryRunVars,
-    mut preceding_layer_changed: bool,
+    preceding_layer_changed: bool,
 ) -> Result<DryRunVars> {
+    // A computed value holds while its file and every layer below it are the ones it was
+    // computed with, so compare them in order: that notices a removed layer as well.
+    let mut originals = original_config_files
+        .into_iter()
+        .flat_map(|files| files.iter().rev());
+    let mut unchanged = !preceding_layer_changed;
     for (source, config_file) in config_files.iter().rev() {
-        let unchanged = original_config_files
-            .and_then(|files| files.get(source))
-            .is_some_and(|original| Arc::ptr_eq(original, config_file));
+        unchanged &= originals
+            .next()
+            .is_some_and(|(path, original)| path == source && Arc::ptr_eq(original, config_file));
         for directive in config_file.vars_entries()? {
             if directive.options().tools {
                 continue;
             }
             let existing = |key: &str| {
-                (unchanged && !preceding_layer_changed)
+                unchanged
                     .then(|| existing_results?.vars.get(key))
                     .flatten()
                     .filter(|(_, existing_source)| existing_source == source)
@@ -385,7 +398,6 @@ fn bootstrap_dry_run_vars(
                 | EnvDirective::Module(..) => {}
             }
         }
-        preceding_layer_changed |= !unchanged;
     }
     Ok(vars)
 }
@@ -450,37 +462,43 @@ mod tests {
     use super::*;
     use crate::config::config_file::mise_toml::MiseToml;
 
+    fn layer(dir: &Path, name: &str, body: &str) -> (PathBuf, Arc<dyn ConfigFile>) {
+        let path = dir.join(name);
+        let file = MiseToml::from_str(body, &path).unwrap();
+        (path, Arc::new(file))
+    }
+
+    fn fold(
+        before: &ConfigMap,
+        vars: IndexMap<String, (String, PathBuf)>,
+        after: &ConfigMap,
+    ) -> DryRunVars {
+        let results = EnvResults {
+            vars,
+            ..Default::default()
+        };
+        bootstrap_dry_run_vars(
+            Some(before),
+            Some(&results),
+            after,
+            DryRunVars::default(),
+            false,
+        )
+        .unwrap()
+    }
+
+    /// Reads `seed` from a layer below it, and needs `exec()`.
+    const X: &str = "[vars]\nx = \"{{ exec(command='exit 1') }}{{ vars.seed }}\"\n";
+
     /// A var that another file set to the same value in between is not the one
     /// that loading the config computed.
     #[test]
     fn test_dry_run_vars_keep_their_source() {
         let dir = tempfile::tempdir().unwrap();
-        let layer = |name: &str, body: &str| -> (PathBuf, Arc<dyn ConfigFile>) {
-            let path = dir.path().join(name);
-            let file = MiseToml::from_str(body, &path).unwrap();
-            (path, Arc::new(file))
-        };
+        let layer = |name, body| layer(dir.path(), name, body);
         let low = layer("low.toml", "[vars]\nseed = \"old\"\n");
-        let mid = layer(
-            "mid.toml",
-            "[vars]\nx = \"{{ exec(command='exit 1') }}{{ vars.seed }}\"\n",
-        );
+        let mid = layer("mid.toml", X);
         let high = layer("high.toml", "[vars]\n");
-        let fold = |before: &ConfigMap, vars, after: &ConfigMap| {
-            let results = EnvResults {
-                vars,
-                ..Default::default()
-            };
-            bootstrap_dry_run_vars(
-                Some(before),
-                Some(&results),
-                after,
-                DryRunVars::default(),
-                false,
-            )
-            .unwrap()
-        };
-
         let loaded = ConfigMap::from_iter([high.clone(), mid.clone(), low]);
         let computed = IndexMap::from_iter([("x".into(), ("old".into(), mid.0.clone()))]);
         let same = fold(&loaded, computed.clone(), &loaded);
@@ -497,5 +515,56 @@ mod tests {
         let vars = fold(&first, vars.with_sources(), &second);
         assert!(!vars.values.contains_key("x"));
         assert!(vars.unresolved.contains("x"));
+    }
+
+    /// Removing a file changes the vars of the ones above it, not of those below.
+    #[test]
+    fn test_dry_run_vars_after_a_removed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = |name, body| layer(dir.path(), name, body);
+        let low = layer("low.toml", "[vars]\nseed = \"fallback\"\n");
+        let mid = layer("mid.toml", "[vars]\nseed = \"old\"\n");
+        let high = layer("high.toml", X);
+        let computed = IndexMap::from_iter([("x".into(), ("old".into(), high.0.clone()))]);
+
+        let loaded = ConfigMap::from_iter([high.clone(), mid.clone(), low.clone()]);
+        let removed = ConfigMap::from_iter([high.clone(), low.clone()]);
+        let vars = fold(&loaded, computed.clone(), &removed);
+        assert_eq!(vars.values["seed"], "fallback");
+        assert!(vars.unresolved.contains("x"));
+
+        let top = layer("top.toml", "[vars]\n");
+        let loaded = ConfigMap::from_iter([top, high.clone(), mid.clone(), low.clone()]);
+        let removed = ConfigMap::from_iter([high, mid, low]);
+        let vars = fold(&loaded, computed, &removed);
+        assert_eq!(vars.values["x"], "old");
+    }
+
+    /// A config of a bootstrap root that the simulation removes no longer sets
+    /// the vars of that root; one it does not know stays.
+    #[tokio::test]
+    async fn test_dry_run_removes_a_config_from_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let known = layer(&root, "mise.local.toml", "[vars]\nknown = \"1\"\n");
+        let unknown = layer(&root, "mise.toml", "[vars]\nunknown = \"1\"\n");
+        let mut config = Config::get()
+            .await
+            .unwrap()
+            .with_config_files(ConfigMap::from_iter([known.clone()]));
+        Arc::get_mut(&mut config).unwrap().bootstrap_config_maps = vec![BootstrapConfigMap {
+            config_files: ConfigMap::from_iter([known, unknown.clone()]),
+            tera_ctx: BASE_CONTEXT.clone(),
+            config_root: Some(root),
+            vars_results: Default::default(),
+            dry_run_unresolved_vars: Default::default(),
+        }];
+        let config = config
+            .with_bootstrap_dry_run_config_files(ConfigMap::new())
+            .unwrap();
+        let map = &config.bootstrap_config_maps[0];
+        assert_eq!(map.config_files.keys().collect_vec(), [&unknown.0]);
+        let vars = map.vars_results.vars.keys().collect_vec();
+        assert_eq!(vars, ["unknown"]);
     }
 }
