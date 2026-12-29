@@ -531,6 +531,47 @@ mkdocs = "^1.0"
     }
 
     #[test]
+    fn several_locked_releases_can_be_a_breaking_update() {
+        let is_breaking = |old: &[&'static str], new: &[&'static str]| {
+            let manifests = manifests("[project]\nname = 'app'\ndependencies = ['demo <2']\n");
+            let names = ["demo"].into();
+            let plan =
+                manifests.raise(manifests.root(), &names, |_| old.to_vec(), |_| new.to_vec());
+            plan.unwrap().changes[0].breaking
+        };
+        assert!(!is_breaking(&["2.0", "2.5"], &["2.0", "2.6"]));
+        // One went from 1.x to 2.x, next to one that was there already.
+        assert!(is_breaking(&["1.9", "2.5"], &["2.0", "2.6"]));
+        assert!(is_breaking(&["1.9"], &["1.9", "2.6"]));
+        assert!(!is_breaking(&["1.9", "2.5"], &["1.9", "2.6"]));
+        assert!(!is_breaking(&["1.9rc1", "2.5"], &["1.9", "2.6"]));
+        assert!(is_breaking(&[], &["2.6"]));
+    }
+
+    #[test]
+    fn the_requirements_of_one_package_move_together() {
+        let changes = |other: &str| {
+            let manifests = manifests(&format!(
+                "[project]\nname = 'app'\ndependencies = ['numpy <2.1']\n\
+                 [project.optional-dependencies]\nmath = ['numpy {other}']\n"
+            ));
+            let new = vec!["2.0.2", "2.6.0"];
+            let plan = manifests.raise(
+                manifests.root(),
+                &["numpy"].into(),
+                |_| vec!["2.0.1"],
+                |_| new.clone(),
+            );
+            let changes = plan.unwrap().changes.into_iter();
+            changes.map(|change| change.to).join(" ")
+        };
+        assert_eq!(changes("<=2.0.2"), "<2.7 <=2.6.0");
+        assert_eq!(changes(">=1.26"), "<2.7");
+        // This one cannot take 2.6.0, so the lockfile could not have it.
+        assert_eq!(changes(">=1.26,<2.1"), "");
+    }
+
+    #[test]
     fn a_copy_leads_to_the_project() {
         let manifests = manifests(PROJECT);
         let copy = relaxed(&manifests, &["attrs", "django", "httpx"].into()).unwrap();
