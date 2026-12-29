@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+require_cmd python3
+
+# Without a Python in mise, uv's own variables choose the interpreter of a tool
+# installed from a dependency graph, instead of the first python on PATH.
+mise install uv@0.12.10
+python3 "$ROOT/e2e/fixtures/pypi/server.py" "$PWD/index" &
+server_pid=$!
+trap 'kill "$server_pid"' EXIT
+for _ in {1..100}; do
+  [[ -s index/port ]] && break
+  sleep 0.1
+done
+port=$(cat index/port)
+cat >mise.toml <<EOF_CONFIG
+[tools]
+uv = "0.12.10"
+"pypi:mise-lock-cli" = "1.0.0"
+[settings]
+lockfile = true
+minimum_release_age = "0"
+pypi.registry_url = "http://127.0.0.1:$port/pypi/{}/json"
+EOF_CONFIG
+mise trust
+export UV_PYTHON_INSTALL_DIR="$PWD/uv-python"
+tool_python() {
+  readlink "$(mise where pypi:mise-lock-cli)/.mise-uv/.venv/bin/python"
+}
+export -f tool_python
+
+# The default stays the Python on PATH, and nothing is downloaded.
+mise lock
+assert_contains "find .mise/locks -name uv.lock -exec cat {} +" 'mise-lock-dep'
+mise install --locked
+assert_not_contains "tool_python" "$UV_PYTHON_INSTALL_DIR"
+assert_fail "test -e '$UV_PYTHON_INSTALL_DIR'"
+mise uninstall pypi:mise-lock-cli@1.0.0
+
+export UV_PYTHON_PREFERENCE=only-managed
+
+# uv may not download here, so a locked install fails rather than use PATH.
+assert_fail "UV_PYTHON_DOWNLOADS=never mise install --locked" "uv found no Python for the dependency graph"
+assert_fail "test -e '$UV_PYTHON_INSTALL_DIR'"
+
+# Otherwise uv downloads one, and the lockfile stays as it is.
+cp mise.lock before.lock
+mise install --locked
+assert_contains "tool_python" "$UV_PYTHON_INSTALL_DIR/"
+assert_contains "mise x -- lock-cli" "dependency="
+assert "cmp mise.lock before.lock"
+assert_contains "mise install 2>&1" "all tools are installed"
+
+# UV_PYTHON names one directly, and the variables may come from the config.
+unset UV_PYTHON_PREFERENCE
+mise uninstall pypi:mise-lock-cli@1.0.0
+managed=$(find "$UV_PYTHON_INSTALL_DIR" -path '*/bin/python3' | head -n 1)
+cat >>mise.toml <<EOF_CONFIG
+[env]
+UV_PYTHON = "$managed"
+EOF_CONFIG
+mise install --locked
+assert_contains "tool_python" "$UV_PYTHON_INSTALL_DIR/"
+
+# Generating a graph follows the preference too.
+rm -rf mise.lock .mise
+mise lock
+assert_contains "find .mise/locks -name uv.lock -exec cat {} +" 'mise-lock-dep'

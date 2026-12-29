@@ -8,6 +8,18 @@ use std::path::PathBuf;
 const MIN_UV_VERSION: &str = "0.12.10";
 const PROJECT_NAME: &str = "mise-pypi-tool-environment";
 
+/// The variables that tell uv which interpreter to use. Setting one is a choice mise
+/// leaves to uv when it manages no Python itself.
+const UV_PYTHON_SELECTION_VARS: [&str; 4] = [
+    "UV_PYTHON",
+    "UV_PYTHON_PREFERENCE",
+    "UV_MANAGED_PYTHON",
+    "UV_NO_MANAGED_PYTHON",
+];
+
+/// Prints what makes an environment built with an interpreter differ from another's.
+const PYTHON_IDENTITY: &str = "import sys, sysconfig; print((sys.implementation.name, sys.version_info[:2], sysconfig.get_config_var('SOABI'), sysconfig.get_platform()))";
+
 /// How `uv lock` and the `uv sync` replay are told which interpreter to use.
 #[derive(Clone)]
 enum LockPython {
@@ -15,8 +27,9 @@ enum LockPython {
     Installed(OsString),
     /// A selected version that is not installed; uv fetches it when `download` is set.
     Version { request: OsString, download: bool },
-    /// Nothing mise knows about: uv searches on its own and never downloads.
-    Unspecified,
+    /// Nothing mise knows about: uv searches on its own, and only fetches an interpreter
+    /// when `download` is set.
+    Unspecified { download: bool },
 }
 
 impl LockPython {
@@ -31,7 +44,8 @@ impl LockPython {
                     cmd.arg("--no-python-downloads")
                 }
             }
-            Self::Unspecified => cmd.arg("--no-python-downloads"),
+            Self::Unspecified { download: true } => cmd,
+            Self::Unspecified { download: false } => cmd.arg("--no-python-downloads"),
         }
     }
 }
@@ -446,20 +460,98 @@ impl PIPXBackend {
                     Self::python_installation_identity(&selected)
                 ),
             )
+        } else if self.uv_selects_python(&ctx.config, tv).await? {
+            let python = self.uv_selected_python(ctx, tv).await?;
+            let identity = Self::python_identity(&python).await?;
+            (python, identity)
         } else {
             let python = self.spawnable_dependency(&ctx.config, None, "python").await
                 .ok_or_else(|| err!("Python graph installs require an installed interpreter; add python to your config (`mise use python`) and run `mise install`"))?;
-            let identity = if let Some(identity) =
-                self.configured_python_identity(&ctx.config).await
-            {
-                identity
-            } else {
-                CmdLineRunner::new(&python).args(["-I", "-c", "import sys, sysconfig; print((sys.implementation.name, sys.version_info[:2], sysconfig.get_config_var('SOABI'), sysconfig.get_platform()))"]).read().await?.trim().to_owned()
-            };
+            let identity =
+                if let Some(identity) = self.configured_python_identity(&ctx.config).await {
+                    identity
+                } else {
+                    Self::python_identity(&python).await?
+                };
             (python, identity)
         };
         tv.uv_python = Some((python, identity));
         Ok(())
+    }
+
+    async fn python_identity(python: &Path) -> Result<String> {
+        let output = CmdLineRunner::new(python)
+            .args(["-I", "-c", PYTHON_IDENTITY])
+            .read()
+            .await?;
+        Ok(output.trim().to_owned())
+    }
+
+    /// Whether uv, rather than PATH, picks the interpreter of a graph: mise has no Python
+    /// for the tool, and the environment uv runs with says which one uv should use.
+    async fn uv_selects_python(&self, config: &Arc<Config>, tv: &ToolVersion) -> Result<bool> {
+        let config_env = config.env().await?;
+        let install_env = tv.install_env();
+        let set = UV_PYTHON_SELECTION_VARS.iter().any(|key| {
+            let value = match install_env.get(*key) {
+                // `false` in `install_env` unsets the variable for uv.
+                Some(value) => value.clone().into_string(),
+                None => config_env
+                    .get(*key)
+                    .cloned()
+                    .or_else(|| std::env::var(key).ok()),
+            };
+            value.is_some_and(|value| !value.is_empty())
+        });
+        Ok(set && self.configured_python_identity(config).await.is_none())
+    }
+
+    /// The interpreter uv uses for the locked graph of `tv`, which uv may download.
+    ///
+    /// An environment made in a project with the graph's Python range is the one command
+    /// that applies all of uv's settings: `uv python find` ignores `UV_PYTHON` and never
+    /// downloads, and `uv python install` ignores the preference.
+    async fn uv_selected_python(&self, ctx: &InstallContext, tv: &ToolVersion) -> Result<PathBuf> {
+        let lock = tv
+            .uv_lock
+            .as_ref()
+            .ok_or_else(|| err!("missing uv lock"))?
+            .load()?;
+        let uv = self.lock_uv_program(&ctx.config).await?;
+        let temp = tempfile::tempdir()?;
+        crate::file::write(
+            temp.path().join("pyproject.toml"),
+            toml::to_string(&lock.project)?,
+        )?;
+        let venv = temp.path().join(".venv");
+        ctx.pr.set_message("selecting Python with uv".to_owned());
+        let cmd = self
+            .uv_lock_command(&ctx.config, tv, &uv, temp.path())
+            .await?
+            .args(["venv", "--no-config"])
+            .env_remove("UV_NO_PROJECT")
+            .env_remove("UV_VENV_SEED");
+        LockPython::Unspecified {
+            download: !Settings::get().offline(),
+        }
+        .apply(cmd)
+        .arg(&venv)
+        .with_pr(ctx.pr.as_ref())
+        .execute()
+        .wrap_err("uv found no Python for the dependency graph")?;
+        let python = if cfg!(windows) {
+            // The environment holds a launcher here, not a link.
+            CmdLineRunner::new(venv.join("Scripts").join("python.exe"))
+                .args(["-I", "-c", "import sys; print(sys._base_executable)"])
+                .read()
+                .await?
+                .trim()
+                .into()
+        } else {
+            // Not `sys._base_executable`, which is the environment's own python before 3.11.
+            std::fs::read_link(venv.join("bin").join("python"))?
+        };
+        Ok(python)
     }
 
     fn lock_requirement(&self, tv: &ToolVersion) -> Result<String> {
@@ -729,8 +821,8 @@ impl PIPXBackend {
             return Ok((python.clone(), python));
         }
         // Only mise's own Python is handed to `uv lock`, so a Python on PATH or a
-        // `UV_PYTHON` the user set still decides when mise has none. The replay
-        // always uses one, as install does.
+        // `UV_PYTHON` the user set still decides when mise has none. The replay uses the
+        // one install does.
         let configured = match bound {
             Some(path) => Some(path),
             None => match self.dependency_toolset(config).await {
@@ -744,7 +836,7 @@ impl PIPXBackend {
         };
         let installed = |path: Option<PathBuf>| match path {
             Some(path) => LockPython::Installed(path.into()),
-            None => LockPython::Unspecified,
+            None => LockPython::Unspecified { download: false },
         };
         // `replay` may be a Python found on PATH, which is the very thing to avoid here.
         if configured.is_none()
@@ -755,6 +847,12 @@ impl PIPXBackend {
             // requested one for the resolution, as it does for a per-tool selector.
             let python = LockPython::Version {
                 request: request.into(),
+                download: !Settings::get().offline(),
+            };
+            return Ok((python.clone(), python));
+        }
+        if configured.is_none() && self.uv_selects_python(config, tv).await? {
+            let python = LockPython::Unspecified {
                 download: !Settings::get().offline(),
             };
             return Ok((python.clone(), python));

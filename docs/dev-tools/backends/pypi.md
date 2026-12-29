@@ -19,7 +19,7 @@ the same package. See [compatibility with `pipx:`](#compatibility-with-pipx).
 
 Install uv, or pipx. Add Python as well: pipx needs one to run, and installs
 from a [dependency graph](#dependency-locking) need an installed interpreter
-rather than one uv downloads. Without one, mise installs from the version alone
+rather than one uv downloads, unless you [let uv choose](#choosing-python). Without one, mise installs from the version alone
 unless you pass `--locked`, which fails instead. When `uv`, `pipx` or `python` is in your config,
 mise installs it before your Python tools. The [`with`](#with),
 [`expose`](#expose) and [`dependency_prereleases`](/dev-tools/backends/pypi.html#dependency-prereleases)
@@ -180,7 +180,8 @@ the selected interpreter. It resolves against the selected Python when mise has
 it installed, whether or not it is on `PATH`; for a per-tool `python` that is not
 installed yet, uv may download that version for the resolution unless
 [`offline`](/configuration/settings.html#offline) is set. Installs from a graph use the selected mise Python
-and do not download another. A locked install from a lockfile in format 2 or
+and do not download another; without a mise Python, uv's own variables can
+[let uv choose](#choosing-python). A locked install from a lockfile in format 2 or
 later fails if the tool's graph is missing; run `mise lock` to create it.
 
 The graph covers the Python range that every locked requirement supports,
@@ -289,7 +290,14 @@ uv = "0.12.10"
 ```
 
 Graph-locked installs use the Python configured in mise, or the first one on
-`PATH` when mise manages none. For uv version-only installs, mise passes
+`PATH` when mise manages none. To let uv choose instead of `PATH`, set
+`UV_PYTHON`, `UV_PYTHON_PREFERENCE`, `UV_MANAGED_PYTHON` or
+`UV_NO_MANAGED_PYTHON`. With `UV_PYTHON_PREFERENCE=only-managed`, for example,
+uv uses a Python it manages and downloads one if needed, unless
+`UV_PYTHON_DOWNLOADS=never` or [`offline`](/configuration/settings.html#offline) is set. An existing
+install keeps its interpreter until you uninstall and reinstall the tool.
+
+For uv version-only installs, mise passes
 `--python <mise python>` to `uv tool install` when mise manages Python, so the
 tool's environment does not depend on a Python uv downloaded itself; pass your
 own `--python` in [`uvx_args`](/dev-tools/backends/pypi.html#uvx-args) to choose another. pipx uses its own
