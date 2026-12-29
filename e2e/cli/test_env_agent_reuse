@@ -90,7 +90,7 @@ assert_contains "cd project && mise env --json --require-trust | jq -r .PATH" "h
 
 # A virtualenv is active as soon as it exists, and no longer once it is gone.
 venv() {
-  assert "cd project && mise env --json --require-trust 2>/dev/null | jq -r '.VIRTUAL_ENV // \"none\"'" "$1"
+  assert "cd project && ${2:-} mise env --json --require-trust 2>/dev/null | jq -r '.VIRTUAL_ENV // \"none\"'" "$1"
 }
 cat >>project/mise.toml <<'EOT'
 [settings]
@@ -116,6 +116,26 @@ mkdir -p project/declared/bin
 venv "$PWD/project/declared"
 rm -r project/declared
 venv none
+# One of the Python tool's own option counts too, and so does one from the encrypted cache of
+# `mise activate`, which looks for no virtualenv itself.
+cache="MISE_ENV_CACHE=1 __MISE_ENV_CACHE_KEY=dGVzdGtleXRlc3RrZXl0ZXN0a2V5dGVzdGtleXRlc3Q="
+mkdir -p python/bin outside
+assert_succeed "mise link python@3.0.0 '$PWD/python'"
+for config in "env._.python.venv = '$PWD/outside/venv'" \
+  "tools.python = { version = '3.0.0', virtualenv = '$PWD/outside/venv' }"; do
+  # The encrypted cache compares whole seconds.
+  sleep 1.1
+  echo "$config" >project/mise.local.toml
+  for with in "" "$cache"; do
+    venv none "$with"
+    venv none "OTHER=1 $with"
+    mkdir -p outside/venv/bin
+    venv "$PWD/outside/venv" "OTHER=1 $with"
+    venv "$PWD/outside/venv" "OTHER=2 $with"
+    rm -r outside/venv
+    venv none "OTHER=2 $with"
+  done
+done
 rm project/mise.local.toml
 settle
 
@@ -140,7 +160,7 @@ assert_succeed "mise trust -q project/mise.local.toml"
 settle
 expect "values from files" full two
 expect "those files unchanged" reused two
-for with in "" "MISE_ENV_CACHE=1 __MISE_ENV_CACHE_KEY=dGVzdGtleXRlc3RrZXl0ZXN0a2V5dGVzdGtleXRlc3Q="; do
+for with in "" "$cache"; do
   value READ_ENV env-1 "$with"
   # The encrypted cache compares whole seconds.
   sleep 1.1

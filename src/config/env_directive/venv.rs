@@ -80,8 +80,30 @@ pub(crate) fn load_venv(
     }
 }
 
-/// Each virtualenv a `_.python.venv` directive named in this run, and whether it was there.
-static DECLARED_VENVS: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
+/// Virtualenvs, and whether each was there.
+pub(crate) type SeenVenvs = BTreeMap<PathBuf, bool>;
+
+/// The virtualenvs this run looked for.
+static SEEN_VENVS: Mutex<SeenVenvs> = Mutex::new(BTreeMap::new());
+
+/// Records that this run activated the virtualenv at `venv`, or did not because it was missing.
+pub(crate) fn note_venv(venv: &Path, exists: bool) {
+    let mut seen = SEEN_VENVS.lock().unwrap();
+    seen.insert(venv.to_path_buf(), exists);
+}
+
+pub(crate) fn seen_venvs() -> SeenVenvs {
+    SEEN_VENVS.lock().unwrap().clone()
+}
+
+/// Whether a result that depends on `venvs` can be used again. If so, this run depends on them.
+pub(crate) fn reuse_venvs(venvs: &SeenVenvs) -> bool {
+    let current = venvs.iter().all(|(venv, was)| venv.exists() == *was);
+    if current {
+        SEEN_VENVS.lock().unwrap().extend(venvs.clone());
+    }
+    current
+}
 
 /// What decides, beside the files a config names, whether a virtualenv is active: one can be
 /// created or removed without a change to any of them.
@@ -91,19 +113,19 @@ pub(crate) struct VenvState {
     uv_auto: bool,
     /// The uv project it found.
     uv_root: Option<PathBuf>,
-    /// The virtualenvs looked for, and whether each was there.
-    venvs: BTreeMap<PathBuf, bool>,
+    venvs: SeenVenvs,
 }
 
 impl VenvState {
     pub(crate) fn new(config: &Config) -> Self {
-        let mut venvs = DECLARED_VENVS.lock().unwrap().clone();
+        let mut venvs = seen_venvs();
         let uv_auto = Settings::get().python.uv_venv_auto.should_source();
         let uv_root = uv_auto.then(crate::uv::uv_root).flatten();
         if let Some(root) = &uv_root {
             let venv = crate::uv::uv_venv_path(config, root);
             let exists = venv.exists();
-            venvs.insert(venv, exists);
+            // Not noted when the project is not trusted, and then as good as any other.
+            venvs.entry(venv).or_insert(exists);
         }
         Self {
             uv_auto,
@@ -113,8 +135,7 @@ impl VenvState {
     }
 
     pub(crate) fn changed(&self) -> bool {
-        (self.uv_auto && crate::uv::uv_root() != self.uv_root)
-            || self.venvs.iter().any(|(venv, was)| venv.exists() != *was)
+        (self.uv_auto && crate::uv::uv_root() != self.uv_root) || !reuse_venvs(&self.venvs)
     }
 }
 
@@ -375,7 +396,7 @@ impl EnvResults {
         }
         drop(venv_lock);
         let exists = venv.exists();
-        DECLARED_VENVS.lock().unwrap().insert(venv.clone(), exists);
+        note_venv(&venv, exists);
         if exists {
             let Venv {
                 venv_path,

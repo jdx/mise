@@ -1,6 +1,8 @@
 use crate::args::BackendArg;
 use crate::config::config_file::{is_ignored, is_project_dir_trusted, project_dir_trust_hint};
-use crate::config::env_directive::venv::{PythonVenvOptions, Venv, create_python_venv, load_venv};
+use crate::config::env_directive::venv::{
+    PythonVenvOptions, Venv, create_python_venv, load_venv, note_venv,
+};
 use crate::config::settings::SettingsExt;
 use crate::config::{Config, Settings};
 use crate::env_diff::EnvMap;
@@ -30,6 +32,7 @@ pub(crate) async fn uv_venv(config: &Arc<Config>, ts: &Toolset) -> Result<&'stat
                 return Ok(None);
             };
             if !venv_path.exists() {
+                note_venv(&venv_path, false);
                 if uv_auto.should_create() {
                     match create_python_venv(
                         config,
@@ -66,6 +69,7 @@ pub(crate) async fn uv_venv(config: &Arc<Config>, ts: &Toolset) -> Result<&'stat
                 }
             }
 
+            note_venv(&venv_path, true);
             let mut extra_env = HashMap::new();
             // Set UV_PYTHON for legacy behavior
             if uv_auto.is_legacy_true()

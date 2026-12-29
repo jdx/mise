@@ -8,6 +8,7 @@ use eyre::Result;
 
 use crate::backend::backend_type::BackendType;
 use crate::config::config_file::is_project_dir_trusted;
+use crate::config::env_directive::venv::seen_venvs;
 use crate::config::env_directive::{
     EnvResolveOptions, EnvResults, ToolsFilter, add_caller_spellings, extend_env, remove_name,
     remove_unset,
@@ -745,6 +746,7 @@ impl Toolset {
             created_at: now,
             watch_files,
             watch_file_mtimes,
+            venvs: seen_venvs(),
             mise_version: env!("CARGO_PKG_VERSION").to_string(),
             cache_key_debug: cache_key.clone(),
         };

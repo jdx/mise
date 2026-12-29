@@ -24,4 +24,4 @@ echo var-2 >var.txt
 prompt "env-2 var-2"
 # With nothing changed since, the prompt does no work again.
 prompt "env-2 var-2"
-assert "mise hook-env -s bash" ""
+assert_empty "mise hook-env -s bash"
