@@ -119,7 +119,10 @@ impl GlobalConfig {
             .filter_map(|path| path.to_str().map(str::to_string))
             .collect();
         let loaded = files()
-            .filter_map(|(path, cf)| Some((path.as_path(), cf.loaded_text()?)))
+            .flat_map(|(path, cf)| {
+                let own = cf.loaded_text().map(|text| (path.as_path(), text));
+                own.into_iter().chain(cf.included_texts())
+            })
             .collect();
         Self::read(included, &loaded)
     }

@@ -513,6 +513,11 @@ pub trait ConfigFile: Debug + Send + Sync {
         vec![]
     }
 
+    /// [`Self::included_paths`], each with the text it was merged from.
+    fn included_texts(&self) -> Vec<(&Path, &str)> {
+        vec![]
+    }
+
     fn task_config_excludes(&self) -> eyre::Result<Option<Vec<String>>> {
         Ok(self.task_config().excludes.clone())
     }

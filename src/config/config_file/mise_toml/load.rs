@@ -87,10 +87,10 @@ impl MiseToml {
         fragments: Vec<(PathBuf, String)>,
     ) -> eyre::Result<Self> {
         let mut merged = self.clone();
-        for (cache, body) in fragments.iter().rev() {
-            let fragment = Self::parse_remote_fragment(body, &self.path, Some(cache))?;
+        for (cache, body) in fragments.into_iter().rev() {
+            let fragment = Self::parse_remote_fragment(&body, &self.path, Some(&cache))?;
             merged.merge_fragment_below(fragment);
-            merged.included_paths.push(cache.clone());
+            merged.included.push((cache, Arc::new(body)));
         }
         Ok(merged)
     }

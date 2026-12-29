@@ -217,6 +217,7 @@ assert_succeed "$is_static"
 runs . 1.0.0
 lock_ci 3.0.0
 mise env >/dev/null
+assert_succeed "$is_static"
 runs . 3.0.0
 rm "$MISE_CONFIG_DIR/miserc.toml" "$MISE_CONFIG_DIR/config.ci.toml" "$MISE_CONFIG_DIR/mise.ci.lock"
 for version in 1.0.0 2.0.0 3.0.0; do
