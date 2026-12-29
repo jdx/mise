@@ -27,6 +27,31 @@ pub fn close_system_store() -> Result<()> {
     close(Path::new(jdix_store::system::STORE))
 }
 
+/// Fail with `refusal` if a workload marks `store`. Whether it still runs is not provable
+/// here, so only a person can clear a marker that a killed mise left behind.
+pub(in super::super::super) fn check_no_markers(store: &Path, refusal: &str) -> Result<()> {
+    let mut markers = Vec::new();
+    for entry in fs::read_dir(store)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b".mise-running-"))
+        {
+            markers.push(shell_words::quote(&path.to_string_lossy()).into_owned());
+        }
+    }
+    markers.sort();
+    ensure!(
+        markers.is_empty(),
+        "{refusal}: mise was stopped while a Nix build, program or shell ran, and parts of it \
+         may still be running. Close every program that mise started from the Nix store, and \
+         let other mise commands finish. After a restart of the computer nothing of it is left. \
+         Then delete what marks it, and try again:\n  rm {}",
+        markers.join(" ")
+    );
+    Ok(())
+}
+
 fn close(store: &Path) -> Result<()> {
     let directory = match File::options()
         .read(true)
@@ -53,17 +78,7 @@ fn close(store: &Path) -> Result<()> {
         ),
         Err(fs::TryLockError::Error(err)) => return Err(err.into()),
     }
-    for entry in fs::read_dir(store)? {
-        let name = entry?.file_name();
-        // Liveness is not provable here, so only a person can clear a
-        // marker that an interrupted launcher left behind.
-        ensure!(
-            !name.as_encoded_bytes().starts_with(b".mise-running-"),
-            "unfinished Nix workload in /nix/store. If no `mise flake` command or process \
-             it started is still running, remove {} and retry",
-            store.join(&name).display()
-        );
-    }
+    check_no_markers(store, "/nix/store can't be removed")?;
     File::options()
         .write(true)
         .create(true)
@@ -200,7 +215,11 @@ impl Running<'_> {
         self,
         result: &std::result::Result<T, jdix_nix_build::BuildError>,
     ) -> Result<bool> {
-        if result.is_ok() || result.as_ref().is_err_and(super::confirms_stopped) {
+        if result.is_ok()
+            || result
+                .as_ref()
+                .is_err_and(|err| super::confirms_stopped(err) && nothing_left(err))
+        {
             self.finish()?;
             Ok(true)
         } else {
@@ -233,6 +252,30 @@ impl Running<'_> {
         );
         Ok(())
     }
+}
+
+/// A signal can end the process that jdix waits for before the sandbox behind it is gone.
+/// So look for the sandbox itself then. Without that proof the marker stays.
+#[cfg(target_os = "linux")]
+fn nothing_left(err: &jdix_nix_build::BuildError) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    let killed = matches!(
+        err,
+        jdix_nix_build::BuildError::Failed(status) if status.signal().is_some()
+    );
+    if !killed && !mise_util::wind_down::requested() {
+        return true;
+    }
+    super::interrupt::confirm_gone()
+        .inspect_err(|err| warn!("could not confirm that a stopped Nix build is gone: {err}"))
+        .is_ok()
+}
+
+/// macOS can't show whether a process of the build detached itself. mise does not wait for
+/// a build there when a signal ends it, so the marker stays.
+#[cfg(not(target_os = "linux"))]
+fn nothing_left(_: &jdix_nix_build::BuildError) -> bool {
+    true
 }
 
 fn cleanup_confirms_exit(err: &jdix_nix_build::BuildError) -> bool {
@@ -277,7 +320,7 @@ mod tests {
         std::mem::forget(running);
         drop(lease);
         let error = close(&store).unwrap_err().to_string();
-        assert!(error.contains("unfinished Nix workload"), "{error}");
+        assert!(error.contains("may still be running"), "{error}");
         assert!(!store.join(TEARDOWN).exists());
         fs::remove_file(path)?;
         assert!(!closed(&store)?);
@@ -370,7 +413,7 @@ mod tests {
         drop(lease);
         // Ambiguous wait/IO error kept its marker, blocking store cleanup.
         let error = close(&store).unwrap_err().to_string();
-        assert!(error.contains("unfinished Nix workload"), "{error}");
+        assert!(error.contains("may still be running"), "{error}");
         fs::remove_file(marker)?;
         close(&store)?;
         Ok(())
@@ -402,7 +445,7 @@ mod tests {
         assert!(marker.exists());
         drop(lease);
         let error = close(&store).unwrap_err().to_string();
-        assert!(error.contains("unfinished Nix workload"), "{error}");
+        assert!(error.contains("may still be running"), "{error}");
         fs::remove_file(marker)?;
         close(&store)?;
         Ok(())
@@ -464,7 +507,7 @@ mod tests {
         assert!(marker.exists());
         drop(lease);
         let error = close(&store).unwrap_err().to_string();
-        assert!(error.contains("unfinished Nix workload"), "{error}");
+        assert!(error.contains("may still be running"), "{error}");
         fs::remove_file(marker)?;
         close(&store)?;
         Ok(())
@@ -513,7 +556,7 @@ mod tests {
         assert!(marker.exists());
         drop(lease);
         let error = close(&store).unwrap_err().to_string();
-        assert!(error.contains("unfinished Nix workload"), "{error}");
+        assert!(error.contains("may still be running"), "{error}");
         fs::remove_file(marker)?;
         close(&store)?;
         Ok(())

@@ -5,6 +5,7 @@ use crate::backend::nix_backend::{
     install::tests::{signed_at, signed_fixture},
 };
 use std::collections::BTreeMap;
+use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
 struct Fixture {

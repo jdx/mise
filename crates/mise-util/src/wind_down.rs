@@ -1,0 +1,252 @@
+//! Work that has to end in order when a signal ends mise, such as a sandboxed build
+//! whose processes must be gone before what it used can be cleaned up.
+//!
+//! While a [`Guard`] lives, the first Ctrl-C, SIGTERM or SIGHUP only sets
+//! [`requested`]. The one who made the guard then ends its work and drops it, and mise
+//! exits as it always does for that signal. It waits for no longer than [`LIMIT`], and a
+//! second signal ends it at once.
+
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::time::Duration;
+
+/// How long an interrupted mise waits for the guards.
+pub const LIMIT: Duration = Duration::from_secs(10);
+
+static GUARDS: AtomicUsize = AtomicUsize::new(0);
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// mise exits once the guards are gone, and [`leave`] was called for that.
+static ENDING: AtomicBool = AtomicBool::new(false);
+static LEFT: AtomicBool = AtomicBool::new(false);
+/// The SIGTERM or SIGHUP that arrived while a guard lived, or 0.
+static TERMINATION: AtomicI32 = AtomicI32::new(0);
+
+#[must_use]
+pub struct Guard(());
+
+/// Work that must end in order starts now.
+pub fn guard() -> Guard {
+    GUARDS.fetch_add(1, Ordering::SeqCst);
+    termination::watch();
+    Guard(())
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let interrupted = requested();
+        if interrupted {
+            INTERRUPTED.store(true, Ordering::SeqCst);
+        }
+        GUARDS.fetch_sub(1, Ordering::SeqCst);
+        termination::unwatch();
+        // The caller would now report that its work failed. Let `main` drop what would show
+        // that first. If Ctrl-C only stops what a command runs, nothing exits, so go on soon.
+        if interrupted {
+            wait_for(&ENDING, Duration::from_millis(50));
+            if ENDING.load(Ordering::SeqCst) {
+                wait_for(&LEFT, Duration::from_secs(1));
+            }
+        }
+    }
+}
+
+fn wait_for(flag: &AtomicBool, limit: Duration) {
+    let started = std::time::Instant::now();
+    while !flag.load(Ordering::SeqCst) && started.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// mise exits, and the command that was running is dropped. Guarded work may return.
+pub fn leave() {
+    LEFT.store(true, Ordering::SeqCst);
+}
+
+/// Whether some work still has to end in order.
+pub fn active() -> bool {
+    GUARDS.load(Ordering::SeqCst) != 0
+}
+
+/// Whether a signal asked mise to stop.
+pub fn requested() -> bool {
+    crate::cancel::is_cancelled() || termination_signal().is_some()
+}
+
+/// Whether [`requested`] ended guarded work. What that work reports is then no failure.
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
+/// Before mise exits, wait until no guard is left, up to [`LIMIT`]. Returns whether that is so.
+pub async fn finished() -> bool {
+    ENDING.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let mut told = false;
+    while active() {
+        let elapsed = started.elapsed();
+        if elapsed >= LIMIT {
+            return false;
+        }
+        if !told && elapsed >= Duration::from_millis(500) {
+            told = true;
+            info!("stopping a build. Interrupt mise again to exit without waiting for it");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
+}
+
+/// The SIGTERM or SIGHUP that asked mise to stop.
+pub fn termination_signal() -> Option<i32> {
+    Some(TERMINATION.load(Ordering::SeqCst)).filter(|signal| *signal != 0)
+}
+
+/// End mise with the signal that [`termination_signal`] returns, if any, so that its
+/// parent sees the same status as without a [`Guard`].
+pub fn exit_if_terminated() {
+    if let Some(signal) = termination_signal() {
+        // The first process of a container can't end itself with a signal.
+        if std::process::id() == 1 {
+            // SAFETY: ends the process at once, as the signal does elsewhere.
+            unsafe { nix::libc::_exit(128 + signal) };
+        }
+        let _ = signal_hook::low_level::emulate_default_handler(signal);
+    }
+}
+
+mod termination {
+    use super::{Ordering, TERMINATION};
+    use nix::libc;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    const SIGNALS: [i32; 2] = [libc::SIGTERM, libc::SIGHUP];
+
+    /// A guard was made, so that a mise without one never polls.
+    static STARTED: Notify = Notify::const_new();
+
+    /// How many guards there are, and which of [`SIGNALS`] this module handles for them.
+    static WATCHED: Mutex<(usize, [bool; 2])> = Mutex::new((0, [false; 2]));
+
+    /// Only makes calls that are safe in a signal handler.
+    extern "C" fn note(signal: libc::c_int) {
+        if TERMINATION.swap(signal, Ordering::SeqCst) != 0 {
+            // The second one. It is blocked until this returns, and then ends mise.
+            // SAFETY: all calls are async-signal-safe.
+            unsafe {
+                // The signal would do nothing there, see `exit_if_terminated`.
+                if libc::getpid() == 1 {
+                    libc::_exit(128 + signal);
+                }
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+        }
+    }
+
+    fn handler(signal: i32) -> Option<libc::sighandler_t> {
+        // SAFETY: only reads the disposition into a zeroed struct of this frame.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            (libc::sigaction(signal, std::ptr::null(), &mut action) == 0)
+                .then_some(action.sa_sigaction)
+        }
+    }
+
+    /// Replace the default action, which ends mise where it stands. A signal that is
+    /// ignored (`nohup`) or that something else in mise handles is left alone.
+    pub(super) fn watch() {
+        let mut watched = WATCHED.lock().unwrap_or_else(|err| err.into_inner());
+        watched.0 += 1;
+        if watched.0 > 1 {
+            return;
+        }
+        STARTED.notify_one();
+        for (signal, ours) in SIGNALS.into_iter().zip(&mut watched.1) {
+            if handler(signal) != Some(libc::SIG_DFL) {
+                continue;
+            }
+            // SAFETY: `note` is async-signal-safe.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = note as *const () as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                *ours = libc::sigaction(signal, &action, std::ptr::null_mut()) == 0;
+            }
+        }
+    }
+
+    /// Give the signals their default action back with the last guard.
+    pub(super) fn unwatch() {
+        let mut watched = WATCHED.lock().unwrap_or_else(|err| err.into_inner());
+        watched.0 -= 1;
+        if watched.0 > 0 {
+            return;
+        }
+        for (signal, ours) in SIGNALS.into_iter().zip(&mut watched.1) {
+            if std::mem::take(ours)
+                && handler(signal) == Some(note as *const () as libc::sighandler_t)
+            {
+                // SAFETY: no handler of anyone else is replaced.
+                unsafe { libc::signal(signal, libc::SIG_DFL) };
+            }
+        }
+    }
+
+    pub(super) async fn received() {
+        loop {
+            STARTED.notified().await;
+            while super::active() {
+                if super::termination_signal().is_some() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if super::termination_signal().is_some() {
+                return;
+            }
+        }
+    }
+}
+
+/// Resolves when SIGTERM or SIGHUP has arrived while a [`Guard`] lived.
+pub async fn terminated() {
+    termination::received().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::libc;
+
+    fn default_action(signal: i32) -> bool {
+        // SAFETY: only reads the disposition.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut action);
+            action.sa_sigaction == libc::SIG_DFL
+        }
+    }
+
+    // One test, as the state is that of the process.
+    #[test]
+    fn guards_hold_a_termination_until_the_last_one_ends() {
+        if !default_action(libc::SIGTERM) {
+            return;
+        }
+        let first = guard();
+        let second = guard();
+        assert!(active() && !default_action(libc::SIGTERM));
+        drop(first);
+        assert!(active() && !default_action(libc::SIGTERM));
+        assert!(termination_signal().is_none() && !interrupted());
+        // SAFETY: the handler above is installed.
+        unsafe { libc::raise(libc::SIGTERM) };
+        assert_eq!(termination_signal(), Some(libc::SIGTERM));
+        assert!(requested());
+        drop(second);
+        assert!(!active() && interrupted() && default_action(libc::SIGTERM));
+        TERMINATION.store(0, Ordering::SeqCst);
+        INTERRUPTED.store(false, Ordering::SeqCst);
+    }
+}

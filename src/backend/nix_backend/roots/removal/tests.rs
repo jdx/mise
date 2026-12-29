@@ -301,7 +301,7 @@ fn system_store_running_marker_blocks_root_removal() -> Result<()> {
     let err = NixStoreRemoval::check_no_running_workloads_in(&root, Some(&system_store))
         .unwrap_err()
         .to_string();
-    assert!(err.contains("unfinished Nix workload"), "{err}");
+    assert!(err.contains("may still be running"), "{err}");
     assert!(err.contains(&marker.display().to_string()), "{err}");
 
     // Also blocks when root/runtime/store exists and is empty.
@@ -369,7 +369,7 @@ fn owned_system_store_ignores_foreign_and_unreadable_stores() -> Result<()> {
     let err = NixStoreRemoval::check_no_running_workloads_in(&root, system.as_deref())
         .unwrap_err()
         .to_string();
-    assert!(err.contains("unfinished Nix workload"), "{err}");
+    assert!(err.contains("may still be running"), "{err}");
     assert!(err.contains(&running.display().to_string()), "{err}");
 
     // Standard 0700 permissions also succeed once the running marker is removed.

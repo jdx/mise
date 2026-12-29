@@ -160,6 +160,8 @@ fn main() -> ExitCode {
         Err(err) => match exit::requested_exit_code(&err) {
             Some(code) => {
                 exit::kill_all();
+                #[cfg(unix)]
+                mise_util::wind_down::leave();
                 (code, true)
             }
             None => {
@@ -179,6 +181,8 @@ fn main() -> ExitCode {
     } else {
         drop(runtime);
     }
+    #[cfg(unix)]
+    mise_util::wind_down::exit_if_terminated();
     if code == 0 {
         ExitCode::SUCCESS
     } else {

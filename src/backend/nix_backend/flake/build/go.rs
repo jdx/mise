@@ -2,10 +2,10 @@
 //! `GOPROXY` or fixed-output URL cannot add a destination. An HTTP proxy of the user
 //! only carries the connections, as for other downloads.
 //! A package of mise's own nixpkgs needs no approval ([Approvals::public]).
+use super::super::super::install;
 use super::super::fetches;
 use super::{Settings, SettingsExt};
 use eyre::{Result, ensure, eyre};
-use futures_util::TryStreamExt;
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use jdix_nix_build::{
     BuildError, GoProxyRequest, GoRefusal, GoSettings, LocalBuildReceipt, LocalFlake, LocalPackage,
@@ -20,7 +20,6 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio_util::io::{StreamReader, SyncIoBridge};
 
 /// Explicit --public-go-module approvals on one command line.
 const MAX_MODULES: usize = 128;
@@ -534,8 +533,7 @@ impl Http {
                 response.status()
             )));
         }
-        let stream = response.bytes_stream().map_err(io::Error::other);
-        Ok(SyncIoBridge::new(StreamReader::new(stream)))
+        Ok(install::body(response))
     }
 
     fn send(&self, url: reqwest::Url) -> io::Result<reqwest::Response> {
@@ -564,8 +562,7 @@ impl Http {
         })
         .map_err(io::Error::other)?;
         let host = url.host_str().unwrap_or_default().to_owned();
-        tokio::runtime::Handle::current()
-            .block_on(client.get(url).header("Accept-Encoding", "identity").send())
+        install::wait(client.get(url).header("Accept-Encoding", "identity").send())?
             .map_err(|error| unreachable_host(&host, route.as_ref(), error))
     }
 }

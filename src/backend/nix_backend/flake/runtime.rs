@@ -10,11 +10,14 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+pub(super) mod interrupt;
 mod lease;
 
 pub(super) use lease::Lease;
 #[cfg(target_os = "linux")]
 pub(super) use lease::Running;
+pub(in super::super) use lease::check_no_markers;
 pub use lease::{close_system_store, reopen_system_store, system_store_closed};
 
 pub(super) use super::super::install::transport;
@@ -62,7 +65,10 @@ pub(super) fn download(url: &str) -> io::Result<Box<dyn Read>> {
             "downloading {url} for a local Nix build is disabled in offline mode"
         )));
     }
-    super::fetches::guarded_get(parsed)
+    super::super::install::check_wanted()?;
+    Ok(Box::new(super::super::install::Wanted(
+        super::fetches::guarded_get(parsed)?,
+    )))
 }
 
 /// Planning options for the local builds of a project: `fetched` is what its
