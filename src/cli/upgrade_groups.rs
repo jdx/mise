@@ -2894,7 +2894,7 @@ fn canonical(path: &Path) -> PathBuf {
 mod tests {
     #[tokio::test]
     async fn releases_that_run_code_are_not_looked_at_early() {
-        for provider in ["uv"] {
+        for provider in ["uv", "poetry", "pip"] {
             let req = Request {
                 provider: provider.into(),
                 selection: Selection::All,

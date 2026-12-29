@@ -164,3 +164,41 @@ cp ../flake.nix flake.nix
 
 assert_fail "test -e hook-ran"
 assert_empty "git status --porcelain --ignored --untracked-files=all"
+
+# A lock that pins an input of a dependency separately: every command that uses
+# the shell warns, also when it reuses what `mise install` prepared, unless the
+# prompt did in this terminal. Where warnings are hidden, nothing uses the shell.
+python3 "$TEST_ROOT/fixtures/nix_separate_pin.py" ../pinned
+cp ../pinned flake.lock
+perl -0pi -e 's|inputs.nixpkgs|inputs.dep.url = "github:example/dep";\n  inputs.nixpkgs|; s|\{ self, nixpkgs \}|{ self, nixpkgs, dep }|; s|builtins.readFile ./label|dep.label|' flake.nix
+warns() {
+  assert "{ $1; } 2>../err" "$2"
+  assert "grep -c \"'dep/overlay/lib'.*has it follow 'dep/lib'\" ../err" "1"
+}
+warns "mise x -- printenv FLAKE_ONLY" "overlay-old"
+assert_succeed "mise install --dry-run-code"
+warns "mise x -- printenv FLAKE_ONLY" "overlay-old"
+warns "MISE_AUTO_INSTALL=0 mise x -- printenv FLAKE_ONLY" "overlay-old"
+warns "mise env --json | jq -r .FLAKE_ONLY" "overlay-old"
+warns "mise x --flake -- printenv FLAKE_ONLY" "overlay-old"
+warns "mise nix dev -- printenv FLAKE_ONLY" "overlay-old"
+warns "mise hook-env -s bash | grep -o overlay-old" "overlay-old"
+cat >../steps.sh <<'SH'
+set -eu
+says() { is "$(grep -c "has it follow" ../err)" "$1"; }
+is() { [ "$1" = "$2" ] || { echo "expected '$2', got '$1'"; cat ../err; exit 1; }; }
+prompt() { eval "$(mise hook-env -s bash 2>../err)"; }
+prompt; says 1
+is "$(mise x -- printenv FLAKE_ONLY 2>../err)" overlay-old; says 0
+is "$(mise env --json 2>../err | jq -r .FLAKE_ONLY)" overlay-old; says 0
+# An evaluation always says it. The shell is the same, so the prompt does not.
+mise install 2>../err; says 1
+prompt; says 0
+is "$(mise x --flake -- printenv FLAKE_ONLY 2>../err)" overlay-old; says 1
+SH
+assert_succeed "bash ../steps.sh"
+assert_not_contains "mise hook-env -q -s bash" "FLAKE_ONLY"
+assert_fail_contains "mise -q x -- true" "does not match its lock declaration"
+assert_fail_contains "mise -q x --flake -- true" "does not match its lock declaration"
+assert_fail_contains "mise -q install" "does not match its lock declaration"
+assert "MISE_AUTO_INSTALL=0 mise -q x -- sh -c 'echo \${FLAKE_ONLY-none}'" "none"

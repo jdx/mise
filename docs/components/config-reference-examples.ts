@@ -986,6 +986,12 @@ command = "cargo"
 args = ["--locked"]
 env = { CARGO_TERM_COLOR = "always" }
 `,
+  "wrappers.<command>.daemons": toml`
+# \`mycli chat\` starts ollama first; other calls do not
+[wrappers.mycli]
+command = "mycli"
+daemons = { ollama = "{{ argv[0] == 'chat' }}" }
+`,
   completions: toml`
 # Upgrade all readers before sharing file or files entries.
 # Remove those entries before rolling back to a run-only client.

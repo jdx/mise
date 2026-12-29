@@ -630,6 +630,16 @@ impl Bootstrap {
         )
     }
 
+    /// Whether this is the query completion starts, which nobody typed.
+    pub(super) fn is_completion_query(&self) -> bool {
+        matches!(
+            &self.command,
+            Some(Commands::Packages(BootstrapPackages {
+                command: BootstrapPackagesCommands::Status(status),
+            })) if status.complete
+        )
+    }
+
     pub(super) fn is_dry_run(&self) -> bool {
         self.dry_run
     }

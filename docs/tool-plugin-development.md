@@ -247,6 +247,12 @@ the same SHA-256 of the current platform's asset. If `PreInstall` returns no
 checksum, mise cannot tell that the channel changed. `mise upgrade --bump` keeps
 the channel name.
 
+With a [lockfile](/dev-tools/mise-lock.html), `mise install` downloads the URL and
+checks the checksum that `mise.lock` records, even when `PreInstall` returns a
+newer asset. `mise lock --bump` and `mise upgrade` move the entry to the current
+asset. Return a URL that keeps serving the same file, such as one with a build id
+in it, so that a locked install still works after the channel moves.
+
 ### PreInstall {#preinstall-hook}
 
 | `ctx` field | Value                                                 |

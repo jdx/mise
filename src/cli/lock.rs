@@ -1040,6 +1040,8 @@ struct LockRun<'a> {
     /// Each version argument as a tool's short name and every spelling its
     /// request can carry: as typed, and with its alias expanded.
     argument_versions: BTreeSet<(String, String)>,
+    /// What an update after an install left out of a generated lockfile
+    not_known: lockfile::generate::NotKnown,
 }
 
 /// A lockfile target whose tools have been resolved but not yet written.
@@ -1154,7 +1156,9 @@ impl SkipWarnings {
             }
             // Fatal errors are reported by failing the command.
             LockResolutionStatus::Required => {}
-            LockResolutionStatus::Optional | LockResolutionStatus::Unreachable => {
+            LockResolutionStatus::Optional
+            | LockResolutionStatus::Unreachable
+            | LockResolutionStatus::NotKnown => {
                 self.failures
                     .entry((short.to_string(), version.to_string()))
                     .and_modify(|(count, _)| *count += 1)
@@ -1542,6 +1546,7 @@ impl Lock {
             inputs,
             config_bumps,
             argument_versions,
+            not_known: Default::default(),
         };
         let mut outcome = LockOutcome::default();
 
@@ -2255,6 +2260,8 @@ impl Lock {
                 .then_some(lockfile::CURRENT_LOCKFILE_VERSION),
             config: Some(run.setup.config),
             after_install: run.setup.installed.is_some(),
+            not_known: Some(&run.not_known),
+            refresh_rolling: self.bump,
         };
         *lockfile = lockfile::generate::generate(
             lockfile,
@@ -2418,6 +2425,16 @@ impl Lock {
                 &replaced,
             ));
         }
+        // The new version is installed. That mise can't tell whether another platform has it,
+        // which is a warning, must not fail the install.
+        let not_known = std::mem::take(&mut *run.not_known.lock().unwrap());
+        platform_regressions.retain(|lost| {
+            !not_known.contains(&(
+                lost.short.clone(),
+                lost.version.clone(),
+                lost.platform.clone(),
+            ))
+        });
         if !platform_regressions.is_empty() {
             outcome.platform_regressions.extend(platform_regressions);
             return Ok(());
@@ -4792,6 +4809,9 @@ impl Lock {
             if let Some(options) = &options {
                 lockfile::generate::use_locked_nixpkgs(lockfile, &ba, &mut tv, options);
             }
+            // Say why a platform is left out also if the lockfile records that already.
+            // An install in merge mode doesn't get here: `auto_lock_new_versions` skips those.
+            tv.lock_unsupported_platforms.clear();
             jset.spawn(async move {
                 let _permit = semaphore.acquire().await;
                 let request = tv.request.clone();

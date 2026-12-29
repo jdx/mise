@@ -136,6 +136,9 @@ download, with a warning:
 mise WARN  github:BurntSushi/ripgrep@14.1.1: the installed files differ from mise.lock (tree v1-sha256:b886… for linux-x64, found v1-sha256:3f1a…); reinstalling
 ```
 
+If that reinstall fails, the version is left uninstalled: files that differ from
+`mise.lock` are not put back.
+
 At the end, `mise install` says how many installed tools match and names each
 one it could not check. `mise install --verify` checks once without the setting,
 and `mise lock --verify` records the digests once without it.
@@ -196,8 +199,7 @@ tool options, when two lockfiles are merged.
 A tool already installed whose files match a marked digest is kept, but
 reported as not verified: only mise-versions vouches for that digest. One
 whose files differ from a marked digest is kept too, with a warning: the list
-may be what is wrong, and a reinstall removes the old files before it fetches
-the new ones. `mise install --force` (without `--locked`) reinstalls it from
+may be what is wrong. `mise install --force` (without `--locked`) reinstalls it from
 its checked artifacts and removes the mark.
 
 The digest covers the files as the install unpacked them. The files mise writes
@@ -274,9 +276,9 @@ install, wherever it is, is kept: when the installed files differ from
 `mise install`, and `mise install --dry-run`, fail and name them. Move them
 out, or run `mise install --force go` to replace the install. A go that an
 earlier mise installed has no such list, so a mismatch in it always needs
-`--force`. A reinstall removes the old go before the new one is fetched,
-so a failed download leaves no go until a later install succeeds, and a
-`go install` writing into the install at that moment loses what it wrote.
+`--force`. There is no go to run while the new one is fetched, and a
+`go install` writing into the install at that moment loses what it wrote. If
+that `--force` fails, mise puts the old go back.
 
 ```toml
 [settings]

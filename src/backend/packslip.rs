@@ -2385,6 +2385,133 @@ impl PackslipBackend {
         Ok(true)
     }
 
+    /// The release `latest` takes: the recommended one, or else the newest, that
+    /// policy admits. `before` is the cutoff to apply, and `None` applies none.
+    async fn latest_admitted(
+        &self,
+        config: &Arc<Config>,
+        selection_opts: &ToolVersionOptions,
+        before: Option<jiff::Timestamp>,
+        refresh: bool,
+    ) -> Result<Option<String>> {
+        if Settings::get().offline() {
+            // Policy lives on the network — the vendor's list, every stamper's,
+            // and the manifest itself — so offline there is nothing to consult
+            // and nothing to recommend. Take the newest the cache knows of;
+            // installing it will recheck policy, or fail for want of a network.
+            let versions = self
+                .list_remote_versions_with_info_with_selection_options(
+                    config,
+                    selection_opts,
+                    refresh,
+                )
+                .await?;
+            let candidates = latest_candidates(
+                versions,
+                None,
+                self.include_prereleases(selection_opts),
+                self.version_order(selection_opts)?,
+            );
+            return Ok(candidates.into_iter().next());
+        }
+        // Read policy directly: the vendor's listing may come from the cache,
+        // but new yanks, changed stampers, or a missing previously accepted
+        // signed list must not be hidden by it.
+        let project = self.project()?;
+        // Policy reads the options as written; the listing methods take
+        // them as stored.
+        let literal_opts = selection_opts.literal();
+        let opts = PackslipOptions::new(&literal_opts);
+        let pin = pin(&project, &opts)?;
+        let recommendation = self.recommendation(&project, &opts, &pin).await?;
+        let VendorReleases {
+            versions,
+            withdrawn,
+        } = self.vendor_releases(&literal_opts, refresh).await?;
+        // What the registry does not let this backend serve (above its
+        // `max_version`) is not a candidate, nor a recommendation worth
+        // warning about.
+        let versions = self.retain_registry_served_versions(versions);
+        let recommendation = recommendation.filter(|v| self.registry_serves_version(v));
+        let stamps = crate::packslip_stamps::fetch(&project, &literal_opts).await?;
+        let skip_reason = recommendation
+            .as_deref()
+            .map(|preferred| recommendation_skip_reason(preferred, &versions, &withdrawn));
+        let candidates = latest_candidates(
+            versions,
+            recommendation.as_deref(),
+            self.include_prereleases(selection_opts),
+            self.version_order(selection_opts)?,
+        );
+        if let Some(preferred) = &recommendation
+            && let Some(reason) = skip_reason
+            && !candidates.iter().any(|v| v == preferred)
+        {
+            // Once per run: installing resolves `latest` more than once.
+            warn_once!("packslip:{project}: skipping recommended {preferred}: {reason}");
+        }
+        let stamps = stamps.as_ref();
+        first_eligible(candidates, |version| {
+            self.admits(&project, version, &opts, &pin, before, stamps)
+        })
+        .await
+    }
+
+    /// The listed versions matching `query`, oldest first, without the ones
+    /// the listing dates after `before`. None of them has been verified.
+    async fn matches_in_listing(
+        &self,
+        config: &Arc<Config>,
+        query: &str,
+        selection_opts: &ToolVersionOptions,
+        before: Option<jiff::Timestamp>,
+        refresh: bool,
+    ) -> Result<Vec<String>> {
+        let versions = self
+            .list_remote_versions_with_info_with_selection_options(config, selection_opts, refresh)
+            .await?;
+        // The listing's dates drop what is plainly too new without verifying
+        // it; `admitted_matches` checks the logged time of what is left.
+        let versions = match before {
+            Some(before) => VersionInfo::filter_by_date(versions, before),
+            None => versions,
+        };
+        let versions = versions.into_iter().map(|v| v.version).collect();
+        let filter = !self.include_prereleases(selection_opts);
+        let versions = self.fuzzy_match_filter(versions, query, filter);
+        Ok(self.version_order(selection_opts)?.order(versions))
+    }
+
+    /// `versions`, the oldest-first matches for `query`, ending at the newest
+    /// one policy admits. `before` is the cutoff to apply, and `None` applies
+    /// none.
+    async fn admitted_matches(
+        &self,
+        query: &str,
+        mut versions: Vec<String>,
+        selection_opts: &ToolVersionOptions,
+        before: Option<jiff::Timestamp>,
+    ) -> Result<Vec<String>> {
+        // No match and an exact version need no pin built or stamps fetched
+        // to be left alone. Offline, policy cannot be read, as for `latest`.
+        if ends_at_exact(&mut versions, query) {
+            return Ok(versions);
+        }
+        if versions.is_empty() || Settings::get().offline() {
+            return Ok(versions);
+        }
+        let project = self.project()?;
+        let literal_opts = selection_opts.literal();
+        let opts = PackslipOptions::new(&literal_opts);
+        let pin = pin(&project, &opts)?;
+        let stamps = crate::packslip_stamps::fetch(&project, &literal_opts).await?;
+        let stamps = stamps.as_ref();
+        eligible_matches(&project, query, versions, |version| {
+            self.admits(&project, version, &opts, &pin, before, stamps)
+        })
+        .await
+    }
+
     async fn policy_versions(
         &self,
         raw_opts: &ToolVersionOptions,
@@ -3181,67 +3308,32 @@ impl Backend for PackslipBackend {
                 )
                 .await;
         }
-        if Settings::get().offline() {
-            // Policy lives on the network — the vendor's list, every stamper's,
-            // and the manifest itself — so offline there is nothing to consult
-            // and nothing to recommend. Take the newest the cache knows of;
-            // installing it will recheck policy, or fail for want of a network.
-            let versions = self
-                .list_remote_versions_with_info_with_selection_options(
-                    config,
-                    selection_opts,
-                    refresh,
-                )
-                .await?;
-            let candidates = latest_candidates(
-                versions,
-                None,
-                self.include_prereleases(selection_opts),
-                self.version_order(selection_opts)?,
-            );
-            return Ok(candidates.into_iter().next());
+        self.latest_admitted(config, selection_opts, before, refresh)
+            .await
+    }
+
+    /// The shared lookup passes on no cutoff, which the methods here read as
+    /// "use the configured one", so a lookup with none at all has its own path.
+    async fn latest_version_unfiltered_with_selection_options(
+        &self,
+        config: &Arc<Config>,
+        query: Option<String>,
+        selection_opts: &ToolVersionOptions,
+    ) -> Result<Option<String>> {
+        let query = query.as_deref().unwrap_or("latest");
+        if query == "latest" {
+            return self
+                .latest_admitted(config, selection_opts, None, false)
+                .await;
         }
-        // Read policy directly: the vendor's listing may come from the cache,
-        // but new yanks, changed stampers, or a missing previously accepted
-        // signed list must not be hidden by it.
-        let project = self.project()?;
-        // Policy reads the options as written; the trait methods above take
-        // them as stored.
-        let literal_opts = selection_opts.literal();
-        let opts = PackslipOptions::new(&literal_opts);
-        let pin = pin(&project, &opts)?;
-        let recommendation = self.recommendation(&project, &opts, &pin).await?;
-        let VendorReleases {
-            versions,
-            withdrawn,
-        } = self.vendor_releases(&literal_opts, refresh).await?;
-        // What the registry does not let this backend serve (above its
-        // `max_version`) is not a candidate, nor a recommendation worth
-        // warning about.
-        let versions = self.retain_registry_served_versions(versions);
-        let recommendation = recommendation.filter(|v| self.registry_serves_version(v));
-        let stamps = crate::packslip_stamps::fetch(&project, &literal_opts).await?;
-        let skip_reason = recommendation
-            .as_deref()
-            .map(|preferred| recommendation_skip_reason(preferred, &versions, &withdrawn));
-        let candidates = latest_candidates(
-            versions,
-            recommendation.as_deref(),
-            self.include_prereleases(selection_opts),
-            self.version_order(selection_opts)?,
-        );
-        if let Some(preferred) = &recommendation
-            && let Some(reason) = skip_reason
-            && !candidates.iter().any(|v| v == preferred)
-        {
-            // Once per run: installing resolves `latest` more than once.
-            warn_once!("packslip:{project}: skipping recommended {preferred}: {reason}");
-        }
-        let stamps = stamps.as_ref();
-        first_eligible(candidates, |version| {
-            self.admits(&project, version, &opts, &pin, before, stamps)
-        })
-        .await
+        let matches = self
+            .matches_in_listing(config, query, selection_opts, None, false)
+            .await?;
+        // An exact version comes last too, so the last match is the answer.
+        Ok(self
+            .admitted_matches(query, matches, selection_opts, None)
+            .await?
+            .pop())
     }
 
     /// The matches for a request such as `1` or `1.2`, oldest first. Every
@@ -3260,39 +3352,13 @@ impl Backend for PackslipBackend {
         before_date: Option<jiff::Timestamp>,
         refresh: bool,
     ) -> Result<Vec<String>> {
-        let versions = self
-            .list_remote_versions_with_info_with_selection_options(config, selection_opts, refresh)
+        let matches = self
+            .matches_in_listing(config, query, selection_opts, before_date, refresh)
             .await?;
-        // The listing's dates drop what is plainly too new without verifying
-        // it; the walk below checks the logged time of what is left.
-        let versions = match before_date {
-            Some(before) => VersionInfo::filter_by_date(versions, before),
-            None => versions,
-        };
-        let versions = versions.into_iter().map(|v| v.version).collect();
-        let filter = !self.include_prereleases(selection_opts);
-        let versions = self.fuzzy_match_filter(versions, query, filter);
-        let mut versions = self.version_order(selection_opts)?.order(versions);
-        // No match and an exact version need no pin built or stamps fetched
-        // to be left alone. Offline, policy cannot be read, as for `latest`.
-        if ends_at_exact(&mut versions, query) {
-            return Ok(versions);
-        }
-        if versions.is_empty() || Settings::get().offline() {
-            return Ok(versions);
-        }
         let before =
             crate::backend::effective_latest_before_date(self, selection_opts, before_date)?;
-        let project = self.project()?;
-        let literal_opts = selection_opts.literal();
-        let opts = PackslipOptions::new(&literal_opts);
-        let pin = pin(&project, &opts)?;
-        let stamps = crate::packslip_stamps::fetch(&project, &literal_opts).await?;
-        let stamps = stamps.as_ref();
-        eligible_matches(&project, query, versions, |version| {
-            self.admits(&project, version, &opts, &pin, before, stamps)
-        })
-        .await
+        self.admitted_matches(query, matches, selection_opts, before)
+            .await
     }
 
     async fn install_operation_count(&self, _tv: &ToolVersion, _ctx: &InstallContext) -> usize {

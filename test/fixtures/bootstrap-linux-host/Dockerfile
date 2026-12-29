@@ -7,6 +7,7 @@ ENV LC_ALL=C.UTF-8
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
+        busybox-static \
         ca-certificates \
         docker-compose-v2 \
         docker.io \

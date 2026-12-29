@@ -82,6 +82,13 @@ impl ProjectLock {
                 }
                 local_manifests(&mut files, repo, uv_paths)?;
             }
+            "poetry" => {
+                let config = root.join("poetry.toml");
+                if config.is_file() {
+                    files.push(config);
+                }
+                local_manifests(&mut files, repo, poetry_paths)?;
+            }
             "npm" => {
                 // A per-project lockfile can still use the workspace's
                 // catalogs and resolve sibling packages through workspace:.
@@ -744,6 +751,25 @@ fn uv_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
         }
     }
     // PEP 508 direct references can bypass [tool.uv.sources] entirely.
+    let lists = [
+        "dev-dependencies",
+        "constraint-dependencies",
+        "override-dependencies",
+        "build-constraint-dependencies",
+    ];
+    let lists = lists.into_iter().filter_map(|key| uv?.get(key));
+    direct_references(path, &doc, lists, files)
+}
+
+/// Adds the local packages that the requirements of a manifest, and the ones in
+/// `others`, name with a file URL.
+fn direct_references<'a>(
+    path: &Path,
+    doc: &'a toml::Table,
+    others: impl Iterator<Item = &'a Value>,
+    files: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let dir = path.parent().expect("absolute path");
     let project = doc.get("project");
     let requirements = project
         .and_then(|p| p.get("dependencies"))
@@ -751,16 +777,7 @@ fn uv_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
         .chain(values(project.and_then(|p| p.get("optional-dependencies"))))
         .chain(values(doc.get("dependency-groups")))
         .chain(doc.get("build-system").and_then(|b| b.get("requires")))
-        .chain(
-            [
-                "dev-dependencies",
-                "constraint-dependencies",
-                "override-dependencies",
-                "build-constraint-dependencies",
-            ]
-            .into_iter()
-            .filter_map(|key| uv?.get(key)),
-        );
+        .chain(others);
     for requirement in requirements
         .filter_map(Value::as_array)
         .flatten()
@@ -775,9 +792,22 @@ fn uv_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
             let reference = reference.replace("${PROJECT_ROOT}", &dir.to_string_lossy());
             let path = url::Url::parse(&reference)?
                 .to_file_path()
-                .map_err(|_| jdx_err::err!("invalid local uv dependency in {}", path.display()))?;
+                .map_err(|_| jdx_err::err!("invalid local dependency in {}", path.display()))?;
             uv_local_source(path, files);
         }
+    }
+    Ok(())
+}
+
+fn poetry_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    if !path.ends_with("pyproject.toml") {
+        return Ok(());
+    }
+    let dir = path.parent().expect("absolute path");
+    let doc = read(path)?;
+    direct_references(path, &doc, std::iter::empty(), files)?;
+    for local in super::poetry::local_paths(&std::fs::read_to_string(path)?)? {
+        uv_local_source(dir.join(local), files);
     }
     Ok(())
 }
@@ -823,6 +853,29 @@ mod tests {
             aliases
         );
         assert!(found(root.join("outside/app/real/pyproject.toml")).is_empty());
+    }
+
+    #[test]
+    fn poetry_does_not_read_what_is_for_uv() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pyproject.toml");
+        let text = "[tool.uv.sources]\na = { path = 'a' }\n[tool.poetry.dependencies]\nb = { path = 'b' }\n";
+        std::fs::write(&path, text).unwrap();
+        for name in ["a", "b"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            std::fs::write(dir.path().join(name).join("pyproject.toml"), "").unwrap();
+        }
+        let read = |of: fn(&Path, &mut Vec<PathBuf>) -> Result<()>| {
+            let mut files = vec![];
+            of(&path, &mut files).unwrap();
+            files
+        };
+        assert_eq!(read(uv_paths), [dir.path().join("a/pyproject.toml")]);
+        assert_eq!(read(poetry_paths), [dir.path().join("b/pyproject.toml")]);
+        // Next to requirements in `[project]`, the table only adds to those.
+        let text = "[project]\ndependencies = ['a']\n[tool.poetry.dependencies]\na = [{ path = 'a' }]\nb = { path = 'b' }\n";
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(read(poetry_paths), [dir.path().join("a/pyproject.toml")]);
     }
 
     #[test]
