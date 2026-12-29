@@ -55,7 +55,7 @@ assert_not_contains "mise doctor 2>&1 || true" "shims are missing"
 
 # arguments, stdin and the exit code pass through
 assert "echo in | which-one -c 'cat; echo \"\$#:\$1\"' x 'a b'" $'in\n1:a b'
-assert_fail "which-one -c 'exit 3'" ""
+assert "which-one -c 'exit 3'; echo \$?" "3"
 
 # a project mise knows keeps its own version, below its directory too
 mkdir -p "proj ect/sub" "proj ect2"
@@ -124,6 +124,9 @@ jq = "2.0.0"' >>untrusted/mise.toml
 runs untrusted 1.0.0
 mise -C untrusted hook-env -s bash >/dev/null 2>&1 || true
 assert_fail_contains "cd untrusted && which-one -c true 2>&1" "not trusted"
+# mise does not track it, and a rebuild elsewhere keeps it all the same
+mise reshim --force
+assert_fail_contains "cd untrusted && which-one -c true 2>&1" "not trusted"
 runs . 1.0.0
 rm -r untrusted
 
@@ -155,6 +158,15 @@ echo 'env = ["ci"]' >selects/.miserc.toml
 runs selects 2.0.0
 mise -C selects env >/dev/null
 runs selects/sub 3.0.0
+runs . 2.0.0
+mise reshim --force
+runs selects/sub 3.0.0
+write_global 1.0.0
+mise reshim
+runs selects/sub 3.0.0
+runs . 1.0.0
+write_global 2.0.0
+mise reshim
 runs . 2.0.0
 assert_succeed "$is_static"
 rm -r selects
@@ -192,6 +204,46 @@ rm -r system
 write_global 2.0.0
 mise reshim
 runs . 2.0.0
+
+# an edit of global config is noticed by the next mise command, but not one that only a
+# variable points this command at
+write_global 3.0.0
+runs . 2.0.0
+echo >other.toml
+cp "$shim_dir/which-one" before
+MISE_TRUSTED_CONFIG_PATHS="$HOME" MISE_GLOBAL_CONFIG_FILE="$PWD/other.toml" mise env >/dev/null
+assert_succeed "cmp before '$shim_dir/which-one'"
+mise env >/dev/null
+assert_succeed "$is_static"
+runs . 3.0.0
+echo '[tools]
+jq = "2.0.0"' >"$config"
+mise hook-env -s bash >/dev/null
+assert_fail "$is_static"
+runs . 2.0.0
+write_global 2.0.0
+mise reshim
+assert_succeed "$is_static"
+
+# a project's alias gives no other meaning to the global version
+mkdir aliased
+cat >aliased/mise.toml <<'TOML'
+[tool_alias.jq.versions]
+stable = "3.0.0"
+TOML
+mise trust -q aliased/mise.toml
+cat >"$config" <<'TOML'
+[tools]
+jq = { version = "stable", shim = "static" }
+[tool_alias.jq.versions]
+stable = "2.0.0"
+TOML
+mise -C aliased reshim --force
+runs . 2.0.0
+runs aliased 3.0.0
+rm -r aliased
+write_global 2.0.0
+mise reshim
 
 # another tool that provides the command counts as well
 fake_tool gojq 9.0.0 which-one

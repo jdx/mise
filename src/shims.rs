@@ -760,12 +760,12 @@ pub async fn reshim_reporting(
         full_rebuild && dedicated,
     )?;
 
+    if scope != ShimScope::System {
+        statics.save(&shims_dir)?;
+    }
     if matches!(requested_scope, ShimScope::User | ShimScope::Both) {
         let mode_marker = shims_dir.join(".mode");
         sync_command_wrapper_shims(config, ts, &mise_bin, full_rebuild, &mode_marker).await?;
-    }
-    if scope != ShimScope::System {
-        statics.save(&shims_dir)?;
     }
 
     Ok(statics.problems)
@@ -2595,6 +2595,8 @@ struct DesiredShims {
     names: HashSet<String>,
     /// The tools that provide each command, whether or not it gets a shim for them.
     providers: Providers,
+    /// The tools whose commands could not be listed, so that they may provide any.
+    unlisted: BTreeSet<PathBuf>,
 }
 
 impl ConfiguredTools {
@@ -2741,7 +2743,7 @@ impl ConfiguredTools {
                     })
                     .map(|path| static_shims::unread_project(path, &global_aliases)),
             );
-            static_shims::add_miserc_projects(&mut found);
+            static_shims::add_miserc_projects(&mut found, static_shims::listed_projects(shims_dir));
             projects = Some(found);
         }
         Ok(Self {
@@ -2948,6 +2950,7 @@ async fn get_desired_shims(
 ) -> Result<DesiredShims> {
     let mut shims = HashSet::new();
     let mut providers = Providers::new();
+    let mut unlisted = BTreeSet::new();
     let mut provides = |tv: &ToolVersion, bins: &[String]| {
         for bin in bins {
             providers
@@ -2978,6 +2981,7 @@ async fn get_desired_shims(
             .await
             .unwrap_or_else(|e| {
                 warn!("Error listing bin paths for {}: {:#}", tv, e);
+                unlisted.insert(tv.ba().installs_path().to_path_buf());
                 Vec::new()
             });
         provides(&tv, &bins);
@@ -3076,6 +3080,7 @@ async fn get_desired_shims(
             .await
             .unwrap_or_else(|e| {
                 warn!("Error listing bin paths for {}: {:#}", tv, e);
+                unlisted.insert(tv.ba().installs_path().to_path_buf());
                 Vec::new()
             });
         provides(&tv, &bins);
@@ -3143,6 +3148,7 @@ async fn get_desired_shims(
     Ok(DesiredShims {
         names: shims,
         providers,
+        unlisted,
     })
 }
 

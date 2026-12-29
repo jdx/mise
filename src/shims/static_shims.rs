@@ -6,7 +6,8 @@
 //! does, and so it does whenever the global version is gone or the environment selects another.
 //!
 //! What each script was made from is kept in an index in the state directory. That lets a command
-//! run in a project mise had not seen before add it to the scripts, without a full reshim.
+//! run in a project mise had not seen before add it to the scripts, without a full reshim, and
+//! notice that global config was edited, which takes one.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -27,13 +28,16 @@ use crate::backend::ABackend;
 use crate::config::config_file::ConfigFile;
 use crate::config::config_file::config_root::project_by_name;
 use crate::config::{
-    AliasMap, Config, Settings, config_path_is_ignored, global_config_files_for_task,
+    AliasMap, Config, Settings, SettingsExt, config_path_is_ignored, global_config_files_for_task,
     is_global_config, is_global_config_for_any_env, load_command_wrappers,
     load_config_files_from_paths, miserc, skipped_untrusted_configs,
 };
 use crate::env::TaskEnvironments;
 use crate::file::{GENERATED_SHELL_SHIM_HEADER, display_path};
-use crate::toolset::{ToolRequest, ToolRequestSet, ToolVersion, Toolset, tool_env_var_name};
+use crate::toolset::{
+    ResolveOptions, ToolRequest, ToolRequestSet, ToolVersion, Toolset, ToolsetBuilder,
+    tool_env_var_name,
+};
 use crate::{dirs, env, file, hash, runtime_symlinks};
 
 /// The line after [`GENERATED_SHELL_SHIM_HEADER`] that tells these scripts from other shims.
@@ -66,6 +70,55 @@ pub(super) struct StaticShim {
     projects: BTreeSet<PathBuf>,
 }
 
+/// What the static shims in a directory were made from.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Index {
+    config: GlobalConfig,
+    /// By command. Empty when global config asks for static shims and none could be made.
+    shims: BTreeMap<String, StaticShim>,
+}
+
+/// The global config that static shims go by.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct GlobalConfig {
+    /// A hash of where mise looks for it, which a variable can change for one command.
+    place: String,
+    /// A hash of its files and lockfiles.
+    contents: String,
+}
+
+impl GlobalConfig {
+    /// As it is now, for a command that selects no environment.
+    fn current() -> Self {
+        let environments = TaskEnvironments::unselected();
+        let (overrides, global, system) = global_config_files_for_task(&environments.with_auto);
+        let files: Vec<PathBuf> = [overrides, global, system].into_iter().flatten().collect();
+        let locks: BTreeSet<PathBuf> = files
+            .iter()
+            .filter_map(|path| path.parent())
+            .flat_map(|dir| [dir.join("mise.lock"), dir.join("mise.local.lock")])
+            .collect();
+        let contents: Vec<(PathBuf, Option<Vec<u8>>)> = files
+            .into_iter()
+            .chain(locks)
+            .map(|path| {
+                let contents = fs::read(&path).ok();
+                (path, contents)
+            })
+            .collect();
+        let place: [Option<&Path>; 4] = [
+            Some(&dirs::CONFIG),
+            Some(&dirs::SYSTEM_CONFIG),
+            env::MISE_GLOBAL_CONFIG_FILE.as_deref(),
+            env::MISE_SYSTEM_CONFIG_FILE.as_deref(),
+        ];
+        Self {
+            place: hash::hash_to_str(&place),
+            contents: hash::hash_to_str(&contents),
+        }
+    }
+}
+
 impl StaticShim {
     /// Whether the script already goes through mise in `dir`.
     fn covers(&self, dir: &Path) -> bool {
@@ -86,7 +139,8 @@ impl StaticShim {
     /// The variables it checks select another version than the global one: a task that uses
     /// project tools only, a `MISE_ENV` (or an older name of it) whose config may pin the tool,
     /// and the tool's own `MISE_<TOOL>_VERSION`. An empty `MISE_ENV` counts, as it turns off the
-    /// environments that the global `miserc.toml` selects.
+    /// environments that the global `miserc.toml` selects, and so does a `MISE_AUTO_ENV` that says
+    /// no.
     fn script(&self, shims_dir: &Path, name: &str) -> Option<String> {
         let target = quote(&self.target)?;
         let fallback = quote(&fallback_path(shims_dir, name))?;
@@ -117,7 +171,7 @@ impl StaticShim {
         };
         Some(format!(
             "{GENERATED_SHELL_SHIM_HEADER}{MARKER}\
-             if [ -z \"${{{PROJECT_TOOLS_ONLY_ENV}-}}${{MISE_ENV+x}}${{MISE_PROFILE+x}}${{MISE_ENVIRONMENT+x}}{version_var}\" ] && [ -x {target} ]; then\n\
+             if [ -z \"${{{PROJECT_TOOLS_ONLY_ENV}-}}${{MISE_ENV+x}}${{MISE_PROFILE+x}}${{MISE_ENVIRONMENT+x}}${{MISE_AUTO_ENV+x}}{version_var}\" ] && [ -x {target} ]; then\n\
              {run}\
              fi\n\
              exec {fallback} \"$@\"\n"
@@ -140,7 +194,8 @@ fn is_shell_name(name: &str) -> bool {
 /// With `fold_case`, letters match in either case. The shell of macOS reports a directory as it
 /// was typed, so `cd ~/SRC` gives another spelling than the one on disk. Characters outside ASCII
 /// can also be composed differently there, so they match anything: a pattern that matches too
-/// much only means that mise picks.
+/// much only means that mise picks. So does a newline, which the script does not see at the end
+/// of the directory.
 fn dir_pattern(dir: &Path, fold_case: bool) -> Option<String> {
     let dir = dir.to_str()?;
     let mut pattern = String::new();
@@ -150,7 +205,7 @@ fn dir_pattern(dir: &Path, fold_case: bool) -> Option<String> {
                 let (lower, upper) = (c.to_ascii_lowercase(), c.to_ascii_uppercase());
                 pattern.extend(['[', lower, upper, ']']);
             }
-            c if fold_case && !c.is_ascii() => {
+            c if c == '\n' || fold_case && !c.is_ascii() => {
                 if !pattern.ends_with('*') {
                     pattern.push('*');
                 }
@@ -307,12 +362,24 @@ impl ProjectUse {
     }
 }
 
-/// Add the directories, of `projects` and the current one, where a `.miserc.toml` selects other
-/// environments than apply elsewhere. The global config of those can say anything about any tool.
-pub(super) fn add_miserc_projects(projects: &mut Vec<ProjectUse>) {
+/// The projects that the static shims in `shims_dir` list now.
+pub(super) fn listed_projects(shims_dir: &Path) -> BTreeSet<PathBuf> {
+    read_index(shims_dir)
+        .unwrap_or_default()
+        .shims
+        .into_values()
+        .flat_map(|shim| shim.projects)
+        .collect()
+}
+
+/// Add the directories, of `projects`, `listed` and the current one, where a `.miserc.toml`
+/// selects other environments than apply elsewhere. The global config of those can say anything
+/// about any tool. mise does not track these files, so only `listed` has the ones seen before.
+pub(super) fn add_miserc_projects(projects: &mut Vec<ProjectUse>, listed: BTreeSet<PathBuf>) {
     let dirs: BTreeSet<&Path> = projects
         .iter()
         .map(|project| project.dir.as_path())
+        .chain(listed.iter().map(PathBuf::as_path))
         .chain(dirs::CWD.as_deref())
         .collect();
     let selecting: BTreeSet<PathBuf> = dirs
@@ -384,6 +451,8 @@ pub(super) struct StaticShims {
     shims: BTreeMap<String, StaticShim>,
     /// Why a tool that asks for static shims has none.
     pub(super) problems: Vec<String>,
+    /// The global config that asks for static shims, if it does.
+    config: Option<GlobalConfig>,
 }
 
 impl StaticShims {
@@ -412,6 +481,7 @@ impl StaticShims {
         let Some(projects) = &configured.projects else {
             return Ok(plan);
         };
+        plan.config = (!cfg!(windows)).then(GlobalConfig::current);
         let why_not = if cfg!(windows) {
             Some("is not available on Windows yet".to_string())
         } else if !Settings::get().experimental_enabled(&mise_config::experimental::STATIC_SHIMS) {
@@ -437,7 +507,10 @@ impl StaticShims {
             }));
         }
         plan.shims.retain(|name, _| desired.names.contains(name));
+        let known: BTreeSet<&PathBuf> = projects.iter().map(|project| &project.dir).collect();
+        let mut index = read_index(shims_dir).unwrap_or_default().shims;
         for (name, shim) in &mut plan.shims {
+            shim.providers.extend(desired.unlisted.iter().cloned());
             if let Some(providers) = desired.providers.get(&shim_name_key(name)) {
                 shim.providers.extend(providers.iter().cloned());
             }
@@ -446,6 +519,15 @@ impl StaticShims {
                 .filter(|project| project.needs_mise(name, shim))
                 .map(|project| project.dir.clone())
                 .collect();
+            // A project can be listed that mise does not track, such as one that is not trusted.
+            // Nothing says anymore why it is, so it stays for as long as it exists.
+            let listed = index.remove(name).map(|shim| shim.projects);
+            shim.projects.extend(
+                listed
+                    .into_iter()
+                    .flatten()
+                    .filter(|dir| !known.contains(dir) && dir.is_dir()),
+            );
         }
         plan.shims.retain(|name, shim| {
             let valid = shim.script(shims_dir, name).is_some();
@@ -526,7 +608,7 @@ impl StaticShims {
         if self.shims.is_empty() {
             return;
         }
-        let mut index = read_index(shims_dir);
+        let mut index = read_index(shims_dir).unwrap_or_default().shims;
         for (name, wanted) in &mut self.shims {
             if let Some(mut current) = index.remove(name)
                 && current.serves(wanted)
@@ -575,7 +657,21 @@ impl StaticShims {
 
     /// Record what the shims just published to `shims_dir` were made from.
     pub(super) fn save(&self, shims_dir: &Path) -> Result<()> {
-        save_index(shims_dir, &self.shims)?;
+        match &self.config {
+            Some(config) => save_index(
+                shims_dir,
+                &Index {
+                    config: config.clone(),
+                    shims: self.shims.clone(),
+                },
+            )?,
+            None => {
+                let path = index_path(shims_dir);
+                if path.exists() {
+                    file::remove_file(path)?;
+                }
+            }
+        }
         let Ok(links) = fallback_dir(shims_dir).read_dir() else {
             return Ok(());
         };
@@ -594,10 +690,16 @@ impl StaticShims {
 }
 
 /// `config` as a command sees it that selects no environment and runs outside any project. The
-/// shims serve every process, and this one may have selected other global versions.
+/// shims serve every process, and this one may have selected other global versions, or be in a
+/// project whose aliases give another meaning to them.
 async fn outside_projects(config: &Arc<Config>) -> Result<Arc<Config>> {
     let environments = TaskEnvironments::unselected();
-    if environments.are_current() {
+    if environments.are_current()
+        && config
+            .config_files
+            .keys()
+            .all(|path| is_global_config(path))
+    {
         return Ok(config.clone());
     }
     let (overrides, global, system) = global_config_files_for_task(&environments.with_auto);
@@ -675,26 +777,18 @@ fn index_path(shims_dir: &Path) -> PathBuf {
 
 /// What the static shims in `shims_dir` were made from. Without a readable index there are none,
 /// and the next reshim writes them again.
-fn read_index(shims_dir: &Path) -> BTreeMap<String, StaticShim> {
-    fs::read(index_path(shims_dir))
-        .ok()
-        .and_then(|text| serde_json::from_slice(&text).ok())
-        .unwrap_or_default()
+fn read_index(shims_dir: &Path) -> Option<Index> {
+    let text = fs::read(index_path(shims_dir)).ok()?;
+    serde_json::from_slice(&text).ok()
 }
 
-fn save_index(shims_dir: &Path, shims: &BTreeMap<String, StaticShim>) -> Result<()> {
+fn save_index(shims_dir: &Path, index: &Index) -> Result<()> {
+    if read_index(shims_dir).is_some_and(|saved| saved == *index) {
+        return Ok(());
+    }
     let path = index_path(shims_dir);
-    if shims.is_empty() {
-        if path.exists() {
-            file::remove_file(&path)?;
-        }
-        return Ok(());
-    }
-    if read_index(shims_dir) == *shims {
-        return Ok(());
-    }
     file::create_dir_all(path.parent().unwrap())?;
-    file::write_atomic(&path, serde_json::to_vec(shims)?)
+    file::write_atomic(&path, serde_json::to_vec(index)?)
 }
 
 /// Have the static shims go through mise in the projects of the loaded config, where one of its
@@ -703,12 +797,32 @@ fn save_index(shims_dir: &Path, shims: &BTreeMap<String, StaticShim>) -> Result<
 /// A reshim does this for every project mise knows. A project it had not seen by then, or one
 /// whose config was edited since, needs no install when its versions are already there, and so
 /// causes no reshim. Without this, its commands would run the global version.
+///
+/// Global config can be edited as well, where an ordinary shim goes by the new text at once. The
+/// scripts hold what the old one selected, so this makes them again.
 pub async fn ensure_static_shims(config: &Arc<Config>) {
-    let shims_dir = dirs::shims();
-    if cfg!(windows) || !index_path(&shims_dir).exists() {
+    if cfg!(windows) || Settings::no_config() {
         return;
     }
-    if let Err(err) = add_projects(config, &shims_dir).await {
+    let shims_dir = dirs::shims();
+    let Some(index) = read_index(&shims_dir) else {
+        return;
+    };
+    let current = GlobalConfig::current();
+    // With global config from another place, for this command alone, the usual one can count as the
+    // config of a project, such as the home directory. That says nothing about the shims.
+    if index.config.place != current.place {
+        return;
+    }
+    let edited = index.config.contents != current.contents;
+    let updated = async {
+        if edited {
+            debug!("global config changed, updating the static shims");
+            Box::pin(reshim_offline(config)).await?;
+        }
+        add_projects(config, &shims_dir).await
+    };
+    if let Err(err) = updated.await {
         // The shims directory may be read-only, which must not fail the command.
         debug!(
             "updating the static shims in {}: {err:#}",
@@ -717,8 +831,19 @@ pub async fn ensure_static_shims(config: &Arc<Config>) {
     }
 }
 
+async fn reshim_offline(config: &Arc<Config>) -> Result<()> {
+    let ts = ToolsetBuilder::new()
+        .with_resolve_options(ResolveOptions {
+            offline: true,
+            ..ResolveOptions::without_lockfile_warnings()
+        })
+        .build(config)
+        .await?;
+    super::reshim_for(config, &ts, false, super::ShimScope::User).await
+}
+
 async fn add_projects(config: &Arc<Config>, shims_dir: &Path) -> Result<()> {
-    let index = read_index(shims_dir);
+    let index = read_index(shims_dir).unwrap_or_default().shims;
     if index.is_empty() {
         return Ok(());
     }
@@ -746,7 +871,7 @@ async fn add_projects(config: &Arc<Config>, shims_dir: &Path) -> Result<()> {
                 .map(|path| unread_project(path, &global_aliases)),
         );
     }
-    add_miserc_projects(&mut projects);
+    add_miserc_projects(&mut projects, BTreeSet::new());
     let add = |index: &mut BTreeMap<String, StaticShim>| -> BTreeSet<String> {
         let mut changed = BTreeSet::new();
         for (name, shim) in index {
@@ -765,8 +890,10 @@ async fn add_projects(config: &Arc<Config>, shims_dir: &Path) -> Result<()> {
     let _in_process_lock = RESHIM_LOCK.lock().await;
     let _lock = shim_dir_lock(shims_dir).lock()?;
     // A reshim may have run since.
-    let mut index = read_index(shims_dir);
-    let changed = add(&mut index);
+    let Some(mut index) = read_index(shims_dir) else {
+        return Ok(());
+    };
+    let changed = add(&mut index.shims);
     for name in &changed {
         let path = shims_dir.join(name);
         // Something else may have taken the name.
@@ -777,7 +904,7 @@ async fn add_projects(config: &Arc<Config>, shims_dir: &Path) -> Result<()> {
             .prefix(".mise-static-shim-")
             .tempfile_in(shims_dir)?
             .into_temp_path();
-        match index[name].script(shims_dir, name) {
+        match index.shims[name].script(shims_dir, name) {
             Some(script) => {
                 file::write(&staged, script)?;
                 file::make_executable(&staged)?;
@@ -846,6 +973,7 @@ mod tests {
         assert_eq!(pattern("/", false), "/");
         assert_eq!(pattern("/a b/$x*'", false), "/a' 'b/'$'x'*'\\'/");
         assert_eq!(pattern("/Ab1", true), "/[aA][bB]1/");
+        assert_eq!(pattern("/a\n", false), "/a*/");
         assert_eq!(pattern("/é/日本", false), "/'é'/'日''本'/");
         assert_eq!(pattern("/é/日本", true), "/*/*/");
     }
@@ -860,12 +988,16 @@ mod tests {
         file::make_executable(&target).unwrap();
         let project = root.join("pro ject['x']*");
         let sibling = root.join("pro ject['x']*2");
-        for dir in [&project.join("sub"), &sibling] {
+        let newline = root.join("new\nline\n");
+        for dir in [&project.join("sub"), &sibling, &newline.join("sub")] {
             fs::create_dir_all(dir).unwrap();
         }
-        let script = shim(&target, &[project.to_str().unwrap()])
-            .script(&root, "rg")
-            .unwrap();
+        let script = shim(
+            &target,
+            &[newline.to_str().unwrap(), project.to_str().unwrap()],
+        )
+        .script(&root, "rg")
+        .unwrap();
         // The link to mise does not exist here, so going through it fails.
         let runs_target = |dir: &Path, vars: &[(&str, &str)]| {
             let out = std::process::Command::new("sh")
@@ -874,6 +1006,7 @@ mod tests {
                 .env_remove("MISE_ENV")
                 .env_remove("MISE_PROFILE")
                 .env_remove("MISE_ENVIRONMENT")
+                .env_remove("MISE_AUTO_ENV")
                 .envs(vars.iter().copied())
                 .output()
                 .unwrap();
@@ -883,10 +1016,13 @@ mod tests {
         assert!(runs_target(&sibling, &[]));
         assert!(!runs_target(&project, &[]));
         assert!(!runs_target(&project.join("sub"), &[]));
+        assert!(!runs_target(&newline, &[]));
+        assert!(!runs_target(&newline.join("sub"), &[]));
         assert!(!runs_target(&root, &[("MISE_ENV", "ci")]));
         assert!(!runs_target(&root, &[("MISE_ENV", "")]));
         assert!(!runs_target(&root, &[("MISE_PROFILE", "ci")]));
         assert!(!runs_target(&root, &[("MISE_ENVIRONMENT", "ci")]));
+        assert!(!runs_target(&root, &[("MISE_AUTO_ENV", "1")]));
         assert!(!runs_target(&root, &[("MISE_RIPGREP_VERSION", "14")]));
         assert!(!runs_target(&root, &[(PROJECT_TOOLS_ONLY_ENV, "1")]));
         fs::remove_file(&target).unwrap();

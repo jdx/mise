@@ -277,12 +277,12 @@ impl TaskEnvironments {
         Self::select(split_env_names(mise_env), auto_env_setting())
     }
 
-    /// Those of a command that selects none itself and runs outside any project: what the
-    /// system and global miserc files say.
+    /// Those of a command that selects none itself, by a flag or a variable, and runs outside any
+    /// project: what the system and global miserc files say.
     pub(crate) fn unselected() -> Self {
         Self::select(
             miserc::get_global_env().cloned().unwrap_or_default(),
-            var_bool("MISE_AUTO_ENV").or_else(miserc::get_global_auto_env),
+            miserc::get_global_auto_env(),
         )
     }
 

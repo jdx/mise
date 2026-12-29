@@ -497,8 +497,10 @@ Outside those projects the shim does not load any config, so it:
 - does not check for [automatic updates](/dev-tools/#automatic-tool-updates)
 - works in a project whose config is untrusted or broken, if mise has not seen it
 
-It goes through mise when `MISE_ENV` or the tool's `MISE_<TOOL>_VERSION` is set,
-and when the global version has been removed.
+It goes through mise when `MISE_ENV`, `MISE_AUTO_ENV` or the tool's
+`MISE_<TOOL>_VERSION` is set, and when the global version has been removed. After
+you edit global config by hand, it starts the previous version until you run one
+of the mise commands above or `mise reshim`.
 
 A tool keeps its ordinary shims when one of its commands is a script, as with
 `npm`, when mise sets environment variables for it, as with Go and Java, or when
