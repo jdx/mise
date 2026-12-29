@@ -13,6 +13,7 @@ pub(in crate::cli) fn page(source: Source, name: &str, version: &str) -> Option<
         Source::Npm => format!("https://www.npmjs.com/package/{name}/v/{version}"),
         Source::PyPi => format!("https://pypi.org/project/{name}/{version}/"),
         Source::RubyGems => format!("https://rubygems.org/gems/{name}/versions/{version}"),
+        Source::Packagist => format!("https://packagist.org/packages/{name}#{version}"),
         Source::Go => format!("https://pkg.go.dev/{name}@{version}"),
         // The owner and the repository; an action can be in a directory of it.
         Source::GitHub => {
@@ -29,6 +30,7 @@ pub(in crate::cli) enum Source {
     Npm,
     PyPi,
     RubyGems,
+    Packagist,
     Go,
     GitHub,
 }
@@ -73,6 +75,12 @@ mod tests {
                 "rack",
                 "3.2.0",
                 "https://rubygems.org/gems/rack/versions/3.2.0",
+            ),
+            (
+                Source::Packagist,
+                "monolog/monolog",
+                "3.9.0",
+                "https://packagist.org/packages/monolog/monolog#3.9.0",
             ),
             (
                 Source::Go,
