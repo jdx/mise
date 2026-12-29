@@ -84,4 +84,5 @@ for command in eval build run; do
   assert_fail_contains "mise -C names nix $command .#helo" "/names. Did you mean hello?"
 done
 assert_fail_contains "mise -C names nix eval .#elsewhere" "/names: elsewhere exists only for riscv64-linux"
+assert_fail_contains "mise -C names nix eval .#nothing-like-it" "cannot evaluate the flake in"
 assert_not_contains "mise -C names nix eval .#nothing-like-it 2>&1 || true" "Did you mean"

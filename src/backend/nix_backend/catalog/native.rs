@@ -191,6 +191,10 @@ fn similar_tools(attr: &str, at: usize, similar: Option<Suggestion>) -> Option<S
         return None;
     };
     let mut parts: Vec<_> = attr.split('.').collect();
+    // The error has only the name, so it isn't sure which of two equal parts is missing.
+    if parts.iter().filter(|part| **part == parts[at]).count() > 1 {
+        return None;
+    }
     let mut tools = Vec::new();
     // A name with a dot can't be part of a tool's name.
     for name in names.iter().filter(|name| !name.contains('.')) {
@@ -1079,6 +1083,7 @@ mod tests {
           large = builtins.genList (n: n) 1000000000;
           unversioned = derivation { inherit system; name = "x"; builder = "/unused"; };
           nested = { ripgrep = throw "not evaluated"; };
+          again = { agian = throw "not evaluated"; };
           ripgrep = derivation {
             inherit system; name = "ripgrep"; builder = "/unused";
           } // { version = "16.0.0"; meta.mainProgram = "rg"; };
@@ -1124,6 +1129,8 @@ mod tests {
         // In quotes, a name can have a dot in Nix, but not in mise.
         assert_eq!(names(&["1.2", "x"]).unwrap(), "Did you mean nix:a.x?");
         assert_eq!(names(&["1.2"]), None);
+        // The first part exists and the second is missing, but the error only names "again".
+        assert!(!error("again.again").to_string().contains("Did you mean"));
         // This nixpkgs has no nodejs to suggest, and nothing like the others.
         for attr in ["absent", "nested.rg", "node"] {
             assert_eq!(
