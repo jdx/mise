@@ -7,10 +7,14 @@ use super::{
 use crate::config::Settings;
 use crate::dirs;
 use eyre::{Result, WrapErr, ensure};
+#[cfg(target_os = "linux")]
+use jdix_lib::nix::gc::{FilesystemSupport, filesystem_support};
 use jdix_lib::nix::{
     Client, Object,
     gc::{Collected, Registry, Root, RootKind},
 };
+#[cfg(target_os = "linux")]
+use nix::sys::statfs::FsType;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -26,6 +30,12 @@ mod tests;
 
 const GRACE: u64 = 7 * 24 * 60 * 60;
 const BATCH: usize = 32;
+/// For messages.
+const CLEANABLE: &str = if cfg!(target_os = "macos") {
+    "APFS"
+} else {
+    "ext4, XFS, Btrfs, ZFS or F2FS, which in a container is a volume on one"
+};
 
 impl NixRoot {
     /// Only for dedicated managed roots. External consumers must participate
@@ -101,7 +111,7 @@ fn exclusive(path: &Path) -> Result<File> {
 #[derive(Clone, Copy)]
 enum Purpose {
     /// Cleanup trusts inode numbers across runs, so it checks the volume
-    /// (tests pass a check that accepts their tmpfs), and it needs every
+    /// (tests pass a check that accepts any), and it needs every
     /// receipt as a root.
     Cleanup(fn(&Path, &File) -> Result<()>),
     /// Repair takes the same locks to set one object aside. It reads no
@@ -306,29 +316,45 @@ impl Store {
     }
 }
 
+/// Whether an interrupted cleanup on this file system can be finished later, which needs
+/// inode numbers that stay the same.
+#[cfg(target_os = "linux")]
+fn is_cleanable(support: FilesystemSupport, magic: FsType) -> bool {
+    // jdix lists it, but nobody has tested it there.
+    const BCACHEFS: FsType = FsType(0xCA45_1A4E_u32 as _);
+    support.supports_reclaim() && magic != BCACHEFS
+}
+
 fn check_volume(path: &Path, parent: &File) -> Result<()> {
     let volume = nix::sys::statfs::fstatfs(parent)?;
     #[cfg(target_os = "linux")]
-    let supported = {
-        use nix::sys::statfs::{EXT4_SUPER_MAGIC, FsType};
-        // nix leaves XFS_SUPER_MAGIC out on musl, so spell out the magic
-        // ("XFSB") to keep the musl release targets building.
-        const XFS_SUPER_MAGIC: FsType = FsType(0x5846_5342);
+    let (supported, name) = {
         let mounts = fs::read("/proc/self/mountinfo")?;
         let visible = crate::linux_mounts::visible(&mounts);
         ensure!(
             !visible.is_empty() && visible.iter().all(|m| !m.mount_point.starts_with(path)),
             "cannot collect a mounted Nix root or cross a nested mount"
         );
-        matches!(volume.filesystem_type(), EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC)
+        let name = (visible.iter())
+            .filter(|mount| path.starts_with(&mount.mount_point))
+            .max_by_key(|mount| mount.mount_point.as_os_str().len())
+            .map_or("an unknown file system".into(), |mount| {
+                mount.fstype.to_string_lossy().into_owned()
+            });
+        let support = filesystem_support(path)?;
+        (is_cleanable(support, volume.filesystem_type()), name)
     };
     #[cfg(target_os = "macos")]
-    let supported = volume.filesystem_type_name() == "apfs";
+    let (supported, name) = {
+        let name = volume.filesystem_type_name();
+        (name == "apfs", name)
+    };
     ensure!(
         supported,
-        "mise can only clean up a Nix store on ext4, XFS or APFS. {} is on another file system, \
-         such as Btrfs, ZFS or the overlay of a container. Installed tools work there, but \
-         unused packages stay on disk",
+        "mise can't clean up the Nix store in {}, as it is on {name}, where an interrupted cleanup \
+         could not be finished safely. Installed tools work there, but unused packages stay on \
+         disk. Cleanup needs a local disk with {CLEANABLE}. `mise implode` deletes all of mise's \
+         data, with all tools",
         path.display()
     );
     #[cfg(target_os = "macos")]

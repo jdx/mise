@@ -602,23 +602,31 @@ fn a_cleanup_says_why_unused_objects_are_still_there() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn cleanup_on_an_unsupported_file_system_names_the_supported_ones() -> Result<()> {
-    // Usually a tmpfs.
-    let Ok(tmp) = tempfile::tempdir_in("/dev/shm") else {
-        return Ok(());
-    };
-    let parent = File::open(tmp.path())?;
-    if nix::sys::statfs::fstatfs(&parent)?.filesystem_type() != nix::sys::statfs::TMPFS_MAGIC {
-        return Ok(());
+fn cleans_up_on_file_systems_that_keep_inode_numbers() {
+    use nix::sys::statfs::{BTRFS_SUPER_MAGIC, FsType, OVERLAYFS_SUPER_MAGIC};
+    let persistent = FilesystemSupport::PersistentInodes;
+    assert!(is_cleanable(persistent, BTRFS_SUPER_MAGIC));
+    assert!(is_cleanable(FilesystemSupport::Ephemeral, FsType(0)));
+    let bcachefs = FsType(0xCA45_1A4E_u32 as _);
+    assert!(!is_cleanable(persistent, bcachefs));
+    let overlay = FilesystemSupport::Overlay;
+    assert!(!is_cleanable(overlay, OVERLAYFS_SUPER_MAGIC));
+    assert!(!is_cleanable(FilesystemSupport::Unknown, FsType(0)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_file_system_is_named_with_those_that_work() -> Result<()> {
+    if let Ok(tmp) = tempfile::tempdir_in("/dev/shm") {
+        check_volume(tmp.path(), &File::open(tmp.path())?)?;
     }
-    let error = check_volume(tmp.path(), &parent).unwrap_err().to_string();
-    assert!(
-        error.contains(&format!(
-            "only clean up a Nix store on ext4, XFS or APFS. {} is on another file system",
-            tmp.path().display()
-        )),
-        "{error}"
-    );
+    let path = Path::new("/proc/tty");
+    let error = check_volume(path, &File::open(path)?)
+        .unwrap_err()
+        .to_string();
+    for part in ["in /proc/tty, as it is on proc,", "Btrfs", "mise implode"] {
+        assert!(error.contains(part), "{error}");
+    }
     Ok(())
 }
 
