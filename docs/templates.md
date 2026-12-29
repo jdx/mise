@@ -218,9 +218,10 @@ task with its own `env` or `tools` gets `[env]` rendered again if something ran
 before it that may have changed a value: another task or a script entry of one, a
 tool install, a `[deps]` step or its `skip_if`, or a daemon start.
 `mise bootstrap --dry-run` renders `[bootstrap.hooks]` commands with `exec()`
-disabled, so a hook command that calls `exec()` stops the preview with
-`exec() is disabled during dry run`. `[vars]` and `[env]` are still rendered
-when the config loads, so their `exec()` calls run even under `--dry-run`.
+disabled, and prints a hook command that calls `exec()` as written. `[vars]` and
+`[env]` are still rendered when the config loads, so their `exec()` calls run
+even under `--dry-run`; see
+[Preview and inspect](/bootstrap.html#previewing-changes).
 :::
 
 ### read_json(), read_yaml() and read_toml() {#read-structured}

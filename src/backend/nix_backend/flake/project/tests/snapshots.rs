@@ -91,6 +91,58 @@ fn recursive_with_link(root: &Path, target: &str) -> Result<()> {
     Ok(())
 }
 
+/// What Git has after a clone or pull without submodules, and edited files.
+#[test]
+fn submodule_errors_say_what_to_run() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?.join("a project");
+    fs::create_dir(&root)?;
+    recursive(&root)?;
+    let error = || {
+        let result = discover(&root, false).and_then(|p| p.snapshot(ClosureProfile::Standard));
+        format!("{:#}", result.err().expect("the snapshot must fail"))
+    };
+    let update = |dir: &Path| {
+        let dir = dir.display();
+        format!("Run `git -C '{dir}' submodule update --init --recursive --checkout`")
+    };
+    let (child, away) = (root.join("lib"), root.join("away"));
+
+    // The repository that has the submodule, which can be one itself.
+    let nested = child.join("nested");
+    fs::rename(&nested, &away)?;
+    for checked_out in ["missing", "empty"] {
+        if checked_out == "empty" {
+            fs::create_dir(&nested)?;
+        }
+        let error = error();
+        assert!(error.contains("lib/nested is not checked out"), "{error}");
+        assert!(error.contains(&update(&child)), "{error}");
+    }
+    fs::remove_dir(&nested)?;
+    fs::rename(&away, &nested)?;
+
+    // Something else in its place is no unfinished checkout.
+    fs::rename(&child, &away)?;
+    fs::write(&child, "a file")?;
+    assert!(error().contains("replaced Git submodule"), "{}", error());
+    fs::remove_file(&child)?;
+    fs::rename(&away, &child)?;
+
+    fs::write(root.join("flake.nix"), "{ inputs.self.submodules = true; }")?;
+    assert!(error().contains("is committed"), "{}", error());
+    git(&root, &["add", "flake.nix"])?;
+    assert!(error().contains("is committed"), "{}", error());
+    git(&root, &["reset", "-q", "--hard"])?;
+
+    fs::write(nested.join("value"), "newer")?;
+    commit(&nested)?;
+    let error = error();
+    assert!(error.contains("differs from gitlink"), "{error}");
+    assert!(error.contains(&update(&child)), "{error}");
+    Ok(())
+}
+
 #[test]
 fn recursive_gitlinks_require_clean_index_and_snapshot_bytes() -> Result<()> {
     let temp = tempfile::tempdir()?;
