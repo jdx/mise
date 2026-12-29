@@ -19,6 +19,8 @@ use crate::toolset::{ToolVersion, ToolVersionOptions};
 pub(crate) mod admission;
 mod catalog;
 #[cfg(nix_store)]
+mod certificates;
+#[cfg(nix_store)]
 pub mod flake;
 #[cfg(nix_store)]
 mod hosted;
@@ -366,6 +368,13 @@ impl Backend for NixBackend {
             warn_once!("{message}");
             return Err(crate::errors::Error::UnsupportedTarget(message).into());
         }
+        #[cfg(nix_store)]
+        let unreachable = |error| match hosted::is_unreachable(&error) {
+            true => error.wrap_err(crate::errors::Unreachable),
+            false => error,
+        };
+        #[cfg(nix_store)]
+        let output = output.map_err(unreachable);
         let output = output?;
         #[cfg(nix_store)]
         let output = if !build {
@@ -373,7 +382,7 @@ impl Backend for NixBackend {
         } else if own.is_some() && (catalog::is_build(own) || Settings::get().offline()) {
             output
         } else {
-            output.or_build().await?
+            output.or_build().await.map_err(unreachable)?
         };
         Ok(output.lock())
     }
@@ -496,6 +505,7 @@ impl Backend for NixBackend {
         if let Err(err) = install::complete_slot(&tv.install_path()) {
             warn!("cannot complete the Nix installation for {tv}: {err:#}");
         }
+        certificates::update();
         Ok(())
     }
 

@@ -20,6 +20,7 @@ mod run;
 mod runtime;
 mod shallow;
 
+pub use super::certificates::update as update_certificates;
 pub(super) use build::tool::{Package, build as build_tool};
 pub use build::{
     BuildOptions, build, clean_builds, keep_build, link_location, local_builds_enabled,
@@ -40,6 +41,12 @@ pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources>
     ensure!(root.is_absolute(), "expected an absolute Nix input cache");
     let cache = cache::Cache::new(root)?;
     inputs::fetch_pinned(lock, &cache, Settings::get().offline())
+}
+
+/// Whether `error` says that an input could not be had: it isn't cached, and mise is offline
+/// or got no answer.
+pub(super) fn is_missing_input(error: &eyre::Report) -> bool {
+    inputs::is_missing(error)
 }
 
 use crate::config::{Config, Settings, SettingsExt, config_file};

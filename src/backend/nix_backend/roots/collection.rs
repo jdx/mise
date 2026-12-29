@@ -1,8 +1,8 @@
 //! Locked cleanup of regular stores. A prefix is evidence to keep an
 //! object. No prefix, slot, receipt or flake cache is a deletion target.
 use super::{
-    NixRoot, check_locked_directory, open_directory, owned_by_mise, private, short_root,
-    validate_root,
+    NixRoot, check_locked_directory, leftover_hint, open_directory, owned_by_mise, private,
+    short_root, validate_root,
 };
 use crate::config::Settings;
 use crate::dirs;
@@ -206,8 +206,9 @@ impl Store {
     ) -> Result<bool> {
         ensure!(
             !data.starts_with(path) && owned_by_mise(path, data),
-            "unowned Nix root at {}",
-            path.display()
+            "unowned Nix root at {}{}",
+            path.display(),
+            leftover_hint(path, data).map_or(String::new(), |hint| format!(". {hint}"))
         );
         let owner = path.join(".mise-data").symlink_metadata()?;
         ensure!(

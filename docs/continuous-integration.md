@@ -7,7 +7,8 @@ description: "Use the same mise.toml in CI and development so both environments 
 Use the same `mise.toml` in CI and development so both environments select the
 same tools. Run commands with `mise exec` or [`mise run`](/tasks/) to load those
 tools and the project's [environment variables](/environments/). CI does not
-need shell activation.
+need shell activation, though a job that runs in one shell
+[can use it](#gitlab-activate).
 
 Commit a [lockfile](/dev-tools/mise-lock.html) and install with
 `mise install --locked`. Every job then installs the same versions, and mise
@@ -214,6 +215,33 @@ build-job:
 ```
 
 Replace the image's version with the mise release you want to pin.
+
+### Run tools without `mise exec` {#gitlab-activate}
+
+To call tools by name in the rest of the job, activate mise after installing
+them. With the official image, replace the `script` above with:
+
+```yaml
+build-job:
+  # image, variables and cache as above
+  before_script:
+    - mise install --locked
+    - eval "$(mise activate bash)"
+  script:
+    - npm ci
+    - npm run build
+```
+
+With the committed wrapper, use `./bin/mise install --locked` and
+`eval "$(./bin/mise activate bash)"`, after the `apt-get` line.
+
+Activation puts the installed tools on `PATH` and loads the project's `[env]`
+variables. Install first: a script has no prompt at which mise would
+[refresh the environment](/dev-tools/shims.html#using-mise-in-rc-files) after a
+later install. The job's shell must be bash, which both images include.
+
+GitLab runs `before_script` and `script` in the same shell, but `after_script`
+in a new one. Activate mise again there if it uses the tools.
 
 ## Other CI providers {#any-ci-provider}
 
