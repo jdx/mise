@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+
+# A `tools = true` entry that replaces a redacted value, or that a pattern names, holds a secret
+# too. Only its own `redact = false` says otherwise.
+mkdir -p mise-tasks
+cat <<'TOML' >"$MISE_CONFIG_DIR/config.toml"
+[env]
+REPLACED = { value = "first_secret", redact = true }
+PUBLIC = { value = "first_public", redact = true }
+TOML
+cat <<'TOML' >mise.toml
+redactions = ["PATTERN", "CALLER"]
+[env]
+REPLACED = { value = "second_secret", tools = true }
+PUBLIC = { value = "second_public", tools = true, redact = false }
+PATTERN = { value = "pattern_secret", tools = true }
+CALLER = { default = "x", tools = true }
+
+[tasks.a]
+run = 'echo $REPLACED $PUBLIC $PATTERN $CALLER'
+
+# A task can ask for a value to be masked that the config leaves readable.
+[tasks.masks]
+env = { PUBLIC = { required = true, redact = true } }
+run = 'echo $PUBLIC'
+[tasks.requires]
+env = { PUBLIC = { required = true } }
+run = 'echo $PUBLIC'
+TOML
+cat <<'SH' >mise-tasks/file
+#!/usr/bin/env bash
+#MISE env={PUBLIC = { required = true }}
+echo $REPLACED $PUBLIC $PATTERN $CALLER
+SH
+cat <<'SH' >mise-tasks/file-masks
+#!/usr/bin/env bash
+#MISE env={PUBLIC = { required = true, redact = true }}
+echo $PUBLIC
+SH
+chmod +x mise-tasks/*
+export CALLER=caller_secret
+assert "mise run a" "[redacted] second_public [redacted] [redacted]"
+assert "mise run masks" "[redacted]"
+assert "mise run file-masks" "[redacted]"
+assert "mise run requires" "second_public"
+assert "mise run file" "[redacted] second_public [redacted] [redacted]"
+export MISE_ENV_CACHE=1 MISE_ENV_CACHE_REDACTED=1
+export __MISE_ENV_CACHE_KEY="dGVzdGtleXRlc3RrZXl0ZXN0a2V5dGVzdGtleXRlc3Q="
+mise env >/dev/null
+assert "mise run file" "[redacted] second_public [redacted] [redacted]"
