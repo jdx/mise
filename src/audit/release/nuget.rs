@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Version {
+pub struct Version {
     pub numbers: [u64; 4],
     pre: Vec<Label>,
 }
@@ -16,7 +16,7 @@ enum Label {
 }
 
 impl Version {
-    pub(super) fn parse(text: &str) -> Option<Self> {
+    pub fn parse(text: &str) -> Option<Self> {
         let text = text.split_once('+').map_or(text, |(version, _)| version);
         let (release, pre) = match text.split_once('-') {
             Some((release, pre)) => (release, Some(pre)),
@@ -46,19 +46,19 @@ impl Version {
         Some(Self { numbers, pre })
     }
 
-    pub(super) fn is_prerelease(&self) -> bool {
+    pub fn is_prerelease(&self) -> bool {
         !self.pre.is_empty()
     }
 
     /// Whether going to `new` can break what uses the package.
-    pub(super) fn breaks(&self, new: &Self) -> bool {
+    pub fn breaks(&self, new: &Self) -> bool {
         let ([major, minor, ..], [new_major, new_minor, ..]) = (self.numbers, new.numbers);
         major != new_major || major == 0 && minor != new_minor
     }
 
     /// Whether `new` is an update: newer, and a release unless this is a
     /// prerelease of the same one.
-    pub(super) fn leads_to(&self, new: &Self) -> bool {
+    pub fn leads_to(&self, new: &Self) -> bool {
         new > self && (!new.is_prerelease() || self.is_prerelease() && self.numbers == new.numbers)
     }
 }

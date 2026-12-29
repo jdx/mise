@@ -6284,9 +6284,9 @@ checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 
 [[package]]
 name = "jdix-conda"
-version = "1.10.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5bf4ab6df03f79cc20205cca7cfb8bb10c195756e55984d0d0a1207bc6d5c4b2"
+checksum = "2f26585f6f7333080d670c43cad43aef301186e531097f96400d3cf11c868107"
 dependencies = [
  "bzip2",
  "hex",
@@ -6305,9 +6305,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-core"
-version = "1.10.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc78d3b6b9c43478b4e195290f352e7993bc3096e3fdff281b87f074b99ff6a7"
+checksum = "d5bef75ee79bfabeb712ee40d7f168123d605f738fbd7f90067f95d70e373728"
 dependencies = [
  "http",
  "rustix 1.1.6",
@@ -6316,9 +6316,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-env"
-version = "1.10.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f62bccb91de5deb19183bce51d6dca20f7fc4065e48b41be68edcd6180e6db8"
+checksum = "a23847313676032a5919e60da2a003ec13a97d7dd58a7cfcedf22a3f28753846"
 dependencies = [
  "jdix-core",
  "sha2 0.11.3",
@@ -6326,9 +6326,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-index"
-version = "1.10.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a904efa8a127984fa76c9e24a58897eca604a66d52f03b42bf2732da91ac6c60"
+checksum = "64df0b0f35362965fa08435e748da84a10eec40e181a577b0b9053c4f72a6312"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -6341,9 +6341,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-lib"
-version = "1.10.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa74799326a179ce46596df164c652dc854101bc6d2678d839b823e235f5f3e0"
+checksum = "6db3b5e25dbdf426cc02b4c1982ac3f0532794d4e83a699ae90bb3824b637dcd"
 dependencies = [
  "getrandom 0.4.4",
  "jdix-core",
@@ -6354,15 +6354,16 @@ dependencies = [
  "jdix-store",
  "rustix 1.1.6",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "jdix-nix-build"
-version = "1.10.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "155d2d9771c7d3e1be6d8b8eb609202650021f849bdaaf3667a10ba9e3861274"
+checksum = "f1df82cecfe872f517d59e8aeddfec48ce65aca578d33644eb03b0147c330efa"
 dependencies = [
  "agent-bridle-fdguard",
  "base64 0.23.1",
@@ -6390,9 +6391,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-nix-eval"
-version = "1.10.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e5b1e14f069b6e42f5ec376136da6c8c6d359bde8ccb9db0acbf31ad3cfa72d"
+checksum = "ed661d575d33ca01a3fe3eec2267392c74af16dcf879670dbf1587c970b8a574"
 dependencies = [
  "hex",
  "jdix-core",
@@ -6408,9 +6409,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-relocate"
-version = "1.10.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e022e3d00a7dc0f4b7a3f41b7d28ef653ff846a7a22299bbe0745da63d95b517"
+checksum = "2889c7c88dadf69b04a329e0dd0f07655d6c8ca3660e24b29ba5a3b5d8055960"
 dependencies = [
  "crc32fast",
  "data-encoding",
@@ -6430,9 +6431,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-store"
-version = "1.10.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1ce9c5a71519f0ebdc303b2d38bf75924513ec5423cb29800509865a8f4dbb4"
+checksum = "76586da4e2583e76abb0445c4964a3697254ac46af20af765cfd765d9010f8bc"
 dependencies = [
  "base64 0.23.1",
  "bzip2",
@@ -7081,6 +7082,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzma-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
+dependencies = [
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "lzma-sys"
 version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7439,7 +7449,7 @@ dependencies = [
  "flate2",
  "hex",
  "jdx-tar",
- "lzma-rust2 0.26.1",
+ "lzma-rust2 0.27.0",
  "ruzstd",
  "serde",
  "serde_json",
