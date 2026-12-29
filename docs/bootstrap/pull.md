@@ -105,7 +105,9 @@ sudo mise bootstrap pull install --repo ... --allowed-signers ... --user admin
 ```
 
 The bootstrap still runs as root, and parts that need root, such as system
-files, LaunchDaemons, system services, and hooks, run as root. With `--user`:
+files, LaunchDaemons, system services, and hooks, run as root. A hook with
+[`run_as = "bootstrap-user"`](/bootstrap.html#run-as) runs as the account. With
+`--user`:
 
 - The bootstrap sees the account as `SUDO_USER`, `SUDO_UID`, and `SUDO_GID`,
   as if the account had run `sudo mise bootstrap`, and as
@@ -144,7 +146,8 @@ it a copy of the checkout (without `.git`) on stdin. That process unpacks the
 copy into `bootstrap-user/config` inside its own
 [state directory](/directories.html), normally
 `~/.local/state/mise/bootstrap-user/config`, which only the account can read,
-and applies the part from there without hooks.
+and applies the part from there without hooks. A hook with
+[`run_as = "bootstrap-user"`](/bootstrap.html#run-as) runs in the same directory.
 
 The first per-user part of a run replaces that directory. Each later part
 updates only what changed in root's checkout since, for example in a hook: it
@@ -186,11 +189,17 @@ the account. An entry with `state = "absent"` is removed the same way.
 
 This needs the account's systemd user manager to be running. systemd starts it
 when the account logs in and stops it after the last session ends, so on a
-server where nobody logs in as the account, enable lingering once:
+server where nobody logs in as the account, turn on
+[lingering](/bootstrap/accounts.html#linger) in the configuration:
 
-```sh
-sudo loginctl enable-linger admin
+```toml
+[bootstrap.users.admin]
+group = "admin"
+linger = true
 ```
+
+mise applies accounts first, so the same run then applies the units.
+`sudo loginctl enable-linger admin` does the same by hand.
 
 Without a running user manager, mise leaves these units and services as they
 are, applies everything else, and lists what it skipped in the follow-up
@@ -198,7 +207,7 @@ summary at the end of `pull.log`:
 
 ```text
 bootstrap: follow-up
-  - systemd: 2 unit(s) skipped (no systemd user manager runs for admin; `loginctl enable-linger admin` keeps one running)
+  - systemd: 2 unit(s) skipped (no systemd user manager runs for admin; `linger = true` in [bootstrap.users.admin] keeps one running)
 ```
 
 The commit still counts as applied. Once the user manager runs, apply it again

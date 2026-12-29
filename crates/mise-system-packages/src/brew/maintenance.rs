@@ -1243,7 +1243,7 @@ mod tests {
         );
 
         // without `opt` nothing says which keg is current
-        file::remove_file(&tmp.path().join("opt/jq"))?;
+        file::remove_file(tmp.path().join("opt/jq"))?;
         assert!(superseded_kegs(&poured, None)?.is_empty());
         Ok(())
     }

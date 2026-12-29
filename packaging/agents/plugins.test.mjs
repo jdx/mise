@@ -4,6 +4,7 @@ import {
   cpSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -11,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { miseEnv } from "./mise/environment.js";
 import v1 from "./mise/opencode-v1.js";
@@ -284,4 +286,86 @@ export const createLocalBashOperations = () => ({
   const onData = (data) => (out += data);
   await assert.rejects(bash.exec("fail", dir, { env, onData }), /aborted/);
   assert.match(out, /not trusted/);
+});
+
+test("OpenCode and Pi reuse a lookup until the config, its trust or the environment changes", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "mise agent reuse "));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const project = join(dir, "project");
+  const log = join(dir, "log");
+  mkdirSync(project);
+  const base = {
+    HOME: dir,
+    MISE_DATA_DIR: join(dir, "data"),
+    MISE_CONFIG_DIR: join(dir, "config"),
+    MISE_CACHE_DIR: join(dir, "cache"),
+    MISE_STATE_DIR: join(dir, "state"),
+    MISE_CEILING_PATHS: dir,
+    MISE_TRUSTED_CONFIG_PATHS: "",
+    MISE_OFFLINE: "1",
+    PATH: process.env.PATH,
+  };
+  mkdirSync(base.MISE_DATA_DIR);
+  const mise = (...args) =>
+    execFileSync("mise", args, { cwd: project, env: base, stdio: "ignore" });
+  // The template leaves a line in the log each time mise resolves [env].
+  const configure = async (value, options = "") => {
+    // A file changed in the same moment as the last lookup could look unchanged.
+    await setTimeout(100);
+    writeFileSync(
+      join(project, "mise.toml"),
+      `[env]\nPROBE = { value = "{{ exec(command='echo run >>\\"$LOG\\"; echo ${value}') }}"${options} }\n`,
+    );
+  };
+  // The first mise can fill its data directory, which the next lookup would take for a change.
+  mise("env");
+  const old = await v1();
+  let hook;
+  await v2.setup({
+    shell: { hook: (_, fn) => (hook = fn) },
+    skill: { transform() {} },
+  });
+  const adapters = {
+    async v1(env) {
+      const output = { env: { ...env } };
+      await old["shell.env"]({ cwd: project }, output);
+      return output.env.PROBE;
+    },
+    async v2(env) {
+      const input = { cwd: project, env: { ...env } };
+      await hook(input);
+      return input.env.PROBE;
+    },
+    // What pi.js calls for each command.
+    async pi(env) {
+      return (await miseEnv(project, env)).env.PROBE;
+    },
+  };
+  for (const [name, lookup] of Object.entries(adapters)) {
+    // Its own variable, so no adapter reuses what another one kept.
+    const env = { ...base, LOG: log, ADAPTER: name };
+    const expected = async (value, runs, why) => {
+      writeFileSync(log, "");
+      assert.equal(await lookup(env), value, `${name}: ${why}`);
+      const ran = readFileSync(log, "utf8").split("\n").length - 1;
+      assert.equal(ran, runs, `${name}: ${why}`);
+    };
+    await configure("one");
+    mise("trust");
+    await expected("one", 1, "first lookup");
+    await expected("one", 0, "second lookup");
+    await configure("two");
+    await expected("two", 1, "edited config");
+    await expected("two", 0, "edited config again");
+    mise("untrust");
+    await expected(undefined, 0, "untrusted config");
+    mise("trust");
+    await configure("secret", ", redact = true");
+    await expected("secret", 1, "redacted value");
+    await expected("secret", 1, "redacted value again");
+    assert.deepEqual(
+      readdirSync(join(base.MISE_STATE_DIR, "env-cache", "agent")),
+      [],
+    );
+  }
 });

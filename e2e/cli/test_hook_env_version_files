@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+
+# A version file such as .python-version that appears after a prompt, or after a lookup of an
+# agent plugin, is noticed like a new mise.toml, in a parent directory too.
+mkdir -p 3.1.0/bin 3.2.0/bin project/sub
+assert_succeed "mise link python@3.1.0 '$PWD/3.1.0'"
+assert_succeed "mise link python@3.2.0 '$PWD/3.2.0'"
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOT
+[settings]
+idiomatic_version_file_enable_tools = ["python"]
+[env]
+PROBE = "{{ exec(command='echo run >>$PWD/log; echo 1') }}"
+EOT
+cd project/sub
+version() {
+  grep -o 'installs/python/[0-9.]*' <<<"$1" | sort -u | cut -d/ -f3
+}
+# expect <full|reused> <version>
+expect() {
+  local ran=reused lookup
+  # A file changed in the same moment as the last run could look unchanged.
+  sleep 0.1
+  eval "$(mise hook-env -s bash)"
+  assert "echo '$(version "$PATH")'" "$2"
+  : >../../log
+  lookup="$(mise env --json --require-trust | jq -r .PATH)"
+  if [[ -s ../../log ]]; then ran=full; fi
+  assert "echo '$ran $(version "$lookup")'" "$1 $2"
+}
+expect full ""
+expect reused ""
+echo 3.1.0 >../.python-version
+expect full 3.1.0
+expect reused 3.1.0
+echo 3.2.0 >.python-version
+expect full 3.2.0
+expect reused 3.2.0
+rm .python-version
+expect full 3.1.0
+expect reused 3.1.0
+# With nothing changed since, the prompt does no work again.
+assert_empty "mise hook-env -s bash"

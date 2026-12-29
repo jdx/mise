@@ -304,26 +304,35 @@ impl Store {
     }
 }
 
-fn check_volume(path: &Path, parent: &File) -> Result<()> {
-    let volume = nix::sys::statfs::fstatfs(parent)?;
+/// Whether cleanup can trust the inode numbers of this file system.
+pub(super) fn can_clean_up(volume: &nix::sys::statfs::Statfs) -> bool {
     #[cfg(target_os = "linux")]
-    let supported = {
+    {
         use nix::sys::statfs::{EXT4_SUPER_MAGIC, FsType};
         // nix leaves XFS_SUPER_MAGIC out on musl, so spell out the magic
         // ("XFSB") to keep the musl release targets building.
         const XFS_SUPER_MAGIC: FsType = FsType(0x5846_5342);
+        matches!(volume.filesystem_type(), EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        volume.filesystem_type_name() == "apfs"
+    }
+}
+
+fn check_volume(path: &Path, parent: &File) -> Result<()> {
+    let volume = nix::sys::statfs::fstatfs(parent)?;
+    #[cfg(target_os = "linux")]
+    {
         let mounts = fs::read("/proc/self/mountinfo")?;
         let visible = crate::linux_mounts::visible(&mounts);
         ensure!(
             !visible.is_empty() && visible.iter().all(|m| !m.mount_point.starts_with(path)),
             "cannot collect a mounted Nix root or cross a nested mount"
         );
-        matches!(volume.filesystem_type(), EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC)
-    };
-    #[cfg(target_os = "macos")]
-    let supported = volume.filesystem_type_name() == "apfs";
+    }
     ensure!(
-        supported,
+        can_clean_up(&volume),
         "mise can only clean up a Nix store on ext4, XFS or APFS. {} is on another file system, \
          such as Btrfs, ZFS or the overlay of a container. Installed tools work there, but \
          unused packages stay on disk",
