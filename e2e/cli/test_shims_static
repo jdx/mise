@@ -225,6 +225,21 @@ write_global 2.0.0
 mise reshim
 assert_succeed "$is_static"
 
+# so is an edit of a file that global config includes
+echo 'include = ["shared.toml"]' >"$config"
+echo '[tools]
+jq = { version = "2.0.0", shim = "static" }' >"$MISE_CONFIG_DIR/shared.toml"
+mise env >/dev/null
+assert_succeed "$is_static"
+runs . 2.0.0
+sed -i 's/2.0.0/3.0.0/' "$MISE_CONFIG_DIR/shared.toml"
+mise env >/dev/null
+assert_succeed "$is_static"
+runs . 3.0.0
+rm "$MISE_CONFIG_DIR/shared.toml"
+write_global 2.0.0
+mise reshim
+
 # a project's alias gives no other meaning to the global version
 mkdir aliased
 cat >aliased/mise.toml <<'TOML'

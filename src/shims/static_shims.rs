@@ -83,13 +83,28 @@ struct Index {
 struct GlobalConfig {
     /// A hash of where mise looks for it, which a variable can change for one command.
     place: String,
-    /// A hash of its files and lockfiles.
+    /// The files it includes, where mise keeps its copies of them.
+    included: BTreeSet<String>,
+    /// A hash of its files, those it includes, and its lockfiles.
     contents: String,
 }
 
 impl GlobalConfig {
-    /// As it is now, for a command that selects no environment.
-    fn current() -> Self {
+    /// The one `config` was loaded from, as it is now.
+    fn of(config: &Config) -> Self {
+        let included = config
+            .config_files
+            .iter()
+            .filter(|(path, _)| is_global_config(path))
+            .flat_map(|(_, cf)| cf.included_paths())
+            .filter_map(|path| path.to_str().map(str::to_string))
+            .collect();
+        Self::current(included)
+    }
+
+    /// As it is now, for a command that selects no environment. A change of what it includes is
+    /// one of its own text, so the files it `included` before are the ones to look at.
+    fn current(included: BTreeSet<String>) -> Self {
         let environments = TaskEnvironments::unselected();
         let (overrides, global, system) = global_config_files_for_task(&environments.with_auto);
         let files: Vec<PathBuf> = [overrides, global, system].into_iter().flatten().collect();
@@ -101,6 +116,7 @@ impl GlobalConfig {
         let contents: Vec<(PathBuf, Option<Vec<u8>>)> = files
             .into_iter()
             .chain(locks)
+            .chain(included.iter().map(PathBuf::from))
             .map(|path| {
                 let contents = fs::read(&path).ok();
                 (path, contents)
@@ -114,6 +130,7 @@ impl GlobalConfig {
         ];
         Self {
             place: hash::hash_to_str(&place),
+            included,
             contents: hash::hash_to_str(&contents),
         }
     }
@@ -481,7 +498,7 @@ impl StaticShims {
         let Some(projects) = &configured.projects else {
             return Ok(plan);
         };
-        plan.config = (!cfg!(windows)).then(GlobalConfig::current);
+        plan.config = (!cfg!(windows)).then(|| GlobalConfig::of(config));
         let why_not = if cfg!(windows) {
             Some("is not available on Windows yet".to_string())
         } else if !Settings::get().experimental_enabled(&mise_config::experimental::STATIC_SHIMS) {
@@ -542,6 +559,7 @@ impl StaticShims {
     /// Find the executables of the global tools that ask for static shims.
     async fn find_targets(&mut self, config: &Arc<Config>, desired: &DesiredShims) -> Result<()> {
         let config = &Box::pin(outside_projects(config)).await?;
+        self.config = Some(GlobalConfig::of(config));
         let Some(global) =
             runtime_symlinks::global_toolset(config, crate::toolset::ConfigScope::GlobalOnly).await
         else {
@@ -808,7 +826,7 @@ pub async fn ensure_static_shims(config: &Arc<Config>) {
     let Some(index) = read_index(&shims_dir) else {
         return;
     };
-    let current = GlobalConfig::current();
+    let current = GlobalConfig::current(index.config.included.clone());
     // With global config from another place, for this command alone, the usual one can count as the
     // config of a project, such as the home directory. That says nothing about the shims.
     if index.config.place != current.place {
