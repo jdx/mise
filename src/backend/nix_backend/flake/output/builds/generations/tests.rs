@@ -369,7 +369,7 @@ fn a_damaged_record_keeps_the_builds_of_its_output() -> Result<()> {
 fn an_entry_that_cannot_be_listed_keeps_only_what_it_may_need() -> Result<()> {
     let fixture = Fixture::new()?;
     let old = fixture.build(1, "one", "old", 90)?;
-    fixture.build(2, "one", "new", 0)?;
+    fixture.build(2, "one", "new", 60)?;
     let unpinned = fixture.build(3, "two", "old", 90)?;
     fs::remove_file(fixture.pin(&unpinned))?;
     fs::File::open(unpinned.join("a".repeat(16)))?.set_modified(fixture.now - DAY * 90)?;
@@ -382,12 +382,25 @@ fn an_entry_that_cannot_be_listed_keeps_only_what_it_may_need() -> Result<()> {
     assert!(err.contains(records.to_str().unwrap()), "{err}");
     assert!(old.exists() && !unpinned.join("a".repeat(16)).exists());
     fs::remove_file(entry)?;
-    // One of the builds only keeps itself.
+    // It could be the build that was used last, of the same sources as the old one.
+    fs::create_dir(fixture.projects.join("gone"))?;
+    let gone = fixture.build_in("gone", 4, "one", "old", 90)?;
+    fs::remove_dir(fixture.projects.join("gone"))?;
     let local = fixture.root.join("runtime/local");
-    fs::write(local.join("unlistable"), "")?;
+    let entry = local.join("unlistable");
+    fs::write(&entry, "")?;
     let err = fixture.collect().unwrap_err().to_string();
     assert!(err.contains(local.to_str().unwrap()), "{err}");
-    assert!(!old.exists());
+    assert!(old.exists() && !gone.exists());
+    fs::remove_file(entry)?;
+    let last = fixture.build(5, "one", "old", 30)?;
+    fixture.collect()?;
+    assert!(old.exists());
+    // Now the one from other sources is the last. The cleanup has just removed that.
+    fixture.used(&last, 80)?;
+    fixture.build(2, "one", "new", 60)?;
+    fixture.collect()?;
+    assert!(!old.exists() && !last.exists());
     Ok(())
 }
 
@@ -580,6 +593,7 @@ fn a_build_that_another_cleanup_took_is_no_error() -> Result<()> {
         fixture.now,
         &mut Errors::default(),
     )?
+    .list
     .remove(0);
     fs::rename(&dir, fixture.root.join("taken"))?;
     assert!(
@@ -749,7 +763,7 @@ fn a_build_without_its_inputs_goes_with_the_note_of_that() -> Result<()> {
         fixture.now,
         &mut Errors::default(),
     )?;
-    let selection = selections.iter().find(|s| s.dir == old).unwrap();
+    let selection = selections.list.iter().find(|s| s.dir == old).unwrap();
     assert!(selection.is_finished() && old.join(".emptied").exists());
     // Interrupted before it moves the folder. The next build in it has its inputs.
     selection.forget()?;
