@@ -8296,7 +8296,10 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
         // That option vouches for its own URL only: an asset URL from a
         // lockfile or a release listing that names another tag adds nothing.
         let elsewhere = tags(&[("platform_linux_x64_url", &url)], "1.0.0", "v0.9.0");
-        assert!(!elsewhere.contains(&"v0.9.0".to_string()), "{elsewhere:?}");
+        assert!(
+            !elsewhere.iter().any(|i: &String| i == "v0.9.0"),
+            "{elsewhere:?}"
+        );
         assert_eq!(elsewhere.last().unwrap(), "build-42");
         // The option's tag is read after rendering it for the version.
         let templated =
@@ -8315,13 +8318,17 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
         // (that stays keyed by tool name + version) — `tool_alias` is the way to
         // install multiple binaries from one repo into distinct dirs.
         let keys = install_time_option_keys();
-        assert!(keys.contains(&"matching".to_string()));
-        assert!(keys.contains(&"matching_regex".to_string()));
+        assert!(keys.iter().any(|i| i == "matching"));
+        assert!(keys.iter().any(|i| i == "matching_regex"));
     }
 
     #[test]
     fn test_additional_asset_patterns_is_an_install_time_key() {
-        assert!(install_time_option_keys().contains(&"additional_asset_patterns".to_string()));
+        assert!(
+            install_time_option_keys()
+                .iter()
+                .any(|i| i == "additional_asset_patterns")
+        );
     }
 
     #[test]
@@ -8784,8 +8791,7 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             // (gitlab/forgejo inherit github's list via the routing in mod.rs).
             let itk = crate::backend::option_spec::install_time_option_keys_for_type(&backend_type);
             assert!(
-                itk.contains(&"matching".to_string())
-                    && itk.contains(&"matching_regex".to_string()),
+                itk.iter().any(|i| i == "matching") && itk.iter().any(|i| i == "matching_regex"),
                 "matching/matching_regex must be install-time keys for {backend_type:?}"
             );
             // ...including the per-platform `platforms.<target>.matching` form the

@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+
+# mise keeps the inputs of every local Nix build. The cleanup removes those of old sources.
+# Needs a network for jq, for the static BusyBox that nixpkgs starts from, and on
+# macOS for nixpkgs and its Bash.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64) system=x86_64-linux turns=60 ;;
+  macos-arm64) system=aarch64-darwin turns=120 ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: local Nix builds need a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="$PWD"
+# Only mise's own root is cleaned, and that needs a short path.
+nix_tmp=$(mktemp -d /tmp/mn.XXXXXX)
+trap 'chmod -R u+w "$nix_tmp" && rm -rf "$nix_tmp"' EXIT
+export HOME="$nix_tmp/h" MISE_DATA_DIR="$nix_tmp/h/data"
+unset MISE_NIX_ROOT MISE_NIX_AUTO_GC
+mkdir -p "$MISE_DATA_DIR"
+chmod 700 "$HOME" "$MISE_DATA_DIR"
+kept="$HOME/.mpkg/runtime/local"
+pins="$MISE_DATA_DIR/nix-local-pins"
+
+mkdir project
+cd project || exit
+cat >flake.nix <<'NIX'
+{
+  outputs = inputs:
+    let
+      system = builtins.replaceStrings [ "\n" ] [ "" ] (builtins.readFile ./system);
+      sh = if system == "aarch64-darwin" then "${inputs.nixpkgs.legacyPackages.${system}.bash}/bin/bash" else derivation {
+        inherit system;
+        name = "busybox";
+        builder = "/unused";
+        outputHashMode = "recursive";
+        outputHashAlgo = "sha256";
+        outputHash = "1m08r8mq0k8fv7nccf3f7x4116dd4appcs2zm4zmccy10jfw9d22";
+      };
+      applet = if system == "aarch64-darwin" then [ ] else [ "sh" ];
+      make = script: { inherit system; builder = sh; args = applet ++ [ "-c" script ]; };
+      stdenv = derivation (make "echo > $out" // { name = "mise-e2e-stdenv"; shell = sh; });
+      # This shell has no `sleep` and can't count.
+      wait = builtins.replaceStrings [ "\n" ] [ "" ] (builtins.readFile ./wait);
+      many = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20";
+      loop = "for a in ${many}; do for b in ${many}; do for c in ${many}; do for d in ${many}; do :; done; done; done; done";
+    in {
+      packages.${system}.default = derivation (make
+        "echo it runs; for i in ${wait}; do ${loop}; done; echo ${builtins.readFile ./source} > $out" // {
+          name = "mise-e2e-cleanup";
+          inherit stdenv;
+        });
+    };
+}
+NIX
+echo "$system" >system
+if [[ $MISE_PLATFORM_OS == macos ]]; then
+  awk '/^  outputs/ { print "  inputs.nixpkgs.url = \"github:NixOS/nixpkgs/dd3cfcafd3168dacca0c76edcb40f60247041ade\";" } 1' flake.nix >with-input
+  mv with-input flake.nix
+  assert_succeed "mise nix lock"
+fi
+echo >wait
+
+build() {
+  printf '%s' "$1" >source
+  built=$(mise nix build)
+  assert "cat '$built'" "$1"
+}
+# Which sources there are builds of, by the output in each.
+builds() {
+  find "$kept" -type f -name '*-mise-e2e-cleanup' -exec cat {} + | sort | xargs
+}
+export -f builds
+export kept
+# As if so many more days had gone by, for all files that say when a build was used.
+days_later() {
+  find "$kept" \( -name .origin.json -o -name receipt \) -exec perl -e '
+    my $days = shift;
+    for (@ARGV) { my @s = stat; utime($s[8] - $days * 86400, $s[9] - $days * 86400, $_) }
+  ' "$1" {} +
+}
+
+cp -r . "$nix_tmp/saved"
+build one
+sleep 1
+build two
+days_later 6
+sleep 1
+build three
+assert "builds" "one three two"
+days_later 2
+assert_succeed "MISE_NIX_AUTO_GC=0 mise nix build"
+assert "builds" "one three two"
+
+# Not while another build runs.
+seq "$turns" | xargs >wait
+printf slow >source
+mise nix build >"$nix_tmp/slow.log" 2>&1 &
+slow=$!
+for _ in {1..300}; do
+  grep -q "it runs" "$nix_tmp/slow.log" && break
+  sleep 0.1
+done
+assert_contains "cat $nix_tmp/slow.log" "it runs"
+echo >wait
+build three
+assert "builds" "one three two"
+wait "$slow" || fail "the slow build failed: $(<"$nix_tmp/slow.log")"
+# The slow one cleaned up when it was done.
+assert "builds" "slow three"
+assert "find '$pins' -type f ! -name '*.*' | wc -l | xargs" "2"
+
+# The last build stays however old it is, and works offline.
+days_later 400
+MISE_OFFLINE=1 build three
+assert "builds" "three"
+# Older sources are built again.
+printf one >source
+assert_fail "MISE_OFFLINE=1 mise nix build"
+build one
+assert "builds" "one three"
+
+# A cleanup that was interrupted while it deleted is finished.
+mkdir "$HOME/.mpkg/runtime/builds/.removing-local-1-1"
+assert_succeed "mise nix build"
+assert_fail "test -e '$HOME/.mpkg/runtime/builds/.removing-local-1-1'"
+
+# The last build goes too once the folder of the project is gone.
+gone() {
+  cd ..
+  rm -r project
+  days_later "$1"
+}
+printf last >source
+assert_succeed "mise nix build"
+gone 6
+assert_contains "mise nix store gc --dry-run 2>&1" "[dryrun] 0 old local builds"
+days_later 1
+assert_contains "mise nix store gc --dry-run 2>&1" "project#packages.$system.default, as that folder is gone"
+assert_contains "builds" "last"
+assert_contains "mise nix store gc 2>&1" "project#packages.$system.default, as that folder is gone"
+assert "builds" ""
+assert "find '$pins' -type f | wc -l | xargs" "0"
+
+# Also for someone who only installs tools from then on.
+cp -r "$nix_tmp/saved" project
+cd project || exit
+build one
+gone 7
+assert "builds" "one"
+assert_succeed "MISE_NIX_AUTO_GC=0 mise install nix:jq@1.8.2"
+assert "builds" "one"
+assert_succeed "mise uninstall nix:jq@1.8.2"
+assert "builds" ""

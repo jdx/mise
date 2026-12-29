@@ -12,15 +12,20 @@ description: "[experimental] Reclaim unreferenced signed objects in mise-managed
 [experimental] Reclaim unreferenced signed objects in mise-managed Nix stores
 
 Only dedicated stores mise created. Requires a reliable clock and
-exclusive use by registry-aware clients. Does not remove installed tools
-or flake data. A first observation starts seven days of grace. Each run
+exclusive use by registry-aware clients. Does not remove installed tools.
+A first observation starts seven days of grace. Each run
 removes up to 32 objects per store. Use --dry-run to count unowned
 objects before grace and batch limits, without advancing the timer.
 
+Also removes and lists the sources and tools that mise kept of old local
+flake builds. They are old if nothing used them for seven days, and the
+same package or shell was built from newer sources or the project's folder
+is gone.
+
 After Nix installs and tool removals, mise also checks eligible stores
-it created, removing up to eight objects per store per day. After
-`mise nix build`, it likewise removes unused build outputs. Set
-MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
+it created, removing up to eight objects per store per day. Then, and
+after `mise nix build`, it likewise removes unused build outputs and old
+local builds. Set MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
 
 ## Flags
 - **`-n --dry-run`** — Count unowned objects without removing anything or advancing the timer

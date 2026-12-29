@@ -1044,7 +1044,7 @@ fn preprocess_args_for_naked_run(cmd: &usage_rs::Command<'_>, args: &[String]) -
 
     // If there's already a '--' separator, let clap handle the naked task path.
     // escape_task_args will still protect task-side flags after the separator.
-    if args.contains(&"--".to_string()) {
+    if args.iter().any(|i| i == "--") {
         return args.to_vec();
     }
 

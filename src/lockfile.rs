@@ -10457,11 +10457,19 @@ fn handle_lockfile_read_error(err: Report, lockfile_path: &Path) -> Lockfile {
         return Lockfile::default();
     }
     // For other errors (parse errors, permission issues), warn the user
-    // as this could indicate data loss or corruption
-    warn!(
-        "failed to read lockfile {} (possible corruption): {err:?}",
-        display_path(lockfile_path)
-    );
+    // as this could indicate data loss or corruption. Several caches read the
+    // same file, and each of them ends up here.
+    static WARNED: Lazy<Mutex<HashSet<PathBuf>>> = Lazy::new(Default::default);
+    let first = WARNED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(lockfile_path.to_path_buf());
+    if first {
+        warn!(
+            "failed to read lockfile {} (possible corruption): {err:?}",
+            display_path(lockfile_path)
+        );
+    }
     Lockfile::default()
 }
 

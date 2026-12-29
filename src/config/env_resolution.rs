@@ -158,6 +158,7 @@ impl Config {
                 tool_add_paths_below: Vec::new(),
                 watch_files: cached.watch_files.clone(),
                 has_uncacheable: false,
+                from_cache: true,
             };
             // Keep only explicit wrappers in the non-tool environment. Tool-derived
             // wrappers are selected later, after sourced env and tool templates resolve.

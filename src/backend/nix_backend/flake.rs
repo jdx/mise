@@ -14,6 +14,7 @@ mod imports;
 mod inputs;
 mod lock;
 mod output;
+pub(super) use output::builds::{clean as clean_local_builds, collect_local_builds};
 mod project;
 mod revision;
 mod run;
@@ -650,7 +651,7 @@ fn explain(
     if can_raise_limits && text.contains("evaluator limits") {
         return error.wrap_err(format!(
             "the flake in {} needs a larger evaluation. Retry with --large-eval, which can use \
-             over 2 GiB of memory",
+             over 4 GiB of memory",
             display_path(&dir)
         ));
     }
@@ -810,7 +811,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                     #[cfg(target_os = "linux")]
                     {
                         imports::realize(
-                            &project.root,
+                            (&project.root, project.flake_bytes()),
                             &root,
                             &build_import,
                             producer,
@@ -836,7 +837,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                     &fetched,
                     |producer| {
                         imports::realize(
-                            &project.root,
+                            (&project.root, project.flake_bytes()),
                             &root,
                             &build_import,
                             producer,

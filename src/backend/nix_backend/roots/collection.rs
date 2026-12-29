@@ -36,10 +36,12 @@ impl NixRoot {
             std::env::var_os("MISE_NIX_ROOT").is_none(),
             "cannot collect a custom MISE_NIX_ROOT"
         );
+        // First, as this works on every file system.
+        let builds = super::super::flake::collect_local_builds(dry_run)?;
         let client = Client::default();
         let purpose = Purpose::Cleanup(check_volume);
         let stores = Stores::lock(&dirs::DATA, &short_root()?, &client, purpose)?;
-        if stores.managed.is_empty() {
+        if stores.managed.is_empty() && !builds {
             info!("No managed Nix store found");
         }
         for store in &stores.managed {
@@ -340,7 +342,7 @@ fn check_volume(path: &Path, parent: &File) -> Result<()> {
 
 // A workload may outlive its supervisor. Only the launcher can clear its
 // marker after confirmed exit. Never rely on a PID, elapsed time or Drop.
-fn lock_runtime(root: &Path) -> Result<Option<File>> {
+pub(in crate::backend::nix_backend) fn lock_runtime(root: &Path) -> Result<Option<File>> {
     let runtime = root.join("runtime");
     if !present(&runtime)? {
         return Ok(None);

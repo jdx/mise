@@ -745,6 +745,6 @@ mod tests {
         .unwrap();
         assert_eq!(plan.remove, BTreeSet::from(["FOO".to_string()]));
         assert!(plan.matches(&inherited, "cargo"));
-        assert!(plan.watched.contains(&"FOO".to_string()));
+        assert!(plan.watched.iter().any(|i| i == "FOO"));
     }
 }
