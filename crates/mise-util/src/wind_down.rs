@@ -102,6 +102,14 @@ pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }
 
+/// After an error of guarded work: if a signal caused it and also ends mise, this doesn't
+/// return, and mise exits meanwhile.
+pub async fn wait_for_exit() {
+    if interrupted() && (ending() || termination_signal().is_some()) {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Whether mise waits for a program that got the signal too.
 fn awaits_program() -> bool {
     PROGRAMS.load(Ordering::SeqCst) != 0 && termination_signal().is_some()

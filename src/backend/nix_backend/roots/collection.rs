@@ -11,7 +11,7 @@ use jdix_lib::nix::{
     gc::{Collected, Registry, Root, RootKind},
 };
 use jdx_err::{Result, WrapErr, ensure};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -339,7 +339,7 @@ fn check_volume(path: &Path, parent: &File) -> Result<()> {
     let volume = nix::sys::statfs::fstatfs(parent)?;
     #[cfg(target_os = "linux")]
     {
-        let mounts = fs::read("/proc/self/mountinfo")?;
+        let mounts = std::fs::read("/proc/self/mountinfo")?;
         let visible = crate::linux_mounts::visible(&mounts);
         ensure!(
             !visible.is_empty() && visible.iter().all(|m| !m.mount_point.starts_with(path)),
