@@ -114,6 +114,48 @@ include = ["git::https://example.test/org/platform.git//base/mise.toml?ref=main"
 TOML
 assert "version_of tiny" "3"
 
+# Files from one repository at one commit share one clone, also with task includes
+# from it. Files at one branch share one fresh clone.
+mkdir gitsrc/tasks
+cat >gitsrc/base/other.toml <<'TOML'
+[tools]
+shellcheck = "0.9"
+TOML
+cat >gitsrc/tasks/shared.toml <<'TOML'
+[shared-task]
+run = "echo shared"
+TOML
+git -C gitsrc add base/other.toml tasks/shared.toml
+git -C gitsrc -c user.email=e2e@example.com -c user.name=e2e commit -q -m other
+GIT_SHA="$(git -C gitsrc rev-parse HEAD)"
+clones() {
+  mise cache clear >/dev/null 2>&1
+  MISE_DEBUG=1 mise tasks ls 2>&1 | grep -c "cloning https://example.test/org/platform.git"
+}
+export -f clones
+cat >mise.toml <<TOML
+include = [
+  "git::https://example.test/org/platform.git//base/mise.toml?ref=$GIT_SHA",
+  "git::https://example.test/org/platform.git//base/other.toml?ref=$GIT_SHA",
+]
+
+[task_config]
+includes = ["git::https://example.test/org/platform.git//tasks?ref=$GIT_SHA"]
+TOML
+assert "clones" "1"
+assert "version_of tiny" "3"
+assert "version_of shellcheck" "0.9"
+assert "mise run shared-task" "shared"
+cat >mise.toml <<TOML
+include = [
+  "git::https://example.test/org/platform.git//base/mise.toml?ref=main",
+  "git::https://example.test/org/platform.git//base/other.toml?ref=main",
+]
+TOML
+assert "clones" "1"
+assert "version_of tiny" "3"
+assert "version_of shellcheck" "0.9"
+
 # A git include must point at a .toml file (checked before any fetch).
 cat >mise.toml <<TOML
 include = ["git::https://github.com/jdx/mise.git//tasks?ref=main"]
