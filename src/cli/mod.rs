@@ -504,7 +504,7 @@ impl Commands {
                 | Self::Status(_)
                 | Self::Usage(_)
                 | Self::Version(_)
-        )
+        ) && !matches!(self, Self::Daemons(cmd) if cmd.is_completion_query())
     }
 
     /// Who ran this command, as far as trust is concerned: a shell integration runs some without
@@ -526,6 +526,7 @@ impl Commands {
     /// loads the current directory's config, which `trust` and `untrust` are
     /// deciding about and so must not load. `lock --check` only reads the
     /// lockfile, so it must not uninstall tools either, and `status` only reads.
+    /// `daemons ls --complete` runs when the user presses Tab.
     fn allows_tool_purgatory_auto_prune(&self) -> bool {
         !matches!(
             self,
@@ -543,6 +544,7 @@ impl Commands {
                 | Self::Untrust(_)
         ) && !matches!(self, Self::Lock(cmd) if cmd.check)
             && !matches!(self, Self::Nix(cmd) if cmd.is_store_gc() || cmd.is_lock_check())
+            && !matches!(self, Self::Daemons(cmd) if cmd.is_completion_query())
     }
 
     /// Whether running this command is the user's decision to run the project's code. Asking for
@@ -671,6 +673,7 @@ fn allows_cache_auto_prune(command: Option<&Commands>, dry_run_requested: bool) 
     !dry_run_requested
         && !matches!(command, Some(Commands::Cache(_) | Commands::Status(_)))
         && !matches!(command, Some(Commands::Nix(cmd)) if cmd.is_store_gc() || cmd.is_lock_check())
+        && !matches!(command, Some(Commands::Daemons(cmd)) if cmd.is_completion_query())
 }
 
 fn has_dry_run_flag(args: &[String], allow_short: bool) -> bool {
@@ -2681,6 +2684,24 @@ mod tests {
                 .as_ref()
                 .is_some_and(Commands::allows_tool_purgatory_auto_prune)
         );
+    }
+
+    /// Completion starts this query when the user presses Tab, so it must only read.
+    #[test]
+    fn daemon_completion_query_skips_updates_and_pruning() {
+        let maintains = |args: &[&str]| {
+            let command = parse_cli(args).unwrap().command.unwrap();
+            [
+                command.allows_auto_update(),
+                command.allows_tool_purgatory_auto_prune(),
+                allows_cache_auto_prune(Some(&command), false),
+            ]
+        };
+        assert_eq!(
+            maintains(&["mise", "daemons", "ls", "--complete"]),
+            [false; 3]
+        );
+        assert_eq!(maintains(&["mise", "daemons", "ls"]), [true; 3]);
     }
 
     #[test]

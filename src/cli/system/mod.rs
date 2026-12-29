@@ -17,7 +17,7 @@ fn complete_configured_packages(
     ctx: &usage_rs::complete::CompleteCtx<'_>,
     manager: Option<&[u8]>,
 ) -> Vec<usage_rs::complete::Candidate<'static>> {
-    let Some(mut child) = super::completion::mise_for_line(ctx) else {
+    let Some((_, mut child)) = super::completion::mise_for_line(ctx) else {
         return vec![];
     };
     let output = child
