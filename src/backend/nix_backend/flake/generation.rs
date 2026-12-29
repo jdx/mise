@@ -209,11 +209,22 @@ pub(super) fn forget_emptied(pin: &Path, generations: &Path) -> Result<()> {
     if !generations.join(EMPTIED).try_exists()? {
         return Ok(());
     }
-    if let Some((id, _)) = read_pin(pin)? {
-        // The pin last: without it nobody finds the build again after an interruption.
-        crate::file::remove_all(generations.join(id))?;
+    // The pin first, so that it never names a build that is gone. The mark goes
+    // last: if this is interrupted, the next one deletes the rest.
+    if read_pin(pin)?.is_some() {
         fs::remove_file(pin)?;
         gc::sync_dir(pin.parent().unwrap())?;
+    }
+    for entry in fs::read_dir(generations)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        if name.len() == ID
+            && name.iter().all(u8::is_ascii_alphanumeric)
+            && entry.file_type()?.is_dir()
+        {
+            crate::file::remove_all(entry.path())?;
+        }
     }
     fs::remove_file(generations.join(EMPTIED))?;
     Ok(())
@@ -684,6 +695,36 @@ mod tests {
             err.contains(&hint) && err.ends_with("Nix build pin"),
             "{err}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn forgetting_an_emptied_build_continues_after_an_interruption() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let generations = dir.path().join("generations");
+        let work = generations.join("a".repeat(ID));
+        let pin = dir.path().join("key");
+        let setup = |with_pin: bool| -> Result<()> {
+            fs::create_dir_all(&work)?;
+            fs::write(work.join("receipt"), "{}")?;
+            if with_pin {
+                fs::write(&pin, [b'a'; ID + 32])?;
+                fs::set_permissions(&pin, fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        };
+        // Without the mark, the build still has its inputs.
+        setup(true)?;
+        forget_emptied(&pin, &generations)?;
+        assert!(pin.exists() && work.exists());
+        // The second time, an earlier attempt got only as far as the pin.
+        for with_pin in [true, false] {
+            setup(with_pin)?;
+            File::create(generations.join(EMPTIED))?;
+            forget_emptied(&pin, &generations)?;
+            assert!(!pin.exists());
+            assert_eq!(fs::read_dir(&generations)?.count(), 0);
+        }
         Ok(())
     }
 
