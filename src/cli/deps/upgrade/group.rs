@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail, eyre};
+use eyre::{OptionExt, Result, WrapErr, bail, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
@@ -12,10 +12,12 @@ use serde::{Deserialize, Serialize};
 use super::advisories::ActionAdvisories;
 use super::ci::actions;
 use super::go_majors::MajorPlan;
+use super::known::Known;
 use super::limits::Limits;
+use super::planner::Planner;
 use super::{
     DepsUpgrade, Planned, PlannedChange, PlannedEdit, ProjectLock, Upgrades, custom, discover,
-    planner, publishing_token_vars,
+    pins, planner, publishing_token_vars,
 };
 use crate::config::Config;
 use crate::deps::DepsCommand;
@@ -131,6 +133,13 @@ enum Affected {
     /// In workflows: these are the ones the update changes. It cannot fix another
     /// one, which is held back, so neither does it wait for that.
     Actions(Vec<actions::Vulnerable>, BTreeSet<PathBuf>),
+    Planned {
+        provider: &'static str,
+        exclude_paths: Vec<PathBuf>,
+        known: Known,
+        /// The packages that share a version. Only one of them names the update.
+        together: Vec<BTreeSet<String>>,
+    },
 }
 
 impl Security {
@@ -161,6 +170,19 @@ impl Security {
                 };
                 paths.iter().all(is_fixed)
             }
+            Affected::Planned {
+                provider,
+                exclude_paths,
+                known,
+                ..
+            } => {
+                let planner = planner::find(provider).ok_or_eyre("no such provider")?;
+                let root = std::env::current_dir()?;
+                match planner.versions_at(&root, exclude_paths, name, &read)? {
+                    Some(versions) => known.are_fixed(name, versions).await?,
+                    None => false,
+                }
+            }
         })
     }
 }
@@ -169,7 +191,7 @@ impl Security {
 pub(in crate::cli) fn has_advisories(provider: &str) -> bool {
     matches!(
         provider,
-        "cargo" | "npm" | "uv" | "bundler" | "go" | "github-actions"
+        "cargo" | "npm" | "uv" | "bundler" | "go" | "composer" | "nuget" | "github-actions"
     )
 }
 
@@ -753,7 +775,10 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
         let mut opts = options(req);
         let mut security = None;
         if req.security {
-            let found = vulnerable_actions(req, only.as_deref()).await?;
+            let found = match provider {
+                "github-actions" => vulnerable_actions(req, only.as_deref()).await?,
+                _ => vulnerable_packages(planner, req, &opts, only.as_deref()).await?,
+            };
             opts.package = found.taken.iter().cloned().collect();
             let nothing = opts.package.is_empty();
             security = Some(found);
@@ -910,12 +935,25 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
 impl Security {
     /// Leaves out what was found but not planned: `packages` are.
     fn keep_planned(&mut self, packages: &[Package]) -> Result<()> {
-        let planned = |name: &String| packages.iter().any(|package| package.name == *name);
+        let (together, why) = match &self.found {
+            Affected::Planned { together, .. } => (
+                together.as_slice(),
+                "a requirement, another package or the release age keeps it out, or it is a breaking update, which needs `bump = true`",
+            ),
+            _ => (
+                &[][..],
+                "a breaking update needs `bump = true`, and arbitre needs a tag with the full version and a `uses` on a line of its own",
+            ),
+        };
+        let is_named = |name: &String| packages.iter().any(|package| package.name == *name);
+        let planned = |name: &String| {
+            let mut together = together.iter().filter(|packages| packages.contains(name));
+            is_named(name) || together.any(|packages| packages.iter().any(is_named))
+        };
         for name in std::mem::take(&mut self.taken) {
             if planned(&name) {
                 self.taken.insert(name);
             } else {
-                let why = "a breaking update needs `bump = true`, and arbitre needs a tag with the full version and a `uses` on a line of its own";
                 self.limited.insert(name, why);
             }
         }
@@ -956,6 +994,47 @@ async fn vulnerable_actions(req: &Request, only: Option<&[String]>) -> Result<Se
         }
     }
     found.found = Affected::Actions(vulnerable, Default::default());
+    Ok(found)
+}
+
+/// The same for the packages of another planner.
+async fn vulnerable_packages(
+    planner: &dyn Planner,
+    req: &Request,
+    opts: &DepsUpgrade,
+    only: Option<&[String]>,
+) -> Result<Security> {
+    planner::ensure_allowed()?;
+    let root = dunce::canonicalize(".")?;
+    let in_use = planner.in_use(&root, opts).await?;
+    let known = Known::look_up(planner.name(), &in_use).await?;
+    let excluded = pins::globs(&req.exclude_packages)?;
+    let mut found = Security {
+        is_partial: !in_use.is_complete,
+        ..Default::default()
+    };
+    for (name, version) in known.affected() {
+        let first = known.fixes_for(name, version).into_iter().next();
+        let has_fix = first.is_some();
+        // A package can be in use at several versions.
+        let fix = found.vulnerable.entry(name.clone()).or_default();
+        *fix = fix.take().or_else(|| first.map(|fix| fix.to_string()));
+        if excluded.is_match(name) {
+            let why = "exclude_packages leaves it out";
+            found.limited.insert(name.clone(), why);
+            continue;
+        }
+        if has_fix && only.is_none_or(|only| only.contains(name)) {
+            found.ours.insert(name.clone());
+            found.taken.insert(name.clone());
+        }
+    }
+    found.found = Affected::Planned {
+        provider: planner.name(),
+        exclude_paths: req.exclude_paths.clone(),
+        known,
+        together: in_use.together,
+    };
     Ok(found)
 }
 

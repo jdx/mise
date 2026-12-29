@@ -15,10 +15,11 @@ use itertools::Itertools;
 use jiff::Timestamp;
 
 use super::DepsUpgrade;
+use super::known::Known;
 use super::planner::{Change, Plan, cutoff};
 
 /// How many packages to look up at a time.
-const LOOKUPS: usize = 8;
+pub(super) const LOOKUPS: usize = 8;
 
 /// A version in a file, and the packages that take theirs from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,9 +150,14 @@ pub(super) struct Rules {
     exempt: GlobSet,
     deadline: Option<Timestamp>,
     bump: bool,
+    /// Whether to update only what has an advisory, and only to its fix or later.
+    security: bool,
+    /// The releases that fix an advisory, which need not be old enough.
+    pub known: Known,
 }
 
-fn globs(patterns: &[String]) -> Result<GlobSet> {
+/// A set of `patterns` for names that ignore case.
+pub(super) fn globs(patterns: &[String]) -> Result<GlobSet> {
     let mut set = GlobSetBuilder::new();
     for pattern in patterns {
         set.add(GlobBuilder::new(pattern).case_insensitive(true).build()?);
@@ -171,6 +177,8 @@ impl Rules {
             exempt: globs(&opts.age_exclude)?,
             deadline: cutoff(opts)?.filter(|cutoff| *cutoff < crate::duration::process_now()),
             bump: opts.bump,
+            security: opts.security,
+            known: Known::default(),
         })
     }
 
@@ -209,7 +217,7 @@ impl Rules {
     }
 
     /// One package that must stay keeps the others with its version.
-    fn selects(&self, pin: &Pin) -> bool {
+    pub(super) fn selects(&self, pin: &Pin) -> bool {
         let mut packages = pin.packages.iter();
         let named = self.named.is_empty()
             || packages.any(|package| self.named.contains(&package.to_ascii_lowercase()));
@@ -222,16 +230,22 @@ impl Rules {
             return Ok(Choice::Stay);
         }
         let from = &pin.version;
+        let is_affected = |package: &str| !self.known.fixes_for(package, from).is_empty();
+        if self.security && !pin.packages.iter().any(|package| is_affected(package)) {
+            return Ok(Choice::Stay);
+        }
         let mut listed = vec![];
         for package in &pin.packages {
             let Some(mut releases) = registry.releases(pin, package).await? else {
                 return Ok(Choice::Stay);
             };
+            let needs_fix = self.security && is_affected(package);
             releases.retain(|release| {
                 let to = &release.version;
                 !release.withdrawn
                     && registry.follows(from, to)
                     && (self.bump || !registry.breaking(from, to))
+                    && (!needs_fix || self.known.is_fixed(package, from, to))
             });
             releases.sort_by(|a, b| registry.compare(&b.version, &a.version));
             listed.push((package, releases));
@@ -249,8 +263,14 @@ impl Rules {
                 };
                 all.push((package, release));
             }
+            let named = all
+                .iter()
+                .find(|(package, _)| package.as_str() == self.name(pin));
+            let page = named.and_then(|(_, release)| release.page.clone());
             for (package, release) in all {
-                if self.is_ripe(package, None) {
+                // The others with this version have to be old enough all the same.
+                if self.is_ripe(package, None) || self.known.is_fix(package, from, &release.version)
+                {
                     continue;
                 }
                 let published = registry.published(pin, package, release).await?;
@@ -259,7 +279,10 @@ impl Rules {
                     continue 'candidates;
                 }
             }
-            return Ok(Choice::Move(candidate.clone()));
+            return Ok(Choice::Move(Release {
+                page,
+                ..candidate.clone()
+            }));
         }
         Ok(choice)
     }
@@ -275,6 +298,29 @@ impl Rules {
             .buffered(LOOKUPS)
             .try_collect()
             .await
+    }
+
+    /// Warns about the fixes that `choices` does not reach. An update for advisories
+    /// reports those itself.
+    pub(super) fn warn_unfixed(&self, pins: &[Pin], choices: &[Choice]) {
+        for (pin, choice) in pins.iter().zip(choices) {
+            if self.security || !self.selects(pin) {
+                continue;
+            }
+            let to = match choice {
+                Choice::Move(release) => &release.version,
+                Choice::Stay | Choice::Wait => &pin.version,
+            };
+            for package in &pin.packages {
+                if let Some(fix) = self.known.fixes_for(package, &pin.version).first()
+                    && !self.known.is_fixed(package, &pin.version, to)
+                {
+                    warn_once!(
+                        "{package} {fix} fixes an advisory, but is not taken: a breaking update, another package or the release age holds it back"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -358,9 +404,90 @@ mod tests {
             exempt: GlobSet::empty(),
             deadline: None,
             bump: false,
+            security: false,
+            known: Known::default(),
         };
         assert_eq!(rules(&[]).name(&pin), "A");
         assert_eq!(rules(&["b"]).name(&pin), "B");
+    }
+
+    /// A repository that has these versions of any package, with the day of each.
+    struct Versions(&'static [(&'static str, i64)]);
+
+    #[async_trait(?Send)]
+    impl Registry for Versions {
+        async fn releases(&self, _: &Pin, _: &str) -> Result<Option<Vec<Release>>> {
+            let releases = self.0.iter().map(|(version, day)| Release {
+                version: version.to_string(),
+                published: Some(Timestamp::from_second(day * 86_400).unwrap()),
+                withdrawn: false,
+                page: None,
+            });
+            Ok(Some(releases.collect()))
+        }
+
+        fn compare(&self, a: &str, b: &str) -> Ordering {
+            a.cmp(b)
+        }
+
+        fn follows(&self, from: &str, to: &str) -> bool {
+            from < to
+        }
+
+        fn breaking(&self, from: &str, to: &str) -> bool {
+            from[..1] != to[..1]
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_fix_need_not_be_old_enough() {
+        let registry = Versions(&[("1.0.1", 1), ("1.0.2", 20), ("1.0.3", 21), ("2.0.0", 1)]);
+        let known =
+            |affected: &[(&str, &str)], fixes: &[(&str, &str)]| Known::of("NuGet", affected, fixes);
+        let one = known(&[("A", "1.0.0")], &[("A", "1.0.2")]);
+        let both = known(
+            &[("A", "1.0.0"), ("B", "1.0.0")],
+            &[("A", "1.0.2"), ("B", "1.0.2")],
+        );
+        let far = known(&[("A", "1.0.0")], &[("A", "2.0.0")]);
+        let old = known(&[("A", "1.0.0")], &[("A", "1.0.1")]);
+        for (packages, known, security, expected) in [
+            (&["A"][..], Known::default(), false, "1.0.1"),
+            // Not the later 1.0.3, which is as young.
+            (&["A"], one.clone(), false, "1.0.2"),
+            (&["A"], one.clone(), true, "1.0.2"),
+            // B has to take the same version, and nothing says it fixes that.
+            (&["A", "B"], one.clone(), false, "1.0.1"),
+            (&["A", "B"], one.clone(), true, "wait"),
+            (&["A", "B"], both, true, "1.0.2"),
+            // Without --bump there is no fix to take.
+            (&["A"], far.clone(), false, "1.0.1"),
+            (&["A"], far, true, "stay"),
+            (&["A"], old, true, "1.0.1"),
+            (&["B"], one, true, "stay"),
+        ] {
+            let rules = Rules {
+                named: BTreeSet::new(),
+                excluded: GlobSet::empty(),
+                exempt: GlobSet::empty(),
+                deadline: Some(Timestamp::from_second(10 * 86_400).unwrap()),
+                bump: false,
+                security,
+                known,
+            };
+            let pin = Pin {
+                path: "a".into(),
+                span: 0..1,
+                version: "1.0.0".into(),
+                packages: packages.iter().map(|name| name.to_string()).collect(),
+            };
+            let found = match rules.choose(&pin, &registry).await.unwrap() {
+                Choice::Stay => "stay".to_string(),
+                Choice::Wait => "wait".to_string(),
+                Choice::Move(release) => release.version,
+            };
+            assert_eq!(found, expected, "{packages:?} {security}");
+        }
     }
 
     #[test]

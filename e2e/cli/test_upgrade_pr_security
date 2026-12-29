@@ -37,6 +37,16 @@ FIXED = {
     "capped": "2.0.1",
     "odd": None,
     "fresh": "1.1.0",
+    "acme/bad": "1.0.1",
+    "Acme.Bad": "1.0.1",
+    "Acme.Big": "2.0.0",
+}
+ECOSYSTEMS = {
+    "demo": "PyPI",
+    "capped": "crates.io",
+    "acme/bad": "Packagist",
+    "Acme.Bad": "NuGet",
+    "Acme.Big": "NuGet",
 }
 # What another advisory for demo, which comes later, affects.
 LATER = {"1.0.0", "1.0.1"}
@@ -111,15 +121,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         query = {key: values[0] for key, values in urllib.parse.parse_qs(query).items()}
         if path.startswith("/acme/app.git/"):
             return self.git()
+        if path == "/nuget/v3/index.json":
+            lists = "https://api.nuget.org/list/"
+            return self.send(200, {"resources": [{"@id": lists, "@type": "RegistrationsBaseUrl/3.6.0"}]})
+        if path.startswith("/nuget/list/"):
+            dated = {"published": "2020-01-01T00:00:00Z", "listed": True}
+            items = [{"catalogEntry": {"version": v, **dated}} for v in ["1.0.0", "1.0.1", "2.0.0"]]
+            # Of this one, only a new major version came after.
+            items = [items[0], items[2]] if "/acme.big/" in path else items
+            return self.send(200, {"items": [{"upper": "9.0.0", "items": items}]})
         if path.startswith("/osv/v1/vulns/"):
-            name = path.rsplit("/", 1)[1].removeprefix("GHSA-")
+            name = path.rsplit("/", 1)[1].removeprefix("GHSA-").replace("+", "/")
             package = name.removesuffix("-later")
-            ecosystem = {"demo": "PyPI", "capped": "crates.io"}.get(package, "RubyGems")
+            ecosystem = ECOSYSTEMS.get(package, "RubyGems")
             fixed = "1.0.2" if package != name else FIXED[name]
             events = [{"introduced": "0"}, *([{"fixed": fixed}] if fixed else [])]
             ranges = [{"type": "ECOSYSTEM", "events": events}]
             affected = {"package": {"ecosystem": ecosystem, "name": package}, "ranges": ranges}
-            return self.send(200, {"id": f"GHSA-{name}", "summary": "It is bad", "affected": [affected]})
+            return self.send(200, {"id": path.rsplit("/", 1)[1], "summary": "It is bad", "affected": [affected]})
         if path.startswith(ISSUES):
             return self.send(200, [])
         if path == API:
@@ -147,7 +166,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             found = []
             for query in body["queries"]:
                 name, version = query["package"]["name"], query["version"]
-                ids = [f"GHSA-{name}"] if name in FIXED and version == "1.0.0" else []
+                ids = ["GHSA-" + name.replace("/", "+")] if name in FIXED and version == "1.0.0" else []
                 if name == "demo" and version in LATER and os.path.exists(LOG + ".later"):
                     ids.append("GHSA-demo-later")
                 found.append({"vulns": [{"id": id} for id in ids]} if ids else {})
@@ -169,7 +188,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send(200, PULLS[number - 1])
 PY
 server="http://127.0.0.1:$HTTP_PORT"
-export MISE_URL_REPLACEMENTS="{\"https://api.osv.dev\": \"$server/osv\"}"
+export MISE_URL_REPLACEMENTS="{\"https://api.osv.dev\": \"$server/osv\", \"https://api.nuget.org\": \"$server/nuget\"}"
 
 mkdir bin
 export PATH="$PWD/bin:$PATH"
@@ -390,3 +409,89 @@ printf '[[package]]\nname = "capped"\nversion = "1.0.0"\nsource = "registry+http
 mise trust -q
 assert "$security --dry-run --json 2>../out" "[]"
 assert_contains "cat ../out" "capped (cargo) has an advisory that 2.0.1 fixes, but it is held back: allowed_versions does not take that release"
+
+# Composer and NuGet packages are looked up too. Only those with a fix move, and a
+# pull request names the advisories.
+cat >../bin/composer <<'PY'
+#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+if "--version" in args:
+    print("Composer version 2.11.4 2026-12-09 16:36:26")
+    sys.exit()
+if "--global" in args:
+    print(os.path.join(os.environ["HOME"], ".composer"))
+    sys.exit()
+path = os.environ["COMPOSER"][:-4] + "lock"
+lock = json.load(open(path))
+names = args[args.index("--") + 1 :] if "--" in args else [p["name"] for p in lock["packages"]]
+for package in lock["packages"]:
+    if package["name"] in names:
+        package["version"] = os.environ.get("COMPOSER_TAKES", "1.0.2")
+json.dump(lock, open(path, "w"))
+PY
+chmod +x ../bin/composer
+mkdir ../more
+cd ../more || exit 1
+git init -q -b main
+git config user.email test@example.com
+git config user.name Test
+git remote add origin "$server/acme/app.git"
+cat >mise.toml <<'TOML'
+[upgrade_prs]
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.php]
+composer = ["*"]
+
+[upgrade_prs.groups.net]
+nuget = ["*"]
+TOML
+echo '{"require": {"acme/bad": "^1.0", "acme/fine": "^1.0"}}' >composer.json
+cat >composer.lock <<'JSON'
+{"packages": [
+  {"name": "acme/bad", "version": "1.0.0", "notification-url": "https://packagist.org/downloads/", "time": "2020-01-01T00:00:00+00:00"},
+  {"name": "acme/fine", "version": "1.0.0", "notification-url": "https://packagist.org/downloads/", "time": "2020-01-01T00:00:00+00:00"}
+], "packages-dev": []}
+JSON
+cat >app.csproj <<'XML'
+<Project>
+  <PropertyGroup><Shared>1.0.0</Shared></PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Acme.Also" Version="$(Shared)" />
+    <PackageReference Include="Acme.Bad" Version="$(Shared)" />
+    <PackageReference Include="Acme.Big" Version="1.0.0" />
+    <PackageReference Include="Acme.Fine" Version="1.0.0" />
+  </ItemGroup>
+</Project>
+XML
+mise trust -q
+git add -A
+git commit -qm init
+git push -q -f "$REMOTE" HEAD:main
+assert "$security --dry-run --json 2>../out | jq -r '.[] | .branch + \" \" + (.packages | map(.name + \" \" + .to) | join(\",\"))'" "mise/upgrade-php--security acme/bad 1.0.2
+mise/upgrade-net--security Acme.Bad 1.0.1"
+assert_contains "cat ../out" "Acme.Big (nuget) has an advisory that 2.0.0 fixes, but it is held back: a requirement, another package or the release age keeps it out, or it is a breaking update"
+# A version without the fix is no update for the advisory.
+assert "COMPOSER_TAKES=1.0.0.1 $security --dry-run --json --group php 2>../out" "[]"
+assert_contains "cat ../out" "acme/bad (composer) has an advisory that 1.0.1 fixes, but it is held back"
+$security >../out 2>&1 || fail "the security run failed: $(cat ../out)"
+assert "git -C $REMOTE show mise/upgrade-php--security:composer.lock | jq -c '[.packages[].version]'" '["1.0.2","1.0.0"]'
+assert_contains "git -C $REMOTE show mise/upgrade-net--security:app.csproj" "<Shared>1.0.1</Shared>"
+assert_not_contains "git -C $REMOTE show mise/upgrade-net--security:app.csproj" 'Version="1.0.1"'
+bodies="jq -r 'select(.body.title // \"\" | test(\"acme\"; \"i\")) | .body.body' $API_LOG"
+assert_contains "$bodies" "GHSA-acme+bad"
+assert_contains "$bodies" "GHSA-Acme.Bad"
+assert_contains "$bodies" "https://www.nuget.org/packages/Acme.Bad/1.0.1"
+
+# A regular pull request with the fixes leaves nothing for another one.
+git push -q "$REMOTE" :mise/upgrade-php--security :mise/upgrade-net--security
+assert_succeed "mise upgrade --pr"
+$security >../out 2>&1 || fail "the security run failed: $(cat ../out)"
+assert_contains "cat ../out" "already moves acme/bad to a version without the advisory"
+assert_contains "cat ../out" "already moves Acme.Bad to a version without the advisory"
+assert_not_contains "branches" "mise/upgrade-php--security"
+assert_not_contains "branches" "mise/upgrade-net--security"

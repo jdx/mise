@@ -60,8 +60,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # A long list is in pages of its own.
             page = {"@id": "page.json", "upper": "99.0.0"}
         self.reply(200, {"items": [page]})
+
+    def do_POST(self):
+        # OSV.dev, which has no advisory.
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.reply(200, {"results": [{} for _ in body["queries"]]})
 PY
-export MISE_URL_REPLACEMENTS="{\"https://api.nuget.org\": \"http://127.0.0.1:$HTTP_PORT/org\"}"
+export MISE_URL_REPLACEMENTS="{\"https://api.nuget.org\": \"http://127.0.0.1:$HTTP_PORT/org\", \"https://api.osv.dev\": \"http://127.0.0.1:$HTTP_PORT/osv\"}"
 upgrade="mise deps upgrade nuget"
 changes="jq -c '.[] | [.path, .name, .from, .to, .breaking, .deferred]'"
 

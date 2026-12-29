@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 
 # With a release age, `mise deps upgrade` still takes a release that fixes an
-# advisory for what is locked, for uv, Bundler and GitHub Actions. Later releases
-# wait. Stand-ins answer for OSV.dev, PyPI and RubyGems, and for the package
-# managers.
+# advisory for what is locked, for uv, Bundler, GitHub Actions, Composer and NuGet.
+# Later releases wait. Stand-ins answer for OSV.dev, PyPI, RubyGems and nuget.org,
+# and for the package managers.
 
 export MISE_EXPERIMENTAL=1
 API_LOG="$PWD/api.log"
@@ -32,8 +32,28 @@ def advisory(id, ecosystem, name, fixed):
 ADVISORIES = {
     "PYSEC-1": advisory("PYSEC-1", "PyPI", "demo", "1.0.1"),
     "GHSA-gem": advisory("GHSA-gem", "RubyGems", "demo", "1.0.0.1"),
+    "GHSA-php": advisory("GHSA-php", "Packagist", "acme/bad", "1.0.1"),
+    "GHSA-net": advisory("GHSA-net", "NuGet", "Acme.Bad", "1.0.1"),
+    "GHSA-again": advisory("GHSA-again", "NuGet", "Acme.Again", "1.0.1"),
+    "GHSA-new": {
+        **advisory("GHSA-new", "NuGet", "Acme.Again", "1.0.2"),
+        "affected": [{"package": {"ecosystem": "NuGet", "name": "Acme.Again"}, "versions": ["1.0.1"]}],
+    },
 }
-AFFECTED = {("PyPI", "1.0.0"): "PYSEC-1", ("RubyGems", "1.0.0"): "GHSA-gem"}
+AFFECTED = {
+    ("PyPI", "demo", "1.0.0"): "PYSEC-1",
+    ("RubyGems", "demo", "1.0.0"): "GHSA-gem",
+    ("Packagist", "acme/bad", "1.0.0"): "GHSA-php",
+    ("NuGet", "Acme.Bad", "1.0.0"): "GHSA-net",
+    ("NuGet", "Acme.Again", "1.0.0"): "GHSA-again",
+    # The fix has an advisory of its own.
+    ("NuGet", "Acme.Again", "1.0.1"): "GHSA-new",
+}
+# The days since each release of a NuGet package.
+NUGET = {
+    "org": {name: {"1.0.0": 900, "1.0.1": 3, "1.0.2": 1} for name in ["acme.bad", "acme.again", "acme.fine"]},
+    "corp": {"corp.secret": {"1.0.0": 900, "1.0.1": 1}},
+}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -63,6 +83,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 entry = advisory("GHSA-act", "GitHub Actions", "owner/bad", "1.0.1")
                 archive.writestr("GHSA-act.json", json.dumps(entry))
             return self.send(data.getvalue())
+        if self.path.startswith("/nuget/"):
+            _, _, feed, kind, name = self.path.split("/", 4)
+            if kind == "v3":
+                base = "https://api.nuget.org" if feed == "org" else f"http://{self.headers['Host']}/nuget/corp"
+                return self.send({"resources": [{"@id": f"{base}/list/", "@type": "RegistrationsBaseUrl/3.6.0"}]})
+            ages = NUGET[feed].get(name.partition("/")[0])
+            if ages is None:
+                return self.send({}, 404)
+            items = [{"catalogEntry": {"version": n, "published": days(age), "listed": True}} for n, age in ages.items()]
+            return self.send({"items": [{"upper": "9.0.0", "items": items}]})
         found = ADVISORIES.get(self.path.removeprefix("/osv/v1/vulns/"))
         return self.send(found or {}, 200 if found else 404)
 
@@ -70,18 +100,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         with open(LOG, "a") as f:
             f.write(json.dumps({"path": self.path, "body": body}) + "\n")
-        if os.path.exists(LOG + ".down"):
+        if os.path.exists(LOG + ".down") or os.path.exists(LOG + ".down.osv"):
             return self.send({}, 404)
         results = []
         for query in body["queries"]:
             package = query["package"]
-            id = AFFECTED.get((package["ecosystem"], query["version"]))
-            known = id and ADVISORIES[id]["affected"][0]["package"] == package
-            results.append({"vulns": [{"id": id}]} if known else {})
+            id = AFFECTED.get((package["ecosystem"], package["name"], query["version"]))
+            results.append({"vulns": [{"id": id}]} if id else {})
         self.send({"results": results})
 PY
 server="http://127.0.0.1:$HTTP_PORT"
-export MISE_URL_REPLACEMENTS="{\"https://api.osv.dev\": \"$server/osv\", \"https://osv-vulnerabilities.storage.googleapis.com\": \"$server/export\", \"https://pypi.org/pypi\": \"$server/pypi\", \"https://rubygems.org/api/v1/versions\": \"$server/gems\"}"
+export MISE_URL_REPLACEMENTS="{\"https://api.osv.dev\": \"$server/osv\", \"https://osv-vulnerabilities.storage.googleapis.com\": \"$server/export\", \"https://pypi.org/pypi\": \"$server/pypi\", \"https://rubygems.org/api/v1/versions\": \"$server/gems\", \"https://api.nuget.org\": \"$server/nuget/org\"}"
 
 mkdir bin
 cat >mise.toml <<'TOML'
@@ -250,3 +279,121 @@ rm "$CALLS.refuse"
 printf 'update:\n  include-tags: v1.0.0\n' >.github/arbitre.yaml
 assert_contains "$upgrade github-actions 2>&1" 'owner/bad 1.0.1 fixes an advisory, but `include-tags` in the arbitre config leaves it out'
 assert_contains "cat $workflow" "owner/bad@v1.0.0"
+
+# Composer may take the fix at any age, and the release after it waits.
+mkdir php
+cd php || exit
+cat >../bin/composer <<'PY'
+#!/usr/bin/env python3
+import datetime
+import json
+import os
+import sys
+
+now = datetime.datetime.now(datetime.timezone.utc)
+args = sys.argv[1:]
+home = os.environ.get("COMPOSER_HOME", os.path.join(os.environ["HOME"], ".composer"))
+if "--version" in args:
+    print("Composer version 2.11.4 2026-12-09 16:36:26")
+    sys.exit()
+if "--global" in args:
+    print(home if "home" in args else os.path.join(home, "cache"))
+    sys.exit()
+AGES = {"1.0.0": 900, "1.0.1": 3, "1.0.2": 1}
+period = int(os.environ.get("COMPOSER_POLICY_COOLDOWN_PERIOD", "0"))
+rules = {}
+if os.path.exists(os.path.join(home, "config.json")):
+    config = json.load(open(os.path.join(home, "config.json")))
+    rules = config["config"]["policy"]["cooldown"]["ignore"]
+path = os.environ["COMPOSER"][:-4] + "lock"
+lock = json.load(open(path))
+if "audit" in args:
+    print(json.dumps({"advisories": {"acme/bad": [{}], "acme/stuck": [{}]}}))
+    sys.exit(1)
+names = args[args.index("--") + 1 :] if "--" in args else [p["name"] for p in lock["packages"]]
+if "acme/stuck" in names:
+    # Composer refuses to install any version with an advisory.
+    print("Your requirements could not be resolved to an installable set of packages.")
+    sys.exit(2)
+for package in lock["packages"]:
+    if package["name"] not in names:
+        continue
+    allowed = rules.get(package["name"], {}).get("constraint", "").split(" || ")
+    ripe = [v for v, age in AGES.items() if age * 86400 >= period or v in allowed]
+    package["version"] = ripe[-1]
+    time = now - datetime.timedelta(days=AGES[ripe[-1]])
+    package["time"] = time.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+json.dump(lock, open(path, "w"))
+PY
+chmod +x ../bin/composer
+reset_php() {
+  echo '{"require": {"acme/bad": "^1.0", "acme/fine": "^1.0", "corp/secret": "^1.0"}}' >composer.json
+  cat >composer.lock <<'JSON'
+{
+  "packages": [
+    {"name": "acme/bad", "version": "1.0.0", "notification-url": "https://packagist.org/downloads/", "time": "2020-01-01T00:00:00+00:00"},
+    {"name": "acme/fine", "version": "1.0.0", "notification-url": "https://packagist.org/downloads/", "time": "2020-01-01T00:00:00+00:00"},
+    {"name": "corp/secret", "version": "1.0.0", "notification-url": "https://satis.corp.example/downloads/", "time": "2020-01-01T00:00:00+00:00"}
+  ],
+  "packages-dev": []
+}
+JSON
+}
+php="jq -c '[.packages[].version]' composer.lock"
+reset_php
+assert_succeed "$upgrade composer"
+assert "$php" '["1.0.1","1.0.0","1.0.0"]'
+assert_contains "cat $API_LOG" "acme/bad"
+assert_not_contains "cat $API_LOG" "corp/secret"
+# The next run leaves it there, though it is still young.
+assert_succeed "$upgrade composer"
+assert "$php" '["1.0.1","1.0.0","1.0.0"]'
+reset_php
+assert_succeed "$upgrade composer --exclude-package acme/bad"
+assert "$php" '["1.0.0","1.0.0","1.0.0"]'
+touch "$API_LOG.down"
+assert_contains "$upgrade composer 2>&1" "could not look up advisories for composer, so releases that fix one wait for the release age too"
+assert "$php" '["1.0.0","1.0.0","1.0.0"]'
+rm "$API_LOG.down"
+# A package without a fix it can take holds back only itself.
+reset_php
+sed 's|corp/secret|acme/stuck|' composer.json >new.json && mv new.json composer.json
+sed 's|corp/secret|acme/stuck|' composer.lock >new.lock && mv new.lock composer.lock
+assert_contains "$upgrade composer 2>&1" "keeping acme/stuck 1.0.0, which has an advisory"
+assert "$php" '["1.0.1","1.0.0","1.0.0"]'
+
+# So do NuGet packages, but for a fix that has an advisory of its own.
+mkdir ../net
+cd ../net || exit
+cat >nuget.config <<XML
+<configuration><packageSources><add key="corp" value="$server/nuget/corp/v3/index.json" /></packageSources></configuration>
+XML
+reset_net() {
+  cat >app.csproj <<'XML'
+<Project>
+  <ItemGroup>
+    <PackageReference Include="Acme.Bad" Version="1.0.0" />
+    <PackageReference Include="Acme.Again" Version="1.0.0" />
+    <PackageReference Include="Acme.Fine" Version="1.0.0" />
+    <PackageReference Include="Corp.Secret" Version="1.0.0" />
+  </ItemGroup>
+</Project>
+XML
+}
+net="sed -n 's/.*Include=\"\([^\"]*\)\" Version=\"\([^\"]*\)\".*/\1 \2/p' app.csproj"
+reset_net
+assert_succeed "$upgrade nuget"
+assert "$net" "Acme.Bad 1.0.1
+Acme.Again 1.0.0
+Acme.Fine 1.0.0
+Corp.Secret 1.0.0"
+osv="jq -r 'select(.path == \"/osv/v1/querybatch\") | .body.queries[].package.name' $API_LOG"
+assert_contains "$osv" "Acme.Fine"
+assert_not_contains "$osv" "Corp.Secret"
+reset_net
+assert_succeed "$upgrade nuget --exclude-package acme.bad"
+assert_contains "$net" "Acme.Bad 1.0.0"
+reset_net
+touch "$API_LOG.down.osv"
+assert_contains "$upgrade nuget 2>&1" "could not look up advisories for nuget"
+assert_contains "$net" "Acme.Bad 1.0.0"

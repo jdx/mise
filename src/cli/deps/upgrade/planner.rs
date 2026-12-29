@@ -15,6 +15,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
 
+use super::known::{InUse, ReadAt};
 use super::submodules::{self, Gitlinks};
 use super::{
     DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, composer, flakes, helm, nuget,
@@ -72,6 +73,24 @@ pub(super) trait Planner: Sync {
     /// then leaves out without it.
     fn has_bump_only(&self) -> bool {
         false
+    }
+
+    /// The packages it moves whose advisories mise can look up, for a provider that
+    /// [`super::group::has_advisories`] names and that has no lookup of its own.
+    async fn in_use(&self, _root: &Path, _opts: &DepsUpgrade) -> Result<InUse> {
+        bail!("mise cannot look up advisories for {}", self.name())
+    }
+
+    /// The versions of `name` in the files as `read` has them, or None when that
+    /// is not known.
+    fn versions_at(
+        &self,
+        _root: &Path,
+        _exclude: &[PathBuf],
+        _name: &str,
+        _read: ReadAt,
+    ) -> Result<Option<BTreeSet<String>>> {
+        Ok(None)
     }
 
     /// The names of the packages an update could move, which the globs of a

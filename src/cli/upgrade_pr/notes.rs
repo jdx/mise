@@ -280,6 +280,8 @@ async fn source_of(
     }
     let http = &crate::http::HTTP;
     Ok(match source {
+        // The page of a release is known already, from the lockfile.
+        Source::Packagist => None,
         Source::GitHub => repository(&format!("https://github.com/{name}")),
         // A module's path is its address; one on a domain of its own only
         // leads to its repository.

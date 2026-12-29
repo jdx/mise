@@ -211,7 +211,7 @@ mise upgrade --pr --pr-security
 
 That run takes only packages for which [OSV.dev](https://osv.dev) lists an
 advisory that a release fixes. It covers the `cargo`, `npm`, `uv`, `bundler`,
-`go` and `github-actions` providers of your groups, or of the built-in ones. Add
+`go`, `composer`, `nuget` and `github-actions` providers of your groups, or of the built-in ones. Add
 `--dry-run` to see what it would open. For tools, run
 [`mise upgrade --vulnerable`](/cli/upgrade.html).
 

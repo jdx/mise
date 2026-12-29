@@ -5,22 +5,25 @@ mod config;
 mod feed;
 mod lock;
 mod project;
-mod version;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use eyre::{OptionExt, Result, ensure};
+use eyre::{OptionExt, Result, WrapErr, ensure};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use itertools::Itertools;
 
 use self::config::Settings;
 use self::project::Project;
 use self::version::Version;
-use super::DepsUpgrade;
+use super::known::{InUse, Known, ReadAt};
 use super::pins::{self, Choice, Pin, Registry, Release, Rules};
 use super::planner::{Plan, Planner, Takes};
 use super::tools::Tools;
+use super::{DepsUpgrade, PlannedChange};
+use crate::audit::nuget as version;
 
 /// How often to refresh the lock files again without what turned out too new.
 const ROUNDS: usize = 20;
@@ -60,9 +63,107 @@ impl Planner for NuGet {
         mise_util::untrusted_hosts::with_untrusted_url_scope(Box::pin(plan(root, opts))).await
     }
 
+    async fn in_use(&self, root: &Path, opts: &DepsUpgrade) -> Result<InUse> {
+        let found = async {
+            let project = Project::read(root, &opts.exclude_path)?;
+            // Without the sources, any of them could be private.
+            if !project.sources.is_empty() {
+                return Ok(InUse {
+                    ecosystem: ECOSYSTEM,
+                    ..Default::default()
+                });
+            }
+            let tools = Tools::load(opts.pr).await?;
+            let sources = Sources::read(root, &project, &tools)?;
+            sources.in_use(project.pins.iter().collect()).await
+        };
+        mise_util::untrusted_hosts::with_untrusted_url_scope(Box::pin(found)).await
+    }
+
+    fn versions_at(
+        &self,
+        root: &Path,
+        exclude: &[PathBuf],
+        name: &str,
+        read: ReadAt,
+    ) -> Result<Option<BTreeSet<String>>> {
+        let copy = tempfile::tempdir()?;
+        for path in Project::read(root, exclude)?.files.keys() {
+            let Some(text) = read(&root.join(path)) else {
+                continue;
+            };
+            let path = copy.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap_or(copy.path()))?;
+            std::fs::write(&path, text).wrap_err_with(|| format!("writing {}", path.display()))?;
+        }
+        let names = BTreeSet::from([name.to_string()]);
+        let versions = versions_in(&Project::read(copy.path(), exclude)?, &names);
+        // Without one, it can still be there in a way mise does not read.
+        let versions = versions.into_iter().map(|(_, version)| version);
+        Ok(Some(versions.collect()).filter(|versions: &BTreeSet<_>| !versions.is_empty()))
+    }
+
     async fn names(&self, root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
         Ok(Project::read(root, &opts.exclude_path)?.names())
     }
+}
+
+/// OSV's name for nuget.org.
+const ECOSYSTEM: &str = "NuGet";
+
+/// The packages from nuget.org that `changes` moved in the project at `root`, each
+/// with the version it had. A change names only one of those that share a version.
+pub(super) async fn moved(
+    root: &Path,
+    changes: &[&PlannedChange],
+) -> Result<BTreeSet<(String, String)>> {
+    let found = async {
+        let project = Project::read(root, &[])?;
+        if !project.sources.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let is_for = |change: &PlannedChange, pin: &Pin| {
+            let has = pin.packages.contains(&change.name);
+            has && pin.path == change.path && pin.version == change.to
+        };
+        let pins = project.pins.iter();
+        let pins = pins.filter(|pin| changes.iter().any(|change| is_for(change, pin)));
+        let pins = pins.collect_vec();
+        let tools = Tools::load(true).await?;
+        let sources = Sources::read(root, &project, &tools)?;
+        let public = sources.in_use(pins.clone()).await?.packages;
+        let mut moved = BTreeSet::new();
+        for (change, pin) in changes.iter().cartesian_product(pins) {
+            if !is_for(change, pin) {
+                continue;
+            }
+            for package in &pin.packages {
+                if public.contains(&(package.clone(), pin.version.clone())) {
+                    moved.insert((package.clone(), change.from.clone()));
+                }
+            }
+        }
+        Ok(moved)
+    };
+    mise_util::untrusted_hosts::with_untrusted_url_scope(Box::pin(found)).await
+}
+
+/// The versions that the project files at `root` have of `names`, each with the
+/// name as it is given.
+pub(super) fn versions(
+    root: &Path,
+    names: &BTreeSet<String>,
+) -> Result<BTreeSet<(String, String)>> {
+    Ok(versions_in(&Project::read(root, &[])?, names))
+}
+
+fn versions_in(project: &Project, names: &BTreeSet<String>) -> BTreeSet<(String, String)> {
+    let used = names.iter().flat_map(|name| {
+        let has = |pin: &&Pin| pin.packages.iter().any(|p| p.eq_ignore_ascii_case(name));
+        let pins = project.pins.iter().filter(has);
+        pins.map(|pin| (name.clone(), pin.version.clone()))
+    });
+    used.collect()
 }
 
 /// The package sources of the project.
@@ -84,6 +185,40 @@ impl Sources {
         }
         Ok(Self { settings })
     }
+
+    /// The packages of `pins` that are from nuget.org.
+    async fn in_use(&self, pins: Vec<&Pin>) -> Result<InUse> {
+        let used = pins.iter().flat_map(|pin| {
+            let packages = pin.packages.iter();
+            packages.map(|package| (package.clone(), pin.version.clone()))
+        });
+        let used: BTreeSet<_> = used.collect();
+        let found: Vec<_> = stream::iter(used)
+            .map(async |(package, version)| -> Result<_> {
+                let settings = self.settings.get(&package.to_ascii_lowercase());
+                let is_public = match settings.and_then(Option::as_ref) {
+                    Some(settings) => {
+                        let listing = feed::listing(settings, &package, &version).await?;
+                        listing.is_public
+                    }
+                    None => None,
+                };
+                Ok(((package, version), is_public))
+            })
+            .buffered(pins::LOOKUPS)
+            .try_collect()
+            .await?;
+        Ok(InUse {
+            ecosystem: ECOSYSTEM,
+            is_complete: found.iter().all(|(_, is_public)| is_public.is_some()),
+            packages: found
+                .into_iter()
+                .filter(|(_, is_public)| *is_public == Some(true))
+                .map(|(used, _)| used)
+                .collect(),
+            together: pins.iter().map(|pin| pin.packages.clone()).collect(),
+        })
+    }
 }
 
 #[async_trait(?Send)]
@@ -91,7 +226,9 @@ impl Registry for Sources {
     async fn releases(&self, pin: &Pin, package: &str) -> Result<Option<Vec<Release>>> {
         let settings = self.settings.get(&package.to_ascii_lowercase());
         match settings.ok_or_eyre("the package has no sources")? {
-            Some(settings) => feed::releases(settings, package, &pin.version).await,
+            Some(settings) => Ok(feed::listing(settings, package, &pin.version)
+                .await?
+                .releases),
             None => {
                 warn_once!(
                     "keeping {package}: the projects that use it take it from different NuGet sources"
@@ -118,7 +255,7 @@ impl Registry for Sources {
 
 async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let project = Project::read(root, &opts.exclude_path)?;
-    let rules = Rules::new(opts)?;
+    let mut rules = Rules::new(opts)?;
     rules.check_named(&project.pins)?;
     if project.pins.is_empty() {
         return Ok(Plan::default());
@@ -147,6 +284,12 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let tools = Tools::load(opts.pr).await?;
     let sources = Sources::read(root, &project, &tools)?;
     let (files, pins) = (&project.files, &project.pins);
+    // For the release age, only what can move counts.
+    let used = pins
+        .iter()
+        .filter(|pin| opts.security || rules.selects(pin));
+    let used = sources.in_use(used.collect_vec());
+    rules.known = Known::find("nuget", opts, used).await?;
     let mut choices = rules.choices(pins, &sources).await?;
     for (pin, choice) in pins.iter().zip(&choices) {
         if matches!(choice, Choice::Move(_))
@@ -215,6 +358,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             path.display()
         );
     }
+    rules.warn_unfixed(pins, &choices);
     let mut plan = pins::plan(root, files, pins, &choices, &rules, &sources);
     for (path, (before, after)) in locks {
         plan.edit(root, &path, before, after);
@@ -266,8 +410,8 @@ async fn late(
             if !rules.has_deadline() {
                 continue;
             }
-            let releases = feed::releases(&settings, package, &moved.version).await?;
-            let mut releases = releases.unwrap_or_default().into_iter();
+            let listing = feed::listing(&settings, package, &moved.version).await?;
+            let mut releases = listing.releases.unwrap_or_default().into_iter();
             let release = releases.find(|release| Version::parse(&release.version) == version);
             let published = release.and_then(|release| release.published);
             if rules.is_ripe(package, published) {
