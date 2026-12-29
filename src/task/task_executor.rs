@@ -728,6 +728,7 @@ impl TaskExecutor {
                 // 130, Windows reports STATUS_CONTROL_C_EXIT), which would read as "run the
                 // task". Stop here instead, before confirmation or a cache restore.
                 Self::check_interruption(allow_during_interruption)?;
+                self.context_builder.note_env_change();
                 if met? {
                     if !self.quiet(Some(task)) {
                         self.eprint(task, &prefix, "skip_if condition met, skipping");

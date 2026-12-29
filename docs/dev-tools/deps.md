@@ -801,17 +801,18 @@ The same flag works with `mise upgrade --deps`, including in PR mode. Without
 the flag, each package manager keeps its own defaults. For Cargo, npm and Go,
 `--age-exclude NAME` exempts a package.
 
-A release that fixes a known vulnerability in a locked version does not wait,
-for Cargo and npm: mise looks up the locked packages from public registries on
-[OSV.dev](https://osv.dev), and lets exactly the release each advisory names
-through. A fix that has an advisory of its own, one the locked version does not
-have, waits too, unless a later release fixes both. If the lookup fails, mise
-warns and every release waits.
+A release that fixes a known vulnerability in a locked version does not wait for
+Cargo, npm, uv, Bundler, Go and GitHub Actions. mise looks up what is locked on
+[OSV.dev](https://osv.dev) and lets the release an advisory names through. If the
+lookup fails, mise warns and every release waits. See
+[security fixes do not wait](/dev-tools/update-groups.html#security-fixes) for how
+each provider does it.
 
 - uv receives an absolute `--exclude-newer` date. Embedded aube uses strict
   minimum release age in minutes, rounded up. Package manager exclusions
-  still apply. Both resolvers may choose an older release if an existing
-  pin is younger than the cutoff.
+  still apply. uv keeps a locked release that is younger than the cutoff, unless
+  it has an advisory. aube may choose an older release than a locked one that is
+  too young, except for a package with an advisory for another version.
 - With Cargo 1.97 or newer, mise resolves into a temporary lockfile. It checks new registry entries, including
   transitive dependencies, against crates.io and asks Cargo to resolve again
   with an eligible version when necessary. If that fails, a new external

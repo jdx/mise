@@ -2614,6 +2614,51 @@ fn may_send_token_with(url: &url::Url, api_url: &str, enterprise_hosts: &[String
     }
 }
 
+/// Whether `server` is known to be a GitHub Enterprise Server: the settings
+/// `github.enterprise_hosts` or `github.oauth_api_url` name it, or mise or the
+/// gh CLI has a token for it. A token stored for a host alone is for all its
+/// ports, as in [`resolve_token`]. With `any_port`, another port of the host is
+/// enough for the others too.
+pub fn is_known_server(server: &url::Url, any_port: bool) -> bool {
+    let settings = Settings::get();
+    let github = &settings.github;
+    let is_it = |name: &String| token_names_server(name, server, any_port);
+    is_named_server(
+        server,
+        any_port,
+        &github.enterprise_hosts,
+        &github.oauth_api_url,
+    ) || MISE_GITHUB_TOKENS.keys().any(is_it)
+        || (github.gh_cli_tokens && GH_HOSTS.keys().any(is_it))
+}
+
+/// Whether `name`, a key of a file of GitHub tokens, is `server`. One without a
+/// port is for every port of its host.
+fn token_names_server(name: &str, server: &url::Url, any_port: bool) -> bool {
+    // Read from the text: a parsed URL does not tell a scheme's own port, written
+    // out, from none.
+    let has_port = name
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()));
+    tokens::names_server(name, server, any_port || !has_port)
+}
+
+/// Whether one of the settings names `server`. A listed Enterprise host is that
+/// host on any port, as in [`may_send_token_with`].
+fn is_named_server(
+    server: &url::Url,
+    any_port: bool,
+    enterprise_hosts: &[String],
+    oauth_api_url: &str,
+) -> bool {
+    enterprise_hosts.iter().any(|listed| {
+        let listed = listed.trim().trim_end_matches('.');
+        (server.host_str())
+            .is_some_and(|host| listed.eq_ignore_ascii_case(host.trim_end_matches('.')))
+    }) || url::Url::parse(oauth_api_url)
+        .is_ok_and(|api| tokens::is_same_server(&api, server, any_port))
+}
+
 /// Max retries a browser asset request gets before switching to the API endpoint.
 pub const BROWSER_ASSET_MAX_RETRIES: i64 = 1;
 

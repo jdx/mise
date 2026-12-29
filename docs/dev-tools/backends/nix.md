@@ -278,6 +278,66 @@ To use an unfree package from nixpkgs, allow it by name in your project's
 nixpkgs dropped Intel Macs in 26.11. On one, use the `nixpkgs-26.05-darwin`
 branch instead of `nixos-unstable` and add `"x86_64-darwin"` to `systems`.
 
+### Extensions, completions, and `JAVA_HOME` {#extensions}
+
+A `nix:` tool is one package on its own. A Python module, a PostgreSQL extension,
+or another plugin is a separate package that its program does not look for, so
+adding it as a second `nix:` tool has no effect or fails.
+
+nixpkgs instead builds the program together with its extensions, with functions
+such as `withPackages`. Use them in the development shell of a [flake](#flakes):
+
+```nix
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  outputs = { nixpkgs, ... }: let
+    systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
+  in {
+    devShells = nixpkgs.lib.genAttrs systems (system: let
+      pkgs = nixpkgs.legacyPackages.${system};
+    in {
+      default = pkgs.mkShell {
+        packages = [
+          (pkgs.python3.withPackages (ps: [ ps.numpy ]))
+          (pkgs.postgresql.withPackages (ps: [ ps.pgvector ]))
+        ];
+      };
+    });
+  };
+}
+```
+
+Create `flake.lock` with `mise nix lock`, then
+[select the shell in `mise.toml`](#project-flake). Remove `nix:python3` and
+`nix:postgresql` from the project's `[tools]`, since those win over the shell.
+
+**`JAVA_HOME`:** `nix:jdk` does not set it. On Linux, set it for programs that
+read it:
+
+```toml
+[tools]
+"nix:jdk" = "latest"
+
+[env]
+JAVA_HOME = { value = "{{ tools['nix:jdk'].path }}/lib/openjdk", tools = true }
+```
+
+**Shell completions:** many packages contain completions, but fish and zsh do
+not look for them in mise's folders. Add the folder of a globally installed tool
+in your shell's configuration, for zsh before `compinit`:
+
+::: code-group
+
+```sh [zsh]
+fpath=("$(mise where nix:ripgrep)/share/zsh/site-functions" $fpath)
+```
+
+```fish [fish]
+set -a fish_complete_path (mise where nix:ripgrep)/share/fish/vendor_completions.d
+```
+
+:::
+
 ## Use a local flake {#flakes}
 
 mise can evaluate, build, run, and open development shells from a `flake.nix`
@@ -619,7 +679,7 @@ Some flakes require explicit opt-in flags because they raise resource limits,
 build generated evaluation inputs, or fetch additional external sources:
 
 - `--large-eval` raises evaluation limits for large nixpkgs expressions (each
-  attempt can use over 2 GiB of memory).
+  attempt can use over 4 GiB of memory).
 - `--build-import <DRV^OUTPUT>` allows building one generated import during
   evaluation on Linux.
 - `--allow-shallow-git <PIN>` authorizes a verified shallow Git tree for
@@ -812,7 +872,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | Tool cannot find files in its own `share`     | Installs from mise 2026.12.20 and earlier link only `bin`. Run `mise install nix:<tool>` once to add the other folders. It doesn't reinstall.   |
 | `other users can write to` a folder           | A Nix store needs parent folders that only you or root can change. Run the `chmod` from the message, or use a folder elsewhere.                 |
 | Cleanup removes nothing                       | Unused store objects stay for 7 days, and their cleanup needs ext4, XFS or APFS. See [Remove tools and reclaim space](#cleanup).                |
-| Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 2 GiB of memory).                                            |
+| Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 4 GiB of memory).                                            |
 | Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.          |
 | Store `is not owned by` this installation     | `rm -rf` on mise's data leaves read-only packages. The message has a command to remove them. `mise implode` deletes all data properly.          |
 | Flake receipt verification failed             | Confirm the failure is expected, then run `mise nix store forget-receipt <SELECTION>` with the selection printed in the error and rerun online. |

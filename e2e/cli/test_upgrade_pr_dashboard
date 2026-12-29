@@ -2,7 +2,7 @@
 
 # With `dashboard = true`, `mise upgrade --pr` keeps one issue that lists, for
 # each group, its open pull requests, the releases that wait for their release
-# age, the updates someone closed, and whether its last run failed. A run of
+# age or for a build, the updates someone closed, and whether its last run failed. A run of
 # some groups keeps what the others found. A stand-in for GitHub answers on
 # loopback: the API, the releases of a tool, and git's smart HTTP protocol for
 # a local bare repository.
@@ -33,6 +33,8 @@ GIT_ROOT = sys.argv[2]
 BOT = {"login": "mise-bot", "type": "Bot"}
 REPO = "/api/v3/repos/acme/app"
 RELEASES = "/api/v3/repos/acme/tool/releases"
+# Its 1.1.0 has no build for LOG.lost, a platform, while that file exists.
+PARTIAL = "/api/v3/repos/acme/partial/releases"
 NOW = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 TAGS = {"v2.0.0": NOW, "v1.1.0": "2026-01-02T00:00:00Z", "v1.0.0": "2026-01-01T00:00:00Z"}
 COMMENTS = []
@@ -51,7 +53,14 @@ ITEMS = [
 ]
 
 
-def release(host, tag):
+def lost(tag):
+    if tag != "v1.1.0" or not os.path.exists(LOG + ".lost"):
+        return ""
+    with open(LOG + ".lost") as f:
+        return f.read().strip()
+
+
+def release(host, tag, lost=""):
     url = f"http://{host}/dl/{tag}/tool-"
     return {
         "tag_name": tag,
@@ -62,6 +71,7 @@ def release(host, tag):
         "assets": [
             {"name": f"tool-{name}", "browser_download_url": url + name, "url": url + name}
             for name in ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
+            if name != lost
         ],
     }
 
@@ -163,6 +173,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, [release(host, tag) for tag in TAGS if first])
         if path.removeprefix(RELEASES + "/tags/") in TAGS:
             return self.send(200, release(host, path.rsplit("/", 1)[1]))
+        if path == PARTIAL:
+            return self.send(200, [release(host, tag, lost(tag)) for tag in TAGS if first])
+        if path.removeprefix(PARTIAL + "/tags/") in TAGS:
+            tag = path.rsplit("/", 1)[1]
+            return self.send(200, release(host, tag, lost(tag)))
         self.record()
         if path == REPO + "/issues":
             # LOG.refuse makes issues fail, as for a token without access.
@@ -420,6 +435,132 @@ mise upgrade --pr --group hex
 assert "writes 4" "$old"
 assert "writes $new" "1"
 assert_contains "curl -fsS http://127.0.0.1:$HTTP_PORT/item/$new | jq -r .body" "### hex"
+
+# A release without a build for a locked platform waits for it: the group updates
+# its other tools and does not fail, and the next run tries again. The default
+# lockfile mode refuses such a release, so this leaves the harness's merge mode.
+case "$(uname -s)" in
+  Darwin) host=macos other=linux ;;
+  *) host=linux other=macos ;;
+esac
+case "$(uname -m)" in
+  arm64 | aarch64) host+=-arm64 other+=-x64 ;;
+  *) host+=-x64 other+=-arm64 ;;
+esac
+# The version that the lockfile of the pull request has of tool $1.
+locked() {
+  git -C "$REMOTE" show mise/upgrade-held:held/mise.lock |
+    awk -v name="[[tools.\"github:acme/$1\"]]" '/^\[\[/ {on = ($0 == name)} on && /^version = / {print $3}'
+}
+export REMOTE
+export -f locked
+cat >partial.toml <<EOF
+[tools]
+"github:acme/partial" = { version = "1.0.0", api_url = "http://127.0.0.1:$HTTP_PORT/api/v3" }
+EOF
+mkdir held
+sed "s|\[tools\]|&\n\"github:acme/tool\" = { version = \"1.0.0\", api_url = \"http://127.0.0.1:$HTTP_PORT/api/v3\" }|" partial.toml >held/mise.toml
+rm partial.toml
+cat >>mise.toml <<'EOF'
+
+[upgrade_prs.groups.held]
+dir = "held"
+tools = ["*"]
+bump = true
+EOF
+mise trust -q held
+(cd held && mise install && mise lock)
+assert_contains "cat held/mise.lock" "platforms.$host\""
+assert_contains "cat held/mise.lock" "platforms.$other\""
+git add -A
+git commit -qm "a tool whose next release lacks a build"
+git push -q "$REMOTE" HEAD:main
+# Without a build for this platform the install fails, and without one for another
+# platform only the lockfile shows it.
+for lost in "$host" "$other"; do
+  echo "$lost" >"$API_LOG.lost"
+  out=$(MISE_LOCKFILE_MODE=generate mise upgrade --pr --group held 2>&1) || fail "the group failed: $out"
+  [[ $out == *"upgrade group held leaves github:acme/partial as it is: mise found no build of 1.1.0 for $lost, which the lockfile has"* ]] ||
+    fail "no warning: $out"
+  assert_contains "git -C $REMOTE show mise/upgrade-held:held/mise.toml" '"github:acme/tool" = { version = "1.1.0"'
+  assert_contains "git -C $REMOTE show mise/upgrade-held:held/mise.toml" '"github:acme/partial" = { version = "1.0.0"'
+  assert "locked tool" '"1.1.0"'
+  assert "locked partial" '"1.0.0"'
+  assert "git status --porcelain" ""
+  assert_contains "row $new held" "- Waiting for a build for \`$lost\`: \`github:acme/partial\` \`1.1.0\`"
+  assert_not_contains "row $new held" "failed"
+done
+
+# Once the build is there, so is the update.
+rm "$API_LOG.lost"
+MISE_LOCKFILE_MODE=generate mise upgrade --pr --group held
+assert_contains "git -C $REMOTE show mise/upgrade-held:held/mise.toml" '"github:acme/partial" = { version = "1.1.0"'
+assert "locked partial" '"1.1.0"'
+assert_contains "git -C $REMOTE show mise/upgrade-held:held/mise.lock" "$other"
+assert_not_contains "row $new held" "Waiting for a build"
+
+# An asset filter that matches nothing is a mistake to report, not a build to wait
+# for, also in the lockfile mode whose lookup for the lockfile ignores it.
+echo "$host" >"$API_LOG.lost"
+sed "/acme\/partial/s| }|, matching = \"$host\" }|" held/mise.toml >held/mise.toml.new
+mv held/mise.toml.new held/mise.toml
+(cd held && mise lock)
+git commit -qam "filter the assets"
+git push -q "$REMOTE" HEAD:main
+if out=$(MISE_LOCKFILE_MODE=merge mise upgrade --pr --group held 2>&1); then
+  fail "a filter that matches nothing passed: $out"
+fi
+[[ $out == *"filtered by matching=\"$host\""* && $out != *"found no build"* ]] || fail "wrong error: $out"
+
+# An aqua package whose release lacks the asset for a locked platform waits as well.
+mkdir recipe registry
+cat >registry/registry.yaml <<'YAML'
+packages:
+  - type: github_release
+    repo_owner: acme
+    repo_name: partial
+    asset: tool-{{.OS}}-{{.Arch}}
+    format: raw
+    files:
+      - name: tool
+    replacements:
+      darwin: macos
+      amd64: x64
+YAML
+cat >recipe/mise.toml <<EOF
+[tools]
+"aqua:acme/partial" = "1.0.0"
+"github:acme/tool" = { version = "1.0.0", api_url = "http://127.0.0.1:$HTTP_PORT/api/v3" }
+EOF
+cat >>mise.toml <<'EOF'
+
+[upgrade_prs.groups.recipe]
+dir = "recipe"
+tools = ["*"]
+bump = true
+EOF
+recipe() {
+  MISE_AQUA_BAKED_REGISTRY=0 MISE_AQUA_REGISTRY_URL="file://$PWD/registry" \
+    MISE_URL_REPLACEMENTS="{\"https://api.github.com\":\"http://127.0.0.1:$HTTP_PORT/api/v3\"}" "$@"
+}
+mise trust -q recipe
+recipe mise -C recipe install
+recipe mise -C recipe lock
+assert_contains "cat recipe/mise.lock" "tool-$host"
+assert_contains "cat recipe/mise.lock" "tool-$other"
+git add -A
+git commit -qm "a tool from a recipe"
+git push -q "$REMOTE" HEAD:main
+for case in "merge $host" "generate $host" "generate $other"; do
+  read -r mode lost <<<"$case"
+  echo "$lost" >"$API_LOG.lost"
+  out=$(MISE_LOCKFILE_MODE=$mode recipe mise upgrade --pr --group recipe 2>&1) || fail "the group failed: $out"
+  [[ $out == *"upgrade group recipe leaves aqua:acme/partial as it is: mise found no build of 1.1.0 for $lost, which the lockfile has"* ]] ||
+    fail "no warning: $out"
+  assert_contains "git -C $REMOTE show mise/upgrade-recipe:recipe/mise.toml" '"aqua:acme/partial" = "1.0.0"'
+  assert_contains "git -C $REMOTE show mise/upgrade-recipe:recipe/mise.toml" '"github:acme/tool" = { version = "1.1.0"'
+done
+rm "$API_LOG.lost"
 
 # It is off unless the project asks for it.
 sed 's/^dashboard = true$//' mise.toml >mise.toml.new

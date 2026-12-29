@@ -9,6 +9,45 @@ mise install go
 
 source "$ROOT/e2e/fixtures/go/proxy.sh"
 
+# Stands in for OSV.dev, which has an advisory for two modules.
+OSV_LOG="$PWD/osv.log"
+touch "$OSV_LOG"
+start_http_server --handler - "$OSV_LOG" <<'PY'
+import http.server
+import json
+import sys
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, body):
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        name = self.path.rsplit("/", 1)[1].removeprefix("GO-")
+        ranges = [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.0.1"}]}]
+        affected = {"package": {"ecosystem": "Go", "name": f"example.com/{name}"}, "ranges": ranges}
+        self.send({"id": f"GO-{name}", "summary": "It is bad", "affected": [affected]})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        results = []
+        with open(sys.argv[1], "a") as f:
+            for query in body["queries"]:
+                name = query["package"]["name"].removeprefix("example.com/")
+                f.write(f"{name} {query['version']}\n")
+                bad = name in ("flawed", "stuck") and query["version"] == "1.0.0"
+                results.append({"vulns": [{"id": f"GO-{name}"}]} if bad else {})
+        self.send({"results": results})
+PY
+export MISE_URL_REPLACEMENTS="{\"https://api.osv.dev\": \"http://127.0.0.1:$HTTP_PORT\"}"
+
 old=2020-01-01T00:00:00Z mid=2022-01-01T00:00:00Z new=2024-06-01T00:00:00Z
 upgrade="mise deps upgrade go --minimum-release-age 2024-01-01T00:00:00Z"
 
@@ -175,6 +214,48 @@ mise x -- go mod tidy
 assert_not_contains "cat go.mod" "example.com/under"
 $upgrade
 assert_contains "cat go.mod" "example.com/under v1.1.0 // indirect"
+cd ..
+
+# A release that fixes an advisory does not wait, but the one after it does, and so
+# does a fix that needs another release that is too young.
+release example.com/flawed v1.0.0 $old
+release example.com/flawed v1.0.1 $new
+release example.com/flawed v1.0.2 $new
+release example.com/stuck v1.0.0 $old
+release example.com/stuck v1.0.1 $new 'require example.com/b v1.5.0'
+go=$(mise which go)
+mkdir -p fixes/bin && cd fixes || exit 1
+# With a proxy of its own, a project's modules count as private. This says that the
+# one in the directory is Go's default.
+cat >bin/go <<SH
+#!/bin/sh
+case "\$*" in
+"env -json GOPROXY"*) "$go" "\$@" | sed 's|"GOPROXY": "[^"]*"|"GOPROXY": "https://proxy.golang.org,direct"|' ;;
+*) exec "$go" "\$@" ;;
+esac
+SH
+chmod +x bin/go
+printf '[env]\n_.path = ["./bin"]\n' >mise.toml
+printf 'package app\n\nimport (\n\t_ "example.com/b"\n\t_ "example.com/flawed"\n\t_ "example.com/stuck"\n)\n' >app.go
+go_mod example.com/b v1.0.0 example.com/flawed v1.0.0 example.com/stuck v1.0.0 >go.mod
+mise x -- go mod tidy
+cp go.mod go.mod.before
+cp go.sum go.sum.before
+# Nobody is asked about a private module.
+: >"$OSV_LOG"
+assert_succeed "GOPRIVATE=example.com GONOPROXY=none $upgrade"
+assert_empty "cat $OSV_LOG"
+assert_empty "diff go.mod.before go.mod"
+$upgrade >output.txt 2>&1
+assert_contains "cat output.txt" "example.com/stuck v1.0.1 fixes an advisory, but waits"
+assert_contains "cat go.mod" "example.com/flawed v1.0.1"
+assert_contains "cat go.mod" "example.com/stuck v1.0.0"
+assert_contains "cat go.mod" "example.com/b v1.0.0"
+# An update for advisories names the modules.
+cp go.mod.before go.mod
+cp go.sum.before go.sum
+$upgrade --package example.com/flawed
+assert_contains "cat go.mod" "example.com/flawed v1.0.1"
 cd ..
 
 # Update groups wait as well, also mise's own.

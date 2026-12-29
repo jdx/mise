@@ -55,6 +55,7 @@ pub use tool_version_options::{
     redact_tool_options, scalar_value_to_string, try_parse_tool_options,
 };
 pub(crate) use tool_version_options::{fill_registry_defaults, without_credential_opts};
+pub(crate) use toolset_env::FullEnv;
 pub use toolset_env::SplitEnv;
 pub(crate) use toolset_env::path_without_tools;
 
@@ -334,7 +335,9 @@ impl Toolset {
                     }
                     // A tracked project's failure is counted into the scan's
                     // summary instead of warned about on its own.
-                    if ignorable(&err) || crate::config::count_quiet_tracked_problem() {
+                    if ignorable(&err)
+                        || crate::config::count_quiet_tracked_problem(resolution_problem(&err))
+                    {
                         debug!("Failed to resolve tool version list for {ba}: {err}");
                     } else {
                         // warn_once: a command may resolve the same toolset more than
@@ -882,12 +885,19 @@ impl Toolset {
         self.tera_ctx
             .get_or_try_init(async || {
                 let env = self.full_env(config).await?;
-                let mut ctx = config.tera_ctx.clone();
+                let mut ctx = self.tera_ctx_without_env(config);
                 ctx.insert("env", &env);
-                ctx.insert("tools", &self.build_tools_tera_map(config));
                 Ok(ctx)
             })
             .await
+    }
+
+    /// [`Self::tera_ctx`] for a caller that has the env the templates read. Building one here
+    /// would evaluate the `tools = true` entries of `[env]` once more.
+    pub(crate) fn tera_ctx_without_env(&self, config: &Arc<Config>) -> tera::Context {
+        let mut ctx = config.tera_ctx.clone();
+        ctx.insert("tools", &self.build_tools_tera_map(config));
+        ctx
     }
 
     /// Sort installed tools so that tools with `overrides` in the registry
@@ -1273,6 +1283,19 @@ fn remember(
     }
 }
 
+fn resolution_problem(err: &eyre::Report) -> &'static str {
+    for cause in err.chain() {
+        if let Some(feature) = cause.downcast_ref::<mise_settings::ExperimentalDisabled>() {
+            return if feature.0 == mise_config::experimental::GITHUB_WORKFLOW_ARTIFACTS.what {
+                "experimental workflow artifacts disabled"
+            } else {
+                "experimental feature disabled"
+            };
+        }
+    }
+    "tool version resolution failed"
+}
+
 /// Says that versions which these configs need can go, before they do.
 fn report_unknown_needs(unknown: &[(PathBuf, ReadProblem)]) {
     const SHOWN: usize = 10;
@@ -1280,7 +1303,7 @@ fn report_unknown_needs(unknown: &[(PathBuf, ReadProblem)]) {
     for (path, problem) in unknown {
         let config = format!("{} ({problem})", display_path(path));
         debug!("it is not known what {config} needs");
-        if !crate::config::count_quiet_tracked_problem() {
+        if !crate::config::count_quiet_tracked_problem("required versions unknown") {
             shown.push(config);
         }
     }
@@ -3045,6 +3068,24 @@ mod tests {
     use crate::args::BackendArg;
     use crate::backend::arg_to_backend;
     use crate::toolset::{ToolRequest, ToolSource, ToolVersion};
+
+    #[test]
+    fn tracked_resolution_cause_omits_the_project_and_raw_error() {
+        let err = eyre::Report::new(mise_settings::ExperimentalDisabled(
+            mise_config::experimental::GITHUB_WORKFLOW_ARTIFACTS
+                .what
+                .to_owned(),
+        ))
+        .wrap_err("private project");
+        assert_eq!(
+            resolution_problem(&err),
+            "experimental workflow artifacts disabled"
+        );
+        assert_eq!(
+            resolution_problem(&eyre::eyre!("private error")),
+            "tool version resolution failed"
+        );
+    }
 
     #[test]
     fn test_prune_exclude_matches_short_and_full_names() {

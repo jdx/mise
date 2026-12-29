@@ -678,7 +678,7 @@ fn is_gem_prerelease(version: &str) -> bool {
 /// compared in turn, numbers numerically, letters (a prerelease) below any
 /// number, and missing trailing segments as zero, so `1.0` equals `1.0.0`
 /// and `1.0.a` comes before `1.0`.
-fn gem_version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn gem_version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let (a, b) = (gem_segments(a), gem_segments(b));
     (0..a.len().max(b.len()))
         .map(|i| {
@@ -1165,7 +1165,7 @@ pub(crate) async fn search_tools(query: &str, limit: usize) -> Result<Vec<vfox::
 
     let url = url::Url::parse_with_params(
         "https://rubygems.org/api/v1/search.json",
-        &[("query", query)],
+        [("query", query)],
     )?;
     let res: Vec<SearchGem> = HTTP_FETCH.json(url).await?;
     Ok(res
@@ -1592,7 +1592,7 @@ mod tests {
             .unwrap();
         assert_eq!(source_secrets(&short), vec!["ab@".to_string()]);
         assert!(
-            !source_secrets(&short).contains(&"ab".to_string()),
+            !source_secrets(&short).iter().any(|i| i == "ab"),
             "a two-character pattern would blank out unrelated text"
         );
     }
