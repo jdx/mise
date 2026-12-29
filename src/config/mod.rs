@@ -533,6 +533,17 @@ impl Config {
     /// This config with its `[env]` resolved again, for a task that starts after something
     /// that may have changed what the values read.
     pub(crate) async fn with_env_resolved_again(&self) -> Result<Arc<Self>> {
+        let config = self.without_env();
+        let env = config.load_env(false).await?;
+        Ok(config.set_uncached_env(env))
+    }
+
+    /// This config with the `[env]` it has, for a caller that must not read the env cache.
+    pub(crate) fn with_env_uncached(&self, env: &EnvResults) -> Arc<Self> {
+        self.without_env().set_uncached_env(env.clone())
+    }
+
+    fn without_env(&self) -> Arc<Self> {
         let config = self.with_config_files(self.config_files.clone());
         // Only the env is new: the daemons keep the ports they have, and the tools are the ones
         // this run already resolved.
@@ -545,11 +556,14 @@ impl Config {
         if let Some(requests) = self.tool_request_set.get() {
             let _ = config.tool_request_set.set(requests.clone());
         }
-        // Neither from the env cache nor into it: its key does not say what a command reads.
-        let mut env = config.load_env(false).await?;
+        config
+    }
+
+    /// Neither from the env cache nor into it: its key does not say what a command reads.
+    fn set_uncached_env(self: Arc<Self>, mut env: EnvResults) -> Arc<Self> {
         env.has_uncacheable = true;
-        let _ = config.env.set(env);
-        Ok(config)
+        let _ = self.env.set(env);
+        self
     }
 
     #[async_backtrace::framed]

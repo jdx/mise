@@ -71,8 +71,9 @@ type ToolsetCacheKey = (PathBuf, PathBuf, ProjectToolsOnly, Option<String>);
 /// goes without.
 type EnvKey = (PathBuf, PathBuf, bool, Option<String>, bool);
 
-/// The env of the tasks that share an [`EnvKey`], resolved by the first of them.
-type EnvCell = Arc<tokio::sync::OnceCell<EnvResolutionResult>>;
+/// The env of the tasks that share an [`EnvKey`], resolved by the first of them, and the
+/// [`CurrentEnv::changes`] there were when it started.
+type EnvCell = (usize, Arc<tokio::sync::OnceCell<EnvResolutionResult>>);
 
 /// The current config's `[env]` for the tasks of one run.
 ///
@@ -90,7 +91,7 @@ struct CurrentEnv {
 
 impl CurrentEnv {
     async fn config(&self, config: &Arc<Config>) -> Result<Arc<Config>> {
-        let cell = {
+        let (changes, cell) = {
             let mut latest = self.latest.lock().unwrap();
             let changes = self.changes.load(Ordering::SeqCst);
             if changes == 0 && !CachedEnv::is_enabled() {
@@ -99,11 +100,17 @@ impl CurrentEnv {
             if latest.0 != changes {
                 *latest = (changes, Default::default());
             }
-            latest.1.clone()
+            (changes, latest.1.clone())
         };
-        cell.get_or_try_init(|| config.with_env_resolved_again())
-            .await
-            .cloned()
+        cell.get_or_try_init(|| async {
+            // What the load resolved itself is current until something changes.
+            match config.env_results().await? {
+                env if changes == 0 && !env.from_cache => Ok(config.with_env_uncached(env)),
+                _ => config.with_env_resolved_again().await,
+            }
+        })
+        .await
+        .cloned()
     }
 }
 
@@ -1013,7 +1020,8 @@ impl TaskContextBuilder {
         };
 
         // Tasks without env directives or tools of their own share one env. Those that start
-        // together wait for the first to resolve it.
+        // together wait for the first to resolve it. One that starts after a change does not
+        // wait for a resolution that may have read the old values.
         if left_out.is_none()
             && task.env.0.is_empty()
             && task.inherited_env.0.is_empty()
@@ -1021,13 +1029,18 @@ impl TaskContextBuilder {
             && task.tools.is_empty()
             && task.enable_tools.is_none()
         {
-            let cell = self
-                .env_resolution_cache
-                .write()
-                .expect("env_resolution_cache RwLock poisoned")
-                .entry(cache_key)
-                .or_default()
-                .clone();
+            let cell = {
+                let changes = self.current_env.changes.load(Ordering::SeqCst);
+                let mut cache = self
+                    .env_resolution_cache
+                    .write()
+                    .expect("env_resolution_cache RwLock poisoned");
+                let shared = cache.entry(cache_key).or_default();
+                if shared.0 != changes && !shared.1.initialized() {
+                    *shared = (changes, Default::default());
+                }
+                shared.1.clone()
+            };
             if cell.initialized() {
                 trace!(
                     "task {} using cached env resolution from {}",
@@ -1220,7 +1233,11 @@ impl TaskContextBuilder {
             .into_iter()
             .chain(hierarchy_redact_keys)
             .chain(task_env_results.redactions.iter().cloned());
-        for key in task_env_results.env.keys() {
+        for key in task_env_results
+            .env
+            .keys()
+            .chain(&task_env_results.redactions)
+        {
             crate::config::env_directive::remove_name(&mut redaction_exclusions, key);
         }
         redaction_exclusions.extend(task_env_results.redaction_exclusions.iter().cloned());

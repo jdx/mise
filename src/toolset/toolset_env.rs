@@ -20,6 +20,7 @@ use crate::toolset::env_cache::{CachedEnv, caller_values, compute_settings_hash,
 use crate::toolset::tool_request::ToolRequest;
 use crate::toolset::{Toolset, certificates};
 use crate::{dirs, env, file, github, parallel, uv};
+use mise_util::env::env_key_eq;
 
 /// PATH without the mise-managed install dirs that would sit ahead of the ones mise adds.
 /// mise re-adds the current toolset's bin dirs below, so a stale `installs/<tool>/<ver>/bin`
@@ -735,13 +736,24 @@ impl Toolset {
         let cache_key = self.compute_env_cache_key(config)?;
         let cached = CachedEnv::load(&cache_key)?;
         if let Some(cached) = &cached {
-            // A hit skips the directives that registered these, so mask them again.
+            // A hit skips the directives that registered these, so mask them again. The values
+            // left to the caller are not in the cached env.
+            let mut values = cached.env.clone();
+            for (name, value) in config.base_env() {
+                if cached
+                    .caller_env_keys
+                    .iter()
+                    .any(|key| env_key_eq(key, &name))
+                {
+                    values.entry(name).or_insert(value);
+                }
+            }
             config.add_redactions_excluding(
                 config
                     .redaction_keys()
                     .into_iter()
                     .chain(cached.redactions.iter().cloned()),
-                &cached.env,
+                &values,
                 &cached.redaction_exclusions,
             );
         }

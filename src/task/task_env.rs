@@ -429,8 +429,9 @@ impl Task {
             .chain(env_results.redactions.iter().cloned());
         // Config-level exclusions are resolved separately from task env, so carry them over
         // here or a `redact = false` variable the task merely declares `required` would be
-        // registered anyway. A task *assignment* still overrides the config-level exclusion.
-        for key in env_results.env.keys() {
+        // registered anyway. A task *assignment* still overrides the config-level exclusion, as
+        // does a task's own `redact = true`.
+        for key in env_results.env.keys().chain(&env_results.redactions) {
             crate::config::env_directive::remove_name(&mut redaction_exclusions, key);
         }
         redaction_exclusions.extend(env_results.redaction_exclusions.iter().cloned());
