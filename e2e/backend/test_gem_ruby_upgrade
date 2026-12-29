@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# e2e:non-root
 
 # `mise upgrade` reinstalls `gem:` tools when it moves Ruby to another minor
 # version, and keeps the old Ruby for a gem that cannot be reinstalled.
@@ -86,6 +87,8 @@ assert "shebang_of good" "#!$installs/ruby/3.3/bin/ruby"
 assert "shebang_of picky" "#!$installs/ruby/3.3/bin/ruby"
 
 write_config 3
+# An older mise did not record that a gem has no `source` of its own.
+rm "$installs/gem-good/1.0.0/.mise-gem-source"
 output="$(mise upgrade --prune ruby 2>&1)"
 echo "$output"
 assert_contains "mise ls ruby" "3.4.7"
@@ -213,6 +216,32 @@ if [[ $(id -u) != 0 ]]; then
   assert_contains_text "$output" "cannot tell which ruby gem:good@1.0.0 runs on"
   assert "'$installs/gem-good/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
 fi
+
+# Two versions from different registries share one entry in the manifest. Only the one from
+# the configured registry moves.
+export MISE_DATA_DIR="$HOME/versions-data"
+installs="$MISE_DATA_DIR/installs"
+write_version_config() {
+  cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tools]
+ruby = "$1"
+"gem:two" = { version = "$2", source = "https://token@$3.example.com/" }
+"gem:unrecorded" = { version = "1.0.0", source = "https://gems.example.com/" }
+EOF
+}
+write_version_config 3.3.9 1.0.0 a
+mise install
+write_version_config 3.3.9 2.0.0 b
+mise install
+assert "cat '$installs/gem-two/1.0.0/.mise-gem-source'" "https://a.example.com/"
+rm "$installs/gem-unrecorded/1.0.0/.mise-gem-source"
+write_version_config 3 2.0.0 b
+output="$(mise upgrade ruby 2>&1)"
+echo "$output"
+assert_contains_text "$output" "could not reinstall gem:two@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "'$installs/gem-two/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+assert "'$installs/gem-two/2.0.0/libexec/bin/ruby'" "ruby 3.4.7"
+assert_contains_text "$output" "could not reinstall gem:unrecorded@1.0.0 for ruby 3.4.7, so it stays on the ruby"
 
 # Of two installs of one version from different registries, only the configured one moves.
 export MISE_DATA_DIR="$HOME/identity-data"

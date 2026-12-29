@@ -342,6 +342,11 @@ impl Backend for GemBackend {
             create_ruby_symlink(&tv.install_path())?;
         }
 
+        file::write(
+            tv.install_path().join(SOURCE_RECORD),
+            recorded_source(source.as_ref()),
+        )?;
+
         Ok(tv)
     }
 }
@@ -583,7 +588,7 @@ pub async fn reinstall_after_ruby_upgrade(
             Err(jdx_err::err!("replacing it needs sudo"))
         } else if from_unconfigured_source(config, &tv).await? {
             Err(jdx_err::err!(
-                "it came from a gem `source` that the current config does not set"
+                "it may have come from another gem `source` than the current config sets"
             ))
         } else {
             let mut ts = ts.clone();
@@ -632,36 +637,54 @@ pub async fn reinstall_after_ruby_upgrade(
     Ok(())
 }
 
-/// Whether the gem came from another registry than the one the current config sets. The
-/// record of it leaves out credentials, and asking without them, or asking elsewhere, could
-/// install another gem of the same name in its place.
+/// Names the configured `source` a gem was installed from, without its credentials. Empty
+/// when there was none.
+const SOURCE_RECORD: &str = ".mise-gem-source";
+
+/// `source` as [`SOURCE_RECORD`] names it.
+fn recorded_source(source: Option<&Url>) -> String {
+    source.map_or_else(String::new, |source| {
+        let mut source = source.clone();
+        let _ = source.set_username("");
+        let _ = source.set_password(None);
+        source.to_string()
+    })
+}
+
+/// Whether the gem came, or may have come, from another registry than the one the current
+/// config sets. Records of it leave out credentials, and asking without them, or asking
+/// elsewhere, could install another gem of the same name in its place.
 async fn from_unconfigured_source(config: &Arc<Config>, tv: &ToolVersion) -> Result<bool> {
     let resolved = config
         .resolve_tool_opts_with_overrides(tv.request.ba())
         .await?;
-    // Records hold no credentials, and installing treats a blank `source` as none.
+    // Installing treats a blank `source` as none.
     let registry = |raw: &str| match parse_source(raw) {
-        Ok(url) => url.map(|mut url| {
-            let _ = url.set_username("");
-            let _ = url.set_password(None);
-            url.to_string()
-        }),
-        Err(_) => Some(raw.to_string()),
+        Ok(url) => recorded_source(url.as_ref()),
+        Err(_) => raw.to_string(),
     };
-    let effective = resolved.effective().get("source").and_then(registry);
-    if resolved.source_for_key("source") == Some(ToolOptionSource::InstallManifest) {
-        return Ok(effective.is_some());
+    let effective = resolved
+        .effective()
+        .get("source")
+        .map_or_else(String::new, registry);
+    let names_source = !effective.is_empty();
+    if resolved.source_for_key("source") == Some(ToolOptionSource::InstallManifest) && names_source
+    {
+        return Ok(true);
     }
-    // The receipt is of this very install. Without one, the manifest names the source the
-    // tool was last installed from.
-    if let Some(opts) = crate::install_layout::resolver::recorded_options(&tv.install_path()) {
-        let recorded = opts.get("source").and_then(|source| registry(source));
+    let install_path = tv.install_path();
+    if let Ok(recorded) = file::read_to_string(install_path.join(SOURCE_RECORD)) {
         return Ok(recorded != effective);
     }
-    let recorded = install_state::list_tools()
-        .get(&*install_state::state_short(&tv.ba().short))
-        .and_then(|tool| registry(tool.opts.get("source")?.as_str()?));
-    Ok(recorded != effective)
+    // Installed by a mise that did not write that record. The manifest has one entry for all
+    // versions of the tool, so it can only tell that no `source` is involved.
+    Ok(names_source
+        || install_state::list_tools()
+            .get(&*install_state::state_short(&tv.ba().short))
+            .and_then(|tool| tool.opts.get("source")?.as_str())
+            .is_some_and(|source| !registry(source).is_empty())
+        || crate::install_layout::resolver::recorded_options(&install_path)
+            .is_some_and(|opts| opts.get("source").is_some_and(|s| !registry(s).is_empty())))
 }
 
 /// Parse and validate a configured `source`, returning `None` when it carries
