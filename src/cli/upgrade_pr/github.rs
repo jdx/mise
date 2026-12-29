@@ -65,7 +65,7 @@ fn other_server(host: &str) -> &'static str {
 /// What to say when a token goes to `host`, which nothing says is GitHub.
 fn assumed_message(host: &str) -> String {
     format!(
-        "Nothing says what kind of server {host} is, so mise takes it for GitHub Enterprise Server and sends it a GitHub token. Set upgrade.pr_forge = \"github\" if it is one, or to \"gitlab\" or \"forgejo\"."
+        "Set upgrade.pr_forge = \"github\" if {host} is a GitHub Enterprise Server, or to \"gitlab\" or \"forgejo\". Nothing says what kind of server it is, so mise takes it for a GitHub one and sends it a GitHub token."
     )
 }
 
@@ -1006,7 +1006,10 @@ mod tests {
         assert!(assumed.assumed);
         // It is the same repository all the same, as for the push URLs.
         assert!(assumed.same_repository(&repo(remote)));
-        assert!(assumed_message(&assumed.host).contains("upgrade.pr_forge = \"github\""));
+        assert!(
+            assumed_message(&assumed.host)
+                .contains("upgrade.pr_forge = \"github\" if git.example.com")
+        );
     }
 
     #[test]

@@ -35,7 +35,7 @@ cd app || exit 1
 git init -q -b main
 git remote add origin "http://$SERVER/acme/app.git"
 
-said="Nothing says what kind of server 127.0.0.1 is"
+said='Set upgrade.pr_forge = "github" if 127.0.0.1 is a GitHub Enterprise Server'
 # What a run with the variables in $1 prints, with whether the server got the
 # token as the last line.
 run() {
@@ -47,7 +47,6 @@ run() {
 # The message is in the debug output until the warning starts.
 out="$(run MISE_DEBUG=1)"
 assert_contains_text "$out" "$said"
-assert_contains_text "$out" 'Set upgrade.pr_forge = "github"'
 assert_contains_text "$out" "token sent"
 assert_not_contains_text "$out" "secret-token"
 
