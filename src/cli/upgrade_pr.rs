@@ -1859,20 +1859,17 @@ where
         // One request is good for one push. A box that stayed ticked after it
         // would let a later run replace commits made since. Only the boxes the
         // check found are unticked: one ticked since is another request.
-        if repo.github().is_none() {
-            let label = repo.label(number);
-            for comment in &asked.boxes {
-                let unticked = repo.untick_comment(number, comment).await;
-                if !unticked.wrap_err_with(|| {
-                    format!("could not untick the rebase box of {label}, so it was not rebased")
-                })? {
-                    bail!(
-                        "the rebase box of {label} changed during the run, so it was not rebased"
-                    );
-                }
+        let label = repo.label(number);
+        for comment in &asked.boxes {
+            let unticked = repo.untick_comment(number, comment).await;
+            if !unticked.wrap_err_with(|| {
+                format!("could not untick the rebase box of {label}, so it was not rebased")
+            })? {
+                bail!("the rebase box of {label} changed during the run, so it was not rebased");
             }
-            boxes.clear();
         }
+        let ticked = |comment: &Comment| comment.body.as_deref().is_some_and(rebase_ticked);
+        boxes.retain(|comment| !ticked(comment));
     }
     // Auto-merge turned on earlier merges whatever is pushed. Unless the
     // checkout is the base's tip or behind it, the push carries its other
