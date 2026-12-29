@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use futures::StreamExt;
+use futures_util::{StreamExt, stream};
 use itertools::Itertools;
 use jdx_err::{Result, bail, err};
 use jiff::Timestamp;
@@ -383,10 +383,10 @@ impl ProjectLock {
         self.take_gem_fixes(cmd, copy, execute).await
     }
 
-    /// Runs `cmd`, a Bundler update, for the lockfile at `copy`. When that fails, it
-    /// runs without the gems that are locked at a release that is too young: Bundler
-    /// leaves that release out when it is told to update the gem, and a requirement
-    /// can rule the older ones out.
+    /// Runs `cmd`, a Bundler update, for the lockfile at `copy`. When that fails, a
+    /// gem that is locked at a release that is too young can be why: Bundler leaves
+    /// that release out when it is told to update the gem, and a requirement can rule
+    /// the older ones out. Then the other gems are updated, and such a gem stays.
     pub(super) async fn update_locked_gems(
         &self,
         cmd: &DepsCommand,
@@ -413,12 +413,13 @@ impl ProjectLock {
             .map(|(name, version, _)| (name.clone(), split_platform(version).0.to_string()))
             .into_group_map();
         // It can be every gem of the project.
-        let young: BTreeSet<_> = futures::stream::iter(versions)
-            .map(|(name, versions)| async move {
+        let young: BTreeMap<String, Timestamp> = stream::iter(versions)
+            .map(|(name, versions): (String, Vec<String>)| async move {
                 let dates = gem_dates(&name).await;
                 let dates = dates.inspect_err(|err| debug!("{err:#}")).ok()?;
-                let mut dates = versions.iter().filter_map(|version| dates.get(version));
-                dates.any(|date| *date > cutoff).then_some(name)
+                let dates = versions.iter().filter_map(|version| dates.get(version));
+                let last = dates.max().filter(|date| **date > cutoff)?;
+                Some((name, *last))
             })
             .buffer_unordered(8)
             .filter_map(std::future::ready)
@@ -428,14 +429,35 @@ impl ProjectLock {
         if young.is_empty() && named_gems(cmd).count() >= asked {
             return Err(err);
         }
-        if !young.is_empty() {
+        crate::file::write(copy, &before)?;
+        execute(&without_gems(cmd, &young.keys().cloned().collect()))?;
+        // Any of them can have another release, so each gets its own try.
+        let mut stay = vec![];
+        for (name, published) in &young {
+            let before = std::fs::read_to_string(copy)?;
+            let others = named_gems(cmd).filter(|other| other != name);
+            let others = others.map(String::from).collect();
+            let Err(err) = execute(&without_gems(cmd, &others)) else {
+                continue;
+            };
+            // When it works at the age of the locked release, that was the reason.
+            crate::file::write(copy, &before)?;
+            let days = Timestamp::now().duration_since(*published).as_hours() / 24;
+            let mut check = gem_update(cmd, name, "--patch", days);
+            check.description = format!("bundle lock --update {name} (to see why that failed)");
+            if execute(&check).is_err() {
+                return Err(err);
+            }
+            crate::file::write(copy, &before)?;
+            stay.push(name);
+        }
+        if !stay.is_empty() {
             info!(
                 "leaving {} as locked: Bundler finds no other release that is old enough",
-                young.iter().join(", ")
+                stay.iter().join(", ")
             );
         }
-        crate::file::write(copy, &before)?;
-        execute(&without_gems(cmd, &young))
+        Ok(())
     }
 
     /// Moves the gems with a fix that `cmd`, an ordinary Bundler update, left at
@@ -1665,10 +1687,8 @@ mod tests {
         let mut gems = lock(dir.path(), &[]);
         gems.provider = "bundler";
         let bump = |raised| {
-            let plan = bump::Plan {
-                raised,
-                ..Default::default()
-            };
+            let mut plan = bump::Plan::default();
+            plan.raised = raised;
             super::super::Planned::bump(gems.clone(), plan, vec![])
         };
         let raised = Raised {
