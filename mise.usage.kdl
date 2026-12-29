@@ -963,6 +963,9 @@ Run one bootstrap hook in the account's copy of the configuration
 
 `mise bootstrap __as-user --hook` starts this there.
 """#
+        flag --preview help="Print the command instead, with DIR in place of the working directory" {
+            arg <DIR>
+        }
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <HOOK> help="The hook, as JSON"
     }

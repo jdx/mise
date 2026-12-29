@@ -514,7 +514,9 @@ When the account runs `mise bootstrap` itself, or
 run as the account and `run_as` changes nothing. When root runs the bootstrap
 and acts for no account, as in pull mode without `--user` or with
 `sudo mise bootstrap`, a run that includes such a hook fails before it applies
-anything. A dry run prints the account after the command.
+anything. If an earlier step of the run adds the hook to the configuration, the
+run fails when it reaches the hook. A dry run prints the account after the
+command.
 
 mise versions without `run_as` warn about an unknown key and run the hook as
 root, so set [`min_version`](/configuration.html#minimum-mise-version) in a

@@ -211,13 +211,14 @@ pub fn check_accounts<'a>(hooks: impl IntoIterator<Item = &'a BootstrapHook>) ->
 }
 
 /// Runs the hooks of `phase` in order. `run_as` runs one as an account that is
-/// not the one running mise.
+/// not the one running mise, or prints it when its last argument, `dry_run`, is
+/// set.
 pub async fn run_phase(
     config: &Config,
     hooks: &[BootstrapHook],
     phase: BootstrapHookPhase,
     dry_run: bool,
-    run_as: impl Fn(&BootstrapUser, &BootstrapHook) -> Result<()>,
+    run_as: impl Fn(&BootstrapUser, &BootstrapHook, bool) -> Result<()>,
 ) -> Result<()> {
     let phase_hooks: Vec<_> = hooks.iter().filter(|hook| hook.phase == phase).collect();
     if phase_hooks.is_empty() {
@@ -225,14 +226,10 @@ pub async fn run_phase(
     }
     info!("bootstrap: {phase} hooks");
     for hook in phase_hooks {
-        let account = hook.account()?;
-        if dry_run {
-            let shell = inline_shell()?;
-            let run = hook.render(config, true)?;
-            let account = account.map_or_else(String::new, |user| format!(" # as {}", user.name));
-            miseprintln!("{} {}{account}", shell.join(" "), shell_words::quote(&run));
-        } else if let Some(user) = account {
-            run_as(&user, hook)?;
+        if let Some(user) = hook.account()? {
+            run_as(&user, hook, dry_run)?;
+        } else if dry_run {
+            miseprintln!("{}", hook.preview(config)?);
         } else {
             hook.run(config).await?;
         }
@@ -244,6 +241,13 @@ impl BootstrapHook {
     fn render(&self, config: &Config, dry_run: bool) -> Result<String> {
         let what = format!("[bootstrap.hooks.{}]", self.phase);
         render_command(config, &self.run, &self.config_path, dry_run, &what)
+    }
+
+    /// The command line a dry run shows, rendered as the account running mise.
+    pub fn preview(&self, config: &Config) -> Result<String> {
+        let shell = inline_shell()?.join(" ");
+        let run = self.render(config, true)?;
+        Ok(format!("{shell} {}", shell_words::quote(&run)))
     }
 
     /// Renders and runs the command as the account running mise.

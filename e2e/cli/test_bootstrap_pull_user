@@ -142,6 +142,11 @@ assert "cat ~/account-hook" "helped in $copy for $copy, no part
 from the task"
 assert_fail "$as_user --hook '${hook/sh scripts*root \}\}/exit 3}' <'$PWD/config.tar'" "exit code 3"
 assert_fail "$as_user <'$PWD/config.tar'"
+# a dry run shows what the account would run, with the paths of the real run
+rm ~/account-hook
+assert_contains "USER=me $as_user --dry-run --hook '$hook' <'$PWD/config.tar'" "'sh scripts/setup.sh $copy' # as me"
+assert_contains "$as_user --dry-run --hook '${hook/sh scripts*root \}\}/echo {{ env.HOME \}\}}' <'$PWD/config.tar'" "'echo $HOME' # as"
+assert_fail "test -e ~/account-hook"
 
 # the account that runs bootstrap itself is already the one the hook names
 mkdir -p own && cat <<'EOF3' >own/mise.toml

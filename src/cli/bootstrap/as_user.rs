@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use eyre::{Result, WrapErr, bail};
 
 use super::{BootstrapFollowUp, BootstrapPart, bootstrap_part_name};
-use crate::config::Config;
+use crate::config::{Config, Settings};
 use crate::hash;
 use crate::system::bootstrap_user::{self, BootstrapUser};
 use crate::system::hooks::BootstrapHook;
@@ -127,6 +127,10 @@ pub(super) struct BootstrapRunHook {
     /// The hook, as JSON
     #[usage(value_name = "HOOK")]
     hook: String,
+
+    /// Print the command instead, with DIR in place of the working directory
+    #[usage(long, value_name = "DIR")]
+    preview: Option<PathBuf>,
 }
 
 impl BootstrapRunHook {
@@ -136,9 +140,19 @@ impl BootstrapRunHook {
         }
         let mut hook: BootstrapHook = serde_json::from_str(&self.hook)?;
         // root names the file as it is in the checkout
-        hook.config_path = std::env::current_dir()?.join(hook.config_path);
+        let dir = std::env::current_dir()?;
+        hook.config_path = dir.join(hook.config_path);
         let config = Config::get().await?;
-        hook.run(&*config).await
+        let Some(shown) = self.preview else {
+            return hook.run(&*config).await;
+        };
+        let command = hook
+            .preview(&*config)?
+            .replace(&*dir.to_string_lossy(), &shown.to_string_lossy());
+        // root set this one to the account's name
+        let user = std::env::var("USER").unwrap_or_default();
+        miseprintln!("{command} # as {user}");
+        Ok(())
     }
 }
 
@@ -434,6 +448,10 @@ impl BootstrapAsUser {
             command
                 .args(["__run-hook", hook])
                 .env_remove(bootstrap_user::AS_USER_ENV);
+            if self.dry_run {
+                // the staging copy is gone after this; the real run uses this one
+                command.arg("--preview").arg(&config);
+            }
         } else {
             command
                 .args(["--yes", "--only", self.part.as_deref().unwrap_or_default()])
@@ -558,15 +576,19 @@ pub(super) fn run_part_deferring(
     }
 }
 
-/// Runs `hook` as `user` in the account's copy of the checkout, and waits for it.
-pub(super) fn run_hook(user: &BootstrapUser, hook: &BootstrapHook) -> Result<()> {
+/// Runs `hook` as `user` in the account's copy of the checkout, and waits for
+/// it. A dry run prints the command as the account would run it.
+pub(super) fn run_hook(user: &BootstrapUser, hook: &BootstrapHook, dry_run: bool) -> Result<()> {
     let mut hook = hook.clone();
     // the account finds the file in its copy; one elsewhere keeps its path
     if let Ok(path) = hook.config_path.strip_prefix(std::env::current_dir()?) {
         hook.config_path = path.to_path_buf();
     }
     let name = format!("{} hook", hook.phase);
-    let args = ["--hook".to_string(), serde_json::to_string(&hook)?];
+    let mut args = vec!["--hook".to_string(), serde_json::to_string(&hook)?];
+    if dry_run {
+        args.push("--dry-run".to_string());
+    }
     run_status(user, &name, &args, |_| {}).map(drop)
 }
 
@@ -602,6 +624,10 @@ fn run_status(
         .args(args)
         .envs(crate::env::mise_env_for_child())
         .stdin(Stdio::piped());
+    // set by a flag or a config file, so it is not in the environment
+    if Settings::get().verbose {
+        command.env("MISE_VERBOSE", "1");
+    }
     prepare(&mut command);
     let mut child = command.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::PermissionDenied {
