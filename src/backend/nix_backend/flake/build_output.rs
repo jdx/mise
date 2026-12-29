@@ -135,17 +135,11 @@ impl Builds {
                 _ => vec![],
             },
             Event::Log { id, line } => {
-                let is_cut = line.len() >= MAX_LINE;
-                let line = plain(line);
                 // Messages to Nix about the phase of the build.
-                if line.trim_start().starts_with("@nix {") {
+                if plain(line).trim_start().starts_with("@nix {") {
                     return vec![];
                 }
-                // The whole line, before anything shortens it.
-                let line = match is_cut {
-                    true => redact_cut_output(&line, 64) + MISSING,
-                    false => redact_output(&line),
-                };
+                let line = redacted(line);
                 match self.running.get_mut(id) {
                     Some(build) if self.verbose => {
                         vec![Line::Info(format!("{}> {line}", build.name))]
@@ -176,8 +170,12 @@ impl Builds {
                 self.running.remove(id);
                 true
             }
-            // What jdix says once a build is over, such as which one failed.
-            Event::Log { id, .. } => !self.running.contains_key(id),
+            // What jdix says for a build that is over. A build's own output can have it, too.
+            Event::Log { id, line } => {
+                line.starts_with("/nix/store/")
+                    && line.ends_with(" failed to build")
+                    && !self.running.contains_key(id)
+            }
             _ => false,
         }
     }
@@ -284,6 +282,23 @@ fn new_log(name: &str, logs: &PathBuf) -> std::io::Result<NamedTempFile> {
         .prefix(&format!("{name}-"))
         .suffix(".log")
         .tempfile_in(logs)
+}
+
+/// The [plain] text of a whole line without secrets. Do this before anything shortens it.
+fn redacted(line: &str) -> String {
+    let is_cut = line.len() >= MAX_LINE;
+    let redact = |text: &str| match is_cut {
+        true => redact_cut_output(text, 64),
+        false => redact_output(text),
+    };
+    // First as the builder wrote it: of a secret with a carriage return in it, plain text has
+    // only the end. Then again, for a secret with colors in it. Its start can also be longer
+    // than what the first step drops at the end of a line that was cut.
+    let mut text = redact(&plain(&redact(line)));
+    if is_cut {
+        text.push_str(MISSING);
+    }
+    text
 }
 
 /// `line` as text that cannot move the cursor. Of a line that a program wrote
@@ -438,11 +453,16 @@ mod tests {
         assert!(!builds.is_failure(&start));
         builds.event(&start, now);
         assert!(!builds.is_failure(&log("line")));
+        assert!(!builds.is_failure(&log("/nix/store/other-1.drv failed to build")));
         builds.event(&log("line"), now);
         assert!(!builds.is_failure(&finish(Outcome::Done)));
         assert!(builds.is_failure(&finish(Outcome::Failed)));
         assert!(builds.running.is_empty());
-        assert!(builds.is_failure(&log("bad-1.drv failed to build")));
+        assert!(builds.is_failure(&log("/nix/store/bad-1.drv failed to build")));
+        // Anything else is not about a build that was stopped.
+        for line in ["cannot reach the cache", "bad-1 failed to build"] {
+            assert!(!builds.is_failure(&log(line)));
+        }
         assert_eq!(builds.logs.read_dir().unwrap().count(), 0);
     }
 
@@ -497,6 +517,48 @@ mod tests {
                     shows(shown);
                     assert_eq!(shown.ends_with(MISSING), limit == MAX_LINE);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_secret_with_control_characters_is_redacted() {
+        const RETURN: &str = "carriage-head\rcarriage-tail";
+        const COLORED: &str = "colorful-secret";
+        {
+            use mise_util::redactions::GLOBAL_REDACTOR;
+            let mut redactor = GLOBAL_REDACTOR.lock().unwrap();
+            *redactor = redactor.with_additional([RETURN.to_string(), COLORED.to_string()]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let show = |line: &str| {
+            let mut builds = builds(dir.path(), true);
+            builds.event(&start("building a-1", None), now);
+            match &builds.event(&log(line), now)[..] {
+                [Line::Info(text)] => text.strip_prefix("a-1> ").unwrap().to_string(),
+                other => panic!("{other:?}"),
+            }
+        };
+        // Each character in a color of its own.
+        let colors: String = (COLORED.chars())
+            .map(|c| format!("\u{1b}[38;5;208m{c}"))
+            .collect();
+        assert_eq!(show(&format!("a {RETURN} b")), "a [redacted] b");
+        assert_eq!(show(&format!("a {RETURN} b\rlast")), "last");
+        assert_eq!(show("a colorful-\u{1b}[31msecret b"), "a [redacted] b");
+        assert_eq!(show(&format!("a {colors}\u{1b}[0m b")), "a [redacted] b");
+        for secret in [RETURN, &colors] {
+            // jdix's cut is within the secret, or up to 200 bytes after it.
+            for before in 1..secret.len() + 200 {
+                let mut line = "0".repeat(MAX_LINE - before) + secret + &"1".repeat(200);
+                line.truncate(MAX_LINE);
+                let shown = show(&line);
+                let text = shown.strip_suffix(MISSING).unwrap();
+                let rest = text.trim_start_matches('0').trim_end_matches('1');
+                // The end that is dropped can be within this word.
+                assert!("[redacted]".starts_with(rest), "{before}: {rest}");
+                assert!(text.starts_with("000") || secret == RETURN, "{before}");
             }
         }
     }

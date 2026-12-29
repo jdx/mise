@@ -1147,13 +1147,15 @@ mod tests {
         }
         // One that is complete, and crosses the new end.
         assert_eq!(cut("ab secret-value 12345"), "ab ");
-        assert_eq!(cut("ab secret-value 0123456789ab"), "ab [redacted]");
+        assert_eq!(cut("ab secret-value 0123456789ab"), "ab [redacted] ");
         // Also a URL whose `@` is missing, however long it is.
         let long = "x".repeat(50);
         assert_eq!(cut(&format!("get https://me:{long}")), "get https://");
         let query = format!("get https://host/?token={long}");
         assert_eq!(cut(&query), "get https://host/?token=");
-        assert_eq!(cut(&format!("https://u:p@host/{long}")).len(), 65);
+        let url = format!("https://u:p@host/{long}");
+        let kept = format!("https://[redacted]@host/{}", &long[..38]);
+        assert_eq!(cut(&url), kept);
         assert_eq!(cut("short"), "");
         assert_eq!(cut(""), "");
         let none = Redactor::default();
