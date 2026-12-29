@@ -2856,7 +2856,7 @@ async fn search_anaconda(query: &str, owner: &str) -> Result<Vec<vfox::BackendTo
         package_types: Vec<String>,
     }
 
-    let url = url::Url::parse_with_params(ANACONDA_SEARCH_URL, &[("name", query)])?;
+    let url = url::Url::parse_with_params(ANACONDA_SEARCH_URL, [("name", query)])?;
     let packages: Vec<SearchPackage> = HTTP_FETCH.json(url).await?;
     Ok(packages
         .into_iter()

@@ -4,7 +4,7 @@ use super::version_info::VersionInfo;
 use crate::plugins::{VERSION_REGEX, is_python_prerelease};
 
 pub(super) fn find_match_in_list(list: &[String], query: &str) -> Option<String> {
-    match list.contains(&query.to_string()) {
+    match list.iter().any(|i| i == query) {
         true => Some(query.to_string()),
         false => list.last().map(|s| s.to_string()),
     }

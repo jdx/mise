@@ -357,7 +357,7 @@ pub(super) fn guarded_get(url: reqwest::Url) -> io::Result<Box<dyn Read>> {
 /// The proxy that carries `url`: `https_proxy`, else `all_proxy`, in either
 /// case and minus the `no_proxy` hosts, then the system settings on macOS
 /// and Windows. The same rules reqwest applies to mise's other downloads.
-fn route(routes: &Matcher, url: &reqwest::Url) -> Option<Intercept> {
+pub(super) fn route(routes: &Matcher, url: &reqwest::Url) -> Option<Intercept> {
     routes.intercept(&url.as_str().parse().ok()?)
 }
 
@@ -378,7 +378,7 @@ fn route_key(route: Option<&Intercept>) -> Option<String> {
     route.map(|route| route.uri().to_string())
 }
 
-fn reqwest_proxy(route: &Intercept) -> io::Result<reqwest::Proxy> {
+pub(super) fn reqwest_proxy(route: &Intercept) -> io::Result<reqwest::Proxy> {
     let mut url = reqwest::Url::parse(&route.uri().to_string()).map_err(io::Error::other)?;
     // A SOCKS proxy takes its credentials from the URL. They arrive
     // decoded, and the setters encode everything but `%`.
