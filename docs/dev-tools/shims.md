@@ -484,7 +484,8 @@ tool with mise updates the script.
 
 A project that declares the tool still gets its own version. The script lists the
 projects mise knows of that declare the tool, declare another tool with the same
-command, or wrap the command, and goes through mise anywhere inside them. A
+command, wrap the command, or have a [`[flake]` shell](/dev-tools/backends/nix.html#project-flake),
+and goes through mise anywhere inside them. A
 project mise has not seen gets the global version until you run a mise command
 there, such as `mise install` or `mise exec`, or enter it in an activated shell.
 The same goes for a project whose `.miserc.toml` selects
@@ -497,7 +498,7 @@ Outside those projects the shim does not load any config, so it:
 - does not check for [automatic updates](/dev-tools/#automatic-tool-updates)
 - works in a project whose config is untrusted or broken, if mise has not seen it
 
-It goes through mise when `MISE_ENV`, `MISE_AUTO_ENV` or the tool's
+It goes through mise when `MISE_ENV`, `MISE_AUTO_ENV`, `MISE_FLAKE` or the tool's
 `MISE_<TOOL>_VERSION` is set, and when the global version has been removed. After
 you edit global config by hand, it starts the previous version until you run one
 of the mise commands above or `mise reshim`.
