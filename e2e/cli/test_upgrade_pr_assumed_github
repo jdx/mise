@@ -74,10 +74,13 @@ silent GITHUB_ACTIONS=true "GITHUB_SERVER_URL=http://$SERVER"
 mkdir -p "$MISE_CONFIG_DIR" gh
 printf '[tokens."%s"]\ntoken = "other"\n' "$SERVER" >"$MISE_CONFIG_DIR/github_tokens.toml"
 silent
+# One for the host alone is for all its ports.
+printf '[tokens."127.0.0.1"]\ntoken = "other"\n' >"$MISE_CONFIG_DIR/github_tokens.toml"
+silent
 rm "$MISE_CONFIG_DIR/github_tokens.toml"
 printf '"%s":\n  oauth_token: other\n' "$SERVER" >gh/hosts.yml
 silent GH_CONFIG_DIR="$PWD/gh"
 
 # These name another server.
-printf '[tokens."git.example.com"]\ntoken = "other"\n' >"$MISE_CONFIG_DIR/github_tokens.toml"
+printf '[tokens."git.example.com"]\ntoken = "other"\n[tokens."127.0.0.1:1"]\ntoken = "other"\n' >"$MISE_CONFIG_DIR/github_tokens.toml"
 assert_contains_text "$(run MISE_DEBUG=1 GITHUB_ACTIONS=true GITHUB_SERVER_URL=https://github.com)" "$said"

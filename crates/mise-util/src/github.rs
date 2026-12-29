@@ -2616,12 +2616,15 @@ fn may_send_token_with(url: &url::Url, api_url: &str, enterprise_hosts: &[String
 
 /// Whether `server` is known to be a GitHub Enterprise Server: the settings
 /// `github.enterprise_hosts` or `github.oauth_api_url` name it, or mise or the
-/// gh CLI has a token for it. With `any_port`, another port of its host is
-/// enough.
+/// gh CLI has a token for it. A token stored for a host alone is for all its
+/// ports, as in [`resolve_token`]. With `any_port`, another port of the host is
+/// enough for the others too.
 pub fn is_known_server(server: &url::Url, any_port: bool) -> bool {
     let settings = Settings::get();
     let github = &settings.github;
-    let is_it = |name: &String| tokens::names_server(name, server, any_port);
+    let is_it = |name: &String| {
+        server.host_str() == Some(name.as_str()) || tokens::names_server(name, server, any_port)
+    };
     is_named_server(
         server,
         any_port,
