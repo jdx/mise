@@ -284,7 +284,6 @@ impl HookEnv {
             config_paths.clone(),
         )
         .await?;
-        hook_env::record_full_check();
         let flake_notices = match flake.watch.as_mut() {
             Some(watch) => watch.show(&flake.notices, PREV_SESSION.flake.as_ref()),
             None => flake.notices.iter().map(String::as_str).collect(),
@@ -309,6 +308,7 @@ impl HookEnv {
         }
 
         hook_env::ensure_env_fits(&patches)?;
+        hook_env::record_full_check();
         let output = hook_env::build_env_commands(&*shell, &patches);
         miseprint!("{old_output}{output}")?;
         if !untrusted_configs.is_empty()

@@ -48,7 +48,8 @@ in full when one of these changes:
 - the directory or a variable of the agent
 - the project's trust
 - something an activated shell's prompt would notice, such as an edited config, a
-  new tool or a file that a template read with `read_file()`
+  new `.nvmrc` if mise reads those, a new tool or a file that a template read with
+  `read_file()`
 - whether a virtualenv that mise activates exists, for example after `uv sync`
 
 It also does once [`env_cache_ttl`](/configuration/settings.html#env_cache_ttl)

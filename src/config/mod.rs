@@ -81,6 +81,7 @@ pub(crate) use discovery::{
 };
 use env_resolution::load_vars;
 pub(crate) use env_resolution::resolve_vars_from_config_files;
+pub(crate) use filenames::enabled_version_filenames;
 pub use filenames::{
     ALL_CONFIG_FILES, DEFAULT_CONFIG_FILENAMES, IGNORED_CONFIG_FILES, config_paths_in_load_order,
     has_own_config_filename, trust_config_filenames,

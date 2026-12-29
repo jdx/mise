@@ -317,6 +317,8 @@ test("OpenCode and Pi reuse a lookup until the config, its trust or the environm
       `[env]\nPROBE = { value = "{{ exec(command='echo run >>\\"$LOG\\"; echo ${value}') }}"${options} }\n`,
     );
   };
+  // The first mise can fill its data directory, which the next lookup would take for a change.
+  mise("env");
   const old = await v1();
   let hook;
   await v2.setup({

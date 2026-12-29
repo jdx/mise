@@ -395,7 +395,7 @@ fn session_files_changed(
     // This catches new config files created anywhere in the hierarchy.
     // The slow path has no equivalent check, which is exactly why the
     // FAST_PATH_FORCED_FULL_RUN handshake exists.
-    config_search_dir_mtimes()
+    config_search_dir_mtimes(&session.version_filenames)
         .into_iter()
         .any(|modified| mtime_to_millis(modified) > session.latest_update)
 }
@@ -410,7 +410,7 @@ fn session_files_changed_during_run(session: &HookEnvSession, start: SystemTime)
         .filter(|path| !session.moved_to_share(path))
         .filter_map(|path| modified(path))
         .chain(modified(&dirs::DATA))
-        .chain(config_search_dir_mtimes())
+        .chain(config_search_dir_mtimes(&session.version_filenames))
         .any(|modified| run.contains(&modified))
 }
 
@@ -634,6 +634,9 @@ pub struct HookEnvSession {
     /// that should be watched for changes.
     #[serde(default, with = "session_paths")]
     pub tera_files: Vec<PathBuf>,
+    /// Names of the enabled version files, such as `.nvmrc`, one of which may still appear.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    version_filenames: Vec<String>,
     /// Resolved file paths from [[watch_files]] config patterns and env plugin watch_files.
     /// Stored so the fast-path can detect changes without loading config.
     #[serde(default, with = "session_paths")]
@@ -836,7 +839,10 @@ pub(crate) fn deserialize<T: serde::de::DeserializeOwned>(raw: String) -> Result
 /// editor swap files), and each one would otherwise force a full run at every
 /// prompt. Config subdirectories such as `.config/mise` are still compared by
 /// directory mtime, since a file added to one changes that directory's mtime.
-fn config_search_dir_mtimes() -> Vec<SystemTime> {
+///
+/// `version_filenames` are the enabled version files, such as `.nvmrc`. Which those are takes the
+/// settings to know, so a session lists them.
+fn config_search_dir_mtimes(version_filenames: &[String]) -> Vec<SystemTime> {
     let mut mtimes = Vec::new();
     if let Some(cwd) = &*dirs::CWD
         && let Ok(ancestor_dirs) = file::all_dirs(cwd, &env::MISE_CEILING_PATHS)
@@ -852,10 +858,14 @@ fn config_search_dir_mtimes() -> Vec<SystemTime> {
             .unique()
             .collect::<Vec<_>>();
         for dir in ancestor_dirs {
+            let version_files = version_filenames.iter().map(|name| dir.join(name));
             // `Config::watch_files` only lists lockfiles that exist, so a new one
             // is noticed here. The names for the active environments are finite,
             // so stat them rather than scanning the directory.
-            for path in crate::lockfile::active_lockfile_paths_in_dir(&dir) {
+            for path in crate::lockfile::active_lockfile_paths_in_dir(&dir)
+                .into_iter()
+                .chain(version_files)
+            {
                 if skip_config_on_share(&path) {
                     continue;
                 }
@@ -954,7 +964,8 @@ pub async fn build_session(
     if let Ok(Ok(modified)) = dirs::DATA.metadata().map(|m| m.modified()) {
         max_modtime = std::cmp::max(modified, max_modtime);
     }
-    for modified in config_search_dir_mtimes() {
+    let version_filenames = crate::config::enabled_version_filenames();
+    for modified in config_search_dir_mtimes(&version_filenames) {
         max_modtime = std::cmp::max(modified, max_modtime);
     }
 
@@ -999,6 +1010,7 @@ pub async fn build_session(
             .collect(),
         aliases,
         tera_files: config.tera_files.clone(),
+        version_filenames,
         watch_files: resolved_watch_files.into_iter().collect(),
         watch_patterns,
         missing_includes: crate::config::skipped_include_files(),
