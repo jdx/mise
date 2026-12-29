@@ -1,0 +1,77 @@
+//! Ends the builders of a build when a signal ends mise. Each has a process group of its
+//! own on macOS, so Ctrl-C doesn't reach it, and nothing ends it with mise.
+//!
+//! jdix kills the group and removes the folders of the build in /tmp. A process can have
+//! left the group, and then nothing connects it with the build. So the marker of the build
+//! stays, see [super::lease].
+use mise_util::wind_down;
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+const TICK: Duration = Duration::from_millis(50);
+
+static BUILDS: Mutex<Builds> = Mutex::new(Builds {
+    count: 0,
+    watched: false,
+});
+static CHANGED: Condvar = Condvar::new();
+
+struct Builds {
+    count: usize,
+    watched: bool,
+}
+
+fn builds() -> MutexGuard<'static, Builds> {
+    BUILDS.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// A build with builders. Make it before the first one starts, and drop it after what the
+/// build leaves behind is cleaned up: an interrupted mise waits for that.
+#[must_use]
+pub(in super::super) struct Build(#[allow(dead_code)] wind_down::Guard);
+
+pub(in super::super) fn build() -> Build {
+    let guard = wind_down::guard();
+    let mut builds = builds();
+    builds.count += 1;
+    if !builds.watched {
+        // Without the thread a signal still ends mise, and the builder goes on.
+        builds.watched = std::thread::Builder::new().spawn(watch).is_ok();
+    }
+    Build(guard)
+}
+
+impl Drop for Build {
+    fn drop(&mut self) {
+        let mut builds = builds();
+        builds.count -= 1;
+        if builds.count == 0 {
+            CHANGED.notify_all();
+        }
+    }
+}
+
+/// Runs while there is a build, and ends the builders once a signal ends mise.
+fn watch() {
+    let mut asked = None;
+    loop {
+        let (mut builds, _) = CHANGED
+            .wait_timeout_while(builds(), TICK, |builds| builds.count != 0)
+            .unwrap_or_else(|err| err.into_inner());
+        if builds.count == 0 {
+            builds.watched = false;
+            return;
+        }
+        drop(builds);
+        // Not if Ctrl-C only stops what a command runs: jdix can't build any more after this.
+        if !wind_down::ending() {
+            continue;
+        }
+        let asked = *asked.get_or_insert_with(Instant::now);
+        jdix_nix_build::stop_builds(wind_down::LIMIT);
+        // Normally `main` does this. Whatever keeps it from that must not keep mise alive.
+        if asked.elapsed() > wind_down::LIMIT + Duration::from_secs(3) {
+            wind_down::exit_if_terminated();
+        }
+    }
+}

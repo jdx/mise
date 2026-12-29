@@ -2,8 +2,8 @@
 
 # A signal that ends mise ends its Nix build in order. Nothing of the build is left then,
 # neither processes nor files, so `mise nix store gc` still works. Needs a network for the
-# static BusyBox that nixpkgs starts from (89 kB). On macOS nothing proves that a build is
-# gone. So its marker stays there, and mise says what to do.
+# static BusyBox that nixpkgs starts from (89 kB). On macOS a process of a build can hide from
+# mise. So the marker of the build stays there, and mise says what to do.
 detect_platform
 case "$MISE_PLATFORM" in
   linux-x64) system=x86_64-linux ;;
@@ -51,12 +51,16 @@ cat >flake.in <<'NIX'
       stdenv = derivation (make "echo > $out" // { name = "mise-e2e-stdenv"; shell = busybox; });
       package = name: script: derivation (make script // { inherit name stdenv; });
       forever = "while :; do :; done";
-      endless = "echo it runs; ${forever}";
+      endless = "echo it runs in $NIX_STORE $NIX_BUILD_TOP.; ${forever}";
     in {
       packages.${system} = {
         good = package "mise-e2e-good" "echo > $out";
         endless = package "mise-e2e-endless" endless;
         deaf = package "mise-e2e-deaf" "trap '' INT TERM HUP; ${endless}";
+        # Two builds at once, each with a child.
+        both = package "mise-e2e-both" ": ${self.packages.${system}.left} ${self.packages.${system}.right}";
+        left = package "mise-e2e-left" "(${forever}) & trap '' INT TERM HUP; ${endless}";
+        right = package "mise-e2e-right" "(${forever}) & trap '' INT TERM HUP; ${endless}";
         # The builder never sees its grandchild again, which runs without a parent.
         detached = package "mise-e2e-detached" ''
           (${sh} sh -c "trap : INT TERM HUP; ${endless}" TOKEN-daemon &)
@@ -92,8 +96,10 @@ mise = subprocess.Popen(["mise", "nix", *command.split()], stdout=log, stderr=lo
 def reached():
     if after == "marked":
         return glob.glob(os.environ["HOME"] + "/.mpkg/runtime/store/.mise-running-*")
-    text = {"early": b"in the sandbox", "late": b"it runs"}[after]
-    return text in open("log", "rb").read()
+    # Two builders run, or one.
+    text, count = {"early": (b"in the sandbox", 1), "late": (b"it runs", 1),
+                   "both": (b"it runs", 2)}[after]
+    return open("log", "rb").read().count(text) >= count
 deadline = time.monotonic() + 60
 while not reached():
     if mise.poll() is not None or time.monotonic() > deadline:
@@ -161,25 +167,31 @@ marker_stays() {
 }
 
 macos() {
-  local status
-  for case in "SIGINT group 130" "SIGTERM mise -15"; do
-    read -r signal target expected <<<"$case"
-    status=$(python3 interrupt.py "build .#endless" "$signal" "$target" late once) || fail "$status"
+  local signal target attr after expected status dirs dir
+  while read -r signal target attr after expected; do
+    status=$(python3 interrupt.py "build .#$attr" "$signal" "$target" "$after" once) || fail "$status"
     [[ $status == "$expected fast" ]] || fail "$signal: $status: $(<log)"
-    # The builder has a process group of its own, so it can still run.
-    pkill -KILL -f "$token" || true
+    [[ $(processes) == 0 ]] || fail "$signal left processes: $(pgrep -lf "$token")"
+    dirs=$(sed -n 's/.*it runs in \(.*\)\.$/\1/p' log)
+    [[ -n $dirs ]] || fail "no folders: $(<log)"
+    for dir in $dirs; do
+      [[ ! -e $dir ]] || fail "$signal left $dir"
+    done
+    [[ $(<log) != *Error* ]] || fail "$signal showed an error: $(<log)"
     marker_stays
-  done
-  # What it left in /tmp goes with the next build of the same package, once that fails.
-  : >log
-  mise nix build .#endless >log 2>&1 &
-  for _ in {1..200}; do
-    [[ $(<log) == *"it runs"* ]] && break
-    sleep 0.1
-  done
-  pkill -KILL -f "$token" || fail "the next build did not start: $(<log)"
-  wait $! && fail "a killed build succeeded"
-  [[ $(markers) == 0 ]] || fail "a build that ended left a marker: $(<log)"
+  done <<'CASES'
+SIGINT group endless late 130
+SIGINT mise deaf late 130
+SIGTERM mise deaf late -15
+SIGHUP group endless late -1
+SIGINT group both both 130
+SIGTERM mise both both -15
+CASES
+  # The second one ends mise at once. The builder is gone all the same.
+  status=$(python3 interrupt.py "build .#deaf" SIGINT group late twice) || fail "$status"
+  [[ $status == "130 fast" ]] || fail "twice: $status: $(<log)"
+  [[ $(processes) == 0 ]] || fail "twice left processes: $(pgrep -lf "$token")"
+  marker_stays
 }
 endless() {
   interrupt "build .#endless" SIGINT group late 130

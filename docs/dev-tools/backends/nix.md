@@ -750,8 +750,9 @@ If mise is killed, or the computer loses power, while a Nix build, program or sh
 can't know whether parts of it still run and use the store. Cleanup then stops until you delete
 the file that the error names. Before you do, close every program that mise started from the Nix
 store and let other mise commands finish, or restart the computer. On Linux, Ctrl+C, `SIGTERM`
-and `SIGHUP` end a build in order, so they leave no such file. A second Ctrl+C exits without
-waiting for that.
+and `SIGHUP` end a build in order, so they leave no such file. On macOS they end the builder and
+remove its folders in `/tmp`, but the file stays, as a process that detached itself can't be
+found there. A second Ctrl+C exits without waiting for the build.
 
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
 removed as usual, and a warning names it and says [what to do](#repair). The same happens to

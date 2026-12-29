@@ -71,6 +71,12 @@ pub fn requested() -> bool {
     crate::cancel::is_cancelled() || termination_signal().is_some()
 }
 
+/// Whether mise exits once the guarded work has ended. Ctrl-C can also only stop what a
+/// command runs, and then this stays false.
+pub fn ending() -> bool {
+    ENDING.load(Ordering::SeqCst)
+}
+
 /// Whether [`requested`] ended guarded work. What that work reports is then no failure.
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
@@ -243,7 +249,7 @@ mod tests {
         // SAFETY: the handler above is installed.
         unsafe { libc::raise(libc::SIGTERM) };
         assert_eq!(termination_signal(), Some(libc::SIGTERM));
-        assert!(requested());
+        assert!(requested() && !ending());
         drop(second);
         assert!(!active() && interrupted() && default_action(libc::SIGTERM));
         TERMINATION.store(0, Ordering::SeqCst);
