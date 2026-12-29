@@ -20,14 +20,6 @@ def defaults():
         signal.signal(one, signal.SIG_DFL)
 
 
-def wait_for(text, limit=90):
-    deadline = time.monotonic() + limit
-    while text not in open(log, "rb").read():
-        if time.monotonic() > deadline:
-            sys.exit(f"no {text}: " + open(log).read())
-        time.sleep(0.01)
-
-
 def alive(pid):
     try:
         os.kill(pid, 0)
@@ -42,11 +34,22 @@ if how == "terminal":
         defaults()
         os.environ["PS1"] = "$ "
         os.execvp("bash", ["bash", "--norc", "--noprofile", "-i"])
+    said = b""
+    while b"$ " not in said:
+        said += os.read(terminal, 1024)
     # The program ends with its output in a file, as nobody reads a closed terminal.
     words = " ".join("'" + word.replace("'", "'\\''") + "'" for word in command)
     os.write(terminal, f"sh -c 'echo $$ >pid; exec \"$@\"' sh {words} >{log}\n".encode())
     os.set_blocking(terminal, False)
-    wait_for(b"READY")
+    deadline = time.monotonic() + 90
+    while b"READY" not in open(log, "rb").read():
+        if time.monotonic() > deadline:
+            sys.exit(f"mise did not start: {said} " + open(log).read())
+        # A shell on macOS waits until its terminal has shown everything.
+        try:
+            said += os.read(terminal, 1024)
+        except BlockingIOError:
+            time.sleep(0.01)
     mise = int(open("pid").read())
     started = time.monotonic()
     os.close(terminal)

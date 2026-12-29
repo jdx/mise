@@ -103,10 +103,10 @@ fn is_local(file: &File) -> bool {
 
 #[cfg(target_os = "macos")]
 fn is_local(file: &File) -> bool {
-    use nix::{mount::MntFlags, sys::statfs::fstatfs};
-    fstatfs(file).is_ok_and(|fs| {
-        fs.filesystem_type_name() == "apfs" && fs.flags().contains(MntFlags::MNT_LOCAL)
-    })
+    let kind = nix::sys::statfs::fstatfs(file);
+    let flags = rustix::fs::fstatfs(file).map_or(0, |fs| fs.f_flags);
+    kind.is_ok_and(|fs| fs.filesystem_type_name() == "apfs")
+        && flags & nix::libc::MNT_LOCAL as u32 != 0
 }
 
 #[cfg(target_os = "linux")]
