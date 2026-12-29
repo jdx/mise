@@ -35,6 +35,25 @@ pub(super) fn other_copy_remains(tv: &ToolVersion, install_path: &Path) -> bool 
     .any(|path| path != install_path && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()))
 }
 
+/// Whether the installed copy of `tv` is the artifact the lockfile pins for this
+/// platform. A rolling version that moved upstream is then up to date: reinstalling
+/// it would install the pinned artifact again.
+fn is_pinned_artifact_installed(tv: &ToolVersion, platform_key: &str) -> bool {
+    let digest = |checksum: &str| {
+        let checksum = checksum.trim();
+        checksum
+            .strip_prefix("sha256:")
+            .unwrap_or(checksum)
+            .to_ascii_lowercase()
+    };
+    let pinned = tv
+        .lock_platforms
+        .get(platform_key)
+        .and_then(|info| info.checksum.as_deref());
+    let installed = install_state::read_checksum(&tv.install_path());
+    pinned.is_some_and(|pinned| installed.is_some_and(|i| digest(&i) == digest(pinned)))
+}
+
 /// Names of the cached entries of a version that describe one physical
 /// installation: bin paths and a plugin's `exec-env` can name its path. Each
 /// cache file gets a key suffix (`exec_env-<key>.msgpack.z`, vfox's
@@ -348,6 +367,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     // so its install dir already existing does NOT mean it's up-to-date.
     let rolling_reinstall = !ctx.force
         && backend.is_version_installed(&ctx.config, &tv, true)
+        && !is_pinned_artifact_installed(&tv, &backend.get_platform_key_for(&tv))
         && backend.is_rolling_version_outdated(&ctx.config, &tv).await;
 
     // Handle dry-run mode early to avoid plugin installation

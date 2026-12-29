@@ -40,7 +40,7 @@ impl Vfox {
     ) -> Result<InstallResult> {
         self.install_plugin(sdk)?;
         let sdk = self.get_sdk_detached(sdk)?;
-        let pre_install = sdk
+        let mut pre_install = sdk
             .pre_install_with_options(version, options.clone())
             .await?;
         let install_dir = install_dir.as_ref();
@@ -73,18 +73,46 @@ impl Vfox {
             }
         }
         if let Some(url) = pre_install.url.as_ref().map(|s| Url::from_str(s)) {
-            let file = self
-                .download(
-                    &url?,
-                    &sdk,
-                    version,
-                    download_dir,
-                    pre_install.headers.as_ref(),
-                )
+            let url = url?;
+            let locked_file = self
+                .download_locked(&pre_install, &url, &sdk, version, download_dir)
                 .await?;
-            verified_attestation = self.verify(&pre_install, &file).await?;
+            let from_lockfile = locked_file.is_some();
+            let file = match locked_file {
+                Some(file) => {
+                    // The plugin's checksums are of the artifact it names now.
+                    // This one is checked against the lockfile's.
+                    pre_install.sha256 = Some(xx::hash::file_hash_sha256(&file)?);
+                    pre_install.sha512 = None;
+                    pre_install.sha1 = None;
+                    pre_install.md5 = None;
+                    file
+                }
+                None => {
+                    self.download(
+                        &url,
+                        &sdk,
+                        version,
+                        download_dir,
+                        pre_install.headers.as_ref(),
+                    )
+                    .await?
+                }
+            };
+            self.verify_checksums(&pre_install, &file)?;
+            verified_attestation = self
+                .verify_attestation(&pre_install, &file)
+                .await
+                .map_err(|err| match from_lockfile {
+                    // Not skipped: the lockfile alone would then vouch for a
+                    // file the plugin wants attested.
+                    true => crate::VfoxError::Error(format!(
+                        "cannot verify the attestation of the {sdk}@{version} build that the lockfile pins: {err}\nhint: the plugin now names another build, and its attestation may be for that one only. Run `mise lock --bump` to lock the current build"
+                    )),
+                    false => err,
+                })?;
             self.extract(&file, install_dir)?;
-            // Note: sha1/md5 are verified in `verify`, but intentionally excluded here.
+            // Note: sha1/md5 are verified in `verify_checksums`, but intentionally excluded here.
             // mise stands this flag in for attestation when restoring lockfile provenance,
             // so it guards against downgrades; a collision-broken hash must not satisfy it.
             checksum_verified = pre_install.sha256.is_some() || pre_install.sha512.is_some();
@@ -178,6 +206,60 @@ impl Vfox {
         let path = self.install_dir.join(sdk).join(version);
         file::remove_dir_all(&path)?;
         Ok(())
+    }
+
+    /// Download the artifact the lockfile pins when the plugin names another
+    /// one at `url`. `None` when the plugin's own URL is the one to download:
+    /// it names the pinned artifact, the lockfile pins none, or the recorded
+    /// URL does not work. The locked checksum applies to that download too,
+    /// so falling back never installs other bytes than the pinned ones.
+    async fn download_locked(
+        &self,
+        pre_install: &PreInstall,
+        url: &Url,
+        sdk: &Plugin,
+        version: &str,
+        download_dir: &Path,
+    ) -> Result<Option<PathBuf>> {
+        let (Some(locked), Some(checksum)) = (&self.locked_url, &self.locked_checksum) else {
+            return Ok(None);
+        };
+        let plugin_names_pinned_bytes = match checksum.split_once(':') {
+            Some(("sha256", hex)) => Some((hex, pre_install.sha256.as_deref())),
+            Some(("sha512", hex)) => Some((hex, pre_install.sha512.as_deref())),
+            _ => None,
+        }
+        .is_some_and(|(pinned, plugin)| plugin.is_some_and(|p| p.eq_ignore_ascii_case(pinned)));
+        if plugin_names_pinned_bytes || (locked.same_artifact)(&locked.url, url.as_str()) {
+            return Ok(None);
+        }
+        let Ok(mut locked_url) = Url::from_str(&locked.url) else {
+            self.log_emit(format!(
+                "cannot read {:?}, the URL the lockfile records; trying the plugin's URL",
+                locked.url
+            ));
+            return Ok(None);
+        };
+        // The lockfile records no login, so take the plugin's for its own server.
+        carry_login_to_same_origin(url, &mut locked_url);
+        // The plugin made its headers for its own URL's server.
+        let headers = pre_install
+            .headers
+            .as_ref()
+            .filter(|_| locked_url.origin() == url.origin());
+        match self
+            .download(&locked_url, sdk, version, download_dir, headers)
+            .await
+        {
+            Ok(file) => Ok(Some(file)),
+            Err(err) => {
+                self.log_emit(format!(
+                    "cannot download {}, the URL the lockfile records ({err}); trying the plugin's URL",
+                    locked.url
+                ));
+                Ok(None)
+            }
+        }
     }
 
     pub(super) async fn download(
@@ -302,11 +384,7 @@ impl Vfox {
         Ok(download_dir.join(format!("{sdk}-{version}")).join(filename))
     }
 
-    pub(super) async fn verify(
-        &self,
-        pre_install: &PreInstall,
-        file: &Path,
-    ) -> Result<Option<VerifiedAttestation>> {
+    pub(super) fn verify_checksums(&self, pre_install: &PreInstall, file: &Path) -> Result<()> {
         self.log_emit(format!("Verifying {file:?} checksum"));
         if let Some(locked) = &self.locked_checksum {
             match locked.split_once(':') {
@@ -331,10 +409,18 @@ impl Vfox {
         if let Some(md5) = &pre_install.md5 {
             ensure_checksum(file, "md5", md5, &xx::hash::file_hash_md5(file)?)?;
         }
+        Ok(())
+    }
+
+    async fn verify_attestation(
+        &self,
+        pre_install: &PreInstall,
+        file: &Path,
+    ) -> Result<Option<VerifiedAttestation>> {
         let mut verified: Option<VerifiedAttestation> = None;
         // Only skip attestation verification when the plugin provides a strong checksum
         // (sha256/sha512) — otherwise there would be no meaningful integrity check left.
-        // sha1/md5 are verified above but do not qualify: both are collision-broken.
+        // sha1/md5 are verified in `verify_checksums` but do not qualify: both are collision-broken.
         let has_checksum = pre_install.sha256.is_some() || pre_install.sha512.is_some();
         if let Some(attestation) = &pre_install.attestation
             && !(self.skip_verification && has_checksum)
@@ -504,8 +590,8 @@ impl Vfox {
     }
 }
 
-/// Give `next`, a redirect from `current`, the login written in `current`
-/// when both are on one origin and `next` names none, as a relative
+/// Give `next`, a redirect from `current` or another file of its server, the
+/// login written in `current` when both are on one origin and `next` names none, as a relative
 /// `Location` already does. Without it, an absolute same-origin `Location`
 /// would drop a mirror URL's explicit password, and the header resolver
 /// would put a netrc login in its place. A redirect to another origin

@@ -3322,6 +3322,35 @@ pub trait Backend: Debug + Send + Sync {
         versions.into_iter().find(|v| v.version == version)
     }
 
+    /// Whether the remote listing says `version` is a rolling release, whose
+    /// artifact changes while its name stays (`nightly`).
+    async fn is_rolling_version(
+        &self,
+        config: &Arc<Config>,
+        version: &str,
+    ) -> jdx_err::Result<bool> {
+        Ok(self.rolling_version_info(config, version).await?.is_some())
+    }
+
+    /// `version` from the remote listing when it is a rolling release. The
+    /// version is already chosen, so pre-releases are not left out: a channel
+    /// named `master` or `snapshot` counts as one.
+    async fn rolling_version_info(
+        &self,
+        config: &Arc<Config>,
+        version: &str,
+    ) -> jdx_err::Result<Option<VersionInfo>> {
+        let resolved_opts = config.resolve_tool_opts_with_overrides(self.ba()).await?;
+        let mut opts = resolved_opts.effective().clone();
+        opts.opts
+            .insert("prerelease".to_string(), toml::Value::Boolean(true));
+        Ok(self
+            .list_remote_versions_with_info_with_selection_options(config, &opts, false)
+            .await?
+            .into_iter()
+            .find(|v| v.rolling && v.version == version))
+    }
+
     /// Whether the backend's installer updates an already installed rolling
     /// version in place. When it does, a rolling reinstall skips the uninstall
     /// that would otherwise precede it, so a failed install leaves the old
@@ -3356,9 +3385,8 @@ pub trait Backend: Debug + Send + Sync {
         }
 
         // Get the latest version info
-        let version_info = match self.get_version_info(config, &version).await {
-            Some(v) if v.rolling => v,
-            _ => return false, // Not rolling or not found
+        let Ok(Some(version_info)) = self.rolling_version_info(config, &version).await else {
+            return false; // Not rolling or not found
         };
 
         // The versions host carries the platform-independent rolling bit, but
