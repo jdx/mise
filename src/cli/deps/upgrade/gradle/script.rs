@@ -1096,7 +1096,7 @@ fn unescaped_at(text: &str, ends: &[char]) -> Option<usize> {
 }
 
 /// The variables of a gradle.properties file, as Java reads them. What a value has
-/// where it is can differ from it.
+/// where it is can differ from it, and one that goes over lines is at no place.
 pub(super) fn properties(source: &str) -> Vec<Variable> {
     let mut found = vec![];
     let mut lines = source.split_inclusive('\n');
@@ -1110,9 +1110,11 @@ pub(super) fn properties(source: &str) -> Vec<Variable> {
         }
         let indent = line.len() - first.len();
         let mut text = first.trim_end_matches(['\r', '\n']).to_string();
+        let mut is_one_line = true;
         // One that ends with a backslash goes on in the next line.
         while text.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1 {
             text.pop();
+            is_one_line = false;
             let Some(next) = lines.next() else { break };
             start += next.len();
             text.push_str(next.trim_start().trim_end_matches(['\r', '\n']));
@@ -1124,13 +1126,16 @@ pub(super) fn properties(source: &str) -> Vec<Variable> {
         let rest = rest.strip_prefix(['=', ':']).unwrap_or(rest).trim_start();
         let offset = at + indent + text.len() - rest.len();
         let value = rest.trim_end();
-        // The place counts only for a value in one line.
-        let end = source.floor_char_boundary(offset + value.len());
+        let span = if is_one_line {
+            offset..offset + value.len()
+        } else {
+            at..at
+        };
         found.push(Variable {
             uses: vec![],
             name: unescaped(key),
             value: unescaped(value),
-            span: source.floor_char_boundary(offset)..end,
+            span,
         });
     }
     found
@@ -1559,6 +1564,10 @@ apply from: 'https://c.example/more.gradle'
         let names = two.iter().map(|v| v.name.as_str());
         assert_eq!(names.collect_vec(), ["a", "c"]);
         assert_eq!(two[1].span, 14..15);
+        // The text at where the value would be in one line can look like it.
+        let source = "a\\\n1.0=1.0\nb=2.0\n";
+        let spans = properties(source).into_iter().map(|v| &source[v.span]);
+        assert_eq!(spans.collect_vec(), ["", "2.0"]);
     }
 
     #[test]
