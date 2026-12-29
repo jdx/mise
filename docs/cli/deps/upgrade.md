@@ -55,12 +55,12 @@ make it unreadable by older clients such as npm 6.
   Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise. Goes by the dates of Go's module proxy for Go modules, also those that other modules require, and holds back a release that needs a younger one.
 - **`--bump`** — Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
 
-  Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and, except for Terraform, complex ranges. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
-- **`--package <NAME>`** — Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, Gradle, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
+  Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and uv can run the build code of a package that has no wheel, also with --dry-run. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
+- **`--package <NAME>`** — Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, Gradle, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
 - **`--exclude-path <PATH>`** — Skip this project-relative file or directory with nuget, maven, gradle, docker, kubernetes, helm or terraform (repeatable)
 - **`--exclude-package <NAME>`** — Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
 
-  A glob for Cargo, npm, Go, Bundler, Composer, NuGet, Maven, Gradle and planners, such as `aws-*`, and an exact name for github-actions, docker, kubernetes, helm, git-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. uv and custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
+  A glob for Cargo, npm, Go, Bundler, Composer, NuGet, Maven, Gradle, uv and planners, such as `aws-*`, and an exact name for github-actions, docker, kubernetes, helm, git-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. Custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
 - **`--allowed-version <NAME=RANGE>`** — Take only releases of a Cargo or npm package within a range, as in 'typescript=&lt;7' (repeatable)
 
   NAME is a glob, and RANGE is what Cargo or npm calls one. Limits --bump as well as updates within the requirement. Cargo needs 1.97 or newer.

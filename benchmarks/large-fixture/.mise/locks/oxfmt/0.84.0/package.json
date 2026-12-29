@@ -2,6 +2,6 @@
   "name": "mise-npm-install",
   "private": true,
   "dependencies": {
-    "oxfmt": "0.83.0"
+    "oxfmt": "0.84.0"
   }
 }

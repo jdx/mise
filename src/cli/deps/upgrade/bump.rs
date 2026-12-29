@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use futures_util::{StreamExt, TryStreamExt, stream};
+use itertools::Itertools;
 use jdx_err::{Result, WrapErr, bail};
 use semver::{Version, VersionReq};
 use serde::Serialize;
@@ -12,6 +13,7 @@ use serde_json::value::RawValue;
 use toml_edit::{Document, Item, TableLike};
 
 use super::ProjectLock;
+use super::clauses::Clause;
 use crate::backend::{crates_io_versions, npm_package_versions};
 use crate::task::workspace::{WorkspaceProvider, cargo::CargoWorkspaceProvider};
 
@@ -285,9 +287,12 @@ fn npm_registry_root<'a>(root: &'a Path, excluded: &mut BTreeSet<String>) -> Res
 
 // Workspace providers can return the root as "." or use a Windows
 // verbatim path. Validate each file before collecting canonical edit paths.
-fn bump_manifests(root: &Path, cargo: bool) -> Result<BTreeSet<PathBuf>> {
+pub(super) fn checked_manifests(
+    root: &Path,
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> Result<BTreeSet<PathBuf>> {
     let mut manifests = BTreeSet::new();
-    let mut add = |path: PathBuf| -> Result<()> {
+    for path in paths {
         if !path.symlink_metadata()?.is_file() {
             bail!("refusing to bump linked manifest {}", path.display());
         }
@@ -296,22 +301,25 @@ fn bump_manifests(root: &Path, cargo: bool) -> Result<BTreeSet<PathBuf>> {
             bail!("refusing to bump external manifest {}", path.display());
         }
         manifests.insert(canonical);
-        Ok(())
-    };
-    if cargo {
-        add(root.join("Cargo.toml"))?;
-        for project in CargoWorkspaceProvider.discover(root)? {
-            add(root.join(project.root).join("Cargo.toml"))?;
-        }
-    } else {
-        add(root.join("package.json"))?;
-        if aube::embed::is_workspace_project_root(root) {
-            for dir in super::aube_members(root)? {
-                add(dir.join("package.json"))?;
-            }
-        }
     }
     Ok(manifests)
+}
+
+fn bump_manifests(root: &Path, cargo: bool) -> Result<BTreeSet<PathBuf>> {
+    let mut paths = vec![];
+    if cargo {
+        paths.push(root.join("Cargo.toml"));
+        for project in CargoWorkspaceProvider.discover(root)? {
+            paths.push(root.join(project.root).join("Cargo.toml"));
+        }
+    } else {
+        paths.push(root.join("package.json"));
+        if aube::embed::is_workspace_project_root(root) {
+            let members = super::aube_members(root)?.into_iter();
+            paths.extend(members.map(|dir| dir.join("package.json")));
+        }
+    }
+    checked_manifests(root, paths)
 }
 
 /// The requirements a bump could raise, read from the manifests without
@@ -327,6 +335,11 @@ pub(super) struct Requirements {
 impl ProjectLock {
     /// The packages a bump could raise, as `requirements` reads them.
     pub(super) fn requirement_names(&self) -> Result<BTreeSet<String>> {
+        match self.provider {
+            "uv" => return self.uv_requirement_names(),
+            "bundler" => return self.gem_requirement_names(),
+            _ => {}
+        }
         Ok(self.requirements_matching(&[], true)?.names)
     }
 
@@ -442,6 +455,11 @@ impl ProjectLock {
         env: &BTreeMap<String, String>,
         removed: &BTreeSet<String>,
     ) -> Result<Plan> {
+        match self.provider {
+            "uv" => return self.plan_uv(selected, env, removed),
+            "bundler" => return self.plan_gems(selected, env, removed),
+            _ => {}
+        }
         let cargo = self.provider == "cargo";
         let Requirements {
             inputs,
@@ -451,15 +469,15 @@ impl ProjectLock {
         } = self.requirements(selected)?;
         names.retain(|name| !self.limits.excludes(name));
         let (root, registry_root) = (root.as_path(), registry_root.as_path());
-        let targets: BTreeMap<_, _> = stream::iter(names)
+        let eligible: BTreeMap<_, _> = stream::iter(names)
             .map(|name| async move {
                 let eligible = self
                     .eligible_versions(&name, env, removed, registry_root)
                     .await?
                     .into_iter()
-                    .filter(|version| self.limits.allows(&name, version));
-                let target = newest(eligible);
-                Ok::<_, jdx_err::Report>((name, target))
+                    .filter(|version| self.limits.allows(&name, version))
+                    .collect_vec();
+                Ok::<_, jdx_err::Report>((name, eligible))
             })
             .buffer_unordered(8)
             .try_collect()
@@ -469,8 +487,11 @@ impl ProjectLock {
             let mut result = text.clone();
             deps.sort_by_key(|dep| std::cmp::Reverse(dep.span.start));
             for dep in deps {
-                if let Some(Some(target)) = targets.get(&dep.name)
-                    && let Some((to, breaking)) = bump(&dep.current, target, cargo)
+                let versions = eligible.get(&dep.name).into_iter().flatten();
+                let versions =
+                    versions.filter(|version| self.may_bump_to(&dep.name, &dep.current, version));
+                if let Some(target) = newest(versions.cloned())
+                    && let Some((to, breaking)) = bump(&dep.current, &target, cargo)
                 {
                     let quote = &text[dep.span.start..dep.span.start + 1];
                     result.replace_range(dep.span, &format!("{quote}{to}{quote}"));
@@ -572,7 +593,30 @@ impl Drop for Edits<'_> {
     }
 }
 
+/// The part of `text` at `range`, with the versions of some clauses in it
+/// replaced.
+pub(super) fn edited(text: &str, range: &Range<usize>, raised: &[(&Clause, String)]) -> String {
+    let mut part = text[range.clone()].to_string();
+    for (clause, version) in raised.iter().rev() {
+        let span = clause.span.start - range.start..clause.span.end - range.start;
+        part.replace_range(span, version);
+    }
+    part
+}
+
 impl Plan {
+    /// Makes `edits` to the manifest at `path`, whose contents are `text`.
+    pub(super) fn edit(&mut self, path: &Path, text: &str, mut edits: Vec<(Range<usize>, String)>) {
+        edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+        let mut result = text.to_string();
+        for (span, replacement) in edits {
+            result.replace_range(span, &replacement);
+        }
+        if result != text {
+            self.files.insert(path.into(), (text.into(), result));
+        }
+    }
+
     /// The manifests the plan rewrites, as (before, after) by absolute path.
     pub(super) fn files(&self) -> &BTreeMap<PathBuf, (String, String)> {
         &self.files
@@ -601,7 +645,9 @@ impl Plan {
         pr: Option<(&Path, &BTreeSet<PathBuf>)>,
     ) -> Result<Option<(PathBuf, String)>> {
         lock.check_files()?;
-        let isolated = lock.verifies_cargo();
+        // Bundler's lockfile is written last, and only over the one it read. uv
+        // writes its own only when it is done.
+        let isolated = lock.verifies_cargo() || matches!(lock.provider, "bundler" | "uv");
         let original = if isolated {
             None
         } else {
