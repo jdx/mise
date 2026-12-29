@@ -109,12 +109,38 @@ pub(crate) fn hint_short_root(err: jdx_err::Report, root: &Path) -> jdx_err::Rep
 #[cfg(nix_store)]
 mod collection;
 #[cfg(nix_store)]
-pub(super) use collection::automatic;
+pub(super) use collection::{automatic, lock_runtime};
 mod removal;
 #[cfg(nix_store)]
 pub mod report;
 pub(crate) mod slots;
 pub use removal::NixStoreRemoval;
+
+/// The roots with flake builds that mise may clean, and the data directory. Never a
+/// custom root, or one of another mise installation.
+#[cfg(nix_store)]
+pub(super) fn with_builds() -> Result<(PathBuf, Vec<PathBuf>)> {
+    if std::env::var_os("MISE_NIX_ROOT").is_some() || !dirs::DATA.try_exists()? {
+        return Ok(Default::default());
+    }
+    let data = dirs::DATA.canonicalize()?;
+    let roots = [data.join("nix"), short_root()?];
+    let roots = roots.into_iter().filter(|root| {
+        // Not through a link, which could lead to files of the user.
+        private(root).is_ok()
+            && private(&root.join("runtime")).is_ok()
+            && owned_by_mise(root, &data)
+    });
+    let roots = roots.collect();
+    Ok((data, roots))
+}
+
+/// Lock the flake runtime store of `root` until the returned file is dropped. It is an
+/// error if a command uses it, or if one that mise lost track of may still run.
+#[cfg(nix_store)]
+pub(super) fn lock_workloads(root: &Path) -> Result<Option<File>> {
+    NixStoreRemoval::check_no_running_workloads(root)
+}
 
 fn validate_spelling(path: &Path) -> Result<()> {
     ensure!(

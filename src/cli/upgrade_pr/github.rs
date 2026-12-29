@@ -104,7 +104,6 @@ impl From<ApiPull> for PullRequest {
             user: pull.user,
             html_url: pull.html_url,
             body: pull.body,
-            closed: pull.state == "closed",
             id: pull.node_id,
             merges_automatically: pull.auto_merge.is_some_and(|a| !a.is_null()),
         }
@@ -657,6 +656,18 @@ impl Forge for GithubRepo {
         }
         let pull: ApiPull = self.request(Method::PATCH, url, Some(change)).await?;
         Ok(pull.into())
+    }
+
+    async fn add_label(&self, number: u64, label: &str) {
+        let added = async {
+            let url = self.url(&format!("issues/{number}/labels"))?;
+            let body = json!({ "labels": [label] });
+            self.request::<serde_json::Value>(Method::POST, url, Some(body))
+                .await
+        };
+        if let Err(err) = added.await {
+            warn!("could not label pull request #{number} {label}: {err:#}");
+        }
     }
 
     async fn open_pull(&self, branch: &str, base: &str) -> Result<Option<PullRequest>> {

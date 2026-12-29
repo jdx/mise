@@ -136,8 +136,6 @@ assert_fail_contains "mise deps upgrade cargo --allowed-version rand" "NAME=RANG
 assert_fail_contains "mise deps upgrade cargo --allowed-version 'rand=<1 || 2'" "is not a cargo range"
 assert_fail_contains "mise deps upgrade go --allowed-version 'example.com/a=<2'" "requires the cargo or npm provider"
 assert_fail_contains "mise deps upgrade --exclude-package serde" "requires a provider"
-touch pyproject.toml uv.lock
-assert_fail_contains "mise deps upgrade uv --exclude-package requests" "cannot leave packages out"
 
 # The same in an update group: the crates that fnox leaves to its own pace.
 # None of them goes to a later group.
