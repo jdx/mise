@@ -183,7 +183,7 @@ pub(super) struct Candidate {
     /// The directory of the tool directories, when any of them can have linked to `path`:
     /// every spelling of a tool links the same identity-layout installation, and the
     /// directory of a spelling goes away with its last link. A path through a link that is
-    /// gone from any of them then counts as one into `path`.
+    /// gone from any of them then counts as one into `path`, if what it names is there.
     pub(super) shared_links_root: Option<PathBuf>,
 }
 
@@ -342,6 +342,8 @@ fn runs_from(
                 return false;
             };
             matches!(follow_link(&entry), Followed::Missing)
+                && install.candidate.path.join(&rest).exists()
+                && !is_installation_in(root, &tool_dir)
                 && !exe.is_some_and(|exe| version_files.contains(&tool_dir, &rest, exe))
         })
     });
@@ -371,6 +373,14 @@ fn runs_from(
                 }
             }
         })
+    })
+}
+
+/// Whether `dir` is an installation in the installs directory `root` and so no directory of
+/// a tool's links. The two are side by side unless the install store was moved.
+fn is_installation_in(root: &Path, dir: &Path) -> bool {
+    dir.file_name().is_some_and(|name| {
+        crate::install_layout::catalog::Catalog::new(root).is_reserved(&name.to_string_lossy())
     })
 }
 
@@ -784,9 +794,19 @@ mod tests {
         std::fs::create_dir_all(&spelling).unwrap();
         std::os::unix::fs::symlink("../tool-abcdefgh", spelling.join("1.0.0")).unwrap();
         std::fs::write(install.join("bin/tool.sh"), "echo started\nread -r line\n").unwrap();
+        // A directory that is gone from another installation was never a link to this one.
+        let elsewhere = crate::install_layout::catalog::Catalog::new(&installs)
+            .allocate(&crate::install_layout::identity::InstallIdentity {
+                backend: "aqua:test/elsewhere".into(),
+                version: "1.0.0".into(),
+                platform: "linux-x64".into(),
+                ..Default::default()
+            })
+            .unwrap();
         let mut child = spawn(
             Command::new("sh")
                 .arg(spelling.join("1.0.0/bin/tool.sh"))
+                .arg(installs.join(&elsewhere.dir).join("lib"))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped()),
         );
@@ -807,16 +827,18 @@ mod tests {
             pids(&scan_processes(&[known_links_only]), &install),
             Vec::<u32>::new()
         );
-        let any_spelling = Candidate {
+        // The script is not in this one, so the process cannot have been started from it.
+        let unrelated = installs.join("other-abcdefgh");
+        std::fs::create_dir_all(unrelated.join("bin")).unwrap();
+        let any_spelling = |path: &Path| Candidate {
             links_dirs: vec![installs.join("tool")],
             links_may_be_gone: true,
-            shared_links_root: Some(installs),
-            ..candidate(&install)
+            shared_links_root: Some(installs.clone()),
+            ..candidate(path)
         };
-        assert_eq!(
-            pids(&scan_processes(&[any_spelling]), &install),
-            vec![child.0.id()]
-        );
+        let found = scan_processes(&[any_spelling(&install), any_spelling(&unrelated)]);
+        assert_eq!(pids(&found, &install), vec![child.0.id()]);
+        assert_eq!(pids(&found, &unrelated), Vec::<u32>::new());
     }
 
     #[test]

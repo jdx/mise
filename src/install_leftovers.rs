@@ -121,9 +121,14 @@ pub fn remove(leftover: &Leftover) -> Result<Removal> {
 /// Whether `mise prune` can delete what a failed removal left of the installation `path` of
 /// `ba`, once nothing uses it.
 pub fn is_prunable(ba: &BackendArg, path: &Path) -> bool {
+    let tools = [ba.tool_dir_name()];
     !Settings::get().always_keep_install
         && env::install_path_category(path) == env::InstallPathCategory::Local
-        && is_partial(path, &[ba.tool_dir_name()])
+        && is_partial(path, &tools)
+        && !is_excluded(
+            &tools,
+            &installed_from(&Catalog::new(&**dirs::INSTALLS), path, &tools),
+        )
 }
 
 impl Leftover {
