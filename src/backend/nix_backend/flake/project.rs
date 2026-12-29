@@ -109,6 +109,11 @@ impl Project {
         Ok(Self::path(found.root, explicit_path))
     }
 
+    /// The folder of the flake below the root, for records.
+    pub(super) fn flake_bytes(&self) -> &[u8] {
+        self.flake_dir.as_os_str().as_encoded_bytes()
+    }
+
     pub(super) fn snapshot(&self, profile: ClosureProfile) -> Result<LocalFlake> {
         let flake_dir = self
             .flake_dir

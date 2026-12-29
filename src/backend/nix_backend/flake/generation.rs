@@ -4,10 +4,12 @@ use super::super::{gc, roots};
 use super::runtime;
 use eyre::{Result, WrapErr, ensure};
 use jdix_nix_build::LocalBuildReceipt;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const ID: usize = 16;
 /// The longest file name that supported filesystems allow.
@@ -113,10 +115,71 @@ impl Drop for Staged {
     }
 }
 
+/// Whether `name` is one of a generation.
+pub(super) fn is_id(name: &str) -> bool {
+    name.len() == ID && name.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// The generation that `pin` names, if there is a pin.
+pub(super) fn pinned_generation(pin: &Path) -> Result<Option<String>> {
+    Ok(read_pin(pin)?.map(|(id, _)| id))
+}
+
+/// What a local build was made from, for its cleanup only. The time of the file is that of
+/// the last use. See [super::output::builds].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Origin {
+    /// The same for every build of one package or shell in one project.
+    pub(super) selection: String,
+    /// The project's sources, of which every edit makes others.
+    pub(super) source: String,
+}
+
+impl Origin {
+    const FILE: &str = "origin.json";
+
+    /// `selection` is what tells this package or shell from others in `project`, such as
+    /// those of a flake in another folder of it.
+    pub(super) fn new(project: &Path, source: &str, selection: impl Serialize) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let project = project.as_os_str().as_encoded_bytes();
+        let selection = Sha256::digest(serde_json::to_vec(&(project, selection))?);
+        Ok(Self {
+            selection: hex::encode(selection),
+            source: source.to_owned(),
+        })
+    }
+
+    /// `None` without a record that this version can read.
+    pub(super) fn read(generations: &Path) -> Option<(Self, SystemTime)> {
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(generations.join(Self::FILE))
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        (&mut file).take(4096).read_to_end(&mut bytes).ok()?;
+        Some((serde_json::from_slice(&bytes).ok()?, meta.modified().ok()?))
+    }
+
+    // Replacing the file also notes the use.
+    pub(super) fn write(&self, generations: &Path) -> Result<()> {
+        let temp = tempfile::NamedTempFile::new_in(generations)?;
+        serde_json::to_writer(&temp, self)?;
+        temp.persist(generations.join(Self::FILE))?;
+        Ok(())
+    }
+}
+
 pub(super) struct Entry {
     _lock: File,
     generations: PathBuf,
     pin: PathBuf,
+    origin: Option<Origin>,
 }
 
 /// A build prefix kept for reuse by later builds of the same output.
@@ -190,7 +253,26 @@ impl Entry {
             _lock: lock,
             generations,
             pin: pins.join(key),
+            origin: None,
         })
+    }
+
+    /// Let cleanup remove this build once one from other sources replaced it.
+    pub(super) fn with_origin(mut self, origin: Origin) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    /// Note that this build is used now. Without a record it is merely never cleaned up.
+    fn note_use(&self) {
+        if let Some(origin) = &self.origin
+            && let Err(err) = origin.write(&self.generations)
+        {
+            debug!(
+                "not recording use of {}: {err:#}",
+                self.generations.display()
+            );
+        }
     }
 
     /// Whether this installation pinned a local build for `digest`. A
@@ -210,6 +292,7 @@ impl Entry {
         };
         // A previous commit may have made the pin visible before its sync failed.
         gc::sync_dir(self.pin.parent().unwrap())?;
+        self.note_use();
         let work = self.generations.join(id);
         Self::open(&work, pin).map(Some).map_err(|err| {
             let hint = from_scratch(&self.pin, &err);
@@ -249,6 +332,7 @@ impl Entry {
     }
 
     pub(super) fn publish(&self, work: &Path, receipt: &LocalBuildReceipt) -> Result<()> {
+        self.note_use();
         let pin = receipt.publish(&work.join("receipt"))?;
         gc::sync_dir(&self.generations)?;
         let parent = self.pin.parent().unwrap();
@@ -489,6 +573,7 @@ mod tests {
             _lock: File::open(&dir)?,
             generations: dir.clone(),
             pin: dir.join("key"),
+            origin: None,
         };
         let pin = |bytes: &[u8]| -> Result<()> {
             fs::write(&entry.pin, bytes)?;
@@ -558,6 +643,7 @@ mod tests {
             _lock: File::open(dir.path())?,
             generations: dir.path().join("generations"),
             pin: dir.path().join("key"),
+            origin: None,
         };
         assert_eq!(entry.retained_build()?, None);
         let build = |alias: Option<&str>| RetainedBuild {

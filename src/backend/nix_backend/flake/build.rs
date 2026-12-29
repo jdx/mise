@@ -20,6 +20,8 @@ mod local;
 pub(super) struct Local<'a> {
     snapshot: &'a LocalFlake,
     project: &'a Path,
+    // Below `project`.
+    flake_dir: &'a [u8],
     data: &'a Path,
     go: Option<&'a go::Approvals>,
     trees: Option<&'a jdix_nix_build::ShallowGitSources<'a>>,
@@ -184,6 +186,9 @@ pub(super) async fn with_selection<T: Send + 'static>(
         move |root| go::Approvals::for_snapshot(root, options),
         move |selection, _, project, flake, (fetched, cache), go| {
             let trees = selection.build_trees(grant_count)?;
+            if matches!(target, Target::App) {
+                output::builds::before_command();
+            }
             let root = NixRoot::for_project(&project.root)?;
             finish(
                 selection.resolved(),
@@ -191,6 +196,7 @@ pub(super) async fn with_selection<T: Send + 'static>(
                 build_local.then_some(Local {
                     snapshot: flake,
                     project: &project.root,
+                    flake_dir: project.flake_bytes(),
                     data: &crate::dirs::DATA,
                     go: go.as_ref(),
                     trees: trees.as_ref(),

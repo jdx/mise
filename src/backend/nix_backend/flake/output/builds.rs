@@ -15,6 +15,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+mod generations;
+
 const GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Trees deleted per pass, so that a build never pauses for long.
@@ -148,7 +150,8 @@ pub(in super::super) fn link_location(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Remove unused outputs. Never turns a finished build into a failure.
+/// Remove unused outputs, and local builds that others replaced. Never turns a finished
+/// build into a failure.
 pub(in super::super) fn auto_collect(root: &Path) {
     use roots::automatic;
     if !automatic::enabled() || !automatic::manages(root) {
@@ -158,6 +161,29 @@ pub(in super::super) fn auto_collect(root: &Path) {
     if let Err(err) = collect(root, data, SystemTime::now()) {
         debug!(
             "Skipping cleanup of Nix build outputs at {}: {err:#}",
+            root.display()
+        );
+    }
+    collect_replaced(root);
+}
+
+/// Remove the local builds that others replaced, before a shell or an app of a flake
+/// starts. Afterwards mise may be gone, or the command keeps the root in use for days.
+pub(in super::super) fn before_command() {
+    // The root is let go here, as cleanup needs it to itself.
+    let root = roots::NixRoot::existing().map(|root| root.map(|root| root.path().to_owned()));
+    if let Ok(Some(root)) = root
+        && roots::automatic::enabled()
+        && roots::automatic::manages(&root)
+    {
+        collect_replaced(&root);
+    }
+}
+
+fn collect_replaced(root: &Path) {
+    if let Err(err) = generations::collect(root, &crate::dirs::DATA, SystemTime::now()) {
+        debug!(
+            "Skipping cleanup of replaced local Nix builds at {}: {err:#}",
             root.display()
         );
     }

@@ -635,7 +635,8 @@ Every downloaded cache object, fixed output, and recorded receipt is verified
 fail-closed against its signature and hash. After one successful online run,
 the same command works offline with `MISE_OFFLINE=1` (repeat any approval flags
 you used online). Offline mode reuses cached evaluations, signed receipts, and
-earlier local builds, but cannot plan new builds that have not run online yet.
+earlier local builds, but cannot plan new builds that have not run online yet, or
+builds of old sources that [cleanup](#cleanup) removed.
 
 Without `MISE_OFFLINE`, mise asks `cache.nixos.org` whether it has a signed copy
 of a package before it uses your own build of it. If the cache can't be reached
@@ -732,6 +733,15 @@ mise cleans up unused store data automatically in the background:
   outputs that have gone unused for 7 days and have no tracked `--out-link`
   pointing into them. Use `-o` / `--out-link` to keep a build output; a printed
   path or a symlink you created or moved yourself is not tracked.
+- After `mise nix build`, and before `mise nix dev`, `mise nix run` or a
+  [flake shell](#flake-layer) starts, mise removes the inputs that it kept of
+  up to 8 older local builds. It keeps the sources, tools and libraries of each
+  local build, often hundreds of megabytes, and every change to a project makes
+  another set. A set goes after 7 unused days, once you have built the same
+  package or shell of that project from newer sources. The last one always
+  stays, and so does one that an older mise made and that was not used since.
+  If you go back to old sources whose set is gone, mise downloads and builds
+  them again.
 
 So the first cleanup after you remove a tool usually frees nothing. It only notes which
 objects are unused, and a cleanup at least 7 days later removes them.
@@ -795,7 +805,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | Variable           | Values / format                         | Effect                                                                                                                                                                                      |
 | ------------------ | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `MISE_NIX_ROOT`    | Absolute directory outside `/nix`       | Moves mise's private Nix store to a shorter path for ELF relocation; disables automatic GC, `mise nix store gc`, and `repair` on it.                                                        |
-| `MISE_NIX_AUTO_GC` | `0` (disable) or `1` / `true`           | Controls automatic cleanup of unreferenced store objects and untracked `mise nix build` outputs.                                                                                            |
+| `MISE_NIX_AUTO_GC` | `0` (disable) or `1` / `true`           | Controls automatic cleanup of unreferenced store objects, untracked `mise nix build` outputs and old local builds.                                                                                            |
 | `MISE_NIX_INDEX`   | Unset (default), `hosted`, or `nixpkgs` | Unset tries the hosted `nix.jdx.dev` catalog first, then embedded `nixpkgs`. `hosted` uses the catalog, or an entry locked from `nixpkgs`; `nixpkgs` evaluates embedded `nixpkgs` directly. |
 
 ## Troubleshooting {#troubleshooting}

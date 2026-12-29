@@ -809,7 +809,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                     #[cfg(target_os = "linux")]
                     {
                         imports::realize(
-                            &project.root,
+                            (&project.root, project.flake_bytes()),
                             &root,
                             &build_import,
                             producer,
@@ -835,7 +835,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                     &fetched,
                     |producer| {
                         imports::realize(
-                            &project.root,
+                            (&project.root, project.flake_bytes()),
                             &root,
                             &build_import,
                             producer,

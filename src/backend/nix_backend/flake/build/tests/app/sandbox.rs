@@ -25,6 +25,7 @@ fn sandbox_validates_before_cache_and_never_builds_on_transport_or_integrity_err
     let local = Local {
         snapshot: &snapshot,
         project: project.path(),
+        flake_dir: b"",
         data: data.path(),
         go: None,
         trees: None,
@@ -148,6 +149,7 @@ fn sandbox_local_app_replays_without_relocation_or_writer_locks() -> Result<()> 
     let local = Local {
         snapshot: &snapshot,
         project: project.path(),
+        flake_dir: b"",
         data: data.path(),
         go: None,
         trees: None,

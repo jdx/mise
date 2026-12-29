@@ -114,6 +114,13 @@ mod removal;
 pub(crate) mod slots;
 pub use removal::NixStoreRemoval;
 
+/// Lock the flake runtime store of `root` until the returned file is dropped. It is an
+/// error if a command uses it, or if one that mise lost track of may still run.
+#[cfg(nix_store)]
+pub(super) fn lock_workloads(root: &Path) -> Result<Option<File>> {
+    NixStoreRemoval::check_no_running_workloads(root)
+}
+
 fn validate_spelling(path: &Path) -> Result<()> {
     ensure!(
         path.is_absolute()
