@@ -66,7 +66,7 @@ prerequisites, package names, and the commands mise runs.
 | Manager                                                     | Runs on                                           | Version pins                                        | `state = "absent"` | Import, prune                             |
 | ----------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------- | ------------------ | ----------------------------------------- |
 | [`apk`](/bootstrap/packages/apk.html)                       | Alpine Linux                                      | Yes                                                 | No                 | No                                        |
-| [`apt`](/bootstrap/packages/apt.html)                       | Debian, Ubuntu, and derivatives                   | Yes                                                 | Yes                | Prune                                     |
+| [`apt`](/bootstrap/packages/apt.html)                       | Debian, Ubuntu, and derivatives; Termux           | Yes                                                 | Yes                | Prune                                     |
 | [`aur`](/bootstrap/packages/aur.html)                       | Arch-based Linux with `yay` or `paru`             | No                                                  | No                 | Prune                                     |
 | [`brew`](/bootstrap/packages/brew.html)                     | macOS on Apple Silicon, Linux x86_64 and arm64    | No; use a versioned formula such as `postgresql@17` | No                 | Import and prune                          |
 | [`brew-cask`](/bootstrap/packages/brew-cask.html)           | macOS; font casks on Linux                        | No                                                  | No                 | Prune casks mise installed                |
@@ -188,7 +188,7 @@ installs both sets of declarations.
 Use `os` to restrict an entry to an operating system, or to an OS and
 architecture pair. It takes one value or a list, with the same names as
 [OS-specific tools](/dev-tools/tool-options.html#os-specific-tools), such as `linux`, `macos`,
-`windows`, `unix`, `linux/x64`, and `macos/arm64`:
+`windows`, `android`, `unix`, `linux/x64`, and `macos/arm64`:
 
 ```toml
 [bootstrap.packages]
@@ -458,7 +458,8 @@ falls back to `run0` (systemd 256+) and then `doas`; if none is installed, it
 asks you to run the command as root. Set
 [`system_packages.elevate_with`](/configuration/settings.html#system_packages.elevate_with)
 to pin one, such as `run0`, or to an empty string to run commands as your user
-without any elevator, as on Termux.
+without any elevator, as in a rootless container. In Termux, apt always runs as
+your user.
 
 Set [`system_packages.sudo`](/configuration/settings.html#system_packages.sudo)
 to `false` to forbid elevation. Commands that need root then fail and print the

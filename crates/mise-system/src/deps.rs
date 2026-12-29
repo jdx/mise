@@ -533,6 +533,11 @@ pub async fn pick_manager(dep: &SystemDep) -> Option<Arc<dyn SystemPackageManage
         if m.unavailable_reason_async().await.is_some() {
             continue;
         }
+        // The hints are Debian's package names, which Termux does not use:
+        // `libssl-dev` is `openssl` there.
+        if cfg!(target_os = "android") && name == "apt" {
+            continue;
+        }
         // An empty candidate list names no package, so this manager cannot
         // remediate the dep even though it has an entry.
         if dep.packages.get(name).is_some_and(|c| !c.is_empty()) {

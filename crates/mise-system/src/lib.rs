@@ -3214,7 +3214,13 @@ fn package_sources_from_config_files(
 ) -> Vec<(&'static str, ManagerPackageOptions)> {
     let mut out = vec![];
     let sources = apt_sources_from_config_files(config_files);
-    if !sources.is_empty() {
+    if cfg!(target_os = "android") {
+        // They are written under /etc/apt for Debian and Ubuntu packages, which
+        // cannot run in Termux. Skipped so a shared config still applies.
+        if !sources.is_empty() {
+            debug!("[bootstrap.apt.sources] skipped (not supported on android)");
+        }
+    } else if !sources.is_empty() {
         out.push(("apt", ManagerPackageOptions::Apt { sources }));
     }
     let repos = dnf_repos_from_config_files(config_files);
