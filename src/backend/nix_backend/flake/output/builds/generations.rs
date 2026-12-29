@@ -112,7 +112,7 @@ impl Selection {
                 _ => {}
             }
         }
-        // Without its pin, only the note that its inputs are gone is left to remove.
+        // If this is interrupted later, the next build here must not count as one without inputs.
         generation::forget_emptied(&self.pin, &self.dir)?;
         match self.pin.parent() {
             Some(pins) if pins.is_dir() => gc::sync_dir(pins),

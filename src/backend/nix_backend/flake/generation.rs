@@ -220,7 +220,6 @@ pub(super) fn forget_emptied(pin: &Path, generations: &Path) -> Result<()> {
     if read_pin(pin)?.is_some() {
         fs::remove_file(pin)?;
         gc::sync_dir(pin.parent().unwrap())?;
-        crate::file::remove_all(generations.join(id))?;
     }
     for entry in fs::read_dir(generations)? {
         let entry = entry?;
