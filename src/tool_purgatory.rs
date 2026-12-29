@@ -357,23 +357,10 @@ pub async fn auto_prune() -> Result<()> {
         }
     }
     let mut held = HashSet::new();
-    let due_envs = due
-        .iter()
-        .filter_map(|(_, entry)| prunable_by_path.get(&entry.install_path))
-        .map(|(_, tv)| tv)
-        .filter(|tv| !crate::toolset::is_env_runtime(tv.ba()))
-        .collect::<Vec<_>>();
-    // An environment or gem that was installed again can run on another one than before.
+    // A hook, another process or a reinstall can have put an environment or gem on it
+    // since the scan above.
     let still_runs_an_env = |tv: &ToolVersion| -> Result<bool> {
-        if !crate::toolset::is_env_runtime(tv.ba()) {
-            return Ok(false);
-        }
-        for env in due_envs.iter().filter(|env| !is_gone(&env.install_path())) {
-            if !crate::toolset::runtimes_run_by(env, [tv])?.is_empty() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(crate::toolset::is_env_runtime(tv.ba()) && crate::toolset::runs_an_installed_env(tv)?)
     };
 
     // Keep blocked versions out of both the hook batch and the removal

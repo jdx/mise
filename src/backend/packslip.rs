@@ -3893,6 +3893,7 @@ mod tests {
             locked: false,
             verify: false,
             before_date: None,
+            dependency_override: None,
             dependency_context: OnceCell::new(),
         }
     }

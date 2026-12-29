@@ -41,12 +41,14 @@ release_json() {
   printf '{"tag_name":"%s","draft":false,"prerelease":false,"created_at":"2025-01-01T00:00:00Z","assets":[{"name":"ruby-%s.test_box.tar.gz","browser_download_url":"%s","url":"%s","digest":"sha256:%s"}]}' \
     "$1" "$1" "$url" "$url" "$(sha256 "$SERVED/$1/ruby-$1.test_box.tar.gz")"
 }
+make_ruby 3.2.9
 make_ruby 3.3.9
 make_ruby 3.4.7
 mkdir -p "$SERVED/tags"
+release_json 3.2.9 >"$SERVED/tags/3.2.9.json"
 release_json 3.3.9 >"$SERVED/tags/3.3.9.json"
 release_json 3.4.7 >"$SERVED/tags/3.4.7.json"
-printf '[%s,%s]' "$(release_json 3.4.7)" "$(release_json 3.3.9)" >"$SERVED/releases.json"
+printf '[%s,%s,%s]' "$(release_json 3.4.7)" "$(release_json 3.3.9)" "$(release_json 3.2.9)" >"$SERVED/releases.json"
 start_http_server --dir "$SERVED"
 
 export MISE_URL_REPLACEMENTS="{\"regex:^https://api\\\\.github\\\\.com/repos/acme/ruby/releases/tags/([^/?]+).*\":\"http://127.0.0.1:$HTTP_PORT/tags/\$1.json\",\"regex:^https://api\\\\.github\\\\.com/repos/acme/ruby/releases(\\\\?.*)?\$\":\"http://127.0.0.1:$HTTP_PORT/releases.json\",\"https://github.com/acme/ruby/releases/download\":\"http://127.0.0.1:$HTTP_PORT\"}"
@@ -117,6 +119,29 @@ assert "shebang_of good" "#!$installs/ruby/3.4/bin/ruby"
 assert "shebang_of picky" "#!$installs/ruby/3.4/bin/ruby"
 assert_directory_exists "$installs/ruby/3.3.9"
 
+# Its pin would keep the old Ruby below.
+rm project/mise.toml
+
+# With several Rubies in the config, a gem and its hook use the one that replaced
+# the gem's own, not the first.
+export MISE_DATA_DIR="$HOME/several-data"
+installs="$MISE_DATA_DIR/installs"
+write_several_config() {
+  cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tools]
+ruby = $1
+"gem:hook" = { version = "1.0.0", postinstall = "ruby > '$HOME/hook-ruby'" }
+EOF
+}
+write_several_config '"3.3.9"'
+mise install
+assert "cat '$HOME/hook-ruby'" "ruby 3.3.9"
+write_several_config '["3.2.9", "3"]'
+mise install
+mise upgrade ruby
+assert "shebang_of hook" "#!$installs/ruby/3.4/bin/ruby"
+assert "cat '$HOME/hook-ruby'" "ruby 3.4.7"
+
 # A gem that came from a `source` the config no longer sets is not looked for in
 # the public registry. One whose postinstall fails is not said to be kept.
 export MISE_DATA_DIR="$HOME/options-data"
@@ -141,3 +166,54 @@ assert "shebang_of private" "#!$installs/ruby/3.3/bin/ruby"
 assert_directory_exists "$installs/ruby/3.3.9"
 assert "shebang_of configured" "#!$installs/ruby/3.4/bin/ruby"
 assert_contains_text "$output" "could not reinstall gem:hooked@1.0.0 for ruby 3.4.7, and it does not work until it is reinstalled"
+
+# With `always_keep_install` a failed install cannot be undone, so none is tried.
+export MISE_DATA_DIR="$HOME/keep-data"
+installs="$MISE_DATA_DIR/installs"
+write_config 3.3.9
+mise install
+write_config 3
+output="$(MISE_ALWAYS_KEEP_INSTALL=1 mise upgrade --prune ruby 2>&1)"
+echo "$output"
+assert_contains_text "$output" "could not reinstall gem:good@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "'$installs/gem-good/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+
+# The deferred removal of a Ruby notices a gem that was put on it after it began.
+export MISE_DATA_DIR="$HOME/deferred-data"
+installs="$MISE_DATA_DIR/installs"
+write_ruby_config() {
+  cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tools]
+ruby = "$1"
+
+[hooks]
+preuninstall = "$HOME/late-gem"
+EOF
+}
+cat >"$HOME/late-gem" <<EOF
+#!/bin/sh
+touch "$HOME/late-gem-ran"
+mkdir -p "$installs/gem-late/1.0.0/libexec/bin"
+ln -sf "$installs/ruby/3.3.9/bin/ruby" "$installs/gem-late/1.0.0/libexec/bin/ruby"
+EOF
+chmod +x "$HOME/late-gem"
+expire_receipts() {
+  jq '.entries[].remove_after = 0' "$MISE_STATE_DIR/tool-purgatory.json" >purgatory.json
+  mv purgatory.json "$MISE_STATE_DIR/tool-purgatory.json"
+}
+write_ruby_config 3.3.9
+mise install
+write_ruby_config 3
+mise upgrade ruby
+assert_directory_exists "$installs/ruby/3.3.9"
+expire_receipts
+mise -C . version
+assert_succeed "test -e '$HOME/late-gem-ran'"
+assert_directory_exists "$installs/ruby/3.3.9"
+
+# Without that gem it goes.
+rm -r "$installs/gem-late"
+printf '#!/bin/sh\n' >"$HOME/late-gem"
+expire_receipts
+mise -C . version
+assert_directory_not_exists "$installs/ruby/3.3.9"

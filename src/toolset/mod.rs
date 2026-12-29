@@ -444,6 +444,17 @@ impl Toolset {
         })
     }
 
+    /// Make `tv` the only version of its tool.
+    pub(crate) fn select_only(&mut self, tv: &ToolVersion) {
+        let ba = tv.request.ba().clone();
+        self.versions
+            .retain(|other, _| !crate::install_context::backend_args_match(other, &ba));
+        let mut versions = ToolVersionList::new(ba.clone(), tv.request.source().clone());
+        versions.requests.push(tv.request.clone());
+        versions.versions.push(tv.clone());
+        self.versions.insert(ba, versions);
+    }
+
     pub async fn list_installed_versions(&self, _config: &Arc<Config>) -> Result<Vec<TVTuple>> {
         self.installed_versions_of(self.list_backends_for_installed_version_listing())
     }
@@ -2280,6 +2291,27 @@ pub fn runtimes_run_by<'a>(
         .filter(|tv| pythons.env_running_on(&needed_key(tv), tv).is_some())
         .map(|tv| tv.install_path())
         .collect())
+}
+
+/// Whether an environment or gem that is installed at this moment runs on `tv`. Reads the
+/// installs directories instead of the cached listing, which another process or a hook can
+/// have outdated.
+pub fn runs_an_installed_env(tv: &ToolVersion) -> Result<bool> {
+    let own_path = tv.install_path();
+    let mut envs = crate::install_layout::resolver::installations()
+        .into_iter()
+        .map(|installation| installation.dir)
+        .collect::<Vec<_>>();
+    let system_installs = Settings::get().system_installs_dir().to_path_buf();
+    for root in [crate::dirs::INSTALLS.to_path_buf(), system_installs] {
+        for tool in crate::file::dir_subdirs(&root)? {
+            let tool = root.join(tool);
+            let versions = crate::file::dir_subdirs(&tool)?;
+            envs.extend(versions.into_iter().map(|version| tool.join(version)));
+        }
+    }
+    let runtimes = EnvRuntimes::of(envs.into_iter().filter(|env| *env != own_path))?;
+    Ok(runtimes.env_running_on(&needed_key(tv), tv).is_some())
 }
 
 /// The mise Pythons and Rubies that a set of `pipx:`/`pypi:` environments and `gem:`

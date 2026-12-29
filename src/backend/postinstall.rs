@@ -152,6 +152,7 @@ async fn project_context(ctx: &InstallContext, view: &Arc<Config>) -> Result<Box
         locked: ctx.locked,
         verify: ctx.verify,
         before_date: ctx.before_date,
+        dependency_override: ctx.dependency_override.clone(),
         dependency_context: Default::default(),
     }))
 }

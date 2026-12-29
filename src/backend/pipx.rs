@@ -2079,6 +2079,7 @@ impl PIPXBackend {
                 locked,
                 verify: false,
                 before_date: None,
+                dependency_override: None,
                 dependency_context: Default::default(),
             };
             if let Err(err) = b.install_version(ctx, tv).await {
@@ -3087,6 +3088,7 @@ mod tests {
             locked: false,
             verify: false,
             before_date: None,
+            dependency_override: None,
             dependency_context: Default::default(),
         }
     }

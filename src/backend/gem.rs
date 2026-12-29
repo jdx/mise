@@ -9,11 +9,12 @@ use crate::file;
 use crate::hash;
 use crate::http::{HTTP_FETCH, error_code};
 use crate::install_context::InstallContext;
-use crate::toolset::{
-    ToolOptionSource, ToolVersion, ToolVersionList, Toolset, ToolsetBuilder, install_state,
-};
+use crate::toolset::{ToolOptionSource, ToolVersion, Toolset, ToolsetBuilder, install_state};
 use crate::ui::multi_progress_report::MultiProgressReport;
-use crate::{Result, config::Config};
+use crate::{
+    Result,
+    config::{Config, Settings},
+};
 use async_trait::async_trait;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use indoc::formatdoc;
@@ -77,7 +78,7 @@ impl Backend for GemBackend {
         if let Some(ruby) = &self.ruby
             && only.is_none_or(|only| only == "ruby")
         {
-            select_ruby(&mut ts, ruby);
+            ts.select_only(ruby);
         }
         Ok(ts)
     }
@@ -457,15 +458,6 @@ impl GemBackend {
     }
 }
 
-/// Make `ruby` the only Ruby in `ts`.
-fn select_ruby(ts: &mut Toolset, ruby: &ToolVersion) {
-    let ba = ruby.request.ba().clone();
-    let mut versions = ToolVersionList::new(ba.clone(), ruby.request.source().clone());
-    versions.requests.push(ruby.request.clone());
-    versions.versions.push(ruby.clone());
-    ts.versions.insert(ba, versions);
-}
-
 /// The Ruby that the executables of the gem in `install_path` run, as a link that goes
 /// through mise's minor version path. `None` when it is not a Ruby mise installed, and on
 /// Windows, where a gem runs whichever `ruby` is on `PATH`.
@@ -543,7 +535,11 @@ pub async fn reinstall_after_ruby_upgrade(
     invocation_locked: bool,
     use_locked_version: bool,
 ) -> Result<()> {
-    let ts = ToolsetBuilder::new().build(config).await?;
+    // Like the upgrade itself, does not look up lazy tools that were never installed.
+    let ts = ToolsetBuilder::new()
+        .with_deferred_lazy_resolution_online()
+        .build(config)
+        .await?;
     for (b, tv) in ts.list_installed_versions(config).await? {
         let install_path = tv.install_path();
         if b.get_type() != BackendType::Gem || replaced.contains(&install_path) {
@@ -556,13 +552,17 @@ pub async fn reinstall_after_ruby_upgrade(
         let style = tv.style();
         let result = if crate::tool_purgatory::needs_sudo_to_remove(&install_path) {
             Err(jdx_err::err!("replacing it needs sudo"))
+        } else if Settings::get().always_keep_install {
+            Err(jdx_err::err!(
+                "with `always_keep_install`, a failed install would replace the working one"
+            ))
         } else if from_unconfigured_source(config, &tv).await? {
             Err(jdx_err::err!(
                 "it came from a gem `source` that the current config does not set"
             ))
         } else {
             let mut ts = ts.clone();
-            select_ruby(&mut ts, ruby);
+            ts.select_only(ruby);
             let ctx = InstallContext {
                 config: config.clone(),
                 ts: Arc::new(ts),
@@ -576,6 +576,7 @@ pub async fn reinstall_after_ruby_upgrade(
                     || tv.request.tool_config_locked(config, use_locked_version),
                 verify: false,
                 before_date: None,
+                dependency_override: Some(ruby.clone()),
                 dependency_context: Default::default(),
             };
             let backend = GemBackend {
