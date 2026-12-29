@@ -264,6 +264,20 @@ sed -i "s|path=\"~|path=\"$HOME|" mise.toml
 assert_succeed "mise bootstrap --only dotfiles --yes"
 assert_contains "cat ~/.reads-key" "key"
 
+# a dry run keeps the vars that loading the config computed for the hooks after
+# the dotfiles that wait for the tools
+cat >mise.toml <<'TOML'
+[vars]
+name = "{{ exec(command='echo dynamic') }}"
+
+[dotfiles]
+"~/.waits" = { content = "x", requires_tools = true }
+
+[bootstrap.hooks.final]
+run = "echo {{ vars.name }}"
+TOML
+assert_contains "mise bootstrap --only dotfiles,final-hook --dry-run" "echo dynamic"
+
 # a dry run cannot run the command a var needs once configuration changes, so it
 # skips an entry whose path reads that var and previews the others
 mkdir -p dyn && cd dyn
