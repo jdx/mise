@@ -676,17 +676,32 @@ async fn from_unconfigured_source(config: &Arc<Config>, tv: &ToolVersion) -> Res
     if let Ok(recorded) = file::read_to_string(install_path.join(SOURCE_RECORD)) {
         return Ok(recorded != effective);
     }
-    // Installed by a mise that did not write that record. The manifest has one entry for all
-    // versions of the tool, from the last one installed, so it only tells that no `source` is
-    // involved when there is no other version.
+    // Installed by a mise that did not write that record. The receipt of the identity layout
+    // is of this very install as well.
+    if let Some(opts) = crate::install_layout::resolver::recorded_options(&install_path) {
+        let recorded = opts.get("source").map_or_else(String::new, |s| registry(s));
+        return Ok(recorded != effective);
+    }
+    // The manifest has one entry for all versions in the tool's directory, from the last one
+    // installed, so it only tells that no `source` is involved when there is no other version.
+    // A version in another installs directory has no part in it.
+    let versions = install_path.parent().map_or(0, |tool| {
+        file::ls(tool)
+            .unwrap_or_default()
+            .iter()
+            .filter(|path| path.is_dir() && !path.is_symlink())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| !name.to_string_lossy().starts_with('.'))
+            })
+            .count()
+    });
     Ok(names_source
-        || install_state::list_versions_for(tv.ba()).len() > 1
+        || versions > 1
         || install_state::list_tools()
             .get(&*install_state::state_short(&tv.ba().short))
             .and_then(|tool| tool.opts.get("source")?.as_str())
-            .is_some_and(|source| !registry(source).is_empty())
-        || crate::install_layout::resolver::recorded_options(&install_path)
-            .is_some_and(|opts| opts.get("source").is_some_and(|s| !registry(s).is_empty())))
+            .is_some_and(|source| !registry(source).is_empty()))
 }
 
 /// Parse and validate a configured `source`, returning `None` when it carries

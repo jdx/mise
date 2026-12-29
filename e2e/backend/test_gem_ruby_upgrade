@@ -89,7 +89,14 @@ assert "shebang_of picky" "#!$installs/ruby/3.3/bin/ruby"
 write_config 3
 # An older mise did not record that a gem has no `source` of its own.
 rm "$installs/gem-good/1.0.0/.mise-gem-source"
+# A version in a shared directory does not make that ambiguous.
+mkdir -p "$HOME/shared/gem-good"
+cp -a "$installs/gem-good/1.0.0" "$HOME/shared/gem-good/2.0.0"
+cp "$installs/gem-good/.mise.backend.toml" "$HOME/shared/gem-good/"
+export MISE_SHARED_INSTALL_DIRS="$HOME/shared"
+assert_contains "mise ls gem:good" "2.0.0"
 output="$(mise upgrade --prune ruby 2>&1)"
+unset MISE_SHARED_INSTALL_DIRS
 echo "$output"
 assert_contains "mise ls ruby" "3.4.7"
 
@@ -99,7 +106,10 @@ assert "readlink '$installs/gem-good/1.0.0/libexec/bin/ruby'" "$installs/ruby/3.
 
 # The other is named in a warning and still has the Ruby it runs on.
 assert_contains_text "$output" "could not reinstall gem:picky@1.0.0 for ruby 3.4.7"
-assert_not_contains_text "$output" "could not reinstall gem:good"
+assert_not_contains_text "$output" "could not reinstall gem:good@1.0.0"
+# mise leaves the shared copy as it is.
+assert_contains_text "$output" "could not reinstall gem:good@2.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "'$HOME/shared/gem-good/2.0.0/libexec/bin/ruby'" "ruby 3.3.9"
 assert "shebang_of picky" "#!$installs/ruby/3.3/bin/ruby"
 assert "'$installs/gem-picky/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
 mise prune --yes
