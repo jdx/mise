@@ -622,6 +622,13 @@ impl PIPXBackend {
             .env_remove("UV_PROJECT_ENVIRONMENT")
             .env_remove("VIRTUAL_ENV");
         let mut cmd = index.configure_uv(cmd);
+        // uv runs in `project`, not where the user's relative path starts.
+        let python = child_env_value("UV_PYTHON", &install_env, &config_env, removed, |key| {
+            std::env::var(key).ok()
+        });
+        if let Some(path) = python.as_deref().and_then(relative_python_path) {
+            cmd = cmd.env("UV_PYTHON", std::env::current_dir()?.join(path));
+        }
         // An index of the tool's `indexes` option has a name and a URL without a login, so
         // uv takes its credential from variables named for it.
         let indexes = PipxOptions::new(&raw).indexes()?;
@@ -636,8 +643,8 @@ impl PIPXBackend {
             .collect::<Vec<_>>();
         let already_set = |key: &str| {
             (std::env::var_os(key).is_some() && !removed.iter().any(|name| env_key_eq(name, key)))
-                || config_env.contains_key(key)
-                || install_env.contains_key(key)
+                || config_env.keys().any(|name| env_key_eq(name, key))
+                || install_env.keys().any(|name| env_key_eq(name, key))
         };
         for (key, value) in named_index_login_env(&named, already_set) {
             cmd = cmd.env(key, value);
@@ -1298,6 +1305,14 @@ fn child_env_value(
     inherited(key)
 }
 
+/// A `UV_PYTHON` that is a relative path, as opposed to an absolute one or a request such
+/// as `3.12`, `>=3.11` or `python3`, which have no separator and do not start with a dot.
+fn relative_python_path(request: &str) -> Option<&Path> {
+    let path = Path::new(request);
+    let is_path = request.starts_with('.') || request.contains(std::path::is_separator);
+    (is_path && !path.has_root() && !path.is_absolute()).then_some(path)
+}
+
 /// The package and exact version of a requirement that pins one release across the
 /// whole interpreter range, or `None` when the requirement cannot narrow it.
 fn pinned_requirement(requirement: &str) -> Option<(&str, &str)> {
@@ -1584,6 +1599,28 @@ fn validate_portable_urls(value: &toml::Value) -> Result<()> {
 mod tests {
     use super::*;
     use crate::toolset::ToolSource;
+
+    #[test]
+    fn relative_python_paths_are_told_from_other_requests() {
+        for path in [
+            "./runtime/bin/python",
+            "../python",
+            "venv/bin/python",
+            ".venv",
+        ] {
+            assert_eq!(relative_python_path(path), Some(Path::new(path)));
+        }
+        for request in [
+            "3.12",
+            ">=3.11,<3.14",
+            "python3",
+            "cpython@3.12",
+            "/usr/bin/python3",
+            "",
+        ] {
+            assert_eq!(relative_python_path(request), None, "{request}");
+        }
+    }
 
     #[test]
     fn child_env_value_follows_what_uv_is_started_with() {
