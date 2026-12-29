@@ -539,6 +539,9 @@ mkdocs = "^1.0"
         assert!(!is_breaking("<2", &["1.9", "2.5"], &["1.9", "2.6"]));
         assert!(!is_breaking("<2", &["1.9rc1", "2.5"], &["1.9", "2.6"]));
         assert!(is_breaking("<2", &[], &["2.6"]));
+        assert!(!is_breaking("<2", &["2.5+cu124"], &["2.6+cu126"]));
+        assert!(!is_breaking("<1!2", &["1!2.0"], &["1!2.1"]));
+        assert!(is_breaking("<2", &["2.0"], &["1!2.1"]));
         // 1.9 is for a Python version that this requirement is not for.
         let floor = ">=2.0,<2.6";
         assert!(!is_breaking(floor, &["1.9", "2.5"], &["1.9", "2.6"]));
