@@ -26,6 +26,12 @@ assert_not_contains "mise exec nix develop 2>&1 || true" "To open a shell"
 assert_fail_contains "mise use nix:" "write the tool after the backend, as in 'nix:<tool>'"
 assert_fail_contains "mise use core:" "write the tool after the backend, as in 'asdf:<tool>'"
 
+# A misspelled name says which one could be meant.
+assert_fail_contains "mise use nix:smaple" "nixpkgs has no package smaple. Did you mean nix:sample?"
+assert_fail_contains "mise install nix:smaple@2.3" "nixpkgs has no package smaple. Did you mean nix:sample?"
+assert_fail_contains "mise use nix:nothing-like-it" "nixpkgs has no package nothing-like-it. Find its name at https://search.nixos.org/packages"
+assert_fail "test -e mise.toml"
+
 # Nothing is installed if the config can't be saved. Root can write anywhere.
 mkdir -p readonly/.config
 chmod a-w readonly readonly/.config
@@ -59,3 +65,23 @@ command=$(MISE_FRIENDLY_ERROR=1 mise -C repo nix eval 2>&1 | grep '^git -C ' || 
 assert "echo '$command' | wc -l | tr -d ' '" "1"
 assert_succeed "$command"
 assert_contains "mise -C repo nix eval" "data"
+
+# A flake's misspelled package, and one that is only there for other systems.
+mkdir names
+git -C names init -q
+cat >names/flake.nix <<'NIX'
+{ outputs = { self }: { packages = builtins.listToAttrs (map (system: {
+  name = system;
+  value.hello = derivation { inherit system; name = "hello"; builder = "/unused"; };
+}) [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ]) // {
+  riscv64-linux.elsewhere = throw "not evaluated";
+}; }; }
+NIX
+cp repo/flake.lock names/
+git -C names add flake.nix flake.lock
+assert_contains "mise -C names nix eval .#hello" "hello"
+for command in eval build run; do
+  assert_fail_contains "mise -C names nix $command .#helo" "/names. Did you mean hello?"
+done
+assert_fail_contains "mise -C names nix eval .#elsewhere" "/names: elsewhere exists only for riscv64-linux"
+assert_not_contains "mise -C names nix eval .#nothing-like-it 2>&1 || true" "Did you mean"
