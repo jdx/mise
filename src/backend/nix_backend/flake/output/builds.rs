@@ -5,9 +5,9 @@
 use super::super::generation::{self, TRANSFORM};
 use super::retained::MARKER;
 use crate::backend::nix_backend::{gc, roots};
-use jdx_err::{Result, ensure};
+use jdx_err::{Result, WrapErr, ensure, err};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
@@ -108,15 +108,15 @@ impl Record {
     }
 }
 
-/// What failed for single builds, which must not keep the others.
+/// What failed for single builds or outputs, which must not keep the others.
 #[derive(Default)]
 struct Errors(Vec<String>);
 
 impl Errors {
-    /// The value of `result`, or `None` after noting its error, which is about `dir`.
-    fn note<T>(&mut self, dir: &Path, result: Result<T>) -> Option<T> {
+    /// The value of `result`, or `None` after noting its error, which is about `path`.
+    fn note<T>(&mut self, path: &Path, result: Result<T>) -> Option<T> {
         result
-            .map_err(|err| self.0.push(format!("{}: {err:#}", dir.display())))
+            .map_err(|err| self.0.push(format!("{}: {err:#}", path.display())))
             .ok()
     }
 
@@ -320,20 +320,14 @@ fn remove_finished(
     (count, errors.filter_map(Result::err).collect())
 }
 
-/// `Ok` without errors. Otherwise the last one, after a warning about each of the others. Those
-/// that say the same, as if a program uses the root, count once.
-fn all_done(errors: Vec<jdx_err::Report>) -> Result<()> {
-    let mut unique: BTreeMap<String, jdx_err::Report> = BTreeMap::new();
-    for err in errors {
-        unique.entry(format!("{err:#}")).or_insert(err);
+/// `Ok` without errors, otherwise one with all of them, as warnings are not shown with --quiet.
+/// Those that say the same, as if a program uses the root, count once.
+fn all_done(mut errors: Vec<jdx_err::Report>) -> Result<()> {
+    if errors.len() < 2 {
+        return errors.pop().map_or(Ok(()), Err);
     }
-    let Some((_, last)) = unique.pop_last() else {
-        return Ok(());
-    };
-    for message in unique.keys() {
-        warn!("{message}");
-    }
-    Err(last)
+    let unique: BTreeSet<_> = errors.iter().map(|err| format!("{err:#}")).collect();
+    Err(err!("{}", Vec::from_iter(unique).join("\n")))
 }
 
 /// Do on demand all that [clean] would do over time, or with `dry_run` only list it. Returns
@@ -434,18 +428,18 @@ fn remove_inputs(root: &Path, data: &Path, pass: Pass) -> Result<usize> {
         doomed.extend(errors.note(dir, taken).unwrap_or_default());
     }
     drop(records);
-    delete(&guard, doomed)?;
+    delete(&guard, doomed, &mut errors)?;
     errors.result(dirs.len())
 }
 
 /// Delete trees that no build can reach any more. That is slow and needs neither lock. The
 /// root stays held shared, which lets builds run but not the root be removed. A later pass
 /// takes over if not.
-fn delete(guard: &File, doomed: Vec<PathBuf>) -> Result<()> {
+fn delete(guard: &File, doomed: Vec<PathBuf>, errors: &mut Errors) -> Result<()> {
     guard.unlock()?;
     if guard.try_lock_shared().is_ok() {
         for path in doomed {
-            crate::file::remove_all(&path)?;
+            errors.note(&path, crate::file::remove_all(&path));
         }
     }
     Ok(())
@@ -470,8 +464,11 @@ fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usiz
         Pass::Automatic => is_due(root, now),
         Pass::OnDemand { .. } => Ok(match Records::existing(root)? {
             Some(records) => {
+                let mut errors = Errors::default();
                 !generations::interrupted(&records.dir)?.is_empty()
-                    || !unused(root, &records, now, pass.grace())?.0.is_empty()
+                    || !unused(root, &records, now, pass.grace(), &mut errors)?.0.is_empty()
+                    // The pass reports them.
+                    || !errors.0.is_empty()
             }
             None => false,
         }),
@@ -488,11 +485,11 @@ fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usiz
     }
     let records = Records::open(root)?;
     let mut doomed = generations::interrupted(&records.dir)?;
-    let (mut outputs, stale) = unused(root, &records, now, pass.grace())?;
+    let mut errors = Errors::default();
+    let (outputs, stale) = unused(root, &records, now, pass.grace(), &mut errors)?;
     if pass == Pass::Automatic {
         File::create(records.dir.join(STAMP))?.set_modified(now)?;
         doomed.truncate(BATCH);
-        outputs.truncate(BATCH - doomed.len());
     }
     if !doomed.is_empty() {
         let count = doomed.len();
@@ -501,41 +498,53 @@ fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usiz
             format!("folders that an interrupted cleanup left: {count}"),
         );
     }
-    for (_, record) in &outputs {
+    if !pass.is_dry_run() {
+        for path in stale {
+            errors.note(&path, fs::remove_file(&path).map_err(Into::into));
+        }
+    }
+    let mut removed = 0;
+    for (id, record) in &outputs {
+        // Without those that can't be removed, or they would keep the others forever.
+        if pass == Pass::Automatic && doomed.len() >= BATCH {
+            break;
+        }
         let why = match pass.grace() {
             Duration::ZERO => "as no --out-link or installed tool needs it",
             _ => "as nothing used it for 7 days",
         };
         pass.log(root, format!("{}, {why}", record.logical));
+        let prefix = root.join(id);
+        let mut remove = || -> Result<()> {
+            forget(root, data, id, &record.logical)?;
+            // Ids get reused, so the inode keeps leftovers from colliding.
+            let removing = records.dir.join(format!("{REMOVING}{id}-{}", record.ino));
+            fs::rename(&prefix, &removing)?;
+            doomed.push(removing);
+            Ok(fs::remove_file(records.dir.join(id))?)
+        };
+        if pass.is_dry_run() || errors.note(&prefix, remove()).is_some() {
+            removed += 1;
+        }
     }
-    if pass.is_dry_run() {
-        return Ok(outputs.len());
+    if !pass.is_dry_run() {
+        drop(records);
+        delete(&guard, doomed, &mut errors)?;
     }
-    for path in stale {
-        fs::remove_file(path)?;
-    }
-    for (id, record) in &outputs {
-        forget(root, data, id, &record.logical)?;
-        // Ids get reused, so the inode keeps leftovers from colliding.
-        let removing = records.dir.join(format!("{REMOVING}{id}-{}", record.ino));
-        fs::rename(root.join(id), &removing)?;
-        fs::remove_file(records.dir.join(id))?;
-        doomed.push(removing);
-    }
-    drop(records);
-    delete(&guard, doomed)?;
-    Ok(outputs.len())
+    errors.result(removed)
 }
 
 /// An output and its id.
 type Output = (String, Record);
 
-/// The outputs that nothing used for `grace`, and the records of those that are gone.
+/// The outputs that nothing used for `grace`, and the records of those that are gone. One that
+/// can't be read stays, and adds to `errors`.
 fn unused(
     root: &Path,
     records: &Records,
     now: SystemTime,
     grace: Duration,
+    errors: &mut Errors,
 ) -> Result<(Vec<Output>, Vec<PathBuf>)> {
     let (mut outputs, mut stale) = (Vec::new(), Vec::new());
     for entry in fs::read_dir(&records.dir)? {
@@ -543,17 +552,23 @@ fn unused(
         let Some(id) = prefix_id(&path) else {
             continue;
         };
-        if !older(&path, now, grace)? {
-            continue;
-        }
-        let Some(record) = records.read(id)? else {
-            continue;
-        };
         let prefix = root.join(id);
-        if !same_build(&prefix, &record)? {
-            stale.push(path);
-        } else if !record.is_linked(&prefix) {
-            outputs.push((id.to_owned(), record));
+        let read = || -> Result<Option<(Record, bool)>> {
+            if !older(&path, now, grace)? {
+                return Ok(None);
+            }
+            let Some(record) = records.read(id)? else {
+                return Ok(None);
+            };
+            let same = same_build(&prefix, &record)?;
+            Ok(Some((record, same)))
+        };
+        match errors.note(&path, read()).flatten() {
+            Some((_, false)) => stale.push(path),
+            Some((record, true)) if !record.is_linked(&prefix) => {
+                outputs.push((id.to_owned(), record));
+            }
+            _ => {}
         }
     }
     Ok((outputs, stale))
@@ -641,7 +656,9 @@ fn forget(root: &Path, data: &Path, id: &str, logical: &str) -> Result<()> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err.into()),
         };
-        let mut receipt: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let receipt = serde_json::from_slice(&bytes);
+        let mut receipt: serde_json::Value =
+            receipt.wrap_err_with(|| format!("invalid {}", path.display()))?;
         let Some(fields) = receipt.as_object_mut() else {
             continue;
         };
@@ -727,10 +744,19 @@ mod tests {
         }
 
         fn build(&self) -> Result<PathBuf> {
+            self.build_of(LOGICAL)
+        }
+
+        fn build_of(&self, logical: &str) -> Result<PathBuf> {
             let cache = Runtime::open(&self.root, "output:test")?;
             let mut prefix = Prefix::new(&self.root, &cache.lease)?;
-            prefix.retain(LOGICAL)?;
+            prefix.retain(logical)?;
             Ok(prefix.path.clone())
+        }
+
+        fn record(&self, prefix: &Path) -> PathBuf {
+            let records = self.root.join("runtime/builds");
+            records.join(prefix_id(prefix).unwrap())
         }
 
         fn collect_after(&self, age: Duration) -> Result<usize> {
@@ -1074,6 +1100,86 @@ mod tests {
         assert_eq!(run(now + LATER, false)?, BATCH + 1);
         assert!(!outputs.iter().any(|output| output.exists()));
         Ok(())
+    }
+
+    /// Clean up with one output in `bad` that fails, several others and an interrupted removal.
+    fn only_the_bad_one_stays(fixture: &Fixture, bad: &Path, name: &Path) -> Result<()> {
+        let left = fixture.root.join("runtime/builds/.removing-a-store");
+        for pass in [
+            Pass::OnDemand {
+                dry_run: false,
+                now: false,
+            },
+            Pass::Automatic,
+        ] {
+            let good = (0..3).map(|_| fixture.build());
+            let good = good.collect::<Result<Vec<_>>>()?;
+            fs::create_dir(&left)?;
+            let now = SystemTime::now() + LATER;
+            let err = collect(&fixture.root, &fixture.data, now, pass).unwrap_err();
+            assert!(err.to_string().contains(name.to_str().unwrap()), "{err}");
+            assert!(!good.iter().any(|output| output.exists()));
+            assert!(!left.exists() && bad.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_record_does_not_keep_the_other_outputs() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let bad = fixture.build()?;
+        let record = fixture.record(&bad);
+        fs::remove_file(&record)?;
+        fs::create_dir(&record)?;
+        only_the_bad_one_stays(&fixture, &bad, &record)?;
+        // Also if there is nothing else to do.
+        let pass = Pass::OnDemand {
+            dry_run: true,
+            now: false,
+        };
+        assert!(
+            collect(
+                &fixture.root,
+                &fixture.data,
+                SystemTime::now() + LATER,
+                pass
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_output_that_cannot_be_forgotten_does_not_keep_the_others() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let logical = LOGICAL.replace('1', "2");
+        let bad = fixture.build_of(&logical)?;
+        let receipt = receipt_file(&fixture.root.join("runtime"), &format!("output:{logical}"));
+        fs::write(&receipt, "damaged")?;
+        only_the_bad_one_stays(&fixture, &bad, &receipt)
+    }
+
+    #[test]
+    fn outputs_that_fail_do_not_fill_the_batch() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let logical = LOGICAL.replace('1', "2");
+        let receipt = receipt_file(&fixture.root.join("runtime"), &format!("output:{logical}"));
+        let bad = (0..BATCH * 4).map(|_| fixture.build_of(&logical));
+        let bad = bad.collect::<Result<Vec<_>>>()?;
+        fs::write(&receipt, "damaged")?;
+        let good = fixture.build()?;
+        assert!(fixture.collect_after(LATER).is_err());
+        assert!(!good.exists());
+        assert!(bad.iter().all(|output| output.exists()));
+        Ok(())
+    }
+
+    #[test]
+    fn all_errors_are_in_the_one_that_is_returned() {
+        let err = |text: &str| err!("{text}").wrap_err("cannot clean up");
+        let errors = vec![err("first"), err("second"), err("first")];
+        let text = all_done(errors).unwrap_err().to_string();
+        assert_eq!(text, "cannot clean up: first\ncannot clean up: second");
     }
 
     #[test]
