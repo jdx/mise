@@ -15,6 +15,11 @@
 //! `--` in the group name, so these branches are the group's alone. Tools are
 //! never split: which tool version is a breaking one is the backend's business.
 //!
+//! With `--pr-security`, a group takes only packages with an advisory that a
+//! release fixes, on a branch of its own: the group's, followed by `--security`,
+//! and `--security--` and the package for a breaking one. The group's regular run
+//! leaves those alone, and the other way around.
+//!
 //! A group with `dir` runs in a child mise started in that directory, so it
 //! sees that directory's config, tools and lockfiles as a run there would. The
 //! child gets the `[upgrade_prs]` table the parent read, not a closer one.
@@ -28,6 +33,7 @@
 //! provider the project has files for. They wait [`RELEASE_AGE`], give each
 //! breaking package update its own pull request, and pin nothing.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -487,6 +493,8 @@ pub(super) struct Args {
     pub rebase_report: Option<PathBuf>,
     /// `--pr-conflicts`: only update the open pull requests with conflicts.
     pub conflicts: bool,
+    /// `--pr-security`: only take packages with an advisory.
+    pub security: bool,
     pub base: Option<String>,
     pub dry_run: bool,
     pub json: bool,
@@ -986,7 +994,32 @@ fn update_ids(packages: &[Package]) -> Vec<(String, bool)> {
 /// The branch of a group's breaking update of `provider`'s `package`. It
 /// depends on nothing but the two names, so it stays the same from run to run.
 fn split_branch(branch: &str, provider: &str, package: &str) -> String {
-    format!("{branch}--{}/{}", branch_key(provider), branch_key(package))
+    let mut key = branch_key(provider);
+    if key == SECURITY {
+        // The group's branch for advisories is named this, and git takes no branch
+        // below another.
+        key = format!(
+            "{key}-{}",
+            &mise_util::hash::hash_sha256_to_str(provider)[..8]
+        );
+    }
+    format!("{branch}--{key}/{}", branch_key(package))
+}
+
+/// What follows a group's branch, and `--`, in the one for its advisories.
+const SECURITY: &str = "security";
+
+/// The branch of `group_branch`'s updates for advisories.
+fn security_branch(group_branch: &str) -> String {
+    format!("{group_branch}--{SECURITY}")
+}
+
+/// Whether `branch`, one of the group whose own is `group_branch`, is for
+/// advisories.
+fn is_security_branch(group_branch: &str, branch: &str) -> bool {
+    branch
+        .strip_prefix(&security_branch(group_branch))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("--"))
 }
 
 /// Whether git takes `name` as a branch name, by the rules of
@@ -1131,9 +1164,72 @@ struct Context<'a> {
     /// Whether to look for what the dashboard lists. A run for some of the
     /// open pull requests leaves the rest of a group out.
     watch: bool,
+    /// Whether to take only packages with an advisory.
+    security: bool,
+    /// What the groups that did found.
+    found: RefCell<Vulnerable>,
+}
+
+/// The packages with an advisory that the groups of a run found, by provider and
+/// name.
+#[derive(Default)]
+struct Vulnerable {
+    /// The release that fixes each, for the ones that have one.
+    fixes: BTreeMap<(String, String), String>,
+    /// The ones a group has an update for.
+    taken: BTreeSet<(String, String)>,
+    /// Why a group left one out.
+    limited: BTreeMap<(String, String), &'static str>,
+}
+
+impl Vulnerable {
+    fn add(&mut self, provider: &str, found: &deps_upgrade::group::Security) {
+        let key = |name: &String| (provider.to_string(), name.clone());
+        for (name, fix) in &found.vulnerable {
+            if let Some(fix) = fix {
+                self.fixes.insert(key(name), fix.clone());
+            }
+        }
+        self.taken.extend(found.taken.iter().map(key));
+        let limited = found.limited.iter().map(|(name, why)| (key(name), *why));
+        self.limited.extend(limited);
+    }
+
+    /// Warns about the fixes no group takes. Another group could, unless `all`
+    /// ran.
+    fn report(&self, all: bool) {
+        for (package, fix) in &self.fixes {
+            if self.taken.contains(package) {
+                continue;
+            }
+            let (provider, name) = package;
+            match self.limited.get(package) {
+                Some(why) => warn!(
+                    "{name} ({provider}) has an advisory that {fix} fixes, but it is held back: {why}"
+                ),
+                None if all => warn!(
+                    "{name} ({provider}) has an advisory that {fix} fixes, but no group takes it"
+                ),
+                None => {}
+            }
+        }
+    }
 }
 
 impl Context<'_> {
+    /// Whether to run the group `name` for its advisories, or its regular updates,
+    /// or both.
+    fn kinds(&self, name: &str) -> BTreeSet<bool> {
+        let Some(conflicting) = &self.conflicting else {
+            return [self.security].into();
+        };
+        let branches = conflicting.keys();
+        let ours = branches.filter(|branch| is_branch_of(self.config, name, branch));
+        let group = group_branch(self.config, name);
+        ours.map(|branch| is_security_branch(&group, branch))
+            .collect()
+    }
+
     /// Whether this run may update `branch`: a rebase updates its own pull
     /// request and no other, and `--pr-conflicts` those with conflicts.
     fn wants(&self, branch: &str) -> bool {
@@ -1219,6 +1315,16 @@ fn clear_unused(group: &mut UpgradePrGroup, filters: &[String]) {
     }
 }
 
+/// Leaves only what can have advisories to look up in `group`. Listing anything else
+/// could fail.
+fn only_advisories(group: &mut UpgradePrGroup) {
+    group.tools.clear();
+    group
+        .providers
+        .retain(|provider, _| deps_upgrade::group::has_advisories(provider));
+    clear_unused(group, &FILTERS.map(String::from));
+}
+
 /// Finishes `request` unless that is already `done`, by this run or one in the
 /// group's dir. A run in a group's dir has a `report` to write, and only says
 /// whether it published: the box is for the run that started it to untick.
@@ -1283,6 +1389,15 @@ async fn run_groups(
         // A rebase goes by the branch, so it can be for any group.
         .or_built_in(if request.is_some() { &[] } else { &args.groups })
         .await?;
+    let security = args.security
+        || request.is_some_and(|request| {
+            let mut groups = config.groups.keys();
+            groups.any(|name| is_security_branch(&group_branch(&config, name), &request.branch))
+        });
+    if security {
+        // Nothing else has advisories to look up, and listing it could fail.
+        config.groups.values_mut().for_each(only_advisories);
+    }
     let name_pattern = regex::Regex::new(GROUP_NAME_PATTERN)?;
     for name in config.groups.keys() {
         if !name_pattern.is_match(name) {
@@ -1335,6 +1450,14 @@ async fn run_groups(
                 "redoing the pull requests with merge conflicts: {}",
                 branches.keys().join(", ")
             );
+        }
+        // As with --pr-security, when no regular one is among them.
+        let is_security = |branch: &String| {
+            owning_group(&config, branch)
+                .is_ok_and(|name| is_security_branch(&group_branch(&config, &name), branch))
+        };
+        if branches.keys().all(is_security) {
+            config.groups.values_mut().for_each(only_advisories);
         }
         conflicting = Some(branches);
     }
@@ -1409,15 +1532,31 @@ async fn run_groups(
         built_in,
         shared: shared.as_ref(),
         shared_verify: &shared_verify,
-        watch: config.dashboard && !args.dry_run && !args.conflicts && request.is_none(),
+        watch: config.dashboard
+            && !args.dry_run
+            && !args.conflicts
+            && !security
+            && request.is_none(),
+        security,
+        found: Default::default(),
     };
-    let claims = if here
+    let (claims, security_claims) = if here
         .iter()
         .any(|(name, _)| selected.iter().any(|s| s == name))
     {
         let (universe, all_tools) = universe(&here).await?;
         ctx.all_tools = all_tools;
         let claims = claim(&here, &universe);
+        // A pull request for advisories that is redone next to a regular one does
+        // not depend on what else its group takes.
+        let limited = here.iter().map(|(name, group)| {
+            let mut group = (*group).clone();
+            only_advisories(&mut group);
+            (*name, group)
+        });
+        let limited = limited.collect_vec();
+        let limited = limited.iter().map(|(name, group)| (*name, group));
+        let security_claims = claim(&limited.collect_vec(), &universe);
         let skills = crate::skills::project_skill_names(&*Config::get().await?);
         // Groups in several directories see the skills of a config above them,
         // so those go to the project's root, or else to the first directory
@@ -1453,12 +1592,13 @@ async fn run_groups(
                 .or_else(|| able.iter().find(|((_, group), _)| !group.tools.is_empty()))
                 .map(|((name, _), _)| name.to_string());
         }
-        here.iter()
-            .map(|(name, _)| name.to_string())
-            .zip(claims)
-            .collect::<BTreeMap<_, _>>()
+        let by_name = |claims: Vec<Claims>| {
+            let names = here.iter().map(|(name, _)| name.to_string());
+            names.zip(claims).collect::<BTreeMap<_, _>>()
+        };
+        (by_name(claims), by_name(security_claims))
     } else {
-        BTreeMap::new()
+        Default::default()
     };
 
     let mut reports = vec![];
@@ -1471,19 +1611,29 @@ async fn run_groups(
         let mut asked = vec![];
         let dir = dir_of(group);
         let result = if dir == cwd {
-            let claims = &claims[name.as_str()];
-            match &claims.error {
-                Some(err) => Err(err!("{err}")),
-                None => {
-                    if ctx.watch {
-                        dashboard::collect_held();
-                    }
-                    let result =
-                        run_group(&ctx, name, group, claims, &mut status, &mut asked).await;
-                    status.wait(dashboard::take_held());
-                    result
-                }
+            if ctx.watch {
+                dashboard::collect_held();
             }
+            let mut result = Ok(vec![]);
+            // The pull requests with conflicts can be of both kinds.
+            for security in ctx.kinds(name) {
+                ctx.security = security;
+                let claims = match security {
+                    true => &security_claims[name.as_str()],
+                    false => &claims[name.as_str()],
+                };
+                let one = match &claims.error {
+                    Some(err) => Err(err!("{err}")),
+                    None => run_group(&ctx, name, group, claims, &mut status, &mut asked).await,
+                };
+                result = match (result, one) {
+                    (Ok(all), Ok(one)) => Ok(all.into_iter().chain(one).collect()),
+                    (Err(err), Ok(_)) | (Ok(_), Err(err)) => Err(err),
+                    (Err(first), Err(err)) => Err(err!("{first:#}; {err:#}")),
+                };
+            }
+            status.wait(dashboard::take_held());
+            result
         } else if inherited {
             // The parent started this run in the group's directory.
             Err(err!(
@@ -1533,6 +1683,10 @@ async fn run_groups(
                 failed.push(name.clone());
             }
         }
+    }
+    if args.security {
+        let ran = config.groups.len() == selected.len() && !inherited;
+        ctx.found.borrow().report(ran && failed.is_empty());
     }
     if args.json {
         miseprintln!("{}", serde_json::to_string_pretty(&reports)?);
@@ -1827,14 +1981,20 @@ async fn run_group(
     status: &mut Status,
     checks: &mut Vec<(Request, Vec<Package>)>,
 ) -> Result<Vec<Report>> {
-    let branch = group_branch(ctx.config, name);
+    let regular = group_branch(ctx.config, name);
+    let branch = match ctx.security {
+        true => security_branch(&regular),
+        false => regular.clone(),
+    };
     let mut asked = vec![];
-    let jobs = plan_group(ctx, name, group, claims, &branch, &mut asked).await?;
+    let Planned { jobs, resolved } =
+        plan_group(ctx, name, group, claims, &branch, &mut asked).await?;
     *checks = asked;
     if ctx.args.dry_run {
         // A group whose updates are all breaking ones has no pull request of
         // its own to show; a real run still checks whether its old one landed.
-        let several = jobs.len() > 1;
+        // Nor has one without a package that has an advisory.
+        let several = jobs.len() > 1 || ctx.security;
         return Ok(jobs
             .into_iter()
             .enumerate()
@@ -1873,9 +2033,23 @@ async fn run_group(
     {
         info!("upgrade group {name} has nothing on {rebase} to redo");
     }
-    for job in jobs.into_iter().filter(|job| ctx.wants(&job.branch)) {
+    // Without an update for an advisory, there is only an old one to close, which the
+    // splits can have taken over: they go first.
+    let is_unplanned = |job: &Job| ctx.security && job.packages.is_empty();
+    let jobs = jobs.into_iter().filter(|job| ctx.wants(&job.branch));
+    for job in jobs.sorted_by_key(is_unplanned) {
         let job_branch = job.branch.clone();
-        match publish(ctx, name, group, job, false, false, vec![]).await {
+        let unplanned = is_unplanned(&job);
+        let kind = Kind {
+            unplanned,
+            retire: unplanned && failed.is_empty() && !left_alone && !published.is_empty(),
+            carries: match unplanned {
+                true => published.clone(),
+                false => vec![],
+            },
+            resolved,
+        };
+        match publish(ctx, name, group, job, kind).await {
             Ok(Outcome::Published(updates)) => published.extend(updates),
             Ok(Outcome::Done) => {}
             Ok(Outcome::TurnedDown(number)) => status.closed.push(number),
@@ -1899,7 +2073,10 @@ async fn run_group(
     let retire = failed.is_empty() && !left_alone;
     let prefix = format!("{branch}--");
     for stale in super::upgrade_pr::remote_branches(&prefix)? {
-        if live.contains(&stale) || !ctx.wants(&stale) {
+        if live.contains(&stale)
+            || !ctx.wants(&stale)
+            || is_security_branch(&regular, &stale) != ctx.security
+        {
             continue;
         }
         let job = Job {
@@ -1918,7 +2095,13 @@ async fn run_group(
         // went to another group, or that has nothing left to update stays open
         // until it lands, even next to another update of the same package.
         let retire = retire && !published.is_empty();
-        match publish(ctx, name, group, job, true, retire, published.clone()).await {
+        let kind = Kind {
+            unplanned: true,
+            retire,
+            carries: published.clone(),
+            resolved,
+        };
+        match publish(ctx, name, group, job, kind).await {
             Ok(Outcome::LeftAlone) => status.left_alone = true,
             Ok(_) => {}
             Err(err) => {
@@ -1933,6 +2116,87 @@ async fn run_group(
     Ok(vec![])
 }
 
+/// What [`plan_group`] planned.
+struct Planned {
+    jobs: Vec<Job>,
+    /// For advisories, whether nothing the group takes has one any more.
+    resolved: bool,
+}
+
+/// `plan` without the updates that one of the group's open regular pull requests
+/// has already, unless one for advisories has them too: those stay as they are.
+async fn without_carried(
+    ctx: &Context<'_>,
+    name: &str,
+    req: &Request,
+    plan: deps_upgrade::group::ProviderPlan,
+) -> Result<deps_upgrade::group::ProviderPlan> {
+    let Some(found) = plan
+        .security
+        .as_ref()
+        .filter(|found| !found.taken.is_empty())
+    else {
+        return Ok(plan);
+    };
+    if ctx.args.dry_run {
+        return Ok(plan);
+    }
+    let group = group_branch(ctx.config, name);
+    let wanted = |branch: &str| is_branch_of(ctx.config, name, branch);
+    let (base, authors) = (ctx.args.base.as_deref(), &ctx.config.fixup_authors);
+    let pulls = match super::upgrade_pr::OpenPulls::read(base, authors, wanted).await {
+        Ok(pulls) => pulls,
+        // Better the same update twice than a fix nobody sees.
+        Err(err) => {
+            warn!("could not read the open pull requests of upgrade group {name}: {err:#}");
+            return Ok(plan);
+        }
+    };
+    let mut rest = vec![];
+    for package in &found.taken {
+        // The first regular pull request with the fix, unless one for advisories
+        // has it.
+        let mut carrier = None;
+        for pull in pulls.iter() {
+            let is_security = is_security_branch(&group, pull.branch());
+            if !is_security && carrier.is_some() {
+                continue;
+            }
+            // One for advisories is redone from the base. A regular one stays as it is,
+            // so what counts is what merging it leaves.
+            let read = |path: &Path| match is_security {
+                true => pull.file(path),
+                false => pull.merged(path),
+            };
+            match found.is_fixed_in(package, read).await {
+                Ok(true) if is_security => {
+                    carrier = None;
+                    break;
+                }
+                Ok(true) => carrier = Some(pull),
+                Ok(false) => {}
+                Err(err) => warn!(
+                    "could not tell whether {} fixes the advisory for {package}: {err:#}",
+                    pull.label()
+                ),
+            }
+        }
+        match carrier {
+            Some(pull) => info!(
+                "{} already moves {package} to a version without the advisory",
+                pull.label()
+            ),
+            None => rest.push(package.clone()),
+        }
+    }
+    if rest.len() == found.taken.len() {
+        return Ok(plan);
+    }
+    let mut req = req.clone();
+    req.selection = Selection::Only(rest);
+    deps_upgrade::group::plan(&req).await
+}
+
 /// The pull requests `group` opens: its own, and one for each breaking
 /// update it separates. For the dashboard, `checks` gets what to ask
 /// [`waiting`] afterwards.
@@ -1943,7 +2207,7 @@ async fn plan_group(
     claims: &Claims,
     branch: &str,
     checks: &mut Vec<(Request, Vec<Package>)>,
-) -> Result<Vec<Job>> {
+) -> Result<Planned> {
     // A group that separates breaking updates keeps them apart when it
     // applies, too: its own pull request takes no breaking change, and a
     // split only a breaking one.
@@ -1975,22 +2239,39 @@ async fn plan_group(
         dry_run: ctx.args.dry_run,
         breaking: separate.then_some(breaking),
         held: vec![],
+        security: ctx.security,
     };
     let mut main = Job {
         branch: branch.to_string(),
         title: None,
         breaking: false,
-        tools: claims.tools.clone(),
+        tools: match ctx.security {
+            true => vec![],
+            false => claims.tools.clone(),
+        },
         requirement_only: claims.requirement_only.clone(),
-        skills: ctx.skills_group.as_deref() == Some(name),
+        skills: !ctx.security && ctx.skills_group.as_deref() == Some(name),
         packages: vec![],
         upgrades: Default::default(),
     };
     let mut splits: IndexMap<String, Job> = IndexMap::new();
+    // Without a provider that looked, nothing is known.
+    let mut is_checked = false;
+    let mut has_rest = false;
     for (provider, selection) in &claims.providers {
-        let plan = deps_upgrade::group::plan(&request(provider, selection.clone(), false))
+        let mut req = request(provider, selection.clone(), false);
+        let mut plan = deps_upgrade::group::plan(&req)
             .await
             .wrap_err_with(|| format!("planning {provider}"))?;
+        if let Some(found) = &plan.security {
+            ctx.found.borrow_mut().add(provider, found);
+            is_checked = true;
+            has_rest |= !found.ours.is_empty() || found.is_partial;
+            plan = without_carried(ctx, name, &req, plan).await?;
+            // Planned again below without the breaking ones.
+            let taken = plan.packages.iter().map(|package| package.name.clone());
+            req.selection = Selection::Only(taken.unique().collect());
+        }
         if ctx.watch {
             let mut req = request(provider, selection.clone(), false);
             req.breaking = None;
@@ -2051,6 +2332,14 @@ async fn plan_group(
             }
         }
     }
+    let resolved = is_checked && !has_rest;
+    if ctx.security && single_package(&main.packages).is_none() {
+        main.title = Some(format!("Fix advisories in {name} dependencies"));
+        return Ok(Planned {
+            jobs: with_splits(main, splits, name),
+            resolved,
+        });
+    }
     main.title = match (main.tools.is_empty(), single_package(&main.packages)) {
         // The publisher names the tools it upgraded.
         (false, _) if main.packages.is_empty() => None,
@@ -2059,6 +2348,15 @@ async fn plan_group(
         (true, None) => Some(format!("Update {name} dependencies")),
         (false, _) => Some(format!("Upgrade {name} tools and dependencies")),
     };
+    Ok(Planned {
+        jobs: with_splits(main, splits, name),
+        resolved,
+    })
+}
+
+/// A group's own pull request, and the ones of its breaking updates, which get
+/// their titles.
+fn with_splits(main: Job, mut splits: IndexMap<String, Job>, name: &str) -> Vec<Job> {
     for job in splits.values_mut() {
         // Next to the others, a package can have a breaking update that it does
         // not have on its own.
@@ -2068,7 +2366,7 @@ async fn plan_group(
             None => Some(format!("Update {} breaking dependencies", name)),
         };
     }
-    Ok(std::iter::once(main).chain(splits.into_values()).collect())
+    std::iter::once(main).chain(splits.into_values()).collect()
 }
 
 /// What `req` would update to without its release age, next to `planned`, which
@@ -2188,18 +2486,29 @@ impl Subject {
     }
 }
 
-/// Opens or updates `job`'s pull request, or closes it once it is stale, or
-/// with `retire`, once the group no longer plans it (`unplanned`).
+/// What a pull request is to the group's plan.
+#[derive(Default)]
+struct Kind {
+    /// The group no longer plans it.
+    unplanned: bool,
+    /// Close it once another one of the group has its update.
+    retire: bool,
+    /// The updates that the group's others published.
+    carries: Vec<String>,
+    /// Close it, as nothing in the group has an advisory any more.
+    resolved: bool,
+}
+
+/// Opens or updates `job`'s pull request, or closes it once it is stale, or as
+/// `kind` says.
 async fn publish(
     ctx: &Context<'_>,
     name: &str,
     group: &UpgradePrGroup,
     job: Job,
-    unplanned: bool,
-    retire: bool,
-    carries: Vec<String>,
+    kind: Kind,
 ) -> Result<Outcome> {
-    let result = publish_job(ctx, name, group, job, unplanned, retire, carries).await;
+    let result = publish_job(ctx, name, group, job, kind).await;
     let reset = forget_upgrade().await;
     result.and_then(|outcome| reset.map(|()| outcome))
 }
@@ -2253,9 +2562,7 @@ async fn publish_job(
     name: &str,
     group: &UpgradePrGroup,
     job: Job,
-    unplanned: bool,
-    retire: bool,
-    carries: Vec<String>,
+    kind: Kind,
 ) -> Result<Outcome> {
     let tools = !job.tools.is_empty() || job.skills;
     let updates = update_ids(&job.packages);
@@ -2265,7 +2572,8 @@ async fn publish_job(
         .map(|rebase| rebase.asked());
     let rebases = rebase.is_some();
     // A breaking update split off has a branch of its own.
-    let automerge = if job.branch == group_branch(ctx.config, name) {
+    let own = group_branch(ctx.config, name);
+    let automerge = if job.branch == own || job.branch == security_branch(&own) {
         ctx.config.automerge(group)
     } else {
         ctx.config.automerge_breaking(group)
@@ -2289,9 +2597,11 @@ async fn publish_job(
         defer_lazy: true,
         tools,
         upgrades: job.upgrades,
-        unplanned,
-        retire,
-        carries,
+        unplanned: kind.unplanned,
+        retire: kind.retire,
+        carries: kind.carries,
+        resolved: kind.resolved,
+        label: ctx.security.then_some(SECURITY),
         updates,
         group: Some(name.to_string()),
         rebase,
@@ -2479,6 +2789,9 @@ fn run_child(
             if args.conflicts {
                 cmd.arg("--pr-conflicts");
             }
+            if args.security {
+                cmd.arg("--pr-security");
+            }
         }
     }
     if args.dry_run {
@@ -2595,6 +2908,7 @@ mod tests {
                 dry_run: true,
                 breaking: None,
                 held: vec![],
+                security: false,
             };
             // There is no such project here, so looking would fail.
             let waiting = waiting(req, &[]).await;
@@ -3306,6 +3620,27 @@ mod tests {
             branches[1]
         );
         assert_eq!(branches[2], "mise/upgrade-deps--npm/scope-bar");
+    }
+
+    #[test]
+    fn updates_for_advisories_have_branches_of_their_own() {
+        let group = "mise/upgrade-deps";
+        let own = security_branch(group);
+        assert_eq!(own, "mise/upgrade-deps--security");
+        assert!(is_security_branch(group, &own));
+        let split = split_branch(&own, "npm", "vite");
+        assert_eq!(split, "mise/upgrade-deps--security--npm/vite");
+        assert!(is_security_branch(group, &split));
+
+        assert!(!is_security_branch(group, group));
+        assert!(!is_security_branch(
+            group,
+            &split_branch(group, "npm", "vite")
+        ));
+        // Git takes no branch below the one for advisories.
+        let custom = split_branch(group, SECURITY, "vite");
+        assert!(!is_security_branch(group, &custom), "{custom}");
+        assert!(!custom.starts_with(&format!("{own}/")), "{custom}");
     }
 
     #[test]

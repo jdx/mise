@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 use globset::{Glob, GlobMatcher, GlobSet, GlobSetBuilder};
 use indexmap::IndexMap;
 use jdx_err::{Result, WrapErr, bail, err};
-use semver::{Version, VersionReq};
+use semver::{Prerelease, Version, VersionReq};
 
 use super::{
     DepsCommand, ProjectLock, bump, group, install_instead_of_update, poetry, probe, python, uv,
 };
+use crate::audit::Release;
 use crate::cli::upgrade_pr::lock_changes::all_packages;
 
 /// The packages an update leaves as they are, and the releases it may take of
@@ -24,6 +25,9 @@ use crate::cli::upgrade_pr::lock_changes::all_packages;
 pub(in crate::cli) struct Limits {
     excluded: Option<GlobSet>,
     allowed: Vec<(GlobMatcher, Range)>,
+    /// The releases of a package that an update for advisories must not take, as
+    /// they have one themselves.
+    refused: BTreeSet<(String, String)>,
 }
 
 /// A version range, as written and as its ecosystem reads it.
@@ -54,6 +58,37 @@ impl Range {
             Parsed::Cargo(range) => range.matches(&version),
             Parsed::Npm(range) => npm_satisfies(range, &version),
         }
+    }
+
+    /// Versions that tell which part of the order the range takes: each one it is
+    /// written with, and the ones it can start with after that.
+    fn starts(&self) -> Vec<Version> {
+        let words = self.text.split(|c: char| !(c.is_ascii_digit() || c == '.'));
+        let numbers = words.filter_map(|word| {
+            let mut parts = word.trim_matches('.').split('.').map(str::parse::<u64>);
+            let major = parts.next()?.ok()?;
+            let mut next = || parts.next().and_then(|part| part.ok()).unwrap_or(0);
+            Some((major, next(), next()))
+        });
+        let starts = numbers.flat_map(|(major, minor, patch)| {
+            [
+                Version::new(major, minor, patch),
+                Version::new(major, minor, patch.saturating_add(1)),
+                Version::new(major, minor.saturating_add(1), 0),
+                Version::new(major.saturating_add(1), 0, 0),
+            ]
+        });
+        // A prerelease, and the first one after it.
+        let written = self.text.split([' ', ',', '|']);
+        let written = written.filter_map(|word| {
+            Version::parse(word.trim_start_matches(['<', '>', '=', '~', '^', 'v'])).ok()
+        });
+        let prereleases = written.filter(|v| !v.pre.is_empty()).flat_map(|version| {
+            let mut next = version.clone();
+            next.pre = Prerelease::new(&format!("{}.0", version.pre)).unwrap_or_default();
+            [version, next]
+        });
+        starts.chain(prereleases).collect()
     }
 
     /// Read from the text: npm's parser adds prereleases of its own to the
@@ -118,24 +153,67 @@ impl Limits {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.excluded.is_none() && self.allowed.is_empty()
+        self.excluded.is_none() && self.allowed.is_empty() && self.refused.is_empty()
     }
 
     pub(in crate::cli) fn excludes(&self, name: &str) -> bool {
         self.excluded.as_ref().is_some_and(|set| set.is_match(name))
     }
 
-    /// Whether a range is set for `name`.
-    fn caps(&self, name: &str) -> bool {
-        self.allowed.iter().any(|(glob, _)| glob.is_match(name))
+    /// Has an update not take `releases`, by package, as they have an advisory.
+    pub(super) fn refuse(&mut self, releases: impl IntoIterator<Item = (String, String)>) {
+        self.refused.extend(releases);
     }
 
-    /// Whether the ranges set for `name` take `version`.
+    fn refuses(&self, name: &str, version: &str) -> bool {
+        let mut refused = self.refused.iter();
+        refused.any(|(n, v)| n == name && v == version)
+    }
+
+    /// Whether a range is set for `name`, or a release of it is refused.
+    fn caps(&self, name: &str) -> bool {
+        self.allowed.iter().any(|(glob, _)| glob.is_match(name))
+            || self.refused.iter().any(|(n, _)| n == name)
+    }
+
+    /// Whether the ranges set for `name` take `version`, and it is not refused.
     pub(super) fn allows(&self, name: &str, version: &str) -> bool {
+        self.in_ranges(name, version) && !self.refuses(name, version)
+    }
+
+    fn in_ranges(&self, name: &str, version: &str) -> bool {
         self.allowed
             .iter()
             .filter(|(glob, _)| glob.is_match(name))
             .all(|(_, range)| range.takes(version))
+    }
+
+    /// Why an update that takes a release that is not allowed does not go through.
+    pub(super) fn disallowed(&self, name: &str, version: &str) -> String {
+        if self.in_ranges(name, version) {
+            return format!(
+                "{name} {version} has an advisory of its own, but another package's update needs it"
+            );
+        }
+        format!(
+            "{version} is not an allowed version of {name}, but another package's update needs it; exclude that package, or allow the version"
+        )
+    }
+
+    /// Whether the ranges set for `name` take `fix` or a release after it, which
+    /// has the fix too.
+    pub(super) fn allows_from(&self, name: &str, fix: &Release) -> bool {
+        if self.allows(name, &fix.to_string()) {
+            return true;
+        }
+        let ranges = self.allowed.iter().filter(|(glob, _)| glob.is_match(name));
+        let mut starts = ranges.flat_map(|(_, range)| range.starts());
+        // Cargo and npm, which have ranges, order versions alike.
+        starts.any(|start| {
+            let start = start.to_string();
+            Release::parse("crates.io", &start).is_some_and(|start| start > *fix)
+                && self.allows(name, &start)
+        })
     }
 
     /// Fails when the lockfile at `path` went from `before` to `after` with a
@@ -167,8 +245,13 @@ impl Limits {
             if self.excludes(name) && had.contains(name) {
                 bail!("{}", excluded_moved(name, version));
             }
-            if !self.allows(name, version) {
-                bail!("{}", disallowed(name, version));
+            if !self.in_ranges(name, version) {
+                bail!("{}", self.disallowed(name, version));
+            }
+            // aube cannot be told which release of a package that another one
+            // requires to take. The other fixes need not wait for that.
+            if self.refuses(name, version) {
+                warn!("the update moves {name} to {version}, which has an advisory of its own");
             }
         }
         Ok(())
@@ -179,13 +262,6 @@ impl Limits {
 pub(super) fn excluded_moved(name: &str, version: &str) -> String {
     format!(
         "{name} is excluded, but another package's update moves it to {version}; exclude that package too, or stop excluding {name}"
-    )
-}
-
-/// Why an update that takes a release that is not allowed does not go through.
-pub(super) fn disallowed(name: &str, version: &str) -> String {
-    format!(
-        "{version} is not an allowed version of {name}, but another package's update needs it; exclude that package, or allow the version"
     )
 }
 
@@ -242,6 +318,17 @@ fn keep_locked(cmd: &mut DepsCommand) {
         .description
         .replace("--no-frozen-lockfile", flag)
         .replace("--prefer-frozen-lockfile", flag);
+}
+
+/// The release to pin a requirement to: the `newest` allowed one, or what is locked
+/// for it. That never goes back, allowed or not, unless it is one of `refused` and
+/// there is something else to take.
+fn pin(
+    newest: Option<Version>,
+    current: Option<Version>,
+    refused: Vec<Version>,
+) -> Option<Version> {
+    newest.max(current).or(refused.into_iter().max())
 }
 
 impl ProjectLock {
@@ -474,7 +561,8 @@ impl ProjectLock {
         remove: &BTreeSet<String>,
     ) -> Result<BTreeMap<PathBuf, (String, String)>> {
         let mut pinned = BTreeMap::new();
-        if self.limits.allowed.is_empty() && !hold_excluded {
+        let is_unlimited = self.limits.allowed.is_empty() && self.limits.refused.is_empty();
+        if is_unlimited && !hold_excluded {
             return Ok(pinned);
         }
         let locked = all_packages(&self.lockfile, lockfile).unwrap_or_default();
@@ -491,19 +579,22 @@ impl ProjectLock {
                 let Ok(range) = nodejs_semver::Range::parse(&dep.current) else {
                     continue;
                 };
-                let current = locked
+                // Another package can have locked a refused one, which is no reason
+                // to take it here.
+                let (refused, kept): (Vec<_>, Vec<_>) = locked
                     .iter()
                     .filter(|(locked, _)| locked == name)
                     .filter_map(|(_, version)| Version::parse(version).ok())
                     .filter(|version| npm_satisfies(&range, version))
-                    .max();
+                    .partition(|version| self.limits.refuses(name, &version.to_string()));
+                let current = kept.into_iter().max();
                 if excluded {
                     if let Some(current) = current {
                         edits.push((dep.span.clone(), format!("\"{current}\"")));
                     }
                     continue;
                 }
-                if !refresh && current.is_some() {
+                if !refresh && current.is_some() && refused.is_empty() {
                     continue;
                 }
                 if !releases.contains_key(name) {
@@ -516,12 +607,11 @@ impl ProjectLock {
                 }
                 let allowed = |v: &Version| self.limits.allows(name, &v.to_string());
                 let in_range = || releases[name].iter().filter(|v| npm_satisfies(&range, v));
-                if in_range().max().is_none_or(allowed) {
+                if refused.is_empty() && in_range().max().is_none_or(allowed) {
                     continue;
                 }
-                // What is locked never goes back, allowed or not.
                 let newest = in_range().filter(|v| allowed(v)).max().cloned();
-                let Some(target) = newest.max(current) else {
+                let Some(target) = pin(newest, current, refused) else {
                     bail!(
                         "{} requires {name} {}, and no allowed version of it is in that range",
                         path.display(),
@@ -555,6 +645,47 @@ mod tests {
             .map(|(name, range)| (name.to_string(), range.to_string()))
             .collect();
         Limits::new(provider, &exclude, &allowed)
+    }
+
+    #[test]
+    fn a_range_can_leave_out_a_fix_but_not_what_follows_it() {
+        let takes = |provider: &str, range: &str| {
+            let allowed = IndexMap::from([("a".to_string(), range.to_string())]);
+            let limits = Limits::new(provider, &[], &allowed).unwrap();
+            limits.allows_from("a", &Release::parse("npm", "1.0.1").unwrap())
+        };
+        for range in [
+            ">=1.0.0", ">=1.0.2", ">1.0.1", ">1.0", ">1", "^2", "1.1.*", "3",
+        ] {
+            assert!(takes("cargo", range), "{range}");
+            assert!(takes("npm", range), "{range}");
+        }
+        assert!(takes("npm", "<1 || >=2.3"));
+        for range in ["<1", "<=1.0.0", "=1.0.0", "0.9", "<1.0.1"] {
+            assert!(!takes("cargo", range), "{range}");
+            assert!(!takes("npm", range), "{range}");
+        }
+        // A range can name the prereleases it takes.
+        for (range, expected) in [
+            ("=1.0.2-beta.3", true),
+            (">1.0.2-beta.2, <1.0.2-beta.3", true),
+            ("=1.0.2-beta.1", false),
+            ("<1.0.2-beta.2", false),
+        ] {
+            for provider in ["cargo", "npm"] {
+                let range = match provider {
+                    "npm" => range.replace(',', ""),
+                    _ => range.to_string(),
+                };
+                let limits = limits(provider, &[], &[("a", &range)]).unwrap();
+                let fix = Release::parse("npm", "1.0.2-beta.2").unwrap();
+                assert_eq!(
+                    limits.allows_from("a", &fix),
+                    expected,
+                    "{provider} {range}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -629,6 +760,37 @@ mod tests {
             assert!(limits(provider, &["a"], &[]).is_ok());
             assert!(limits(provider, &[], &[("a", "<2")]).is_err(), "{provider}");
         }
+    }
+
+    #[test]
+    fn a_release_with_an_advisory_is_refused() {
+        let mut limits = limits("npm", &[], &[("a", "<3")]).unwrap();
+        assert!(limits.allows("a", "2.3.0"));
+        limits.refuse([("a".into(), "2.3.0".into()), ("b".into(), "1.0.0".into())]);
+        assert!(!limits.allows("a", "2.3.0"));
+        assert!(limits.allows("a", "2.0.1") && !limits.allows("a", "3.0.0"));
+        assert!(limits.caps("b") && !limits.caps("c"));
+        assert!(limits.disallowed("a", "2.3.0").contains("an advisory"));
+        assert!(limits.disallowed("a", "3.0.0").contains("not an allowed"));
+        let refused = Limits {
+            refused: limits.refused,
+            ..Default::default()
+        };
+        assert!(!refused.is_empty());
+    }
+
+    #[test]
+    fn a_refused_release_is_not_pinned_because_it_is_locked() {
+        let version = |text: &str| Version::parse(text).unwrap();
+        let some = |text: &str| Some(version(text));
+        assert_eq!(pin(some("2.1.0"), some("2.3.0"), vec![]), some("2.3.0"));
+        // Another package has it.
+        let refused = || vec![version("2.3.0")];
+        assert_eq!(pin(some("2.1.0"), None, refused()), some("2.1.0"));
+        assert_eq!(pin(some("2.1.0"), some("2.0.1"), refused()), some("2.1.0"));
+        // Nothing else is in the range.
+        assert_eq!(pin(None, None, refused()), some("2.3.0"));
+        assert_eq!(pin(None, None, vec![]), None);
     }
 
     #[test]

@@ -93,6 +93,7 @@ fn build_blocking(package: &Package, go_env: &BTreeMap<String, String>) -> Resul
             let local = Local {
                 snapshot: flake,
                 project: &project.root,
+                flake_dir: project.flake_bytes(),
                 data: &dirs::DATA,
                 go: Some(&go),
                 trees: None,
