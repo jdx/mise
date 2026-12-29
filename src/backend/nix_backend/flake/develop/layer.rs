@@ -70,6 +70,9 @@ pub struct Prepare {
     pub selection: crate::flake::Selection,
     /// Leave a record of the shell for `mise activate` and later commands.
     pub record: bool,
+    /// List the variables that are left out even if the last command that prepared this
+    /// same shell did.
+    pub repeat: bool,
 }
 
 /// A layer from the record of an earlier [prepare_layer].
@@ -110,6 +113,10 @@ pub fn last_layer(
     let exact = unchanged && !record.needs_evaluation();
     let (attribute, dir) = (record.attribute.clone(), record.dir.clone());
     let env = record.env(shell.position(selection));
+    // What is left out of it was said when it was prepared.
+    if let Some(left_out) = prepared::left_out(&attribute, &env.variables) {
+        debug!("{left_out}");
+    }
     Ok(Ok(LastLayer {
         layer: FlakeLayer {
             env: Arc::new(env),
@@ -144,6 +151,7 @@ pub async fn prepare_layer(
         hook,
         selection: selected,
         record,
+        repeat,
     } = prepare;
     let started = std::time::SystemTime::now();
     let build_local = request.downloads;
@@ -217,12 +225,22 @@ pub async fn prepare_layer(
             if hook && !runs_hook {
                 debug!("flake shell {} has no shellHook", closure.attribute);
             }
+            let shell = prepared::Shell::new(project.location(), project.explicit_path, name);
+            let path = shell.record(root.path());
             if !runs_hook
                 && let Some(left_out) =
                     prepared::left_out(&closure.attribute, &env.variables).map(Notice::from)
                 && !crate::flake::already_shown(&left_out)
             {
-                warn!("{}", left_out.text);
+                // A shell that is evaluated for every command gets here each time.
+                let is_known = record
+                    && !repeat
+                    && prepared::Prepared::load_for(&path, &shell)
+                        .is_some_and(|last| last.drv == closure.drv_path);
+                match is_known {
+                    true => debug!("{}", left_out.text),
+                    false => warn!("{}", left_out.text),
+                }
             }
             debug!(
                 "flake shell {} uses inputs in {}",
@@ -232,7 +250,6 @@ pub async fn prepare_layer(
             let dir = project.root.join(&project.flake_dir);
             let warnings = separate::warnings(project, snapshot);
             if record {
-                let shell = prepared::Shell::new(project.location(), project.explicit_path, name);
                 let source = snapshot.source()?;
                 let source = prepared::Source {
                     project,
@@ -250,7 +267,7 @@ pub async fn prepare_layer(
                     &env.variables,
                     warnings.clone(),
                 )
-                .save(&shell.record(root.path()), &shell)
+                .save(&path, &shell)
                 .wrap_err("recording the flake development shell")?;
             }
             let position = prepared::position(&dir, &selected);

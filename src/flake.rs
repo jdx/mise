@@ -341,12 +341,14 @@ pub async fn prepare_and_record(
     config: &Arc<Config>,
     selection: &Selection,
     prompt_trust: bool,
+    repeat: bool,
 ) -> Result<FlakeLayer> {
     use crate::backend::nix_flake;
     let prepare = nix_flake::Prepare {
         hook: false,
         selection: selection.clone(),
         record: true,
+        repeat,
     };
     nix_flake::prepare_layer(config.clone(), request(selection, prompt_trust), prepare).await
 }
@@ -371,7 +373,7 @@ pub async fn selected_layer(
         let (layer, notices) = match last {
             Ok(last) if last.exact || !may_prepare => (Some(last.layer), last.notices),
             _ if may_prepare => {
-                return prepare_and_record(config, selection, false)
+                return prepare_and_record(config, selection, false, false)
                     .await
                     .map(Some)
                     .wrap_err_with(|| unusable(selection));
