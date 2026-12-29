@@ -36,6 +36,11 @@ use jdx_err::Result;
 /// never removed. Set MISE_NIX_AUTO_GC=0 to disable this. A custom
 /// MISE_NIX_ROOT is never cleaned.
 ///
+/// It also removes the sources and tools it kept of local builds that
+/// nothing used for seven days, once a build of the same package from other
+/// sources was used later or the project's folder is gone. An --out-link to
+/// its output keeps them.
+///
 /// An older mise sharing the root does not record what it links or reuses.
 /// Before cleanup runs again, repeat those builds with --out-link using this
 /// version, or set MISE_NIX_AUTO_GC=0.

@@ -478,6 +478,100 @@ async fn action_fixes(files: &[(PathBuf, String, String)]) -> BTreeSet<(String, 
     }
 }
 
+/// An action in use at a version with an advisory.
+#[derive(Debug)]
+pub(in super::super) struct Vulnerable {
+    pub name: String,
+    pub version: String,
+    /// The release that fixes it, if one does.
+    pub fix: Option<String>,
+}
+
+/// The actions in the workflows at `root` whose version has an advisory, and whether
+/// that is known of every one.
+pub(in super::super) async fn vulnerable(root: &Path) -> Result<(Vec<Vulnerable>, bool)> {
+    let mut used = BTreeSet::new();
+    let mut is_complete = true;
+    for path in files(root, true) {
+        let path = path?;
+        if !is_config(&path) && (workflow(&path) || is_action(&path)) {
+            let text = std::fs::read_to_string(root.join(&path))?;
+            match references_in(&text) {
+                Ok(references) => used.extend(references),
+                Err(err) => {
+                    warn!(
+                        "could not read {}, so advisories for the actions it uses are not looked up: {err:#}",
+                        path.display()
+                    );
+                    is_complete = false;
+                }
+            }
+        }
+    }
+    if used.is_empty() {
+        return Ok((vec![], is_complete));
+    }
+    let known = advisories::ActionAdvisories::read().await;
+    let known = known.wrap_err("looking up advisories for GitHub Actions")?;
+    let Some(known) = known else {
+        bail!("mise is offline, so it cannot look up advisories");
+    };
+    let fixes = known.fixes(&used);
+    let fix = |name: &str, version: &str| {
+        let repo = advisories::action_repo(name);
+        let mut fixes = fixes.iter().filter(|(r, v, _)| r == repo && v == version);
+        fixes.next().map(|(.., fix)| fix.clone())
+    };
+    is_complete &= !used
+        .iter()
+        .any(|(name, version)| known.is_unknown(name, version));
+    let used = used.into_iter();
+    let vulnerable = used.filter(|(name, version)| known.is_affected(name, version));
+    let vulnerable = vulnerable.map(|(name, version)| Vulnerable {
+        fix: fix(&name, &version),
+        name,
+        version,
+    });
+    Ok((vulnerable.collect(), is_complete))
+}
+
+/// The versions of `name`, whose case GitHub ignores, that `text`, a workflow, uses.
+/// None when it cannot be read.
+pub(in super::super) fn versions_in(name: &str, text: &str) -> Option<BTreeSet<String>> {
+    let references = references_in(text).ok()?.into_iter();
+    let versions = references.filter(|(used, _)| used.eq_ignore_ascii_case(name));
+    Some(versions.map(|(_, version)| version).collect())
+}
+
+/// Whether `text`, a workflow, uses `name` only at versions that fix what is in
+/// `vulnerable`, or that have no advisory, as `is_affected` tells. Not when it does
+/// not use it: another workflow may have it now.
+pub(in super::super) fn is_fixed_in(
+    name: &str,
+    vulnerable: &[Vulnerable],
+    is_affected: impl Fn(&str) -> bool,
+    text: &str,
+) -> bool {
+    let release = |version: &str| Release::parse(advisories::ACTIONS, version);
+    let known = || {
+        vulnerable
+            .iter()
+            .filter(|v| v.name.eq_ignore_ascii_case(name))
+    };
+    let is_fix = |version: &str| {
+        let mut fixes = known().filter_map(|v| release(v.fix.as_ref()?));
+        release(version).is_some_and(|version| fixes.any(|fix| fix == version))
+    };
+    let is_bad = |version: &str| {
+        // Nothing says what a commit without a version has.
+        release(version).is_none()
+            || known().any(|v| v.version == version)
+            || (is_affected(version) && !is_fix(version))
+    };
+    versions_in(name, text)
+        .is_some_and(|versions| !versions.is_empty() && !versions.iter().any(|v| is_bad(v)))
+}
+
 async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let lock = root.join(LOCK);
     if lock.is_symlink() || (lock.try_exists()? && dunce::canonicalize(&lock)? != lock) {
@@ -604,7 +698,10 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             regex::escape(name)
         ));
     }
-    run(tool, update)?;
+    // An update for advisories takes only what the runs below find.
+    if !opts.security {
+        run(tool, update)?;
+    }
     let takes = |change: &Change| {
         (opts.package.is_empty() || opts.package.contains(&change.name))
             && !opts.exclude_package.contains(&change.name)
@@ -622,7 +719,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     }
     // A release that fixes an advisory does not wait, so each gets a run of its
     // own that takes that release at any age, and no other.
-    if deadline.is_some() {
+    if deadline.is_some() || opts.security {
         let config = policy
             .map(|(path, _)| root.join(path))
             .or_else(global_config);
@@ -923,5 +1020,43 @@ mod tests {
         assert_eq!(allowed("broken.yaml"), None);
         write("loop.yaml", "extends: [loop.yaml]\n");
         assert_eq!(allowed("loop.yaml"), None);
+    }
+
+    #[test]
+    fn a_workflow_is_fixed_without_the_versions_that_have_an_advisory() {
+        let vulnerable = [Vulnerable {
+            name: "a/b".into(),
+            version: "v1.0.0".into(),
+            fix: Some("v1.0.1".into()),
+        }];
+        // An advisory came for v1.0.2 since, and v1.0.1 keeps an old one.
+        let is_affected = |version: &str| matches!(version, "v1.0.0" | "v1.0.1" | "v1.0.2");
+        let is_fixed = |steps: &str| {
+            let text = format!("jobs:\n  test:\n    steps:\n{steps}");
+            is_fixed_in("a/b", &vulnerable, is_affected, &text)
+        };
+        assert!(!is_fixed("      - uses: a/b@v1.0.2\n"));
+        assert!(is_fixed("      - uses: a/b@v1.0.3\n"));
+        assert!(!is_fixed(
+            "      - uses: a/b@v1.0.1\n      - uses: a/b@v1.0.0\n"
+        ));
+        assert!(is_fixed(
+            "      - uses: a/b@v1.0.1\n      - uses: a/c@v1.0.0\n"
+        ));
+        // It may have moved to another workflow.
+        assert!(!is_fixed("      - uses: a/c@v1.0.0\n"));
+        // GitHub ignores the case of a name.
+        assert!(!is_fixed("      - uses: A/B@v1.0.0\n"));
+        assert!(is_fixed("      - uses: A/B@v1.0.1\n"));
+        // A commit is known by the version in its comment.
+        let pinned = |version| format!("      - uses: a/b@{} # {version}\n", "a".repeat(40));
+        assert!(!is_fixed(&pinned("v1.0.0")));
+        assert!(is_fixed(&pinned("v1.0.1")));
+        // But not without one, and a use in braces counts like any other.
+        assert!(!is_fixed(&pinned("")));
+        let fixed = "      - uses: a/b@v1.0.1\n";
+        assert!(!is_fixed(&format!("{fixed}      - {{uses: a/b@v1.0.0}}\n")));
+        assert!(is_fixed(&format!("{fixed}      - {{uses: a/b@v1.0.3}}\n")));
+        assert!(!is_fixed("      - uses: [\n"));
     }
 }
