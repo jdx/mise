@@ -115,16 +115,42 @@ pub(super) fn body(response: reqwest::Response) -> impl Read + Send {
     )))
 }
 
+/// `stream`, or an error after a part of it once [check_wanted] fails.
 fn until_unwanted<T>(
     stream: impl Stream<Item = io::Result<T>> + Send + 'static,
 ) -> std::pin::Pin<Box<dyn Stream<Item = io::Result<T>> + Send>>
 where
     T: Send + 'static,
 {
-    // An error rather than an end, so that nothing takes the part for the whole.
-    let interrupted = stream::once(async { check_wanted() })
-        .filter_map(|wanted| std::future::ready(wanted.err().map(Err)));
-    Box::pin(stream.take_until(Box::pin(unwanted())).chain(interrupted))
+    cut_off(stream, unwanted())
+}
+
+/// `stream` until `stop`, which then always ends it with an error rather than an end, so that
+/// nothing takes the part for the whole.
+fn cut_off<T>(
+    stream: impl Stream<Item = io::Result<T>> + Send + 'static,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> std::pin::Pin<Box<dyn Stream<Item = io::Result<T>> + Send>>
+where
+    T: Send + 'static,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Not [check_wanted] again: the last build can have ended since, and it would say yes.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop = {
+        let stopped = stopped.clone();
+        async move {
+            stop.await;
+            stopped.store(true, Ordering::SeqCst);
+        }
+    };
+    let interrupted = stream::once(async move { stopped.load(Ordering::SeqCst) })
+        .filter_map(|stopped| std::future::ready(stopped.then(|| Err(interrupted()))));
+    Box::pin(stream.take_until(Box::pin(stop)).chain(interrupted))
+}
+
+fn interrupted() -> io::Error {
+    io::Error::other("interrupted")
 }
 
 /// Wait for a part of a download, but not once [check_wanted] fails.
@@ -132,7 +158,7 @@ pub(super) fn wait<T>(download: impl Future<Output = T>) -> io::Result<T> {
     Handle::current().block_on(async {
         tokio::select! {
             done = download => Ok(done),
-            () = unwanted() => Err(io::Error::other("interrupted")),
+            () = unwanted() => Err(interrupted()),
         }
     })
 }
@@ -248,7 +274,7 @@ impl<R: Read> Read for Limited<R> {
 pub(super) fn check_wanted() -> io::Result<()> {
     use mise_util::wind_down;
     if wind_down::active() && wind_down::requested() {
-        return Err(io::Error::other("interrupted"));
+        return Err(interrupted());
     }
     Ok(())
 }
@@ -698,7 +724,22 @@ pub(super) mod tests {
             assert_eq!(body.read(&mut read).unwrap_err().to_string(), "interrupted");
             assert_eq!(head.join().unwrap().unwrap_err().to_string(), "interrupted");
         });
-        drop(guard);
+        // The last build ends right after the download was stopped.
+        let stop = async move {
+            unwanted().await;
+            drop(guard);
+        };
+        let mut body = SyncIoBridge::new(StreamReader::new(cut_off(part(), stop)));
+        let err = body.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(err.to_string(), "interrupted");
+        assert!(check_wanted().is_ok());
+        // Without a stop, the whole body ends as usual.
+        let whole = stream::iter([Ok(&b"whole"[..])]);
+        let mut read = String::new();
+        SyncIoBridge::new(StreamReader::new(until_unwanted(whole)))
+            .read_to_string(&mut read)
+            .unwrap();
+        assert_eq!(read, "whole");
     }
 
     #[test]
