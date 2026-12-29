@@ -195,6 +195,39 @@ for hidden in --quiet --log-level=error; do
   eval "$(mise hook-env $hidden -s "$MISE_TEST_SHELL" 2>"$messages")"; quiet
   is "$FLAKE_ONLY" flake
 done
+# Settings that hide them for good do not cost each prompt a full run, which the log would show.
+settings=$MISE_CONFIG_DIR/conf.d/quiet.toml
+mkdir -p "$MISE_CONFIG_DIR/conf.d"
+unset MISE_LOG_LEVEL
+export MISE_LOG_FILE="$PWD/../prompt.log" MISE_LOG_FILE_LEVEL=trace
+skips() {
+  rm -f "$MISE_LOG_FILE"
+  prompt; quiet
+  is "${FLAKE_ONLY-none}" none
+  is "$(cat "$MISE_LOG_FILE" 2>/dev/null | grep -c "should_exit_early")" 0
+}
+printf '[settings]\nlog_level = "error"\n' >"$settings"
+prompt; quiet
+skips
+# The last run has them hidden by an option too.
+eval "$(mise hook-env --force --quiet -s "$MISE_TEST_SHELL" 2>"$messages")"; quiet
+skips
+eval "$(mise hook-env --verbose -s "$MISE_TEST_SHELL" 2>"$messages")"; said "a separate pin"
+is "$FLAKE_ONLY" flake
+mise hook-env --force -s "$MISE_TEST_SHELL" >../hidden 2>"$messages"; quiet
+eval "$(cat ../hidden)"
+skips
+echo >"$settings"
+prompt; said "a separate pin"
+is "$FLAKE_ONLY" flake
+export MISE_QUIET=1
+prompt; quiet
+skips
+unset MISE_QUIET
+prompt; said "a separate pin"
+is "$FLAKE_ONLY" flake
+unset MISE_LOG_FILE MISE_LOG_FILE_LEVEL
+rm "$settings"
 export MISE_QUIET=1
 is "$(MISE_AUTO_INSTALL=0 mise x -- sh -c 'echo ${FLAKE_ONLY-none}' 2>&1)" none
 eval "$(mise hook-env --force -s "$MISE_TEST_SHELL" 2>"$messages")"; quiet

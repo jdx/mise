@@ -309,11 +309,13 @@ fn check_exit_early_fast() -> bool {
         return false;
     }
     // Can't exit early if the flake shell was left out where its warnings were hidden, such as
-    // by one `--quiet` run: the slow path knows whether this run shows them.
+    // by one `--quiet` run, unless this run hides them too. Only the settings tell, and loading
+    // them costs less than the slow path.
     if PREV_SESSION
         .flake
         .as_ref()
         .is_some_and(|flake| flake.left_out())
+        && !(has_only_prompt_options(&args) && settings_hide_warnings())
     {
         return false;
     }
@@ -623,6 +625,23 @@ fn has_preclap_logging_flag(args: &[String]) -> bool {
         matches!(arg.as_str(), "-q" | "--quiet" | "--silent" | "--log-level")
             || arg.starts_with("--log-level=")
     })
+}
+
+/// Whether `args` has no options but those that the shell hook of `mise activate` gives. Another
+/// one, such as `--verbose`, can change what the settings say.
+fn has_only_prompt_options(args: &[String]) -> bool {
+    args.iter().skip(2).all(|arg| {
+        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        !arg.starts_with('-')
+            || matches!(
+                name,
+                "-s" | "--shell" | "--shell-pid" | "--reason" | "--status"
+            )
+    })
+}
+
+fn settings_hide_warnings() -> bool {
+    Settings::try_get().is_ok_and(|settings| settings.log_level() < log::LevelFilter::Warn)
 }
 
 fn have_mise_env_vars_been_modified() -> bool {
@@ -1458,12 +1477,34 @@ pub fn build_alias_commands(
 #[cfg(test)]
 mod tests {
     use super::{
-        FAST_PATH_FORCED_FULL_RUN, force_full_run, has_preclap_logging_flag, with_kept_entry,
-        without_added_entry,
+        FAST_PATH_FORCED_FULL_RUN, force_full_run, has_only_prompt_options,
+        has_preclap_logging_flag, with_kept_entry, without_added_entry,
     };
     use crate::env;
     use std::path::Path;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn only_the_options_of_the_shell_hook_leave_the_settings_alone() {
+        let only = |args: &str| {
+            let args: Vec<_> = args.split(' ').map(String::from).collect();
+            has_only_prompt_options(&args)
+        };
+        assert!(only("mise hook-env -s zsh --reason precmd"));
+        assert!(only(
+            "mise hook-env --status --shell-pid 12 --shell=fish --reason=chpwd"
+        ));
+        for option in [
+            "-v",
+            "-fv",
+            "--verbose",
+            "--debug",
+            "--trace",
+            "--log-level=info",
+        ] {
+            assert!(!only(&format!("mise hook-env -s zsh {option}")), "{option}");
+        }
+    }
 
     #[test]
     fn a_directory_the_flake_shell_moved_goes_back_to_its_place() {
