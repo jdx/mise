@@ -38,3 +38,9 @@ assert_not_contains "MISE_OS=macos MISE_ARCH=arm64 mise registry imagemagick" "a
 
 # And the platform that already worked is untouched.
 assert_contains "MISE_OS=windows MISE_ARCH=x64 mise registry imagemagick" "aqua:ImageMagick/ImageMagick"
+
+# Aqua uses a Cargo-only override on Windows arm64 for eza. Only native
+# Windows x64 should use the release asset, even with emulation available.
+assert "MISE_OS=windows MISE_ARCH=x64 mise registry eza | cut -d' ' -f1" "aqua:eza-community/eza"
+assert "MISE_OS=windows MISE_ARCH=arm64 mise registry eza | cut -d' ' -f1" "vfox:jdx/vfox-eza"
+assert_not_contains "MISE_OS=windows MISE_ARCH=arm64 mise registry eza" "aqua:eza-community/eza"
