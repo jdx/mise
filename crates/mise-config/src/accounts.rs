@@ -54,6 +54,7 @@ pub struct GroupTomlConfig {
                 "hidden": false,
                 "subuids": false,
                 "subgids": false,
+                "linger": false,
                 "exclusive_groups": {"const": false},
                 "system": {"const": false},
                 "move_home": {"const": false}
@@ -130,6 +131,8 @@ pub struct UserTomlConfig {
     pub subuids: Option<SubordinateIdRange>,
     /// the user's only sub-GID range in /etc/subgid, for rootless containers; Linux only
     pub subgids: Option<SubordinateIdRange>,
+    /// keep the user's systemd user manager running from boot, without a login session; Linux only
+    pub linger: Option<bool>,
 }
 
 /// range of subordinate IDs: start through start + count - 1, ending at 4294967294 or below

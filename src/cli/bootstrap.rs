@@ -1051,13 +1051,19 @@ impl Bootstrap {
             system::host_settings::apply(host, self.dry_run)?;
         }
 
+        // turned off at the end of the run, which may still need the user managers
+        let mut linger_off = system::accounts::HeldLinger::default();
         let allow_pending_accounts = if let Some(accounts) = managed_accounts {
             if accounts.groups.is_empty() && accounts.users.is_empty() {
                 debug!("bootstrap: no [bootstrap.groups] or [bootstrap.users] configured");
                 true
             } else {
                 info!("bootstrap: accounts");
-                system::accounts::apply(accounts, self.dry_run, self.yes)?
+                let mut accounts = accounts.clone();
+                if !self.dry_run {
+                    linger_off = accounts.hold_linger_off();
+                }
+                system::accounts::apply(&accounts, self.dry_run, self.yes)?
             }
         } else {
             debug!("bootstrap: accounts skipped");
@@ -1853,6 +1859,12 @@ impl Bootstrap {
                 return Err(crate::request_exit(as_user::DEFERRED_EXIT_CODE));
             }
             return Err(err);
+        }
+        // last, because the task and the hooks may use the user managers too, and
+        // a run that fails must not stop them
+        if allow_pending_accounts && !linger_off.is_empty() {
+            info!("bootstrap: turning lingering off");
+            linger_off.turn_off(self.yes)?;
         }
         Ok(summary)
     }
