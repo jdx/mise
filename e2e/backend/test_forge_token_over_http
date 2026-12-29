@@ -19,6 +19,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def assets(self):
+        url = "http://unused.example.com/tool.tar.gz"
+        if "/api/v1/" in self.path:
+            return [{"id": 1, "name": "tool.tar.gz", "uuid": "1", "browser_download_url": url}]
+        link = {"id": 1, "name": "tool.tar.gz", "url": url, "direct_asset_url": url, "link_type": "other"}
+        return {"sources": [], "links": [link]}
+
     def do_GET(self):
         with open(sys.argv[1], "a") as f:
             f.write(f"{self.headers['Host']} {self.headers.get('Authorization')}\n")
@@ -30,7 +37,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "prerelease": False,
             "created_at": "2020-01-01T00:00:00Z",
             "released_at": "2020-01-01T00:00:00Z",
-            "assets": [] if "/api/v1/" in self.path else {"sources": [], "links": []},
+            "assets": self.assets(),
         }
         data = json.dumps([release]).encode()
         self.send_response(200)
@@ -58,8 +65,8 @@ check() {
   : >"$AUTH_LOG"
   out="$(bash -c "$(list "$1" "http://$host" "$3=$token")")"
   assert_contains_text "$out" "1.2.3"
-  assert_contains_text "$out" "$id: The $2 token from $3 goes to http://$host without encryption"
-  assert_contains_text "$out" "set $4=http://$host to send it anyway"
+  assert_contains_text "$out" "$id: Use https for http://$host, or set $4=http://$host to keep"
+  assert_contains_text "$out" "The $2 token from $3 goes there without encryption"
   assert_not_contains_text "$out" "$token"
   # Only once, and the token is still sent.
   assert "grep -cF '$id' <<<'$out'" "1"
@@ -68,7 +75,7 @@ check() {
   # One stored for the host alone, which another port gets too.
   printf '[tokens."%s"]\ntoken = "%s"\n' "$host" "$token" >"$MISE_CONFIG_DIR/$1_tokens.toml"
   : >"$AUTH_LOG"
-  assert_contains "$(list "$1" "http://$host:3000")" "token from $1_tokens.toml goes to http://$host:3000"
+  assert_contains "$(list "$1" "http://$host:3000")" "token from $1_tokens.toml goes there without encryption"
   assert_contains "cat $AUTH_LOG" "$host:3000 Bearer $token"
 
   # The environment names the server with http.

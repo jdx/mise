@@ -738,7 +738,7 @@ pub fn warn_sent_in_the_clear(
         "2026.12.21",
         "2027.12.21",
         id,
-        "The {forge} token from {source} goes to {server} without encryption, so anyone on the way can read it. Use https, or set {variable}={server} to send it anyway."
+        "Use https for {server}, or set {variable}={server} to keep using it as it is. The {forge} token from {source} goes there without encryption, so anyone on the way can read it."
     );
 }
 
