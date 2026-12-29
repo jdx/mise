@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+
+# With erlang.compile = false there is no source build to lock for a platform
+# that nobody publishes an Erlang build for. Such a platform goes in
+# unsupported_platforms; it must not fail `mise lock` or `mise install`.
+
+export MISE_LOCKFILE=1
+# The harness pins lockfile_mode to merge, where a platform that fails to resolve
+# is only a warning. It is an error in the default mode.
+unset MISE_LOCKFILE_MODE
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "Skipping Linux-specific test on non-Linux OS"
+  exit 0
+fi
+# Not a pipe into grep: musl's ldd --version exits 1, and tests run with pipefail
+if type -P ldd >/dev/null && [[ $(ldd --version 2>&1) == *musl* ]]; then
+  echo "Skipping Erlang precompiled lockfile test on musl Linux"
+  exit 0
+fi
+
+UPSTREAM="$PWD/upstream"
+STAGE="$PWD/stage"
+API="$UPSTREAM/api.github.com/repos"
+mkdir -p "$STAGE/otp/bin" "$API/erlef/otp_builds/releases/tags" "$API/erlang/otp/releases/tags"
+
+printf '#!/bin/sh\nexit 0\n' >"$STAGE/otp/Install"
+printf '#!/bin/sh\necho precompiled\n' >"$STAGE/otp/bin/erl"
+chmod +x "$STAGE/otp/Install" "$STAGE/otp/bin/erl"
+tar -C "$STAGE" -czf "$STAGE/otp.tar.gz" otp
+BUILD_SHA=$(sha256sum "$STAGE/otp.tar.gz" | cut -d' ' -f1)
+for arch in amd64 arm64; do
+  builds="$UPSTREAM/builds.hex.pm/builds/otp/$arch/ubuntu-22.04"
+  mkdir -p "$builds"
+  cp "$STAGE/otp.tar.gz" "$builds/OTP-27.0.tar.gz"
+  echo "OTP-27.0 0123abc 2024-05-20T00:00:00Z $BUILD_SHA" >"$builds/builds.txt"
+done
+
+# release REPO ASSET...: a GitHub release of OTP-27.0 with these assets
+release() {
+  local repo=$1 assets="" name
+  shift
+  for name in "$@"; do
+    assets+="{\"name\":\"$name\",\"browser_download_url\":\"https://github.com/$repo/releases/download/OTP-27.0/$name\","
+    assets+="\"url\":\"https://api.github.com/repos/$repo/releases/assets/1\",\"digest\":\"sha256:$BUILD_SHA\"},"
+  done
+  cat >"$API/$repo/releases/tags/OTP-27.0" <<JSON
+{"tag_name":"OTP-27.0","draft":false,"prerelease":false,"created_at":"2024-05-20T00:00:00Z","assets":[${assets%,}]}
+JSON
+  # The release list has the same path as the directory that holds the tags
+  echo "[$(cat "$API/$repo/releases/tags/OTP-27.0")]" >"$API/$repo/releases/index.html"
+}
+release erlef/otp_builds otp-x86_64-apple-darwin.tar.gz otp-aarch64-apple-darwin.tar.gz
+release erlang/otp otp_win64_27.0.zip
+
+start_http_server --dir "$UPSTREAM"
+
+MISE_URL_REPLACEMENTS=""
+for host in builds.hex.pm api.github.com github.com; do
+  MISE_URL_REPLACEMENTS+="\"https://$host\":\"http://127.0.0.1:$HTTP_PORT/$host\","
+done
+export MISE_URL_REPLACEMENTS="{${MISE_URL_REPLACEMENTS%,}}"
+export MISE_USE_VERSIONS_HOST=0
+
+cat <<'EOT' >mise.toml
+[tools]
+erlang = "27.0"
+
+[settings.erlang]
+compile = false
+precompiled_os = "ubuntu-22.04"
+EOT
+
+echo "=== mise lock records the musl platforms and locks the others ==="
+assert_succeed "mise lock"
+assert_contains "tr -d ' \n' <mise.lock" 'unsupported_platforms=["linux-arm64-musl","linux-x64-musl",]'
+for platform in linux-x64 linux-arm64 macos-arm64 windows-x64; do
+  assert_contains "cat mise.lock" "[tools.erlang.\"platforms.$platform\"]"
+done
+assert_not_contains "cat mise.lock" 'platforms.linux-x64-musl"'
+assert_not_contains "cat mise.lock" 'install = "source"'
+assert_succeed "mise lock --check"
+
+echo "=== mise install does the same from an empty lockfile, and settles ==="
+: >mise.lock
+assert_succeed "mise install"
+assert "mise exec -- erl" "precompiled"
+assert_contains "tr -d ' \n' <mise.lock" 'unsupported_platforms=["linux-arm64-musl","linux-x64-musl",]'
+assert_contains "cat mise.lock" '[tools.erlang."platforms.macos-arm64"]'
+cp mise.lock mise.lock.orig
+assert_succeed "mise install"
+assert_succeed "diff mise.lock.orig mise.lock"
+
+echo "=== a release without the platform's archive is no build either ==="
+rm mise.lock
+release erlang/otp otp_src_27.0.tar.gz
+mise cache clear
+assert_succeed "mise lock --platform linux-x64,windows-x64,windows-arm64"
+assert_contains "cat mise.lock" '[tools.erlang."platforms.linux-x64"]'
+assert_contains "tr -d ' \n' <mise.lock" 'unsupported_platforms=["windows-arm64","windows-x64",]'
+
+echo "=== a lookup that fails is still an error ==="
+rm mise.lock "$API/erlang/otp/releases/tags/OTP-27.0"
+mise cache clear
+assert_fail "mise lock --platform windows-x64" "failed to resolve erlang for windows-x64"
