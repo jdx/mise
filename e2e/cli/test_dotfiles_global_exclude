@@ -1,0 +1,335 @@
+#!/usr/bin/env bash
+
+# `dotfiles.exclude` skips the same names in every directory mise walks: each
+# group's tree, a group entry that walks a directory, and [dotfiles] entries.
+# A group's or entry's own `exclude` adds to it.
+DOTS="$HOME/.dotfiles"
+mkdir -p "$DOTS/foo/.config/foo/node_modules/dep" "$DOTS/bar/.config/bar/sub" \
+  "$DOTS/implicit" "$DOTS/plain" "$DOTS/copied/__pycache__"
+echo "foo" >"$DOTS/foo/.config/foo/foo.conf"
+echo "dep" >"$DOTS/foo/.config/foo/node_modules/dep/index.js"
+echo "store" >"$DOTS/foo/.DS_Store"
+echo "readme" >"$DOTS/foo/README.md"
+echo "bar" >"$DOTS/bar/.config/bar/bar.conf"
+echo "sub" >"$DOTS/bar/.config/bar/sub/sub.conf"
+echo "local" >"$DOTS/bar/.config/bar/sub/local.conf"
+echo "store" >"$DOTS/bar/.config/bar/sub/.DS_Store"
+echo "readme" >"$DOTS/bar/README.md"
+echo "implicit" >"$DOTS/implicit/.implicitrc"
+echo "store" >"$DOTS/implicit/.DS_Store"
+echo "plain" >"$DOTS/plain/plain.conf"
+echo "store" >"$DOTS/plain/.DS_Store"
+echo "copied" >"$DOTS/copied/copied.py"
+echo "cache" >"$DOTS/copied/__pycache__/copied.pyc"
+
+config() {
+  cat <<EOF >mise.toml
+[settings.dotfiles]
+exclude = $1
+
+[dotfile_groups.foo]
+
+[dotfile_groups.bar]
+exclude = ["README.md"]
+
+[dotfile_groups.bar.entries]
+"~/.config/bar/sub" = { exclude = ["local.conf"] }
+
+[dotfiles]
+"~/plain" = { source = "$DOTS/plain", mode = "symlink-each" }
+"~/copied" = { source = "$DOTS/copied", mode = "copy" }
+
+[bootstrap]
+dotfile_groups = ["foo", "bar", "implicit"]
+EOF
+}
+
+config '[".DS_Store", "node_modules", "__pycache__"]'
+assert_succeed "mise dot apply --yes"
+assert "readlink $HOME/.config/foo/foo.conf" "$DOTS/foo/.config/foo/foo.conf"
+assert "readlink $HOME/.config/bar/bar.conf" "$DOTS/bar/.config/bar/bar.conf"
+assert "readlink $HOME/.config/bar/sub/sub.conf" "$DOTS/bar/.config/bar/sub/sub.conf"
+assert "readlink $HOME/.implicitrc" "$DOTS/implicit/.implicitrc"
+assert "readlink $HOME/plain/plain.conf" "$DOTS/plain/plain.conf"
+assert "cat $HOME/copied/copied.py" "copied"
+# only bar excludes README.md
+assert "readlink $HOME/README.md" "$DOTS/foo/README.md"
+assert_fail "test -e $HOME/.DS_Store"
+assert_fail "test -e $HOME/.config/foo/node_modules"
+assert_fail "test -e $HOME/plain/.DS_Store"
+assert_fail "test -e $HOME/copied/__pycache__"
+# an entry's own list adds to the setting
+assert_fail "test -e $HOME/.config/bar/sub/.DS_Store"
+assert_fail "test -e $HOME/.config/bar/sub/local.conf"
+assert_succeed "mise dot status --missing"
+
+# A new pattern removes the links mise made for the files it now skips.
+config '[".DS_Store", "node_modules", "__pycache__", "plain.conf"]'
+assert_succeed "mise dot apply --yes"
+assert_fail "test -L $HOME/plain/plain.conf"
+
+# The environment variable takes a comma-separated list.
+config '[]'
+assert_contains "MISE_DOTFILES_EXCLUDE=.DS_Store,node_modules mise settings get dotfiles.exclude" "node_modules"
+
+# An invalid pattern is reported, and the rest of the list still applies.
+config '["[", ".DS_Store", "node_modules", "__pycache__"]'
+assert_contains "mise dot status 2>&1" "dotfiles.exclude: invalid pattern '['"
+assert_succeed "mise dot apply --yes"
+assert_fail "test -e $HOME/plain/.DS_Store"
+
+# Adding a directory captures the files its entry deploys, and leaves the ones
+# the setting skips in place.
+config '[".DS_Store", "node_modules"]'
+mkdir -p "$HOME/.config/app/node_modules" "$HOME/.config/app/nested"
+echo "app" >"$HOME/.config/app/app.conf"
+echo "nested" >"$HOME/.config/app/nested/nested.conf"
+echo "dep" >"$HOME/.config/app/node_modules/dep.js"
+assert_succeed "mise dot add --yes --mode symlink-each --source $DOTS/app $HOME/.config/app"
+assert "readlink $HOME/.config/app/app.conf" "$DOTS/app/app.conf"
+assert "readlink $HOME/.config/app/nested/nested.conf" "$DOTS/app/nested/nested.conf"
+assert "cat $HOME/.config/app/node_modules/dep.js" "dep"
+assert_fail "test -L $HOME/.config/app/node_modules/dep.js"
+assert_fail "test -e $DOTS/app/node_modules"
+
+# The same for a directory captured into a group.
+mkdir -p "$HOME/.config/tool/node_modules"
+echo "tool" >"$HOME/.config/tool/tool.conf"
+echo "dep" >"$HOME/.config/tool/node_modules/dep.js"
+assert_succeed "mise dot add --yes --group foo $HOME/.config/tool"
+assert "readlink $HOME/.config/tool/tool.conf" "$DOTS/foo/.config/tool/tool.conf"
+assert "cat $HOME/.config/tool/node_modules/dep.js" "dep"
+assert_fail "test -e $DOTS/foo/.config/tool/node_modules"
+
+# And for what the group's own list skips.
+mkdir -p "$HOME/.config/other"
+echo "other" >"$HOME/.config/other/other.conf"
+echo "readme" >"$HOME/.config/other/README.md"
+assert_succeed "mise dot add --yes --group bar $HOME/.config/other"
+assert "readlink $HOME/.config/other/other.conf" "$DOTS/bar/.config/other/other.conf"
+assert "cat $HOME/.config/other/README.md" "readme"
+assert_fail "test -e $DOTS/bar/.config/other/README.md"
+
+# A captured directory keeps its permissions.
+mkdir -p "$HOME/.config/private/nested" "$HOME/.config/private/node_modules"
+echo "private" >"$HOME/.config/private/nested/private.conf"
+echo "dep" >"$HOME/.config/private/node_modules/dep.js"
+chmod 700 "$HOME/.config/private" "$HOME/.config/private/nested"
+assert_succeed "mise dot add --yes --mode symlink-each --source $DOTS/private $HOME/.config/private"
+assert "readlink $HOME/.config/private/nested/private.conf" "$DOTS/private/nested/private.conf"
+assert_contains "ls -ld $DOTS/private" "drwx------"
+assert_contains "ls -ld $DOTS/private/nested" "drwx------"
+
+assert_contains "ls -ld $HOME/.config/private" "drwx------"
+assert "cat $HOME/.config/private/node_modules/dep.js" "dep"
+
+# An add that was interrupted after it moved the directory leaves only excluded
+# files in the live one. Adding again keeps the source and links it.
+mkdir -p "$HOME/.config/again/node_modules" "$DOTS/again"
+echo "dep" >"$HOME/.config/again/node_modules/dep.js"
+echo "again" >"$DOTS/again/again.conf"
+echo "store" >"$DOTS/again/.DS_Store"
+assert_contains "mise dot add --yes --mode symlink-each --source $DOTS/again $HOME/.config/again 2>&1" "also holds excluded files: .DS_Store"
+assert "cat $DOTS/again/again.conf" "again"
+assert "readlink $HOME/.config/again/again.conf" "$DOTS/again/again.conf"
+assert "cat $HOME/.config/again/node_modules/dep.js" "dep"
+# without a live directory, when it was interrupted right after the move
+rm -rf "$HOME/.config/again"
+assert_contains "mise dot add --yes $HOME/.config/again 2>&1" "also holds excluded files: .DS_Store"
+assert "readlink $HOME/.config/again/again.conf" "$DOTS/again/again.conf"
+mkdir -p "$HOME/.config/again/node_modules"
+echo "dep" >"$HOME/.config/again/node_modules/dep.js"
+# the same when the interrupted add had already written its entry
+rm "$HOME/.config/again/again.conf"
+assert_succeed "mise dot add --yes $HOME/.config/again"
+assert "cat $DOTS/again/again.conf" "again"
+assert "readlink $HOME/.config/again/again.conf" "$DOTS/again/again.conf"
+assert "cat $HOME/.config/again/node_modules/dep.js" "dep"
+
+# Adding without moving leaves the skipped files out of the source too.
+for args in "--mode copy" "--mode symlink-each --no-apply"; do
+  mode=$(cut -d" " -f2 <<<"$args")
+  mkdir -p "$HOME/.config/still-$mode/node_modules" "$HOME/.config/still-$mode/readonly/node_modules"
+  echo "readonly" >"$HOME/.config/still-$mode/readonly/readonly.conf"
+  echo "store" >"$HOME/.config/still-$mode/readonly/.DS_Store"
+  echo "dep" >"$HOME/.config/still-$mode/readonly/node_modules/dep.js"
+  chmod 555 "$HOME/.config/still-$mode/readonly/node_modules" "$HOME/.config/still-$mode/readonly"
+  echo "still" >"$HOME/.config/still-$mode/still.conf"
+  echo "dep" >"$HOME/.config/still-$mode/node_modules/dep.js"
+  config '[".DS_Store", "node_modules"]'
+  assert_succeed "mise dot add --yes $args --source $DOTS/still-$mode $HOME/.config/still-$mode"
+  assert "cat $DOTS/still-$mode/still.conf" "still"
+  assert_fail "test -e $DOTS/still-$mode/node_modules"
+  assert "cat $HOME/.config/still-$mode/still.conf" "still"
+  assert "cat $HOME/.config/still-$mode/node_modules/dep.js" "dep"
+  assert "cat $DOTS/still-$mode/readonly/readonly.conf" "readonly"
+  assert "ls -A $DOTS/still-$mode/readonly" "readonly.conf"
+  assert_contains "ls -ld $DOTS/still-$mode/readonly" "dr-xr-xr-x"
+  assert "cat $HOME/.config/still-$mode/readonly/.DS_Store" "store"
+  assert_contains "grep still-$mode ~/.config/mise/config.toml" "mode = \"$mode\""
+done
+chmod -R u+w "$HOME"/.config/still-* "$DOTS"/still-*
+
+# A copy leaves the live files, so when only excluded ones are left there, the
+# others were deleted on purpose and adding again captures that.
+config '[".DS_Store"]'
+mkdir -p "$HOME/.config/emptied"
+echo "gone" >"$HOME/.config/emptied/gone.conf"
+echo "store" >"$HOME/.config/emptied/.DS_Store"
+assert_succeed "mise dot add --yes --mode copy --source $DOTS/emptied $HOME/.config/emptied"
+assert "cat $DOTS/emptied/gone.conf" "gone"
+rm "$HOME/.config/emptied/gone.conf"
+assert_succeed "mise dot add --yes $HOME/.config/emptied"
+assert_fail "test -e $DOTS/emptied/gone.conf"
+assert_fail "test -e $HOME/.config/emptied/gone.conf"
+assert "cat $HOME/.config/emptied/.DS_Store" "store"
+
+# In a dot_prefix group, the setting is matched against the names as they are
+# captured, and the entry that deploys a path decides what to exclude in it.
+mkdir -p "$DOTS/dotted"
+cat <<EOF >mise.toml
+[settings.dotfiles]
+exclude = [".DS_Store", "node_modules"]
+
+[dotfile_groups.dotted]
+dot_prefix = true
+
+[dotfile_groups.dotted.entries]
+"~/.config/dotted/own.conf" = { mode = "copy" }
+"~/.config/dotted/node_modules/kept.js" = { mode = "copy" }
+"~/.config/dotted/sub" = { exclude = ["local.conf"] }
+"~/.config/dotted/.hidden" = { mode = "copy" }
+"~/.config/dotted/.private/.deep" = { mode = "copy" }
+"~/.config/dotted/.kept" = { exclude = ["notes.md"] }
+"~/.config/dotted/plain" = { dot_prefix = false }
+"~/.config/dotted/plain/dot-nvim/init.lua" = { source = "dot-config/dotted/plain/dot-nvim/init.lua", mode = "copy" }
+"~/.config/dotted/dot-literal" = { source = "dot-config/dotted/dot-literal", dot_prefix = false, exclude = ["notes.md"] }
+"~/.config/dotted/rc" = { source = "templates/rc", mode = "copy" }
+EOF
+mkdir -p "$DOTS/dotted/templates"
+echo "old" >"$DOTS/dotted/templates/rc"
+mkdir -p "$DOTS/dotted/dot-config/dotted/dot-kept" "$HOME/.config/dotted/.kept"
+echo "notes" >"$DOTS/dotted/dot-config/dotted/dot-kept/notes.md"
+echo "old" >"$DOTS/dotted/dot-config/dotted/dot-kept/old.conf"
+echo "kept" >"$HOME/.config/dotted/.kept/kept.conf"
+mkdir -p "$HOME/.config/dotted/dot-literal" "$DOTS/dotted/dot-config/dotted/dot-literal"
+echo "new" >"$HOME/.config/dotted/dot-literal/new.conf"
+echo "literal" >"$DOTS/dotted/dot-config/dotted/dot-literal/notes.md"
+mkdir -p "$HOME/.config/dotted/plain/dot-nvim"
+echo "init" >"$HOME/.config/dotted/plain/dot-nvim/init.lua"
+echo "plain" >"$HOME/.config/dotted/plain/dot-nvim/plain.lua"
+mkdir -p "$HOME/.config/dotted/.private"
+echo "deep" >"$HOME/.config/dotted/.private/.deep"
+echo "beside" >"$HOME/.config/dotted/.private/beside.conf"
+chmod 700 "$HOME/.config/dotted/.private"
+mkdir -p "$HOME/.config/dotted/node_modules" "$HOME/.config/dotted/sub" "$HOME/.config/dotted/readonly/node_modules"
+echo "dotted" >"$HOME/.config/dotted/dotted.conf"
+echo "own" >"$HOME/.config/dotted/own.conf"
+echo "edited" >"$HOME/.config/dotted/rc"
+echo "hidden" >"$HOME/.config/dotted/.hidden"
+echo "store" >"$HOME/.config/dotted/.DS_Store"
+echo "dep" >"$HOME/.config/dotted/node_modules/dep.js"
+echo "kept" >"$HOME/.config/dotted/node_modules/kept.js"
+echo "sub" >"$HOME/.config/dotted/sub/sub.conf"
+echo "local" >"$HOME/.config/dotted/sub/local.conf"
+echo "readonly" >"$HOME/.config/dotted/readonly/readonly.conf"
+echo "dep" >"$HOME/.config/dotted/readonly/node_modules/dep.js"
+chmod 555 "$HOME/.config/dotted/readonly/node_modules" "$HOME/.config/dotted/readonly"
+assert_succeed "mise dot add --yes --group dotted $HOME/.config/dotted"
+STORED="$DOTS/dotted/dot-config/dotted"
+assert "readlink $HOME/.config/dotted/dotted.conf" "$STORED/dotted.conf"
+assert "cat $HOME/.config/dotted/.DS_Store" "store"
+assert "cat $HOME/.config/dotted/node_modules/dep.js" "dep"
+assert_fail "test -e $STORED/.DS_Store"
+assert_fail "test -e $STORED/node_modules/dep.js"
+# what other entries deploy is captured and deployed again, although the
+# setting matches the directory one of them is in
+assert "cat $STORED/own.conf" "own"
+assert "cat $HOME/.config/dotted/own.conf" "own"
+assert_fail "test -L $HOME/.config/dotted/own.conf"
+assert "cat $STORED/node_modules/kept.js" "kept"
+assert "cat $HOME/.config/dotted/node_modules/kept.js" "kept"
+# stored under the name its entry deploys from
+assert "cat $STORED/dot-hidden" "hidden"
+assert_fail "test -e $STORED/.hidden"
+assert "cat $HOME/.config/dotted/.hidden" "hidden"
+assert_fail "test -L $HOME/.config/dotted/.hidden"
+assert "cat $STORED/dot-private/dot-deep" "deep"
+assert_contains "ls -ld $STORED/dot-private" "drwx------"
+assert "cat $HOME/.config/dotted/.private/.deep" "deep"
+# with what else is in that directory, which can be added again
+assert_fail "test -e $STORED/.private"
+assert "readlink $HOME/.config/dotted/.private/beside.conf" "$STORED/dot-private/beside.conf"
+# the source is replaced, except for what an entry excludes in it
+assert "readlink $HOME/.config/dotted/.kept/kept.conf" "$STORED/dot-kept/kept.conf"
+assert "cat $STORED/dot-kept/notes.md" "notes"
+assert_fail "test -e $STORED/dot-kept/old.conf"
+assert "ls -A $HOME/.config/dotted/.kept" "kept.conf"
+# an entry without dot_prefix in the group keeps the names in it as they are
+assert "cat $STORED/plain/dot-nvim/init.lua" "init"
+assert "cat $HOME/.config/dotted/plain/dot-nvim/init.lua" "init"
+assert "readlink $HOME/.config/dotted/plain/dot-nvim/plain.lua" "$STORED/plain/dot-nvim/plain.lua"
+# an entry can deploy a dot- name as it is
+assert "cat $STORED/dot-literal/notes.md" "literal"
+assert "readlink $HOME/.config/dotted/dot-literal/new.conf" "$STORED/dot-literal/new.conf"
+# an entry deploys this from another file, so the live edit stays as it is
+assert "cat $HOME/.config/dotted/rc" "edited"
+assert_fail "test -e $STORED/rc"
+assert "cat $DOTS/dotted/templates/rc" "old"
+# the list of the entry that deploys a directory applies in it
+assert "readlink $HOME/.config/dotted/sub/sub.conf" "$STORED/sub/sub.conf"
+assert "cat $HOME/.config/dotted/sub/local.conf" "local"
+assert_fail "test -e $STORED/sub/local.conf"
+# a directory that is not writable
+assert "readlink $HOME/.config/dotted/readonly/readonly.conf" "$STORED/readonly/readonly.conf"
+assert "cat $HOME/.config/dotted/readonly/node_modules/dep.js" "dep"
+assert_contains "ls -ld $STORED/readonly" "dr-xr-xr-x"
+assert_contains "ls -ld $HOME/.config/dotted/readonly/node_modules" "dr-xr-xr-x"
+echo "old" >"$HOME/.config/dotted/rc"
+assert_succeed "mise dot status --missing $HOME/.config/dotted"
+chmod 755 "$STORED/readonly" "$HOME/.config/dotted/readonly/node_modules"
+
+# A directory that holds nothing excluded is captured whole.
+config '[".DS_Store"]'
+mkdir -p "$HOME/.config/whole/node_modules"
+echo "dep" >"$HOME/.config/whole/node_modules/dep.js"
+assert_succeed "mise dot add --yes --mode symlink-each --source $DOTS/whole $HOME/.config/whole"
+assert "readlink $HOME/.config/whole/node_modules/dep.js" "$DOTS/whole/node_modules/dep.js"
+
+# Replacing a source keeps the excluded files it holds itself.
+for mode in symlink-each copy; do
+  config '[".DS_Store", "README.md"]'
+  mkdir -p "$HOME/.config/replaced-$mode" "$DOTS/replaced-$mode/docs"
+  echo "new" >"$HOME/.config/replaced-$mode/new.conf"
+  echo "old" >"$DOTS/replaced-$mode/old.conf"
+  echo "doc" >"$DOTS/replaced-$mode/README.md"
+  echo "nested" >"$DOTS/replaced-$mode/docs/README.md"
+  chmod 700 "$DOTS/replaced-$mode/docs"
+  assert_succeed "mise dot add --yes --mode $mode --source $DOTS/replaced-$mode $HOME/.config/replaced-$mode"
+  assert "cat $DOTS/replaced-$mode/new.conf" "new"
+  assert_fail "test -e $DOTS/replaced-$mode/old.conf"
+  assert "cat $DOTS/replaced-$mode/README.md" "doc"
+  assert "cat $DOTS/replaced-$mode/docs/README.md" "nested"
+  assert_contains "ls -ld $DOTS/replaced-$mode/docs" "drwx------"
+  assert "ls -A $HOME/.config/replaced-$mode" "new.conf"
+done
+
+# A kept file is not written through a link that took its directory's place.
+for mode in symlink-each copy; do
+  config '[".DS_Store", "README.md"]'
+  mkdir -p "$HOME/.config/linked-$mode" "$DOTS/linked-$mode/docs" "$HOME/outside-$mode"
+  echo "new" >"$HOME/.config/linked-$mode/new.conf"
+  ln -s "$HOME/outside-$mode" "$HOME/.config/linked-$mode/docs"
+  echo "secret" >"$DOTS/linked-$mode/docs/README.md"
+  assert_fail "mise dot add --yes --mode $mode --source $DOTS/linked-$mode $HOME/.config/linked-$mode" "is not a directory"
+  assert_fail "test -e $HOME/outside-$mode/README.md"
+  assert "cat $DOTS/linked-$mode/docs/README.md" "secret"
+  assert_fail "test -e $DOTS/linked-$mode/new.conf"
+  assert "cat $HOME/.config/linked-$mode/new.conf" "new"
+  assert "readlink $HOME/.config/linked-$mode/docs" "$HOME/outside-$mode"
+done
+# nor taken for the file of that name the link leads to
+echo "outside" >"$HOME/outside-copy/README.md"
+assert_fail "mise dot add --yes --mode copy --no-apply --source $DOTS/linked-copy $HOME/.config/linked-copy" "is not a directory"
+assert "cat $DOTS/linked-copy/docs/README.md" "secret"
+assert "cat $HOME/outside-copy/README.md" "outside"
