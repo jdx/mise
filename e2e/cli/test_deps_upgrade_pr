@@ -885,3 +885,14 @@ git -C ../shallow-multi reset -q --hard FETCH_HEAD
 assert "git -C $REMOTE rev-list --count --merges main..$branch" "1"
 assert_contains "mise --cd ../shallow-multi deps upgrade multi --pr 2>&1" "https://github.example/acme/app/pull/"
 assert "git -C $REMOTE rev-parse $branch^" "$(git rev-parse HEAD)"
+
+# A lockfile the base renamed takes the update along in the merge, so the pull
+# request is not empty though neither side has the old name.
+git mv multi.lock moved.lock
+sed -i.bak "s/multi\.lock/moved.lock/g" mise.toml && rm mise.toml.bak
+on_main "rename multi.lock"
+human switch -q -C multi "origin/$branch"
+human merge -q --no-edit origin/main
+human push -q origin "multi:$branch"
+assert "git -C $REMOTE diff --name-only main $branch" "moved.lock"
+assert_contains "FIRST=1 $multi" "still has updates that are not on main"

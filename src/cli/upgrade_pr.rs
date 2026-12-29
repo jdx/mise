@@ -1494,8 +1494,11 @@ where
             // The base can have changed the same files since, as other
             // updates do to a lockfile, so a merge that changes nothing on it
             // counts too.
+            // After a merge only that counts: the base can have moved a file
+            // mise's commit changed, which both then lack under its old name.
+            let merges = own.as_ref().is_some_and(|own| !own.merges.is_empty());
             let landed = !base.is_empty()
-                && (git.same_files(&tip_files, tip, &base)?
+                && ((!merges && git.same_files(&tip_files, tip, &base)?)
                     || match &own {
                         Some(own) => git.merges_to_nothing(&own.start, &base, tip)?,
                         None => false,
