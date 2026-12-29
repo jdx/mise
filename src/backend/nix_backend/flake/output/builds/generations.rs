@@ -31,19 +31,42 @@ struct Selection {
     pinned: Option<String>,
     /// What it was built from, and when it was last used.
     used: Option<(Origin, SystemTime)>,
+    /// Whether the build that the pin names is there.
+    is_finished: bool,
+    /// See [generation::is_only_result].
+    is_only_result: bool,
 }
 
 impl Selection {
-    /// `None` if it can't be told what is in it. It stays then.
-    fn read(dir: PathBuf, pins: &Path, now: SystemTime) -> Option<Self> {
-        let key = dir.file_name()?.to_str()?;
-        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
+    /// `None` if `dir` is not one, or has gone since. An error if anything that decides what can
+    /// go can't be read. Then this one has to stay, and it can't be told what it replaced.
+    fn read(dir: PathBuf, pins: &Path, now: SystemTime) -> Result<Option<Self>> {
+        let key = dir.file_name().and_then(|name| name.to_str());
+        let is_key = |key: &&str| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit());
+        let Some(key) = key.filter(is_key) else {
+            return Ok(None);
+        };
+        if is_missing(&dir) {
+            return Ok(None);
         }
-        roots::private(&dir).ok()?;
+        roots::private(&dir)?;
         let pin = pins.join(key);
-        let pinned = generation::pinned_generation(&pin).ok()?;
-        let used = Origin::read(&dir).map(|(origin, used)| {
+        let pinned = generation::pinned_generation(&pin)?;
+        let is_finished = match &pinned {
+            Some(id) => {
+                let receipt = dir.join(id).join("receipt");
+                match receipt.metadata() {
+                    Ok(meta) => meta.is_file(),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(err) => {
+                        return Err(err).wrap_err_with(|| format!("reading {}", receipt.display()));
+                    }
+                }
+            }
+            None => false,
+        };
+        let is_only_result = generation::is_only_result(&dir)?;
+        let used = Origin::read(&dir)?.map(|(origin, used)| {
             // mise 2026.12.21 and older don't record a use, but every version reads the
             // receipt. Many file systems note that about once a day, some never do.
             let read = (pinned.as_ref())
@@ -52,12 +75,14 @@ impl Selection {
                 .filter(|read| *read <= now);
             (origin, read.map_or(used, |read| read.max(used)))
         });
-        Some(Self {
+        Ok(Some(Self {
             dir,
             pin,
             pinned,
             used,
-        })
+            is_finished,
+            is_only_result,
+        }))
     }
 
     /// Whether only the record of what it was built from is left, as of a removal that was
@@ -87,11 +112,6 @@ impl Selection {
         }
     }
 
-    fn is_finished(&self) -> bool {
-        let id = self.pinned.as_ref();
-        id.is_some_and(|id| self.dir.join(id).join("receipt").is_file())
-    }
-
     /// Whether the output of this build is one that a mise made which recorded no links.
     fn may_be_linked(&self, root: &Path, records: Option<&Records>) -> bool {
         let path = self.pin.with_extension("build");
@@ -115,7 +135,7 @@ impl Selection {
 
     /// Whether this goes together with one of `outputs`, as it is all that is left of it.
     fn goes_with(&self, outputs: &BTreeSet<String>) -> bool {
-        generation::is_only_result(&self.dir)
+        self.is_only_result
             && fs::read(self.pin.with_extension("build")).is_ok_and(|bytes| {
                 let mut ids = outputs.iter();
                 ids.any(|id| bytes.starts_with(id.as_bytes()))
@@ -174,11 +194,12 @@ type Due<'a> = (&'a Selection, Reason, Vec<PathBuf>);
 
 struct Selections {
     list: Vec<Selection>,
-    /// Whether all of them are listed. Another one could be the one that was used last.
+    /// Whether all of them could be listed and read. Another one could be the one that was used
+    /// last, so without it nothing counts as replaced.
     complete: bool,
 }
 
-/// One that can't be listed adds to `errors`.
+/// One that can't be listed or read adds to `errors`.
 fn selections(
     root: &Path,
     data: &Path,
@@ -197,11 +218,14 @@ fn selections(
     // Not through a link, which could lead to files of the user.
     roots::private(&local)?;
     for entry in generation::entries(&local)? {
-        match errors.note(&local, entry.map_err(Into::into)) {
-            Some(entry) => {
-                let selection = Selection::read(entry.path(), &pins, now);
-                selections.list.extend(selection);
-            }
+        let selection = errors
+            .note(&local, entry.map_err(Into::into))
+            .and_then(|entry| {
+                let dir = entry.path();
+                errors.note(&dir, Selection::read(dir.clone(), &pins, now))
+            });
+        match selection {
+            Some(selection) => selections.list.extend(selection),
             None => selections.complete = false,
         }
     }
@@ -220,7 +244,7 @@ fn due<'a>(
     // Of each package or shell, the finished build that was used last.
     let mut last: BTreeMap<&str, &(Origin, SystemTime)> = BTreeMap::new();
     for used in (selections.list.iter())
-        .filter(|selection| selection.is_finished())
+        .filter(|selection| selection.is_finished)
         .filter_map(|selection| selection.used.as_ref())
         // With a time in the future it can't be told which one was last.
         .filter(|used| used.1 <= now)
@@ -250,7 +274,7 @@ fn due<'a>(
     let mut due = Vec::new();
     for selection in &selections.list {
         let used = selection.used.as_ref();
-        if let Some(reason) = used.filter(|_| selection.is_finished()).and_then(reason) {
+        if let Some(reason) = used.filter(|_| selection.is_finished).and_then(reason) {
             due.push((selection, reason, vec![selection.dir.clone()]));
             continue;
         }
@@ -328,10 +352,10 @@ fn needed<'a>(
             && let Some(output) = &origin.output
             && linked.contains(output)
             && *used <= now
-            && selection.is_finished()
+            && selection.is_finished
         {
             // The folder decides between two of the same time.
-            let complete = !generation::is_only_result(&selection.dir);
+            let complete = !selection.is_only_result;
             let build = (complete, *used, &*selection.dir);
             let last = last.entry(output).or_insert(build);
             *last = build.max(*last);

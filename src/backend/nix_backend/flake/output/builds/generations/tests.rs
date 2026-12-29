@@ -126,7 +126,7 @@ impl Fixture {
     fn output(&self, build: &Path, link: &Path) -> Result<PathBuf> {
         const LOGICAL: &str = "/nix/store/11111111111111111111111111111111-pkg";
         let time = build.join(".origin.json").metadata()?.modified()?;
-        let (origin, _) = Origin::read(build).unwrap();
+        let (origin, _) = Origin::read(build)?.unwrap();
         origin.with_output(LOGICAL.into()).write(build)?;
         let file = fs::File::options()
             .write(true)
@@ -391,6 +391,48 @@ fn an_entry_that_cannot_be_listed_keeps_only_what_it_may_need() -> Result<()> {
     fixture.build(2, "one", "new", 60)?;
     fixture.collect()?;
     assert!(!old.exists() && !last.exists());
+    Ok(())
+}
+
+#[test]
+fn a_build_that_cannot_be_read_counts_as_the_last() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let old = fixture.build(1, "one", "old", 90)?;
+    let new = fixture.build(2, "one", "new", 60)?;
+    let last = fixture.build(3, "one", "old", 30)?;
+    let (pin, origin) = (fixture.pin(&last), last.join(Origin::FILE));
+    let build = last.join("a".repeat(16));
+    // One that isn't used for long either, whose pin says that it isn't a leftover.
+    fs::File::open(&build)?.set_modified(fixture.now - DAY * 30)?;
+    let check = |path: &Path| {
+        let err = fixture.collect().unwrap_err().to_string();
+        assert!(err.contains(path.to_str().unwrap()), "{err}");
+        assert!(old.exists() && new.exists() && build.exists());
+    };
+    for path in [&pin, &origin] {
+        let bytes = fs::read(path)?;
+        let used = path.metadata()?.modified()?;
+        write_private(path, b"damaged")?;
+        check(path);
+        write_private(path, &bytes)?;
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(used)?;
+    }
+    let mode = |path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    mode(&last, 0o755)?;
+    check(&last);
+    mode(&last, 0o700)?;
+    if !nix::unistd::geteuid().is_root() {
+        mode(&build, 0o000)?;
+        check(&build.join("receipt"));
+        mode(&build, 0o700)?;
+    }
+    // mise 2026.12.21 and older made none, so this one isn't damaged.
+    fs::remove_file(origin)?;
+    assert_eq!(fixture.collect()?, 1);
+    assert!(!old.exists() && new.exists() && build.exists());
     Ok(())
 }
 
@@ -712,7 +754,7 @@ fn a_build_without_its_inputs_goes_with_the_note_of_that() -> Result<()> {
         &mut Errors::default(),
     )?;
     let selection = selections.list.iter().find(|s| s.dir == old).unwrap();
-    assert!(selection.is_finished() && old.join(".emptied").exists());
+    assert!(selection.is_finished && old.join(".emptied").exists());
     // Interrupted before it moves the folder. The next build in it has its inputs.
     selection.forget()?;
     assert!(!fixture.pin(&old).exists() && !old.join(".emptied").exists());
@@ -798,19 +840,24 @@ fn a_failed_step_does_not_stop_the_others() -> Result<()> {
     let broken = fixture.finished(1)?;
     generation::mark_spent(&broken)?;
     write_private(&fixture.pin(&broken), b"damaged")?;
-    fixture.build(2, "one", "old", 9)?;
-    fixture.build(3, "one", "new", 8)?;
+    fs::create_dir(fixture.projects.join("gone"))?;
+    let gone = fixture.build_in("gone", 2, "one", "old", 9)?;
+    fs::remove_dir(fixture.projects.join("gone"))?;
     let left = fixture.root.join("runtime/builds/.removing-a-store");
     private_dir(left.parent().unwrap())?;
     fs::create_dir(&left)?;
     let pass = Pass::OnDemand { dry_run: false };
     let run =
         || super::super::remove_finished(&fixture.root, &fixture.data, fixture.now, None, pass);
-    let (count, errors) = run();
-    assert_eq!((count, errors.len()), (1, 1), "{errors:?}");
-    assert!(!left.exists() && broken.exists());
-    // Whoever asked has to know.
-    assert!(super::super::all_done(errors).is_err());
+    let (_, errors) = run();
+    assert!(!left.exists() && !gone.exists() && broken.exists());
+    // Whoever asked has to know, but not twice.
+    let err = super::super::all_done(errors).unwrap_err().to_string();
+    assert_eq!(
+        err.matches("invalid local Nix build pin").count(),
+        1,
+        "{err}"
+    );
     assert!(super::super::all_done(Vec::new()).is_ok());
     Ok(())
 }

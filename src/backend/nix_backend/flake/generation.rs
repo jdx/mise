@@ -256,8 +256,8 @@ fn open_generations(path: &Path) -> io::Result<File> {
 
 /// Whether nothing is left, or will be after the next cleanup, that can make the finished
 /// build in `generations` again.
-pub(super) fn is_only_result(generations: &Path) -> bool {
-    is_spent(generations) || generations.join(EMPTIED).exists()
+pub(super) fn is_only_result(generations: &Path) -> io::Result<bool> {
+    Ok(generations.join(SPENT).try_exists()? || generations.join(EMPTIED).try_exists()?)
 }
 
 /// Forget a finished build whose inputs are gone, so that the next one starts from scratch.
@@ -409,20 +409,32 @@ impl Origin {
         is_there(parent, self.device)
     }
 
-    /// `None` without a record that this version can read.
-    pub(super) fn read(generations: &Path) -> Option<(Self, SystemTime)> {
-        let mut file = File::options()
+    /// `None` without a record, as mise 2026.12.21 and older made none. A damaged one is an error.
+    pub(super) fn read(generations: &Path) -> Result<Option<(Self, SystemTime)>> {
+        let path = generations.join(Self::FILE);
+        Self::try_read(&path).wrap_err_with(|| {
+            format!(
+                "can't read what a local build was made from in {}, so the build stays. If the \
+                 file is damaged, delete it. The next use of the build writes it again",
+                path.display()
+            )
+        })
+    }
+
+    fn try_read(path: &Path) -> Result<Option<(Self, SystemTime)>> {
+        let mut file = match File::options()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(generations.join(Self::FILE))
-            .ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() {
-            return None;
-        }
+            .open(path)
+        {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "not a file");
         let mut bytes = Vec::new();
-        (&mut file).take(64 * 1024).read_to_end(&mut bytes).ok()?;
-        Some((serde_json::from_slice(&bytes).ok()?, meta.modified().ok()?))
+        (&mut file).take(64 * 1024).read_to_end(&mut bytes)?;
+        Ok(Some((serde_json::from_slice(&bytes)?, meta.modified()?)))
     }
 
     // Replacing the file also notes the use.
