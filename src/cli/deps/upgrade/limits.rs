@@ -302,6 +302,17 @@ fn keep_locked(cmd: &mut DepsCommand) {
         .replace("--prefer-frozen-lockfile", flag);
 }
 
+/// The release to pin a requirement to: the `newest` allowed one, or what is locked
+/// for it. That never goes back, allowed or not, unless it is one of `refused` and
+/// there is something else to take.
+fn pin(
+    newest: Option<Version>,
+    current: Option<Version>,
+    refused: Vec<Version>,
+) -> Option<Version> {
+    newest.max(current).or(refused.into_iter().max())
+}
+
 impl ProjectLock {
     /// Whether Cargo resolves into a lockfile of its own, whose packages are
     /// checked before the project gets it.
@@ -524,19 +535,22 @@ impl ProjectLock {
                 let Ok(range) = nodejs_semver::Range::parse(&dep.current) else {
                     continue;
                 };
-                let current = locked
+                // Another package can have locked a refused one, which is no reason
+                // to take it here.
+                let (refused, kept): (Vec<_>, Vec<_>) = locked
                     .iter()
                     .filter(|(locked, _)| locked == name)
                     .filter_map(|(_, version)| Version::parse(version).ok())
                     .filter(|version| npm_satisfies(&range, version))
-                    .max();
+                    .partition(|version| self.limits.refuses(name, &version.to_string()));
+                let current = kept.into_iter().max();
                 if excluded {
                     if let Some(current) = current {
                         edits.push((dep.span.clone(), format!("\"{current}\"")));
                     }
                     continue;
                 }
-                if !refresh && current.is_some() {
+                if !refresh && current.is_some() && refused.is_empty() {
                     continue;
                 }
                 if !releases.contains_key(name) {
@@ -549,12 +563,11 @@ impl ProjectLock {
                 }
                 let allowed = |v: &Version| self.limits.allows(name, &v.to_string());
                 let in_range = || releases[name].iter().filter(|v| npm_satisfies(&range, v));
-                if in_range().max().is_none_or(allowed) {
+                if refused.is_empty() && in_range().max().is_none_or(allowed) {
                     continue;
                 }
-                // What is locked never goes back, allowed or not.
                 let newest = in_range().filter(|v| allowed(v)).max().cloned();
-                let Some(target) = newest.max(current) else {
+                let Some(target) = pin(newest, current, refused) else {
                     bail!(
                         "{} requires {name} {}, and no allowed version of it is in that range",
                         path.display(),
@@ -716,6 +729,20 @@ mod tests {
             ..Default::default()
         };
         assert!(!refused.is_empty());
+    }
+
+    #[test]
+    fn a_refused_release_is_not_pinned_because_it_is_locked() {
+        let version = |text: &str| Version::parse(text).unwrap();
+        let some = |text: &str| Some(version(text));
+        assert_eq!(pin(some("2.1.0"), some("2.3.0"), vec![]), some("2.3.0"));
+        // Another package has it.
+        let refused = || vec![version("2.3.0")];
+        assert_eq!(pin(some("2.1.0"), None, refused()), some("2.1.0"));
+        assert_eq!(pin(some("2.1.0"), some("2.0.1"), refused()), some("2.1.0"));
+        // Nothing else is in the range.
+        assert_eq!(pin(None, None, refused()), some("2.3.0"));
+        assert_eq!(pin(None, None, vec![]), None);
     }
 
     #[test]

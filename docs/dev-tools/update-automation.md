@@ -268,7 +268,9 @@ label `security`, which you can use to notify someone or to sort the list.
   [lets the fix through](/dev-tools/update-groups.html#security-fixes).
 - With `cargo` and `npm`, the run does not move a package with an advisory to a later
   release that has one of its own, also when `bump` raises its requirement. For an npm
-  package that only other packages require, it can only warn.
+  package that only other packages require, it can only warn. A crate moves to such a
+  release if `Cargo.lock` has it already for another crate, as Cargo keeps only one
+  compatible version.
 - When a setting holds a fix back, the run warns and names the package, the fix
   and the reason:
 
