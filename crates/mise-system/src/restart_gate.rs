@@ -34,6 +34,9 @@ const MAX_DURATION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How often a wait that is still going says so.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 
+/// Skips the checks when set to a true value.
+pub const FORCE_ENV: &str = "MISE_BOOTSTRAP_FORCE_RESTART";
+
 static FORCE: AtomicBool = AtomicBool::new(false);
 /// Entries a timed-out `on_timeout = "skip"` check left unchanged in this
 /// process, for the summary at the end of `mise bootstrap`.
@@ -103,11 +106,11 @@ pub fn set_force(force: bool) {
 }
 
 /// Whether checks are skipped: `--force-restart` was passed, or
-/// `MISE_BOOTSTRAP_FORCE_RESTART` is set to a true value, as `mise bootstrap
-/// remote --force-restart` sets it for nothing (it forwards the flag).
+/// [`FORCE_ENV`] is set to a true value, as a root bootstrap sets it for the
+/// parts it runs as an account.
 pub fn forced() -> bool {
     FORCE.load(Ordering::Relaxed)
-        || std::env::var("MISE_BOOTSTRAP_FORCE_RESTART")
+        || std::env::var(FORCE_ENV)
             .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"))
 }
 

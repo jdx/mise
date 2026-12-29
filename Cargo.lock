@@ -7713,6 +7713,7 @@ dependencies = [
  "notify",
  "notify-debouncer-full",
  "once_cell",
+ "p256",
  "path-absolutize",
  "pathdiff",
  "plist",
@@ -8148,6 +8149,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]

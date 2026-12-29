@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+
+# A lockfile that cannot be read is named once per command, not once for each
+# part of mise that reads it. mise reads it most often while a tool is missing.
+
+export MISE_LOCKFILE=1 MISE_OFFLINE=1
+
+mkdir sub
+cat <<'EOF' >mise.toml
+[tools]
+"http:probe" = "1.0.0"
+[tasks.hello]
+run = "echo hello"
+EOF
+cat <<'EOF' >sub/mise.toml
+[tools]
+"http:other" = "1.0.0"
+EOF
+
+check_commands() {
+  local command warnings out="$TMPDIR/out"
+  for command in "ls" "env" "install" "hook-env -s bash" "run hello" "exec -- true"; do
+    # Those that install the missing tool fail. The warnings count, not that.
+    # shellcheck disable=SC2086
+    mise $command >"$out" 2>&1 || true
+    warnings="$(grep -c "failed to read lockfile" "$out" || true)"
+    [[ $warnings == "$1" ]] ||
+      fail "mise $command: expected $1 warnings, got $warnings: $(cat "$out")"
+  done
+}
+
+# Not TOML, then not text.
+echo 'garbage [[' >mise.lock
+check_commands 1
+printf '\xff\xfe' >mise.lock
+check_commands 1
+
+# Each damaged file has a warning of its own.
+echo 'garbage [[' >sub/mise.lock
+cd sub || exit 1
+check_commands 2
+cd .. || exit 1
+
+# Locked mode does not take a damaged lockfile for none, and leaves it alone.
+assert_fail_contains "mise install --locked 2>&1" "http:probe@1.0.0 is not in the lockfile"
+assert_fail "mise env --locked"
+assert_contains "mise ls 2>&1" "failed to read lockfile"
+printf '\xff\xfe' | cmp - mise.lock || fail "mise.lock was changed"

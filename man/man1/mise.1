@@ -413,11 +413,14 @@ Show each setting in `[bootstrap.settings]` and its current value
 \fBbootstrap ssh\fR
 Manage SSH trust from `[bootstrap.ssh]`
 .TP
+\fBbootstrap ssh agent\fR
+Serve this machine's TPM keys to ssh
+.TP
 \fBbootstrap ssh apply\fR
-Write the configured authorized keys and ~/.ssh/config Host entries
+Write the configured authorized keys and ~/.ssh/config Host entries, and create missing hardware keys
 .TP
 \fBbootstrap ssh status\fR
-Show the state of the configured authorized keys and ~/.ssh/config Host entries
+Show the state of the configured authorized keys, ~/.ssh/config Host entries, and hardware keys
 .TP
 \fBbootstrap status\fR
 Show the state of every configured bootstrap part
@@ -3587,7 +3590,7 @@ The first time, the one that runs `install`; installing again keeps the pinned o
 \fB\-\-user\fR \fI<NAME>\fR
 The account the bootstrap acts for, such as the one that owns Homebrew
 
-The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per\-user macOS preferences, LaunchAgents, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself. Installing again keeps the pinned one.
+The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per\-user macOS preferences, LaunchAgents, systemd user units, user services, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself. Installing again keeps the pinned one.
 .TP
 \fB\-\-no\-user\fR
 Clear the pinned account, so root acts for itself
@@ -4624,6 +4627,9 @@ declared keys and keeps the others; `mode = "exact"` removes every key the
 config does not declare, after saving the old file next to it.
 `[bootstrap.ssh.config]` keeps `Host` entries in a marked region of your
 `~/.ssh/config` and leaves the rest of the file alone.
+`[bootstrap.ssh.hardware_keys.<user>]` creates a key for a user in the
+Mac's Secure Enclave or in the TPM on Linux, unless it exists, and prints
+its public half.
 
 Over SSH, or under sudo, an exact entry for the user you log in as is
 refused when none of its keys is authorized now (or, when sshd exposes it,
@@ -4656,8 +4662,38 @@ Apply without a prompt
 .RS 4
 mise bootstrap ssh apply \-\-yes
 .RE
+.SH "MISE BOOTSTRAP SSH AGENT"
+Serve this machine's TPM keys to ssh
+
+ssh can only use a key that a TPM holds through an agent. This one serves
+every key in your `~/.ssh` that `[bootstrap.ssh.hardware_keys]` created on
+Linux, until you stop it. Point ssh at its socket with
+`identity_agent = "~/.ssh/tpm\-agent.sock"` in `[bootstrap.ssh.config]`.
+
+It reads the keys anew for each request, so a key that is added later needs
+no restart. It holds no secrets and refuses to add or remove keys.
+
+On macOS ssh reaches the Secure Enclave without an agent.
+.PP
+\fBUsage:\fR mise bootstrap ssh agent [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-socket\fR \fI<PATH>\fR
+The socket to listen on, ~/.ssh/tpm\-agent.sock by default
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+Listen on ~/.ssh/tpm\-agent.sock until stopped
+.PP
+.RS 4
+mise bootstrap ssh agent
+.RE
 .SH "MISE BOOTSTRAP SSH APPLY"
-Write the configured authorized keys and ~/.ssh/config Host entries
+Write the configured authorized keys and ~/.ssh/config Host entries, and create missing hardware keys
 .PP
 \fBUsage:\fR mise bootstrap ssh apply [OPTIONS]
 .PP
@@ -4674,7 +4710,7 @@ Skip the confirmation prompt
 Apply an exact authorized_keys entry even when it could lock you out
 .TP
 \fB\-\-authorized\-keys\fR
-Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries
+Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries or hardware keys
 .TP
 \fB\-\-except\-user\fR \fI<USER>\fR
 Leave this user's authorized keys as they are; repeat for more
@@ -4695,7 +4731,7 @@ Apply SSH changes without prompting
 mise bootstrap ssh apply \-\-yes
 .RE
 .SH "MISE BOOTSTRAP SSH STATUS"
-Show the state of the configured authorized keys and ~/.ssh/config Host entries
+Show the state of the configured authorized keys, ~/.ssh/config Host entries, and hardware keys
 .PP
 \fBUsage:\fR mise bootstrap ssh status [OPTIONS]
 .PP
@@ -11523,6 +11559,8 @@ Select nuget explicitly to update the NuGet packages in project files,
 Directory.Packages.props, global.json and .NET tool manifests. A
 packages.lock.json is refreshed with `dotnet restore`. Add \-\-bump for new
 major versions.
+Select maven explicitly to update dependencies, BOMs, plugins and parents
+in pom.xml files. Maven is not run. Add \-\-bump for new major versions.
 Select docker explicitly to pin the container images in Dockerfiles,
 Compose files and GitHub workflows. Add \-\-bump for numeric tags.
 Select kubernetes explicitly to do the same in Kubernetes manifests, which
@@ -11562,15 +11600,15 @@ Raise requirements and Terraform constraints, advance Docker tags or allow major
 Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and, except for Terraform, complex ranges. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
 .TP
 \fB\-\-package\fR \fI<NAME>\fR
-Select packages for Bundler, Cargo, Go, Composer, NuGet, submodules, Nix inputs, Terraform, planners or \-\-bump (repeatable)
+Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, submodules, Nix inputs, Terraform, planners or \-\-bump (repeatable)
 .TP
 \fB\-\-exclude\-path\fR \fI<PATH>\fR
-Skip this project\-relative file or directory with nuget, docker, kubernetes, helm or terraform (repeatable)
+Skip this project\-relative file or directory with nuget, maven, docker, kubernetes, helm or terraform (repeatable)
 .TP
 \fB\-\-exclude\-package\fR \fI<NAME>\fR
 Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
 
-A glob for Cargo, npm, Go, Bundler, Composer, NuGet and planners, such as `aws\-*`, and an exact name for github\-actions, docker, kubernetes, helm, git\-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. uv and custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
+A glob for Cargo, npm, Go, Bundler, Composer, NuGet, Maven and planners, such as `aws\-*`, and an exact name for github\-actions, docker, kubernetes, helm, git\-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. uv and custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
 .TP
 \fB\-\-allowed\-version\fR \fI<NAME=RANGE>\fR
 Take only releases of a Cargo or npm package within a range, as in 'typescript=<7' (repeatable)
@@ -11578,7 +11616,7 @@ Take only releases of a Cargo or npm package within a range, as in 'typescript=<
 NAME is a glob, and RANGE is what Cargo or npm calls one. Limits \-\-bump as well as updates within the requirement. Cargo needs 1.97 or newer.
 .TP
 \fB\-\-age\-exclude\fR \fI<NAME>\fR
-Exempt a crate, npm, Composer or NuGet package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from \-\-minimum\-release\-age (repeatable)
+Exempt a crate, npm, Composer, NuGet or Maven package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from \-\-minimum\-release\-age (repeatable)
 .TP
 \fB\-\-json\fR
 Print proposed changes with \-\-dry\-run for a planner or \-\-bump
@@ -11589,7 +11627,7 @@ Preview changes from planners and print other commands without running them
 \fB\-\-pr\fR
 Commit the update to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
 
-Works with every provider, and with \-\-bump and \-\-package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests \-\-bump edits, composer.lock, the files nuget, docker, kubernetes, helm, github\-actions and terraform edit, flake.lock, or the commits git\-submodule records) to the `mise/deps\-<provider>` branch, or `mise/deps` without a provider (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`\-\-pr\-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The package managers and commands it runs do not see the token variables of GitHub or of the service the project is on, except for the git commands of git\-submodule itself. GitLab's `CI_JOB_TOKEN` stays, as its package registries need it. The checkout is left as it was.
+Works with every provider, and with \-\-bump and \-\-package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests \-\-bump edits, composer.lock, the files nuget, maven, docker, kubernetes, helm, github\-actions and terraform edit, flake.lock, or the commits git\-submodule records) to the `mise/deps\-<provider>` branch, or `mise/deps` without a provider (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`\-\-pr\-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The package managers and commands it runs do not see the token variables of GitHub or of the service the project is on, except for the git commands of git\-submodule itself. GitLab's `CI_JOB_TOKEN` stays, as its package registries need it. The checkout is left as it was.
 
 A later run force\-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
 

@@ -346,9 +346,9 @@ mod tests {
         let declarations = install_dependency_declarations(&request("cargo:eza", ""));
         declarations.validate().unwrap();
         let names = names(&declarations);
-        assert!(names.contains(&"rust".to_string()));
-        assert!(names.contains(&"cargo-binstall".to_string()));
-        assert!(names.contains(&"sccache".to_string()));
+        assert!(names.iter().any(|i| i == "rust"));
+        assert!(names.iter().any(|i| i == "cargo-binstall"));
+        assert!(names.iter().any(|i| i == "sccache"));
     }
 
     #[tokio::test]
