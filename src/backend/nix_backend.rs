@@ -369,7 +369,11 @@ impl Backend for NixBackend {
                 catalog::left_out(error, &self.tool_name(), &platform, &tv.version, pinned).await
         {
             // Lock the platforms that have this version, instead of none.
-            warn_once!("{message}");
+            if tv.lock_unsupported_platforms.contains(&platform) {
+                debug!("{message}");
+            } else {
+                warn_once!("{message}");
+            }
             return Err(crate::errors::Error::UnsupportedTarget(message).into());
         }
         #[cfg(nix_store)]
