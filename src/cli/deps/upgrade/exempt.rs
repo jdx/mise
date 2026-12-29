@@ -296,11 +296,9 @@ impl ProjectLock {
         let before = uv_packages(before)?;
         // The same version from another index is another release.
         let before: BTreeSet<_> = before.iter().map(UvPackage::id).collect();
-        let public = public_packages(&self.lockfile, after)?;
-        let is_fix = |UvPackage { name, version, .. }: &UvPackage| {
-            let mut public = public.iter();
-            self.is_fix(name, version)
-                && public.any(|(n, v, source)| (n, v) == (name, version) && *source == Source::PyPi)
+        let is_fix = |package: &UvPackage| {
+            package.registry.as_deref() == Some("https://pypi.org/simple")
+                && self.is_fix(&package.name, &package.version)
         };
         let is_young = |package: &UvPackage| match package.dates {
             Some((first, _)) => first > cutoff,
@@ -1091,6 +1089,13 @@ mod tests {
         let pypi = Some("https://pypi.org/simple".to_string());
         let release = ("a".to_string(), "1.0.0".to_string(), pypi);
         assert_eq!(young(&before), BTreeSet::from([release]));
+        // One for each platform: only the one from PyPI is known to have the fix.
+        let lock = self::lock(dir.path(), &[("a", "1.0.0")]);
+        let both = format!("{after}{before}");
+        let young = lock.too_young("", &both, lock.cutoff.unwrap()).unwrap();
+        let other = Some("https://example.com/simple".to_string());
+        let release = ("a".to_string(), "1.0.0".to_string(), other);
+        assert_eq!(young, BTreeSet::from([release]));
     }
 
     #[test]
