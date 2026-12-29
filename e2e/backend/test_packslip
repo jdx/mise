@@ -129,5 +129,25 @@ assert_fail_contains "mise install 'packslip:jdx/packslip[variant=nope]@0'" "no 
 # only changes the artifact chosen, and that choice is made again on reading.
 assert_not_contains "MISE_DEBUG=1 mise latest packslip:jdx/packslip@0 2>&1" "verifying for resolution"
 
+# `mise upgrade` names the release a cutoff hides, which takes a lookup that
+# applies no cutoff at all. 0.2.0 came out on 2026-09-03 and 0.3.1 two days later.
+mkdir -p cutoff && cd cutoff
+cat <<EOF >mise.toml
+[tools]
+"packslip:github.com/jdx/packslip" = "0"
+packslip = "latest"
+EOF
+export MISE_MINIMUM_RELEASE_AGE=2026-09-04T00:00:00Z
+upgrade="mise upgrade --dry-run"
+assert_contains "$upgrade packslip:github.com/jdx/packslip 2>&1" "release 0.3.1"
+assert_contains "$upgrade packslip:github.com/jdx/packslip 2>&1" "latest eligible release is 0.2.0"
+# `0s` hides nothing, as a flag or as the setting, so nothing is skipped for its date.
+for tool in packslip:github.com/jdx/packslip packslip; do
+  assert_not_contains "MISE_DEBUG=1 $upgrade $tool --minimum-release-age 0s 2>&1" "after the allowed cutoff"
+  assert_not_contains "MISE_DEBUG=1 MISE_MINIMUM_RELEASE_AGE=0s $upgrade $tool 2>&1" "after the allowed cutoff"
+done
+export MISE_MINIMUM_RELEASE_AGE=0
+cd ..
+
 # A release that carries no packslip is refused rather than guessed at.
 assert_fail_contains "mise install packslip:jdx/mise-test-fixtures@1.0.0" "no release"
