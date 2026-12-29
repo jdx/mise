@@ -48,9 +48,6 @@ pub async fn exit_signal() -> i32 {
 
 /// Let builds end in order, unless Ctrl-C is pressed (again).
 async fn finish_guarded_work() {
-    if !wind_down::active() {
-        return;
-    }
     tokio::select! {
         done = wind_down::finished() => if !done {
             log::warn!("a build did not stop in time, so it may still be running");
@@ -101,6 +98,7 @@ mod tests {
         };
         tokio::join!(finish_guarded_work(), second);
         assert!(wind_down::active() && started.elapsed() < wind_down::LIMIT / 2);
+        wind_down::leave();
         drop(build);
         finish_guarded_work().await;
     }

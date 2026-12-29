@@ -14,6 +14,9 @@ pub const LIMIT: Duration = Duration::from_secs(10);
 
 static GUARDS: AtomicUsize = AtomicUsize::new(0);
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// mise exits once the guards are gone, and [`leave`] was called for that.
+static ENDING: AtomicBool = AtomicBool::new(false);
+static LEFT: AtomicBool = AtomicBool::new(false);
 /// The SIGTERM or SIGHUP that arrived while a guard lived, or 0.
 static TERMINATION: AtomicI32 = AtomicI32::new(0);
 
@@ -29,12 +32,33 @@ pub fn guard() -> Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if requested() {
+        let interrupted = requested();
+        if interrupted {
             INTERRUPTED.store(true, Ordering::SeqCst);
         }
         GUARDS.fetch_sub(1, Ordering::SeqCst);
         termination::unwatch();
+        // The caller would now report that its work failed. Let `main` drop what would show
+        // that first. If Ctrl-C only stops what a command runs, nothing exits, so go on soon.
+        if interrupted {
+            wait_for(&ENDING, Duration::from_millis(50));
+            if ENDING.load(Ordering::SeqCst) {
+                wait_for(&LEFT, Duration::from_secs(1));
+            }
+        }
     }
+}
+
+fn wait_for(flag: &AtomicBool, limit: Duration) {
+    let started = std::time::Instant::now();
+    while !flag.load(Ordering::SeqCst) && started.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// mise exits, and the command that was running is dropped. Guarded work may return.
+pub fn leave() {
+    LEFT.store(true, Ordering::SeqCst);
 }
 
 /// Whether some work still has to end in order.
@@ -52,8 +76,9 @@ pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }
 
-/// Wait until no guard is left, up to [`LIMIT`]. Returns whether that is so.
+/// Before mise exits, wait until no guard is left, up to [`LIMIT`]. Returns whether that is so.
 pub async fn finished() -> bool {
+    ENDING.store(true, Ordering::SeqCst);
     let started = std::time::Instant::now();
     let mut told = false;
     while active() {

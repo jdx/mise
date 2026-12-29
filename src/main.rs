@@ -157,6 +157,8 @@ fn main() -> ExitCode {
         Err(err) => match exit::requested_exit_code(&err) {
             Some(code) => {
                 exit::kill_all();
+                #[cfg(unix)]
+                mise_util::wind_down::leave();
                 (code, true)
             }
             None => {
