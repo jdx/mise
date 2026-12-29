@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use eyre::{Context, Result, bail};
+use jdx_err::{Context, Result, bail};
 use serde::Deserialize;
 
 use mise_util::cmd::{RunningPidGuard, prepare_noninteractive_child};

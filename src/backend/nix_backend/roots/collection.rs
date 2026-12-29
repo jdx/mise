@@ -6,11 +6,11 @@ use super::{
 };
 use crate::config::Settings;
 use crate::dirs;
-use eyre::{Result, WrapErr, ensure};
 use jdix_lib::nix::{
     Client, Object,
     gc::{Collected, Registry, Root, RootKind},
 };
+use jdx_err::{Result, WrapErr, ensure};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::MetadataExt;

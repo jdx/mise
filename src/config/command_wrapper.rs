@@ -8,7 +8,7 @@ pub use mise_config::wrappers::{CommandWrapper, CommandWrapperOptions};
 pub(crate) fn add_rust_wrapper<'a>(
     wrappers: &mut IndexMap<String, CommandWrapper>,
     tools: impl IntoIterator<Item = &'a crate::toolset::ToolRequest>,
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     use crate::args::BackendArg;
     use crate::backend::options::BackendOptions;
     use crate::toolset::ToolOptionSource;
@@ -50,7 +50,7 @@ pub(crate) fn add_rust_wrapper<'a>(
         .iter()
         .any(|tool| tool.ba().short == mbx.short || tool.ba().full() == mbx.full())
     {
-        eyre::bail!(
+        jdx_err::bail!(
             "rust's mr_boxington option requires mr-boxington in [tools]; add `mr-boxington = \"latest\"`"
         );
     }

@@ -1,7 +1,7 @@
 //! Tool options a backend renders again once the version and platform are known: the template
 //! code kept out of the config-load render and put back afterwards.
 
-use eyre::eyre;
+use jdx_err::err;
 use std::fmt::Debug;
 
 use crate::tera::contains_template_syntax;
@@ -102,9 +102,9 @@ impl Deferred {
 /// in the backend's render only the deferred code and the spans marked with
 /// [`crate::tera::mark_deferred`] are template code.
 pub(crate) fn render_option_for_backend(
-    shield: eyre::Result<(String, Deferred)>,
-    render: impl FnOnce(&str) -> eyre::Result<String>,
-) -> eyre::Result<String> {
+    shield: jdx_err::Result<(String, Deferred)>,
+    render: impl FnOnce(&str) -> jdx_err::Result<String>,
+) -> jdx_err::Result<String> {
     let (shielded, deferred) = shield?;
     let rendered = crate::tera::escape_rendered_data(&render(&shielded)?)?;
     Ok(deferred.restore(rendered))
@@ -194,8 +194,8 @@ pub(super) fn scan_template(input: &str) -> TemplateScan<'_> {
 
 /// The error for code to keep for the backend's render that sits in a section (see
 /// [`TemplateScan`]).
-fn deferred_code_in_section(code: &str) -> eyre::Report {
-    eyre!(
+fn deferred_code_in_section(code: &str) -> jdx_err::Report {
+    err!(
         "`{code}` is inside a `{{% filter %}}`, `{{% macro %}}` or `{{% set %}}` section, \
          which would change it before the backend renders it; move it out of the section"
     )
@@ -210,7 +210,7 @@ fn deferred_code_in_section(code: &str) -> eyre::Report {
 /// A block in a `{% filter %}`, `{% macro %}` or block `{% set %}` section renders here as
 /// the text it holds, so the section acts on it, when that text has no template syntax; one
 /// that holds code for the backend is an error, since the section would act on the marker.
-pub(crate) fn shield_raw_blocks(input: &str) -> eyre::Result<(String, Deferred)> {
+pub(crate) fn shield_raw_blocks(input: &str) -> jdx_err::Result<(String, Deferred)> {
     let mut deferred = Deferred::default();
     // Most option values hold no block, and the first use of the regex
     // compiles it, which costs more than everything else a command does here.
@@ -255,7 +255,7 @@ pub(crate) fn shield_raw_blocks(input: &str) -> eyre::Result<(String, Deferred)>
 /// a section is an error for the same reason. A bare `{{ version }}` in a section is left to the
 /// render: it may read a local `version`, and a section that changes the placeholder makes
 /// [`crate::tera::escape_rendered_data`] fail.
-pub(super) fn shield_version_expressions(input: &str) -> eyre::Result<(String, Deferred)> {
+pub(super) fn shield_version_expressions(input: &str) -> jdx_err::Result<(String, Deferred)> {
     let (input, mut deferred) = shield_raw_blocks(input)?;
     if !input.contains("{{") {
         return Ok((input, deferred));

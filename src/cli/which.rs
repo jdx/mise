@@ -5,8 +5,8 @@ use crate::config::Config;
 use crate::dirs;
 use crate::file;
 use crate::toolset::{Toolset, ToolsetBuilder};
-use eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 
 /// Show the path a tool's executable resolves to
 ///

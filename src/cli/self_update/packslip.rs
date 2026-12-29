@@ -5,7 +5,7 @@ use std::path::Path;
 
 use ::packslip::forge::{Expected, ForgePin};
 use ::packslip::{Options, Verified};
-use eyre::{Result, WrapErr, ensure, eyre};
+use jdx_err::{Result, WrapErr, ensure, err};
 
 const PROJECT: &str = "github.com/jdx/mise";
 // GitHub repository IDs survive renames and transfers. Do not resolve this
@@ -24,7 +24,7 @@ fn expected(pin: &ForgePin) -> Expected<'_> {
 }
 
 fn verify_manifest(bundle: &str, artifacts: &[&Path]) -> Result<Verified> {
-    let root = ::packslip::sigstore::trusted_root(None).map_err(|err| eyre!("{err}"))?;
+    let root = ::packslip::sigstore::trusted_root(None).map_err(|err| err!("{err}"))?;
     let pin = ForgePin::of(PROJECT, REPOSITORY_ID);
     let accepted = ::packslip::verify_forge(
         bundle,
@@ -35,7 +35,7 @@ fn verify_manifest(bundle: &str, artifacts: &[&Path]) -> Result<Verified> {
         },
         artifacts,
     )
-    .map_err(|err| eyre!("self-update packslip verification failed: {err}"))?;
+    .map_err(|err| err!("self-update packslip verification failed: {err}"))?;
     check_repository_id(&accepted.check)?;
     Ok(accepted.verified)
 }
@@ -74,7 +74,7 @@ fn check_release(
     let logged: jiff::Timestamp = verified
         .logged_at
         .as_deref()
-        .ok_or_else(|| eyre!("self-update packslip has no verified transparency-log timestamp"))?
+        .ok_or_else(|| err!("self-update packslip has no verified transparency-log timestamp"))?
         .parse()
         .wrap_err("invalid packslip log timestamp")?;
     if let Some(before) = before {
@@ -169,7 +169,7 @@ mod tests {
                     Some("https://token.actions.githubusercontent.com"),
                     Some(source),
                 )
-                .map_err(|err| eyre!("{err}"))
+                .map_err(|err| err!("{err}"))
                 .and_then(|check| check_repository_id(&check))
             };
             check(&source).unwrap();

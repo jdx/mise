@@ -7,7 +7,7 @@ description = "The mise.toml declaration types"
 repository = "https://github.com/jdx/mise"
 
 [dependencies]
-eyre = "0.6"
+jdx-err = "0.1"
 globset = "0.4"
 heck = "0.5"
 indexmap = { version = "2", features = ["serde"] }

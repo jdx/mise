@@ -7,7 +7,7 @@ use crate::backend::static_helpers::{
 };
 use crate::backend::{http, s3};
 use crate::toolset::ToolVersionOptions;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 /// The ordering policy a backend applies to remote versions.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

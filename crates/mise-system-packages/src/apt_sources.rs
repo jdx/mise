@@ -26,10 +26,10 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::{bail, eyre};
+use jdx_err::{bail, err};
 use serde::Deserialize;
 
-use eyre::Result;
+use jdx_err::Result;
 use mise_ui::sudo;
 use mise_util::http::HTTP_FETCH;
 
@@ -126,7 +126,7 @@ impl AptSource {
                 .map(Fingerprints::into_vec)
                 .unwrap_or_default(),
         )
-        .map_err(|err| eyre!("{name}: {err}"))?;
+        .map_err(|err| err!("{name}: {err}"))?;
         for (field, value) in [
             ("ppa", &config.ppa),
             ("uris", &config.uris),
@@ -158,7 +158,7 @@ impl AptSource {
                     given.join(", ")
                 );
             }
-            let (owner, archive) = parse_ppa(&ppa).map_err(|err| eyre!("{name}: {err}"))?;
+            let (owner, archive) = parse_ppa(&ppa).map_err(|err| err!("{name}: {err}"))?;
             if fingerprints.len() > 1 {
                 bail!("{name}: a PPA has a single signing key; give one fingerprint");
             }
@@ -366,7 +366,7 @@ impl AptSource {
         debug!("apt source {}: fetching signing key {url}", self.name);
         let data = HTTP_FETCH.get_bytes(&url).await?;
         let keys = mise_util::gpg::parse_keyring(data.as_ref())
-            .map_err(|err| eyre!("{}: reading the key from {url}: {err}", self.name))?;
+            .map_err(|err| err!("{}: reading the key from {url}: {err}", self.name))?;
         Ok(armor(&select_keys(&self.name, &url, keys, &fingerprints)?))
     }
 }
@@ -513,7 +513,7 @@ async fn launchpad_fingerprint(owner: &str, archive: &str) -> Result<String> {
     let archive_info: Archive = HTTP_FETCH
         .json(&url)
         .await
-        .map_err(|err| eyre!("looking up ppa:{owner}/{archive} on Launchpad: {err}"))?;
+        .map_err(|err| err!("looking up ppa:{owner}/{archive} on Launchpad: {err}"))?;
     let Some(fingerprint) = archive_info.signing_key_fingerprint else {
         bail!(
             "ppa:{owner}/{archive} has no signing key yet; Launchpad creates one after its first build"
@@ -521,7 +521,7 @@ async fn launchpad_fingerprint(owner: &str, archive: &str) -> Result<String> {
     };
     normalize_fingerprints(vec![fingerprint])?
         .pop()
-        .ok_or_else(|| eyre!("ppa:{owner}/{archive}: Launchpad returned an empty fingerprint"))
+        .ok_or_else(|| err!("ppa:{owner}/{archive}: Launchpad returned an empty fingerprint"))
 }
 
 /// apt reads only files in `sources.list.d` whose names are made of letters,
@@ -633,7 +633,7 @@ pub(crate) struct Applied {
     /// The sources that could not be brought to their declared state, such
     /// as an unreachable key URL. One failing source does not stop the others
     /// or the refresh.
-    pub(crate) failures: Vec<eyre::Report>,
+    pub(crate) failures: Vec<jdx_err::Report>,
 }
 
 /// Bring every source to its declared state, then refresh package lists if
@@ -696,7 +696,7 @@ pub(crate) async fn apply(sources: &[AptSource], dry_run: bool, ask: bool) -> Re
                         .map_or("an unknown version of apt".to_string(), |(major, minor)| {
                             format!("apt {major}.{minor}")
                         });
-                    applied.failures.push(eyre!(
+                    applied.failures.push(err!(
                         "{found} cannot be relied on to read signing keys embedded in a source \
                          file; [bootstrap.apt.sources] needs apt 2.4 or newer"
                     ));
@@ -917,7 +917,7 @@ fn removal(source: &AptSource) -> Result<Option<Removal<'_>>> {
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
         Err(err) => {
-            return Err(eyre!(err).wrap_err(format!(
+            return Err(err!(err).wrap_err(format!(
                 "apt source {}: reading {}",
                 source.name,
                 path.display()

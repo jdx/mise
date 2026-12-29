@@ -27,9 +27,9 @@ use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-use eyre::{WrapErr, bail};
+use jdx_err::{WrapErr, bail};
 
-use eyre::Result;
+use jdx_err::Result;
 
 struct Replacement {
     pub placeholder: &'static [u8],

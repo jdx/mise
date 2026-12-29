@@ -149,7 +149,7 @@ fn interrupt_cases(modes: &[&str]) -> Result<()> {
                 drop(terminal.master);
                 let _ = helper.kill();
                 let _ = helper.wait();
-                eyre::bail!("{mode}: app did not stop");
+                jdx_err::bail!("{mode}: app did not stop");
             }
             thread::sleep(Duration::from_millis(10));
         }

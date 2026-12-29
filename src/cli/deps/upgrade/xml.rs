@@ -2,7 +2,7 @@
 //! touching the rest of it.
 use std::ops::Range;
 
-use eyre::Result;
+use jdx_err::Result;
 use roxmltree::{Attribute, Document, Node};
 
 /// A value as the file has it, and where.

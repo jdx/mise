@@ -1,4 +1,4 @@
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 use landlock::{
     ABI, AccessFs, AccessNet, BitFlags, Compatible, NetPort, PathBeneath, PathFd, Ruleset,
     RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope,
@@ -37,7 +37,7 @@ fn add_read_rule(
     match PathFd::new(path) {
         Ok(fd) => ruleset
             .add_rule(PathBeneath::new(fd, access))
-            .map_err(|e| eyre!("landlock add_rule failed for {path}: {e}")),
+            .map_err(|e| err!("landlock add_rule failed for {path}: {e}")),
         Err(_) => Ok(ruleset), // Path doesn't exist, skip
     }
 }
@@ -50,7 +50,7 @@ fn add_path_rule(
     match PathFd::new(path) {
         Ok(fd) => ruleset
             .add_rule(PathBeneath::new(fd, access))
-            .map_err(|e| eyre!("landlock add_rule failed for {}: {e}", path.display())),
+            .map_err(|e| err!("landlock add_rule failed for {}: {e}", path.display())),
         Err(_) => {
             // Landlock requires existing paths, so a rule naming one that is not
             // there yet — --allow-write=./dist before dist is created — has to be
@@ -155,11 +155,11 @@ fn create_ruleset(
     let mut ruleset = ruleset
         .set_compatibility(landlock::CompatLevel::BestEffort)
         .handle_access(handled_access)
-        .map_err(|e| eyre!("failed to create landlock ruleset: {e}"))?;
+        .map_err(|e| err!("failed to create landlock ruleset: {e}"))?;
     if config.effective_deny_net() {
         ruleset = ruleset
             .handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)
-            .map_err(|e| eyre!("failed to create landlock ruleset: {e}"))?;
+            .map_err(|e| err!("failed to create landlock ruleset: {e}"))?;
     }
     if !config.allow_connect_port.is_empty() {
         ruleset =
@@ -167,7 +167,7 @@ fn create_ruleset(
     }
     let ruleset = ruleset
         .create()
-        .map_err(|e| eyre!("failed to create landlock ruleset: {e}"))?;
+        .map_err(|e| err!("failed to create landlock ruleset: {e}"))?;
     add_tcp_connect_rules(ruleset, config)
 }
 
@@ -176,7 +176,7 @@ fn require_tcp_port_support(ruleset: Ruleset) -> Result<Ruleset> {
         .set_compatibility(landlock::CompatLevel::HardRequirement)
         .handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)
         .map_err(|err| {
-            eyre!(
+            err!(
                 "sandbox: --allow-connect-port requires Landlock ABI 4 (Linux 6.7 or later): {err}"
             )
         })
@@ -193,7 +193,7 @@ fn add_tcp_connect_rules(
                     .set_compatibility(landlock::CompatLevel::HardRequirement),
             )
             .map_err(|err| {
-                eyre!("failed to add Landlock TCP connect rule for port {port}: {err}")
+                err!("failed to add Landlock TCP connect rule for port {port}: {err}")
             })?;
     }
     Ok(ruleset)
@@ -201,27 +201,27 @@ fn add_tcp_connect_rules(
 
 /// Explain why the kernel cannot enforce `required`, naming the right that a
 /// still-common kernel lacks when that is the only one missing.
-fn unsupported_error(required: BitFlags<AccessFs>, err: impl std::fmt::Display) -> eyre::Report {
+fn unsupported_error(required: BitFlags<AccessFs>, err: impl std::fmt::Display) -> jdx_err::Report {
     let only_truncate_missing = required.contains(AccessFs::Truncate)
         && Ruleset::default()
             .set_compatibility(landlock::CompatLevel::HardRequirement)
             .handle_access(required & !AccessFs::Truncate)
             .is_ok();
     if required.contains(AccessFs::ResolveUnix) {
-        return eyre!(
+        return err!(
             "sandbox: Landlock on this kernel cannot restrict Unix sockets, \
              so mise will not run the command with --deny-unix or --allow-unix ({err}). \
              Restricting Unix sockets needs Linux 7.1 or later."
         );
     }
     if only_truncate_missing {
-        eyre!(
+        err!(
             "sandbox: Landlock on this kernel cannot stop a command from truncating files, \
              so mise will not run it with a write restriction ({err}). \
              Restricting writes needs Linux 6.2 or later."
         )
     } else {
-        eyre!("sandbox: Landlock on this kernel cannot enforce the requested restrictions ({err})")
+        err!("sandbox: Landlock on this kernel cannot enforce the requested restrictions ({err})")
     }
 }
 
@@ -362,9 +362,9 @@ pub(super) fn apply_landlock(
 
     let status = ruleset
         .restrict_self()
-        .map_err(|e| eyre!("failed to apply landlock restrictions: {e}"))?;
+        .map_err(|e| err!("failed to apply landlock restrictions: {e}"))?;
     if status.ruleset == RulesetStatus::NotEnforced || !status.no_new_privs {
-        eyre::bail!("failed to apply landlock restrictions: {status:?}");
+        jdx_err::bail!("failed to apply landlock restrictions: {status:?}");
     }
 
     Ok(())
@@ -395,12 +395,12 @@ fn create_network_domain(config: &SandboxConfig) -> Result<Option<landlock::Rule
         Err(err) => return Err(err),
     };
     let refer: BitFlags<AccessFs> = AccessFs::Refer.into();
-    let root = PathFd::new("/").map_err(|e| eyre!("failed to open / for landlock: {e}"))?;
+    let root = PathFd::new("/").map_err(|e| err!("failed to open / for landlock: {e}"))?;
     let ruleset = ruleset
         .handle_access(refer)
         .and_then(|r| r.create())
         .and_then(|r| r.add_rule(PathBeneath::new(root, refer)))
-        .map_err(|e| eyre!("failed to create landlock ruleset: {e}"))?;
+        .map_err(|e| err!("failed to create landlock ruleset: {e}"))?;
     add_tcp_connect_rules(ruleset, config).map(Some)
 }
 
@@ -410,9 +410,9 @@ fn apply_network_domain(config: &SandboxConfig) -> Result<()> {
     };
     let status = ruleset
         .restrict_self()
-        .map_err(|e| eyre!("failed to apply landlock restrictions: {e}"))?;
+        .map_err(|e| err!("failed to apply landlock restrictions: {e}"))?;
     if status.ruleset == RulesetStatus::NotEnforced || !status.no_new_privs {
-        eyre::bail!("failed to apply landlock restrictions: {status:?}");
+        jdx_err::bail!("failed to apply landlock restrictions: {status:?}");
     }
     Ok(())
 }

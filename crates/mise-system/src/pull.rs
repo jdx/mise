@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::IndexMap;
+use jdx_err::{Result, WrapErr, bail, err};
 use serde::{Deserialize, Serialize};
 
 use crate::last_applied::StepCounts;
@@ -837,7 +837,7 @@ pub fn rfc3339(secs: u64) -> String {
 pub fn write_file(path: &Path, content: impl AsRef<[u8]>, mode: u32) -> Result<()> {
     let dir = path
         .parent()
-        .ok_or_else(|| eyre!("{} has no parent directory", path.display()))?;
+        .ok_or_else(|| err!("{} has no parent directory", path.display()))?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)
         .wrap_err_with(|| format!("creating a file in {}", dir.display()))?;
     temp.write_all(content.as_ref())?;
@@ -934,9 +934,9 @@ fn root_only(meta: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
-fn refuse(path: &Path, meta: &std::fs::Metadata) -> eyre::Report {
+fn refuse(path: &Path, meta: &std::fs::Metadata) -> jdx_err::Report {
     use std::os::unix::fs::MetadataExt;
-    eyre!(
+    err!(
         "refusing {}: it must be owned by root and writable only by root (owner {}, mode {:o})",
         path.display(),
         meta.uid(),
@@ -1067,7 +1067,7 @@ pub fn local_repository_path(repository: &str) -> Result<Option<PathBuf>> {
             .wrap_err_with(|| format!("{repository} is not a valid file URL"))?;
         let path = url
             .to_file_path()
-            .map_err(|()| eyre!("{repository} does not name a local path"))?;
+            .map_err(|()| err!("{repository} does not name a local path"))?;
         return Ok(Some(path));
     }
     Ok(Path::new(repository)
@@ -1205,7 +1205,7 @@ fn tools() -> Result<&'static Tools> {
     TOOLS
         .get_or_init(|| find_tools().map_err(|err| format!("{err:#}")))
         .as_ref()
-        .map_err(|err| eyre!("{err}"))
+        .map_err(|err| err!("{err}"))
 }
 
 #[cfg(unix)]
@@ -1220,7 +1220,7 @@ fn find_tools() -> Result<Tools> {
     let dirs = root_only_path_dirs();
     let find = |name: &str| -> Result<PathBuf> {
         find_root_only_program(&dirs, name).ok_or_else(|| {
-                eyre!(
+                err!(
                     "pull mode found no {name} that only root can change on PATH; install one in a root-owned directory such as /usr/bin"
                 )
             })
@@ -1442,7 +1442,7 @@ pub fn verify(paths: &Paths, pin: &Pin, commit: &str) -> Result<Signature> {
     let signers = paths.allowed_signers(pin);
     let signers = signers
         .to_str()
-        .ok_or_else(|| eyre!("the pull directory must be a UTF-8 path"))?;
+        .ok_or_else(|| err!("the pull directory must be a UTF-8 path"))?;
     let ssh_program = format!("gpg.ssh.program={}", tools()?.ssh_keygen.display());
     let configure = |command: &mut Command| {
         command

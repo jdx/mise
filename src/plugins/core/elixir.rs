@@ -19,8 +19,8 @@ use crate::{
 };
 use crate::{env, file, plugins};
 use async_trait::async_trait;
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 use versions::Versioning;
 use xx::regex;
 
@@ -223,7 +223,7 @@ impl Backend for ElixirPlugin {
         config: &Arc<Config>,
         _ts: &Toolset,
         tv: &ToolVersion,
-    ) -> eyre::Result<BTreeMap<String, String>> {
+    ) -> jdx_err::Result<BTreeMap<String, String>> {
         let mut map = BTreeMap::new();
         let mut set = |k: &str, v: PathBuf| {
             map.insert(k.to_string(), v.to_string_lossy().to_string());

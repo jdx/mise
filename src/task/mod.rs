@@ -5,9 +5,9 @@ use crate::tera::{contains_template_syntax, get_tera, render_str};
 use crate::ui::tree::TreeItem;
 use crate::{dirs, env, file};
 use console::{measure_text_width, truncate_str};
-use eyre::{Result, WrapErr};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr};
 use petgraph::prelude::*;
 use serde::Serialize;
 use std::borrow::Cow;
@@ -754,7 +754,7 @@ impl Task {
         false
     }
 
-    pub(crate) fn shell(&self) -> eyre::Result<Option<Vec<String>>> {
+    pub(crate) fn shell(&self) -> jdx_err::Result<Option<Vec<String>>> {
         let Some(shell) = self.shell.as_ref() else {
             return Ok(None);
         };

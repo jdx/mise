@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail, ensure, eyre};
+use jdx_err::{Result, WrapErr, bail, ensure, err};
 use jiff::Timestamp;
 
 use crate::config::Settings;
@@ -110,7 +110,7 @@ impl GitRepo {
             });
         }
         found.ok_or_else(|| {
-            eyre!(
+            err!(
                 "{git_ref} of {} has no commit older than the minimum_release_age cutoff {cutoff}",
                 self.url
             )

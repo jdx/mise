@@ -17,7 +17,7 @@ use crate::install_before::release_age_list_window_for_cutoff;
 use crate::registry::{REGISTRY, RegistryTool};
 use crate::toolset::{ToolOptionSource, ToolVersionOptions};
 use crate::versions_index::{self, IndexPick, IndexTool};
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use std::sync::LazyLock as Lazy;
 
 use super::options::VersionOrder;
@@ -43,7 +43,7 @@ static VERSION_LISTING_FAILURES: Lazy<std::sync::Mutex<HashMap<String, String>>>
     Lazy::new(Default::default);
 
 /// Remember that listing remote versions for `ba` failed.
-pub fn record_version_listing_failure(ba: &BackendArg, err: &eyre::Report) {
+pub fn record_version_listing_failure(ba: &BackendArg, err: &jdx_err::Report) {
     VERSION_LISTING_FAILURES
         .lock()
         .unwrap()

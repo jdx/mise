@@ -8,7 +8,7 @@ use crate::task::task_source_checker::task_cwd;
 use crate::tera::{contains_template_syntax, render_str};
 use crate::ui::prompt::Confirmation;
 use duct::IntoExecutablePath;
-use eyre::{Context, Result, eyre};
+use jdx_err::{Context, Result, err};
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter::once;
 use std::process::Stdio;
@@ -25,7 +25,7 @@ impl TaskExecutor {
         match default.trim().to_ascii_lowercase().as_str() {
             "yes" | "y" | "true" => Ok(true),
             "no" | "n" | "false" => Ok(false),
-            _ => Err(eyre!(
+            _ => Err(err!(
                 "invalid task confirm default: {default:?}, expected one of yes/no/y/n/true/false"
             )),
         }
@@ -75,7 +75,7 @@ impl TaskExecutor {
             command.clone()
         };
         if command.trim().is_empty() {
-            eyre::bail!("task {} skip_if must not be empty", task.name);
+            jdx_err::bail!("task {} skip_if must not be empty", task.name);
         }
         let root = task_cwd(task, config).await?;
         let sandbox = self
@@ -95,7 +95,7 @@ impl TaskExecutor {
         let (program, args, cmd_verbatim) = self.get_cmd_program_and_args(&command, task, &[])?;
         #[cfg(windows)]
         if cmd_shell_cannot_use_dir(&program, &root) {
-            eyre::bail!("{}", unc_working_dir_error(&root));
+            jdx_err::bail!("{}", unc_working_dir_error(&root));
         }
         #[cfg(not(windows))]
         let _ = cmd_verbatim;
@@ -187,14 +187,14 @@ impl TaskExecutor {
                 no_label.as_deref(),
             ) {
                 Ok(Confirmation::Yes) => {}
-                Ok(Confirmation::No) => return Err(eyre!("aborted by user")),
+                Ok(Confirmation::No) => return Err(err!("aborted by user")),
                 Ok(Confirmation::Unanswered) => {
-                    return Err(eyre!(
+                    return Err(err!(
                         "task requires confirmation but stdin ended before an answer; pass --yes to accept"
                     ));
                 }
                 Ok(Confirmation::Unavailable) => {
-                    return Err(eyre!(
+                    return Err(err!(
                         "task requires confirmation but there was nobody to ask; pass --yes to accept"
                     ));
                 }

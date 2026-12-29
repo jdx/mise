@@ -2,7 +2,7 @@ use super::{
     check_locked_directory, leftover_hint, open_directory, owned_by_mise, short_root, validate_root,
 };
 use crate::dirs;
-use eyre::{Result, WrapErr, ensure};
+use jdx_err::{Result, WrapErr, ensure};
 use std::fs::{self, File};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 pub(super) fn try_lock_exclusive(directory: &File, path: &Path) -> Result<()> {
     match directory.try_lock() {
         Ok(()) => Ok(()),
-        Err(fs::TryLockError::WouldBlock) => eyre::bail!(
+        Err(fs::TryLockError::WouldBlock) => jdx_err::bail!(
             "another command is using {}. Let it finish or stop it, then retry",
             path.display()
         ),
@@ -99,7 +99,7 @@ impl NixStoreRemoval {
         };
         let mounted = if let Some(data) = data.filter(|data| data.starts_with(&target)) {
             if !dry_run && data_lock.is_none() {
-                eyre::bail!("mise data directory appeared during removal, retry mise implode");
+                jdx_err::bail!("mise data directory appeared during removal, retry mise implode");
             }
             Self::retire_in_data(&target, &data, data_lock.filter(|_| !dry_run))?
         } else {
@@ -200,7 +200,7 @@ impl NixStoreRemoval {
                         || (mounted && store == directory))
                     && Some(store) != authorized
                 {
-                    eyre::bail!(
+                    jdx_err::bail!(
                         "Move the managed Nix store at {} outside the directory being removed",
                         store.display()
                     );
@@ -330,7 +330,7 @@ impl NixStoreRemoval {
         let parent = self
             .path
             .parent()
-            .ok_or_else(|| eyre::eyre!("invalid Nix root"))?;
+            .ok_or_else(|| jdx_err::err!("invalid Nix root"))?;
         let retired = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(parent)?;

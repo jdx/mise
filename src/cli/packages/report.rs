@@ -1,7 +1,7 @@
 use super::selected;
 use crate::config::Config;
 use crate::packages::{NativeLock, Plan, matches_name, package_key};
-use eyre::{Result, ensure};
+use jdx_err::{Result, ensure};
 use std::collections::BTreeMap;
 
 pub(super) async fn list(config: &Config, task: Option<&str>, why: Option<&str>) -> Result<()> {

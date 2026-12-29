@@ -11,8 +11,8 @@ use crate::task::task_output::TaskOutput;
 use crate::task::task_scheduler::{Cover, SchedMsg};
 use crate::task::task_sources::TaskOutputsExt;
 use crate::task::{Deps, GetMatchingExt, Task};
-use eyre::{Result, ensure, eyre};
 use indexmap::IndexMap;
+use jdx_err::{Result, ensure, err};
 use std::collections::{BTreeMap, HashSet};
 use std::iter::once;
 use std::sync::Arc;
@@ -656,7 +656,7 @@ impl TaskExecutor {
                     break;
                 }
                 Ok(Err(e)) => {
-                    return Err(eyre!(e));
+                    return Err(err!(e));
                 }
                 Err(_) => {
                     // Timeout, check again if we should stop

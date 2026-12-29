@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use duct::Expression;
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use serde::Deserialize;
 
 use crate::config::Config;

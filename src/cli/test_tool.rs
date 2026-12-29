@@ -8,7 +8,7 @@ use crate::tera::{contains_template_syntax, get_tera, render_str};
 use crate::toolset::{InstallOptions, ToolRequest, ToolRequestSet, ToolVersion, ToolsetBuilder};
 use crate::ui::time;
 use crate::{dirs, env, file};
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use mise_util::env_diff::EnvMap;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
@@ -231,7 +231,7 @@ impl TestTool {
             jset.spawn(async move {
                 tokio::task::spawn_blocking(move || this.test_child(target))
                     .await
-                    .map_err(|err| eyre!("task panicked: {err}"))?
+                    .map_err(|err| err!("task panicked: {err}"))?
             });
         }
 
@@ -529,9 +529,9 @@ impl TestTool {
                         );
                     }
                 }
-                return Err(eyre!("command failed: exit code {}", code));
+                return Err(err!("command failed: exit code {}", code));
             }
-            None => return Err(eyre!("command failed: terminated by signal")),
+            None => return Err(err!("command failed: terminated by signal")),
         }
         let expected = if contains_template_syntax(expected) {
             let mut ctx = config.tera_ctx.clone();
@@ -544,7 +544,7 @@ impl TestTool {
         let stdout = String::from_utf8(res.stdout)?;
         let clean_stdout = console::strip_ansi_codes(&stdout);
         if !clean_stdout.contains(&expected) {
-            return Err(eyre!(
+            return Err(err!(
                 "expected output not found: {expected}, got: {clean_stdout}"
             ));
         }
@@ -553,7 +553,7 @@ impl TestTool {
 }
 
 fn require_resolved_version<T>(version: Option<T>, tool: impl Display) -> Result<T> {
-    version.ok_or_else(|| eyre!("no versions found for {tool}"))
+    version.ok_or_else(|| err!("no versions found for {tool}"))
 }
 
 /// Whether the backend that config or the environment gives `tool` serves

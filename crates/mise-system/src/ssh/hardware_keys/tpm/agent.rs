@@ -151,7 +151,7 @@ fn make_directory(directory: &Path) -> Result<()> {
 /// removing it would let a third agent lock another one.
 fn listen(socket: &Path) -> Result<(UnixListener, Option<Flock<std::fs::File>>)> {
     let taken = || {
-        eyre::eyre!(
+        jdx_err::err!(
             "another agent already listens on {}; stop it or set --socket",
             socket.display()
         )

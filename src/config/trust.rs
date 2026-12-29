@@ -12,7 +12,7 @@ use super::config_file;
 
 /// Whether `err` is the untrusted-config error for a config the user has just
 /// declined to trust, so the declined config is now ignored.
-pub(super) fn declined_trust_prompt(path: &Path, err: &eyre::Report) -> bool {
+pub(super) fn declined_trust_prompt(path: &Path, err: &jdx_err::Report) -> bool {
     matches!(
         err.downcast_ref::<crate::errors::Error>(),
         Some(crate::errors::Error::UntrustedConfig(..))
@@ -56,7 +56,7 @@ pub(super) fn skip_untrusted_path_because(path: &Path, why: &Untrusted) -> bool 
 }
 
 /// Why `err` refused a config, when it is the untrusted-config error.
-pub(super) fn untrusted_reason(err: &eyre::Report) -> Option<&Untrusted> {
+pub(super) fn untrusted_reason(err: &jdx_err::Report) -> Option<&Untrusted> {
     match err.downcast_ref::<crate::errors::Error>() {
         Some(crate::errors::Error::UntrustedConfig(_, why)) => Some(why),
         _ => None,

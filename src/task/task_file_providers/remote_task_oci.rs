@@ -57,7 +57,7 @@ pub(super) struct RemoteTaskOci {
 fn reference_of(file: &str) -> Result<&str> {
     let reference = file.strip_prefix(OCI_INCLUDE_PREFIX).unwrap_or(file).trim();
     if reference.is_empty() {
-        eyre::bail!("OCI task include is missing a reference: {file}");
+        jdx_err::bail!("OCI task include is missing a reference: {file}");
     }
     Ok(reference)
 }
@@ -152,7 +152,7 @@ impl TaskFileProvider for RemoteTaskOci {
         if let Err(err) = moved
             && !destination.is_dir()
         {
-            eyre::bail!(
+            jdx_err::bail!(
                 "failed to move OCI task include into place at {}: {err}",
                 display_path(&destination)
             );

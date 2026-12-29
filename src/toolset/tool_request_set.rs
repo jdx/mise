@@ -38,7 +38,7 @@ impl ToolRequestSet {
     //         .collect()
     // }
 
-    // pub fn installed_tools(&self) -> eyre::Result<Vec<&ToolRequest>> {
+    // pub fn installed_tools(&self) -> jdx_err::Result<Vec<&ToolRequest>> {
     //     self.tools
     //         .values()
     //         .flatten()
@@ -266,7 +266,7 @@ impl ToolRequestSetBuilder {
         self
     }
 
-    pub(crate) async fn build(&self, config: &Arc<Config>) -> eyre::Result<ToolRequestSet> {
+    pub(crate) async fn build(&self, config: &Arc<Config>) -> jdx_err::Result<ToolRequestSet> {
         let mut trs = match &self.project {
             Some(project) => project
                 .scope(|| self.load_config_files(config))?
@@ -337,7 +337,7 @@ impl ToolRequestSetBuilder {
             && requests.iter().any(ToolRequest::is_os_supported)
     }
 
-    fn load_config_files(&self, config: &Arc<Config>) -> eyre::Result<ToolRequestSet> {
+    fn load_config_files(&self, config: &Arc<Config>) -> jdx_err::Result<ToolRequestSet> {
         let mut trs = ToolRequestSet::default();
         let config_files = self.config_files.as_ref().unwrap_or(&config.config_files);
         // highest priority first, so only the requests that take effect count
@@ -369,7 +369,7 @@ impl ToolRequestSetBuilder {
         Ok(trs)
     }
 
-    fn load_runtime_env(&self, trs: ToolRequestSet) -> eyre::Result<ToolRequestSet> {
+    fn load_runtime_env(&self, trs: ToolRequestSet) -> jdx_err::Result<ToolRequestSet> {
         let env = env::vars_safe().collect();
         self.load_runtime_env_from(trs, env)
     }
@@ -378,7 +378,7 @@ impl ToolRequestSetBuilder {
         &self,
         mut trs: ToolRequestSet,
         env: EnvMap,
-    ) -> eyre::Result<ToolRequestSet> {
+    ) -> jdx_err::Result<ToolRequestSet> {
         let postinstall = postinstall_tool_request(&env)?
             .map(|(request, source)| (apply_config_options_to_runtime_arg(&trs, request), source));
         for (k, v) in env {
@@ -409,7 +409,7 @@ impl ToolRequestSetBuilder {
         mut trs: ToolRequestSet,
         declared: &RuntimeOptionCandidates,
         tool_args: &[ToolArg],
-    ) -> eyre::Result<ToolRequestSet> {
+    ) -> jdx_err::Result<ToolRequestSet> {
         for (_, args) in self.args.iter().into_group_map_by(|arg| arg.ba.clone()) {
             let mut arg_ts = ToolRequestSet::new();
             for arg in args {
@@ -522,7 +522,7 @@ pub(crate) fn configured_options_for_runtime_request<'a>(
 /// backend-qualified names containing `:` or `/` intact.
 pub(super) fn postinstall_tool_request(
     env: &EnvMap,
-) -> eyre::Result<Option<(ToolRequest, ToolSource)>> {
+) -> jdx_err::Result<Option<(ToolRequest, ToolSource)>> {
     if !env.contains_key("MISE_TOOL_INSTALL_PATH") {
         return Ok(None);
     }

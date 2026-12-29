@@ -10,8 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use eyre::{Result, bail, eyre};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail, err};
 use serde_json::Value as Json;
 
 /// The section name, which no settings plugin can have.
@@ -378,7 +378,7 @@ impl GitConfig {
 
     /// The key's values in `file`, or in the file `--global` names.
     fn read_values(&self, key: &str, kind: Kind, file: Option<&Path>) -> Result<Vec<Json>> {
-        let failed = |err: String| eyre!("git config --get-all {key} failed: {err}");
+        let failed = |err: String| err!("git config --get-all {key} failed: {err}");
         Ok(match self.get_all(key, kind.type_flag(), file)? {
             Got::Values(values) => values
                 .into_iter()
@@ -468,8 +468,7 @@ fn split_null(stdout: &[u8]) -> Vec<String> {
 }
 
 fn run(cmd: &mut Command) -> Result<Output> {
-    cmd.output()
-        .map_err(|err| eyre!("could not run git: {err}"))
+    cmd.output().map_err(|err| err!("could not run git: {err}"))
 }
 
 #[cfg(test)]

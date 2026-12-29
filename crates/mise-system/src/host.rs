@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use eyre::{Result, eyre};
 use futures_util::future::LocalBoxFuture;
 use indexmap::{IndexMap, IndexSet};
+use jdx_err::{Result, err};
 use mise_config::bootstrap::BootstrapTomlConfig;
 use mise_config::dotfiles::{DotfileGroupsTomlConfig, DotfilesTomlConfig};
 use mise_config::history::HistoryTomlConfig;
@@ -304,7 +304,7 @@ pub fn read_document(path: &Path) -> Result<toml_edit::DocumentMut> {
     if path.exists() {
         let text = mise_util::file::read_to_string(path)?;
         text.parse::<toml_edit::DocumentMut>()
-            .map_err(|err| eyre!("parsing {}: {err}", mise_util::file::display_path(path)))
+            .map_err(|err| err!("parsing {}: {err}", mise_util::file::display_path(path)))
     } else {
         Ok(toml_edit::DocumentMut::new())
     }

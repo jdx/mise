@@ -35,7 +35,7 @@ pub(super) struct Gitlab {
 }
 
 impl Gitlab {
-    pub(super) fn run(self) -> eyre::Result<()> {
+    pub(super) fn run(self) -> jdx_err::Result<()> {
         match gitlab::resolve_token(&self.host) {
             Some((token, source)) => {
                 let display_token = if self.unmask {

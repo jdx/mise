@@ -76,14 +76,14 @@ fn restore_cursor() {
     let _ = console::Term::stderr().show_cursor();
 }
 
-pub fn confirm<S: Into<String>>(message: S) -> eyre::Result<Confirmation> {
+pub fn confirm<S: Into<String>>(message: S) -> jdx_err::Result<Confirmation> {
     confirm_with_default(message, true)
 }
 
 pub fn confirm_with_default<S: Into<String>>(
     message: S,
     default_yes: bool,
-) -> eyre::Result<Confirmation> {
+) -> jdx_err::Result<Confirmation> {
     confirm_with_labels(message, default_yes, None, None)
 }
 
@@ -97,7 +97,7 @@ pub fn confirm_with_default<S: Into<String>>(
 pub fn confirm_on_terminal<S: Into<String>>(
     message: S,
     default_yes: bool,
-) -> eyre::Result<Confirmation> {
+) -> jdx_err::Result<Confirmation> {
     if prompts_disabled() || !can_prompt_dialog() || *env::IS_CI || *env::AI_AGENT {
         DECLINED.store(true, std::sync::atomic::Ordering::Relaxed);
         return Ok(Confirmation::Unavailable);
@@ -113,7 +113,7 @@ pub fn confirm_with_labels<S: Into<String>>(
     default_yes: bool,
     yes_label: Option<&str>,
     no_label: Option<&str>,
-) -> eyre::Result<Confirmation> {
+) -> jdx_err::Result<Confirmation> {
     let answer = ask_confirm(message, default_yes, yes_label, no_label)?;
     if skips_work(answer) {
         DECLINED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -141,7 +141,7 @@ fn ask_confirm<S: Into<String>>(
     default_yes: bool,
     yes_label: Option<&str>,
     no_label: Option<&str>,
-) -> eyre::Result<Confirmation> {
+) -> jdx_err::Result<Confirmation> {
     let _lock = MUTEX.lock().unwrap(); // Prevent multiple prompts at once
     ctrlc::show_cursor_after_ctrl_c();
 
@@ -189,7 +189,7 @@ fn read_confirm_from_stdin(
     default_yes: bool,
     yes_label: Option<&str>,
     no_label: Option<&str>,
-) -> eyre::Result<Confirmation> {
+) -> jdx_err::Result<Confirmation> {
     let hint = if default_yes { "[Y/n]" } else { "[y/N]" };
     match (yes_label, no_label) {
         (None, None) => safe_eprintln!("{message} {hint}"),
@@ -213,7 +213,7 @@ fn read_confirm_from_stdin(
 ///
 /// `None` means stdin reached EOF without an answer -- the one case `demand`
 /// gets wrong (it applies the default) and the reason this exists.
-fn parse_confirm_answer(line: Option<&str>, default_yes: bool) -> eyre::Result<Confirmation> {
+fn parse_confirm_answer(line: Option<&str>, default_yes: bool) -> jdx_err::Result<Confirmation> {
     let Some(line) = line else {
         return Ok(Confirmation::Unanswered);
     };
@@ -226,7 +226,7 @@ fn parse_confirm_answer(line: Option<&str>, default_yes: bool) -> eyre::Result<C
     } else if "no".starts_with(&answer) {
         Ok(Confirmation::No)
     } else {
-        eyre::bail!("expected y/yes or n/no, got {:?}", line.trim())
+        jdx_err::bail!("expected y/yes or n/no, got {:?}", line.trim())
     }
 }
 
@@ -241,11 +241,11 @@ fn default_answer(default_yes: bool) -> Confirmation {
 /// Confirmation for an operation that cannot be undone. Nobody to ask, or no
 /// answer, is an error that names `--yes`: never a silent skip, never a hang.
 /// Callers handle `--yes`/`MISE_YES` before asking.
-pub fn confirm_destructive<S: Into<String>>(message: S, command: &str) -> eyre::Result<bool> {
+pub fn confirm_destructive<S: Into<String>>(message: S, command: &str) -> jdx_err::Result<bool> {
     match confirm_with_default(message, false)? {
         Confirmation::Yes => Ok(true),
         Confirmation::No => Ok(false),
-        Confirmation::Unanswered | Confirmation::Unavailable => eyre::bail!(
+        Confirmation::Unanswered | Confirmation::Unavailable => jdx_err::bail!(
             "{command} requires confirmation but there was nobody to ask; pass --yes to proceed non-interactively"
         ),
     }
@@ -260,7 +260,7 @@ pub fn should_ask(yes: bool) -> bool {
 
 /// Like [`confirm`] for a caller that treats "no" as "skip this step": a question nobody
 /// could be asked (`prompt = false`) is an error that names `--yes`, not a silent skip.
-pub fn confirm_or_fail<S: Into<String>>(message: S, command: &str) -> eyre::Result<bool> {
+pub fn confirm_or_fail<S: Into<String>>(message: S, command: &str) -> jdx_err::Result<bool> {
     // `MISE_YES` and the `yes` setting are an answer given in advance, used only when there
     // is nobody to ask: an attended terminal is still asked, as before. Answering here,
     // before `confirm`, keeps an approved step from counting as declined.
@@ -271,13 +271,13 @@ pub fn confirm_or_fail<S: Into<String>>(message: S, command: &str) -> eyre::Resu
     match confirm(message)? {
         Confirmation::Yes => Ok(true),
         Confirmation::No | Confirmation::Unanswered => Ok(false),
-        Confirmation::Unavailable => eyre::bail!(
+        Confirmation::Unavailable => jdx_err::bail!(
             "{command} requires confirmation but there was nobody to ask; pass --yes to proceed non-interactively"
         ),
     }
 }
 
-pub fn confirm_with_all<S: Into<String>>(message: S) -> eyre::Result<Confirmation> {
+pub fn confirm_with_all<S: Into<String>>(message: S) -> jdx_err::Result<Confirmation> {
     let _lock = MUTEX.lock().unwrap(); // Prevent multiple prompts at once
     ctrlc::show_cursor_after_ctrl_c();
 

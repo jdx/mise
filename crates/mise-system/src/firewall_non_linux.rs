@@ -2,7 +2,7 @@
 //! Application Firewall (see `macos_firewall`); `[bootstrap.linux.firewall]` is skipped with a
 //! warning so one config can be shared across hosts. Windows has neither.
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::host::Config;
@@ -401,7 +401,7 @@ fn inspect_live() -> Result<macos_firewall::MacosFirewallLive> {
 
 #[cfg(target_os = "macos")]
 fn socketfilterfw<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Result<String> {
-    use eyre::WrapErr;
+    use jdx_err::WrapErr;
 
     let output = std::process::Command::new(macos_firewall::SOCKETFILTERFW)
         .args(args)

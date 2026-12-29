@@ -5,9 +5,9 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use eyre::{Result, eyre};
 use futures_util::future::LocalBoxFuture;
 use indexmap::IndexMap;
+use jdx_err::{Result, err};
 
 use super::runtime::Runtime;
 use super::{Daemon, DaemonSettings, Declaration, GroupDeclaration};
@@ -70,7 +70,7 @@ pub fn register(host: Host) {
 
 fn host() -> Result<&'static Host> {
     HOST.get()
-        .ok_or_else(|| eyre!("daemons host was not registered; mise registers it at startup"))
+        .ok_or_else(|| err!("daemons host was not registered; mise registers it at startup"))
 }
 
 pub async fn global_runtime(previous_bin: Option<PathBuf>) -> Result<Runtime> {

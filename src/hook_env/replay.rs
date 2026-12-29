@@ -28,7 +28,7 @@ use crate::shell::{ShellType, get_shell};
 use crate::toolset::SplitEnv;
 use crate::toolset::env_cache::CachedEnv;
 use crate::{dirs, env, tool_update};
-use eyre::Result;
+use jdx_err::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::Write;

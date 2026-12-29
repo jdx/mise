@@ -22,7 +22,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 pub use mise_config::restart_when::{RestartWhenTimeout, RestartWhenTomlConfig};
 
@@ -66,7 +66,7 @@ impl RestartWhen {
                 return Ok(default);
             };
             let parsed = mise_util::duration::parse_duration(value).map_err(|err| {
-                eyre::eyre!("{what} `restart_when.{field}` '{value}' is not a duration: {err}")
+                jdx_err::err!("{what} `restart_when.{field}` '{value}' is not a duration: {err}")
             })?;
             if parsed.is_zero() {
                 bail!("{what} `restart_when.{field}` must be longer than 0");
@@ -271,7 +271,7 @@ struct Waiter<T> {
     /// The first error applying an entry. The other entries are still
     /// applied: a restart that a managed file's `notify` asked for is not
     /// asked for again by a later run.
-    apply_error: Option<eyre::Report>,
+    apply_error: Option<jdx_err::Report>,
 }
 
 impl<T> Waiter<T> {
@@ -597,7 +597,7 @@ fn start_check(run: &str) -> Result<Started> {
     }
     let child = command
         .spawn()
-        .map_err(|err| eyre::eyre!("restart_when: could not run `{run}`: {err}"))?;
+        .map_err(|err| jdx_err::err!("restart_when: could not run `{run}`: {err}"))?;
     Ok(Started::Process(CheckProcess {
         run: run.to_string(),
         child,

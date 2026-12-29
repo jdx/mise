@@ -85,10 +85,10 @@ pub(crate) async fn decode_blob_pack(
         framed_bytes = framed_bytes
             .checked_add(BLOB_PACK_HEADER_BYTES)
             .and_then(|bytes| bytes.checked_add(digest.size))
-            .ok_or_else(|| eyre!("remote cache blob pack is too large"))?;
+            .ok_or_else(|| err!("remote cache blob pack is too large"))?;
         payload_bytes = payload_bytes
             .checked_add(digest.size)
-            .ok_or_else(|| eyre!("remote cache blob pack payload is too large"))?;
+            .ok_or_else(|| err!("remote cache blob pack payload is too large"))?;
 
         let path = directory.path().join(blobs.len().to_string());
         let mut output = tokio::fs::File::create(&path).await?;

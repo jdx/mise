@@ -7,9 +7,9 @@ use crate::task::task_file_providers::{OCI_INCLUDE_PREFIX, TaskFileArtifact, ZIP
 use crate::task::{RunEntry, Task, monorepo_scope};
 use crate::tera::contains_template_syntax;
 use crate::{dirs, env, file};
-use eyre::{Context, Result};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use jdx_err::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -300,7 +300,7 @@ impl Config {
         let root = shared
             .config_files
             .get(&task.config_source)
-            .ok_or_else(|| eyre::eyre!("missing shared config for task {}", task.name))?
+            .ok_or_else(|| jdx_err::err!("missing shared config for task {}", task.name))?
             .config_root();
         let tasks =
             load_tasks_in_dir_inner(&shared, &root, &shared.config_files, DirectoryView::Shared)
@@ -894,7 +894,7 @@ async fn load_local_tasks_with_context(
                     )
                     .await?;
                     prefix_monorepo_task_names(&mut tasks, &subdir, &monorepo_root);
-                    Ok::<Vec<Task>, eyre::Report>(tasks)
+                    Ok::<Vec<Task>, jdx_err::Report>(tasks)
                 }
             })
             .collect();

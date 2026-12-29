@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::cli::local::local;
 use crate::config::{Settings, SettingsExt};

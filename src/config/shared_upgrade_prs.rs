@@ -12,7 +12,7 @@
 //! must be pinned there, and safe mode, which asks for no trust, reads only a
 //! github.com file at a commit.
 
-use eyre::{Result, WrapErr, bail, eyre};
+use jdx_err::{Result, WrapErr, bail, err};
 use serde::{Deserialize, Serialize};
 
 use mise_config::upgrade_prs::SharedUpgradePrs;
@@ -63,7 +63,7 @@ pub async fn fetch(extends: &str) -> Result<(SharedSource, SharedUpgradePrs)> {
     let shared = SharedUpgradePrs::parse(&body).map_err(|err| match safe {
         // The parser quotes the file, which only the operator's token may be
         // able to read, and the project's author may see this output.
-        true => eyre!(
+        true => err!(
             "upgrade_prs.extends {extends} is not a valid shared file; run mise without safe mode to see why"
         ),
         false => err.wrap_err(format!(
@@ -82,7 +82,7 @@ fn parse(extends: &str) -> Result<RemoteGitSource> {
     }
     let source = RemoteSource::parse_git(extends)
         .filter(|source| source.path.ends_with(".toml"))
-        .ok_or_else(|| eyre!("{EXPECTED}"))?;
+        .ok_or_else(|| err!("{EXPECTED}"))?;
     // Anyone on the way could change rules that say what merges by itself.
     if source.url.starts_with("http://") {
         bail!("upgrade_prs.extends must use https:// or ssh://, not http://");
@@ -105,7 +105,7 @@ async fn from_github(repo: &str, source: &RemoteGitSource) -> Result<(String, St
         let commit = github::resolve_commit(repo, git_ref).await?;
         let limit = file::CONFIG_FILE_LIMIT;
         let body = crate::packslip::fetch_github_config(repo, &commit, &source.path, limit).await?;
-        Ok::<_, eyre::Report>((commit, body))
+        Ok::<_, jdx_err::Report>((commit, body))
     });
     // Boxed for the stack, as the future of a config include is.
     Box::pin(read).await.wrap_err_with(|| {

@@ -314,10 +314,10 @@ impl AquaPackage {
     pub(super) fn validate_vars(&self) -> Result<()> {
         for var in &self.vars {
             if var.name.is_empty() {
-                return Err(eyre!("aqua var name is empty"));
+                return Err(err!("aqua var name is empty"));
             }
             if var.required && self.var_value(var)?.is_none() {
-                return Err(eyre!("required aqua var not set: {}", var.name));
+                return Err(err!("required aqua var not set: {}", var.name));
             }
         }
         Ok(())

@@ -5,12 +5,12 @@ use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, ta
 use crate::backend::version_match::fuzzy_match_versions;
 use crate::ui::resolve_progress;
 use base64::{Engine, prelude::BASE64_STANDARD};
-use eyre::{Result, ensure, eyre};
 use itertools::Itertools;
 use jdix_lib::nix::InstallError;
 use jdix_lib::nix::nixpkgs::{
     LargeSource, Record as NixpkgsRecord, SelectError, Tool, select_tool,
 };
+use jdx_err::{Result, ensure, err};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -55,7 +55,7 @@ pub(super) struct Refused(String);
 
 /// A lookup in the pinned nixpkgs that followed a miss in the hosted index
 /// failed. Name both steps, unless the answer is about the tool itself.
-pub(in super::super) fn fallback_error(error: eyre::Report) -> eyre::Report {
+pub(in super::super) fn fallback_error(error: jdx_err::Report) -> jdx_err::Report {
     if error.is::<Refused>() || error.is::<nixpkgs::NoSpace>() {
         return error;
     }
@@ -106,7 +106,7 @@ fn package_for(name: &str) -> Option<&'static str> {
 /// Say what is wrong with the tool the user named, where the evaluator only
 /// says what stopped it. `exists` tells whether nixpkgs provides a package, and is only
 /// asked about one to suggest.
-fn explain(attr: &str, error: SelectError, exists: impl FnOnce(&str) -> bool) -> eyre::Report {
+fn explain(attr: &str, error: SelectError, exists: impl FnOnce(&str) -> bool) -> jdx_err::Report {
     let reason = error.to_string();
     // The evaluator adds positions inside nixpkgs on later lines.
     let first = reason.lines().next().unwrap_or_default();
@@ -148,7 +148,7 @@ fn explain(attr: &str, error: SelectError, exists: impl FnOnce(&str) -> bool) ->
     } else if matches!(error, SelectError::InvalidOutput) {
         format!("mise cannot install nix:{attr} from nixpkgs. Use another backend for it")
     } else {
-        return eyre::Report::new(error).wrap_err(format!("cannot use nix:{attr}"));
+        return jdx_err::Report::new(error).wrap_err(format!("cannot use nix:{attr}"));
     };
     Refused(message).into()
 }
@@ -158,7 +158,7 @@ fn locked_source(info: &PlatformInfo) -> Result<nixpkgs::Source> {
         .checksum
         .as_deref()
         .and_then(|s| s.strip_prefix("sha256:"))
-        .ok_or_else(|| eyre!("missing nixpkgs checksum"))?;
+        .ok_or_else(|| err!("missing nixpkgs checksum"))?;
     let hash = format!("sha256-{}", BASE64_STANDARD.encode(hex::decode(hex)?));
     let source = nixpkgs::locked_source(&hash)?;
     ensure!(
@@ -471,7 +471,7 @@ pub(super) async fn evaluate(
 /// from another revision instead. While the hosted index can't be reached, it may have
 /// `version`. `pinned` is the lockfile entry whose nixpkgs was used instead of the current one.
 pub(in super::super) async fn left_out(
-    error: &eyre::Report,
+    error: &jdx_err::Report,
     name: &str,
     platform: &str,
     version: &str,
@@ -520,8 +520,8 @@ pub(in super::super) async fn left_out(
 pub(in super::super) async fn explain_not_built(
     output: &Output,
     build: bool,
-    error: eyre::Report,
-) -> eyre::Report {
+    error: jdx_err::Report,
+) -> jdx_err::Report {
     let Record::Native(tool) = &output.record else {
         return error;
     };
@@ -795,7 +795,7 @@ mod tests {
         let (first, second) = std::thread::scope(|scope| -> Result<_> {
             let mut second = None;
             let first = tools.share(&key, || {
-                second = Some(scope.spawn(|| tools.share(&key, || Err(eyre!("evaluated again")))));
+                second = Some(scope.spawn(|| tools.share(&key, || Err(err!("evaluated again")))));
                 // The state, this lookup and the waiting one hold it.
                 let deadline = Instant::now() + Duration::from_secs(20);
                 while Arc::strong_count(&tools.state().running[0].1) < 3 {
@@ -840,7 +840,7 @@ mod tests {
             for i in 0..=MAX_TOOLS {
                 tools.share(&key(&i.to_string()), evaluate)?;
             }
-            let second = scope.spawn(|| tools.share(slow, || Err(eyre!("evaluated again"))));
+            let second = scope.spawn(|| tools.share(slow, || Err(err!("evaluated again"))));
             // If it does not wait, let it get ahead.
             std::thread::sleep(Duration::from_millis(20));
             drop(release);
@@ -869,7 +869,7 @@ mod tests {
                             std::thread::sleep(Duration::from_millis(1));
                             running.fetch_sub(1, SeqCst);
                             total.fetch_add(1, SeqCst);
-                            Err(eyre!("absent"))
+                            Err(err!("absent"))
                         });
                         assert!(result.is_err());
                     }

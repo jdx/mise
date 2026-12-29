@@ -19,7 +19,7 @@ use crate::toolset::{ToolRequest, ToolVersion};
 use crate::ui::progress_report::SingleReport;
 use crate::{env, file, gpg, hash, http, plugins};
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail, ensure, eyre};
+use jdx_err::{Result, WrapErr, bail, ensure, err};
 use jiff::SignedDuration;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
@@ -99,7 +99,7 @@ impl NodePlugin {
                 .headers()
                 .get(reqwest::header::LAST_MODIFIED)
                 .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| eyre!("no Last-Modified header for SHASUMS256.txt of {version}"))?;
+                .ok_or_else(|| err!("no Last-Modified header for SHASUMS256.txt of {version}"))?;
             parse_http_date(header)
         }
         .await;
@@ -278,7 +278,7 @@ impl NodePlugin {
                     .suggest_available_flavors(&opts.version, &Settings::get())
                     .await
             {
-                return Err(eyre::eyre!("{err}\n{msg}"));
+                return Err(jdx_err::err!("{err}\n{msg}"));
             }
             return Err(err);
         }
@@ -428,7 +428,7 @@ impl NodePlugin {
         ctx: &'a InstallContext,
         opts: &BuildOpts,
         tv: &ToolVersion,
-    ) -> eyre::Result<CmdLineRunner<'a>> {
+    ) -> jdx_err::Result<CmdLineRunner<'a>> {
         let settings = Settings::get();
         let mut cmd = CmdLineRunner::new("sh")
             .prepend_path(opts.path.clone())?
@@ -488,7 +488,7 @@ impl NodePlugin {
         let shasums = hash::parse_shasums(&shasums);
         let shasum = shasums
             .get(&tarball_name)
-            .ok_or_else(|| eyre::eyre!("{tarball_name} not found in SHASUMS256.txt"))?;
+            .ok_or_else(|| jdx_err::err!("{tarball_name} not found in SHASUMS256.txt"))?;
         Ok(format!("sha256:{shasum}"))
     }
 
@@ -845,7 +845,7 @@ impl Backend for NodePlugin {
         &self,
         ctx: &InstallContext,
         mut tv: ToolVersion,
-    ) -> eyre::Result<ToolVersion> {
+    ) -> jdx_err::Result<ToolVersion> {
         ensure!(
             tv.version != "latest",
             "version should not be 'latest' for node, something is wrong"
@@ -896,7 +896,7 @@ impl Backend for NodePlugin {
         &self,
         _config: &Arc<Config>,
         tv: &ToolVersion,
-    ) -> eyre::Result<Vec<PathBuf>> {
+    ) -> jdx_err::Result<Vec<PathBuf>> {
         Ok(vec![tv.install_path()])
     }
 
@@ -941,7 +941,7 @@ impl Backend for NodePlugin {
         // Musl tarballs live on unofficial-builds, not nodejs.org/dist.
         let url = mirror_url_for(&settings.node, &filename)
             .join(&format!("v{version}/{filename}"))
-            .map_err(|e| eyre::eyre!("Failed to construct Node.js download URL: {e}"))?;
+            .map_err(|e| jdx_err::err!("Failed to construct Node.js download URL: {e}"))?;
 
         Ok(Some(url.to_string()))
     }
@@ -1120,7 +1120,7 @@ impl Backend for NodePlugin {
         let mirror = mirror_url_for(&settings.node, &filename);
         let url = mirror
             .join(&format!("v{version}/{filename}"))
-            .map_err(|e| eyre::eyre!("Failed to construct Node.js download URL: {e}"))?;
+            .map_err(|e| jdx_err::err!("Failed to construct Node.js download URL: {e}"))?;
 
         let node_compile = if target.is_current() {
             settings.node_compile(CompilePurpose::Inspect)
@@ -1142,12 +1142,12 @@ impl Backend for NodePlugin {
                 }
                 // No binary and no source build to fall back on: `mise lock`
                 // lists the platform in `unsupported_platforms`.
-                return Err(eyre::Report::new(crate::errors::Error::UnsupportedTarget(
-                    format!(
+                return Err(jdx_err::Report::new(
+                    crate::errors::Error::UnsupportedTarget(format!(
                         "precompiled node archive {filename} not found in {} and compilation is disabled",
                         lock_url(mirror.join(&format!("v{version}/SHASUMS256.txt"))?.as_str())
-                    ),
-                )));
+                    )),
+                ));
             }
             Err(e) if lock_needs_shasum(&settings) => return Err(e),
             Err(e) => {
@@ -1180,7 +1180,7 @@ impl NodePlugin {
         let mirror = settings.node.mirror_url();
         let url = mirror
             .join(&format!("v{version}/{filename}"))
-            .map_err(|e| eyre::eyre!("Failed to construct Node.js source URL: {e}"))?;
+            .map_err(|e| jdx_err::err!("Failed to construct Node.js source URL: {e}"))?;
         let mut checksum = match self.resolve_shasum(&mirror, version, &filename).await {
             Ok(None) if lock_needs_shasum(&settings) => bail!(
                 "{filename} not found in {}",
@@ -1423,7 +1423,7 @@ impl BuildOpts {
                         .map(|_| default_source_tarball_url.clone())
                 })
                 .ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "Invalid lockfile entry for node@{v} on platform {platform_key}: install = \"source\" requires url"
                     )
                 })?
@@ -1473,7 +1473,7 @@ fn unpack_binary(tarball: &Path, install_path: &Path, pr: Option<&dyn SingleRepo
 fn unpack_windows_zip(zip: &Path, slug: &str, install_path: &Path) -> Result<()> {
     let parent = install_path
         .parent()
-        .ok_or_else(|| eyre::eyre!("{} has no parent", install_path.display()))?;
+        .ok_or_else(|| jdx_err::err!("{} has no parent", install_path.display()))?;
     let tmp_extract_path = tempdir_in(parent)?;
     file::unzip(zip, tmp_extract_path.path(), &Default::default())?;
     file::remove_all(install_path)?;

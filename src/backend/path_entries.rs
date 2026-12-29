@@ -89,7 +89,7 @@ pub(super) fn absolutize_path_entries(
     env: &mut BTreeMap<String, String>,
     tool_paths: &[PathBuf],
     absolute: impl Fn(PathBuf) -> std::io::Result<PathBuf>,
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     let relative: HashSet<&Path> = tool_paths
         .iter()
         .map(PathBuf::as_path)
@@ -126,7 +126,7 @@ mod tests {
     use crate::args::{BackendArg, BackendResolution};
     use crate::file;
     use crate::toolset::{ToolRequest, ToolSource};
-    use eyre::Result;
+    use jdx_err::Result;
 
     use std::fs;
     use std::sync::Arc;

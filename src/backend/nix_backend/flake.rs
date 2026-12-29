@@ -47,17 +47,17 @@ pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources>
 
 /// Whether `error` says that an input could not be had: it isn't cached, and mise is offline
 /// or got no answer.
-pub(super) fn is_missing_input(error: &eyre::Report) -> bool {
+pub(super) fn is_missing_input(error: &jdx_err::Report) -> bool {
     inputs::is_missing(error)
 }
 
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
 use crate::file::display_path;
-use eyre::{Result, WrapErr, bail, ensure, eyre};
 use jdix_nix_build::{
     ClosureProfile, Installable, LocalFlake, ResolvedInstallable, ShallowGitResolution,
 };
+use jdx_err::{Result, WrapErr, bail, ensure, err};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -119,7 +119,7 @@ fn system() -> Result<&'static str> {
         ("aarch64", "linux") => Ok("aarch64-linux"),
         ("x86_64", "macos") => Ok("x86_64-darwin"),
         ("aarch64", "macos") => Ok("aarch64-darwin"),
-        (arch, os) => Err(eyre!("unsupported flake host {arch}-{os}")),
+        (arch, os) => Err(err!("unsupported flake host {arch}-{os}")),
     }
 }
 
@@ -613,10 +613,10 @@ fn root_node(lock: &Path) -> String {
 /// Add what the user can do about a flake of `project` that failed. jdix
 /// reports a lock that lacks inputs and exceeded limits only as text.
 fn explain(
-    error: eyre::Report,
+    error: jdx_err::Report,
     project: &project::Project,
     can_raise_limits: bool,
-) -> eyre::Report {
+) -> jdx_err::Report {
     // Collected again, since joining an empty directory adds a slash.
     let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
     let text = format!("{error:#}");

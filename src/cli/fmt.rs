@@ -1,7 +1,7 @@
 use crate::Result;
 use crate::config::{ALL_TOML_CONFIG_FILES, TASK_INPUT_GROUP_PREFIX, is_glob_pattern};
 use crate::{config, dirs, file};
-use eyre::bail;
+use jdx_err::bail;
 use std::io::{self, Read, Write};
 use taplo::formatter::Options;
 use toml_edit::{Array, DocumentMut, Item, RawString, TableLike, Value};
@@ -51,7 +51,7 @@ pub(crate) struct Fmt {
 }
 
 impl Fmt {
-    pub(crate) fn run(self) -> eyre::Result<()> {
+    pub(crate) fn run(self) -> jdx_err::Result<()> {
         if self.stdin {
             let mut toml = String::new();
             io::stdin().read_to_string(&mut toml)?;

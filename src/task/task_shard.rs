@@ -14,7 +14,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::config::Config;
 use crate::task::Task;
@@ -32,7 +32,7 @@ pub struct Shard {
 }
 
 impl FromStr for Shard {
-    type Err = eyre::Report;
+    type Err = jdx_err::Report;
 
     fn from_str(s: &str) -> Result<Self> {
         let parsed = s
@@ -87,7 +87,7 @@ pub async fn shard_files(task: &Task, config: &Arc<Config>) -> Result<Vec<String
     // MISE_SHARD_FILES holds one file per line, so a name with a newline would reach the task
     // as two wrong ones.
     if let Some(file) = files.iter().find(|file| file.contains('\n')) {
-        eyre::bail!(
+        jdx_err::bail!(
             "task {}: the `shard` file {file:?} has a newline in its name, which MISE_SHARD_FILES cannot hold",
             task.name
         );

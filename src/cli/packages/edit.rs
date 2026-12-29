@@ -3,7 +3,7 @@ use crate::cli::lock::snapshot_task_declarations;
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::{Config, ConfigPathOptions, resolve_target_config_path};
 use crate::packages::{self, Scope, matches_name};
-use eyre::{Result, ensure, eyre};
+use jdx_err::{Result, ensure, err};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
@@ -77,7 +77,7 @@ impl Edit {
                 );
             }
             let scope = selected(config, task.as_deref())?
-                .ok_or_else(|| eyre!("no native packages configured"))?;
+                .ok_or_else(|| err!("no native packages configured"))?;
             for name in specs {
                 ensure!(
                     scope.roots.keys().any(|key| matches_name(key, name)),
@@ -140,7 +140,7 @@ impl Edit {
             let edited = tasks
                 .into_iter()
                 .find(|t| t.name == local_name && t.config_source == path)
-                .ok_or_else(|| eyre!("task {name} is no longer defined"))?;
+                .ok_or_else(|| err!("task {name} is no longer defined"))?;
             let local = &edited.packages;
             if action == Action::Remove
                 && let Some(project) = &project
@@ -192,7 +192,7 @@ impl Edit {
     ) -> Result<Self> {
         let root = task
             .package_include_root(config)
-            .ok_or_else(|| eyre!("only standalone local TOML task includes can be edited"))?;
+            .ok_or_else(|| err!("only standalone local TOML task includes can be edited"))?;
         let path = &task.config_source;
         check_include(root, path)?;
         let before = std::fs::read_to_string(path)?;
@@ -205,7 +205,7 @@ impl Edit {
         name.clone_into(&mut proposed.name);
         proposed.packages = declarations
             .shift_remove(name)
-            .ok_or_else(|| eyre!("task {name} is no longer defined"))?
+            .ok_or_else(|| err!("task {name} is no longer defined"))?
             .packages;
         let scopes =
             packages::task_edit_scopes(config, config, Scope::project(config)?, task, proposed)
@@ -225,7 +225,7 @@ impl Edit {
 fn check_include(root: &Path, path: &Path) -> Result<()> {
     let relative = path
         .strip_prefix(root)
-        .map_err(|_| eyre!("task include is outside its project"))?;
+        .map_err(|_| err!("task include is outside its project"))?;
     let meta = path.symlink_metadata()?;
     ensure!(
         path.extension().is_some_and(|ext| ext == "toml")
@@ -249,11 +249,11 @@ fn task_table<'a>(tasks: &'a mut Item, name: &str) -> Result<&'a mut dyn TableLi
     let inline = tasks.is_inline_table();
     let tasks = tasks
         .as_table_like_mut()
-        .ok_or_else(|| eyre!("tasks must be a TOML table"))?;
+        .ok_or_else(|| err!("tasks must be a TOML table"))?;
     let inline = inline || tasks.is_dotted();
     let (mut key, item) = tasks
         .get_key_value_mut(name)
-        .ok_or_else(|| eyre!("task {name} is no longer defined"))?;
+        .ok_or_else(|| err!("task {name} is no longer defined"))?;
     // A string or array task is shorthand for a task with only `run`.
     if let Some(run) = item.as_value().filter(|run| run.is_str() || run.is_array()) {
         let mut run = run.clone();
@@ -275,7 +275,7 @@ fn task_table<'a>(tasks: &'a mut Item, name: &str) -> Result<&'a mut dyn TableLi
         }
     }
     item.as_table_like_mut()
-        .ok_or_else(|| eyre!("task {name} must be a TOML table to edit its packages"))
+        .ok_or_else(|| err!("task {name} must be a TOML table to edit its packages"))
 }
 
 fn update(
@@ -287,7 +287,7 @@ fn update(
     let parent: &mut dyn TableLike = if let Some(task) = task {
         let tasks = doc
             .get_mut("tasks")
-            .ok_or_else(|| eyre!("task {task} is no longer defined"))?;
+            .ok_or_else(|| err!("task {task} is no longer defined"))?;
         task_table(tasks, task)?
     } else {
         doc.as_table_mut()
@@ -308,7 +308,7 @@ pub(in crate::cli) fn remove_replaced(table: &mut dyn TableLike, name: &str) -> 
     if !name.contains(':')
         && let Some(old) = replaced.iter().find(|key| key.contains(':'))
     {
-        eyre::bail!("use {old} to change this provider-qualified package");
+        jdx_err::bail!("use {old} to change this provider-qualified package");
     }
     for old in replaced {
         table.remove(&old);
@@ -333,14 +333,14 @@ fn update_packages(
     let table = parent
         .get_mut("packages")
         .and_then(Item::as_table_like_mut)
-        .ok_or_else(|| eyre!("packages must be a TOML table"))?;
+        .ok_or_else(|| err!("packages must be a TOML table"))?;
     for spec in specs {
         if action == Action::Remove {
             let key = table
                 .iter()
                 .find(|(key, _)| matches_name(key, spec))
                 .map(|(key, _)| key.to_owned())
-                .ok_or_else(|| eyre!("{spec} is not declared in this scope"))?;
+                .ok_or_else(|| err!("{spec} is not declared in this scope"))?;
             table.remove(&key);
         } else {
             let (name, version) = packages::parse_spec(spec)?;

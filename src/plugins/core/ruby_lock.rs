@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::resolve_lock_url;
@@ -509,13 +509,13 @@ impl RubyPlugin {
                 );
                 Ok(true)
             }
-            Ok(false) => Err(eyre!(
+            Ok(false) => Err(err!(
                 "GitHub artifact attestations verification failed for ruby@{version}\n{ATTESTATION_HELP}"
             )),
-            Err(crate::github::sigstore::AttestationError::NoAttestations) => Err(eyre!(
+            Err(crate::github::sigstore::AttestationError::NoAttestations) => Err(err!(
                 "No GitHub artifact attestations found for ruby@{version}\n{ATTESTATION_HELP}"
             )),
-            Err(e) => Err(eyre!(
+            Err(e) => Err(err!(
                 "GitHub artifact attestations verification failed for ruby@{version}: {e}\n{ATTESTATION_HELP}"
             )),
         }

@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use serde::{Deserialize, Serialize};
 
 use mise_util::path::PathExt;

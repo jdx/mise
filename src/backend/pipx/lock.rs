@@ -2,7 +2,7 @@
 //! mise owns lock persistence, interpreter selection, and executable exposure.
 use super::*;
 use crate::lockfile::{GraphRef, NativeGraph, UvLock};
-use eyre::WrapErr;
+use jdx_err::WrapErr;
 use std::path::PathBuf;
 
 const MIN_UV_VERSION: &str = "0.12.10";
@@ -212,7 +212,11 @@ impl PIPXBackend {
     }
 
     /// Why `--locked` refuses a version whose required uv graph is missing.
-    pub(crate) fn missing_uv_graph_error(&self, config: &Config, tv: &ToolVersion) -> eyre::Report {
+    pub(crate) fn missing_uv_graph_error(
+        &self,
+        config: &Config,
+        tv: &ToolVersion,
+    ) -> jdx_err::Report {
         self.validate_lock_options(tv).err().unwrap_or_else(|| {
             let reason = self
                 .lockfile_options(
@@ -230,11 +234,11 @@ impl PIPXBackend {
                     )
                 });
             match reason {
-                Some(reason) => eyre::eyre!(
+                Some(reason) => jdx_err::err!(
                     "{} has no uv dependency graph mise can use: {reason}",
                     self.ba.short
                 ),
-                None => eyre::eyre!(
+                None => jdx_err::err!(
                     "{} has no uv dependency graph; run `mise lock`",
                     self.ba.short
                 ),
@@ -256,12 +260,12 @@ impl PIPXBackend {
 
     async fn lock_uv_program(&self, config: &Arc<Config>) -> Result<PathBuf> {
         let uv = self.spawnable_dependency(config, None, "uv").await
-            .ok_or_else(|| eyre!("Python dependency locks require uv >= {MIN_UV_VERSION}; install it with `mise use uv`"))?;
+            .ok_or_else(|| err!("Python dependency locks require uv >= {MIN_UV_VERSION}; install it with `mise use uv`"))?;
         let output = CmdLineRunner::new(&uv).arg("--version").read().await?;
         let version = output
             .split_whitespace()
             .nth(1)
-            .ok_or_else(|| eyre!("cannot determine uv version"))?;
+            .ok_or_else(|| err!("cannot determine uv version"))?;
         if semver_is_older_than(version, MIN_UV_VERSION).unwrap_or(true) {
             bail!("Python dependency locks require uv >= {MIN_UV_VERSION}");
         }
@@ -427,12 +431,12 @@ impl PIPXBackend {
                 .list_current_versions()
                 .into_iter()
                 .find(|(_, candidate)| candidate.ba().short == "python")
-                .ok_or_else(|| eyre!("missing selected Python dependency"))?;
+                .ok_or_else(|| err!("missing selected Python dependency"))?;
             let python = dependencies
                 .toolset
                 .which_bin_spawnable(&ctx.config, "python")
                 .await
-                .ok_or_else(|| eyre!("selected Python dependency is not executable"))?;
+                .ok_or_else(|| err!("selected Python dependency is not executable"))?;
             (
                 python,
                 format!(
@@ -444,7 +448,7 @@ impl PIPXBackend {
             )
         } else {
             let python = self.spawnable_dependency(&ctx.config, None, "python").await
-                .ok_or_else(|| eyre!("Python graph installs require an installed interpreter; add python to your config (`mise use python`) and run `mise install`"))?;
+                .ok_or_else(|| err!("Python graph installs require an installed interpreter; add python to your config (`mise use python`) and run `mise install`"))?;
             let identity = if let Some(identity) =
                 self.configured_python_identity(&ctx.config).await
             {
@@ -943,7 +947,7 @@ impl PIPXBackend {
             .project
             .get("project")
             .and_then(toml::Value::as_table)
-            .ok_or_else(|| eyre!("missing uv project"))?;
+            .ok_or_else(|| err!("missing uv project"))?;
         let expected = self
             .lock_requirements(tv)?
             .into_iter()
@@ -967,21 +971,21 @@ impl PIPXBackend {
             .graph
             .get("package")
             .and_then(toml::Value::as_array)
-            .ok_or_else(|| eyre!("missing uv packages"))?;
+            .ok_or_else(|| err!("missing uv packages"))?;
         let mut root = false;
         let mut virtual_root = false;
         for package in packages {
             let package = package
                 .as_table()
-                .ok_or_else(|| eyre!("invalid uv package"))?;
+                .ok_or_else(|| err!("invalid uv package"))?;
             let name = package
                 .get("name")
                 .and_then(toml::Value::as_str)
-                .ok_or_else(|| eyre!("missing uv package name"))?;
+                .ok_or_else(|| err!("missing uv package name"))?;
             let source = package
                 .get("source")
                 .and_then(toml::Value::as_table)
-                .ok_or_else(|| eyre!("missing uv package source"))?;
+                .ok_or_else(|| err!("missing uv package source"))?;
             if name == PROJECT_NAME
                 && source.get("virtual").and_then(toml::Value::as_str) == Some(".")
             {
@@ -989,7 +993,7 @@ impl PIPXBackend {
                     .get("metadata")
                     .and_then(|m| m.get("requires-dist"))
                     .and_then(toml::Value::as_array)
-                    .ok_or_else(|| eyre!("missing uv root requirements"))?;
+                    .ok_or_else(|| err!("missing uv root requirements"))?;
                 let raw = tv.request.options().literal();
                 let extras = PipxOptions::new(&raw)
                     .extras()
@@ -1039,7 +1043,7 @@ impl PIPXBackend {
                 .and_then(toml::Value::as_array)
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| {
-                    eyre!("{name} has no published wheels; Python graph locks require wheels")
+                    err!("{name} has no published wheels; Python graph locks require wheels")
                 })?;
             for wheel in wheels {
                 let hash = wheel
@@ -1075,12 +1079,12 @@ impl PIPXBackend {
         let lock = tv
             .uv_lock
             .as_ref()
-            .ok_or_else(|| eyre!("missing uv lock"))?
+            .ok_or_else(|| err!("missing uv lock"))?
             .load()?;
         self.validate_uv_lock(tv, lock)?;
         let uv = self.lock_uv_program(&ctx.config).await?;
         let (python, _) = tv.uv_python.as_ref().ok_or_else(|| {
-            eyre!(
+            err!(
                 "Python graph installs require an installed interpreter; add python to your config (`mise use python`) and run `mise install`"
             )
         })?;
@@ -1152,9 +1156,9 @@ impl PIPXBackend {
             .and_then(toml::Value::as_array)
             .and_then(|dependencies| dependencies.first())
             .and_then(toml::Value::as_str)
-            .ok_or_else(|| eyre!("missing locked Python root requirement"))?;
+            .ok_or_else(|| err!("missing locked Python root requirement"))?;
         let root = PipxOptions::requirement_package_name(root_requirement)
-            .ok_or_else(|| eyre!("invalid locked Python root requirement"))?;
+            .ok_or_else(|| err!("invalid locked Python root requirement"))?;
         let raw = tv.request.options().literal();
         let mut packages = vec![root.to_string()];
         packages.extend(PipxOptions::new(&raw).exposed_package_names()?);

@@ -3,7 +3,7 @@
 //! any user, and changes it with `mdutil -a -i on|off`, which needs root, so
 //! apply goes through the `bootstrap __apply-system-plan` helper.
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::host::Config;
 use crate::resources::{ResourceAction, ResourceId, ResourcePlan};
