@@ -516,7 +516,7 @@ mkdocs = "^1.0"
             let changes = changes
                 .iter()
                 .map(|change| (change.to.as_str(), change.breaking));
-            let expected = Some((to, false)).filter(|_| !to.is_empty());
+            let expected = (!to.is_empty()).then_some((to, false));
             assert_eq!(
                 changes.collect_vec(),
                 expected.into_iter().collect_vec(),
