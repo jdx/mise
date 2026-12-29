@@ -410,6 +410,17 @@ fn is_cleanable(support: FilesystemSupport, magic: FsType) -> bool {
     support.supports_reclaim() && magic != BCACHEFS
 }
 
+/// Whether cleanup works for a store in `place`, for `mise doctor`.
+pub(super) fn can_clean_up(place: &Path) -> Result<bool> {
+    let place = place.canonicalize()?;
+    let volume = nix::sys::statfs::statfs(&place)?;
+    #[cfg(target_os = "linux")]
+    let supported = is_cleanable(filesystem_support(&place)?, volume.filesystem_type());
+    #[cfg(target_os = "macos")]
+    let supported = volume.filesystem_type_name() == "apfs";
+    Ok(supported)
+}
+
 fn check_volume(path: &Path, parent: &File) -> Result<()> {
     let volume = nix::sys::statfs::fstatfs(parent)?;
     #[cfg(target_os = "linux")]

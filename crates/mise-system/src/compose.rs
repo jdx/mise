@@ -1493,8 +1493,8 @@ mod tests {
         let running = request(ComposeState::Running);
         let args = running.action_args();
         assert!(args.starts_with(&["up".to_string(), "--detach".to_string()]));
-        assert!(args.contains(&"--wait".to_string()));
-        assert!(args.contains(&"--remove-orphans".to_string()));
+        assert!(args.iter().any(|i| i == "--wait"));
+        assert!(args.iter().any(|i| i == "--remove-orphans"));
 
         let mut request = request(ComposeState::Absent);
         request.down_volumes = true;
@@ -1513,7 +1513,7 @@ mod tests {
         );
 
         request.services = vec!["api".to_string()];
-        assert!(!request.action_args().contains(&"api".to_string()));
+        assert!(!request.action_args().iter().any(|i| i == "api"));
     }
 
     #[test]

@@ -5412,7 +5412,8 @@ fn empty_render_target(req: &FileRequest) -> Result<EmptyRenderTarget> {
     })
 }
 
-pub(crate) fn link_points_to(source: &Path, target: &Path) -> bool {
+/// Whether `target` is a link to `source`, by whatever path its text gets there.
+pub fn link_points_to(source: &Path, target: &Path) -> bool {
     if !target.is_symlink() {
         return false;
     }
@@ -5797,6 +5798,44 @@ impl<'a> DirectoryCapture<'a> {
         Ok(self.split(self.stored, false)?.0)
     }
 
+    /// Whether a capture of single files leaves `rel`, in the live directory,
+    /// where it is. It would be stored as `stored`. See [`Self::split`].
+    pub fn leaves_out(&self, rel: &Path, stored: &Path, is_dir: bool) -> Result<bool> {
+        let live = self.live.join(rel);
+        let entry_inside = |e: &&FileRequest| e.target != live && e.target.starts_with(&live);
+        if is_dir && self.nested.iter().any(entry_inside) {
+            return Ok(false);
+        }
+        Ok(self.excludes(rel, &live)? || self.excludes(stored, &live)?)
+    }
+
+    /// Where the source holds, or would hold, the path `rel` in the live
+    /// directory: the opposite of [`Self::live_path`].
+    pub fn stored_path(&self, rel: &Path) -> PathBuf {
+        let mut live = PathBuf::new();
+        let mut stored = PathBuf::new();
+        for name in rel.components() {
+            let dotted = self.dot_prefix_in(&self.live.join(&live));
+            live.push(name);
+            let depth = live.components().count();
+            // an entry says how it is spelled, and so does one deeper in it
+            let declared = self
+                .captured
+                .iter()
+                .filter(|(entry, _)| *entry == live || dotted && entry.starts_with(&live))
+                .map(|(_, source)| source.components().take(depth).collect::<PathBuf>())
+                .find(|source| source.parent() == Some(&stored));
+            stored = declared.unwrap_or_else(|| {
+                stored.join(crate::dotfile_groups::source_rel_for(
+                    &self.stored.join(&stored),
+                    Path::new(name.as_os_str()),
+                    dotted,
+                ))
+            });
+        }
+        stored
+    }
+
     /// Whether the live directory holds excluded files and no others.
     pub fn holds_only_excluded(&self) -> Result<bool> {
         let (excluded, others) = self.split(self.live, false)?;
@@ -6115,7 +6154,7 @@ impl<'a> DirectoryCapture<'a> {
 /// to leave out**, so a path only that older reading drops is still
 /// dropped, with a warning to write `**` instead. When this is removed,
 /// bump `history::tracked::MATCHER_VERSION`: exclusions then match less.
-pub(crate) fn is_excluded(rel: &Path, patterns: &[glob::Pattern]) -> bool {
+pub fn is_excluded(rel: &Path, patterns: &[glob::Pattern]) -> bool {
     if is_selected(rel, patterns) {
         return true;
     }
@@ -11032,7 +11071,7 @@ fn link_path(
 /// the link's directory is itself reached through a symlink). Otherwise the
 /// path runs between the canonical locations, and if even that cannot be
 /// worked out the link stays absolute.
-fn relative_link_path(source: &Path, target: &Path) -> PathBuf {
+pub fn relative_link_path(source: &Path, target: &Path) -> PathBuf {
     let Some(parent) = target.parent() else {
         return source.to_path_buf();
     };

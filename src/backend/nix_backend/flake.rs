@@ -33,6 +33,7 @@ pub use lock::{InputChange, LockMode, LockRequest, LockedAt, Relock, lock, reloc
 #[cfg(target_os = "linux")]
 pub use run::cleanup::maybe_reap_workers;
 pub use run::run;
+pub(in crate::backend::nix_backend) use runtime::system_store;
 pub use runtime::{close_system_store, forget_receipt, reopen_system_store, system_store_closed};
 
 pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources> {

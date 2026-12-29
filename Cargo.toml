@@ -159,7 +159,7 @@ mise-tls = { path = "crates/mise-tls", version = "0.1", default-features = false
 mise-settings = { path = "crates/mise-settings", version = "2026" }
 mise-daemons = { path = "crates/mise-daemons", version = "0.1" }
 mise-lsp = { path = "crates/mise-lsp", version = "0.1" }
-jdix-lib = "1"
+jdix-lib = { version = "1.10", default-features = false }
 jdix-conda = "1"
 jdix-core = "1.8.1"
 jdix-env = "1"
@@ -217,6 +217,7 @@ object = { version = "0.41", default-features = false, features = [
 once_cell = "1"
 packslip = { version = "1.13", default-features = false }
 path-absolutize = "4"
+pep440_rs = "0.7"
 petgraph = "0.8"
 phf = "0.14"
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -330,7 +331,7 @@ mimalloc = { version = "0.1", features = ["no_thp"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 jdix-index = { version = "1", optional = true }
-jdix-nix-build = { version = "1.9", optional = true }
+jdix-nix-build = { version = "1.10", optional = true, default-features = false }
 jdix-relocate = { version = "1.9", optional = true }
 jdix-store = { version = "1.10", optional = true }
 rustix = { version = "1", features = ["fs", "process", "termios"] }

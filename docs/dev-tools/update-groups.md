@@ -504,16 +504,50 @@ Some package managers have constraints on release-age filtering:
 
 ### Security fixes do not wait {#security-fixes}
 
-When [OSV.dev](https://osv.dev) lists an advisory for a version in `Cargo.lock`
-or a JavaScript lockfile, the release that fixes it is taken at any age. Later
-releases still wait. A fix that has an advisory of its own, one the locked
-version does not have, waits too, unless a later release fixes both. If the
-lookup fails, mise warns and every release waits.
+When [OSV.dev](https://osv.dev) lists an advisory for a version the project
+uses, the release that fixes it is taken at any age. Later releases still wait.
+Only the age is waived: a fix that needs `bump = true`, or that
+`exclude_packages` or `allowed_versions` leaves out, is still not taken.
+This covers:
+
+| Provider         | What is looked up                                                                                    | How a fix gets through                                                                                 |
+| ---------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `cargo`          | crates.io packages in `Cargo.lock`                                                                   | Only that release                                                                                      |
+| `npm`            | Public packages in the JavaScript lockfile                                                           | Only that release                                                                                      |
+| `uv`             | pypi.org packages in `uv.lock`                                                                       | A later `--exclude-newer-package` date for the package. Needs a uv version that has the option         |
+| `bundler`        | rubygems.org gems in `Gemfile.lock`                                                                  | A second `bundle lock --update` for the gem, with a shorter cooldown                                   |
+| `go`             | Modules in `go.mod` that `GOPRIVATE` and `GONOPROXY` do not cover. None with a `GOPROXY` of your own | Only that release, when what it requires is old enough                                                 |
+| `github-actions` | Actions named by a version tag, or by a commit with a version comment                                | A second arbitre run for the action, which takes only the tag with the full version, such as `v46.0.1` |
+
+uv and Bundler cannot name a single release, so mise checks the lockfile they
+write. If they can only take the fix together with another release that is too
+young, the fix waits and mise warns.
+
+mise first gives uv all fixes together. If that does not work, it adds them one at
+a time, in the order of the package names and starting with a package's newest fix,
+and keeps each one that works with those before it. The others wait for the release
+age, and mise warns. It tries each only once, so a fix that needs a later one, or one
+that did not work, can wait too.
+
+Bundler counts in whole days, so that can
+happen when a gem has another release on the day of its fix.
+
+An action on a moving tag such as `v4` gets fixes when the tag moves. mise treats
+it as vulnerable only when every `v4` release is.
+
+A fix that has an advisory of its own, one the locked version does not have,
+waits too, unless a later release fixes both. If a lookup fails, mise warns, every
+release waits, and other updates go on. Later runs do not move a fix back while it
+is younger than the release age, unless it has an advisory that older releases may
+not have. With the other providers, such as `composer`, `nuget` and `maven`, every release
+waits.
 
 mise sends OSV.dev the names and versions of the locked packages that come from
 public registries, and no others. An npm package with a scope can be private, so
-mise first asks the npm registry, without a token, whether anyone can see it.
-If [`url_replacements`](/configuration/settings.html#url_replacements) sends
-these lookups to a mirror, its answers decide which releases skip the wait.
+mise first asks the npm registry, without a token, whether anyone can see it. For
+GitHub Actions mise downloads every advisory there is and compares the versions
+itself, so it sends no names. If
+[`url_replacements`](/configuration/settings.html#url_replacements) sends these
+lookups to a mirror, its answers decide which releases skip the wait.
 
 Return to [automated updates](/dev-tools/upgrade-prs.html).

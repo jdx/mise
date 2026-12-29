@@ -441,6 +441,7 @@ impl Local<'_> {
                 );
                 // Planning can launch bin/go. Keep its generation and GC
                 // blocker if the supervisor cannot confirm completion.
+                let mut downloads = v.approvals.downloads(&builds);
                 let running = lease.before_launch()?;
                 work.disable_cleanup(true);
                 let plan = v.request.plan_trusted(
@@ -448,7 +449,7 @@ impl Local<'_> {
                     (&store, &builds),
                     Default::default(),
                     &cache,
-                    |url| v.downloads.request(url, &mut modules),
+                    |url| downloads.request(url, &mut modules),
                 );
                 // Cache/proxy work is synchronous and outside the child lifetime.
                 // A wait I/O failure, on the other hand, is ambiguous.
@@ -481,6 +482,7 @@ impl Local<'_> {
         let vendored = false;
         let realized = recorded.realize_trusted_with_downloads(go::upstream(
             self.go.filter(|_| !vendored),
+            &builds,
             &mut modules,
             super::super::runtime::download,
         ));
