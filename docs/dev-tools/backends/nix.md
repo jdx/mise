@@ -157,14 +157,15 @@ Many packages keep their man pages in a separate download. mise installs them wi
 the pinned `nixpkgs` if nixpkgs lists them for installation, so that `man tmux` works. `man` finds
 them from the tool's `bin` folder on `PATH`, so it does not find them if you only use shims. Tools
 from the signed catalog do not have these separate man pages yet. In [offline mode](/configuration/settings.html#offline),
-a tool without an entry in `mise.lock` gets them only if they are already in the store.
+a tool without an entry in `mise.lock` gets them only if they are already in the store, and its entries for other platforms do not name them.
 
 To add them to a tool that an earlier mise installed, run `mise install --force nix:<tool>`. An
-entry in `mise.lock` does not gain man pages, so first remove the tool's entry and run `mise lock`.
+existing entry in `mise.lock` does not gain man pages, not even with `mise lock`. So first remove the
+tool's entry from the file and run `mise lock`, which writes it again with man pages.
 
 If you share `mise.lock`, everyone who uses it needs a mise with this feature. In an older one, a plain
 `mise install` removes the man pages from the lock file for everybody, and a newer mise does not add
-them back. `mise install --locked` leaves the file as it is.
+them back by itself. The steps above do. `mise install --locked` leaves the file as it is.
 
 ### Prefer nix for registry tools {#prefer-nix}
 
