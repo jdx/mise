@@ -2515,6 +2515,14 @@
               "description": "Allow publishing or applying history that holds plaintext copies of files now marked for encryption, or publishing versions that look like they contain secrets.",
               "type": "boolean"
             },
+            "allow_secret_paths": {
+              "default": [],
+              "description": "Path globs skipped by the secret scan of saved versions.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "allow_secret_values": {
               "default": [],
               "description": "Values the secret scan of saved versions accepts, such as a known placeholder.",
