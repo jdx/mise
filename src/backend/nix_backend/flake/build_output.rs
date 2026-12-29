@@ -5,7 +5,7 @@
 use crate::config::Settings;
 use crate::file::display_path;
 use jdix_core::progress::{Event, Outcome, Sink, TaskId, scoped};
-use mise_util::redactions::{redact_cut_output, redact_output};
+use mise_util::redactions::{GLOBAL_REDACTOR, redact_cut_output, redact_output};
 use std::collections::{HashMap, VecDeque};
 use std::fs::DirBuilder;
 use std::io::Write;
@@ -135,11 +135,9 @@ impl Builds {
                 _ => vec![],
             },
             Event::Log { id, line } => {
-                // Messages to Nix about the phase of the build.
-                if plain(line).trim_start().starts_with("@nix {") {
+                let Some(line) = shown(line, MAX_LINE) else {
                     return vec![];
-                }
-                let line = redacted(line);
+                };
                 match self.running.get_mut(id) {
                     Some(build) if self.verbose => {
                         vec![Line::Info(format!("{}> {line}", build.name))]
@@ -284,32 +282,64 @@ fn new_log(name: &str, logs: &PathBuf) -> std::io::Result<NamedTempFile> {
         .tempfile_in(logs)
 }
 
-/// The [plain] text of a whole line without secrets. Do this before anything shortens it.
-fn redacted(line: &str) -> String {
-    let is_cut = line.len() >= MAX_LINE;
-    let redact = |text: &str| match is_cut {
-        true => redact_cut_output(text, 64),
-        false => redact_output(text),
-    };
-    // First as the builder wrote it: of a secret with a carriage return in it, plain text has
-    // only the end. Then again, for a secret with colors in it. Its start can also be longer
-    // than what the first step drops at the end of a line that was cut.
-    let mut text = redact(&plain(&redact(line)));
-    if is_cut {
-        text.push_str(MISSING);
+/// What a user sees of `line`, without secrets: text that cannot move the cursor, and of a line
+/// that a program wrote over and over, the last state. None for a message to Nix, such as the
+/// phase of the build. Do this before anything shortens the line. jdix cuts one at `max` bytes.
+fn shown(line: &str, max: usize) -> Option<String> {
+    let is_message = |text: &str| text.trim_start().starts_with("@nix {");
+    let text = visible(line);
+    if is_message(&text) {
+        return None;
     }
-    text
+    // Only once, so that no secret hides a longer one, and before the carriage returns are
+    // applied: what they hide can be the start of a secret.
+    let shown = if has_unusual_secret(line, &text) {
+        "[redacted]".to_string()
+    } else if line.len() >= max {
+        let (redacted, kept) = redact_cut_output(&text, 64);
+        // What is kept is from before the last carriage return, so it was overwritten.
+        let is_overwritten = text.rfind('\r').is_some_and(|at| at >= kept);
+        let last = redacted.rsplit('\r').next().filter(|_| !is_overwritten);
+        last.unwrap_or_default().to_string() + MISSING
+    } else {
+        let redacted = redact_output(&text);
+        let last = redacted.trim_end_matches('\r').rsplit('\r').next();
+        last.unwrap_or_default().to_string()
+    };
+    (!is_message(&shown)).then_some(shown)
 }
 
-/// `line` as text that cannot move the cursor. Of a line that a program wrote
-/// over and over, the last state.
-fn plain(line: &str) -> String {
-    let line = console::strip_ansi_codes(line);
-    let line = line.trim_end_matches('\r');
-    let line = line.rsplit('\r').next().unwrap_or_default();
-    line.chars()
-        .filter(|c| *c == '\t' || !c.is_control())
+/// `text` without colors and other control characters, except tabs and carriage returns.
+fn visible(text: &str) -> String {
+    without_controls(&console::strip_ansi_codes(text))
+}
+
+fn without_controls(text: &str) -> String {
+    (text.chars())
+        .filter(|c| matches!(c, '\t' | '\r') || !c.is_control())
         .collect()
+}
+
+/// Whether `line` has a secret that cannot be found in its [visible] `text`: one with control
+/// characters of its own, or one whose start was taken for the end of an escape sequence.
+fn has_unusual_secret(line: &str, text: &str) -> bool {
+    let redactor = GLOBAL_REDACTOR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    redactor.patterns_arc().iter().any(|secret| {
+        if secret.contains(|c: char| c.is_control() && !matches!(c, '\t' | '\r')) {
+            // An escape sequence in it does not end up as one if the builder splits it.
+            let left = [without_controls(secret), visible(secret)];
+            if (left.iter()).any(|left| !left.is_empty() && text.contains(left)) {
+                return true;
+            }
+        }
+        // A shorter one, such as a number, can be within a color.
+        line != text
+            && secret.len() > 3
+            && line.contains(secret.as_str())
+            && !text.contains(secret.as_str())
+    })
 }
 
 fn cut(line: &str, max: usize) -> String {
@@ -470,7 +500,6 @@ mod tests {
     fn a_shortened_line_shows_no_part_of_a_secret() {
         const SECRET: &str = "registered-build-output-secret";
         {
-            use mise_util::redactions::GLOBAL_REDACTOR;
             let mut redactor = GLOBAL_REDACTOR.lock().unwrap();
             *redactor = redactor.with_additional([SECRET.to_string()]);
         }
@@ -521,45 +550,113 @@ mod tests {
         }
     }
 
+    const RETURN: &str = "carriage-head\rcarriage-tail";
+    const SHORT: &str = "alice";
+    const LONG: &str = "aliceTOP_SECRET_VALUE";
+    const BELL: &str = "head\u{7}credential-tail";
+    const ESCAPE: &str = "escape-\u{1b}[31mhead\u{8}escape-tail";
+
+    fn register_unusual_secrets() {
+        let mut redactor = GLOBAL_REDACTOR.lock().unwrap();
+        *redactor =
+            redactor.with_additional([RETURN, SHORT, LONG, BELL, ESCAPE].map(str::to_string));
+    }
+
+    /// Each character in a color of its own.
+    fn color(text: &str) -> String {
+        (text.chars())
+            .map(|c| format!("\u{1b}[38;5;208m{c}"))
+            .collect()
+    }
+
     #[test]
     fn a_secret_with_control_characters_is_redacted() {
-        const RETURN: &str = "carriage-head\rcarriage-tail";
-        const COLORED: &str = "colorful-secret";
-        {
-            use mise_util::redactions::GLOBAL_REDACTOR;
-            let mut redactor = GLOBAL_REDACTOR.lock().unwrap();
-            *redactor = redactor.with_additional([RETURN.to_string(), COLORED.to_string()]);
+        register_unusual_secrets();
+        let shown = |line: &str| shown(line, MAX_LINE);
+        let show = |line: &str| shown(line).unwrap();
+        for secret in [RETURN, SHORT, LONG] {
+            for secret in [secret.to_string(), color(secret)] {
+                let line = format!("a {secret}\u{1b}[0m b");
+                assert_eq!(show(&line), "a [redacted] b");
+                assert_eq!(show(&format!("{line}\r")), "a [redacted] b");
+                assert_eq!(show(&format!("{line}\rlast")), "last");
+                assert_eq!(shown(&format!("@nix {{ {secret} }}")), None);
+                assert_eq!(shown(&format!("10%\r@nix {{ {secret} }}")), None);
+            }
         }
-        let dir = tempfile::tempdir().unwrap();
-        let now = Instant::now();
-        let show = |line: &str| {
-            let mut builds = builds(dir.path(), true);
-            builds.event(&start("building a-1", None), now);
-            match &builds.event(&log(line), now)[..] {
-                [Line::Info(text)] => text.strip_prefix("a-1> ").unwrap().to_string(),
-                other => panic!("{other:?}"),
+        // The short secret is all of the first color.
+        assert_eq!(show("alice\u{1b}[31mTOP_SECRET_VALUE"), "[redacted]");
+        // Characters that are not shown don't split one either.
+        assert_eq!(show("ali\u{8}ceTOP_\u{7}SECRET\u{9b}_VALUE"), "[redacted]");
+        // The whole line is hidden if the text has only a part of the secret.
+        for line in [ESCAPE.to_string(), color(ESCAPE)] {
+            assert_eq!(show(&format!("a {line} b")), "[redacted]");
+        }
+        // The start of the secret ends an escape sequence.
+        for secret in [LONG, BELL] {
+            let ones = "1".repeat(MAX_LINE);
+            for line in [secret.to_string(), color("before ") + secret] {
+                let line = line.replace(secret, &format!("\u{1b}[0;{secret}"));
+                assert_eq!(show(&line), "[redacted]");
+                assert_eq!(show(&(line + &ones)[..MAX_LINE]), "[redacted]");
             }
-        };
-        // Each character in a color of its own.
-        let colors: String = (COLORED.chars())
-            .map(|c| format!("\u{1b}[38;5;208m{c}"))
+            // It does not if each character has a color.
+            let line = format!("\u{1b}[0;{}", color(secret));
+            let hidden = if secret == LONG {
+                ";[redacted]"
+            } else {
+                "[redacted]"
+            };
+            assert_eq!(show(&line), hidden);
+            assert!(show(&(line + &ones)[..MAX_LINE]).starts_with(hidden));
+        }
+    }
+
+    #[test]
+    fn a_cut_line_shows_no_part_of_a_secret_and_nothing_overwritten() {
+        // As if jdix cut lines here.
+        const MAX: usize = 900;
+        register_unusual_secrets();
+        let parts: Vec<_> = (["carriage-head", "carriage-tail", LONG].iter())
+            .chain(&["escape-", "head", "escape-tail"])
+            .flat_map(|part| (0..=part.len() - 4).map(|at| &part[at..at + 4]))
             .collect();
-        assert_eq!(show(&format!("a {RETURN} b")), "a [redacted] b");
-        assert_eq!(show(&format!("a {RETURN} b\rlast")), "last");
-        assert_eq!(show("a colorful-\u{1b}[31msecret b"), "a [redacted] b");
-        assert_eq!(show(&format!("a {colors}\u{1b}[0m b")), "a [redacted] b");
-        for secret in [RETURN, &colors] {
-            // jdix's cut is within the secret, or up to 200 bytes after it.
-            for before in 1..secret.len() + 200 {
-                let mut line = "0".repeat(MAX_LINE - before) + secret + &"1".repeat(200);
-                line.truncate(MAX_LINE);
-                let shown = show(&line);
-                let text = shown.strip_suffix(MISSING).unwrap();
-                let rest = text.trim_start_matches('0').trim_end_matches('1');
-                // The end that is dropped can be within this word.
-                assert!("[redacted]".starts_with(rest), "{before}: {rest}");
-                assert!(text.starts_with("000") || secret == RETURN, "{before}");
+        let start = "0".repeat(200);
+        // More text after the secret, and also one that a carriage return puts in its place.
+        let afters = ["1".repeat(200), "1".repeat(90) + "\r" + &"2".repeat(110)];
+        for secret in [RETURN, SHORT, LONG, ESCAPE] {
+            for secret in [secret.to_string(), color(secret)] {
+                // Near both ends of the secret and of the text after it, and between them.
+                let len = secret.len();
+                let near = |at: usize| at.saturating_sub(8).max(1)..at + 8;
+                let cuts = (near(0).chain(near(len)).chain(near(len + 90)))
+                    .chain((1..len + 200).step_by(13));
+                for before in cuts {
+                    for after in &afters {
+                        let overwritten = "9".repeat(MAX - before - start.len() - 1);
+                        let mut line = format!("{overwritten}\r{start}{secret}{after}");
+                        line.truncate(MAX);
+                        let shown = shown(&line, MAX).unwrap();
+                        let text = shown.strip_suffix(MISSING).unwrap_or(&shown);
+                        assert!(!text.contains('9'), "{before}: {text}");
+                        for part in &parts {
+                            assert!(!text.contains(part), "{before}: {text}");
+                        }
+                        let end = &line[MAX - before..];
+                        if end.contains("1\r") {
+                            assert!(!text.contains(['0', '1']), "{before}: {text}");
+                        } else if !end.contains('\r') {
+                            let kept = text.starts_with("000") || text == "[redacted]";
+                            assert!(kept, "{before}: {text}");
+                        }
+                    }
+                }
             }
+        }
+        // Whatever came after the last carriage return is gone.
+        for end in ["\r", "\rab", "\r\r"] {
+            let line = "9".repeat(MAX - end.len()) + end;
+            assert_eq!(shown(&line, MAX).unwrap(), MISSING);
         }
     }
 
