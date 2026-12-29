@@ -69,7 +69,7 @@ if [[ $MISE_PLATFORM_OS == macos ]]; then
   mv with-input flake.nix
   assert_succeed "mise nix lock"
 fi
-echo >wait
+echo >"wait"
 mkdir bin
 touch bin/app
 chmod 755 bin/app
@@ -95,7 +95,7 @@ days_later() {
   ' "$1" {} +
 }
 
-cp -r . "$nix_tmp/saved"
+cp -R . "$nix_tmp/saved"
 build one
 sleep 1
 build two
@@ -108,7 +108,7 @@ assert_succeed "MISE_NIX_AUTO_GC=0 mise nix build"
 assert "builds" "one three two"
 
 # Not while another build runs.
-seq "$turns" | xargs >wait
+seq "$turns" | xargs >"wait"
 printf slow >source
 mise nix build >"$nix_tmp/slow.log" 2>&1 &
 slow=$!
@@ -117,7 +117,7 @@ for _ in {1..300}; do
   sleep 0.1
 done
 assert_contains "cat $nix_tmp/slow.log" "it runs"
-echo >wait
+echo >"wait"
 build three
 assert "builds" "one three two"
 wait "$slow" || fail "the slow build failed: $(<"$nix_tmp/slow.log")"
@@ -168,7 +168,7 @@ assert_empty "builds"
 assert "find '$pins' -type f | wc -l | xargs" "0"
 
 # Also for someone who only installs tools from then on.
-cp -r "$nix_tmp/saved" project
+cp -R "$nix_tmp/saved" project
 cd project || exit
 build one
 gone 7
