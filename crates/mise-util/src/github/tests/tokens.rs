@@ -696,6 +696,22 @@ fn settings_name_an_enterprise_server() {
 }
 
 #[test]
+fn a_token_for_a_host_names_all_its_ports() {
+    let server = url::Url::parse("https://github.mycompany.com:8443").unwrap();
+    for (name, expected) in [
+        ("github.mycompany.com", true),
+        ("GitHub.MyCompany.com", true),
+        ("github.mycompany.com:8443", true),
+        ("github.mycompany.com:9443", false),
+        ("git.example.com", false),
+    ] {
+        assert_eq!(token_names_server(name, &server, false), expected, "{name}");
+    }
+    let server = url::Url::parse("https://[2001:db8::1]:8443").unwrap();
+    assert!(token_names_server("[2001:db8::1]", &server, false));
+}
+
+#[test]
 fn test_get_headers_rejects_relative_url() {
     let err = get_headers("/repos/jdx/aube/releases", API_URL).unwrap_err();
     assert!(

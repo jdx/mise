@@ -2622,9 +2622,7 @@ fn may_send_token_with(url: &url::Url, api_url: &str, enterprise_hosts: &[String
 pub fn is_known_server(server: &url::Url, any_port: bool) -> bool {
     let settings = Settings::get();
     let github = &settings.github;
-    let is_it = |name: &String| {
-        server.host_str() == Some(name.as_str()) || tokens::names_server(name, server, any_port)
-    };
+    let is_it = |name: &String| token_names_server(name, server, any_port);
     is_named_server(
         server,
         any_port,
@@ -2632,6 +2630,14 @@ pub fn is_known_server(server: &url::Url, any_port: bool) -> bool {
         &github.oauth_api_url,
     ) || MISE_GITHUB_TOKENS.keys().any(is_it)
         || (github.gh_cli_tokens && GH_HOSTS.keys().any(is_it))
+}
+
+/// Whether `name`, a key of a file of GitHub tokens, is `server`. One without a
+/// port is for every port of its host.
+fn token_names_server(name: &str, server: &url::Url, any_port: bool) -> bool {
+    let every_port =
+        url::Url::parse(&format!("http://{name}")).is_ok_and(|named| named.port().is_none());
+    tokens::names_server(name, server, any_port || every_port)
 }
 
 /// Whether one of the settings names `server`. A listed Enterprise host is that
