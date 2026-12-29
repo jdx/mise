@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 use jdx_err::{Result, WrapErr, bail, err};
 use semver::{Prerelease, Version, VersionReq};
 
-use super::{DepsCommand, ProjectLock, bump, group, install_instead_of_update, probe};
+use super::{DepsCommand, ProjectLock, bump, group, install_instead_of_update, probe, python, uv};
 use crate::audit::Release;
 use crate::cli::upgrade_pr::lock_changes::all_packages;
 
@@ -111,14 +111,16 @@ impl Limits {
         exclude: &[String],
         allowed: &IndexMap<String, String>,
     ) -> Result<Self> {
-        if !exclude.is_empty() && provider == "uv" {
-            bail!("the uv provider updates uv.lock as a whole, so it cannot leave packages out");
-        }
         let mut limits = Self::default();
         if !exclude.is_empty() {
             let mut set = GlobSetBuilder::new();
             for pattern in exclude {
-                set.add(Glob::new(pattern)?);
+                // As uv.lock has the names.
+                let pattern = match provider {
+                    "uv" => python::normalize_glob(pattern),
+                    _ => pattern.clone(),
+                };
+                set.add(Glob::new(&pattern)?);
             }
             limits.excluded = Some(set.build()?);
         }
@@ -152,7 +154,7 @@ impl Limits {
         self.excluded.is_none() && self.allowed.is_empty() && self.refused.is_empty()
     }
 
-    pub(super) fn excludes(&self, name: &str) -> bool {
+    pub(in crate::cli) fn excludes(&self, name: &str) -> bool {
         self.excluded.as_ref().is_some_and(|set| set.is_match(name))
     }
 
@@ -216,6 +218,17 @@ impl Limits {
     /// version of a package that these limits do not let in. A version that was
     /// there already is fine, and so is an excluded package that was not.
     pub(super) fn check(&self, path: &Path, before: &str, after: &str) -> Result<()> {
+        self.check_others(path, before, after, &BTreeSet::new())
+    }
+
+    /// The same, for every package but the ones in `own`.
+    pub(super) fn check_others(
+        &self,
+        path: &Path,
+        before: &str,
+        after: &str,
+        own: &BTreeSet<String>,
+    ) -> Result<()> {
         if self.is_empty() {
             return Ok(());
         }
@@ -224,6 +237,9 @@ impl Limits {
         let had: BTreeSet<_> = before.iter().map(|(name, _)| name).collect();
         for package in all_packages(path, after)?.difference(&before) {
             let (name, version) = package;
+            if own.contains(name) {
+                continue;
+            }
             if self.excludes(name) && had.contains(name) {
                 bail!("{}", excluded_moved(name, version));
             }
@@ -332,6 +348,11 @@ impl ProjectLock {
                 let text = read(&self.lockfile)?;
                 (all_packages(&self.lockfile, &text)?, text)
             }
+            "uv" => {
+                let text = read(&self.lockfile)?;
+                let names = uv::locked_names(&text)?.into_iter();
+                (names.map(|name| (name, String::new())).collect(), text)
+            }
             "go" => {
                 let text = read(&self.manifest)?;
                 (all_packages(&self.manifest, &text)?, text)
@@ -356,6 +377,23 @@ impl ProjectLock {
         };
         self.select(specs)?;
         Ok(true)
+    }
+
+    /// Runs `execute`, which updates the lockfile or fails without writing it, and
+    /// puts that back when the update breaks a limit.
+    pub(super) fn update_within_limits(&self, execute: impl FnOnce() -> Result<()>) -> Result<()> {
+        let before = std::fs::read_to_string(&self.lockfile)?;
+        execute()?;
+        let after = std::fs::read_to_string(&self.lockfile)?;
+        let result = self.limits.check(&self.lockfile, &before, &after);
+        if result.is_err() && after != before {
+            self.check_files()?;
+            // What something else wrote by now stays.
+            if std::fs::read_to_string(&self.lockfile)? == after {
+                crate::file::write_atomic(&self.lockfile, &before)?;
+            }
+        }
+        result
     }
 
     /// Runs `cmd`, embedded aube, within the limits, and puts the lockfile back
@@ -707,7 +745,11 @@ mod tests {
 
     #[test]
     fn providers_that_cannot_keep_a_limit_refuse_it() {
-        assert!(limits("uv", &["requests"], &[]).is_err());
+        assert!(
+            limits("uv", &["Flask_*"], &[])
+                .unwrap()
+                .excludes("flask-login")
+        );
         for provider in ["go", "bundler", "docker", "hex"] {
             assert!(limits(provider, &["a"], &[]).is_ok());
             assert!(limits(provider, &[], &[("a", "<2")]).is_err(), "{provider}");

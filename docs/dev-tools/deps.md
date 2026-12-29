@@ -584,6 +584,20 @@ Commit included Gemfiles and use literal relative paths with `eval_gemfile`.
 Avoid symlinks in those paths. Unset `BUNDLE_APP_CONFIG` so Bundler uses the
 project configuration.
 
+### Python packages with uv {#uv}
+
+`mise deps upgrade uv` refreshes `uv.lock` within the requirements in
+`pyproject.toml`. To update only some packages, or all but some, name them:
+
+```sh
+mise deps upgrade uv --package django
+mise deps upgrade uv --exclude-package 'pytest*'
+mise deps upgrade uv --bump --dry-run     # raise requirements too
+```
+
+uv may run a package's build code to learn its dependencies when the package has
+no wheel. Set `no-build = true` under `[tool.uv]` to prevent that.
+
 ### PHP packages {#composer}
 
 `mise deps upgrade composer` updates `composer.lock` with the project's own
@@ -812,13 +826,15 @@ A new major version, or a new minor version before 1.0, counts as breaking.
 
 ### Raise version requirements
 
-Use `--bump` with a single provider to change the manifest and refresh the
+Use `--bump` with `cargo`, `npm`, `bundler` or `uv` to change the manifest and refresh the
 lockfile together. Preview the changes first, especially major releases.
 
 ```sh
 mise deps upgrade cargo --bump --dry-run --json
 mise deps upgrade cargo --bump --package phf --package phf_codegen
 mise deps upgrade npm --bump --package typescript --minimum-release-age 7d
+mise deps upgrade uv --bump --exclude-package django
+mise deps upgrade bundler --bump --package rails
 ```
 
 mise checks workspace members and the root. A bare Cargo requirement stays
@@ -829,6 +845,41 @@ path and workspace references stay untouched. mise skips packages with multiple
 Cargo aliases in one manifest. npm workspace-wide bumps need a shared lockfile.
 npm also checks simple overrides
 and resolutions.
+
+#### Gemfile and pyproject.toml {#bump-python-ruby}
+
+For `bundler` and `uv`, mise raises a requirement only when a newer release is
+past it, and keeps the number of components and everything around it:
+
+| Before          | Newest release | After           |
+| --------------- | -------------- | --------------- |
+| `>=4.2,<5`      | 6.1.4          | `>=6.1,<7`      |
+| `==23.0`        | 26.4           | `==26.4`        |
+| `~=7.0`         | 9.2.0          | `~=9.2`         |
+| `"~> 2.2"`      | 3.2.9          | `"~> 3.2"`      |
+| `">= 5", "< 6"` | 6.1.0          | `">= 6", "< 7"` |
+| `>=2.0`         | 3.1            | unchanged       |
+
+The package manager finds the newest releases itself, in a temporary copy of the
+project, and picks ones that work together. Your indexes, gem sources and their
+credentials apply as they do to the project, so mise never looks up a private
+package elsewhere. It skips prereleases. Neither ecosystem defines which versions
+are breaking, so mise calls an update breaking when the first number changes, or
+the first one that is not zero.
+
+- In `pyproject.toml`, `--bump` covers `project.dependencies`,
+  `optional-dependencies`, `dependency-groups` and `tool.uv.dev-dependencies`,
+  in workspace members too. It takes the newest release that supports every Python version
+  in `requires-python`. It never raises packages from Git, a URL or a path, `===`,
+  requirements that name a prerelease or local version, and a package with
+  several requirements for different environments.
+  A requirement with a marker can stay as it is when uv locks an older release
+  for the environments that the marker leaves out.
+- In a `Gemfile`, it covers `gem` lines that give the name and requirement as
+  plain strings on one line. It names the others, such as `gem "rails", VERSION`
+  or those in a file loaded with `eval_gemfile`, and leaves them alone.
+  A `Gemfile` is Ruby code, and Bundler runs it to find the releases, also with
+  `--dry-run`.
 
 For Go, `--bump` moves to [new major versions](#go-major-versions) and changes the
 imports.
@@ -848,12 +899,13 @@ mise deps upgrade npm --bump --allowed-version 'typescript=<7'
 ```
 
 `--exclude-package` takes globs for `cargo`, `npm`, `go`, `bundler`, `composer`,
-`nuget`, `maven`, `gradle` and custom `plan` providers. `--allowed-version` takes a Cargo or npm range, for those two
+`nuget`, `maven`, `gradle`, `uv` and custom `plan` providers. `--allowed-version` takes a Cargo or npm range, for those two
 providers. If another package's update needs an excluded package to move, or a
 version that is not allowed, mise reports it and keeps the previous lockfile.
 The Maven and Gradle providers do not look at what an update brings along, and the NuGet one
 does only when it refreshes a lock file. A
 custom provider is not checked: mise only leaves the package out of what it asks for.
+An excluded package can still leave the lockfile when nothing requires it any more.
 With Cargo, both need version 1.97 or newer. The same limits for scheduled pull
 requests are [group keys](/dev-tools/update-groups.html#hold-packages-back).
 
