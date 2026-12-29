@@ -12,7 +12,7 @@ use super::super::super::roots::{
 };
 use super::super::evaluations::Reads;
 use super::super::project::{self, Location, Project};
-use super::super::{authorize, ensure_enabled, parse_reference, separate};
+use super::super::{authorize, ensure_enabled, lock as flake_lock, parse_reference, separate};
 use super::slots;
 use crate::config::Config;
 use crate::file::display_path;
@@ -502,9 +502,9 @@ impl Prepared {
     /// Unix session `session`: another terminal can inherit the variable that
     /// has the mark, and a project can set that variable.
     fn mark(&self, warning: &str, session: i32) -> String {
-        let lock = match fs::read(self.dir.join("flake.lock")) {
-            Ok(contents) => hex::encode(Sha256::digest(contents)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        let lock = match flake_lock::contents(&self.dir.join("flake.lock")) {
+            Ok(Some(contents)) => hex::encode(Sha256::digest(contents)),
+            Ok(None) => String::new(),
             // It can be any lock, so no mark is like another one.
             Err(_) => new_secret(),
         };
@@ -1054,6 +1054,48 @@ mod tests {
         assert_eq!(first.mark("pin", 1), mark);
         guess.secret.clear();
         assert_ne!(guess.mark("pin", 1), mark);
+    }
+
+    /// The prompt must not wait for a lock that is no regular file.
+    #[test]
+    fn a_lock_that_cannot_be_read_is_new_each_time() {
+        let (_tmp, root) = root();
+        write(&root.join("flake.nix"), "{ }");
+        let path = root.join("flake.lock");
+        let record = prepared(&root, reads(&[], &[]));
+        let mark = || {
+            let (record, (send, marks)) = (record.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || send.send(record.mark("pin", 1)));
+            marks
+                .recv_timeout(Duration::from_secs(20))
+                .expect("waits for the lock")
+        };
+        let link_to = |target: &Path| {
+            let _ = fs::remove_file(&path);
+            std::os::unix::fs::symlink(target, &path).unwrap();
+        };
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert_ne!(mark(), mark());
+        let pipe = root.join("pipe");
+        fs::rename(&path, &pipe).unwrap();
+        for target in [&pipe, Path::new("/dev/zero"), &root, &path] {
+            link_to(target);
+            assert_ne!(mark(), mark(), "{}", target.display());
+        }
+
+        let real = root.join("real.lock");
+        write(&real, "{ }");
+        link_to(&real);
+        let linked = mark();
+        assert_eq!(mark(), linked);
+        let file = fs::File::options().write(true).open(&real).unwrap();
+        file.set_len(4 << 20).unwrap();
+        assert_eq!(mark(), mark());
+        file.set_len((4 << 20) + 1).unwrap();
+        assert_ne!(mark(), mark());
+        fs::remove_file(&path).unwrap();
+        write(&path, "{ }");
+        assert_eq!(mark(), linked);
     }
 
     #[test]
