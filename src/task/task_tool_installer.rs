@@ -334,7 +334,7 @@ impl<'a> TaskToolInstaller<'a> {
                 tvl.versions.retain(|tv| !previewed_tools.contains(tv));
             }
         }
-        let (_, missing) = ts
+        let result = ts
             .install_missing_versions(
                 config,
                 &InstallOptions {
@@ -346,7 +346,16 @@ impl<'a> TaskToolInstaller<'a> {
                     ..Default::default()
                 },
             )
-            .await?;
+            .await;
+        // An install that fails may have installed other tools first.
+        if !dry_run
+            && result
+                .as_ref()
+                .map_or(true, |(installed, _)| !installed.is_empty())
+        {
+            self.context_builder.note_env_change();
+        }
+        let (_, missing) = result?;
 
         Ok(missing)
     }

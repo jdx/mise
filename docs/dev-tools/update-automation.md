@@ -176,14 +176,24 @@ owning group and publishes only that branch. Commits someone else pushed to the
 branch are replaced, so save any you need on another branch before ticking the
 box. When nothing is left to update, existing commits stay as they are.
 
-Publishing unticks the box. A run that publishes nothing, or fails after the
-check, unticks it too so ticking it again retries. A run interrupted before
-finishing can leave the box ticked: untick it and tick it again.
+mise unticks the box right before it pushes. If it cannot, or if someone changed
+the box since the check, it pushes nothing: a box left ticked would let a later
+run replace commits pushed since. An edit that lands in the moment between mise's
+last look at the comment and its own edit is lost: if your tick is gone and
+nothing was redone for it, tick again.
+
+A run that publishes nothing, or fails after the check, unticks the box too. To
+retry, tick it again. If it is still ticked, because mise could not untick it or
+the run was interrupted, untick it first.
 
 On Forgejo and Gitea, the [workflow in the setup](/dev-tools/upgrade-prs.html#forgejo-workflow)
 does the same. On GitLab, ticking the box starts nothing by itself. See
 [how to run the pipeline](/dev-tools/upgrade-prs.html#gitlab-rebase-box); mise
 then makes the same checks.
+
+On GitHub, a box that an older mise put in the pull request's description still
+works, but without the check before the push: publishing rewrites the description, and with it
+the box, after the push.
 
 The box lives in a comment rather than the pull request description because
 GitHub does not run `pull_request` workflows while a pull request has merge
@@ -320,6 +330,7 @@ groups or use the built-in ones:
 
 - Open: #12
 - Waiting for the minimum release age: `node` `26.1.0`
+- Waiting for a build for `macos-arm64`: `lychee` `0.25.0`
 
 ### cargo
 
@@ -335,6 +346,9 @@ groups or use the built-in ones:
   `minimum_release_age`. A provider that refreshes its lockfile as a whole does
   not say which releases it held back, so only tools, actions, images, `bump`
   updates and custom providers with a `plan` command are listed.
+- **Waiting for a build** lists tools whose newer release has no build for a
+  platform that `mise.lock` has. The group leaves those tools at their locked
+  version and updates the others.
 - **Closed** lists [pull requests someone closed](/dev-tools/upgrade-prs.html#closed-pull-requests)
   whose updates are still the newest ones.
 - **Failed** links to the workflow run, or on GitLab to the job. The error itself

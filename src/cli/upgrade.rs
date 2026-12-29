@@ -8,7 +8,7 @@ use crate::backend::ABackend;
 use crate::backend::pipx::PIPXBackend;
 use crate::config::config_file::ToolDeclaration;
 use crate::config::{Config, Settings, SettingsExt, config_file};
-use crate::errors::split_install_result;
+use crate::errors::{Error, split_install_result};
 use crate::file::display_path;
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::install_before::{
@@ -16,9 +16,13 @@ use crate::install_before::{
     resolve_cli_minimum_release_age,
 };
 use crate::install_context::install_dependency_declarations;
+use crate::lockfile::generate::LockfilesPreserved;
+use crate::lockfile::{self, LockResolutionStatus, LockfileTool};
+use crate::platform::Platform;
 use crate::semver::split_version_prefix;
 use crate::skills::{DeclaredUpgrade, SkillsScope};
 use crate::tool_uninstall_hooks;
+use crate::toolset::install_state::state_short;
 use crate::toolset::is_outdated_version;
 use crate::toolset::outdated_info::{
     ConfigBump, apply_config_bumps, compute_config_bumps, is_declared_as_loaded, lock_for_bump,
@@ -44,6 +48,7 @@ use jiff::Timestamp;
 
 use super::configured_args::ConfiguredArgs;
 use super::deps::upgrade as deps_upgrade;
+use super::lock::{LostPlatform, LostPlatforms};
 
 const MAX_OUT_OF_RANGE_UPDATES: usize = 5;
 
@@ -939,7 +944,7 @@ impl Upgrade {
                 automerge: false,
                 release_notes: self.release_notes,
             };
-            return super::upgrade_pr::run(opts, Box::pin(self.run_tools()))
+            return super::upgrade_pr::run(&opts, Box::pin(self.run_tools()))
                 .await
                 .map(drop);
         }
@@ -2098,6 +2103,8 @@ impl Upgrade {
 
         let mut successful_versions = vec![];
         let mut install_errors = vec![];
+        // The locked builds for this platform that the new releases lack.
+        let mut lost_builds = vec![];
         if !user_requests.is_empty() {
             let (installed, result) =
                 split_install_result(ts.install_all_versions(config, user_requests, &opts).await);
@@ -2118,6 +2125,19 @@ impl Upgrade {
             successful_versions.extend(installed);
             if let Err(err) = result {
                 install_errors.push(err);
+            }
+        }
+        // Only a group acts on a missing build. Read before the lockfile changes.
+        if self.fail_unchecked {
+            for err in &install_errors {
+                match missing_builds(config, &outdated, err).await {
+                    Some(lost) => lost_builds.extend(lost),
+                    // Something else failed as well, which the group reports.
+                    None => {
+                        lost_builds.clear();
+                        break;
+                    }
+                }
             }
         }
         let install_error = if install_errors.is_empty() {
@@ -2563,6 +2583,25 @@ impl Upgrade {
             Self::print_summary(&outdated, &successful_versions)?;
         }
 
+        if !lost_builds.is_empty() {
+            // The failed installs also keep the lockfiles from being written. Any
+            // other error is reported with them: the run without these tools may
+            // not get this far again.
+            let only_lost_builds = match &post_install_result {
+                Ok(()) => true,
+                Err(post) => match post.downcast_ref() {
+                    Some(LostPlatforms(lost)) => {
+                        lost_builds.extend(lost.iter().cloned());
+                        true
+                    }
+                    None => post.chain().any(|e| e.is::<LockfilesPreserved>()),
+                },
+            };
+            if only_lost_builds {
+                return Err(LostPlatforms(lost_builds).into());
+            }
+        }
+
         match (install_error, post_install_result) {
             (Err(install), Err(post)) => Err(eyre!("{install:#}\n{post:#}")),
             (Err(install), Ok(())) => Err(install),
@@ -2804,6 +2843,94 @@ fn recorded_request(outdated: &OutdatedInfo) -> ToolRequest {
     let mut request = outdated.tool_request.clone();
     request.record_in_lockfile();
     request
+}
+
+/// The locked builds for this platform that the failed installs of `err` were to
+/// replace, if every one failed because its release has no build for it. None if
+/// any failed for another reason, or that cannot be told.
+async fn missing_builds(
+    config: &Arc<Config>,
+    outdated: &[OutdatedInfo],
+    err: &eyre::Report,
+) -> Option<Vec<LostPlatform>> {
+    let Some(Error::InstallFailed {
+        failed_installations,
+        ..
+    }) = err.downcast_ref()
+    else {
+        return None;
+    };
+    let mut lost = vec![];
+    for (request, report) in failed_installations {
+        // A release that could not be read may well have the build.
+        if mise_util::http::is_unavailable(report) {
+            return None;
+        }
+        let o = outdated.iter().find(|o| {
+            o.tool_request.ba() == request.ba() && o.tool_request.version() == request.version()
+        })?;
+        let (path, _) = lockfile::lockfile_path_for_tool_source(config, &o.source)?;
+        let short = state_short(&request.ba().short);
+        let platform = Platform::current();
+        let lockfile = lockfile::read_lockfile_as_trusted(config, &path).ok()?;
+        let (key, locked) = locked_for(&platform, lockfile.tools_for(&short)?, &o.latest)?;
+        // Only an error that says so shows that the release has no build. A lookup
+        // that merely finds no file can hide any other error, such as an asset filter
+        // that matches nothing.
+        let mut missing = says_missing_build(report);
+        if !missing {
+            // Some backends say it only when they look for a build to lock.
+            let tv = ToolVersion::new(request.clone(), o.latest.clone());
+            let backend = tv.backend().ok()?;
+            let resolution = lockfile::resolve_tool_lock_info(
+                request.ba().as_ref().clone(),
+                tv,
+                platform,
+                Some(backend),
+            )
+            .await;
+            missing = resolution.7 == LockResolutionStatus::Unsupported;
+        }
+        if !missing {
+            return None;
+        }
+        lost.push(LostPlatform {
+            short: short.to_string(),
+            version: o.latest.clone(),
+            platform: key,
+            locked,
+            no_build: true,
+        });
+    }
+    Some(lost)
+}
+
+/// The key `platform` has in the lockfile entries `tools`, and the versions other
+/// than `latest` that are locked for it. `mise lock --platform` can also name a glibc
+/// host by its libc (`linux-x64-gnu`).
+fn locked_for(
+    platform: &Platform,
+    tools: &[LockfileTool],
+    latest: &str,
+) -> Option<(String, Vec<String>)> {
+    let mut keys = vec![platform.to_key()];
+    if platform.os == "linux" && platform.qualifier.is_none() {
+        keys.extend(["gnu", "glibc"].map(|libc| format!("{}-{libc}", platform.to_key())));
+    }
+    keys.into_iter().find_map(|key| {
+        let locked = tools
+            .iter()
+            .filter(|tool| tool.version != latest && tool.platforms.contains_key(&key))
+            .map(|tool| tool.version.clone())
+            .collect_vec();
+        (!locked.is_empty()).then_some((key, locked))
+    })
+}
+
+/// Whether `err` is that a release has no build for this platform.
+fn says_missing_build(err: &eyre::Report) -> bool {
+    err.chain()
+        .any(|e| matches!(e.downcast_ref(), Some(Error::UnsupportedTarget(_))))
 }
 
 /// Upgrade one tool within its global config request, for `auto_update`. Only
@@ -3067,9 +3194,11 @@ async fn configured_installed_version(
 mod tests {
     use super::{
         ExplicitConfigBump, current_version_satisfies_hidden_release,
-        explicit_bump_matches_successful, explicit_config_bump_line,
+        explicit_bump_matches_successful, explicit_config_bump_line, locked_for,
     };
     use crate::args::BackendArg;
+    use crate::lockfile::LockfileTool;
+    use crate::platform::Platform;
     use crate::toolset::outdated_info::OutdatedInfo;
     use crate::toolset::{ToolRequest, ToolSource, ToolVersion};
     use std::sync::Arc;
@@ -3080,6 +3209,33 @@ mod tests {
         assert!(current_version_satisfies_hidden_release("1.1.0", "1.1.0"));
         assert!(current_version_satisfies_hidden_release("1.2.0", "1.1.0"));
     }
+
+    #[test]
+    fn a_glibc_host_finds_its_builds_locked_under_a_libc() {
+        let locked = |version: &str, key: &str| -> LockfileTool {
+            toml::from_str(&format!("version = {version:?}\n[platforms.{key}]\n")).unwrap()
+        };
+        let found = |host: &str, tools: &[LockfileTool]| {
+            locked_for(&Platform::parse(host).unwrap(), tools, "2.0.0")
+        };
+        for key in ["linux-x64", "linux-x64-gnu", "linux-x64-glibc"] {
+            assert_eq!(
+                found("linux-x64", &[locked("1.0.0", key)]),
+                Some((key.to_string(), vec!["1.0.0".to_string()]))
+            );
+        }
+        let other = [
+            locked("1.0.0", "linux-x64-musl"),
+            locked("1.0.0", "linux-arm64-gnu"),
+            locked("2.0.0", "linux-x64"),
+        ];
+        assert_eq!(found("linux-x64", &other), None);
+        assert_eq!(
+            found("linux-x64-musl", &[locked("1.0.0", "linux-x64-gnu")]),
+            None
+        );
+    }
+
     #[test]
     fn test_explicit_bump_matches_its_successful_selector() {
         let backend = Arc::new(BackendArg::from("dummy"));
