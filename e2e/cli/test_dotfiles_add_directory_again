@@ -231,9 +231,16 @@ assert_deployed "$APP/a.conf" "$TREE/a.conf" one
 assert_deployed "$APP/b.conf" "$TREE/b.conf" two
 
 # moving a relative link to another directory breaks it, but it still names its
-# file: with a new file in its place, without one, and when the mode changes
-for args in "--group foo" "--group foo --no-apply" "--mode symlink --force"; do
+# file: with a new file in its place, without one, and when the mode changes,
+# also when the dotfiles root is a symlink
+for args in "--group foo" "--group foo --no-apply" "--mode symlink --force" "--mode symlink --yes"; do
   reset_group
+  if [[ $args == "--group foo" || $args == *--yes ]]; then
+    rm -rf "$HOME/real"
+    mkdir -p "$HOME/real/deep"
+    mv "$HOME/.dotfiles" "$HOME/real/deep/dots"
+    ln -s real/deep/dots "$HOME/.dotfiles"
+  fi
   mkdir -p "$APP/sub"
   echo one >"$APP/a.conf"
   echo deep >"$APP/sub/d.conf"
@@ -254,6 +261,18 @@ for args in "--group foo" "--group foo --no-apply" "--mode symlink --force"; do
   assert "cat $TREE/sub/moved.conf" "one"
   assert "cat $TREE/up.conf" "deep"
   assert "cat $TREE/sub/d.conf" "new"
+done
+
+# another broken link stays as it is, although it ends in the name of a source
+# file
+reset_group
+echo one >"$APP/a.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+for flags in "--no-apply" ""; do
+  ln -sfn ../../../.dotfiles/foo/.config/app/a.conf "$APP/broken.conf"
+  assert_succeed "mise dot add --yes $flags --group foo $APP"
+  assert "readlink $TREE/broken.conf" "../../../.dotfiles/foo/.config/app/a.conf"
+  assert "cat $TREE/a.conf" "one"
 done
 
 # `..` after a link to a directory leaves the directory it leads to

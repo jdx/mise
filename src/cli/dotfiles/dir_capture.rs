@@ -66,10 +66,10 @@ struct SourceLink {
 }
 
 impl SourceLink {
-    fn read(link: &Path, live: &Path, root: &Path) -> Option<Self> {
+    fn read(link: &Path, live: &Path, source: &Path, root: &Path) -> Option<Self> {
         let text = std::fs::read_link(link).ok()?;
         let dir = dunce::canonicalize(link.parent()?).ok()?;
-        let path = moved_link_target(link, root).unwrap_or_else(|| dir.join(text));
+        let path = moved_link_target(link, live, source, root).unwrap_or_else(|| dir.join(text));
         let first = without_parents(&path)?;
         // it is captured along with the path it names
         if first.starts_with(live) {
@@ -89,25 +89,33 @@ impl SourceLink {
     }
 }
 
-/// The path in the source `root` that a relative link led to before it was
-/// moved to another directory, which broke it. Its text goes up to a directory
-/// above the source, and down from there.
-fn moved_link_target(link: &Path, root: &Path) -> Option<PathBuf> {
+/// The path in the source that a relative link led to before it was moved to
+/// another directory of `live`, which broke it. Its text goes up to a directory
+/// above the source, and down from there, by the name `source` or by `root`,
+/// which is the same directory without symlinks. The result starts with `root`.
+///
+/// Another broken link can have such a text too. This one was made for the path,
+/// so it led there from where the path is deployed.
+fn moved_link_target(link: &Path, live: &Path, source: &Path, root: &Path) -> Option<PathBuf> {
     let text = std::fs::read_link(link).ok()?;
     if dunce::canonicalize(link).is_ok() || !text.starts_with("..") {
         return None;
     }
-    let down = text
-        .components()
-        .skip_while(|part| *part == Component::ParentDir)
-        .collect::<PathBuf>();
-    root.ancestors()
-        .skip(1)
-        .map(|dir| dir.join(&down))
-        .find(|path| {
-            path.starts_with(root)
-                && path.symlink_metadata().is_ok()
-                && !path.components().any(|part| part == Component::ParentDir)
+    let is_up = |part: &Component| *part == Component::ParentDir;
+    let up = text.components().take_while(is_up).count();
+    let down = text.components().skip(up).collect::<PathBuf>();
+    if down.components().any(|part| is_up(&part)) {
+        return None;
+    }
+    [source, root]
+        .into_iter()
+        .flat_map(|dir| dir.ancestors().skip(1))
+        .filter(|dir| occupied(&dir.join(&down)))
+        .find_map(|dir| {
+            let path = physical_entry(&dir.join(&down));
+            let place = live.join(path.strip_prefix(root).ok()?.parent()?);
+            let above = place.ancestors().nth(up)?;
+            (dunce::canonicalize(dir).ok()? == above).then_some(path)
         })
 }
 
@@ -302,7 +310,7 @@ impl DirCapture {
                     behind_link = Some((live_path.clone(), stored.clone()));
                 }
             } else if system::files::link_points_to(&stored, &live_path)
-                || moved_link_target(&live_path, &canonical_root)
+                || moved_link_target(&live_path, &canonical_live, source, &canonical_root)
                     .is_some_and(|path| path == physical_entry(&stored))
             {
                 applies = true;
@@ -311,7 +319,8 @@ impl DirCapture {
                 reached.push(rel);
                 continue;
             } else if file::is_symlink_or_junction(&live_path)
-                && let Some(link) = SourceLink::read(&live_path, &canonical_live, &canonical_root)
+                && let Some(link) =
+                    SourceLink::read(&live_path, &canonical_live, source, &canonical_root)
             {
                 applies = true;
                 reached.extend(link.through.iter().cloned());
