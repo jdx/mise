@@ -818,6 +818,8 @@ an OCI digest. Commands such as `mise install`, `mise use`, and
 `mise upgrade` refresh a branch, tag, or OCI tag once the cached copy is older
 than
 [`fetch_remote_versions_cache`](/configuration/settings.html#fetch_remote_versions_cache).
+Files included from one Git repository at one commit SHA share a single clone,
+also with [`task_config.includes`](/tasks/task-discovery.html) from that commit.
 Shell activation, `mise exec`, `mise env`, `mise ls`, shims, and
 [offline](/configuration/settings.html#offline) mode always use the cached copy.
 If a refresh fails or returns a file this mise cannot load, mise warns and keeps
