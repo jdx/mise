@@ -41,7 +41,15 @@ const SSH: Prerequisite = Prerequisite {
     binary: "ssh",
     packages: &[
         ("apk", "openssh-client"),
-        ("apt", "openssh-client"),
+        (
+            "apt",
+            // Termux does not split the client from the server
+            if cfg!(target_os = "android") {
+                "openssh"
+            } else {
+                "openssh-client"
+            },
+        ),
         ("dnf", "openssh-clients"),
         ("pacman", "openssh"),
         ("zypper", "openssh-clients"),
