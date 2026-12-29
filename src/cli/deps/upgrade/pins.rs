@@ -279,6 +279,13 @@ impl Rules {
                     continue 'candidates;
                 }
             }
+            // A later release than the fix can have an advisory of its own.
+            for package in pin.packages.iter().filter(|package| is_affected(package)) {
+                let version = [candidate.version.clone()].into();
+                if self.security && !self.known.are_fixed(package, version).await? {
+                    continue 'candidates;
+                }
+            }
             return Ok(Choice::Move(Release {
                 page,
                 ..candidate.clone()

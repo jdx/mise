@@ -51,7 +51,7 @@ AFFECTED = {
 }
 # The days since each release of a NuGet package.
 NUGET = {
-    "org": {name: {"1.0.0": 900, "1.0.1": 3, "1.0.2": 1} for name in ["acme.bad", "acme.again", "acme.fine"]},
+    "org": {name: {"1.0.0": 900, "1.0.1": 3, "1.0.2": 1} for name in ["acme.bad", "acme.again", "acme.fine", "acme.own"]},
     "corp": {"corp.secret": {"1.0.0": 900, "1.0.1": 1}},
 }
 
@@ -376,6 +376,7 @@ reset_net() {
     <PackageReference Include="Acme.Again" Version="1.0.0" />
     <PackageReference Include="Acme.Fine" Version="1.0.0" />
     <PackageReference Include="Corp.Secret" Version="1.0.0" />
+    <PackageReference Include="Acme.Own" Version="5.0.0" />
   </ItemGroup>
 </Project>
 XML
@@ -386,10 +387,13 @@ assert_succeed "$upgrade nuget"
 assert "$net" "Acme.Bad 1.0.1
 Acme.Again 1.0.0
 Acme.Fine 1.0.0
-Corp.Secret 1.0.0"
+Corp.Secret 1.0.0
+Acme.Own 5.0.0"
 osv="jq -r 'select(.path == \"/osv/v1/querybatch\") | .body.queries[].package.name' $API_LOG"
 assert_contains "$osv" "Acme.Fine"
 assert_not_contains "$osv" "Corp.Secret"
+# nuget.org has no such version, so it can be a private one.
+assert_not_contains "$osv" "Acme.Own"
 reset_net
 assert_succeed "$upgrade nuget --exclude-package acme.bad"
 assert_contains "$net" "Acme.Bad 1.0.0"

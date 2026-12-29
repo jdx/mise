@@ -126,7 +126,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, {"resources": [{"@id": lists, "@type": "RegistrationsBaseUrl/3.6.0"}]})
         if path.startswith("/nuget/list/"):
             dated = {"published": "2020-01-01T00:00:00Z", "listed": True}
-            items = [{"catalogEntry": {"version": v, **dated}} for v in ["1.0.0", "1.0.1", "2.0.0"]]
+            items = [{"catalogEntry": {"version": v, **dated}} for v in ["1.0.0", "1.0.1", "2.0.0", "1.0.2"]]
             # Of this one, only a new major version came after.
             items = [items[0], items[2]] if "/acme.big/" in path else items
             return self.send(200, {"items": [{"upper": "9.0.0", "items": items}]})
@@ -167,6 +167,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for query in body["queries"]:
                 name, version = query["package"]["name"], query["version"]
                 ids = ["GHSA-" + name.replace("/", "+")] if name in FIXED and version == "1.0.0" else []
+                # The newest release of this one has another advisory.
+                if name == "Acme.Bad" and version == "1.0.2" and os.path.exists(LOG + ".later-net"):
+                    ids.append("GHSA-Acme.Bad-later")
                 if name == "demo" and version in LATER and os.path.exists(LOG + ".later"):
                     ids.append("GHSA-demo-later")
                 found.append({"vulns": [{"id": id} for id in ids]} if ids else {})
@@ -472,6 +475,7 @@ mise trust -q
 git add -A
 git commit -qm init
 git push -q -f "$REMOTE" HEAD:main
+touch "$API_LOG.later-net"
 assert "$security --dry-run --json 2>../out | jq -r '.[] | .branch + \" \" + (.packages | map(.name + \" \" + .to) | join(\",\"))'" "mise/upgrade-php--security acme/bad 1.0.2
 mise/upgrade-net--security Acme.Bad 1.0.1"
 assert_contains "cat ../out" "Acme.Big (nuget) has an advisory that 2.0.0 fixes, but it is held back: a requirement, another package or the release age keeps it out, or it is a breaking update"
@@ -489,6 +493,7 @@ assert_contains "$bodies" "https://www.nuget.org/packages/Acme.Bad/1.0.1"
 
 # A regular pull request with the fixes leaves nothing for another one.
 git push -q "$REMOTE" :mise/upgrade-php--security :mise/upgrade-net--security
+rm "$API_LOG.later-net"
 assert_succeed "mise upgrade --pr"
 $security >../out 2>&1 || fail "the security run failed: $(cat ../out)"
 assert_contains "cat ../out" "already moves acme/bad to a version without the advisory"

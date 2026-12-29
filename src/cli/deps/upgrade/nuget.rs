@@ -216,7 +216,7 @@ impl Sources {
                 .filter(|(_, is_public)| *is_public == Some(true))
                 .map(|(used, _)| used)
                 .collect(),
-            together: pins.iter().map(|pin| pin.packages.clone()).collect(),
+            pins: pins.into_iter().cloned().collect(),
         })
     }
 }

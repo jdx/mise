@@ -11,6 +11,7 @@ use itertools::Itertools;
 
 use super::DepsUpgrade;
 use super::advisories::{self, Fixes};
+use super::pins::Pin;
 use super::planner::cutoff;
 use crate::audit::{self, OsvPackage, Release};
 
@@ -23,8 +24,8 @@ pub(super) struct InUse {
     pub packages: BTreeSet<(String, String)>,
     /// Whether that is all of them: false when it is not known if one is public.
     pub is_complete: bool,
-    /// The packages that share a version, and so only move together.
-    pub together: Vec<BTreeSet<String>>,
+    /// The places that have their versions, where several can share one.
+    pub pins: Vec<Pin>,
 }
 
 /// Reads a file as another commit has it, given its absolute path.

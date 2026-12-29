@@ -544,8 +544,8 @@ not have. With the other providers, every release waits.
 mise sends OSV.dev the names and versions of the locked packages that come from
 public registries, and no others. An npm package with a scope can be private, so
 mise first asks the npm registry, without a token, whether anyone can see it. A
-NuGet package counts as public when nuget.org has it and none of the project's other
-[sources](/dev-tools/deps.html#nuget-sources) does. If one of those cannot be asked,
+NuGet package counts as public when nuget.org has that version of it and none of the
+project's other [sources](/dev-tools/deps.html#nuget-sources) has the package. If one of those cannot be asked,
 the package is not looked up. For GitHub Actions mise downloads every advisory there
 is and compares the versions itself, so it sends no names. If
 [`url_replacements`](/configuration/settings.html#url_replacements) sends these

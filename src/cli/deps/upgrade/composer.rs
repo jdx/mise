@@ -372,7 +372,7 @@ impl Project {
                 .map(|(name, locked)| (name.clone(), locked.version.clone()))
                 .collect(),
             is_complete: true,
-            together: vec![],
+            pins: vec![],
         }
     }
 
@@ -926,24 +926,33 @@ impl Update<'_> {
             .filter(|name| !held.contains(*name))
             .cloned()
             .collect();
-        let mut kept: BTreeSet<_> = held.union(&insecure).cloned().collect();
-        let fits = |kept: &BTreeSet<String>| {
-            let raises = raises.iter().filter(|raise| {
-                let name = &raise.from.name;
-                insecure.contains(name) && !kept.contains(name)
-            });
+        if insecure.is_empty() {
+            return Ok(insecure);
+        }
+        let all: BTreeSet<_> = held.union(&insecure).cloned().collect();
+        let fits = |raises: &[Raise], kept: &BTreeSet<String>| {
+            let raises = raises.iter();
+            let raises = raises.filter(|raise| !kept.contains(&raise.from.name));
             match self.resolve(&raises.cloned().collect_vec(), kept) {
                 Err(err) if is_conflict(&err) => Ok(false),
                 resolved => resolved.map(|_| true),
             }
         };
-        // What fails without them too is not about them.
-        if insecure.is_empty() || !fits(&kept)? {
-            return Ok(BTreeSet::new());
-        }
+        // A fix can need the requirement of another package raised, unless one of
+        // those raises is itself in the way.
+        let own = raises.iter();
+        let own = own.filter(|raise| insecure.contains(&raise.from.name));
+        let own = own.cloned().collect_vec();
+        let raises = match fits(raises, &all)? {
+            true => raises,
+            false if own.len() < raises.len() && fits(&own, &all)? => &own,
+            // What fails without them too is not about them.
+            false => return Ok(BTreeSet::new()),
+        };
+        let mut kept = all;
         for name in &insecure {
             kept.remove(name);
-            if !fits(&kept)? {
+            if !fits(raises, &kept)? {
                 kept.insert(name.clone());
             }
         }
@@ -1141,8 +1150,10 @@ impl Update<'_> {
             let known = held.len();
             waiting.extend(late.iter().cloned());
             held.extend(late);
-            // Leaving out a package can let others move that could not before.
+            // Leaving out a package can let others move that could not before, or
+            // leave one without a version.
             checked = false;
+            audited = false;
             ensure!(
                 held.len() > known && rounds < ROUNDS,
                 "Composer found no update that keeps to the minimum release age"

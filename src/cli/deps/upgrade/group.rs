@@ -14,6 +14,7 @@ use super::ci::actions;
 use super::go_majors::MajorPlan;
 use super::known::Known;
 use super::limits::Limits;
+use super::pins::Pin;
 use super::planner::Planner;
 use super::{
     DepsUpgrade, Planned, PlannedChange, PlannedEdit, ProjectLock, Upgrades, custom, discover,
@@ -137,8 +138,9 @@ enum Affected {
         provider: &'static str,
         exclude_paths: Vec<PathBuf>,
         known: Known,
-        /// The packages that share a version. Only one of them names the update.
-        together: Vec<BTreeSet<String>>,
+        /// Where the versions are. One of the packages that share one names its
+        /// update.
+        pins: Vec<Pin>,
     },
 }
 
@@ -935,9 +937,9 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
 impl Security {
     /// Leaves out what was found but not planned: `packages` are.
     fn keep_planned(&mut self, packages: &[Package]) -> Result<()> {
-        let (together, why) = match &self.found {
-            Affected::Planned { together, .. } => (
-                together.as_slice(),
+        let (pins, why) = match &self.found {
+            Affected::Planned { pins, .. } => (
+                pins.as_slice(),
                 "a requirement, another package or the release age keeps it out, or it is a breaking update, which needs `bump = true`",
             ),
             _ => (
@@ -945,10 +947,16 @@ impl Security {
                 "a breaking update needs `bump = true`, and arbitre needs a tag with the full version and a `uses` on a line of its own",
             ),
         };
-        let is_named = |name: &String| packages.iter().any(|package| package.name == *name);
+        let moves = |pin: &Pin| {
+            packages.iter().any(|package| {
+                pin.packages.contains(&package.name)
+                    && package.path.as_deref() == pin.path.to_str()
+                    && package.from.as_ref() == Some(&pin.version)
+            })
+        };
         let planned = |name: &String| {
-            let mut together = together.iter().filter(|packages| packages.contains(name));
-            is_named(name) || together.any(|packages| packages.iter().any(is_named))
+            let mut pins = pins.iter().filter(|pin| pin.packages.contains(name));
+            packages.iter().any(|package| package.name == *name) || pins.any(moves)
         };
         for name in std::mem::take(&mut self.taken) {
             if planned(&name) {
@@ -1033,7 +1041,7 @@ async fn vulnerable_packages(
         provider: planner.name(),
         exclude_paths: req.exclude_paths.clone(),
         known,
-        together: in_use.together,
+        pins: in_use.pins,
     };
     Ok(found)
 }
@@ -1470,6 +1478,40 @@ mod tests {
         };
         let read = |_: &Path| Some(String::new());
         assert!(!security.is_fixed_in("a/b", read).await.unwrap());
+    }
+
+    #[test]
+    fn a_package_moves_with_the_one_that_shares_its_version_there() {
+        let pin = |version: &str, packages: &[&str]| Pin {
+            path: "app.csproj".into(),
+            span: 0..1,
+            version: version.into(),
+            packages: packages.iter().map(|name| name.to_string()).collect(),
+        };
+        let mut security = Security {
+            taken: ["A".to_string(), "B".to_string()].into(),
+            found: Affected::Planned {
+                provider: "nuget",
+                exclude_paths: vec![],
+                known: Default::default(),
+                // Z also has a version of its own, which is the one that moves.
+                pins: vec![
+                    pin("1.0", &["A", "Y"]),
+                    pin("2.0", &["B", "Z"]),
+                    pin("3.0", &["Z"]),
+                ],
+            },
+            ..Default::default()
+        };
+        let moved = |name: &str, from: &str| Package {
+            path: Some("app.csproj".into()),
+            from: Some(from.into()),
+            ..refreshed("nuget", name)
+        };
+        let packages = [moved("Y", "1.0"), moved("Z", "3.0")];
+        security.keep_planned(&packages).unwrap();
+        assert_eq!(security.taken, ["A".to_string()].into());
+        assert!(security.limited.contains_key("B"));
     }
 
     #[test]

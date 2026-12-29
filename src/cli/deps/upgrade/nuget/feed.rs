@@ -305,10 +305,14 @@ async fn find(settings: &Settings, package: &str, from: &Version) -> Result<List
                 }
             }
         }
-        if found.is_some() {
+        if let Some(releases) = found {
+            // With a version that nuget.org does not have, it can be a private
+            // package whose name someone else has there.
+            let mut versions = releases.iter().map(|r| Version::parse(&r.version));
+            let has_version = versions.any(|version| version.as_ref() == Some(from));
             return Ok(Listing {
-                releases: found,
-                is_public: Some(is_public),
+                releases: Some(releases),
+                is_public: (!is_public || has_version).then_some(is_public),
             });
         }
     }
