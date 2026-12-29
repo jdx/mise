@@ -101,6 +101,10 @@ impl Repo {
         let place = match Url::parse(&format!("{}/", url.trim_end_matches('/'))) {
             // With a property that mise cannot work out.
             _ if url.contains('$') => Place::Unknown(without_login(url)),
+            // It would be asked for with an escape, which is another path.
+            Ok(parsed) if parsed.scheme() != "file" && url.contains(char::is_whitespace) => {
+                Place::Unknown(without_login(url))
+            }
             Ok(mut url) if matches!(url.scheme(), "https" | "http") => {
                 // One in the address follows the same rules as others.
                 if !url.username().is_empty() {
@@ -263,7 +267,7 @@ impl Package {
         Self::new(group, artifact)
     }
 
-    pub(super) fn dir(&self) -> String {
+    pub(in super::super) fn dir(&self) -> String {
         format!("{}/{}", self.group.replace('.', "/"), self.artifact)
     }
 }
@@ -515,6 +519,8 @@ mod tests {
         let folder = Repo::new("a", "file:///srv/maven");
         assert!(cfg!(windows) || matches!(folder.place, Place::Folder(_)));
         let unknown = Repo::new("a", "${corp.url}/maven");
+        assert!(matches!(unknown.place, Place::Unknown(_)));
+        let unknown = Repo::new("a", "https://corp.example/m2 ");
         assert!(matches!(unknown.place, Place::Unknown(_)));
         let unknown = Repo::new("a", "https://corp.example/${name}");
         assert!(matches!(unknown.place, Place::Unknown(_)));
