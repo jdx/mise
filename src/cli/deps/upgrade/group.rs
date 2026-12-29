@@ -180,7 +180,10 @@ impl Security {
             } => {
                 let planner = planner::find(provider).ok_or_eyre("no such provider")?;
                 let root = std::env::current_dir()?;
-                match planner.versions_at(&root, exclude_paths, name, &read)? {
+                match planner
+                    .versions_at(&root, exclude_paths, name, &read)
+                    .await?
+                {
                     Some(versions) => known.are_fixed(name, versions).await?,
                     None => false,
                 }

@@ -80,15 +80,16 @@ impl Planner for NuGet {
         mise_util::untrusted_hosts::with_untrusted_url_scope(Box::pin(found)).await
     }
 
-    fn versions_at(
+    async fn versions_at(
         &self,
         root: &Path,
         exclude: &[PathBuf],
         name: &str,
-        read: ReadAt,
+        read: ReadAt<'_>,
     ) -> Result<Option<BTreeSet<String>>> {
         let copy = tempfile::tempdir()?;
-        for path in Project::read(root, exclude)?.files.keys() {
+        let project = Project::read(root, exclude)?;
+        for path in project.files.keys() {
             let Some(text) = read(&root.join(path)) else {
                 continue;
             };
@@ -98,9 +99,26 @@ impl Planner for NuGet {
         }
         let names = BTreeSet::from([name.to_string()]);
         let versions = versions_in(&Project::read(copy.path(), exclude)?, &names);
+        let current = versions_in(&project, &names);
         // Without one, it can still be there in a way mise does not read.
-        let versions = versions.into_iter().map(|(_, version)| version);
-        Ok(Some(versions.collect()).filter(|versions: &BTreeSet<_>| !versions.is_empty()))
+        if versions.is_empty() {
+            return Ok(None);
+        }
+        let found = async {
+            let sources = Sources::read(root, &project, &Tools::load(true).await?)?;
+            sources.are_public(versions).await
+        };
+        let found = mise_util::untrusted_hosts::with_untrusted_url_scope(Box::pin(found)).await?;
+        let (public, others): (Vec<_>, Vec<_>) = found
+            .into_iter()
+            .partition(|(_, is_public)| *is_public == Some(true));
+        // The others can be private builds. One that the project has already is not
+        // what an update is about, but nothing is known about a new one.
+        if public.is_empty() || others.iter().any(|(used, _)| !current.contains(used)) {
+            return Ok(None);
+        }
+        let versions = public.into_iter().map(|((_, version), _)| version);
+        Ok(Some(versions.collect()))
     }
 
     async fn names(&self, root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
@@ -111,32 +129,41 @@ impl Planner for NuGet {
 /// OSV's name for nuget.org.
 const ECOSYSTEM: &str = "NuGet";
 
-/// The packages from nuget.org that `changes` moved in the project at `root`, each
-/// with the version it had. A change names only one of those that share a version.
-pub(super) async fn moved(
-    root: &Path,
-    changes: &[&PlannedChange],
-) -> Result<BTreeSet<(String, String)>> {
+/// Packages, each with a version.
+type Versions = BTreeSet<(String, String)>;
+
+/// The packages that `changes` moved in the project at `root`: the versions that
+/// are gone, and the ones it has of them now. A change names only one of the packages
+/// that share a version. One with a version that is not known to be from nuget.org is
+/// left out, as OSV can not be asked about it.
+pub(super) async fn moved(root: &Path, changes: &[&PlannedChange]) -> Result<(Versions, Versions)> {
     let found = async {
         let project = Project::read(root, &[])?;
         if !project.sources.is_empty() {
-            return Ok(BTreeSet::new());
+            return Ok(Default::default());
         }
         let pins = project.pins.iter();
         let pins = pins.filter(|pin| changes.iter().any(|change| is_for(change, pin)));
         let pins = pins.collect_vec();
-        let tools = Tools::load(true).await?;
-        let sources = Sources::read(root, &project, &tools)?;
-        let public = sources.in_use(pins.clone()).await?.packages;
-        let mut moved = BTreeSet::new();
-        for change in changes {
-            for package in moved_with(change, &pins) {
-                if public.contains(&(package.clone(), change.to.clone())) {
-                    moved.insert((package, change.from.clone()));
-                }
-            }
-        }
-        Ok(moved)
+        let old = changes.iter().flat_map(|change| {
+            let packages = moved_with(change, &pins).into_iter();
+            packages.map(|package| (package, change.from.clone()))
+        });
+        let old: Versions = old.collect();
+        let names = old.iter().map(|(name, _)| name.clone()).collect();
+        let new = versions_in(&project, &names);
+        let sources = Sources::read(root, &project, &Tools::load(true).await?)?;
+        let found = sources.are_public(&old | &new).await?;
+        let others = found.iter();
+        let others = others.filter(|(_, is_public)| *is_public != Some(true));
+        let others: BTreeSet<_> = others.map(|((name, _), _)| name).collect();
+        let public = |versions: Versions| -> Versions {
+            let versions = versions.into_iter();
+            versions
+                .filter(|(name, _)| !others.contains(name))
+                .collect()
+        };
+        Ok((public(&old - &new), public(new)))
     };
     mise_util::untrusted_hosts::with_untrusted_url_scope(Box::pin(found)).await
 }
@@ -155,16 +182,8 @@ fn moved_with(change: &PlannedChange, pins: &[&Pin]) -> BTreeSet<String> {
     packages.reduce(|a, b| &a & &b).unwrap_or_default()
 }
 
-/// The versions that the project files at `root` have of `names`, each with the
-/// name as it is given.
-pub(super) fn versions(
-    root: &Path,
-    names: &BTreeSet<String>,
-) -> Result<BTreeSet<(String, String)>> {
-    Ok(versions_in(&Project::read(root, &[])?, names))
-}
-
-fn versions_in(project: &Project, names: &BTreeSet<String>) -> BTreeSet<(String, String)> {
+/// The versions that `project` has of `names`, each with the name as it is given.
+fn versions_in(project: &Project, names: &BTreeSet<String>) -> Versions {
     let used = names.iter().flat_map(|name| {
         let has = |pin: &&Pin| pin.packages.iter().any(|p| p.eq_ignore_ascii_case(name));
         let pins = project.pins.iter().filter(has);
@@ -199,8 +218,25 @@ impl Sources {
             let packages = pin.packages.iter();
             packages.map(|package| (package.clone(), pin.version.clone()))
         });
-        let used: BTreeSet<_> = used.collect();
-        let found: Vec<_> = stream::iter(used)
+        let found = self.are_public(used.collect()).await?;
+        Ok(InUse {
+            ecosystem: ECOSYSTEM,
+            is_complete: found.iter().all(|(_, is_public)| is_public.is_some()),
+            packages: found
+                .into_iter()
+                .filter(|(_, is_public)| *is_public == Some(true))
+                .map(|(used, _)| used)
+                .collect(),
+            pins: pins.into_iter().cloned().collect(),
+        })
+    }
+
+    /// Whether each of `versions` is from nuget.org, or None when that is not known.
+    async fn are_public(
+        &self,
+        versions: Versions,
+    ) -> Result<Vec<((String, String), Option<bool>)>> {
+        stream::iter(versions)
             .map(async |(package, version)| -> Result<_> {
                 let settings = self.settings.get(&package.to_ascii_lowercase());
                 let is_public = match settings.and_then(Option::as_ref) {
@@ -214,17 +250,7 @@ impl Sources {
             })
             .buffered(pins::LOOKUPS)
             .try_collect()
-            .await?;
-        Ok(InUse {
-            ecosystem: ECOSYSTEM,
-            is_complete: found.iter().all(|(_, is_public)| is_public.is_some()),
-            packages: found
-                .into_iter()
-                .filter(|(_, is_public)| *is_public == Some(true))
-                .map(|(used, _)| used)
-                .collect(),
-            pins: pins.into_iter().cloned().collect(),
-        })
+            .await
     }
 }
 

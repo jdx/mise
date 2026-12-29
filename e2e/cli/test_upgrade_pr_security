@@ -161,6 +161,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.git()
         if self.path == "/osv/v1/querybatch":
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            with open(LOG + ".osv", "a") as f:
+                f.write(json.dumps(body) + "\n")
             if os.path.exists(LOG + ".down"):
                 return self.send(404, {})
             found = []
@@ -507,3 +509,28 @@ assert_contains "cat ../out" "already moves acme/bad to a version without the ad
 assert_contains "cat ../out" "already moves Acme.Bad to a version without the advisory"
 assert_not_contains "branches" "mise/upgrade-php--security"
 assert_not_contains "branches" "mise/upgrade-net--security"
+
+# A version that nuget.org does not have can be a private build, so OSV.dev gets it
+# neither for the notes of a pull request nor to see whether one has the fix.
+mkdir -p ../mixed/lib
+cd ../mixed || exit 1
+git init -q -b main
+git config user.email test@example.com
+git config user.name Test
+git remote add origin "$server/acme/app.git"
+printf '[upgrade_prs]\nminimum_release_age = "0s"\n\n[upgrade_prs.groups.mixed]\nnuget = ["*"]\n' >mise.toml
+project='<Project><ItemGroup><PackageReference Include="Acme.Bad" Version="%s" /></ItemGroup></Project>\n'
+# shellcheck disable=SC2059 # it is the format
+printf "$project" 1.0.0 >app.csproj
+# shellcheck disable=SC2059 # it is the format
+printf "$project" 7.7.7 >lib/lib.csproj
+mise trust -q
+git add -A
+git commit -qm init
+git push -q -f "$REMOTE" HEAD:main
+rm "$API_LOG.osv"
+assert_succeed "mise upgrade --pr"
+assert_contains "git -C $REMOTE show mise/upgrade-mixed:app.csproj" 'Version="1.0.2"'
+assert_contains "$security 2>&1" "already moves Acme.Bad to a version without the advisory"
+assert_contains "cat $API_LOG.osv" '"version": "1.0.0"'
+assert_not_contains "cat $API_LOG.osv" "7.7.7"

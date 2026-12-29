@@ -73,12 +73,12 @@ impl Planner for Composer {
         Ok(Project::read(root)?.in_use())
     }
 
-    fn versions_at(
+    async fn versions_at(
         &self,
         root: &Path,
         _exclude: &[PathBuf],
         name: &str,
-        read: ReadAt,
+        read: ReadAt<'_>,
     ) -> Result<Option<BTreeSet<String>>> {
         let Some(text) = read(&root.join(LOCK)) else {
             return Ok(None);

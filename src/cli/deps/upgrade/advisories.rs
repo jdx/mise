@@ -341,13 +341,7 @@ pub(in crate::cli) async fn fixed_nuget(
     if changes.is_empty() || offline() {
         return Ok(vec![]);
     }
-    let moved = nuget::moved(root, &changes).await?;
-    if moved.is_empty() {
-        return Ok(vec![]);
-    }
-    let names: BTreeSet<_> = moved.iter().map(|(name, _)| name.clone()).collect();
-    let still = nuget::versions(root, &names)?;
-    let gone = moved.difference(&still).cloned().collect_vec();
+    let (gone, still) = nuget::moved(root, &changes).await?;
     let named = |(name, version)| (name, version, "NuGet");
     fixed_between(
         osv(gone.into_iter().map(named)),

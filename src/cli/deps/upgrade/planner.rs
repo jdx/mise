@@ -83,13 +83,13 @@ pub(super) trait Planner: Sync {
     }
 
     /// The versions of `name` in the files as `read` has them, or None when that
-    /// is not known.
-    fn versions_at(
+    /// is not known. OSV can be asked about each of them.
+    async fn versions_at(
         &self,
         _root: &Path,
         _exclude: &[PathBuf],
         _name: &str,
-        _read: ReadAt,
+        _read: ReadAt<'_>,
     ) -> Result<Option<BTreeSet<String>>> {
         Ok(None)
     }
