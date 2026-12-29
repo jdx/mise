@@ -81,13 +81,16 @@ impl<'a> TaskToolInstaller<'a> {
             }
         }
 
+        let mut all_missing = vec![];
         if !plain.is_empty() || selected.is_empty() {
             let requests = self.collect_tool_requests(config, plain).await?;
             let toolset = self
                 .build_toolset(config, self.cli_tools.to_vec(), requests)
                 .await?;
-            self.install_toolset(config, toolset, dry_run, previewed_tools, reload_config)
-                .await?;
+            all_missing.extend(
+                self.install_toolset(config, toolset, dry_run, previewed_tools, reload_config)
+                    .await?,
+            );
         }
 
         for ((dir, _), tasks) in selected {
@@ -105,18 +108,26 @@ impl<'a> TaskToolInstaller<'a> {
                 .build_toolset(&view, self.cli_tools.to_vec(), requests)
                 .await?;
             let mut installed_with = view.clone();
-            self.install_toolset(
-                &mut installed_with,
-                toolset,
-                dry_run,
-                previewed_tools,
-                reload_config,
-            )
-            .await?;
+            all_missing.extend(
+                self.install_toolset(
+                    &mut installed_with,
+                    toolset,
+                    dry_run,
+                    previewed_tools,
+                    reload_config,
+                )
+                .await?,
+            );
             // the installation reloaded the config, which the caller has to see
             if !Arc::ptr_eq(&installed_with, &view) {
                 *config = installed_with;
             }
+        }
+
+        // Write bootstrap shims after every group has installed and reshimmed,
+        // so a later group's reshim cannot prune an earlier group's task-local lazy shims.
+        if !dry_run && let Err(err) = crate::shims::ensure_lazy_shims(&all_missing).await {
+            warn!("failed to create shims for lazy tools: {err:#}");
         }
 
         Ok(())
@@ -308,7 +319,8 @@ impl<'a> TaskToolInstaller<'a> {
         Ok(ts)
     }
 
-    /// Install missing versions from the toolset
+    /// Install missing versions from the toolset, returning versions that remain missing
+    /// (such as lazy tools that need bootstrap shims).
     async fn install_toolset(
         &self,
         config: &mut Arc<Config>,
@@ -316,7 +328,7 @@ impl<'a> TaskToolInstaller<'a> {
         dry_run: bool,
         previewed_tools: &[ToolVersion],
         reload_config: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<ToolVersion>> {
         if dry_run {
             for tvl in ts.versions.values_mut() {
                 tvl.versions.retain(|tv| !previewed_tools.contains(tv));
@@ -344,11 +356,8 @@ impl<'a> TaskToolInstaller<'a> {
             self.context_builder.note_env_change();
         }
         let (_, missing) = result?;
-        if !dry_run && let Err(err) = crate::shims::ensure_lazy_shims(&missing).await {
-            warn!("failed to create shims for lazy tools: {err:#}");
-        }
 
-        Ok(())
+        Ok(missing)
     }
 }
 

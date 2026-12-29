@@ -54,19 +54,21 @@ and cross major versions. To keep a request such as `node = "24"`,
 [start with a restricted group](/dev-tools/update-migration.html#pilot).
 Otherwise, mise considers the following groups when their inputs exist.
 
-| Pull request                  | What it updates                                                                                                    |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `mise/upgrade-tools`          | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html), even with no tools |
-| `mise/upgrade-cargo`, `-npm`  | Dependencies, including new major versions, when a manifest and lockfile exist in the project directory            |
-| `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, including [new major versions](/dev-tools/deps.html#go-major-versions)      |
-| `mise/upgrade-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                              |
-| `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
-| `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                         |
-| `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                       |
-| `mise/upgrade-helm`           | [Charts a Helm chart depends on](/dev-tools/deps.html#helm), in `Chart.yaml` and `Chart.lock`                      |
-| `mise/upgrade-git-submodule`  | [Submodules](/dev-tools/deps.html#git-submodules), to a newer tag or the newest commit of their branch             |
-| `mise/upgrade-nix`            | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS                                  |
-| `mise/upgrade-terraform`      | [Terraform and OpenTofu](/dev-tools/deps.html#terraform) providers and modules, including new major versions       |
+| Pull request                  | What it updates                                                                                                      |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `mise/upgrade-tools`          | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html), even with no tools   |
+| `mise/upgrade-cargo`, `-npm`  | Dependencies, including new major versions, when a manifest and lockfile exist in the project directory              |
+| `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, including [new major versions](/dev-tools/deps.html#go-major-versions)        |
+| `mise/upgrade-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                                |
+| `mise/upgrade-composer`       | [PHP packages](/dev-tools/deps.html#composer) in `composer.lock` and `composer.json`, including new major versions   |
+| `mise/upgrade-nuget`          | [NuGet packages](/dev-tools/deps.html#nuget) in project files and the files they share, including new major versions |
+| `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                                 |
+| `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                           |
+| `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                         |
+| `mise/upgrade-helm`           | [Charts a Helm chart depends on](/dev-tools/deps.html#helm), in `Chart.yaml` and `Chart.lock`                        |
+| `mise/upgrade-git-submodule`  | [Submodules](/dev-tools/deps.html#git-submodules), to a newer tag or the newest commit of their branch               |
+| `mise/upgrade-nix`            | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS                                    |
+| `mise/upgrade-terraform`      | [Terraform and OpenTofu](/dev-tools/deps.html#terraform) providers and modules, including new major versions         |
 
 With these built-in groups:
 
@@ -116,10 +118,10 @@ A tools update on `mise/upgrade-tools` opens a pull request titled
 `chore(deps): upgrade 2 tools (node, ruff)` with a description like:
 
 ```md
-| Tool | From    | To      | Release notes                                                   |
-| ---- | ------- | ------- | --------------------------------------------------------------- |
+| Tool | From | To | Release notes |
+| --- | --- | --- | --- |
 | node | 24.10.0 | 24.11.0 | [24.11.0](https://github.com/nodejs/node/releases/tag/v24.11.0) |
-| ruff | 0.14.0  | 0.14.2  | [0.14.2](https://github.com/astral-sh/ruff/releases/tag/0.14.2) |
+| ruff | 0.14.0 | 0.14.2 | [0.14.2](https://github.com/astral-sh/ruff/releases/tag/0.14.2) |
 
 ### Files
 
@@ -208,7 +210,8 @@ mise generate github-action --upgrade-pr --daily-group 'aube,cargo-jdx' --token-
 
 - **No PR appeared.** Compare the unfiltered JSON preview with the workflow
   log. An absent group points to [group configuration](/dev-tools/update-groups.html).
-  A planned group can have no eligible changes, or a
+  A planned group can have no eligible changes, only a `Cargo.lock` change that
+  moves no versions, or a
   [previously closed PR](#closed-pull-requests) for the same versions.
 - **The PR opened without checks.** Look at [which token published it](#tokens-and-permissions).
   Check the next update for the expected CI jobs before enabling automatic merging.
