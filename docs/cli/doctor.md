@@ -24,6 +24,10 @@ a problem; one whose files differ from a digest from mise-versions that no
 install has confirmed is only a warning. See
 <https://mise.jdx.dev/dev-tools/verify-tools.html#verifying-installed-tools>.
 
+If the config uses `nix:` tools or a flake, it also shows the folder of mise's
+Nix store, its free disk space and how many installed tools are in it, and
+warns if mise cannot use it.
+
 ## Flags
 - **`-J --json`** — Output in JSON format
 - **`-h --help`** — Print help

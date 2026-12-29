@@ -41,6 +41,8 @@ pub use roots::NixRoot;
 #[cfg(nix_platform)]
 pub use roots::NixStoreRemoval;
 #[cfg(nix_store)]
+pub use roots::report as store_report;
+#[cfg(nix_store)]
 pub(crate) use roots::{hint_short_root, private};
 
 const CACHE: &str = "https://cache.nixos.org";

@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# `mise doctor` names the folder of mise's Nix store, whether it can be used,
+# and how many tools are in it, only for a config that needs one.
+case "$(uname -s)" in
+  Linux | Darwin) ;;
+  *) exit 0 ;;
+esac
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1
+unset MISE_NIX_ROOT
+# mise refuses a store below a folder that others can write to.
+chmod go-w "$HOME/.." "$HOME"
+
+# Doctor also exits with 1 for a tool that is not installed.
+doctor() {
+  mise doctor "$@" 2>/dev/null || true
+}
+store() {
+  doctor --json | jq -c ".nix_store$1"
+}
+export -f doctor store
+
+echo '[tools]' >mise.toml
+assert "store" "null"
+assert "doctor | grep -c '^nix_store:' || true" "0"
+
+# Nothing is installed yet, and looking creates nothing.
+echo '"nix:probe" = "1.0"' >>mise.toml
+short=$(cd "$HOME" && pwd -P)/.mpkg
+assert "store ' | map([.path, .exists, .usable, .problem, .tools, .free_bytes > 0, (.file_system | length > 0)])'" \
+  "[[\"$short\",false,true,null,0,true,true]]"
+assert_contains "doctor" ".mpkg: not created yet"
+assert_fail "test -e $short"
+
+# An install has a folder in the store, and each names the other. The other
+# folder is what an interrupted removal leaves.
+slot=$MISE_DATA_DIR/installs/nix-probe/1.0
+mkdir -p "$slot" "$short/ab" "$short/cd"
+chmod 700 "$short" "$short/ab" "$short/cd"
+printf %s "$(cd "$MISE_DATA_DIR" && pwd -P)" >"$short/.mise-data"
+printf %s "$slot" | tee "$short/ab/.owner" >"$short/cd/.owner"
+ln -s "$short/ab" "$slot/.mise-nix"
+assert "store '[0] | [.exists, .usable, .tools]'" "[true,true,1]"
+assert_contains "doctor" ".mpkg: 1 installed tool version, "
+
+# A flake needs the store too, and its shell is not evaluated.
+mkdir flake
+cd flake || exit 1
+printf '[flake]\nshell = "default"\n' >mise.toml
+echo 'throw "evaluated"' >flake.nix
+mise doctor --json >doctor.json 2>stderr || true
+assert "jq -r '.nix_store[0].path' doctor.json" "$short"
+assert_not_contains "cat doctor.json stderr" "evaluated"
+cd .. || exit 1
+
+# Rights that mise refuses.
+chmod 755 "$short"
+doctor --json >doctor.json
+assert "jq '.nix_store[0].usable' doctor.json" "false"
+assert_contains "jq '.warnings' doctor.json" "mise cannot use the Nix store $short: expected a private directory"
+chmod 700 "$short"
+
+# A folder of the user's own.
+mkdir -m 700 "$HOME/own"
+export MISE_NIX_ROOT=$HOME/own
+assert "store '[] | [.path, .tools]'" "[\"$(cd "$HOME" && pwd -P)/own\",0]"
+export MISE_NIX_ROOT=$HOME/none/own
+assert_contains "store '[0].problem'" "requires an existing parent directory"

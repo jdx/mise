@@ -45,6 +45,10 @@ use strum::IntoEnumIterator;
 /// a problem; one whose files differ from a digest from mise-versions that no
 /// install has confirmed is only a warning. See
 /// https://mise.jdx.dev/dev-tools/verify-tools.html#verifying-installed-tools.
+///
+/// If the config uses `nix:` tools or a flake, it also shows the folder of mise's
+/// Nix store, its free disk space and how many installed tools are in it, and
+/// warns if mise cannot use it.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     visible_alias = "dr",
@@ -413,6 +417,13 @@ impl Doctor {
                 (f.ba().to_string(), versions)
             });
             data.insert("toolset".into(), tools.collect());
+            #[cfg(nix_store)]
+            {
+                let stores = self.nix_stores(config, ts);
+                if !stores.is_empty() {
+                    data.insert("nix_store".into(), serde_json::to_value(stores)?);
+                }
+            }
             match install_trees::check(config, ts) {
                 Ok(Some(checked)) => {
                     self.note_install_trees(&checked);
@@ -746,6 +757,13 @@ impl Doctor {
                 #[cfg(windows)]
                 self.analyze_native_shim_template();
                 self.analyze_toolset(&ts).await?;
+                #[cfg(nix_store)]
+                {
+                    let stores = self.nix_stores(config, &ts);
+                    if !stores.is_empty() {
+                        info::section("nix_store", stores.iter().map(|s| s.line()).join("\n"))?;
+                    }
+                }
                 self.analyze_install_trees(config, &ts)?;
                 self.analyze_paths(&ts).await?;
                 self.check_path_ordering(&ts, config).await;
@@ -760,6 +778,41 @@ impl Doctor {
         self.analyze_system_login_shell(config).await?;
 
         Ok(())
+    }
+
+    /// The folders of mise's Nix store, if this config uses any. Only reads the disk.
+    #[cfg(nix_store)]
+    fn nix_stores(
+        &mut self,
+        config: &Arc<Config>,
+        ts: &Toolset,
+    ) -> Vec<backend::nix_store_report::StoreReport> {
+        let flake_env = env::PRISTINE_ENV
+            .get(crate::flake::FLAKE_ENV)
+            .is_some_and(|value| !value.trim().is_empty());
+        let uses = backend::nix_store_report::Uses {
+            tools: ts
+                .versions
+                .keys()
+                .any(|ba| ba.backend_type() == BackendType::Nix),
+            flakes: !crate::flake::turned_off()
+                && (flake_env
+                    || config
+                        .config_files
+                        .values()
+                        .any(|cf| cf.flake_config().is_some()))
+                || config
+                    .config_files
+                    .values()
+                    .any(|cf| cf.packages().keys().any(|key| key.starts_with("nix:"))),
+        };
+        if !uses.tools && !uses.flakes {
+            return Vec::new();
+        }
+        let stores = backend::nix_store_report::report(uses);
+        self.warnings
+            .extend(stores.iter().filter_map(|store| store.warning()));
+        stores
     }
 
     /// A malformed `package.json` that mise reads as a version file is skipped without a message
