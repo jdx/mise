@@ -51,6 +51,17 @@ assert_contains "mise x -- lock-cli" "dependency="
 assert "cmp mise.lock before.lock"
 assert_contains "mise install 2>&1" "all tools are installed"
 
+# Unsetting the variable in the config goes back to the Python on PATH.
+mise uninstall pypi:mise-lock-cli@1.0.0
+cp mise.toml original.toml
+cat >>mise.toml <<EOF_CONFIG
+[env]
+UV_PYTHON_PREFERENCE = false
+EOF_CONFIG
+mise install --locked
+assert_not_contains "tool_python" "$UV_PYTHON_INSTALL_DIR"
+cp original.toml mise.toml
+
 # UV_PYTHON names one directly, and the variables may come from the config.
 unset UV_PYTHON_PREFERENCE
 mise uninstall pypi:mise-lock-cli@1.0.0

@@ -491,15 +491,18 @@ impl PIPXBackend {
     /// for the tool, and the environment uv runs with says which one uv should use.
     async fn uv_selects_python(&self, config: &Arc<Config>, tv: &ToolVersion) -> Result<bool> {
         let config_env = config.env().await?;
+        let removed = &config.env_results().await?.env_remove;
         let install_env = tv.install_env();
         let set = UV_PYTHON_SELECTION_VARS.iter().any(|key| {
             let value = match install_env.get(*key) {
                 // `false` in `install_env` unsets the variable for uv.
                 Some(value) => value.clone().into_string(),
-                None => config_env
-                    .get(*key)
-                    .cloned()
-                    .or_else(|| std::env::var(key).ok()),
+                None => config_env.get(*key).cloned().or_else(|| {
+                    // So does `false` in `[env]`, which leaves no value in `config_env`.
+                    (!removed.contains(*key))
+                        .then(|| std::env::var(key).ok())
+                        .flatten()
+                }),
             };
             value.is_some_and(|value| !value.is_empty())
         });
@@ -609,9 +612,13 @@ impl PIPXBackend {
         let index = ToolIndex::new(&Self::registry_url_or_global(own.as_deref())?, priority)?;
         let raw = tv.request.options().literal();
         let config_env = config.env().await?;
+        let removed = &config.env_results().await?.env_remove;
         let install_env = tv.install_env();
-        let cmd = CmdLineRunner::new(uv)
-            .current_dir(project)
+        let mut cmd = CmdLineRunner::new(uv).current_dir(project);
+        for key in removed {
+            cmd = cmd.env_remove(key);
+        }
+        let cmd = cmd
             .envs(&config_env)
             .env_values(install_env.clone())
             .env_remove("UV_PROJECT")
@@ -632,7 +639,7 @@ impl PIPXBackend {
             })
             .collect::<Vec<_>>();
         let already_set = |key: &str| {
-            std::env::var_os(key).is_some()
+            (std::env::var_os(key).is_some() && !removed.contains(key))
                 || config_env.contains_key(key)
                 || install_env.contains_key(key)
         };
