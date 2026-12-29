@@ -700,6 +700,56 @@ holds an update back if one of those is too new.
 
 A new major version, or a new minor version before 1.0, counts as breaking.
 
+### Maven {#maven}
+
+`mise deps upgrade maven` updates the versions in the `pom.xml` files of the
+project and in `.mvn/extensions.xml`. Without `--bump` a package stays within its
+major version, and before 1.0 within its minor version. Maven itself does not run and need not be installed.
+
+```sh
+mise deps upgrade maven --dry-run
+mise deps upgrade maven --package com.google.guava:guava
+mise deps upgrade maven --bump --minimum-release-age 7d --pr
+```
+
+It covers dependencies, `dependencyManagement` with imported BOMs, plugins and
+their dependencies, extensions, annotation processors and the parent, in
+profiles too. Packages are named `groupId:artifactId`.
+
+- A version in a property, such as `${jackson.version}`, is updated where the
+  property is set, in the same file or a parent in the project. Packages that share
+  it are one update, named after the first of them or the one you asked for, and
+  move to the newest version they all have. A property that a profile sets again stays as it is.
+- Ranges, `LATEST`, `RELEASE`, snapshots, and versions made of several properties
+  stay as they are. So do the project's own modules.
+- An update keeps the variant of a version: `33.0-jre` follows `32.0-jre`, and
+  `33.0-android` does not.
+- mise does not check that the packages an update brings along fit. Set `verify` in
+  the [group](/dev-tools/update-groups.html) to a task that builds the project.
+
+#### Repositories {#maven-repositories}
+
+mise asks the `repositories` and `pluginRepositories` of the project and its
+parents, and those of active profiles in `~/.m2/settings.xml` and in the settings
+of the Maven installation on `PATH` or in `MAVEN_HOME`. `.mvn/maven.config` can
+name other files with `--settings` and `--global-settings`. Properties it sets with
+`-D` count over those in the project. `MAVEN_ARGS` works the same way. Mirrors and servers from
+those settings apply. It asks Maven Central, or another public repository, about a package only
+when every other repository said that it has none. If one of those cannot be
+asked, mise warns and keeps the version, so another package with the same name on
+Maven Central is never offered.
+
+- Only the server of a repository gets its login, over HTTPS unless it is on this
+  computer. A repository that a parent from elsewhere names gets one only if it is
+  on the server of a repository of the project or the settings. A login is
+  `username` and `password`, which can be `${env.NAME}`, or `httpHeaders`. Passwords
+  that Maven encrypted are not supported.
+- Packages in a repository that is a folder stay as they are.
+- In a pull request run, a login cannot use the token variables of GitHub or of the service the project is on. Give the
+  repository a variable of its own.
+
+A new major version, or a new minor version before 1.0, counts as breaking.
+
 ### Raise version requirements
 
 Use `--bump` with a single provider to change the manifest and refresh the
@@ -738,9 +788,11 @@ mise deps upgrade npm --bump --allowed-version 'typescript=<7'
 ```
 
 `--exclude-package` takes globs for `cargo`, `npm`, `go`, `bundler`, `composer`,
-`nuget` and custom `plan` providers. `--allowed-version` takes a Cargo or npm range, for those two
+`nuget`, `maven` and custom `plan` providers. `--allowed-version` takes a Cargo or npm range, for those two
 providers. If another package's update needs an excluded package to move, or a
-version that is not allowed, mise reports it and keeps the previous lockfile. A
+version that is not allowed, mise reports it and keeps the previous lockfile.
+The Maven provider does not look at what an update brings along, and the NuGet one
+does only when it refreshes a lock file. A
 custom provider is not checked: mise only leaves the package out of what it asks for.
 With Cargo, both need version 1.97 or newer. The same limits for scheduled pull
 requests are [group keys](/dev-tools/update-groups.html#hold-packages-back).
@@ -804,7 +856,7 @@ mise upgrade --bump --deps --pr --pr-verify test
 ### Open a pull request for one provider {#pull-requests}
 
 `mise deps upgrade --pr` opens a pull request for any provider, including the
-ones you have to name, such as `composer`, `nuget`, `docker`, `github-actions`, `git-submodule` and
+ones you have to name, such as `composer`, `nuget`, `maven`, `docker`, `github-actions`, `git-submodule` and
 `nix`, and `--bump`, which `mise upgrade --deps` does not run. Each provider gets
 its own branch, `mise/deps-<provider>`, so separate updates can land separately:
 

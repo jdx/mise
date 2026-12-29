@@ -486,6 +486,9 @@ struct Update<'a> {
     deadline: Option<Timestamp>,
     /// The releases that fix an advisory for what is locked.
     known: Known,
+    /// The packages that may only go to one of their fixes, as the release that
+    /// Composer chose has an advisory of its own.
+    capped: BTreeSet<String>,
     /// A Composer home that lists the packages of `exempt`, and the fixes.
     home: Option<(tempfile::TempDir, String)>,
 }
@@ -533,6 +536,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         exempt: globs(&opts.age_exclude)?,
         deadline: cutoff(opts)?.filter(|cutoff| *cutoff < crate::duration::process_now()),
         known: Known::find("composer", opts, async { Ok(project.in_use()) }).await?,
+        capped: BTreeSet::new(),
         home: None,
         project,
     };
@@ -544,7 +548,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     if update.deadline.is_some() && !(opts.age_exclude.is_empty() && fixes.is_empty()) {
         update.home = Some(update.exempting_home(&fixes)?);
     }
-    update.plan()
+    update.plan().await
 }
 
 impl Update<'_> {
@@ -734,6 +738,12 @@ impl Update<'_> {
         let mut cmd = self.command(&manifest)?;
         cmd.args(["update", "--no-install", "--no-progress", "--no-audit"]);
         let mut with = with.to_vec();
+        for name in self.capped.difference(held) {
+            with.push(format!(
+                "{name}:{}",
+                self.fixes_for(name).iter().join(" || ")
+            ));
+        }
         if others {
             cmd.args(["--with-all-dependencies", "--minimal-changes"]);
             let kept = self.project.locked.iter();
@@ -972,6 +982,24 @@ impl Update<'_> {
         moved.map(|(name, ..)| name.clone()).collect()
     }
 
+    /// The packages that an update for advisories would move to a version after the
+    /// fix that has an advisory of its own. Composer refuses those itself from 2.9 on.
+    async fn vulnerable(&self, resolved: &Resolved) -> Result<BTreeSet<String>> {
+        let mut vulnerable = BTreeSet::new();
+        if !self.opts.security {
+            return Ok(vulnerable);
+        }
+        for (name, _, new) in self.moved(resolved) {
+            if new.is_public() && self.is_fixed(name, new) {
+                let version = [new.version.clone()].into();
+                if !self.known.are_fixed(name, version).await? {
+                    vulnerable.insert(name.clone());
+                }
+            }
+        }
+        Ok(vulnerable)
+    }
+
     /// The requirements that keep out every fix, each raised to the first one.
     fn fix_raises(&self, selected: &BTreeSet<String>) -> Vec<Raise> {
         let required = self.project.required.iter();
@@ -1096,7 +1124,7 @@ impl Update<'_> {
         Ok(fitting)
     }
 
-    fn plan(&self) -> Result<Plan> {
+    async fn plan(&mut self) -> Result<Plan> {
         let selected = self.selected();
         // A young release the project has already stays, unless another fixes it.
         let young = selected.iter().filter(|name| {
@@ -1126,7 +1154,7 @@ impl Update<'_> {
                     for name in &blocked {
                         let version = &self.project.locked[name].version;
                         warn!(
-                            "keeping {name} {version}, which has an advisory: Composer finds no release without one that the requirements and the release age allow"
+                            "keeping {name} {version}, which has an advisory: Composer cannot update it on its own to a release without one that the requirements and the release age allow"
                         );
                     }
                     waiting.extend(blocked.iter().cloned());
@@ -1144,7 +1172,15 @@ impl Update<'_> {
             let mut late = self.too_new(&resolved)?;
             late.extend(self.unfixed(&resolved));
             if late.is_empty() {
-                break resolved;
+                let mut vulnerable = self.vulnerable(&resolved).await?;
+                vulnerable.retain(|name| !self.capped.contains(name));
+                if vulnerable.is_empty() {
+                    break resolved;
+                }
+                self.capped.extend(vulnerable);
+                checked = false;
+                audited = false;
+                continue;
             }
             rounds += 1;
             let known = held.len();

@@ -170,6 +170,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # The newest release of this one has another advisory.
                 if name == "Acme.Bad" and version == "1.0.2" and os.path.exists(LOG + ".later-net"):
                     ids.append("GHSA-Acme.Bad-later")
+                if name == "acme/bad" and version == "1.0.2" and os.path.exists(LOG + ".later-php"):
+                    ids.append("GHSA-acme+bad-later")
                 if name == "demo" and version in LATER and os.path.exists(LOG + ".later"):
                     ids.append("GHSA-demo-later")
                 found.append({"vulns": [{"id": id} for id in ids]} if ids else {})
@@ -431,9 +433,10 @@ if "--global" in args:
 path = os.environ["COMPOSER"][:-4] + "lock"
 lock = json.load(open(path))
 names = args[args.index("--") + 1 :] if "--" in args else [p["name"] for p in lock["packages"]]
+only = dict(arg.removeprefix("--with=").split(":", 1) for arg in args if arg.startswith("--with="))
 for package in lock["packages"]:
     if package["name"] in names:
-        package["version"] = os.environ.get("COMPOSER_TAKES", "1.0.2")
+        package["version"] = only.get(package["name"], os.environ.get("COMPOSER_TAKES", "1.0.2"))
 json.dump(lock, open(path, "w"))
 PY
 chmod +x ../bin/composer
@@ -479,6 +482,10 @@ touch "$API_LOG.later-net"
 assert "$security --dry-run --json 2>../out | jq -r '.[] | .branch + \" \" + (.packages | map(.name + \" \" + .to) | join(\",\"))'" "mise/upgrade-php--security acme/bad 1.0.2
 mise/upgrade-net--security Acme.Bad 1.0.1"
 assert_contains "cat ../out" "Acme.Big (nuget) has an advisory that 2.0.0 fixes, but it is held back: a requirement, another package or the release age keeps it out, or it is a breaking update"
+# When the one Composer takes has another advisory, only the fix is left.
+touch "$API_LOG.later-php"
+assert "$security --dry-run --json --group php 2>../out | jq -r '.[].packages[] | .name + \" \" + .to'" "acme/bad 1.0.1"
+rm "$API_LOG.later-php"
 # A version without the fix is no update for the advisory.
 assert "COMPOSER_TAKES=1.0.0.1 $security --dry-run --json --group php 2>../out" "[]"
 assert_contains "cat ../out" "acme/bad (composer) has an advisory that 1.0.1 fixes, but it is held back"

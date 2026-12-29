@@ -474,6 +474,41 @@ impl Upgrade {
         !self.is_dry_run() && !self.raw && !self.for_auto_update
     }
 
+    // Resolving the current requests can already block on a remote lookup.
+    // Keep that first phase visible and only repeat the tools in verbose mode.
+    fn show_update_check_progress(&self) -> bool {
+        self.show_resolution_progress() && Settings::get().verbose
+    }
+
+    // Installed or locked requests may resolve instantly even when fetching
+    // newer releases takes a while. Keep waiting on the same lookup.
+    async fn wait_for_updates<T>(&self, check: impl Future<Output = T>) -> T {
+        if !self.show_resolution_progress() || self.show_update_check_progress() {
+            return check.await;
+        }
+        let mut check = std::pin::pin!(check);
+        if let Ok(result) = tokio::time::timeout(Duration::from_secs(2), &mut check).await {
+            return result;
+        }
+        let progress = MultiProgressReport::get().add("checking for updates");
+        progress.set_message("waiting for remote versions".into());
+        let result = check.await;
+        progress.finish();
+        result
+    }
+
+    // Use a count only when the suggested outdated command can reproduce
+    // the selection. In particular it has no release-age or exclusion flags.
+    fn summarize_out_of_range(&self) -> bool {
+        self.tool.is_empty()
+            && self.exclude.is_empty()
+            && self.minimum_release_age.is_none()
+            && !self.inactive
+            && !self.installed_only
+            && !self.is_dry_run()
+            && !Settings::get().verbose
+    }
+
     /// How versions upgraded away from should be handled. Either flag wins over
     /// the settings, and `overrides_with` makes the later flag win.
     fn prune_mode(&self) -> Result<PruneMode> {
@@ -553,7 +588,7 @@ impl Upgrade {
                     filter_tools,
                     exclude_tools,
                     named_tools: (!self.tool.is_empty()).then_some(self.tool.as_slice()),
-                    show_progress: self.show_resolution_progress(),
+                    show_progress: self.show_update_check_progress(),
                     select: &|tv| !unrun.contains(&tv.request),
                 },
             )
@@ -1126,47 +1161,50 @@ impl Upgrade {
             })
             .filter(|tools| !tools.is_empty())
             .unwrap_or_default();
-        let (mut checked, left_alone) = if !explicit_filter_tools.is_empty() {
-            let mut explicit = ts
-                .list_outdated_versions_with_progress(
-                    &config,
-                    false,
-                    &opts,
-                    Some(&explicit_filter_tools),
-                    exclude_tools,
-                    self.show_resolution_progress(),
-                )
-                .await;
-            let bare_filter_tools = self
-                .tool
-                .iter()
-                .filter(|tool| tool.tvr.is_none())
-                .cloned()
-                .collect::<Vec<_>>();
-            if !bare_filter_tools.is_empty() {
-                explicit.extend(
-                    ts.list_outdated_versions_with_progress(
+        let check = async {
+            if !explicit_filter_tools.is_empty() {
+                let mut explicit = ts
+                    .list_outdated_versions_with_progress(
                         &config,
-                        true,
+                        false,
                         &opts,
-                        Some(&bare_filter_tools),
+                        Some(&explicit_filter_tools),
                         exclude_tools,
-                        self.show_resolution_progress(),
+                        self.show_update_check_progress(),
                     )
-                    .await,
-                );
+                    .await;
+                let bare_filter_tools = self
+                    .tool
+                    .iter()
+                    .filter(|tool| tool.tvr.is_none())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !bare_filter_tools.is_empty() {
+                    explicit.extend(
+                        ts.list_outdated_versions_with_progress(
+                            &config,
+                            true,
+                            &opts,
+                            Some(&bare_filter_tools),
+                            exclude_tools,
+                            self.show_update_check_progress(),
+                        )
+                        .await,
+                    );
+                }
+                (explicit, vec![])
+            } else {
+                self.list_outdated_leaving_missing_lazy(
+                    &ts,
+                    &config,
+                    &opts,
+                    filter_tools,
+                    exclude_tools,
+                )
+                .await
             }
-            (explicit, vec![])
-        } else {
-            self.list_outdated_leaving_missing_lazy(
-                &ts,
-                &config,
-                &opts,
-                filter_tools,
-                exclude_tools,
-            )
-            .await
         };
+        let (mut checked, left_alone) = self.wait_for_updates(check).await;
         if self.fail_unchecked {
             // A request that did not resolve has no version to check, so the
             // outdated check leaves it out: count its tool as one it could not
@@ -1447,8 +1485,8 @@ impl Upgrade {
             } else {
                 // The note only reports, and installs nothing, so a missing lazy tool
                 // is left out even when a reported tool depends on it.
-                let mut bumps = ts
-                    .list_outdated_versions_selecting(
+                let mut bumps = self
+                    .wait_for_updates(ts.list_outdated_versions_selecting(
                         &config,
                         true,
                         &opts,
@@ -1459,7 +1497,7 @@ impl Upgrade {
                             show_progress: false,
                             select: &|tv| !(self.tool.is_empty() && tv.is_unrun_lazy()),
                         },
-                    )
+                    ))
                     .await;
                 // A tool whose backend-wide lookup failed may be out of date too.
                 checked.unchecked.extend(bumps.unchecked);
@@ -1495,6 +1533,17 @@ impl Upgrade {
                 if checked.unchecked.is_empty() && all_named_configured {
                     info!("All tools are up to date");
                 }
+            } else if !bump_outdated.is_empty() && self.summarize_out_of_range() {
+                let count = bump_outdated.len();
+                let noun = if count == 1 { "update" } else { "updates" };
+                let scope = match self.scope() {
+                    ConfigScope::GlobalOnly => " --global",
+                    ConfigScope::LocalOnly => " --no-global",
+                    ConfigScope::All | ConfigScope::SystemOnly => "",
+                };
+                info!(
+                    "{count} {noun} outside configured version ranges (mise outdated --bump{scope})"
+                );
             } else if !bump_outdated.is_empty() {
                 let hidden = bump_outdated.len().saturating_sub(MAX_OUT_OF_RANGE_UPDATES);
                 let mut updates = bump_outdated

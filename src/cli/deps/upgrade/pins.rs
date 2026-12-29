@@ -279,10 +279,13 @@ impl Rules {
                     continue 'candidates;
                 }
             }
-            // A later release than the fix can have an advisory of its own.
-            for package in pin.packages.iter().filter(|package| is_affected(package)) {
+            // A later release than the fix can have an advisory of its own, and so
+            // can one of a package that shares the version.
+            let public = pin.packages.iter();
+            let public = public.filter(|package| self.known.is_public(package));
+            for package in public.filter(|_| self.security) {
                 let version = [candidate.version.clone()].into();
-                if self.security && !self.known.are_fixed(package, version).await? {
+                if !self.known.are_fixed(package, version).await? {
                     continue 'candidates;
                 }
             }
@@ -458,6 +461,8 @@ mod tests {
         );
         let far = known(&[("A", "1.0.0")], &[("A", "2.0.0")]);
         let old = known(&[("A", "1.0.0")], &[("A", "1.0.1")]);
+        // The newest one that is old enough has an advisory for B.
+        let companion = known(&[("A", "1.0.0"), ("B", "1.0.1")], &[("A", "1.0.1")]);
         for (packages, known, security, expected) in [
             (&["A"][..], Known::default(), false, "1.0.1"),
             // Not the later 1.0.3, which is as young.
@@ -472,6 +477,8 @@ mod tests {
             (&["A"], far, true, "stay"),
             (&["A"], old, true, "1.0.1"),
             (&["B"], one, true, "stay"),
+            (&["A"], companion.clone(), true, "1.0.1"),
+            (&["A", "B"], companion, true, "wait"),
         ] {
             let rules = Rules {
                 named: BTreeSet::new(),

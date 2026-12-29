@@ -175,7 +175,7 @@ pub struct DotfileGroupDecl {
     /// how the tree is deployed
     #[schemars(extend("enum" = ["symlink-each", "copy", "symlink"], "default" = "symlink-each"))]
     pub mode: Option<String>,
-    /// glob patterns of source paths to skip, as for [dotfiles] exclude
+    /// glob patterns of source paths to skip, as for [dotfiles] exclude, in addition to the dotfiles.exclude setting
     pub exclude: Option<Vec<String>>,
     /// deploy each source path component named "dot-<name>" as ".<name>", like GNU Stow's --dotfiles
     #[serde(default)]

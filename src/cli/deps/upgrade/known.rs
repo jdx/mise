@@ -35,6 +35,8 @@ pub(super) type ReadAt<'a> = &'a dyn Fn(&Path) -> Option<String>;
 #[derive(Debug, Clone, Default)]
 pub(super) struct Known {
     ecosystem: &'static str,
+    /// The packages that OSV was asked about, and so can be again.
+    public: BTreeSet<String>,
     fixes: Arc<Fixes>,
 }
 
@@ -85,7 +87,12 @@ impl Known {
                 fixes
             }
         };
-        Ok(Self { ecosystem, fixes })
+        let names = in_use.packages.iter().map(|(name, _)| name.clone());
+        Ok(Self {
+            ecosystem,
+            public: names.collect(),
+            fixes,
+        })
     }
 
     /// Each package in use at a version with an advisory.
@@ -121,6 +128,11 @@ impl Known {
     pub(super) fn is_fixed(&self, name: &str, from: &str, to: &str) -> bool {
         let first = self.fixes_for(name, from).into_iter().next();
         first.is_some_and(|fix| self.release(to).is_some_and(|to| to >= *fix))
+    }
+
+    /// Whether OSV can be asked about `name`.
+    pub(super) fn is_public(&self, name: &str) -> bool {
+        self.public.contains(name)
     }
 
     /// Whether each of `versions` of `name`, a public package, is a fix or has no
@@ -170,8 +182,10 @@ impl Known {
             let known = fixes.releases.entry(name.to_string()).or_default();
             known.insert(Release::parse(ecosystem, version).unwrap());
         }
+        let names = fixes.affected.iter().map(|(name, _)| name.clone());
         Self {
             ecosystem,
+            public: names.collect(),
             fixes: Arc::new(fixes),
         }
     }
