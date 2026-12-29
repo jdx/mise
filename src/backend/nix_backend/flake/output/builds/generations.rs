@@ -10,7 +10,9 @@
 //! again. One without a record, from a mise that made none, stays too, and so does one with
 //! a time in the future, from a clock that was wrong.
 use super::super::super::generation::{self, Origin};
-use super::{GRACE, REMOVING, Records, TRANSFORM, older, open_dir, points_into, prefix_id};
+use super::{
+    GRACE, REMOVING, Records, TRANSFORM, is_not_found, older, open_dir, points_into, prefix_id,
+};
 use crate::backend::nix_backend::{gc, roots};
 use eyre::{Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -116,17 +118,25 @@ impl Selection {
     /// Builds in here that nothing refers to and that were not touched lately, as a mise
     /// leaves that was killed.
     fn leftovers(&self, now: SystemTime, grace: Duration) -> Result<Vec<PathBuf>> {
+        // Before the lock, another cleanup can take any of them away meanwhile.
+        let is_left = |entry: &fs::DirEntry| -> Result<bool> {
+            Ok(entry.file_type()?.is_dir() && older(&entry.path(), now, grace)?)
+        };
+        let entries = match fs::read_dir(&self.dir) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries?,
+        };
         let mut found = Vec::new();
-        for entry in fs::read_dir(&self.dir)? {
+        for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
             let is_build = name.to_str().is_some_and(generation::is_id);
-            if is_build
-                && self.pinned.as_deref() != name.to_str()
-                && entry.file_type()?.is_dir()
-                && older(&entry.path(), now, grace)?
-            {
-                found.push(entry.path());
+            if is_build && self.pinned.as_deref() != name.to_str() {
+                match is_left(&entry) {
+                    Ok(true) => found.push(entry.path()),
+                    Err(err) if !is_not_found(&err) => return Err(err),
+                    _ => (),
+                }
             }
         }
         Ok(found)

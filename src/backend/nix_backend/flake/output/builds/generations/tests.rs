@@ -31,6 +31,16 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     )?)
 }
 
+/// Read-only folders with files, as in the store, would stay.
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let dirs = walkdir::WalkDir::new(self._temp.path()).into_iter();
+        for dir in dirs.flatten().filter(|entry| entry.file_type().is_dir()) {
+            let _ = fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
 impl Fixture {
     fn new() -> Result<Self> {
         let temp = tempfile::tempdir()?;
@@ -387,6 +397,16 @@ fn leaves_the_root_of_another_installation_alone() -> Result<()> {
     fs::write(fixture.root.join(".mise-data"), "/elsewhere")?;
     assert!(fixture.collect().is_err());
     assert!(old.exists());
+    Ok(())
+}
+
+#[test]
+fn a_build_that_another_cleanup_took_is_no_error() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let dir = fixture.finished(1)?;
+    let selection = selections(&fixture.root, &fixture.data, fixture.now)?.remove(0);
+    fs::rename(&dir, fixture.root.join("taken"))?;
+    assert!(selection.leftovers(fixture.now, GRACE)?.is_empty());
     Ok(())
 }
 

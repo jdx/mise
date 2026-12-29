@@ -219,6 +219,10 @@ fn older(path: &Path, now: SystemTime, age: Duration) -> Result<bool> {
         .is_ok_and(|elapsed| elapsed >= age))
 }
 
+fn is_not_found(err: &eyre::Report) -> bool {
+    (err.downcast_ref::<io::Error>()).is_some_and(|err| err.kind() == io::ErrorKind::NotFound)
+}
+
 /// Whether [collect] did not run for [INTERVAL].
 fn is_due(root: &Path, now: SystemTime) -> Result<bool> {
     let records = root.join("runtime/builds");
@@ -226,13 +230,7 @@ fn is_due(root: &Path, now: SystemTime) -> Result<bool> {
         return Ok(false);
     }
     match older(&records.join(STAMP), now, INTERVAL) {
-        Err(err)
-            if err
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-        {
-            Ok(true)
-        }
+        Err(err) if is_not_found(&err) => Ok(true),
         due => due,
     }
 }
