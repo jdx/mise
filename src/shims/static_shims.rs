@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use color_eyre::eyre::Result;
+use jdx_err::Result;
 use mise_util::env::PROJECT_TOOLS_ONLY_ENV;
 use serde::{Deserialize, Serialize};
 

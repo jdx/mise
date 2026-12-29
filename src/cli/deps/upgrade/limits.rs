@@ -8,9 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail, eyre};
 use globset::{Glob, GlobMatcher, GlobSet, GlobSetBuilder};
 use indexmap::IndexMap;
+use jdx_err::{Result, WrapErr, bail, err};
 use semver::{Version, VersionReq};
 
 use super::{DepsCommand, ProjectLock, bump, group, install_instead_of_update, probe, python, uv};
@@ -93,10 +93,10 @@ impl Limits {
             let parsed = match provider {
                 "cargo" => VersionReq::parse(range)
                     .map(Parsed::Cargo)
-                    .map_err(|err| eyre!("{err}")),
+                    .map_err(|err| err!("{err}")),
                 "npm" => nodejs_semver::Range::parse(range)
                     .map(Parsed::Npm)
-                    .map_err(|err| eyre!("{err}")),
+                    .map_err(|err| err!("{err}")),
                 _ => bail!(
                     "only the cargo and npm providers can keep a package within a version range, not {provider}"
                 ),
@@ -406,7 +406,7 @@ impl ProjectLock {
             .find(|dir| aube::embed::is_workspace_project_root(dir))
             .unwrap_or(root);
         let yaml = aube_manifest::workspace::load_raw(workspace)
-            .map_err(|err| eyre!("reading the workspace settings: {err}"))?;
+            .map_err(|err| err!("reading the workspace settings: {err}"))?;
         let own = |vars: &[&str], [table, key]: [&str; 2]| -> Result<Option<Vec<String>>> {
             let var = vars.iter().find_map(|&var| {
                 env.get(var)

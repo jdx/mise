@@ -31,10 +31,10 @@ pub(crate) struct En {
 }
 
 impl En {
-    pub(crate) async fn run(self) -> eyre::Result<()> {
+    pub(crate) async fn run(self) -> jdx_err::Result<()> {
         env::set_current_dir(&self.dir)?;
         let shell = self.shell.unwrap_or((*env::SHELL).clone());
-        let command = shell_words::split(&shell).map_err(|e| eyre::eyre!(e))?;
+        let command = shell_words::split(&shell).map_err(|e| jdx_err::err!(e))?;
 
         Exec {
             tool: vec![],

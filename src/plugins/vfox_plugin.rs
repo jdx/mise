@@ -19,8 +19,8 @@ use crate::{backend, dirs, file, lock_file, registry};
 use async_trait::async_trait;
 use console::style;
 use contracts::requires;
-use eyre::{Context, bail, eyre};
 use indexmap::{IndexMap, indexmap};
+use jdx_err::{Context, bail, err};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use url::Url;
@@ -67,7 +67,7 @@ impl VfoxPlugin {
         self.repo.lock().unwrap()
     }
 
-    fn get_repo_url(&self, config: &Config) -> eyre::Result<String> {
+    fn get_repo_url(&self, config: &Config) -> jdx_err::Result<String> {
         if let Some(url) = self.repo_url.lock().unwrap().clone() {
             return Ok(url);
         }
@@ -98,7 +98,7 @@ impl VfoxPlugin {
     /// owner/repo, or URL. `None` when it is installed or has a source, even
     /// one that may fail to install. A `[plugins]` entry counts even when its
     /// URL is malformed, so installing it reports the mistake.
-    pub(crate) fn missing_source(&self, config: &Config) -> Option<eyre::Report> {
+    pub(crate) fn missing_source(&self, config: &Config) -> Option<jdx_err::Report> {
         let suffix = format!(":{}", self.name);
         if self.is_installed()
             || config
@@ -228,7 +228,7 @@ impl VfoxPlugin {
         &self,
         source: PluginSource,
         pr: &dyn SingleReport,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         match source {
             PluginSource::Zip { url } => {
                 self.install_from_zip(&url, pr).await?;
@@ -259,7 +259,7 @@ impl VfoxPlugin {
         }
     }
 
-    async fn install_from_zip(&self, url: &str, pr: &dyn SingleReport) -> eyre::Result<()> {
+    async fn install_from_zip(&self, url: &str, pr: &dyn SingleReport) -> jdx_err::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let temp_archive = temp_dir.path().join("archive.zip");
         HTTP.download_file(url, &temp_archive, Some(pr)).await?;
@@ -303,7 +303,7 @@ impl Plugin for VfoxPlugin {
         self.plugin_path.clone()
     }
 
-    fn get_remote_url(&self) -> eyre::Result<Option<String>> {
+    fn get_remote_url(&self) -> jdx_err::Result<Option<String>> {
         if let Some(installed) = packslip::installed(&self.plugin_path)? {
             return Ok(Some(installed.source.url()));
         }
@@ -315,7 +315,7 @@ impl Plugin for VfoxPlugin {
         *self.repo_url.lock().unwrap() = Some(url);
     }
 
-    fn current_abbrev_ref(&self) -> eyre::Result<Option<String>> {
+    fn current_abbrev_ref(&self) -> jdx_err::Result<Option<String>> {
         if let Some(installed) = packslip::installed(&self.plugin_path)? {
             return Ok(Some(installed.version));
         }
@@ -326,7 +326,7 @@ impl Plugin for VfoxPlugin {
         self.repo().current_abbrev_ref().map(Some)
     }
 
-    fn current_sha_short(&self) -> eyre::Result<Option<String>> {
+    fn current_sha_short(&self) -> jdx_err::Result<Option<String>> {
         if packslip::installed(&self.plugin_path)?.is_some() {
             return Ok(None);
         }
@@ -337,7 +337,7 @@ impl Plugin for VfoxPlugin {
         self.repo().current_sha_short().map(Some)
     }
 
-    fn remote_sha(&self) -> eyre::Result<Option<String>> {
+    fn remote_sha(&self) -> jdx_err::Result<Option<String>> {
         if packslip::installed(&self.plugin_path)?.is_some() {
             return Ok(None);
         }
@@ -354,11 +354,11 @@ impl Plugin for VfoxPlugin {
         (self.is_embedded() && !self.has_repo_url_override()) || self.plugin_path.exists()
     }
 
-    fn is_installed_err(&self) -> eyre::Result<()> {
+    fn is_installed_err(&self) -> jdx_err::Result<()> {
         if self.is_installed() {
             return Ok(());
         }
-        Err(eyre!("asdf plugin {} is not installed", self.name())
+        Err(err!("asdf plugin {} is not installed", self.name())
             .wrap_err("run with --yes to install plugin automatically"))
     }
 
@@ -524,7 +524,7 @@ impl Plugin for VfoxPlugin {
         Ok(())
     }
 
-    async fn install(&self, config: &Arc<Config>, pr: &dyn SingleReport) -> eyre::Result<()> {
+    async fn install(&self, config: &Arc<Config>, pr: &dyn SingleReport) -> jdx_err::Result<()> {
         Settings::ensure_not_safe("installing plugins")?;
         let repository = self.get_repo_url(config)?;
         if let Some(source) = packslip::Source::parse(&repository)? {
@@ -556,7 +556,7 @@ impl Plugin for VfoxPlugin {
     }
 }
 
-fn vfox_to_url(name: &str) -> eyre::Result<Url> {
+fn vfox_to_url(name: &str) -> jdx_err::Result<Url> {
     let name = name.strip_prefix("vfox:").unwrap_or(name);
     if let Some(rt) = registry::REGISTRY.get(name.trim_start_matches("vfox-")) {
         // bun -> version-fox/vfox-bun

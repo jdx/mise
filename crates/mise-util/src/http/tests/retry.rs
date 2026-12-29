@@ -280,16 +280,16 @@ async fn test_unavailable_covers_outages_and_not_answers() {
     assert!(is_unavailable(&outage), "{outage:?}");
     // The outer error says nothing of the status, so it is noted in it.
     let after_mirror: Report =
-        crate::versions_host::GithubRetryFailed::new("x", &eyre!("mirror"), outage).into();
+        crate::versions_host::GithubRetryFailed::new("x", &err!("mirror"), outage).into();
     assert!(is_unavailable(&after_mirror), "{after_mirror:?}");
 
     let missing =
         get("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
     assert!(!is_unavailable(&missing), "{missing:?}");
     let after_mirror: Report =
-        crate::versions_host::GithubRetryFailed::new("x", &eyre!("mirror"), missing).into();
+        crate::versions_host::GithubRetryFailed::new("x", &err!("mirror"), missing).into();
     assert!(!is_unavailable(&after_mirror), "{after_mirror:?}");
-    assert!(!is_unavailable(&eyre!("checksum mismatch")));
+    assert!(!is_unavailable(&err!("checksum mismatch")));
 }
 
 #[test]
@@ -633,7 +633,7 @@ async fn test_retry_delay_honors_a_longer_retry_after() {
         Duration::from_secs(30)
     );
     assert_eq!(
-        retry_delay(Duration::from_secs(1), &eyre!("no header")),
+        retry_delay(Duration::from_secs(1), &err!("no header")),
         Duration::from_secs(1)
     );
 }

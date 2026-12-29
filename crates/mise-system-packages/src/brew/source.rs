@@ -13,14 +13,14 @@ use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-use eyre::{WrapErr, bail};
+use jdx_err::{WrapErr, bail};
 
 use super::api::{BottleFile, Formula};
 use super::pour;
 use super::prefix;
 use super::resolve::ResolvedFormula;
 use super::tag;
-use eyre::Result;
+use jdx_err::Result;
 use mise_settings::Settings;
 use mise_ui::multi_progress_report::MultiProgressReport;
 use mise_ui::progress_report::SingleReport;

@@ -9,7 +9,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use eyre::Result;
+use jdx_err::Result;
 pub use mise_config::login_items::LoginItemsTomlConfig;
 
 /// The merged `[bootstrap.macos.login_items]` declaration.
@@ -66,7 +66,7 @@ pub fn unavailable_reason() -> String {
 /// Validate one declared path the way `[bootstrap.macos.dock].apps` does.
 pub fn app_path(value: &str) -> Result<PathBuf> {
     let path = if let Some(rest) = value.strip_prefix("~/") {
-        eyre::ensure!(
+        jdx_err::ensure!(
             !Path::new(rest).has_root(),
             "[bootstrap.settings.macos.login_items].apps: expected a path relative to home: {value}"
         );
@@ -74,7 +74,7 @@ pub fn app_path(value: &str) -> Result<PathBuf> {
     } else {
         PathBuf::from(value)
     };
-    eyre::ensure!(
+    jdx_err::ensure!(
         path.is_absolute()
             && path
                 .extension()
@@ -92,7 +92,7 @@ pub fn app_paths(values: &[String]) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for value in values {
         let path = app_path(value)?;
-        eyre::ensure!(
+        jdx_err::ensure!(
             seen.insert(mise_util::file::canonicalize_or_self(&path)),
             "duplicate login item: {}",
             path.display()
@@ -215,7 +215,7 @@ mod sys {
     use core_foundation_sys::string::CFStringRef;
     use core_foundation_sys::url::CFURLRef;
 
-    use eyre::Result;
+    use jdx_err::Result;
 
     type ListRef = *const c_void;
     type ItemRef = *const c_void;
@@ -259,13 +259,13 @@ mod sys {
             let list = unsafe {
                 LSSharedFileListCreate(ptr::null(), kLSSharedFileListSessionLoginItems, ptr::null())
             };
-            eyre::ensure!(!list.is_null(), "cannot open the macOS login items list");
+            jdx_err::ensure!(!list.is_null(), "cannot open the macOS login items list");
             Ok(Self(list))
         }
 
         fn snapshot(&self) -> Result<Snapshot> {
             let array = unsafe { LSSharedFileListCopySnapshot(self.0, ptr::null_mut()) };
-            eyre::ensure!(!array.is_null(), "cannot read the macOS login items");
+            jdx_err::ensure!(!array.is_null(), "cannot read the macOS login items");
             Ok(Snapshot(array))
         }
     }
@@ -316,7 +316,7 @@ mod sys {
     pub(super) fn add(path: &Path) -> Result<()> {
         let list = List::open()?;
         let url = CFURL::from_path(path, true)
-            .ok_or_else(|| eyre::eyre!("invalid login item path: {}", path.display()))?;
+            .ok_or_else(|| jdx_err::err!("invalid login item path: {}", path.display()))?;
         let name = CFString::new(&path.file_stem().unwrap_or_default().to_string_lossy());
         let item = unsafe {
             LSSharedFileListInsertItemURL(
@@ -329,7 +329,7 @@ mod sys {
                 ptr::null(),
             )
         };
-        eyre::ensure!(!item.is_null(), "cannot add login item {}", path.display());
+        jdx_err::ensure!(!item.is_null(), "cannot add login item {}", path.display());
         unsafe { CFRelease(item) };
         Ok(())
     }
@@ -341,7 +341,7 @@ mod sys {
         for (found, item) in snapshot.entries() {
             if mise_util::file::canonicalize_or_self(&found) == want {
                 let status = unsafe { LSSharedFileListItemRemove(list.0, item) };
-                eyre::ensure!(
+                jdx_err::ensure!(
                     status == 0,
                     "cannot remove login item {} (OSStatus {status})",
                     path.display()
@@ -356,18 +356,18 @@ mod sys {
 mod sys {
     use std::path::{Path, PathBuf};
 
-    use eyre::Result;
+    use jdx_err::Result;
 
     pub(super) fn current() -> Result<Vec<PathBuf>> {
-        eyre::bail!("macOS login items {}", super::unavailable_reason())
+        jdx_err::bail!("macOS login items {}", super::unavailable_reason())
     }
 
     pub(super) fn add(_: &Path) -> Result<()> {
-        eyre::bail!("macOS login items {}", super::unavailable_reason())
+        jdx_err::bail!("macOS login items {}", super::unavailable_reason())
     }
 
     pub(super) fn remove(_: &Path) -> Result<()> {
-        eyre::bail!("macOS login items {}", super::unavailable_reason())
+        jdx_err::bail!("macOS login items {}", super::unavailable_reason())
     }
 }
 

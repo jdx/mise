@@ -1,5 +1,5 @@
 use console::style;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::args::BackendArg;
 use crate::backend::Backend;

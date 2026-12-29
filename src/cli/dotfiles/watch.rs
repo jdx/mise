@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::system::history::watch::runtime::{self, WatchOptions};
 

@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use eyre::{Result, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
+use jdx_err::{Result, bail, err};
 use serde::Deserialize;
 
 use crate::host::{Config, ConfigMap};
@@ -593,7 +593,7 @@ impl ComposeRequest {
             // `container:<id>` references from the full id.
             let (id, labels) = line
                 .split_once(' ')
-                .ok_or_else(|| eyre!("unexpected container inspection row"))?;
+                .ok_or_else(|| err!("unexpected container inspection row"))?;
             container.id = id.to_string();
             let labels: HashMap<String, String> = serde_json::from_str(labels)?;
             container.config_hash = labels.get("com.docker.compose.config-hash").cloned();
@@ -820,7 +820,7 @@ impl ComposeRequest {
         let command = self.resolved_engine_command()?;
         let (program, prefix) = command
             .split_first()
-            .ok_or_else(|| eyre!("resolved engine command is empty"))?;
+            .ok_or_else(|| err!("resolved engine command is empty"))?;
         let mut command_args = prefix.to_vec();
         command_args.extend(args.iter().cloned());
         command_output(program, &command_args, self.sudo)
@@ -844,7 +844,7 @@ impl ComposeRequest {
     fn compose_command_from(&self, command: Vec<String>) -> Result<(String, Vec<String>)> {
         let (program, prefix) = command
             .split_first()
-            .ok_or_else(|| eyre!("resolved compose command is empty"))?;
+            .ok_or_else(|| err!("resolved compose command is empty"))?;
         let mut args = prefix.to_vec();
         args.extend([
             "--project-directory".to_string(),
@@ -873,7 +873,7 @@ impl ComposeRequest {
             return resolve_command(&self.command);
         }
         self.detected_compose_command()?
-            .ok_or_else(|| eyre!("neither 'docker compose' nor 'docker-compose' was found"))
+            .ok_or_else(|| err!("neither 'docker compose' nor 'docker-compose' was found"))
     }
 
     fn detected_compose_command(&self) -> Result<Option<Vec<String>>> {
@@ -982,7 +982,7 @@ fn checked_stdout(output: Output, program: &str, args: &[String]) -> Result<Stri
 fn command_with_args(command: Vec<String>, args: Vec<String>) -> Result<(String, Vec<String>)> {
     let (program, prefix) = command
         .split_first()
-        .ok_or_else(|| eyre!("resolved engine command is empty"))?;
+        .ok_or_else(|| err!("resolved engine command is empty"))?;
     Ok((
         program.clone(),
         prefix.iter().cloned().chain(args).collect(),
@@ -1052,10 +1052,10 @@ fn parse_config_hashes(output: &str) -> Result<HashMap<String, String>> {
             let mut fields = line.split_whitespace();
             let service = fields
                 .next()
-                .ok_or_else(|| eyre!("compose config hash row is missing a service"))?;
-            let hash = fields.next().ok_or_else(|| {
-                eyre!("compose config hash row for '{service}' is missing a hash")
-            })?;
+                .ok_or_else(|| err!("compose config hash row is missing a service"))?;
+            let hash = fields
+                .next()
+                .ok_or_else(|| err!("compose config hash row for '{service}' is missing a hash"))?;
             if fields.next().is_some() {
                 bail!("unexpected compose config hash row: {line}");
             }
@@ -1122,7 +1122,7 @@ fn resolve_paths(project_dir: &Path, paths: Vec<PathBuf>) -> Vec<PathBuf> {
 fn resolve_command(command: &[String]) -> Result<Vec<String>> {
     let (program, args) = command
         .split_first()
-        .ok_or_else(|| eyre!("command cannot be empty"))?;
+        .ok_or_else(|| err!("command cannot be empty"))?;
     let resolved = if Path::new(program).is_absolute() {
         let path = PathBuf::from(program);
         if !path.is_file() {
@@ -1130,7 +1130,7 @@ fn resolve_command(command: &[String]) -> Result<Vec<String>> {
         }
         path
     } else {
-        mise_util::file::which(program).ok_or_else(|| eyre!("command not found: {program}"))?
+        mise_util::file::which(program).ok_or_else(|| err!("command not found: {program}"))?
     };
     Ok(std::iter::once(resolved.to_string_lossy().to_string())
         .chain(args.iter().cloned())

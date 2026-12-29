@@ -8,11 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{collections::BTreeSet, sync::Arc};
 
 use base64::prelude::*;
-use eyre::{Result, bail};
 use flate2::Compression;
 use flate2::write::{ZlibDecoder, ZlibEncoder};
 use indexmap::IndexSet;
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock as Lazy;
 

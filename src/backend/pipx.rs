@@ -27,9 +27,9 @@ use crate::toolset::{ToolRequest, ToolVersion, ToolVersionOptions, Toolset, Tool
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::SingleReport;
 use async_trait::async_trait;
-use eyre::{Result, bail, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Result, bail, err};
 use jiff::Timestamp;
 use lock::ToolIndex;
 use regex::Regex;
@@ -163,7 +163,7 @@ impl<'a> PipxOptions<'a> {
             toml::Value::String(value) => {
                 if value.trim_start().starts_with('[') {
                     serde_json::from_str(value)
-                        .map_err(|_| eyre!("{key} must be a string or array of strings"))?
+                        .map_err(|_| err!("{key} must be a string or array of strings"))?
                 } else {
                     vec![value.clone()]
                 }
@@ -174,7 +174,7 @@ impl<'a> PipxOptions<'a> {
                     value
                         .as_str()
                         .map(str::to_owned)
-                        .ok_or_else(|| eyre!("{key} must be a string or array of strings"))
+                        .ok_or_else(|| err!("{key} must be a string or array of strings"))
                 })
                 .collect::<Result<Vec<_>>>()?,
             _ => bail!("{key} must be a string or array of strings"),
@@ -234,7 +234,7 @@ impl<'a> PipxOptions<'a> {
             None => Ok(None),
             Some(toml::Value::String(value)) => {
                 Ok(Some(serde_json::from_str(value).map_err(|err| {
-                    eyre!("{key} must be valid TOML or JSON: {err}")
+                    err!("{key} must be valid TOML or JSON: {err}")
                 })?))
             }
             Some(value) => Ok(Some(value.clone())),
@@ -317,7 +317,7 @@ impl<'a> PipxOptions<'a> {
             .find(|table| table.get("name").and_then(toml::Value::as_str) == Some(index))
             .and_then(|table| table.get("url").and_then(toml::Value::as_str))
             .map(|url| Some(url.to_string()))
-            .ok_or_else(|| eyre!("index {index} is not defined"))
+            .ok_or_else(|| err!("index {index} is not defined"))
     }
 
     /// The index each package is pinned to, keyed by normalized package name
@@ -676,14 +676,14 @@ impl Backend for PIPXBackend {
         &self.ba
     }
 
-    fn get_dependencies(&self) -> eyre::Result<Vec<&str>> {
+    fn get_dependencies(&self) -> jdx_err::Result<Vec<&str>> {
         // python is required because pipx.pyz uses `#!/usr/bin/env python3`
         // and pipx_cmd relies on dependency_toolset to put python ahead of
         // any system python on PATH.
         Ok(vec!["pipx", "python"])
     }
 
-    fn get_dependencies_for(&self, opts: &ToolVersionOptions) -> eyre::Result<Vec<&str>> {
+    fn get_dependencies_for(&self, opts: &ToolVersionOptions) -> jdx_err::Result<Vec<&str>> {
         if PipxOptions::new(&opts.literal()).has_uv_only_options()? {
             Ok(vec!["uv", "python"])
         } else {
@@ -691,7 +691,7 @@ impl Backend for PIPXBackend {
         }
     }
 
-    fn get_optional_dependencies(&self) -> eyre::Result<Vec<&str>> {
+    fn get_optional_dependencies(&self) -> jdx_err::Result<Vec<&str>> {
         Ok(vec!["uv"])
     }
 
@@ -775,7 +775,10 @@ impl Backend for PIPXBackend {
         }
     }
 
-    async fn _list_remote_versions(&self, config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
+    async fn _list_remote_versions(
+        &self,
+        config: &Arc<Config>,
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         let versions: Vec<VersionInfo> = match self.tool_name().parse()? {
             PipxRequest::Pypi(package) => {
                 let registry_url = self.get_registry_url(config).await?;
@@ -822,7 +825,7 @@ impl Backend for PIPXBackend {
     async fn latest_stable_version_info(
         &self,
         config: &Arc<Config>,
-    ) -> eyre::Result<Option<VersionInfo>> {
+    ) -> jdx_err::Result<Option<VersionInfo>> {
         self.latest_stable_version_info_before(config, None).await
     }
 
@@ -830,7 +833,7 @@ impl Backend for PIPXBackend {
         &self,
         config: &Arc<Config>,
         before: Option<Timestamp>,
-    ) -> eyre::Result<Option<VersionInfo>> {
+    ) -> jdx_err::Result<Option<VersionInfo>> {
         let package = match self.tool_name().parse()? {
             PipxRequest::Pypi(package) => package,
             PipxRequest::Git(source) => {
@@ -924,7 +927,7 @@ impl Backend for PIPXBackend {
         &self,
         config: &Arc<Config>,
         version: &str,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         // Git-sourced tools resolve versions from repo tags, which cannot be
         // validated from the version string alone.
         if !matches!(
@@ -1535,7 +1538,7 @@ pub fn normalize_package_name(name: &str) -> String {
 fn validate_registry_url(registry_url: &str) -> Result<()> {
     let re = Regex::new(r"^(http|https)://.*\{\}.*$").unwrap();
     if !re.is_match(registry_url) {
-        return Err(eyre!(
+        return Err(err!(
             "Registry URL must be a valid URL and contain a {{}} placeholder"
         ));
     }
@@ -1572,7 +1575,7 @@ impl PIPXBackend {
             async || {
                 let output = crate::git::ls_remote(&[], remote, &["HEAD"]).await?;
                 Self::git_head_from_ls_remote(&output)
-                    .ok_or_else(|| eyre!("no HEAD found for {remote}"))
+                    .ok_or_else(|| err!("no HEAD found for {remote}"))
             },
             Settings::get().fetch_remote_versions_timeout(),
         )
@@ -1936,7 +1939,7 @@ impl PIPXBackend {
 
     /// The simple index that installs take from `pypi.registry_url`. Dependency
     /// locking converts the setting the same way, so the two ask one index.
-    fn get_index_url() -> eyre::Result<String> {
+    fn get_index_url() -> jdx_err::Result<String> {
         let url = lock::uv_index_url(&lock::global_registry_url())?;
         debug!(
             "Converted registry URL to index URL: {}",
@@ -1945,7 +1948,7 @@ impl PIPXBackend {
         Ok(url)
     }
 
-    async fn get_registry_url(&self, config: &Arc<Config>) -> eyre::Result<String> {
+    async fn get_registry_url(&self, config: &Arc<Config>) -> jdx_err::Result<String> {
         let raw_options = config
             .get_tool_opts_with_overrides(&self.ba)
             .await?
@@ -2496,7 +2499,7 @@ fn validate_pypi_version(package: &str, version: &str) -> Result<()> {
 }
 
 impl FromStr for PipxRequest {
-    type Err = eyre::Error;
+    type Err = jdx_err::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // pip/uv VCS URLs may carry a fragment such as `#subdirectory=cli`; the
@@ -3059,7 +3062,7 @@ mod tests {
         async fn _list_remote_versions(
             &self,
             _config: &Arc<Config>,
-        ) -> eyre::Result<Vec<VersionInfo>> {
+        ) -> jdx_err::Result<Vec<VersionInfo>> {
             Ok(vec![])
         }
 
@@ -3067,9 +3070,9 @@ mod tests {
             &self,
             _ctx: &InstallContext,
             _tv: ToolVersion,
-        ) -> eyre::Result<ToolVersion> {
+        ) -> jdx_err::Result<ToolVersion> {
             self.attempts.fetch_add(1, Ordering::SeqCst);
-            eyre::bail!("controlled installer failure")
+            jdx_err::bail!("controlled installer failure")
         }
     }
 
@@ -3947,7 +3950,7 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
         let source = git_source("ssh://git@github.com/owner/private");
         let versions = PIPXBackend::git_source_versions(
             &source,
-            async |_| Err(eyre::eyre!("404")),
+            async |_| Err(jdx_err::err!("404")),
             async |remote| {
                 assert_eq!(remote, "ssh://git@github.com/owner/private");
                 Ok(tag_versions())
@@ -3992,7 +3995,7 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
         let source = git_source("https://github.com/owner/private");
         let err = PIPXBackend::git_source_versions(
             &source,
-            async |_| Err(eyre::eyre!("404")),
+            async |_| Err(jdx_err::err!("404")),
             async |_| panic!("git must not be called"),
         )
         .await

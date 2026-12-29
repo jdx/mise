@@ -6,8 +6,8 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::env_diff::EnvMap;
 use crate::shell::Shell;
 use crate::toolset::Toolset;
-use eyre::Result;
 use indexmap::IndexMap;
+use jdx_err::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -123,7 +123,7 @@ pub async fn emit(
                 .ok()
                 .or_else(|| previous_state.bin.is_file().then_some(previous_state.bin))
                 .ok_or_else(|| {
-                    eyre::eyre!("auto lifecycle requires pitchfork; run mise use pitchfork")
+                    jdx_err::err!("auto lifecycle requires pitchfork; run mise use pitchfork")
                 })?;
             let runtime = Runtime {
                 bin,
@@ -157,7 +157,7 @@ pub async fn emit(
                 .prepare(&root, &scoped_set, force, true, &auto_start)
                 .await?;
             let ids = unjoined_ids(&scoped_set, &state);
-            Ok::<_, eyre::Report>((runtime.bin, ids))
+            Ok::<_, jdx_err::Report>((runtime.bin, ids))
         }
         .await;
         match result {
@@ -180,7 +180,7 @@ pub async fn emit(
     Ok(output)
 }
 
-fn hint_failed(err: &eyre::Report) {
+fn hint_failed(err: &jdx_err::Report) {
     hint!(
         "daemons-auto",
         "daemon auto lifecycle: {err:#}; inspect with",

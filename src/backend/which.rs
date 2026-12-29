@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::config::Config;
 use crate::{env, file};
-use eyre::Result;
+use jdx_err::Result;
 
 /// Whether `path` is the running mise binary, including symlinks and hard links.
 #[cfg(unix)]

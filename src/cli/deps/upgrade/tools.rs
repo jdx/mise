@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 
 use super::ci::actions::tool_paths;
 use super::publishing_token_vars;
@@ -97,7 +97,7 @@ pub(super) fn run(cmd: &mut Command, what: &str) -> Result<Output> {
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
         // Some tools report a failure on stdout.
         let said = [text(&output.stderr), text(&output.stdout)].join("\n");
-        eyre::bail!(Failed {
+        jdx_err::bail!(Failed {
             what: what.to_string(),
             status: output.status,
             said: said.trim().to_string(),

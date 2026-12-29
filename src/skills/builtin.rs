@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 
 use super::Skill;
 use crate::config::Settings;
@@ -128,7 +128,7 @@ fn files() -> Result<Vec<(String, String)>> {
 /// The next path or contents of the archive: its length as four little-endian
 /// bytes, then the text.
 fn field(rest: &mut &[u8]) -> Result<String> {
-    let cut_short = || eyre!("the built-in skill is cut short");
+    let cut_short = || err!("the built-in skill is cut short");
     let (len, after) = rest.split_first_chunk::<4>().ok_or_else(cut_short)?;
     let (bytes, after) = after
         .split_at_checked(u32::from_le_bytes(*len) as usize)

@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::backend::packslip::project_name;
 use crate::packslip_pins;

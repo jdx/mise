@@ -58,7 +58,7 @@ pub(super) struct RemoteTaskZip {
 fn url_of(file: &str) -> Result<&str> {
     let url = file.strip_prefix(ZIP_INCLUDE_PREFIX).unwrap_or(file).trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        eyre::bail!("a zip:: include must be an http(s) URL to a .zip archive: {file}");
+        jdx_err::bail!("a zip:: include must be an http(s) URL to a .zip archive: {file}");
     }
     Ok(url)
 }
@@ -127,7 +127,7 @@ impl TaskFileProvider for RemoteTaskZip {
         if let Err(err) = moved
             && !destination.is_dir()
         {
-            eyre::bail!(
+            jdx_err::bail!(
                 "failed to move zip include into place at {}: {err}",
                 display_path(&destination)
             );

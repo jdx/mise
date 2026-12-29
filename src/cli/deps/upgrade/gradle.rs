@@ -12,8 +12,8 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 use jiff::Timestamp;
 
 use self::script::{Declared, Filter, Found, Name, Script, Secret, Variable};

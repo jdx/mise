@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 /// [experimental] Run a trusted local flake app
 ///
@@ -59,7 +59,7 @@ impl Run {
 
     #[cfg(not(nix_store))]
     pub(super) async fn run(self) -> Result<()> {
-        eyre::bail!(
+        jdx_err::bail!(
             "running Nix flake apps requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
         )
     }

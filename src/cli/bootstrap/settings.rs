@@ -1,6 +1,6 @@
 //! `mise bootstrap settings`: `[bootstrap.settings]`.
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde_json::json;
 
 use crate::config::{Config, Settings};

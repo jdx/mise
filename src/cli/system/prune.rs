@@ -1,4 +1,4 @@
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::config::Config;
 use crate::config::Settings;
@@ -183,7 +183,7 @@ impl SystemPrune {
         let manager = system::packages::all_managers()
             .into_iter()
             .find(|manager| manager.name() == name)
-            .ok_or_else(|| eyre::eyre!("unknown bootstrap package manager '{name}'"))?;
+            .ok_or_else(|| jdx_err::err!("unknown bootstrap package manager '{name}'"))?;
         if let Some(reason) = manager.unavailable_reason_async().await {
             bail!("{} is not available: {reason}", self.manager);
         }
@@ -283,7 +283,7 @@ impl SystemPrune {
         let discovered = system::packages::all_managers()
             .into_iter()
             .find(|manager| manager.name() == self.manager)
-            .ok_or_else(|| eyre::eyre!("unknown bootstrap package manager '{}'", self.manager))?;
+            .ok_or_else(|| jdx_err::err!("unknown bootstrap package manager '{}'", self.manager))?;
         if !discovered.is_plugin() {
             bail!(
                 "package manager '{}' does not support pruning",
@@ -507,8 +507,8 @@ async fn brew_plan(config: &BootstrapHostConfig) -> Result<brew::PrunePlan> {
 #[cfg(unix)]
 async fn with_declaring_config_files(
     config: &BootstrapHostConfig,
-    err: eyre::Report,
-) -> eyre::Report {
+    err: jdx_err::Report,
+) -> jdx_err::Report {
     let Some(name) = brew::failed_formula_name(&err).map(str::to_string) else {
         return err;
     };

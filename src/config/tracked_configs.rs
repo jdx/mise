@@ -7,9 +7,9 @@ use crate::file::display_path;
 use crate::task::{Task, TaskToolValueExt};
 use crate::toolset::ToolSource;
 use crate::{backend, file};
-use eyre::Result;
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::Result;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -999,14 +999,14 @@ pub async fn with_quiet_tracked_config_errors<T>(
 }
 
 /// Reports a tracked config that could not be loaded.
-pub(crate) fn report_tracked_config_error(path: &Path, err: &eyre::Report) {
+pub(crate) fn report_tracked_config_error(path: &Path, err: &jdx_err::Report) {
     report_tracked_cause(
         "config failed to load",
         &tracked_config_error_message(path, err),
     );
 }
 
-fn tracked_config_error_message(path: &Path, err: &eyre::Report) -> String {
+fn tracked_config_error_message(path: &Path, err: &jdx_err::Report) -> String {
     format!(
         "error loading tracked config file {}: {err:#}",
         display_path(path)

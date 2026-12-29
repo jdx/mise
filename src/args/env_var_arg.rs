@@ -7,9 +7,9 @@ pub struct EnvVarArg {
 }
 
 impl FromStr for EnvVarArg {
-    type Err = eyre::Error;
+    type Err = jdx_err::Error;
 
-    fn from_str(input: &str) -> eyre::Result<Self> {
+    fn from_str(input: &str) -> jdx_err::Result<Self> {
         let ev = match input.split_once('=') {
             Some((k, v)) => Self {
                 key: k.to_string(),

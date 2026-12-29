@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::{env, fs};
 
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 
 fn main() -> Result<()> {
     build_notification_helper()
@@ -43,7 +43,7 @@ fn build_notification_helper() -> Result<()> {
         .arg(&output)
         .status()?;
     if !status.success() {
-        return Err(eyre!("failed to build the macOS notification helper"));
+        return Err(err!("failed to build the macOS notification helper"));
     }
     // The compiler may place a debug-symbol bundle beside the executable.
     // It is not needed at runtime and must not become part of the app's seal,
@@ -77,7 +77,7 @@ fn build_notification_helper() -> Result<()> {
     }
     let signed = codesign.arg(&app).output()?;
     if !signed.status.success() {
-        return Err(eyre!(
+        return Err(err!(
             "failed to sign the macOS notification helper: {}",
             String::from_utf8_lossy(&signed.stderr).trim()
         ));

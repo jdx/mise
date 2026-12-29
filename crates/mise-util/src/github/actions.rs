@@ -2,8 +2,8 @@
 
 use super::{get_headers, next_page};
 use crate::cache::CacheManagerBuilder;
-use eyre::Result;
 use heck::ToKebabCase;
+use jdx_err::Result;
 use serde::{Deserialize, Serialize};
 
 /// The most runs GitHub returns in one page.

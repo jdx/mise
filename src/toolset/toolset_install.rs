@@ -2,10 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use eyre::Result;
-use eyre::WrapErr;
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use jdx_err::Result;
+use jdx_err::WrapErr;
 use tokio::sync::OnceCell;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
@@ -771,7 +771,7 @@ impl Toolset {
         config: &Arc<Config>,
         versions: &[ToolRequest],
         opts: &InstallOptions,
-    ) -> Vec<(ToolRequest, eyre::Error)> {
+    ) -> Vec<(ToolRequest, jdx_err::Error)> {
         let mut plugin_errors = Vec::new();
         let mut checked_backends: Vec<Arc<BackendArg>> = vec![];
 
@@ -804,7 +804,7 @@ impl Toolset {
                         if same_backend(tr2.ba()) {
                             plugin_errors.push((
                                 tr2.clone(),
-                                eyre::eyre!("Plugin '{}' installation failed: {}", ba.short, e),
+                                jdx_err::err!("Plugin '{}' installation failed: {}", ba.short, e),
                             ));
                         }
                     }
@@ -826,7 +826,7 @@ impl Toolset {
         install_progress: Option<&dyn InstallProgress>,
     ) -> (
         Vec<ToolVersion>,
-        Vec<(ToolRequest, eyre::Error)>,
+        Vec<(ToolRequest, jdx_err::Error)>,
         Vec<ToolRequest>,
     ) {
         if versions.is_empty() {
@@ -847,7 +847,7 @@ impl Toolset {
                 // If we can't build the graph, return error for all versions
                 let failed: Vec<_> = versions
                     .into_iter()
-                    .map(|tr| (tr, eyre::eyre!("Failed to build dependency graph: {}", e)))
+                    .map(|tr| (tr, jdx_err::err!("Failed to build dependency graph: {}", e)))
                     .collect();
                 return (vec![], failed, vec![]);
             }
@@ -916,7 +916,7 @@ impl Toolset {
                             mpr.footer_inc(1);
                             if let Some(tr) = in_flight.remove(&e.id()) {
                                 attempted_failures.push(tr.clone());
-                                failed.push((tr.clone(), eyre::eyre!("Installation task panicked: {e:#}")));
+                                failed.push((tr.clone(), jdx_err::err!("Installation task panicked: {e:#}")));
                                 tool_deps.lock().await.complete_failure(&tr);
                             } else {
                                 warn!("Task panicked but tool request not found: {e:#}");
@@ -935,7 +935,7 @@ impl Toolset {
                                 Err(e) => {
                                     // Mark as failed and notify tool_deps so dependents are blocked
                                     MultiProgressReport::get().footer_inc(1);
-                                    failed.push((tr.clone(), eyre::eyre!("Failed to acquire semaphore: {}", e)));
+                                    failed.push((tr.clone(), jdx_err::err!("Failed to acquire semaphore: {}", e)));
                                     tool_deps.lock().await.complete_failure(&tr);
                                     continue;
                                 }
@@ -989,7 +989,10 @@ impl Toolset {
                     mpr.footer_inc(1);
                     if let Some(tr) = in_flight.remove(&e.id()) {
                         attempted_failures.push(tr.clone());
-                        failed.push((tr.clone(), eyre::eyre!("Installation task panicked: {e:#}")));
+                        failed.push((
+                            tr.clone(),
+                            jdx_err::err!("Installation task panicked: {e:#}"),
+                        ));
                         tool_deps.lock().await.complete_failure(&tr);
                     } else {
                         warn!("Task panicked but tool request not found: {e:#}");
@@ -1002,7 +1005,10 @@ impl Toolset {
         failed.extend(preparations.finish().await);
         let blocked = tool_deps.lock().await.blocked_tools();
         for tr in blocked {
-            failed.push((tr.clone(), eyre::eyre!("Skipped due to failed dependency")));
+            failed.push((
+                tr.clone(),
+                jdx_err::err!("Skipped due to failed dependency"),
+            ));
             MultiProgressReport::get().footer_inc(1);
         }
 
@@ -1274,7 +1280,7 @@ impl Toolset {
             .into_iter()
             .filter(provides_bin)
             .filter(may_install)
-            .map(|tv| eyre::Ok((tv.backend()?, tv)))
+            .map(|tv| jdx_err::Ok((tv.backend()?, tv)))
             .collect::<Result<Vec<_>>>()?;
         Self::sort_by_overrides(&mut registry_providers)?;
         plugins.extend(registry_providers.into_iter().map(|(backend, _)| backend));
@@ -1423,7 +1429,7 @@ impl Toolset {
                 if url.starts_with("packslip:")
                     && !matches!(plugin_type, PluginType::Vfox | PluginType::VfoxBackend)
                 {
-                    eyre::bail!(
+                    jdx_err::bail!(
                         "plugin {plugin_key}: packslip plugin sources require the vfox or vfox-backend plugin type"
                     );
                 }

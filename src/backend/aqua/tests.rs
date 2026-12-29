@@ -384,12 +384,12 @@ fn detects_legacy_root_binary_layout() {
 
 #[test]
 fn legacy_fallback_only_accepts_registry_unavailability() {
-    let unavailable = eyre!(AquaRegistryError::RegistryNotAvailable(
+    let unavailable = err!(AquaRegistryError::RegistryNotAvailable(
         "network unavailable".into()
     ));
     assert!(AquaBackend::is_registry_unavailable(&unavailable));
 
-    let template = eyre!(AquaRegistryError::TemplateError(eyre!(
+    let template = err!(AquaRegistryError::TemplateError(err!(
         "missing required variable"
     )));
     assert!(!AquaBackend::is_registry_unavailable(&template));
@@ -2853,9 +2853,9 @@ fn every_tag_of_a_version_takes_its_newest_date() {
 fn a_missing_build_under_one_tag_does_not_hide_another_failure() {
     use crate::errors::Error;
     let no_build = || no_build_for_target(NoReleaseAsset::default().into());
-    let no_release = || eyre!("HTTP status client error (404 Not Found) for url (x)");
+    let no_release = || err!("HTTP status client error (404 Not Found) for url (x)");
     let refused = || {
-        eyre::Report::new(AssetUrlNamesAnotherFile {
+        jdx_err::Report::new(AssetUrlNamesAnotherFile {
             name: "tool".into(),
             url: "https://example.test/other".into(),
         })

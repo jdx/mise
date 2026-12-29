@@ -412,6 +412,14 @@ pub struct ToolGemOptions {
 }
 
 #[derive(JsonSchema)]
+pub struct ToolNixOptions {
+    /// build the tool on this machine if the Nix binary cache doesn't have it (default false)
+    #[serde(default)]
+    #[schemars(schema_with = "refs::tool_bool_text")]
+    pub build: Option<bool>,
+}
+
+#[derive(JsonSchema)]
 pub struct ToolGoOptions {
     /// build tags passed to go install -tags
     pub tags: Option<OneOrManyStrings>,

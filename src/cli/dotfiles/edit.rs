@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::add::DotfilesAdd;
 use crate::config::Config;

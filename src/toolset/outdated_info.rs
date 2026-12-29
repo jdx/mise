@@ -162,7 +162,7 @@ impl OutdatedInfo {
         tv: ToolVersion,
         bump: bool,
         opts: &ResolveOptions,
-    ) -> eyre::Result<Option<Self>> {
+    ) -> jdx_err::Result<Option<Self>> {
         let t = tv.backend()?;
         // prefix is something like "temurin-" or "corretto-"
         //
@@ -206,7 +206,7 @@ impl OutdatedInfo {
         // The caller warns, and counts the tool as unchecked rather than up to
         // date.
         let Some(latest) = latest_result? else {
-            eyre::bail!("no latest version found");
+            jdx_err::bail!("no latest version found");
         };
         let mut oi = Self::new(config, tv, latest)?;
         if opts.inactive && oi.source == ToolSource::Unknown {
@@ -644,7 +644,7 @@ pub async fn lock_for_all_bumps(
     for bump in bumps {
         let cf = config_file::parse(&bump.config_path).await?;
         if !is_declared_as_loaded(&cf, bump.new_request.ba(), bump.declared.as_ref()).await? {
-            eyre::bail!(
+            jdx_err::bail!(
                 "{} was changed in {} meanwhile, so its new version was not written; run the command again",
                 bump.tool_name,
                 display_path(&bump.config_path)

@@ -14,7 +14,7 @@ use crate::config::Settings;
 use crate::otel::{LogClaim, TaskOutputForwarder, logs_enabled, traces_enabled};
 use crate::task::Task;
 use crate::task::task_executor::TaskRunOutcome;
-use eyre::Result;
+use jdx_err::Result;
 use opentelemetry::propagation::TextMapPropagator;
 use opentelemetry::trace::{
     Span as _, SpanContext, Status, TraceContextExt, Tracer, TracerProvider as _,
@@ -690,7 +690,7 @@ mod tests {
             &task,
             &task.args,
             SystemTime::now(),
-            &Err(eyre::eyre!("boom")),
+            &Err(jdx_err::err!("boom")),
             false,
         );
         t.finish();
@@ -788,7 +788,7 @@ mod tests {
             .await
             .unwrap();
         let err = TaskRunTelemetry::phase(Some(&t), "start daemons", async {
-            Err::<(), _>(eyre::eyre!("pitchfork is not installed"))
+            Err::<(), _>(jdx_err::err!("pitchfork is not installed"))
         })
         .await;
         assert!(err.is_err());
@@ -874,7 +874,7 @@ mod tests {
 
     #[test]
     fn failed_task_span_is_marked_error() {
-        let span = end_one_task(Err(eyre::eyre!("boom")), false);
+        let span = end_one_task(Err(jdx_err::err!("boom")), false);
         assert!(
             is_error(&span.status),
             "expected errored span, got {:?}",
@@ -888,7 +888,7 @@ mod tests {
     fn cancelled_task_span_is_not_marked_error() {
         // A sibling failed and SIGTERMed this task — it should not be
         // reported as a failure of its own.
-        let span = end_one_task(Err(eyre::eyre!("boom")), true);
+        let span = end_one_task(Err(jdx_err::err!("boom")), true);
         assert_eq!(span.status, Status::Unset);
         assert_eq!(attr(&span, "mise.task.cancelled"), Some(&Value::Bool(true)));
         // No exit code was reported by the OS, so none is invented.

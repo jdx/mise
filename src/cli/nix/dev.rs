@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 /// [experimental] Run a command inside a trusted local flake development shell
 ///
@@ -153,7 +153,7 @@ impl Dev {
 
     #[cfg(not(nix_store))]
     pub(super) async fn run(self) -> Result<()> {
-        eyre::bail!(
+        jdx_err::bail!(
             "running Nix development commands requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
         )
     }

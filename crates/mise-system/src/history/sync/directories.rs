@@ -1,7 +1,7 @@
 //! Directory permissions are metadata-only writes in the same incoming batch.
 use std::path::PathBuf;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::layout::{Located, Roots};
 use crate::history::{

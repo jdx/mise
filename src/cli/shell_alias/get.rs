@@ -1,4 +1,4 @@
-use color_eyre::eyre::{Result, eyre};
+use jdx_err::{Result, err};
 
 use crate::config::Config;
 
@@ -26,7 +26,7 @@ impl ShellAliasGet {
                 miseprintln!("{command}");
                 Ok(())
             }
-            None => Err(eyre!("Unknown shell alias: {}", &self.alias)),
+            None => Err(err!("Unknown shell alias: {}", &self.alias)),
         }
     }
 }

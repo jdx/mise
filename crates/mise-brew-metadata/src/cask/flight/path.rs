@@ -23,7 +23,7 @@ pub(super) fn parse_flight_guards(
             guards
                 .as_array()
                 .ok_or_else(|| {
-                    eyre!(
+                    err!(
                         "brew-cask:{}: unsupported {kind} guards metadata format",
                         cask.token
                     )
@@ -110,14 +110,14 @@ pub(super) fn parse_optional_flight_bool(
 
 pub fn parse_run_command(cask: &Cask, kind: &str, value: Option<&Value>) -> Result<FlightPath> {
     let object = value.and_then(Value::as_object).ok_or_else(|| {
-        eyre!(
+        err!(
             "brew-cask:{}: unsupported {kind} run command metadata format",
             cask.token
         )
     })?;
     reject_unsupported_flight_fields(cask, kind, "run command", object, &["base", "path"])?;
     let path = object.get("path").and_then(Value::as_str).ok_or_else(|| {
-        eyre!(
+        err!(
             "brew-cask:{}: unsupported {kind} run command path",
             cask.token
         )
@@ -159,7 +159,7 @@ pub fn parse_run_command(cask: &Cask, kind: &str, value: Option<&Value>) -> Resu
 
 pub(super) fn parse_flight_guard(cask: &Cask, kind: &str, value: &Value) -> Result<FlightGuard> {
     let object = value.as_object().ok_or_else(|| {
-        eyre!(
+        err!(
             "brew-cask:{}: unsupported {kind} run guard metadata format",
             cask.token
         )
@@ -214,7 +214,7 @@ pub(super) fn parse_context_flight_path(
     let path = object
         .get("path")
         .and_then(Value::as_str)
-        .ok_or_else(|| eyre!("brew-cask:{}: unsupported {kind} {field} path", cask.token))?;
+        .ok_or_else(|| err!("brew-cask:{}: unsupported {kind} {field} path", cask.token))?;
     let base = match object.get("base").and_then(Value::as_str) {
         Some("staged_path") => FlightPathBase::StagedPath,
         Some("appdir") => FlightPathBase::AppDir,
@@ -240,7 +240,7 @@ pub(super) fn parse_context_flight_path_value(
     value: Option<&Value>,
 ) -> Result<FlightPath> {
     let object = value.and_then(Value::as_object).ok_or_else(|| {
-        eyre!(
+        err!(
             "brew-cask:{}: unsupported {kind} {field} metadata format",
             cask.token
         )
@@ -279,7 +279,7 @@ pub(super) fn parse_flight_path(
     value: Option<&Value>,
 ) -> Result<FlightPath> {
     let object = value.and_then(Value::as_object).ok_or_else(|| {
-        eyre!(
+        err!(
             "brew-cask:{}: unsupported {kind} {field} metadata format",
             cask.token
         )
@@ -296,7 +296,7 @@ pub(super) fn parse_flight_path(
     let path = object
         .get("path")
         .and_then(Value::as_str)
-        .ok_or_else(|| eyre!("brew-cask:{}: unsupported {kind} {field} path", cask.token))?;
+        .ok_or_else(|| err!("brew-cask:{}: unsupported {kind} {field} path", cask.token))?;
     if validate_flight_relative_path(path).is_err() {
         bail!(
             "brew-cask:{}: invalid {kind} {field} path {}",
@@ -320,7 +320,7 @@ pub(super) fn parse_permissions_flight_path(
 ) -> Result<FlightPath> {
     let field = "paths";
     let object = value.and_then(Value::as_object).ok_or_else(|| {
-        eyre!(
+        err!(
             "brew-cask:{}: unsupported {kind} {field} metadata format",
             cask.token
         )
@@ -338,7 +338,7 @@ pub(super) fn parse_permissions_flight_path(
     let path = object
         .get("path")
         .and_then(Value::as_str)
-        .ok_or_else(|| eyre!("brew-cask:{}: unsupported {kind} {field} path", cask.token))?;
+        .ok_or_else(|| err!("brew-cask:{}: unsupported {kind} {field} path", cask.token))?;
     if validate_flight_relative_path(path).is_err() {
         bail!(
             "brew-cask:{}: invalid {kind} {field} path {}",

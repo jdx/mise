@@ -3,10 +3,10 @@
 //! what an earlier evaluation read from it.
 use super::super::roots;
 use super::{LocalFlake, ResolvedInstallable, dirs};
-use eyre::{Result, ensure};
 use jdix_nix_build::activation::{ActivationCache, Lookup};
 use jdix_nix_build::{Installable, TracedResolution};
 use jdix_store::source::SourceReads;
+use jdx_err::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::Path;

@@ -1,4 +1,4 @@
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 
 use crate::cli::settings::set::set;
 
@@ -42,7 +42,7 @@ impl SettingsAdd {
             Some(value) => set(&self.setting, &value, true, self.local, self.override_file),
             None => {
                 let (key, value) = self.setting.split_once('=').ok_or_else(|| {
-                    eyre!(
+                    err!(
                         "Usage: mise settings add <KEY>=<VALUE> or mise settings add <KEY> <VALUE>"
                     )
                 })?;

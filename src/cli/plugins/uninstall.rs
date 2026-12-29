@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::sync::Arc;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::args::BackendArg;
 use crate::backend::backend_type::BackendType;

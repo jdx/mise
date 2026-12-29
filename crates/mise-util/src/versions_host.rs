@@ -5,7 +5,7 @@ use crate::http;
 use crate::http::HTTP_FETCH;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use eyre::bail;
+use jdx_err::bail;
 use mise_settings::Settings;
 use mise_sigstore::Attestation;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
@@ -275,7 +275,7 @@ pub fn log_versions_host_warn(ctx: VersionsHostLogContext<'_>, outcome: &str, ex
 /// answer that does not check out is an error: the caller must not take it
 /// as "not found". A release without assets is returned as it is; GitHub
 /// returns those too (kubernetes and terraform publish binaries elsewhere).
-pub async fn github_release(repo: &str, tag: &str) -> eyre::Result<Option<GithubRelease>> {
+pub async fn github_release(repo: &str, tag: &str) -> jdx_err::Result<Option<GithubRelease>> {
     if !enabled_for_github_repo(repo) || github_release_is_url_replaced(repo, tag) {
         return Ok(None);
     }
@@ -320,7 +320,7 @@ pub async fn github_release(repo: &str, tag: &str) -> eyre::Result<Option<Github
 /// Fetch one page (100 releases) of a public repository's release list from
 /// the versions host, shaped like GitHub's so the caller's filtering stays
 /// authoritative. `Ok(None)` and errors as in [`github_release`].
-pub async fn github_releases(repo: &str, page: u32) -> eyre::Result<Option<GithubReleasesPage>> {
+pub async fn github_releases(repo: &str, page: u32) -> jdx_err::Result<Option<GithubReleasesPage>> {
     if !enabled_for_github_repo(repo) {
         return Ok(None);
     }
@@ -352,7 +352,7 @@ pub async fn github_releases(repo: &str, page: u32) -> eyre::Result<Option<Githu
 pub async fn github_versions_list(
     repo: &str,
     list: GithubList<'_>,
-) -> eyre::Result<Option<GithubVersionsList>> {
+) -> jdx_err::Result<Option<GithubVersionsList>> {
     if !enabled_for_github_repo(repo) {
         return Ok(None);
     }
@@ -425,7 +425,7 @@ pub async fn github_tags(
     repo: &str,
     page: u32,
     dates: bool,
-) -> eyre::Result<Option<GithubTagsPage>> {
+) -> jdx_err::Result<Option<GithubTagsPage>> {
     if !enabled_for_github_repo(repo) {
         return Ok(None);
     }
@@ -461,7 +461,7 @@ pub async fn github_contents(
     repo: &str,
     commit: &str,
     path: &str,
-) -> eyre::Result<Option<Vec<GithubContentsEntry>>> {
+) -> jdx_err::Result<Option<Vec<GithubContentsEntry>>> {
     if !enabled_for_github_repo(repo) {
         return Ok(None);
     }
@@ -530,7 +530,7 @@ pub async fn github_skill(
     repo: &str,
     commit: &str,
     path: &str,
-) -> eyre::Result<Option<Vec<GithubSkillFile>>> {
+) -> jdx_err::Result<Option<Vec<GithubSkillFile>>> {
     if !enabled_for_github_repo(repo) {
         return Ok(None);
     }
@@ -550,13 +550,13 @@ pub async fn github_skill(
         .map(|file| {
             let content = BASE64_STANDARD
                 .decode(&file.content)
-                .map_err(|err| eyre::eyre!("invalid response from {url}: {err}"))?;
+                .map_err(|err| jdx_err::err!("invalid response from {url}: {err}"))?;
             Ok(GithubSkillFile {
                 path: file.path,
                 content,
             })
         })
-        .collect::<eyre::Result<Vec<_>>>()?;
+        .collect::<jdx_err::Result<Vec<_>>>()?;
     log_versions_host_trace(ctx, "success", &format!("files={}", files.len()));
     Ok(Some(files))
 }
@@ -601,7 +601,7 @@ struct PackslipListResponse {
 pub async fn github_packslip_list(
     repo: &str,
     sub: Option<&str>,
-) -> eyre::Result<Option<PackslipList>> {
+) -> jdx_err::Result<Option<PackslipList>> {
     if !enabled_for_github_repo(repo) {
         return Ok(None);
     }
@@ -672,7 +672,7 @@ fn pin_listed_releases(
 pub async fn github_attestations(
     repo: &str,
     digest: &str,
-) -> eyre::Result<Option<Vec<Attestation>>> {
+) -> jdx_err::Result<Option<Vec<Attestation>>> {
     if !enabled_for_github_repo(repo) {
         return Ok(None);
     }
@@ -711,7 +711,7 @@ const GITHUB_METADATA_RETRIES: i64 = 1;
 async fn fetch_json_unless_not_found<T>(
     url: &str,
     ctx: VersionsHostLogContext<'_>,
-) -> eyre::Result<Option<T>>
+) -> jdx_err::Result<Option<T>>
 where
     T: serde::de::DeserializeOwned,
 {
@@ -723,7 +723,7 @@ async fn fetch_json_within<T>(
     url: &str,
     ctx: VersionsHostLogContext<'_>,
     max_bytes: usize,
-) -> eyre::Result<Option<T>>
+) -> jdx_err::Result<Option<T>>
 where
     T: serde::de::DeserializeOwned,
 {
@@ -802,7 +802,7 @@ where
     };
     http::parse_json(&body)
         .map(Some)
-        .map_err(|err| eyre::eyre!("invalid response from {url}: {err:#}"))
+        .map_err(|err| jdx_err::err!("invalid response from {url}: {err:#}"))
 }
 
 /// The HTTP status of a request that failed without a response mise could
@@ -810,7 +810,7 @@ where
 /// a timeout's message holds the URL, and a URL holding `404` (a tag such as
 /// `v1.404.0`) would pass the timeout off as a 404, which isn't retried on
 /// GitHub.
-fn transport_error_status(err: &eyre::Report) -> Option<u16> {
+fn transport_error_status(err: &jdx_err::Report) -> Option<u16> {
     err.chain()
         .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
         .find_map(reqwest::Error::status)
@@ -850,7 +850,7 @@ impl VersionsHostUnavailable {
 /// Whether `err` is, or was caused by, a temporary [`VersionsHostUnavailable`],
 /// or is a [`GithubRetryFailed`]: mise-versions failed that way and so did
 /// api.github.com after it.
-pub fn is_temporarily_unavailable(err: &eyre::Report) -> bool {
+pub fn is_temporarily_unavailable(err: &jdx_err::Report) -> bool {
     err.chain().any(|cause| {
         cause.is::<GithubRetryFailed>()
             || cause
@@ -868,7 +868,7 @@ pub fn is_temporarily_unavailable(err: &eyre::Report) -> bool {
 /// rate limit of 60 requests an hour without a token. An answer that doesn't
 /// check out (a wrong tag, an asset URL off github.com) is an error too, and
 /// not one GitHub is asked to paper over.
-pub fn retries_on_github(err: &eyre::Report) -> bool {
+pub fn retries_on_github(err: &jdx_err::Report) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<VersionsHostUnavailable>()
@@ -882,7 +882,7 @@ pub fn retries_on_github(err: &eyre::Report) -> bool {
 
 /// Whether `err` is mise-versions' own 403, which says it does not serve the
 /// request, rather than a firewall's block page (see [`retries_on_github`]).
-pub fn is_mirror_refusal(err: &eyre::Report) -> bool {
+pub fn is_mirror_refusal(err: &jdx_err::Report) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<VersionsHostUnavailable>()
@@ -911,7 +911,7 @@ pub struct GithubRetryFailed {
 }
 
 impl GithubRetryFailed {
-    pub fn new(what: &str, mirror: &eyre::Report, github: eyre::Report) -> Self {
+    pub fn new(what: &str, mirror: &jdx_err::Report, github: jdx_err::Report) -> Self {
         Self {
             what: what.to_string(),
             mirror: format!("{mirror:#}"),
@@ -937,7 +937,7 @@ impl GithubRetryFailed {
 /// status, so the outer error cannot show it. Unlike
 /// [`crate::http::error_code`] this never reads "404" out of a URL or a
 /// version in a timeout message.
-pub fn is_not_found(err: &eyre::Report) -> bool {
+pub fn is_not_found(err: &jdx_err::Report) -> bool {
     fn names_404(cause: &(dyn std::error::Error + 'static)) -> bool {
         cause
             .downcast_ref::<reqwest::Error>()
@@ -1385,7 +1385,7 @@ mod tests {
     #[test]
     fn mirror_refusal_is_a_plain_403() {
         let err = |html_body| {
-            eyre::Report::new(VersionsHostUnavailable {
+            jdx_err::Report::new(VersionsHostUnavailable {
                 status: Some(403),
                 message: String::new(),
                 html_body,
@@ -1775,7 +1775,7 @@ mod tests {
 
     #[test]
     fn test_temporarily_unavailable() {
-        let unavailable = |status| -> eyre::Report {
+        let unavailable = |status| -> jdx_err::Report {
             VersionsHostUnavailable {
                 status,
                 message: "x".to_string(),
@@ -1790,14 +1790,14 @@ mod tests {
         }
         // Disabled or restricted: not something an old copy should paper over.
         assert!(!is_temporarily_unavailable(&unavailable(Some(403))));
-        assert!(!is_temporarily_unavailable(&eyre::eyre!(
+        assert!(!is_temporarily_unavailable(&jdx_err::err!(
             "invalid response"
         )));
     }
 
     #[test]
     fn test_cdn_block_403_retries_on_github() {
-        let forbidden = |body: &str| -> eyre::Report {
+        let forbidden = |body: &str| -> jdx_err::Report {
             VersionsHostUnavailable {
                 status: Some(403),
                 message: versions_host_error_message(403, body),
@@ -2140,11 +2140,11 @@ mod tests {
     #[test]
     fn test_transport_error_status_ignores_404_in_the_message() {
         // A timeout's message carries the URL, which may hold "404".
-        let err = eyre::eyre!(
+        let err = jdx_err::err!(
             "error sending request for url (https://mise-versions.jdx.dev/api/github/repos/o/r/releases/v1.404.0): operation timed out"
         );
         assert_eq!(transport_error_status(&err), None);
-        let unavailable: eyre::Report = VersionsHostUnavailable {
+        let unavailable: jdx_err::Report = VersionsHostUnavailable {
             status: transport_error_status(&err),
             message: format!("{err:#}"),
             html_body: false,

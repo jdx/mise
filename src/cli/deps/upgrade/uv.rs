@@ -9,8 +9,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use regex::Regex;
 use serde::Deserialize;
 use toml_edit::{Array, Document, DocumentMut, InlineTable, Item, Table, TableLike, Value};
@@ -766,7 +766,7 @@ fn names_a_list(source: &Item) -> bool {
 /// Where a package that the copy cannot have is, for uv to find there.
 fn stand_in(stubs: &Path, name: &str) -> Result<url::Url> {
     let dir = stubs.join(name);
-    url::Url::from_directory_path(&dir).map_err(|()| eyre!("no URL for {}", dir.display()))
+    url::Url::from_directory_path(&dir).map_err(|()| err!("no URL for {}", dir.display()))
 }
 
 /// Whether `source` is another member of the project's workspace, whose own
@@ -1480,7 +1480,7 @@ sibling = { path = "../sibling" }
             let lock = Lock::parse("version = 1\n").unwrap();
             let copy = project.relaxed(&BTreeSet::new(), &lock, &std::env::temp_dir())?;
             let copy: toml::Table = copy.parse().unwrap();
-            Ok::<_, eyre::Report>(copy["tool"]["uv"]["index"].as_array().unwrap().clone())
+            Ok::<_, jdx_err::Report>(copy["tool"]["uv"]["index"].as_array().unwrap().clone())
         };
         let own = "{ name = 'main', url = 'https://main.example/simple' }";
         for written in [

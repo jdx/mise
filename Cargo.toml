@@ -132,9 +132,7 @@ usage_rs = { package = "usage-rs", version = "7.0", features = [
   "validation",
 ] }
 usage-cli = "7.0"
-color-eyre = { version = "0.6", default-features = false, features = [
-  "track-caller",
-] }
+jdx-err = { version = "0.1", features = ["cli"] }
 color-print = "0.3"
 comfy-table = "8"
 confique = { version = "0.5", default-features = false }
@@ -151,7 +149,6 @@ duct = "1"
 dunce = "1"
 expr-lang = "2"
 stacker = "0.1"
-eyre = "0.6"
 flate2 = "1"
 futures-util = "0.3"
 mise-cache-core = { path = "crates/mise-cache-core", version = "0.1", default-features = false }
@@ -203,7 +200,7 @@ jiff = "1"
 jiff_0_2 = { package = "jiff", version = "0.2" }
 log = "0.4"
 minisign-verify = "0.3"
-miette = { version = "7", features = ["fancy"] }
+miette = { version = "7", default-features = false }
 nodejs-semver = "8"
 notify = { version = "9", default-features = false, features = [
   "macos_fsevent",
@@ -372,7 +369,7 @@ aqua-registry = { path = "crates/aqua-registry" }
 mise-archive-list = { path = "crates/mise-archive-list", version = "0.1" }
 built = { version = "0.9", features = ["jiff"] }
 cfg_aliases = "0.2"
-eyre = "0.6"
+jdx-err = "0.1"
 flate2 = "1"
 phf_codegen = "0.14"
 regex = "1"

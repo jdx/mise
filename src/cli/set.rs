@@ -12,7 +12,7 @@ use crate::env::{self};
 use crate::file::display_path;
 use crate::ui::table;
 use demand::Input;
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use tabled::Tabled;
 
 /// Set, show, or list environment variables in mise.toml
@@ -136,7 +136,7 @@ impl Set {
         if let Some(EnvDirective::Age { .. }) = directive {
             agecrypt::decrypt_age_directive(directive.unwrap())
                 .await
-                .map_err(|e| eyre!("[experimental] Failed to decrypt {}: {}", key, e))
+                .map_err(|e| err!("[experimental] Failed to decrypt {}: {}", key, e))
         }
         // Not encrypted, return as-is
         else {

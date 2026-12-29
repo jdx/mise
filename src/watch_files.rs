@@ -2,9 +2,9 @@ use crate::cmd::cmd;
 use crate::config::{Config, Settings, SettingsExt};
 use crate::dirs;
 use crate::toolset::Toolset;
-use eyre::Result;
 use globset::{GlobBuilder, GlobSetBuilder};
 use itertools::Itertools;
+use jdx_err::Result;
 use std::iter::once;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -218,7 +218,7 @@ async fn execute(
     };
     Settings::get().maybe_no_profile(&mut shell);
     let (program, shell_args) = shell.split_first().ok_or_else(|| {
-        eyre::eyre!(
+        jdx_err::err!(
             "inline shell is empty; check watch_files.shell or unix_default_inline_shell_args / windows_default_inline_shell_args"
         )
     })?;
@@ -267,7 +267,7 @@ async fn execute(
             c.stdout(std::io::stderr().as_handle().try_clone_to_owned()?);
             let status = c.status()?;
             if !status.success() {
-                eyre::bail!("watch_files command failed: {status}");
+                jdx_err::bail!("watch_files command failed: {status}");
             }
             return Ok(());
         }

@@ -1,0 +1,27 @@
+description = "Android SDK Platform-Tools, including adb and fastboot"
+os = ["linux", "macos", "windows"]
+test = { cmd = "adb --version", expected = "{{version}}" }
+url = "https://developer.android.com/tools/releases/platform-tools"
+version_order = "source"
+
+bins = ["adb", "fastboot"]
+[[backends]]
+full = "http:android-platform-tools"
+platforms = ["linux-x64", "macos", "windows-x64"]
+
+[backends.options]
+# Keep the executables alongside their runtime libraries, including the Windows DLLs.
+bin_path = "platform-tools"
+checksum_expr = '''
+let archive = filter(split(body, "<complete>"), { # contains ("<url>" + filename + "</url>") })[0];
+"sha1:" + split(split(archive, "<checksum type=\"sha1\">")[1], "</checksum>")[0]
+'''
+checksum_url = "https://dl.google.com/android/repository/repository2-3.xml"
+url = 'https://dl.google.com/android/repository/platform-tools_r{{ version }}-{{ os(macos="darwin", windows="win") }}.zip'
+# Google also publishes dev builds with plain numeric versions. Only list channel-0 (stable).
+version_expr = '''
+split(body, "</remotePackage>")
+  | filter({ # contains "<channelRef ref=\"channel-0\"/>" && # contains "<url>platform-tools_r" })
+  | map({ split(split(#, "<url>platform-tools_r")[1], "-")[0] })
+'''
+version_list_url = "https://dl.google.com/android/repository/repository2-3.xml"

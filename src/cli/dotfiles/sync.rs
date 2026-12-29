@@ -1,4 +1,4 @@
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::system::history::sync::run::{self, SyncRequest};
 
@@ -59,7 +59,7 @@ impl DotfilesSync {
     }
 }
 
-fn is_network_failure(error: &eyre::Report) -> bool {
+fn is_network_failure(error: &jdx_err::Report) -> bool {
     error
         .downcast_ref::<crate::system::history::sync::network::NetworkError>()
         .is_some()
@@ -71,11 +71,11 @@ mod tests {
 
     #[test]
     fn best_effort_does_not_hide_policy_or_configuration_errors() {
-        assert!(!is_network_failure(&eyre::eyre!(
+        assert!(!is_network_failure(&jdx_err::err!(
             "invalid encryption policy"
         )));
-        assert!(!is_network_failure(&eyre::eyre!("history is disabled")));
-        let transport = eyre::Report::new(crate::system::history::sync::network::NetworkError(
+        assert!(!is_network_failure(&jdx_err::err!("history is disabled")));
+        let transport = jdx_err::Report::new(crate::system::history::sync::network::NetworkError(
             "origin unavailable".into(),
         ));
         assert!(is_network_failure(&transport.wrap_err("synchronizing")));

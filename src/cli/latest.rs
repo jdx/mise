@@ -1,4 +1,4 @@
-use color_eyre::eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use jiff::Timestamp;
 
 use crate::args::ToolArg;
