@@ -151,6 +151,17 @@ platform that mise runs on, or one that you named with `--platform` or
 [`lockfile_platforms`](/configuration/settings.html#lockfile_platforms), and the old
 version was locked there.
 
+### Man pages {#man-pages}
+
+Many packages keep their man pages in a separate download. mise installs them with a tool from
+the pinned `nixpkgs` if nixpkgs lists them for installation, so that `man tmux` works. `man` finds
+them from the tool's `bin` folder on `PATH`, so it does not find them if you only use shims. Tools
+from the signed catalog do not have these separate man pages yet. In [offline mode](/configuration/settings.html#offline),
+a tool without an entry in `mise.lock` gets them only if they are already in the store.
+
+To add them to a tool that an earlier mise installed, run `mise install --force nix:<tool>`. An
+entry in `mise.lock` does not gain man pages, so first remove the tool's entry and run `mise lock`.
+
 ### Prefer nix for registry tools {#prefer-nix}
 
 <span id="prefer-nix-for-registry-tools"></span>

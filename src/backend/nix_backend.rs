@@ -301,7 +301,23 @@ impl Backend for NixBackend {
             true => error.wrap_err(crate::errors::Unreachable),
             false => error,
         });
-        Ok(output?.lock())
+        let output = output?;
+        #[cfg(nix_store)]
+        let output = match own.filter(|_| pinned.is_some()) {
+            Some(info) => output.keep_man(info),
+            None => {
+                // The store tells what is there in offline mode, for the platform it is for.
+                let root = (output.ensure_native().ok())
+                    .and_then(|()| roots::installation_root(&output, true).ok());
+                (output.choose_man(root.as_deref()).await).map_err(|error| {
+                    match hosted::is_unreachable(&error) {
+                        true => error.wrap_err(crate::errors::Unreachable),
+                        false => error,
+                    }
+                })?
+            }
+        };
+        Ok(output.lock())
     }
 
     fn locked_entry_error(
@@ -330,18 +346,30 @@ impl Backend for NixBackend {
             !tv.install_path_is_explicit,
             "Nix outputs require a private user install and cannot use --system, --shared or an explicit destination"
         );
+        #[cfg(nix_store)]
+        let output = match locked {
+            Some(info) => output.keep_man(info),
+            None => output,
+        };
+        if locked.is_some() {
+            output.check_lock(locked)?;
+        }
+        #[cfg(nix_store)]
+        let output = if _ctx.dry_run {
+            output
+        } else {
+            roots::prepare_data()?;
+            let root = roots::installation_root(&output, false)?;
+            match locked {
+                Some(_) => output,
+                None => output.choose_man(Some(&root)).await?,
+            }
+        };
         let mut tv = tv;
-        if let Some(info) = tv.lock_platforms.get(&platform) {
-            output.check_lock(Some(info))?;
-        } else if !_ctx.locked {
+        if !_ctx.locked && !tv.lock_platforms.contains_key(&platform) {
             // Bind an unlocked selection across the wait for the slot lock.
             // Never manufacture a missing --locked entry.
             tv.lock_platforms.insert(platform, output.lock());
-        }
-        #[cfg(nix_store)]
-        if !_ctx.dry_run {
-            roots::prepare_data()?;
-            roots::installation_root(&output, false)?;
         }
         Ok(tv)
     }

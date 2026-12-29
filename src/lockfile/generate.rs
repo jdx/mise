@@ -286,7 +286,15 @@ fn resolution_key(ba: &crate::args::BackendArg, tv: &ToolVersion, platform: &Pla
         (ba.backend_type() == BackendType::Nix).then(|| {
             tv.lock_platforms
                 .iter()
-                .map(|(platform, info)| (platform, &info.nix_record, &info.checksum, &info.url))
+                .map(|(platform, info)| {
+                    (
+                        platform,
+                        &info.nix_record,
+                        &info.nix_man,
+                        &info.checksum,
+                        &info.url,
+                    )
+                })
                 .collect_vec()
         }),
     )

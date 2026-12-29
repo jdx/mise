@@ -607,7 +607,15 @@ fn from_tool(
         identity: format!("{PREFIX}{}", hex::encode(hash)),
         url,
         platform,
+        man: None,
     })
+}
+
+/// The digest of the output with the man pages of `tool`, made as the one of the tool.
+pub(super) fn man_identity(tool: &Tool, url: Option<&str>) -> Option<String> {
+    let record = tool.man_output()?.record();
+    let data = serde_json::to_vec(&(url, record)).expect("a record is plain data");
+    Some(format!("{PREFIX}{}", hex::encode(Sha256::digest(data))))
 }
 
 #[cfg(test)]
@@ -680,6 +688,47 @@ mod tests {
         let again = tools.select(&source, "x86_64-linux", "d")?;
         assert!(!Arc::ptr_eq(&first, &again));
         assert_eq!(first.record(), again.record());
+        Ok(())
+    }
+
+    #[test]
+    fn man_pages_are_only_installed_if_the_lock_names_them() -> Result<()> {
+        let bytes = jdix_store::source::nar_from_files([(
+            "default.nix",
+            br#"{ system, ... }: { d = derivation {
+              inherit system; name = "sample"; builder = "/unused"; outputs = [ "bin" "man" ];
+            } // { version = "1"; meta.outputsToInstall = [ "bin" "man" ]; }; }"#
+                .as_slice(),
+            false,
+        )])?;
+        let source = LargeSource::verify(&bytes, &jdix_store::source::nar_hash(&bytes))?;
+        let tool = Arc::new(select_tool(&source, "x86_64-linux", "d")?);
+        let output = || from_tool(Arc::clone(&tool), "linux-x64", None, None, None);
+        // As an earlier mise locked it.
+        let old = output()?.lock();
+        assert_eq!(old.nix_man, None);
+        let kept = output()?.keep_man(&old);
+        assert!(kept.man_output().is_none());
+        assert_eq!(kept.lock(), old);
+        kept.check_lock(Some(&old))?;
+
+        let mut named = old.clone();
+        named.nix_man = man_identity(&tool, None);
+        assert!(named.nix_man.is_some() && named.nix_man != named.nix_record);
+        let kept = output()?.keep_man(&named);
+        assert_eq!(kept.man_output().unwrap().record().output, "man");
+        assert_eq!(kept.lock(), named);
+        kept.check_lock(Some(&named))?;
+        check_pin(Some(&named), PREFIX)?;
+        // The receipt of the tool stays, so nothing is installed again.
+        assert_eq!(super::super::receipt(&named)?, super::super::receipt(&old)?);
+
+        let mut wrong = named.clone();
+        wrong.nix_man = Some(format!("{PREFIX}{}", "0".repeat(64)));
+        let kept = output()?.keep_man(&wrong);
+        assert!(kept.check_lock(Some(&wrong)).is_err());
+        wrong.nix_man = Some("other".into());
+        assert!(check_pin(Some(&wrong), PREFIX).is_err());
         Ok(())
     }
 
