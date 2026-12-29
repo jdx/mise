@@ -716,6 +716,35 @@ pub fn sent_in_the_clear(named: Option<&url::Url>, server: &url::Url) -> bool {
         && named.is_none_or(|named| named.origin() != server.origin())
 }
 
+/// Where a request to `url` that carries a token goes once `url_replacements`
+/// are applied. None when the HTTP client does not send it: another server does not
+/// get the token, and a rule that turns https into http is refused.
+pub fn token_destination(url: &url::Url) -> Option<url::Url> {
+    let mut to = url.clone();
+    crate::http::apply_url_replacements(&mut to);
+    let sent = crate::http::same_server(url, &to)
+        && crate::http::ensure_secure_url_replacement(url, &to, true).is_ok();
+    sent.then_some(to)
+}
+
+/// Warns that a token of `forge` goes to `server` in the clear, which `variable`
+/// can allow by naming that server. `id` is that of the deprecation.
+pub fn warn_sent_in_the_clear(
+    id: &'static str,
+    forge: &str,
+    source: &dyn std::fmt::Display,
+    variable: &str,
+    server: &url::Url,
+) {
+    let server = server.origin().ascii_serialization();
+    deprecated_at!(
+        "2026.12.21",
+        "2027.12.21",
+        id,
+        "Use https for {server}, or set {variable}={server} to keep using it as it is. The {forge} token from {source} goes there without encryption, so anyone on the way can read it."
+    );
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

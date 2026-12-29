@@ -117,7 +117,12 @@ pub(super) struct Change {
 }
 
 impl Change {
-    fn into_planned(self) -> PlannedChange {
+    /// The version it moves to, as a description names it.
+    pub(super) fn shown_to(&self) -> &str {
+        self.shown.as_ref().map_or(&self.to, |(_, to)| to)
+    }
+
+    fn into_planned(self, planner: &'static str) -> PlannedChange {
         PlannedChange {
             path: self.path,
             name: self.name,
@@ -125,6 +130,7 @@ impl Change {
             to: self.to,
             shown: self.shown,
             release: self.release,
+            planner: Some(planner),
         }
     }
 }
@@ -154,9 +160,9 @@ impl Plan {
         self.links.insert(root.join(path), root.join(target));
     }
 
-    fn into_planned(self) -> super::Planned {
+    fn into_planned(self, planner: &'static str) -> super::Planned {
         let changes = self.changes.into_iter().filter(|change| !change.deferred);
-        let changes = changes.map(Change::into_planned).collect();
+        let changes = changes.map(|change| change.into_planned(planner)).collect();
         super::Planned {
             links: self.links,
             ..super::Planned::files(changes, self.edits, self.gitlinks)
@@ -261,7 +267,7 @@ pub(super) async fn plan_group(
     let plan = plan(planner, opts).await?;
     let breaking = plan.changes.iter().filter(|change| !change.deferred);
     let breaking = breaking.map(|change| change.breaking).collect_vec();
-    let planned = plan.into_planned();
+    let planned = plan.into_planned(planner.name());
     let changes = planned.changes.iter().cloned().zip(breaking).collect();
     Ok((changes, planned))
 }
@@ -298,7 +304,7 @@ pub(super) async fn run(
         return Ok(None);
     }
     if opts.pr {
-        return Ok(Some(plan.into_planned()));
+        return Ok(Some(plan.into_planned(planner.name())));
     }
     bump::check_links(&plan.links)?;
     bump::commit(&plan.edits)?;

@@ -678,7 +678,7 @@ fn is_gem_prerelease(version: &str) -> bool {
 /// compared in turn, numbers numerically, letters (a prerelease) below any
 /// number, and missing trailing segments as zero, so `1.0` equals `1.0.0`
 /// and `1.0.a` comes before `1.0`.
-fn gem_version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn gem_version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let (a, b) = (gem_segments(a), gem_segments(b));
     (0..a.len().max(b.len()))
         .map(|i| {
