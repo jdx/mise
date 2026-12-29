@@ -287,6 +287,9 @@ pub struct InstallContext {
     /// mise.lock records, as the `verify_installs` setting does.
     pub verify: bool,
     pub before_date: Option<Timestamp>,
+    /// Do not touch an installed version that could not be put back if the new install
+    /// fails. For a reinstall that the user did not ask for.
+    pub keep_unless_replaced: bool,
     /// Install with this version of a dependency, also in the tool's hooks, instead of the
     /// one the config selects.
     pub dependency_override: Option<ToolVersion>,

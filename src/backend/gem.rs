@@ -11,10 +11,7 @@ use crate::http::{HTTP_FETCH, error_code};
 use crate::install_context::InstallContext;
 use crate::toolset::{ToolOptionSource, ToolVersion, Toolset, ToolsetBuilder, install_state};
 use crate::ui::multi_progress_report::MultiProgressReport;
-use crate::{
-    Result,
-    config::{Config, Settings},
-};
+use crate::{Result, config::Config};
 use async_trait::async_trait;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use indoc::formatdoc;
@@ -461,9 +458,21 @@ impl GemBackend {
 /// The Ruby that the executables of the gem in `install_path` run, as a link that goes
 /// through mise's minor version path. `None` when it is not a Ruby mise installed, and on
 /// Windows, where a gem runs whichever `ruby` is on `PATH`.
-pub(crate) fn bound_ruby(install_path: &Path) -> Option<PathBuf> {
+pub(crate) fn bound_ruby(install_path: &Path) -> Result<Option<PathBuf>> {
     let ruby = install_path.join("libexec/bin/ruby");
-    ruby.is_symlink().then_some(ruby)
+    // `is_symlink` would take a directory that cannot be read for there being none.
+    match ruby.symlink_metadata() {
+        Ok(metadata) => Ok(metadata.is_symlink().then_some(ruby)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err).wrap_err_with(|| format!("failed to read {}", ruby.display())),
+    }
 }
 
 /// What a gem install needs from Ruby.
@@ -477,7 +486,7 @@ enum RubyBinding {
 
 impl RubyBinding {
     fn of(install_path: &Path) -> Self {
-        if let Some(ruby) = bound_ruby(install_path) {
+        if let Ok(Some(ruby)) = bound_ruby(install_path) {
             if !ruby.exists() {
                 return Self::Missing;
             }
@@ -552,10 +561,6 @@ pub async fn reinstall_after_ruby_upgrade(
         let style = tv.style();
         let result = if crate::tool_purgatory::needs_sudo_to_remove(&install_path) {
             Err(jdx_err::err!("replacing it needs sudo"))
-        } else if Settings::get().always_keep_install {
-            Err(jdx_err::err!(
-                "with `always_keep_install`, a failed install would replace the working one"
-            ))
         } else if from_unconfigured_source(config, &tv).await? {
             Err(jdx_err::err!(
                 "it came from a gem `source` that the current config does not set"
@@ -576,6 +581,7 @@ pub async fn reinstall_after_ruby_upgrade(
                     || tv.request.tool_config_locked(config, use_locked_version),
                 verify: false,
                 before_date: None,
+                keep_unless_replaced: binding != RubyBinding::Missing,
                 dependency_override: Some(ruby.clone()),
                 dependency_context: Default::default(),
             };

@@ -169,7 +169,8 @@ assert "shebang_of configured" "#!$installs/ruby/3.4/bin/ruby"
 assert "shebang_of blank" "#!$installs/ruby/3.4/bin/ruby"
 assert_contains_text "$output" "could not reinstall gem:hooked@1.0.0 for ruby 3.4.7, and it does not work until it is reinstalled"
 
-# With `always_keep_install` a failed install cannot be undone, so none is tried.
+# Where a failed install could not be undone, none is tried: with `always_keep_install`,
+# and when the old install cannot be moved aside.
 export MISE_DATA_DIR="$HOME/keep-data"
 installs="$MISE_DATA_DIR/installs"
 write_config 3.3.9
@@ -179,6 +180,35 @@ output="$(MISE_ALWAYS_KEEP_INSTALL=1 mise upgrade --prune ruby 2>&1)"
 echo "$output"
 assert_contains_text "$output" "could not reinstall gem:good@1.0.0 for ruby 3.4.7, so it stays on the ruby"
 assert "'$installs/gem-good/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+# Root can remove what is in the way.
+if [[ $(id -u) != 0 ]]; then
+  mise uninstall ruby@3.4.7
+  aside="$installs/gem-good/.1.0.0.mise-previous"
+  mkdir -p "$aside/in-the-way"
+  chmod 000 "$aside"
+  output="$(mise upgrade ruby 2>&1)"
+  chmod 755 "$aside"
+  assert_contains_text "$output" "could not reinstall gem:good@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+  assert "'$installs/gem-good/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+fi
+
+# Pruning the user's versions keeps a Ruby that a system gem runs on.
+export MISE_DATA_DIR="$HOME/system-data"
+export MISE_SYSTEM_DATA_DIR="$HOME/system"
+installs="$MISE_DATA_DIR/installs"
+write_config 3.3.9
+mise install
+mise install --system gem:shared@1.0.0
+system_ruby="$MISE_SYSTEM_DATA_DIR/installs/gem-shared/1.0.0/libexec/bin/ruby"
+assert "'$system_ruby'" "ruby 3.3.9"
+echo '[tools]
+ruby = "3.4.7"' >"$MISE_CONFIG_DIR/config.toml"
+mise install
+mise prune --yes
+assert "'$system_ruby'" "ruby 3.3.9"
+rm -r "$MISE_SYSTEM_DATA_DIR/installs/gem-shared"
+mise prune --yes
+assert_directory_not_exists "$installs/ruby/3.3.9"
 
 # The deferred removal of a Ruby notices a gem that was put on it after it began.
 export MISE_DATA_DIR="$HOME/deferred-data"
@@ -229,6 +259,18 @@ EOF
   assert_directory_exists "$installs/ruby/3.3.9"
   assert "jq '[.entries[] | select(.remove_after == 0)] | length' '$MISE_STATE_DIR/tool-purgatory.json'" "0"
   rm -r "$installs/locked"
+
+  # The same for a gem whose Ruby cannot be read.
+  cat >"$HOME/late-gem" <<EOF
+#!/bin/sh
+mkdir -p "$installs/gem-late/1.0.0/libexec/bin"
+ln -sf "$installs/ruby/3.3.9/bin/ruby" "$installs/gem-late/1.0.0/libexec/bin/ruby"
+chmod 000 "$installs/gem-late/1.0.0/libexec"
+EOF
+  expire_receipts
+  mise -C . version
+  chmod 755 "$installs/gem-late/1.0.0/libexec"
+  assert_directory_exists "$installs/ruby/3.3.9"
 fi
 
 # Without that gem it goes.

@@ -1903,6 +1903,17 @@ pub(crate) fn system_copy_of(tv: &ToolVersion, system_installs: &Path) -> Option
     )
 }
 
+/// The installations of `listed`, with the system copies that the listing leaves out.
+fn with_system_copies<'a>(
+    listed: impl Iterator<Item = &'a ToolVersion>,
+    system_installs: &Path,
+) -> Vec<ToolVersion> {
+    listed
+        .flat_map(|tv| [Some(tv.clone()), system_copy_of(tv, system_installs)])
+        .flatten()
+        .collect()
+}
+
 /// The outcome of deciding which installed versions are unused.
 pub struct PrunableTools {
     /// Versions that nothing tracked or running needs.
@@ -1971,9 +1982,11 @@ async fn find_prunable_tools(
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
     // Keyed by install path as well, because a version can be installed in both
     // the user and the system installs directories.
-    let mut to_delete = ts
-        .list_installed_versions(config)
-        .await?
+    let listed = ts.list_installed_versions(config).await?;
+    // Every installation, also outside this scope, so the ones that stay for any reason can
+    // keep the runtime they are bound to (see `keep_bound_runtimes_of_kept`).
+    let installed = with_system_copies(listed.iter().map(|(_, tv)| tv), &system_installs);
+    let mut to_delete = listed
         .into_iter()
         .flat_map(|(p, tv)| {
             // A system copy is keyed like the version it was found beside. In the
@@ -1986,13 +1999,6 @@ async fn find_prunable_tools(
                 .map(move |tv| ((key.clone(), tv.install_path()), (p.clone(), tv)))
         })
         .collect::<PruneCandidates>();
-
-    // Every installation, before any is spared, so the ones that end up kept for
-    // any reason can keep the runtime they are bound to (see `keep_bound_runtimes_of_kept`).
-    let installed = to_delete
-        .values()
-        .map(|(_, tv)| tv.clone())
-        .collect::<Vec<_>>();
 
     if !tools.is_empty() {
         to_delete.retain(|_, (_, tv)| tools.contains(&tv.ba()));
@@ -2228,8 +2234,9 @@ pub fn need_rubies_of_gems(
         .filter(|tv| !needed.contains_key(&needed_key(tv)))
         .map(|tv| tv.install_path())
         .collect::<HashSet<_>>();
+    let system_installs = Settings::get().system_installs_dir().to_path_buf();
     let rubies = EnvRuntimes::of(
-        installed
+        with_system_copies(installed.iter(), &system_installs)
             .iter()
             .filter(|tv| tv.ba().backend_type() == crate::backend::backend_type::BackendType::Gem)
             .map(|tv| tv.install_path())
@@ -2325,6 +2332,8 @@ struct EnvRuntimes {
     venvs: Vec<(PathBuf, PathBuf)>,
     /// One whose interpreter cannot be told, so it may run on any Python.
     unknown: Option<PathBuf>,
+    /// One that may run on any Ruby, likewise.
+    unknown_ruby: Option<PathBuf>,
 }
 
 struct EnvPython {
@@ -2346,14 +2355,22 @@ impl EnvRuntimes {
         let mut receipts = vec![];
         let mut venvs = vec![];
         let mut unknown = None;
+        let mut unknown_ruby = None;
         for env in envs {
+            match crate::backend::gem::bound_ruby(&env) {
+                Ok(Some(ruby)) => {
+                    if let Ok(ruby) = ruby.canonicalize() {
+                        venvs.push((env.clone(), ruby));
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    debug!("{err:#}; keeping every Ruby for {}", display_path(&env));
+                    unknown_ruby = Some(env.clone());
+                }
+            }
             // A broken receipt must not stop removals that are not of a Python.
             let mut read = || -> Result<()> {
-                if let Some(ruby) = crate::backend::gem::bound_ruby(&env)
-                    && let Ok(ruby) = ruby.canonicalize()
-                {
-                    venvs.push((env.clone(), ruby));
-                }
                 for python in crate::backend::pipx::venv_interpreters(&env)? {
                     if let Ok(python) = python.canonicalize() {
                         venvs.push((env.clone(), python));
@@ -2392,6 +2409,7 @@ impl EnvRuntimes {
             receipts,
             venvs,
             unknown,
+            unknown_ruby,
         })
     }
 
@@ -2429,6 +2447,11 @@ impl EnvRuntimes {
                 self.unknown
                     .as_deref()
                     .filter(|_| *tv.ba() == BackendArg::from("python"))
+            })
+            .or_else(|| {
+                self.unknown_ruby
+                    .as_deref()
+                    .filter(|_| *tv.ba() == BackendArg::from("ruby"))
             })
     }
 }
@@ -2981,10 +3004,16 @@ fn keep_bound_ruby(tv: &ToolVersion, source: &Path, needed: &mut NeededVersions)
     if tv.ba().backend_type() != crate::backend::backend_type::BackendType::Gem {
         return Ok(());
     }
-    let Some(ruby) = crate::backend::gem::bound_ruby(&tv.install_path()) else {
-        return Ok(());
-    };
     let ruby_ba = BackendArg::from("ruby");
+    let ruby = match crate::backend::gem::bound_ruby(&tv.install_path()) {
+        Ok(Some(ruby)) => ruby,
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            warn!("{err:#}; keeping every Ruby installation");
+            keep_every_installation(&ruby_ba, source, needed);
+            return Ok(());
+        }
+    };
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
     let roots = [
         ruby_ba.installs_path().to_path_buf(),

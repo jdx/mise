@@ -675,6 +675,9 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         if !tree_differs && !known_to_differ(backend, &ctx, &tv) {
             previous = PreviousInstall::set_aside(backend, &ctx.config, &tv).await;
         }
+        if ctx.keep_unless_replaced && previous.is_none() {
+            bail!("the installed version could not be put back if the new install failed");
+        }
         // A reinstall runs no uninstall commands, and the old record goes with
         // the old files, so that a failed replacement is not left holding it.
         let install_path = tv.install_path();
