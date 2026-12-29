@@ -741,12 +741,13 @@ release_notes = false
   base force-pushes the branch and replaces the title and description instead
   of opening a duplicate. If someone else opened a pull request from that
   branch, mise keeps their title and description.
-- When a run changes nothing and every file mise's commit changed is already
-  identical on the base branch, mise closes the pull request it opened and
-  comments why. A narrower run (such as naming a single tool) or a pull request
-  carrying commits the base lacks stays open. If
-  [fixups](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request) are on the branch, the files they
-  changed must also match the base before the pull request closes.
+- When a run changes nothing and merging the pull request would change nothing
+  on the base branch either, mise closes the pull request it opened and
+  comments why. This happens when another pull request already made the same
+  update. One that still has something to merge, including
+  [fixups](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request),
+  or that carries commits the base lacks stays open. If the base has since
+  changed the same files, mise needs Git 2.40 or newer to tell.
 
 ### Closed pull requests stay closed {#closed-pull-requests}
 
@@ -768,6 +769,12 @@ trailers. If the branch tip is not that commit, for example because you pushed
 a fix or amended the commit with different files, mise warns and leaves the
 branch and pull request alone. An amend that changes only the commit message
 keeps mise's tree, so the next run replaces it.
+
+Merging the base branch into the pull request, as GitHub's **Update branch**
+button does, does not freeze it: the next run replaces the merge along with
+mise's commit. A merge that had conflicts, changes anything else or brings in
+another branch still counts as your work, and so does any merge when Git is
+older than 2.40.
 
 Closing the pull request does not unfreeze the branch: keep any commits you
 need elsewhere, then delete the branch (or tick its
