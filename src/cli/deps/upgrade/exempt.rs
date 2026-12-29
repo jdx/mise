@@ -915,7 +915,9 @@ mod tests {
     fn a_fix_waits_when_it_would_move_an_excluded_package() {
         let dir = tempfile::tempdir().unwrap();
         let mut lock = lock(dir.path(), &[("a", "1.0.1")]);
-        lock.limits = Limits::new("uv", &["b".into()], &Default::default()).unwrap();
+        lock.limits = Limits::new("uv", &["b".into()], &Default::default())
+            .unwrap()
+            .into();
         let before = uv_lock(&[("a", "1.0.0", "2025-01-01"), ("b", "1.0.0", "2025-01-01")]);
         let moved = uv_lock(&[("a", "1.0.1", "2026-01-12"), ("b", "2.0.0", "2025-01-02")]);
         let until = "--exclude-newer-package=a=2026-01-12T00:00:01Z";
