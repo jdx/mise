@@ -65,6 +65,25 @@ mv "$MISE_DATA_DIR/away" "$MISE_DATA_DIR/installs"
 assert_contains "$slot/5.0/bin/sample" "sample 5.0"
 assert_contains "$slot/4.0/bin/sample" "sample 4.0"
 
+# The same if installed tools are in a folder of their own.
+store="$nix_tmp/disk/i"
+export MISE_INSTALL_LAYOUT=identity MISE_INSTALL_STORE_DIR="$store"
+want 9.0
+assert_succeed "mise install"
+installed=$(mise where nix:sample@9.0)
+[[ $installed == "$store"/* ]] || fail "$installed is not in $store"
+mv "$nix_tmp/disk" "$nix_tmp/away"
+used 8
+gc >/dev/null
+[[ ! -e $nix_tmp/disk ]] || rm -r "$nix_tmp/disk"
+mv "$nix_tmp/away" "$nix_tmp/disk"
+assert_contains "$installed/bin/sample" "sample 9.0"
+assert_succeed "mise uninstall nix:sample@9.0"
+used 8
+assert_contains "echo '$(gc)'" "mise-e2e-sample-9.0, as nothing used it for 7 days"
+unset MISE_INSTALL_LAYOUT MISE_INSTALL_STORE_DIR
+want 5.0
+
 # The build of an uninstalled tool goes after a week, that of an installed one stays.
 assert_succeed "mise uninstall nix:sample@5.0"
 kept=$(outputs)

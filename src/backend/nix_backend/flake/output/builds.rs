@@ -4,7 +4,7 @@
 //! outputs built before this record existed, whose links mise never saw, stay.
 use super::super::generation::{self, TRANSFORM};
 use super::retained::MARKER;
-use crate::backend::nix_backend::{gc, roots};
+use crate::backend::nix_backend::{BUILT_LINK, gc, roots};
 use jdx_err::{Result, WrapErr, ensure, err};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
@@ -71,6 +71,14 @@ impl Pass {
         Ok(Some(guard))
     }
 
+    /// How many trees it deletes at most.
+    fn batch(self) -> usize {
+        match self {
+            Pass::Automatic => BATCH,
+            Pass::OnDemand { .. } => usize::MAX,
+        }
+    }
+
     /// Say what is removed from `root`, if someone asked for this pass.
     fn log(self, root: &Path, what: impl std::fmt::Display) {
         if let Pass::OnDemand { dry_run, .. } = self {
@@ -98,10 +106,15 @@ impl Record {
     /// Whether a link still leads to `prefix`, or may do so once its disk is back.
     fn is_linked(&self, prefix: &Path) -> bool {
         let away = |link: &Path| {
-            let mut installs = self.installs.iter();
-            installs.any(|(dir, device)| {
-                link.starts_with(dir) && !generation::is_there(Path::new(dir), *device)
-            })
+            let of = |(dir, _): &&(OsString, _)| link.starts_with(dir);
+            let mut installs = self.installs.iter().filter(of).peekable();
+            // A tool whose folder was not recorded, or another one was. The one that it is in
+            // must be there then.
+            if installs.peek().is_none() && link.ends_with(BUILT_LINK) {
+                let dir = link.ancestors().nth(2);
+                return dir.is_none_or(|dir| !generation::is_there(dir, None));
+            }
+            installs.any(|(dir, device)| !generation::is_there(Path::new(dir), *device))
         };
         let mut links = self.links.iter().map(Path::new);
         links.any(|link| points_into(link, prefix) || away(link))
@@ -470,21 +483,31 @@ fn remove_inputs(root: &Path, data: &Path, pass: Pass) -> Result<usize> {
         doomed.extend(errors.note(dir, taken).unwrap_or_default());
     }
     drop(records);
-    delete(&guard, doomed, &mut errors)?;
+    delete(&guard, doomed, usize::MAX, &mut errors)?;
     errors.result(dirs.len())
 }
 
 /// Delete trees that no build can reach any more. That is slow and needs neither lock. The
 /// root stays held shared, which lets builds run but not the root be removed. A later pass
-/// takes over if not.
-fn delete(guard: &File, doomed: Vec<PathBuf>, errors: &mut Errors) -> Result<()> {
+/// takes over if not, and what is more than `limit`. Those that fail don't count, or they would
+/// keep the others forever.
+fn delete(guard: &File, doomed: Vec<PathBuf>, limit: usize, errors: &mut Errors) -> Result<()> {
     guard.unlock()?;
     if guard.try_lock_shared().is_ok() {
-        for path in doomed {
-            errors.note(&path, crate::file::remove_all(&path));
-        }
+        let mut trees = doomed.iter();
+        let removed = trees
+            .by_ref()
+            .filter_map(|path| errors.note(path, remove_tree(path)));
+        removed.take(limit).for_each(drop);
     }
     Ok(())
+}
+
+fn remove_tree(path: &Path) -> Result<()> {
+    // Nothing that a test can make stops the real removal.
+    #[cfg(test)]
+    ensure!(!path.join("undeletable").exists(), "undeletable");
+    crate::file::remove_all(path)
 }
 
 /// Whether [collect] did not run for [INTERVAL].
@@ -531,7 +554,6 @@ fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usiz
     let (outputs, stale) = unused(root, &records, now, pass.grace(), &mut errors)?;
     if pass == Pass::Automatic {
         File::create(records.dir.join(STAMP))?.set_modified(now)?;
-        doomed.truncate(BATCH);
     }
     if !doomed.is_empty() {
         let count = doomed.len();
@@ -548,7 +570,7 @@ fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usiz
     let mut removed = 0;
     for (id, record) in &outputs {
         // Without those that can't be removed, or they would keep the others forever.
-        if pass == Pass::Automatic && doomed.len() >= BATCH {
+        if removed >= pass.batch() {
             break;
         }
         let why = match pass.grace() {
@@ -571,7 +593,7 @@ fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usiz
     }
     if !pass.is_dry_run() {
         drop(records);
-        delete(&guard, doomed, &mut errors)?;
+        delete(&guard, doomed, pass.batch(), &mut errors)?;
     }
     errors.result(removed)
 }
@@ -1213,6 +1235,53 @@ mod tests {
         assert!(fixture.collect_after(LATER).is_err());
         assert!(!good.exists());
         assert!(bad.iter().all(|output| output.exists()));
+        Ok(())
+    }
+
+    #[test]
+    fn leftovers_that_cannot_be_deleted_do_not_fill_the_batch() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let good = fixture.build()?;
+        let records = fixture.root.join("runtime/builds");
+        for n in 0..BATCH {
+            let bad = records.join(format!("{REMOVING}{n}"));
+            fs::create_dir_all(bad.join("undeletable"))?;
+        }
+        assert!(fixture.collect_after(LATER).is_err());
+        assert!(!good.exists());
+        let left = fs::read_dir(&records)?.map(|entry| Ok(entry?.file_name()));
+        let left = left.collect::<io::Result<Vec<_>>>()?;
+        let is_leftover = |name: &&OsString| name.to_string_lossy().starts_with(REMOVING);
+        assert_eq!(left.iter().filter(is_leftover).count(), BATCH, "{left:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_outside_its_recorded_installs_folder_keeps_its_output() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let (installs, store) = (fixture.data.join("installs"), fixture.data.join("disk/i"));
+        let tool = store.join("nix-sample-abcdefgh");
+        fs::create_dir_all(installs.join("nix-sample"))?;
+        fs::create_dir_all(&tool)?;
+        let link = tool.join(BUILT_LINK);
+        keep_in(&prefix, Some(&link), Some(&installs))?;
+        symlink(&prefix, &link)?;
+        // Its disk is not mounted, or only its empty mount point is there.
+        let away = fixture.data.join("away");
+        fs::rename(&store, &away)?;
+        assert_eq!(fixture.collect_after(LATER)?, 0);
+        fs::create_dir(&store)?;
+        assert_eq!(fixture.collect_after(LATER * 2)?, 0);
+        assert!(prefix.exists());
+        // It is back, with another tool but without this one.
+        fs::remove_dir(&store)?;
+        fs::rename(&away, &store)?;
+        fs::create_dir(store.join("nix-other-abcdefgh"))?;
+        assert_eq!(fixture.collect_after(LATER * 3)?, 0);
+        fs::remove_dir_all(&tool)?;
+        assert_eq!(fixture.collect_after(LATER * 4)?, 1);
+        assert!(!prefix.exists());
         Ok(())
     }
 

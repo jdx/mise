@@ -1,5 +1,5 @@
 use super::super::super::runtime::Runtime;
-use super::super::{hold, keep, prefix_id};
+use super::super::{BATCH, hold, keep, prefix_id};
 use super::*;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::time::Duration;
@@ -343,6 +343,86 @@ fn an_unreadable_record_keeps_only_the_builds_of_its_output() -> Result<()> {
     let err = fixture.collect().unwrap_err().to_string();
     assert!(err.contains(record.to_str().unwrap()), "{err}");
     assert!(linked.exists() && !other.exists());
+    Ok(())
+}
+
+#[test]
+fn an_output_of_an_unknown_build_keeps_only_the_finished_builds() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let linked = fixture.build(1, "one", "old", 90)?;
+    fixture.build(2, "one", "new", 0)?;
+    let output = fixture.output(&linked, &fixture.data.join("result"))?;
+    let unpinned = fixture.build(3, "two", "old", 90)?;
+    fs::remove_file(fixture.pin(&unpinned))?;
+    let unpinned = unpinned.join("a".repeat(16));
+    fs::File::open(&unpinned)?.set_modified(fixture.now - DAY * 90)?;
+    let record = fixture.root.join("runtime/builds");
+    let record = record.join(prefix_id(&output).unwrap());
+    for path in [&record, &output.join(super::super::MARKER)] {
+        fs::remove_file(path)?;
+        fs::create_dir(path)?;
+    }
+    let err = fixture.collect().unwrap_err().to_string();
+    for path in [&record, &output] {
+        assert!(err.contains(&format!("{}: ", path.display())), "{err}");
+    }
+    assert!(linked.exists() && !unpinned.exists());
+    // Following the message helps.
+    fs::remove_dir_all(&output)?;
+    fs::remove_dir(&record)?;
+    // Also the folder that the other one was in.
+    assert_eq!(fixture.collect()?, 2);
+    assert!(!linked.exists() && !unpinned.parent().unwrap().exists());
+    Ok(())
+}
+
+#[test]
+fn leftovers_that_cannot_be_deleted_do_not_fill_the_batch() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let old = fixture.build(1, "default", "one", 90)?;
+    fixture.build(2, "default", "two", 0)?;
+    for n in 0..BATCH {
+        let bad = fixture.root.join(format!("runtime/builds/{REMOVING}{n}"));
+        fs::create_dir_all(bad.join("undeletable"))?;
+    }
+    private_dir(&fixture.root.join("runtime/builds"))?;
+    assert!(fixture.collect().is_err());
+    assert!(!old.exists());
+    assert_eq!(fixture.removing()?, BATCH);
+    Ok(())
+}
+
+#[test]
+fn what_an_interrupted_removal_left_of_a_build_goes() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let bare = |key, days_ago| -> Result<PathBuf> {
+        let dir = fixture.build(key, "default", &key.to_string(), days_ago)?;
+        fs::remove_file(fixture.pin(&dir))?;
+        crate::file::remove_all(dir.join("a".repeat(16)))?;
+        Ok(dir)
+    };
+    // Its folder may be one that a build was making just now.
+    let new = bare(1, 6)?;
+    let old = bare(2, 8)?;
+    // More than the record is left, or something still names the build.
+    let more = bare(3, 8)?;
+    fs::write(more.join("file"), "")?;
+    let named = bare(4, 8)?;
+    write_private(&fixture.pin(&named).with_extension("build"), b"id")?;
+    let held = hold(&fixture.root)?;
+    assert_eq!(fixture.collect()?, 0);
+    assert!(old.exists());
+    drop(held);
+    assert_eq!(fixture.collect()?, 1);
+    assert!(!old.exists());
+    assert!(new.exists() && more.exists() && named.exists());
+    let place = (&*fixture.root, &*fixture.data);
+    let pass = Pass::OnDemand {
+        dry_run: false,
+        now: true,
+    };
+    assert_eq!(collect(place, fixture.now, None, pass)?, 1);
+    assert!(!new.exists() && more.exists() && named.exists());
     Ok(())
 }
 

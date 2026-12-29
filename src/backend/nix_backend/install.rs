@@ -468,15 +468,29 @@ fn link_built(output: &Output, slot: &Path, path: &Path, (name, main): (&str, &s
         .nth(2)
         .ok_or_else(|| err!("unexpected Nix build at {}", path.display()))?;
     fs::create_dir_all(slot)?;
-    let link = slot.canonicalize()?.join(super::BUILT_LINK);
+    let slot = &slot.canonicalize()?;
+    let link = slot.join(super::BUILT_LINK);
+    let known = [*crate::dirs::INSTALLS, *crate::dirs::INSTALL_STORE].map(Path::to_path_buf);
+    let known = known.into_iter().chain(crate::env::shared_install_dirs());
     // Recorded first: cleanup would remove a build whose link it does not know.
-    super::flake::keep_tool(path, &link, &crate::dirs::INSTALLS.canonicalize()?)?;
+    super::flake::keep_tool(path, &link, &installs_of(slot, known)?)?;
     symlink(prefix, &link)?;
     File::create_new(slot.join(".mise-nix-record"))?
         .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
     link_siblings(path, slot)?;
     symlink(path.join("bin"), slot.join("bin"))?;
     gc::sync_dir(slot)
+}
+
+/// The folder with all tools that `slot` is in, of which `known` are some. It can be on a disk
+/// of its own.
+fn installs_of(slot: &Path, known: impl Iterator<Item = PathBuf>) -> Result<PathBuf> {
+    let known = known.filter_map(|dir| dir.canonicalize().ok());
+    let known = known.filter(|dir| slot != dir && slot.starts_with(dir));
+    let parent = slot.parent().map(Path::to_path_buf);
+    (known.max_by_key(|dir| dir.components().count()))
+        .or(parent)
+        .ok_or_else(|| err!("unexpected installation folder {}", slot.display()))
 }
 
 /// Where an installed signed package has its cache metadata.
@@ -655,6 +669,28 @@ fn check_prefix(root: &Path, prefix: &Path, slot: &Path) -> Result<()> {
 pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::OpenOptionsExt;
+
+    #[test]
+    fn a_tool_is_in_the_folder_that_is_missing_without_its_disk() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let dirs = [
+            "installs/sample/1.0",
+            "disk/i/sample-abcdefgh",
+            "opt/sample",
+        ];
+        for dir in dirs {
+            fs::create_dir_all(base.join(dir))?;
+        }
+        symlink(base.join("disk/i"), base.join("store"))?;
+        // The store can also be spelled another way, and need not be there.
+        let known = ["installs", "store", "missing"].map(|dir| base.join(dir));
+        let of = |slot: &str| installs_of(&base.join(slot), known.clone().into_iter());
+        assert_eq!(of(dirs[0])?, base.join("installs"));
+        assert_eq!(of(dirs[1])?, base.join("disk/i"));
+        assert_eq!(of(dirs[2])?, base.join("opt"));
+        Ok(())
+    }
 
     #[test]
     fn only_a_definite_miss_is_a_reason_to_build() {
