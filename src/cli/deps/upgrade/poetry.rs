@@ -306,6 +306,7 @@ impl ProjectLock {
         let resolved = self.resolve_poetry(&manifests, &ceilings, &lockfile, env, remove)?;
         let after = Lock::parse(&resolved)?;
         let plan = manifests.raise(
+            manifests.root(),
             &ceilings,
             |name| before.versions(name),
             |name| after.versions(name),
@@ -476,7 +477,9 @@ mkdocs = "^1.0"
                 _ => return vec![],
             }]
         };
-        let plan = manifests.raise(&ceilings, |_| vec![], target).unwrap();
+        let plan = manifests
+            .raise(manifests.root(), &ceilings, |_| vec![], target)
+            .unwrap();
         let changes = plan.changes.iter();
         let changes =
             changes.map(|change| format!("{} {} {}", change.name, change.from, change.to));
@@ -508,7 +511,12 @@ mkdocs = "^1.0"
                 "[project]\nname = 'app'\ndependencies = ['numpy {from}']\n"
             ));
             let ceilings = manifests.with_ceiling(&[], &Default::default()).unwrap();
-            let plan = manifests.raise(&ceilings, |_| vec!["2.0.1", "2.2.0"], |_| locked.into());
+            let plan = manifests.raise(
+                manifests.root(),
+                &ceilings,
+                |_| vec!["2.0.1", "2.2.0"],
+                |_| locked.into(),
+            );
             let changes = plan.unwrap().changes;
             let changes = changes
                 .iter()
@@ -529,7 +537,8 @@ mkdocs = "^1.0"
                 "[project]\nname = 'app'\ndependencies = ['demo {from}']\n"
             ));
             let names = ["demo"].into();
-            let plan = manifests.raise(&names, |_| old.to_vec(), |_| new.to_vec());
+            let plan =
+                manifests.raise(manifests.root(), &names, |_| old.to_vec(), |_| new.to_vec());
             plan.unwrap().changes[0].breaking
         };
         assert!(!is_breaking("<2", &["2.0", "2.5"], &["2.0", "2.6"]));
@@ -555,7 +564,12 @@ mkdocs = "^1.0"
                  [project.optional-dependencies]\nmath = ['numpy {other}']\n"
             ));
             let new = vec!["2.0.2", "2.6.0"];
-            let plan = manifests.raise(&["numpy"].into(), |_| vec!["2.0.1"], |_| new.clone());
+            let plan = manifests.raise(
+                manifests.root(),
+                &["numpy"].into(),
+                |_| vec!["2.0.1"],
+                |_| new.clone(),
+            );
             let changes = plan.unwrap().changes.into_iter();
             changes.map(|change| change.to).join(" ")
         };

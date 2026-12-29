@@ -628,6 +628,11 @@ impl Plan {
         &self.files
     }
 
+    /// The same, for a plan that edits files by itself.
+    pub(super) fn into_files(self) -> BTreeMap<PathBuf, (String, String)> {
+        self.files
+    }
+
     pub(super) fn planned_changes(&self) -> Vec<super::PlannedChange> {
         self.changes
             .iter()

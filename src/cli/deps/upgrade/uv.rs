@@ -886,6 +886,7 @@ impl ProjectLock {
             .await?;
         let after = Lock::parse(&resolved)?;
         let mut plan = project.manifests.raise(
+            project.manifests.root(),
             &ceilings,
             |name| before.versions(name),
             |name| after.versions(name),

@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+
+# `mise deps upgrade pip`: raises the pins in requirements files, and has
+# pip-compile and uv write theirs again, with the real tools and an index of our
+# own that needs a login. pip does every lookup.
+export MISE_EXPERIMENTAL=1
+YOUNG=$(date -u +%Y-%m-%d)
+cat >index.json <<JSON
+{
+  "public": {"internal": {"99.0": {}}, "lib": {"99.0": {}}},
+  "private": {
+    "django": {"4.2": {}, "6.1.2": {}, "7.0rc1": {}},
+    "packaging": {"23.0": {}, "26.4": {}, "27.0": {"time": "$YOUNG"}},
+    "helper": {"1.0": {}, "1.5": {}, "2.0": {}},
+    "needs-helper": {"1.0": {"requires": ["helper>=1"]}, "2.0": {"requires": ["helper>=1.5"]}},
+    "old-helper": {"1.0": {"requires": ["helper<2"]}},
+    "wants-helper": {"1.0": {"requires": ["helper>=1"]}, "1.1": {"requires": ["helper>=2"]}},
+    "early": {"1.0": {}, "2.0rc1": {}},
+    "needs-early": {"1.0": {}, "1.5": {"requires": ["early>=1"]}, "2.0": {"requires": ["early>=2.0rc1"]}},
+    "numpy": {"1.26": {}, "2.3": {}},
+    "pytest": {"7.4.4": {}, "9.2.0": {}},
+    "internal": {"1.0": {}, "2.0": {}}
+  }
+}
+JSON
+start_http_server --handler "$TEST_ROOT/helpers/scripts/python_index.py" "$PWD/index.json" "$PWD/log"
+AUTH="http://user:secret@127.0.0.1:$HTTP_PORT/private/simple"
+export UV_CACHE_DIR="$PWD/uv-cache" PIP_CACHE_DIR="$PWD/pip-cache"
+
+python3 -m venv tools
+tools/bin/pip install -q pip==26.3.1 pip-tools==7.7.0
+mkdir bin
+ln -s "$PWD/tools/bin/pip" "$PWD/tools/bin/pip-compile" bin/
+export PATH="$PWD/bin:$PATH"
+
+mkdir -p app/requirements app/lib
+cd app || exit 1
+mise use uv@0.14.0
+cat >lib/pyproject.toml <<'TOML'
+[project]
+name = "lib"
+version = "1.0"
+[build-system]
+requires = ["not-in-the-index"]
+build-backend = "none"
+TOML
+cat >requirements.txt <<TXT
+# what the app needs
+--index-url $AUTH
+-r requirements/base.txt
+-e ./lib
+Django[argon2]==4.2 ; python_version >= "3"  # the framework
+numpy==1.26 ; python_version < "3"
+pytest>=7,<8
+TXT
+printf 'internal == 1.0\r\nneeds_helper==1.0 \\\r\n  ; python_version >= "3"\r\n-c ../constraints.txt\r\n' >requirements/base.txt
+echo "packaging==23.0" >requirements/dev.txt
+sed -i.bak "1i --index-url $AUTH" requirements/dev.txt
+echo "helper==1.0" >constraints.txt
+rm requirements/*.bak
+cp -R . ../original
+reset() {
+  cp ../original/*.txt .
+  cp ../original/requirements/* requirements/
+}
+
+# A preview says what it would raise and writes nothing. A release candidate is
+# not a release, and pip does not say what another Python would get.
+: >../log
+assert_json "mise deps upgrade pip --dry-run --json | jq '[.[] | {path, name, from, to, breaking}]'" '[
+  {"path":"constraints.txt","name":"helper","from":"==1.0","to":"==2.0","breaking":true},
+  {"path":"requirements/base.txt","name":"internal","from":"== 1.0","to":"== 2.0","breaking":true},
+  {"path":"requirements/base.txt","name":"needs-helper","from":"==1.0","to":"==2.0","breaking":true},
+  {"path":"requirements/dev.txt","name":"packaging","from":"==23.0","to":"==27.0","breaking":true},
+  {"path":"requirements.txt","name":"django","from":"==4.2","to":"==6.1.2","breaking":true}
+]'
+assert "diff -r . ../original"
+assert_contains "cat ../log" "private internal"
+assert_not_contains "cat ../log" "public"
+assert_not_contains "cat ../log" "lib"
+assert_contains "mise deps upgrade pip --dry-run 2>&1" "leaving numpy as it is"
+
+# Only the versions change.
+mise deps upgrade pip --minimum-release-age 7d
+assert "diff ../original/requirements.txt requirements.txt || true" '5c5
+< Django[argon2]==4.2 ; python_version >= "3"  # the framework
+---
+> Django[argon2]==6.1.2 ; python_version >= "3"  # the framework'
+assert "od -c requirements/base.txt" "$(printf 'internal == 2.0\r\nneeds_helper==2.0 \\\r\n  ; python_version >= "3"\r\n-c ../constraints.txt\r\n' | od -c)"
+assert_contains "cat requirements/dev.txt" "packaging==26.4"
+assert "cat constraints.txt" "helper==2.0"
+assert "mise deps upgrade pip --minimum-release-age 7d --dry-run --json" "[]"
+
+# Names to take or leave out, and files to skip.
+reset
+# The index is in a file that is left as it is, and still the only one to ask.
+: >../log
+mise deps upgrade pip --package Needs.Helper --exclude-path requirements.txt
+assert_contains "cat requirements/base.txt" "needs_helper==1.0"
+assert_contains "cat ../log" "private needs-helper"
+mise deps upgrade pip --package Django
+assert_contains "cat requirements.txt" "Django[argon2]==6.1.2"
+assert "cat constraints.txt" "helper==1.0"
+reset
+mise deps upgrade pip --exclude-package 'needs_*' --exclude-package django
+assert_contains "cat requirements.txt" "Django[argon2]==4.2"
+assert_contains "cat requirements/base.txt" "needs_helper==1.0"
+assert "cat constraints.txt" "helper==2.0"
+assert_fail_contains "mise deps upgrade pip --package unknown" "no requirements file pins unknown"
+assert_fail_contains "mise deps upgrade pip --bump" "--bump"
+
+# Hashes are for one version each, so a file someone keeps by hand stays.
+reset
+echo "pytest==7.4.4 --hash=sha256:00" >requirements/hashed.txt
+assert_contains "mise deps upgrade pip --dry-run 2>&1" "not updating requirements/hashed.txt: its hashes"
+assert_fail_contains "mise deps upgrade pip --package pytest" "hashes"
+rm requirements/hashed.txt
+
+# pip installs helper for another package, but not for its own pin. Nothing
+# installs what only a constraint has.
+mkdir ../small
+cd ../small || exit 1
+export PIP_INDEX_URL="$AUTH" UV_DEFAULT_INDEX="$AUTH"
+printf 'needs-helper==1.0\nhelper==1.0 ; python_version < "3"\n' >requirements.txt
+echo "numpy==1.26" >constraints.txt
+assert "mise deps upgrade pip --dry-run --json | jq -r '.[].name'" "needs-helper"
+# Also when another requirement has pip install the package.
+echo "helper>=1" >>requirements.txt
+assert "mise deps upgrade pip --dry-run --json | jq -r '.[].name'" "needs-helper"
+assert_fail_contains "mise deps upgrade pip --package numpy" "no requirements file includes it"
+
+# A constraint with a marker for this Python has to move with what needs it.
+printf 'needs-helper==1.0\n-c constraints.txt\n' >requirements.txt
+printf 'helper==1.0 ; python_version >= "3"\nnumpy==1.26 ; python_version < "3"\n' >constraints.txt
+mise deps upgrade pip
+assert "cat constraints.txt" 'helper==2.0 ; python_version >= "3"
+numpy==1.26 ; python_version < "3"'
+
+# Two files share one, and only the first has a pin of helper. The other can get a
+# later version of it.
+mkdir ../shared
+cd ../shared || exit 1
+echo "needs-helper==1.0" >base-requirements.txt
+printf -- '-r base-requirements.txt\nhelper==1.0\nold-helper==1.0\n' >requirements.txt
+printf -- '-r base-requirements.txt\nhelper>=1\n' >dev-requirements.txt
+mise deps upgrade pip
+assert "cat requirements.txt" "-r base-requirements.txt
+helper==1.5
+old-helper==1.0"
+assert "cat base-requirements.txt" "needs-helper==2.0"
+# With a pin in both, they have to do with the older one.
+printf -- '-r base-requirements.txt\nhelper==1.0\n' >dev-requirements.txt
+mise deps upgrade pip
+assert_contains "cat dev-requirements.txt" "helper==1.5"
+
+# The tool that wrote a file writes it again, and names the same command in it.
+mkdir ../compiled
+cd ../compiled || exit 1
+mise use uv@0.14.0
+printf 'needs-helper\nhelper<2\n' >requirements.in
+printf 'needs-helper==1.0\nhelper==1.0\n' >requirements.txt
+cp requirements.txt uv-requirements.txt
+pip-compile -q --generate-hashes --no-emit-index-url requirements.in
+mise x -- uv pip compile -q --generate-hashes requirements.in -o uv-requirements.txt
+cp requirements.txt pip.before
+cp uv-requirements.txt uv.before
+assert_contains "cat requirements.txt" "helper==1.0"
+assert_contains "cat uv-requirements.txt" "helper==1.0"
+# pip-compile keeps the packages that are not named, also when that holds back one
+# that is.
+assert_contains "mise deps upgrade pip --package needs-helper --dry-run --json" "uv-requirements.txt"
+mise deps upgrade pip --package needs-helper --package helper
+for file in requirements uv-requirements; do
+  assert_contains "cat $file.txt" "needs-helper==2.0"
+  assert_contains "cat $file.txt" "helper==1.5"
+  assert_not_contains "cat $file.txt" "helper==1.0 "
+done
+assert "sed -n 1,6p requirements.txt" "$(sed -n 1,6p pip.before)"
+assert "sed -n 1,2p uv-requirements.txt" "$(sed -n 1,2p uv.before)"
+assert_not_contains "cat requirements.txt uv-requirements.txt" "secret"
+# An excluded package that another one needs to move stops the update.
+cp pip.before requirements.txt
+cp uv.before uv-requirements.txt
+assert_fail_contains "mise deps upgrade pip --exclude-package helper" "helper is excluded"
+assert "cmp pip.before requirements.txt && cmp uv.before uv-requirements.txt"
+# A file does not get to choose what else the command does.
+sed -i.bak 's/requirements.in$/--pip-args=--trusted-host=x requirements.in/' requirements.txt
+assert_contains "mise deps upgrade pip --dry-run 2>&1" "does not pass on --pip-args"
+cp pip.before requirements.txt
+
+assert_fail_contains "mise deps upgrade pip --minimum-release-age 7d --age-exclude helper" "does not support pip"
+
+# A group has to name it: mise's own ones leave these files alone.
+rm -f ./*.bak ./*.before
+git init -q
+git add -A
+git -c user.name=t -c user.email=t@example.com commit -qm init
+assert_not_contains "mise upgrade --pr --dry-run --json | jq -r '.[].branch'" "pip"
+cat >>mise.toml <<'TOML'
+[upgrade_prs.groups.python]
+pip = ["*"]
+breaking = "separate"
+minimum_release_age = "7d"
+TOML
+git -c user.name=t -c user.email=t@example.com commit -qam group
+assert_contains "mise upgrade --pr --dry-run --json --group python | jq -r '.[].branch'" "mise/upgrade-python--pip/needs-helper"
+
+# One file made from another gets the versions that this update gives the other.
+mkdir ../layers
+cd ../layers || exit 1
+mise use uv@0.14.0
+echo "needs-helper" >requirements.in
+printf 'needs-helper==1.0\nhelper==1.0\n' >requirements.txt
+printf -- '-c requirements.txt\nhelper\n' >dev.in
+echo "helper==1.0" >dev-requirements.txt
+pip-compile -q --no-emit-index-url requirements.in
+mise x -- uv pip compile -q dev.in -o dev-requirements.txt
+assert_contains "cat dev-requirements.txt" "helper==1.0"
+mkdir sub
+printf -- '-c ../requirements.txt\nhelper\n' >sub/dev.in
+echo "helper==1.0" >sub/dev-requirements.txt
+(cd sub && mise x -- uv pip compile -q dev.in -o dev-requirements.txt)
+assert_contains "cat sub/dev-requirements.txt" "helper==1.0"
+# Settings above the project only matter if they are for the tool.
+printf '[tool.other]\nkey = 1\n' >../pyproject.toml
+mise deps upgrade pip
+assert_contains "cat sub/dev-requirements.txt" "helper==2.0"
+assert_contains "cat requirements.txt" "helper==2.0"
+assert_contains "cat dev-requirements.txt" "helper==2.0"
+assert_not_contains "cat dev-requirements.txt" "/project"
+
+# So does one that pins none of the packages that were asked for.
+mkdir ../follow
+cd ../follow || exit 1
+mise use uv@0.14.0
+echo "needs-helper" >requirements.in
+printf 'needs-helper==1.0\nhelper==1.0\n' >requirements.txt
+printf -- '-c requirements.txt\nhelper\n' >dev.in
+printf 'helper==1.0\n' | tee uv-requirements.txt >pip-requirements.txt
+mise x -- uv pip compile -q requirements.in -o requirements.txt
+mise x -- uv pip compile -q dev.in -o uv-requirements.txt
+pip-compile -q --no-emit-index-url --output-file=pip-requirements.txt dev.in
+assert_contains "cat uv-requirements.txt" "helper==1.0"
+assert_contains "cat pip-requirements.txt" "helper==1.0"
+mise deps upgrade pip --package needs-helper
+assert_contains "cat requirements.txt" "needs-helper==2.0"
+assert_contains "cat requirements.txt" "helper==2.0"
+assert_contains "cat uv-requirements.txt" "helper==2.0"
+assert_contains "cat pip-requirements.txt" "helper==2.0"
+
+# A breaking update that comes along with another one is not in its group.
+mkdir ../along
+cd ../along || exit 1
+mise use uv@0.14.0
+echo "wants-helper" >requirements.in
+printf 'wants-helper==1.0\nhelper==1.0\n' >requirements.txt
+mise x -- uv pip compile -q requirements.in -o requirements.txt
+cat >>mise.toml <<'TOML'
+[upgrade_prs.groups.python]
+pip = ["wants-helper"]
+breaking = "separate"
+minimum_release_age = "0s"
+TOML
+git init -q
+git add -A
+git -c user.name=t -c user.email=t@example.com commit -qm init
+assert_contains "mise upgrade --pr --dry-run --group python 2>&1" "its update has a breaking one of helper"
+sed -i.bak 's/"separate"/"together"/' mise.toml
+assert_contains "mise upgrade --pr --dry-run --group python 2>&1" "wants-helper"
+
+# pip only knows the versions for its own Python, so a package that has a pin for
+# each stays, and mise says so.
+mkdir "$HOME/several"
+cd "$HOME/several" || exit 1
+cat >requirements.txt <<'TXT'
+django==4.2 ; python_version < "3.12"
+django==5.2 ; python_version >= "3.12"
+TXT
+assert_contains "mise deps upgrade pip --package django 2>&1" "leaving django as it is: it has several requirements"
+assert_contains "mise deps upgrade pip 2>&1" "it has several requirements for different environments"
+
+# Settings for the build of one package go to pip with it, and stay in the file.
+mkdir "$HOME/settings"
+cd "$HOME/settings" || exit 1
+printf '%s\n' "--index-url $AUTH" "django==4.2 --config-settings=a=b" "internal==1.0 -C a=b" >requirements.txt
+mise deps upgrade pip
+assert "tail -2 requirements.txt" "django==6.1.2 --config-settings=a=b
+internal==2.0 -C a=b"
+
+# mise raises no pin to a prerelease, so what needs one is not raised that far.
+mkdir "$HOME/early"
+cd "$HOME/early" || exit 1
+printf '%s\n' "--index-url $AUTH" "--pre" "early==1.0" "needs-early==1.0" >requirements.txt
+assert_contains "mise deps upgrade pip 2>&1" "leaving early as it is: mise does not raise a pin to 2.0rc1"
+assert "tail -2 requirements.txt" "early==1.0
+needs-early==1.5"

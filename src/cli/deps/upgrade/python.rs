@@ -22,7 +22,7 @@ pub(super) use crate::backend::pipx::normalize_package_name as normalize;
 
 /// Whether `provider` locks Python packages, whose names it normalizes.
 pub(super) fn names(provider: &str) -> bool {
-    matches!(provider, "uv" | "poetry")
+    matches!(provider, "uv" | "poetry" | "pip")
 }
 
 /// A requirement such as `django[argon2] >=4.2,<5 ; python_version >= "3.10"`.
@@ -549,8 +549,10 @@ impl Manifests {
 
     /// Plans raising the requirements of `names` that refuse the release they
     /// have to take of the ones in `newest`. `locked` has those of the project.
+    /// Changes name files relative to `root`.
     pub(super) fn raise<'a>(
         &self,
+        root: &Path,
         names: &BTreeSet<&str>,
         locked: impl Fn(&str) -> Vec<&'a str>,
         newest: impl Fn(&str) -> Vec<&'a str>,
@@ -589,7 +591,7 @@ impl Manifests {
                         .is_none_or(|old| clauses::is_breaking(&old.text, target)),
                 };
                 plan.changes.push(bump::Change {
-                    path: path.strip_prefix(self.root())?.into(),
+                    path: path.strip_prefix(root)?.into(),
                     name: found.name.clone(),
                     from: specifier.to_string(),
                     to,

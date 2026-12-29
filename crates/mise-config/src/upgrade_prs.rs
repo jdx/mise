@@ -144,7 +144,7 @@ impl UpgradePrsConfig {
     }
 }
 
-/// one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, poetry, uv, composer, nuget, maven, gradle, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes
+/// one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, poetry, uv, composer, nuget, maven, gradle, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, pip, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes
 // No deny_unknown_fields: the provider keys are the flattened map.
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct UpgradePrGroup {
@@ -172,10 +172,10 @@ pub struct UpgradePrGroup {
     /// packages exempt from minimum_release_age: crates, npm, Composer, NuGet, Maven and Gradle packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules
     #[serde(default)]
     pub age_exclude: Vec<String>,
-    /// project-relative files or directories the nuget, maven, gradle, docker, kubernetes, helm and terraform providers skip
+    /// project-relative files or directories the nuget, maven, gradle, docker, kubernetes, helm, terraform and pip providers skip
     #[serde(default)]
     pub exclude_paths: Vec<String>,
-    /// packages this group leaves as they are: globs of cargo, npm, go, bundler, composer, nuget, maven, gradle, poetry, uv and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. Custom `run` providers update everything, so a group that takes one cannot set it
+    /// packages this group leaves as they are: globs of cargo, npm, go, bundler, composer, nuget, maven, gradle, poetry, uv, pip and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. Custom `run` providers update everything, so a group that takes one cannot set it
     #[serde(default)]
     pub exclude_packages: Vec<String>,
     /// the versions this group may take of cargo or npm packages, by a glob of package names: a range as Cargo or npm writes one, such as typescript = "<7". Newer releases within the range still arrive. Only for groups that take no other provider

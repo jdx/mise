@@ -354,9 +354,9 @@ groups or use the built-in ones:
 - **Waiting** lists newer releases that are too young for the group's
   `minimum_release_age`. A provider that refreshes its lockfile as a whole does
   not say which releases it held back, so only tools, actions, images, `bump`
-  updates and custom providers with a `plan` command are listed. Releases for `uv`
-  and `poetry`
-  are not listed, because looking at one that is too young could run its build code.
+  updates and custom providers with a `plan` command are listed. Releases for `uv`,
+  `poetry` and `pip` are not listed, because looking at one that is too young could
+  run its build code.
 - **Waiting for a build** lists tools whose newer release has no build for a
   platform that `mise.lock` has. The group leaves those tools at their locked
   version and updates the others.

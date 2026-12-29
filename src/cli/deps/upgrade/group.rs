@@ -43,7 +43,7 @@ pub(in crate::cli) fn excluding_paths() -> String {
 /// Whether `age_exclude` can exempt a package of `provider`. These look for
 /// releases themselves, with one age for all.
 pub(in crate::cli) fn exempts_packages(provider: &str) -> bool {
-    !matches!(provider, "bundler" | "poetry" | "uv")
+    !matches!(provider, "bundler" | "pip" | "poetry" | "uv")
 }
 
 /// Which of a provider's packages a group takes.
@@ -748,7 +748,12 @@ fn options(req: &Request) -> DepsUpgrade {
         allowed_version: vec![],
         keep_tags: req.keep_tags,
         security: req.security,
-        age_exclude: req.age_exclude.clone(),
+        without_breaking: req.breaking == Some(false),
+        // It can be for another provider of the group.
+        age_exclude: match exempts_packages(&req.provider) {
+            true => req.age_exclude.clone(),
+            false => vec![],
+        },
         json: false,
         dry_run: req.dry_run,
         // Keeps the token that publishes the pull request from the tools
@@ -1602,6 +1607,30 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn an_exemption_is_only_for_the_providers_that_have_one() {
+        let exempt = |provider: &str| {
+            let req = Request {
+                provider: provider.into(),
+                selection: Selection::All,
+                bump: false,
+                minimum_release_age: Some("7d".into()),
+                age_exclude: vec!["react".into()],
+                exclude_paths: vec![],
+                exclude_packages: vec![],
+                allowed_versions: IndexMap::new(),
+                keep_tags: false,
+                dry_run: true,
+                breaking: None,
+                held: vec![],
+                security: false,
+            };
+            options(&req).age_exclude
+        };
+        assert_eq!(exempt("docker"), ["react"]);
+        assert!(exempt("pip").is_empty());
+    }
 
     #[test]
     fn go_mod_requires_lines_and_blocks() {

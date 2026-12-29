@@ -49,6 +49,7 @@ pub const UPGRADE_PROVIDERS: &[&str] = &[
     "git-submodule",
     "nix",
     "terraform",
+    "pip",
 ];
 
 /// Refresh the project's dependencies in a temporary copy of the listed files.

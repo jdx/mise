@@ -19,7 +19,7 @@ use super::known::{InUse, ReadAt};
 use super::submodules::{self, Gitlinks};
 use super::{
     DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, composer, flakes, gradle, helm,
-    maven, nuget, terraform,
+    maven, nuget, requirements, terraform,
 };
 
 /// Every planner, in the order mise's own groups run them.
@@ -35,6 +35,7 @@ const PLANNERS: &[&dyn Planner] = &[
     &submodules::Submodules,
     &flakes::Flake,
     &terraform::Terraform,
+    &requirements::Pip,
 ];
 
 /// A provider that works out its edits ahead.

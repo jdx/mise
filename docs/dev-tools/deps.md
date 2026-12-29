@@ -615,6 +615,78 @@ Poetry may run a package's build code to learn its dependencies when the package
 has no wheel, and it installs and loads the plugins that
 `tool.poetry.requires-plugins` names.
 
+### Pinned Python requirements {#requirements}
+
+`mise deps upgrade pip` moves the `==` pins in requirements files to newer
+releases, including new major versions:
+
+```sh
+mise deps upgrade pip --dry-run
+mise deps upgrade pip --package django
+mise deps upgrade pip --exclude-package 'pytest*' --exclude-path docs
+```
+
+It reads the files whose name has `requirements` or `constraints` in it and ends in
+`.txt` or `.pip`. A `-`, `_` or `.` has to separate that word from others, as in
+`dev-requirements.txt` or `requirements-3.txt`. It also reads every `.txt` file in a directory called `requirements`, and the files
+they include with `-r` and `-c`. Files that Git ignores are left out.
+
+- **Files you write yourself:** pip looks for releases that fit together, with a
+  copy in which each pin is a lower bound, and mise changes only the versions.
+  Extras, markers, comments and line endings stay. A range such as `>=2,<3` stays
+  too, and limits what the pins can move to. Nothing is installed.
+- **Files that `pip-compile` or `uv pip compile` wrote:** mise runs the command
+  that the file names again, from the directory where its inputs are, with an
+  option to upgrade. Hashes are written anew. With
+  `--package`, `pip-compile` keeps every other version, so also name a package
+  that has to move along; uv moves it by itself. A command with an option that can
+  run something else, such as `--pip-args`, is not run, and the file is left as
+  it is.
+- **Files with hashes that nobody generated,** and files that another program
+  generated: mise leaves them as they are and says so.
+
+pip, `pip-compile` or uv does every lookup, with its own configuration and the
+options in the files, so private indexes and their credentials work as usual.
+mise never asks an index itself. pip picks versions for the Python and the platform it runs on,
+so a pin whose marker does not match them stays. In files that you write yourself, a package
+that is pinned more than once, for different environments, stays in all of them. uv updates
+such pins in a file that it wrote. mise leaves a file alone that `pip-compile`
+wrote with another version of Python.
+
+Editable installs, paths, Git repositories and URLs stay as they are, and what
+they require limits the update only when another package needs them. pip may then
+run their build code to read that, also for a preview. mise leaves a file, and those it
+includes, alone when it cannot tell what such a package is called, because pip could
+then take one of that name from an index. For a file that
+`pip-compile` or uv wrote, they do so whenever its input names such a package, or
+is a `pyproject.toml` with dynamic dependencies. All of them may also run the build
+code of a package from an index that has no wheel. A line `--only-binary :all:` in the
+file prevents that. For a file that a tool wrote, the option has to be in the input
+or in the command that the file names.
+
+A constraints file that you write yourself is left alone when no requirements file
+includes it, because pip finds versions only for something to install. When one
+generated file is made from another, such as `dev.in` with `-c requirements.txt`, mise
+updates them in that order, and moves the versions they share in both.
+In a group with `breaking = "separate"`, the ordinary pull request leaves a generated
+file as it is when its update would also take a breaking release of a package that the
+group does not list. When a listed package has a breaking update in the file too, the
+separate pull request has both.
+
+mise's built-in [update pull requests](/dev-tools/upgrade-prs.html) leave these
+files alone, because they wait for releases to age and many systems have an older
+pip. Add a group to update them:
+
+```toml
+[upgrade_prs.groups.python]
+pip = ["*"]
+breaking = "separate"
+```
+
+`--minimum-release-age` needs an index that says when a release was uploaded. For
+files that you write yourself or that `pip-compile` wrote, it also needs pip 26.0
+or newer.
+
 ### PHP packages {#composer}
 
 `mise deps upgrade composer` updates `composer.lock` with the project's own

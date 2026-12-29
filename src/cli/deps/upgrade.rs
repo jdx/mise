@@ -26,6 +26,7 @@ mod pins;
 pub(in crate::cli) mod planner;
 mod poetry;
 mod python;
+mod requirements;
 pub(in crate::cli) mod submodules;
 mod terraform;
 mod tools;
@@ -85,6 +86,9 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// Select terraform explicitly to update .terraform.lock.hcl files here and in
 /// subdirectories. Add --bump to raise provider and module constraints in *.tf
 /// files. Neither Terraform nor OpenTofu is run.
+/// Select pip explicitly to update the versions pinned in requirements files.
+/// pip finds the releases for files that you write yourself. pip-compile or uv
+/// write theirs again, and uv does so without pip.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
 /// Go updates go.mod and go.sum together, with workspace mode disabled.
@@ -133,7 +137,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
-    /// Skip this project-relative file or directory with nuget, maven, gradle, docker, kubernetes, helm or terraform (repeatable)
+    /// Skip this project-relative file or directory with nuget, maven, gradle, docker, kubernetes, helm, terraform or pip (repeatable)
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 
@@ -160,6 +164,11 @@ pub(super) struct DepsUpgrade {
     /// `[upgrade_prs]` groups do, rather than pin it to a commit or digest.
     #[usage(skip)]
     keep_tags: bool,
+
+    /// Leave a file alone when updating it takes a breaking release of a package
+    /// that the plan does not list, as a group that separates those does.
+    #[usage(skip)]
+    without_breaking: bool,
 
     /// Take only the releases that fix an advisory, as `--pr-security` does.
     #[usage(skip)]
@@ -1329,7 +1338,7 @@ fn bumps(provider: &str) -> bool {
 /// Whether finding releases for `provider` can run code from them: its package
 /// manager builds one without a wheel to read what that requires.
 pub(in crate::cli) fn builds_releases(provider: &str) -> bool {
-    matches!(provider, "uv" | "poetry")
+    matches!(provider, "uv" | "poetry" | "pip")
 }
 
 /// Whether `provider`, a built-in package manager, can refresh its lockfile for
