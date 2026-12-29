@@ -397,26 +397,27 @@ fn removes_a_batch_at_a_time() -> Result<()> {
     assert_eq!(fixture.collect()?, BATCH);
     assert_eq!(fixture.collect()?, 1);
     assert_eq!(fixture.collect()?, 0);
-    // Also of several unfinished ones of the same sources.
+    // Also of several without a pin of the same sources.
     let dir = fixture.finished(101)?;
-    let unfinished = || -> Result<usize> { Ok(fs::read_dir(&dir)?.count() - 1) };
+    let unpinned = || -> Result<usize> { Ok(fs::read_dir(&dir)?.count() - 1) };
     let abandon = || -> Result<()> {
         for n in 0..BATCH + 2 {
             let build = dir.join(format!("{n:0>16}"));
             private_dir(&build)?;
+            fs::write(build.join("receipt"), "{}")?;
             fs::File::open(build)?.set_modified(fixture.now - DAY * 8)?;
         }
         Ok(())
     };
     abandon()?;
     fixture.collect()?;
-    assert_eq!(unfinished()?, 2);
+    assert_eq!(unpinned()?, 2);
     fixture.collect()?;
-    assert_eq!(unfinished()?, 0);
+    assert_eq!(unpinned()?, 0);
     abandon()?;
     let place = (&*fixture.root, &*fixture.data);
     collect(place, fixture.now, None, Pass::OnDemand { dry_run: false })?;
-    assert_eq!(unfinished()?, 0);
+    assert_eq!(unpinned()?, 0);
     Ok(())
 }
 
@@ -515,5 +516,47 @@ fn a_project_that_may_only_be_out_of_reach_is_not_deleted() -> Result<()> {
     fs::write(&record, origin.to_string())?;
     fixture.used(&build, 90)?;
     assert_eq!(fixture.collect()?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_build_without_its_inputs_goes_with_the_note_of_that() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let old = fixture.build(1, "default", "one", 90)?;
+    fixture.build(2, "default", "two", 0)?;
+    generation::mark_spent(&old)?;
+    super::super::remove_inputs(&fixture.root, &fixture.data)?;
+    let id = "a".repeat(16);
+    assert!(!old.join(&id).join("store").exists() && old.join(&id).join("receipt").exists());
+    assert_eq!(fixture.removing()?, 0);
+    let selections = selections(&fixture.root, &fixture.data, fixture.now)?;
+    let selection = selections.iter().find(|s| s.dir == old).unwrap();
+    assert!(selection.is_finished() && old.join(".emptied").exists());
+    // Interrupted before it moves the folder. The next build in it has its inputs.
+    selection.forget()?;
+    assert!(!fixture.pin(&old).exists() && !old.join(".emptied").exists());
+    Ok(())
+}
+
+#[test]
+fn unfinished_builds_are_removed_at_once_but_not_through_a_link() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let build = fixture.build(1, "default", "one", 0)?;
+    let killed = build.join("b".repeat(16));
+    fs::create_dir(&killed)?;
+    let local = fixture.root.join("runtime/local");
+    let elsewhere = fixture.data.join("elsewhere");
+    fs::rename(&local, &elsewhere)?;
+    symlink(&elsewhere, &local)?;
+    let remove = |dry_run| super::super::remove_unfinished(&fixture.root, dry_run);
+    assert!(remove(false).is_err() && killed.exists());
+    fs::remove_file(&local)?;
+    fs::rename(&elsewhere, &local)?;
+    // A build that runs holds the root, which does not matter here.
+    let _held = hold(&fixture.root)?;
+    assert_eq!(remove(true)?, 1);
+    assert!(killed.exists());
+    assert_eq!(remove(false)?, 1);
+    assert!(!killed.exists() && build.join("a".repeat(16)).exists());
     Ok(())
 }

@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+
+# With a release age, `mise deps upgrade` still takes a release that fixes an
+# advisory for what is locked, for uv, Bundler and GitHub Actions. Later releases
+# wait. Stand-ins answer for OSV.dev, PyPI and RubyGems, and for the package
+# managers.
+
+export MISE_EXPERIMENTAL=1
+API_LOG="$PWD/api.log"
+touch "$API_LOG"
+
+start_http_server --handler - "$API_LOG" <<'PY'
+import datetime
+import http.server
+import io
+import json
+import os
+import sys
+import zipfile
+
+LOG = sys.argv[1]
+now = datetime.datetime.now(datetime.timezone.utc)
+days = lambda n: (now - datetime.timedelta(days=n)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def advisory(id, ecosystem, name, fixed):
+    ranges = [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": fixed}]}]
+    affected = {"package": {"ecosystem": ecosystem, "name": name}, "ranges": ranges}
+    return {"id": id, "summary": "It is bad", "affected": [affected]}
+
+
+ADVISORIES = {
+    "PYSEC-1": advisory("PYSEC-1", "PyPI", "demo", "1.0.1"),
+    "GHSA-gem": advisory("GHSA-gem", "RubyGems", "demo", "1.0.0.1"),
+}
+AFFECTED = {("PyPI", "1.0.0"): "PYSEC-1", ("RubyGems", "1.0.0"): "GHSA-gem"}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, body, status=200):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        with open(LOG, "a") as f:
+            f.write(json.dumps({"path": self.path}) + "\n")
+        if os.path.exists(LOG + ".down"):
+            return self.send({}, 404)
+        if self.path == "/pypi/demo/1.0.1/json":
+            return self.send({"urls": [{"upload_time_iso_8601": days(3)}]})
+        if self.path == "/gems/demo.json":
+            versions = {"1.0.2": 1, "1.0.0.1": 3, "1.0.0": 900}
+            return self.send([{"number": n, "created_at": days(age)} for n, age in versions.items()])
+        if self.path == "/export/GitHub%20Actions/all.zip":
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as archive:
+                entry = advisory("GHSA-act", "GitHub Actions", "owner/bad", "1.0.1")
+                archive.writestr("GHSA-act.json", json.dumps(entry))
+            return self.send(data.getvalue())
+        found = ADVISORIES.get(self.path.removeprefix("/osv/v1/vulns/"))
+        return self.send(found or {}, 200 if found else 404)
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        with open(LOG, "a") as f:
+            f.write(json.dumps({"path": self.path, "body": body}) + "\n")
+        if os.path.exists(LOG + ".down"):
+            return self.send({}, 404)
+        results = []
+        for query in body["queries"]:
+            package = query["package"]
+            id = AFFECTED.get((package["ecosystem"], query["version"]))
+            known = id and ADVISORIES[id]["affected"][0]["package"] == package
+            results.append({"vulns": [{"id": id}]} if known else {})
+        self.send({"results": results})
+PY
+server="http://127.0.0.1:$HTTP_PORT"
+export MISE_URL_REPLACEMENTS="{\"https://api.osv.dev\": \"$server/osv\", \"https://osv-vulnerabilities.storage.googleapis.com\": \"$server/export\", \"https://pypi.org/pypi\": \"$server/pypi\", \"https://rubygems.org/api/v1/versions\": \"$server/gems\"}"
+
+mkdir bin
+cat >mise.toml <<'TOML'
+[env]
+_.path = ["./bin"]
+TOML
+
+# uv takes the release the advisory names, and not the one after it.
+touch pyproject.toml
+cat >bin/uv <<'SH'
+#!/bin/sh
+[ "$*" != "workspace dir" ] || exec pwd
+echo "$*" >>uv.calls
+lock() {
+  printf '[[package]]\nname = "demo"\nversion = "%s"\nsource = { registry = "https://pypi.org/simple" }\nsdist = { url = "x", upload-time = "%s" }\n' "$1" "$2" >uv.lock
+}
+young=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+case "$*" in
+  *--exclude-newer-package=*) [ ! -e uv-fails ] || exit 1 ;;
+esac
+case "$*" in
+  *--upgrade-package=demo==1.0.1*) lock 1.0.1 "$young" ;;
+  *--exclude-newer-package=demo=*) [ -e only-fix ] && lock 1.0.1 "$young" || lock 0.9.9 "$young" ;;
+  *) lock 1.0.0 2020-01-01T00:00:00Z ;;
+esac
+SH
+cat >bin/bundle <<'SH'
+#!/bin/sh
+echo "$*" >>bundle.calls
+for arg; do case $arg in --lockfile=*) lock=${arg#*=} ;; esac; done
+case "$*" in
+  *"--cooldown=3 --update demo --conservative --patch") sed 's/demo (.*/demo (1.0.0.1)/; s/internal (1.0.0)/internal (1.1.0)/' "$lock" >new && cat new >"$lock" ;;
+  *"--cooldown=7 --update") [ ! -e demo-moves ] || { sed 's/demo (.*/demo (1.0.0.0.1)/' "$lock" >new && cat new >"$lock"; } ;;
+  *) exit 1 ;;
+esac
+SH
+chmod +x bin/*
+uv_lock() {
+  printf '[[package]]\nname = "demo"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n\n[[package]]\nname = "secret"\nversion = "1.0.0"\nsource = { registry = "https://pypi.corp.example/simple" }\n' >uv.lock
+}
+uv_lock
+upgrade="mise deps upgrade --minimum-release-age 7d"
+touch only-fix
+assert_succeed "$upgrade uv"
+assert_contains "cat uv.lock" 'version = "1.0.1"'
+assert "wc -l <uv.calls | tr -d ' '" "1"
+# A package from another index is not named to OSV.
+assert_contains "cat $API_LOG" '"name": "demo"'
+assert_not_contains "cat $API_LOG" "secret"
+
+# The next run does not move the fix back, though it is still young.
+assert_succeed "$upgrade uv"
+assert_contains "cat uv.lock" 'version = "1.0.1"'
+
+# When uv takes another young release, it is told to take the fix.
+rm only-fix uv.calls
+uv_lock
+assert_succeed "$upgrade uv"
+assert_contains "cat uv.lock" 'version = "1.0.1"'
+assert_contains "tail -1 uv.calls" "--upgrade-package=demo==1.0.1"
+
+# When uv fails with the exception, the update runs without it and says why.
+touch uv-fails
+uv_lock
+assert_contains "$upgrade uv 2>&1" "demo 1.0.1 fixes an advisory, but waits for the release age, as uv failed with it: updating "
+assert_contains "cat uv.lock" 'version = "1.0.0"'
+rm uv-fails
+
+# Without an answer from OSV every release waits, and the update still runs.
+touch "$API_LOG.down"
+rm uv.calls
+uv_lock
+assert_contains "$upgrade uv 2>&1" "could not look up advisories"
+assert_not_contains "cat uv.calls" "exclude-newer-package"
+rm "$API_LOG.down"
+
+# Bundler gets a shorter cooldown for the one gem.
+touch Gemfile
+cat >Gemfile.lock <<'LOCK'
+GEM
+  remote: https://rubygems.org/
+  specs:
+    demo (1.0.0)
+
+PLATFORMS
+  ruby
+
+DEPENDENCIES
+  demo
+LOCK
+cp Gemfile.lock Gemfile.lock.before
+assert_succeed "$upgrade bundler"
+assert_contains "cat Gemfile.lock" "demo (1.0.0.1)"
+assert "wc -l <bundle.calls | tr -d ' '" "2"
+
+# Also when the ordinary update moves the gem first, to a release without the fix.
+cp Gemfile.lock.before Gemfile.lock
+touch demo-moves
+assert_succeed "$upgrade bundler"
+assert_contains "cat Gemfile.lock" "demo (1.0.0.1)"
+rm demo-moves
+
+# When the fix needs a gem from another source too, that has no date to go by, and
+# rubygems.org is not told its name.
+cat >Gemfile.lock <<'LOCK'
+GEM
+  remote: https://gems.corp.example/
+  specs:
+    internal (1.0.0)
+
+GEM
+  remote: https://rubygems.org/
+  specs:
+    demo (1.0.0)
+LOCK
+assert_contains "$upgrade bundler 2>&1" "demo 1.0.0.1 fixes an advisory, but is not taken before the release age"
+assert_contains "cat Gemfile.lock" "demo (1.0.0)"
+assert_not_contains "cat $API_LOG" "internal"
+
+# An action moves to the tag that has the fix, and others stay.
+mkdir -p .github/workflows
+workflow=.github/workflows/ci.yml
+cat >"$workflow" <<'YAML'
+jobs:
+  test:
+    steps:
+      - uses: owner/bad@v1.0.0
+      - uses: owner/fine@v1.0.0
+      - uses: owner/bad/sub@v2.0.0
+YAML
+cat >bin/arbitre <<'SH'
+#!/bin/sh
+echo "$*" >>"$CALLS"
+case "$*" in
+  *"--min-age=0 --include-action=^owner/bad(/.*)?$ --action-rule=^owner/bad[/@]=cooldown:0 --include-tag={v1.0.1,1.0.1}"*)
+    # It could move more than it was asked to.
+    sed 's/@v[0-9.]*$/@v1.0.1/' .github/workflows/ci.yml >new && mv new .github/workflows/ci.yml
+    [ ! -e "$CALLS.refuse" ] || exec echo '[{"kind": "update-unverified", "message": "no provenance"}]' ;;
+  *--min-age=7*) ;;
+  *) exit 1 ;;
+esac
+echo '[]'
+SH
+chmod +x bin/arbitre
+export CALLS="$PWD/arbitre.calls"
+assert "$upgrade github-actions --dry-run --json --exclude-package owner/bad | jq -c 'map(.name)'" "[]"
+assert_succeed "$upgrade github-actions"
+assert "grep uses $workflow | tr -d ' '" "-uses:owner/bad@v1.0.1
+-uses:owner/fine@v1.0.0
+-uses:owner/bad/sub@v2.0.0"
+# Their names are not sent, as mise cannot tell which are private.
+assert_not_contains "cat $API_LOG" "owner/bad"
+sed 's/@v1.0.1/@v1.0.0/' "$workflow" >new && mv new "$workflow"
+touch "$API_LOG.down"
+assert_contains "$upgrade github-actions 2>&1" "could not look up advisories for GitHub Actions"
+assert_contains "cat $workflow" "owner/bad@v1.0.0"
+rm "$API_LOG.down"
+
+# What arbitre wrote before it refused the release does not count.
+touch "$CALLS.refuse"
+assert_contains "$upgrade github-actions 2>&1" "could not take it before the release age: no provenance"
+assert_contains "cat $workflow" "owner/bad@v1.0.0"
+
+# A tag that the project's arbitre config leaves out is not taken either.
+rm "$CALLS.refuse"
+printf 'update:\n  include-tags: v1.0.0\n' >.github/arbitre.yaml
+assert_contains "$upgrade github-actions 2>&1" 'owner/bad 1.0.1 fixes an advisory, but `include-tags` in the arbitre config leaves it out'
+assert_contains "cat $workflow" "owner/bad@v1.0.0"

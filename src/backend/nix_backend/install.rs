@@ -2,7 +2,7 @@ use super::catalog::Pin;
 use super::roots::{self, ID_LEN, private, validate_root};
 use super::{CACHE, Output, gc};
 use crate::config::{Settings, SettingsExt};
-use eyre::{Result, ensure, eyre};
+use eyre::{Result, WrapErr, ensure, eyre};
 use futures_util::TryStreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::fs::{self, File};
@@ -57,6 +57,21 @@ pub(super) fn has_build(fetch: impl Fn(&str) -> io::Result<Reader>, store_path: 
     jdix_lib::narinfo_path(store_path)
         .and_then(|key| read_text(fetch, &key).ok())
         .is_some_and(|text| text.lines().any(|line| line == wanted))
+}
+
+/// Whether the cache surely has no build of `store_path`. An error if that is not known.
+pub(super) fn is_missing(
+    fetch: impl Fn(&str) -> io::Result<Reader>,
+    store_path: &str,
+) -> Result<bool> {
+    let key = jdix_lib::narinfo_path(store_path).ok_or_else(|| eyre!("invalid Nix output path"))?;
+    match read_text(&fetch, &key) {
+        Ok(_) => Ok(false),
+        Err(err) if is_miss(&key, &err) && is_cache(&fetch) => Ok(true),
+        Err(err) => {
+            Err(eyre::Report::new(err).wrap_err(format!("asking the Nix cache for {store_path}")))
+        }
+    }
 }
 
 pub(super) fn download(client: &reqwest::Client, origin: &str, key: &str) -> io::Result<Reader> {
@@ -279,7 +294,7 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(&payload)?;
     // Only save metadata after verification. Recheck signatures and the
     // root digest even when all the inputs came from the local cache.
-    let metadata = root.join(format!("{}.json", output.metadata_key()));
+    let metadata = metadata(&root, output);
     let mut infos = gc::load_infos(&metadata)?;
     let store = root.join("store");
     let client = Default::default();
@@ -337,6 +352,69 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Build the package as `mise nix build` does with `env`, which takes a signed copy if the cache has one
+/// by now, and link the slot to the result.
+pub(super) async fn install_built(
+    output: &Output,
+    slot: &Path,
+    env: std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    let tool = output
+        .tool()
+        .ok_or_else(|| eyre!("only a package from nixpkgs can be built"))?;
+    let record = tool.record();
+    let selected = record.selection.clone();
+    let name = format!("nix:{}@{}", selected.attr, selected.version);
+    let source = super::nixpkgs::locked_source(&selected.source_nar_hash)?;
+    let package = super::flake::Package {
+        source,
+        record: selected,
+    };
+    let built = super::flake::build_tool(package, env)
+        .await
+        .wrap_err_with(|| format!("building {name}"))?;
+    let path = built.path.as_path();
+    check_program(path, &record.main_program).wrap_err_with(|| format!("checking {name}"))?;
+    let prefix = path
+        .ancestors()
+        .nth(2)
+        .ok_or_else(|| eyre!("unexpected Nix build at {}", path.display()))?;
+    fs::create_dir_all(slot)?;
+    let link = slot.canonicalize()?.join(super::BUILT_LINK);
+    // Recorded first: cleanup would remove a build whose link it does not know.
+    super::flake::keep_build(path, Some(&link))?;
+    symlink(prefix, &link)?;
+    File::create_new(slot.join(".mise-nix-record"))?
+        .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
+    link_siblings(path, slot)?;
+    symlink(path.join("bin"), slot.join("bin"))?;
+    gc::sync_dir(slot)?;
+    built.finish();
+    Ok(())
+}
+
+/// Where an installed signed package has its cache metadata.
+pub(super) fn metadata(root: &Path, output: &Output) -> PathBuf {
+    root.join(format!("{}.json", output.metadata_key()))
+}
+
+/// A tool needs its main program. One that the package does not declare is a guess, and then
+/// any other program will do.
+fn check_program(package: &Path, main: &str) -> Result<()> {
+    let bin = package.join("bin");
+    let runs = |path: &Path| {
+        fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    let found = runs(&bin.join(main))
+        || bin.is_dir()
+            && bin.read_dir()?.flatten().any(|entry| {
+                !entry.file_name().as_bytes().starts_with(b".") && runs(&entry.path())
+            });
+    ensure!(found, "the package has no program to run");
+    Ok(())
+}
+
 /// Write to `slot`, which can be on another disk than the store. An error about a full disk
 /// names the slot then.
 fn in_slot(slot: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -374,7 +452,12 @@ fn link_siblings(package: &Path, slot: &Path) -> Result<()> {
 /// Complete a slot from a mise that only linked `bin`. Call this under the
 /// slot and publication locks.
 pub(super) fn complete_slot(slot: &Path) -> Result<()> {
-    let prefix = fs::read_link(slot.join(".mise-nix"))?;
+    let prefix = match fs::read_link(slot.join(".mise-nix")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::read_link(slot.join(super::BUILT_LINK))?
+        }
+        other => other?,
+    };
     let bin = fs::read_link(slot.join("bin"))?;
     let package = bin
         .parent()
@@ -483,6 +566,34 @@ fn check_prefix(root: &Path, prefix: &Path, slot: &Path) -> Result<()> {
 pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::OpenOptionsExt;
+
+    #[test]
+    fn only_a_definite_miss_is_a_reason_to_build() {
+        const PATH: &str = "/nix/store/00000000000000000000000000000000-tool";
+        let missing = |narinfo: u16, cache: bool| {
+            let fetch = |key: &str| -> io::Result<Reader> {
+                let status = match key {
+                    "nix-cache-info" if cache => {
+                        return Ok(Box::new(&b"StoreDir: /nix/store\n"[..]));
+                    }
+                    "nix-cache-info" => 404,
+                    _ => narinfo,
+                };
+                if status == 200 {
+                    return Ok(Box::new(&b"StorePath: x"[..]));
+                }
+                let status = reqwest::StatusCode::from_u16(status).unwrap();
+                Err(io::Error::other(HttpStatus(status)))
+            };
+            is_missing(fetch, PATH).ok()
+        };
+        assert_eq!(missing(200, true), Some(false));
+        assert_eq!(missing(404, true), Some(true));
+        // Nothing is there at all, or the server refuses or is broken.
+        for (narinfo, cache) in [(404, false), (403, true), (500, true)] {
+            assert_eq!(missing(narinfo, cache), None, "{narinfo}");
+        }
+    }
 
     #[test]
     fn a_full_disk_of_the_slot_is_not_blamed_on_the_store() {

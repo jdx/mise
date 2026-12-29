@@ -255,7 +255,7 @@ pub(super) struct FixedAdvisory {
     pub id: String,
     pub tool: String,
     pub version: String,
-    /// The lockfile that no longer has the version. `None` for a tool.
+    /// The lockfile that no longer has the version. `None` for a tool or an action.
     pub lockfile: Option<PathBuf>,
     pub summary: String,
     pub url: String,
@@ -1527,6 +1527,7 @@ where
         .iter()
         .flat_map(|planned| planned.changes.iter().cloned())
         .collect_vec();
+    advisories.extend(fixed_action_advisories(&root, &changes).await);
     let lock_changes = lockfile_changes(git, &start.head.commit, &files, &start.project.locks);
     // A planned change names its file relative to the project.
     let project = canonical(&std::env::current_dir()?);
@@ -2781,6 +2782,46 @@ async fn fixed_package_advisories(
         }
     }
     fixed
+}
+
+/// The advisories for GitHub Actions that the update fixes.
+async fn fixed_action_advisories(
+    root: &Path,
+    changes: &[deps_upgrade::PlannedChange],
+) -> Vec<FixedAdvisory> {
+    let actions = changes
+        .iter()
+        .filter(|change| change.planner == Some("github-actions"))
+        .map(|change| {
+            let (from, to) = change.shown();
+            (change.name.as_str(), from, to)
+        })
+        .unique()
+        .collect_vec();
+    if actions.is_empty() {
+        return vec![];
+    }
+    let fixed = async {
+        let used = deps_upgrade::action_references(root)?;
+        deps_upgrade::advisories::fixed_actions(actions, &used).await
+    };
+    match fixed.await {
+        Ok(found) => found
+            .into_iter()
+            .map(|found| FixedAdvisory {
+                id: found.advisory.id,
+                tool: found.package,
+                version: found.version,
+                lockfile: None,
+                summary: found.advisory.summary,
+                url: found.advisory.url,
+            })
+            .collect(),
+        Err(err) => {
+            warn!("could not look up advisories for GitHub Actions: {err:#}");
+            vec![]
+        }
+    }
 }
 
 /// Whether `body` has its rebase box ticked.
@@ -4045,6 +4086,7 @@ mod tests {
             to: to.into(),
             shown: None,
             release: None,
+            planner: None,
         }
     }
 

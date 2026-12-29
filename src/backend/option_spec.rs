@@ -615,6 +615,7 @@ mod tests {
             ),
             (BackendType::Go, &["tool_go_options"]),
             (BackendType::Http, &["tool_http_options"]),
+            (BackendType::Nix, &["tool_nix_options"]),
             (BackendType::Npm, &["tool_npm_options"]),
             (BackendType::Packslip, &["tool_packslip_options"]),
             (BackendType::Pipx, &["tool_pypi_options"]),

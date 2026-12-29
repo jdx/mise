@@ -109,6 +109,11 @@ impl Project {
         Ok(Self::path(found.root, explicit_path))
     }
 
+    /// A folder that mise wrote, so nobody has to trust it.
+    pub(super) fn own(root: &Path) -> Result<Self> {
+        Ok(Self::path(root.canonicalize()?, true))
+    }
+
     /// The folder of the flake below the root, for records.
     pub(super) fn flake_bytes(&self) -> &[u8] {
         self.flake_dir.as_os_str().as_encoded_bytes()

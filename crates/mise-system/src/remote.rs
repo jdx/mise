@@ -3950,7 +3950,7 @@ mod tests {
             expected.push("--no-xattrs".into());
         }
         expected.push("-h".into());
-        assert!(host.exclude.contains(&"*.log".to_string()));
+        assert!(host.exclude.iter().any(|i| i == "*.log"));
         for exclude in &host.exclude {
             expected.push(format!("--exclude={exclude}").into());
         }

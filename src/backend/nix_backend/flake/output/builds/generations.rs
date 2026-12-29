@@ -67,7 +67,7 @@ impl Selection {
             (Reason::Gone, Some((origin, _))) => {
                 format!("a build of {origin}, as that folder is gone")
             }
-            _ => format!("unfinished builds in {}", self.dir.display()),
+            _ => format!("what an interrupted cleanup left in {}", self.dir.display()),
         }
     }
 
@@ -107,14 +107,16 @@ impl Selection {
                 _ => {}
             }
         }
+        // Without its pin, only the note that its inputs are gone is left to remove.
+        generation::forget_emptied(&self.pin, &self.dir)?;
         match self.pin.parent() {
             Some(pins) if pins.is_dir() => gc::sync_dir(pins),
             _ => Ok(()),
         }
     }
 
-    /// Builds in here that nothing refers to and that were not touched lately, as a mise
-    /// leaves that was killed.
+    /// Finished builds in here that nothing refers to and that were not touched lately, as a
+    /// removal leaves that was killed. [generation::remove_unfinished] removes the others.
     fn leftovers(&self, now: SystemTime) -> Result<Vec<PathBuf>> {
         let mut found = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
@@ -124,6 +126,7 @@ impl Selection {
             if is_build
                 && self.pinned.as_deref() != name.to_str()
                 && entry.file_type()?.is_dir()
+                && entry.path().join("receipt").is_file()
                 && older(&entry.path(), now, GRACE)?
             {
                 found.push(entry.path());
@@ -144,7 +147,7 @@ pub(super) enum Pass {
 enum Reason {
     Replaced,
     Gone,
-    Unfinished,
+    Unpinned,
 }
 
 /// Why `selection` can go, and what of it.
@@ -205,7 +208,7 @@ fn due<'a>(
         }
         let trees = selection.leftovers(now)?;
         if !trees.is_empty() {
-            due.push((selection, Reason::Unfinished, trees));
+            due.push((selection, Reason::Unpinned, trees));
         }
     }
     Ok(due)
@@ -324,7 +327,7 @@ pub(super) fn collect(
         if pass == Pass::Automatic && doomed.len() >= BATCH {
             break;
         }
-        let finished = !matches!(reason, Reason::Unfinished);
+        let finished = !matches!(reason, Reason::Unpinned);
         if finished
             && (selection.may_be_linked(root, records.as_ref()) || needed.contains(&*selection.dir))
         {

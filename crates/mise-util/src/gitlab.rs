@@ -421,14 +421,33 @@ pub fn get_headers<U: IntoUrl>(url: U, api_url: &str) -> Result<HeaderMap> {
     }
     let lookup_host = url.host_str().unwrap_or("gitlab.com");
 
-    if let Some((token, _source)) = resolve_token_inner(lookup_host, Some(&url)) {
+    if let Some((token, source)) = resolve_token_inner(lookup_host, Some(&url)) {
         headers.insert(
             reqwest::header::AUTHORIZATION,
             tokens::bearer_header("GitLab", &token)?,
         );
+        if let Some(server) = deprecated_destination(&source, &url) {
+            tokens::warn_sent_in_the_clear(
+                "gitlab-token-over-http",
+                "GitLab",
+                &source,
+                "GITLAB_HOST",
+                &server,
+            );
+        }
     }
 
     Ok(headers)
+}
+
+/// The server that gets a token from `source` with a request to `url` only until
+/// that is removed: one where [`is_in_the_clear`]. Git's credential helpers are
+/// asked for the scheme too, so what they answer is meant for plain http.
+fn deprecated_destination(source: &TokenSource, url: &url::Url) -> Option<url::Url> {
+    if *source == TokenSource::GitCredential {
+        return None;
+    }
+    tokens::token_destination(url).filter(is_in_the_clear)
 }
 
 /// The source from which a GitLab token was resolved.
@@ -1070,6 +1089,43 @@ hosts:
             "git.example.com:8443"
         ));
         assert!(sent("http://127.0.0.1:8080/api", "127.0.0.1:8080"));
+    }
+
+    #[test]
+    fn a_token_in_the_clear_is_deprecated() {
+        let deprecated = |source, url: &str| {
+            let url = url::Url::parse(url).unwrap();
+            deprecated_destination(&source, &url).map(|to| to.to_string())
+        };
+        let http = "http://git.example.com:3000/api";
+        for source in [
+            TokenSource::EnvVar("GITLAB_TOKEN"),
+            TokenSource::TokensFile,
+            TokenSource::CredentialCommand,
+        ] {
+            assert_eq!(deprecated(source, http).as_deref(), Some(http));
+        }
+        // It was asked for this very origin.
+        assert_eq!(deprecated(TokenSource::GitCredential, http), None);
+        for url in [
+            "https://git.example.com/api",
+            "http://localhost:3000/api",
+            "http://127.0.0.1:3000/api",
+            "http://[::1]:3000/api",
+        ] {
+            assert_eq!(deprecated(TokenSource::TokensFile, url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn get_headers_still_sends_a_token_in_the_clear() {
+        let _token = TokensFileOverrideGuard::set("git.example.com");
+        let url = "http://git.example.com:3000/api";
+        let headers = get_headers(url, url).unwrap();
+        assert_eq!(
+            headers.get(reqwest::header::AUTHORIZATION).unwrap(),
+            format!("Bearer {TEST_TOKEN}").as_str()
+        );
     }
 
     #[test]

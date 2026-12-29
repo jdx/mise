@@ -107,6 +107,7 @@ impl Toolset {
             let mut new_paths = p.list_bin_paths(config, &tv).await.unwrap_or_else(|e| {
                 warn!("Error listing bin paths for {tv}: {e:#}");
                 had_error = true;
+                super::toolset_env::tool_env_failed();
                 Vec::new()
             });
             retain_path_entries(&tv, &mut new_paths);

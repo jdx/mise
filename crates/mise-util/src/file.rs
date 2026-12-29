@@ -216,7 +216,7 @@ pub fn restore_owner_access(path: &Path) -> Result<()> {
 /// walks a tree, so neither a link in the tree nor one swapped in mid-walk can redirect the
 /// change to a directory outside it. A directory the owner cannot open stops the walk.
 #[cfg(unix)]
-fn restore_owner_access_at<Fd: std::os::fd::AsFd>(
+pub fn restore_owner_access_at<Fd: std::os::fd::AsFd>(
     parent: Fd,
     name: &std::ffi::OsStr,
 ) -> Result<()> {
@@ -686,6 +686,18 @@ impl SavedLink {
             #[cfg(windows)]
             is_junction: junction::get_target(link).is_ok(),
         })
+    }
+
+    /// The same kind of link with another text. A junction cannot be relative, so
+    /// its kind is only kept for an absolute one.
+    pub fn with_text(&self, text: PathBuf) -> Self {
+        Self {
+            #[cfg(windows)]
+            is_dir: self.is_dir || self.is_junction,
+            #[cfg(windows)]
+            is_junction: self.is_junction && text.is_absolute(),
+            text,
+        }
     }
 
     /// Puts the link at `link`, replacing a link there.
