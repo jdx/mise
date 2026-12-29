@@ -196,7 +196,8 @@ CASES
   status=$(python3 interrupt.py "build .#deaf" SIGTERM mise late twice) || fail "$status"
   [[ $status == "-15 fast" ]] || fail "SIGTERM twice: $status: $(<log)"
   pkill -KILL -f "$token" || true
-  for dir in $(sed -n 's/.*it runs in \(.*\)\.$/\1/p' log); do
+  dirs=$(sed -n 's/.*it runs in \(.*\)\.$/\1/p' log)
+  for dir in $dirs; do
     [[ $dir != /tmp/* && $dir != /private/tmp/* ]] || rm -rf "$dir"
   done
   marker_stays
