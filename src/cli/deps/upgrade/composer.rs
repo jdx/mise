@@ -989,10 +989,10 @@ impl Update<'_> {
         if !self.opts.security {
             return Ok(vulnerable);
         }
-        for (name, _, new) in self.moved(resolved) {
+        for (name, old, new) in self.moved(resolved) {
             if new.is_public() && self.is_fixed(name, new) {
-                let version = [new.version.clone()].into();
-                if !self.known.are_fixed(name, version).await? {
+                let (from, to) = (&old.version, &new.version);
+                if !self.known.is_safe(name, from, to).await? {
                     vulnerable.insert(name.clone());
                 }
             }

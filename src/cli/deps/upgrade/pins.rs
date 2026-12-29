@@ -284,8 +284,8 @@ impl Rules {
             let public = pin.packages.iter();
             let public = public.filter(|package| self.known.is_public(package));
             for package in public.filter(|_| self.security) {
-                let version = [candidate.version.clone()].into();
-                if !self.known.are_fixed(package, version).await? {
+                let to = &candidate.version;
+                if !self.known.is_safe(package, from, to).await? {
                     continue 'candidates;
                 }
             }

@@ -132,26 +132,41 @@ impl Known {
     /// Whether each of `versions` of `name`, a public package, is a fix or has no
     /// advisory. They can have one that no version in the checkout has.
     pub(super) async fn are_fixed(&self, name: &str, versions: BTreeSet<String>) -> Result<bool> {
-        let affected = |version: &String| {
-            let key = (name.to_string(), version.clone());
-            self.fixes.affected.contains(&key)
-        };
-        if versions.iter().any(affected) {
-            return Ok(false);
-        }
         let fixes = self.fixes.releases.get(name);
         let is_fix = |version: &str| {
             let version = self.release(version);
             fixes.is_some_and(|fixes| version.is_some_and(|v| fixes.contains(&v)))
         };
-        let others = versions.into_iter().filter(|version| !is_fix(version));
-        let others = others
-            .map(|version| (OsvPackage::new(self.ecosystem, name), version))
-            .collect_vec();
-        if others.is_empty() {
+        let is_affected = |version: &String| {
+            let key = (name.to_string(), version.clone());
+            self.fixes.affected.contains(&key)
+        };
+        let others = versions.into_iter();
+        let others = others.filter(|version| is_affected(version) || !is_fix(version));
+        self.are_clean(name, others.collect()).await
+    }
+
+    /// Whether an update for advisories can take `to` in place of `from`: it is the
+    /// fix for that very version, or has no advisory.
+    pub(super) async fn is_safe(&self, name: &str, from: &str, to: &str) -> Result<bool> {
+        Ok(self.is_fix(name, from, to) || self.are_clean(name, vec![to.to_string()]).await?)
+    }
+
+    /// Whether none of `versions` of `name`, a public package, has an advisory.
+    async fn are_clean(&self, name: &str, versions: Vec<String>) -> Result<bool> {
+        let is_affected = |version: &String| {
+            let key = (name.to_string(), version.clone());
+            self.fixes.affected.contains(&key)
+        };
+        if versions.iter().any(is_affected) {
+            return Ok(false);
+        }
+        if versions.is_empty() {
             return Ok(true);
         }
-        let ids = audit::advisory_ids(&others).await?;
+        let versions = versions.into_iter();
+        let versions = versions.map(|version| (OsvPackage::new(self.ecosystem, name), version));
+        let ids = audit::advisory_ids(&versions.collect_vec()).await?;
         Ok(ids.iter().all(Vec::is_empty))
     }
 
