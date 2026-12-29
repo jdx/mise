@@ -3,6 +3,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::args::{BackendArg, ToolArg};
+#[cfg(nix_store)]
+use crate::backend::backend_type::BackendType;
 use crate::config::Settings;
 use crate::config::{Config, LockedProjects, SettingsExt};
 use crate::errors::split_install_result;
@@ -949,6 +951,10 @@ impl Install {
             .into_iter()
             .filter(|tr| self.include_lazy || tr.options().lazy != Some(true))
             .collect_vec();
+        #[cfg(nix_store)]
+        let uses_nix = install_candidates
+            .iter()
+            .any(|tr| tr.ba().backend_type() == BackendType::Nix);
         let mut progress = (!opts.raw && !opts.dry_run)
             .then(|| {
                 install_progress(
@@ -1050,6 +1056,11 @@ impl Install {
                 )
             })
         };
+        // An older mise installed the tools without the certificates.
+        #[cfg(nix_store)]
+        if uses_nix && !self.is_dry_run() {
+            crate::backend::nix_flake::update_certificates();
+        }
         // With nothing to install, no install syncs the skills, links mise's
         // own, or once the last `[skills]` entry has gone, prunes its link.
         let settings = Settings::get();

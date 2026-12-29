@@ -19,6 +19,8 @@ use crate::toolset::{ToolVersion, ToolVersionOptions};
 pub(crate) mod admission;
 mod catalog;
 #[cfg(nix_store)]
+mod certificates;
+#[cfg(nix_store)]
 pub mod flake;
 #[cfg(nix_store)]
 mod hosted;
@@ -294,6 +296,11 @@ impl Backend for NixBackend {
             warn_once!("{message}");
             return Err(crate::errors::Error::UnsupportedTarget(message).into());
         }
+        #[cfg(nix_store)]
+        let output = output.map_err(|error| match hosted::is_unreachable(&error) {
+            true => error.wrap_err(crate::errors::Unreachable),
+            false => error,
+        });
         Ok(output?.lock())
     }
 
@@ -367,6 +374,9 @@ impl Backend for NixBackend {
             // this poll while allowing Tokio to schedule other tasks.
             let installed = tokio::task::block_in_place(|| install::install(&output, &path));
             if let Err(err) = installed {
+                let root = roots::installation_root(&output, true)
+                    .unwrap_or_else(|_| crate::dirs::DATA.to_path_buf());
+                let err = nixpkgs::explain_full_disk(err, &root);
                 return Err(catalog::explain_not_built(&output, err).await);
             }
             tv.lock_platforms.insert(platform, lock);
@@ -389,6 +399,7 @@ impl Backend for NixBackend {
         if let Err(err) = install::complete_slot(&tv.install_path()) {
             warn!("cannot complete the Nix installation for {tv}: {err:#}");
         }
+        certificates::update();
         Ok(())
     }
 
@@ -440,7 +451,16 @@ mod tests {
         env.set("MISE_NIXPKGS_NAR", &file);
         env.set("MISE_NIXPKGS_NAR_HASH", jdix_store::source::nar_hash(&nar));
         let backend = || NixBackend::from_arg("nix:listed-once".into());
-        assert_eq!(backend().versions(false).await?.versions, ["2.3"]);
+        let report = mise_util::testing::RecordingReport::default();
+        let first = backend();
+        let versions = crate::ui::resolve_progress::scope(
+            Some(Box::new(report.clone())),
+            first.versions(false),
+        );
+        assert_eq!(versions.await?.versions, ["2.3"]);
+        let steps = ["loading nixpkgs", "evaluating nixpkgs"];
+        let steps = steps.map(|step| format!("resolving · {step}"));
+        assert_eq!(*report.0.lock().unwrap(), steps);
         // Any further lookup would fail.
         std::fs::write(&file, b"bad")?;
         assert_eq!(backend().versions(false).await?.versions, ["2.3"]);

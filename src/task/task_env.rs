@@ -171,7 +171,7 @@ impl Task {
             .iter()
             .map(|(k, (v, _))| (k.clone(), v.clone()))
             .collect();
-        config.add_redactions_excluding(
+        config.add_var_redactions_excluding(
             vars_results.redactions.iter().cloned(),
             &vars.clone().into_iter().collect(),
             &vars_results.redaction_exclusions,
@@ -252,12 +252,12 @@ impl Task {
                 (env, results)
             }
         };
-        for (k, (v, _)) in results.env {
-            env.insert(k, v);
-        }
-        for key in &results.env_remove {
-            env.remove(key);
-        }
+        crate::config::env_directive::extend_env(
+            &mut env,
+            results.env.iter().map(|(k, (v, _))| (k.clone(), v.clone())),
+        );
+        crate::config::env_directive::remove_unset(&mut env, &results.env_remove);
+        crate::config::env_directive::add_caller_spellings(&mut env, &results.caller_env_keys);
         if !results.env_paths.is_empty() {
             let mut path_env = PathEnv::from_iter(env::split_paths(
                 &env.get(&*env::PATH_KEY).cloned().unwrap_or_default(),
@@ -335,7 +335,7 @@ impl Task {
             .and_then(|v| serde::Deserialize::deserialize(v.clone()).ok())
             .unwrap_or_default();
         redaction_vars.extend(vars.clone());
-        config.add_redactions_excluding(
+        config.add_var_redactions_excluding(
             results.redactions.iter().cloned(),
             &redaction_vars,
             &results.redaction_exclusions,
@@ -424,7 +424,7 @@ impl Task {
         // registered anyway. A task *assignment* still overrides the config-level exclusion.
         let mut redaction_exclusions = config.env_results().await?.redaction_exclusions.clone();
         for key in env_results.env.keys() {
-            redaction_exclusions.remove(key);
+            crate::config::env_directive::remove_name(&mut redaction_exclusions, key);
         }
         redaction_exclusions.extend(env_results.redaction_exclusions.iter().cloned());
         config.add_redactions_excluding(
@@ -436,17 +436,16 @@ impl Task {
         let rendered_defaults = env_results.rendered_defaults.clone();
         let task_env = env_results.env.into_iter().map(|(k, (v, _))| (k, v));
         for (key, _) in task_env.clone() {
-            env_remove.remove(&key);
+            crate::config::env_directive::remove_name(&mut env_remove, &key);
             mise_keys.insert(key);
         }
         // Apply the resolved environment variables
-        env.extend(task_env.clone());
+        crate::config::env_directive::extend_env(&mut env, task_env.clone());
 
         // Remove environment variables that were explicitly unset
-        for key in &env_results.env_remove {
-            env.remove(key);
-        }
+        crate::config::env_directive::remove_unset(&mut env, &env_results.env_remove);
         env_remove.extend(env_results.env_remove);
+        crate::config::env_directive::add_caller_spellings(&mut env, &env_results.caller_env_keys);
 
         // Apply path additions from _.path directives. `env` holds the PATH the toolset built,
         // whose command wrappers stay ahead of the task's own directories.

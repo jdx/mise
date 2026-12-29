@@ -4,13 +4,16 @@ use super::{CACHE, Output, gc};
 use crate::config::{Settings, SettingsExt};
 use eyre::{Result, ensure, eyre};
 use futures_util::TryStreamExt;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::net::ToSocketAddrs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
@@ -105,6 +108,40 @@ pub(super) fn client() -> Result<reqwest::Client> {
     Ok(mise_tls::build_client(client_builder)?)
 }
 
+/// How long [optional_transport] waits for a connection, and then for more data.
+const OPTIONAL_CONNECT: Duration = Duration::from_secs(3);
+const OPTIONAL_READ: Duration = Duration::from_secs(10);
+
+fn optional_client() -> Result<reqwest::Client> {
+    optional_client_within(OPTIONAL_CONNECT)
+}
+
+fn optional_client_within(connect: Duration) -> Result<reqwest::Client> {
+    Ok(mise_tls::build_client(|| {
+        client_builder()
+            .connect_timeout(connect.min(Settings::get().http_timeout()))
+            .read_timeout(OPTIONAL_READ)
+            .dns_resolver(Arc::new(DetachedResolver))
+    })?)
+}
+
+/// Looks up names on a thread that nothing waits for. Without a network the system can take
+/// 30 seconds for that, and mise would only exit after it, however soon the request gave up.
+struct DetachedResolver;
+
+impl Resolve for DetachedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let (found, addresses) = tokio::sync::oneshot::channel();
+        let lookup = std::thread::Builder::new().spawn(move || {
+            let _ = found.send((name.as_str(), 0).to_socket_addrs());
+        });
+        Box::pin(async move {
+            lookup?;
+            Ok(Box::new(addresses.await??) as Addrs)
+        })
+    }
+}
+
 /// Binary cache requests in flight across every install in this process.
 /// Each install has its own workers, so without a shared limit their requests
 /// and open files would grow with the number of tools installed at once.
@@ -167,13 +204,6 @@ struct NixCache {
 }
 
 impl NixCache {
-    fn new(runtime: Handle) -> Result<Self> {
-        Ok(Self {
-            client: client()?,
-            runtime,
-        })
-    }
-
     fn fetch(&self, origin: &str, key: &str) -> io::Result<Reader> {
         let permit = REQUESTS.acquire();
         // The body keeps its own handle, so only the request needs this.
@@ -191,13 +221,29 @@ pub(crate) fn transport() -> impl Fn(&str) -> io::Result<Reader> + Sync {
     transport_from(CACHE)
 }
 
+/// Like [transport], for what a command can do without: it soon gives up if there is no
+/// network.
+pub(super) fn optional_transport() -> impl Fn(&str) -> io::Result<Reader> + Sync {
+    transport_with(CACHE, optional_client)
+}
+
 fn transport_from(origin: &str) -> impl Fn(&str) -> io::Result<Reader> + Sync {
+    transport_with(origin, client)
+}
+
+fn transport_with(
+    origin: &str,
+    client: fn() -> Result<reqwest::Client>,
+) -> impl Fn(&str) -> io::Result<Reader> + Sync {
     let runtime = Handle::try_current();
     let cache = OnceLock::new();
     move |key| {
         let cache = cache.get_or_init(|| {
             let runtime = runtime.as_ref().map_err(|e| e.to_string())?;
-            NixCache::new(runtime.clone()).map_err(|e| format!("{e:#}"))
+            let runtime = runtime.clone();
+            client()
+                .map(|client| NixCache { client, runtime })
+                .map_err(|e| format!("{e:#}"))
         });
         cache
             .as_ref()
@@ -212,7 +258,7 @@ pub(super) fn install(output: &Output, slot: &Path) -> Result<()> {
 
 fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     let (root, store_guard) = roots::prepare(output)?;
-    fs::create_dir_all(slot)?;
+    in_slot(slot, || Ok(fs::create_dir_all(slot)?))?;
     let owner = tempfile::NamedTempFile::new_in(&root)?;
     fs::write(owner.path(), slot.canonicalize()?.as_os_str().as_bytes())?;
     let prefix = tempfile::Builder::new()
@@ -223,9 +269,9 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     // Make the copy discoverable before any package data is written. The
     // locked slot is still marked incomplete. A retry follows this exact
     // link even if the preferred store changed in the meantime.
-    symlink(prefix.path(), slot.join(".mise-nix"))?;
+    in_slot(slot, || Ok(symlink(prefix.path(), slot.join(".mise-nix"))?))?;
     owner.persist(prefix.path().join(".owner"))?.sync_all()?;
-    gc::sync_dir(slot)?;
+    in_slot(slot, || gc::sync_dir(slot))?;
     // Transfer cleanup to the slot before materializing read-only files.
     // TempDir cannot reliably remove those on failure.
     let prefix = prefix.keep();
@@ -275,16 +321,26 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
         .ok_or_else(|| eyre!("empty Nix closure"))?;
     let bin = package.path.join("bin");
     ensure!(bin.is_dir(), "Nix output has no bin directory");
-    File::create_new(slot.join(".mise-nix-record"))?
-        .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
-    gc::publish(&registry, &[install], &infos, &prefix, None, || {
-        link_siblings(&package.path, slot)?;
-        symlink(bin, slot.join("bin"))?;
+    let receipt = super::catalog::receipt(&output.lock())?;
+    in_slot(slot, || {
+        File::create_new(slot.join(".mise-nix-record"))?.write_all(receipt.as_bytes())?;
         Ok(())
+    })?;
+    gc::publish(&registry, &[install], &infos, &prefix, None, || {
+        in_slot(slot, || {
+            link_siblings(&package.path, slot)?;
+            Ok(symlink(bin, slot.join("bin"))?)
+        })
     })?;
     drop(store_guard);
     roots::automatic::after_change(&root);
     Ok(())
+}
+
+/// Write to `slot`, which can be on another disk than the store. An error about a full disk
+/// names the slot then.
+fn in_slot(slot: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    write().map_err(|error| super::nixpkgs::explain_full_disk(error, slot))
 }
 
 /// Link what the package has beside `bin` into the slot. Programs such as
@@ -429,6 +485,16 @@ pub(super) mod tests {
     use std::os::unix::fs::OpenOptionsExt;
 
     #[test]
+    fn a_full_disk_of_the_slot_is_not_blamed_on_the_store() {
+        let full = || Err(io::Error::from(io::ErrorKind::StorageFull).into());
+        let error = in_slot(Path::new("/installs/jq/1"), full).unwrap_err();
+        // As the caller does for the store.
+        let error = super::super::nixpkgs::explain_full_disk(error, Path::new("/store"));
+        let message = "no space left in /installs/jq/1. Free some space and try again";
+        assert_eq!(format!("{error:#}"), message);
+    }
+
+    #[test]
     fn requests_share_one_limit_until_their_bodies_close() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static PERMITS: Permits = Permits::new(2);
@@ -482,6 +548,31 @@ pub(super) mod tests {
             });
             assert!(read("nar/missing").is_err());
         });
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn optional_downloads_give_up_soon() -> Result<()> {
+        // It never answers, so the connection is never complete.
+        let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let origin = format!("https://{}", server.local_addr()?);
+        let fetch = transport_with(&origin, || {
+            optional_client_within(Duration::from_millis(100))
+        });
+        let started = std::time::Instant::now();
+        assert!(tokio::task::block_in_place(|| fetch("nar/example").is_err()));
+        // Without retries and without the usual timeout.
+        assert!(started.elapsed() < Duration::from_secs(5));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn optional_downloads_find_their_host() -> Result<()> {
+        let mut addresses = DetachedResolver
+            .resolve("localhost".parse()?)
+            .await
+            .map_err(|err| eyre!(err))?;
+        assert!(addresses.all(|address| address.ip().is_loopback()));
         Ok(())
     }
 
@@ -628,14 +719,6 @@ pub(super) mod tests {
         path: &'a str,
         references: &[&str],
     ) -> Result<(jdix_lib::nix::Client, &'a str, String, Vec<u8>)> {
-        use base64::{Engine, prelude::BASE64_STANDARD};
-        use ed25519_dalek::{Signer, SigningKey};
-        use jdix_lib::nix::Client;
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let client = Client::new(&format!(
-            "test:{}",
-            BASE64_STANDARD.encode(key.verifying_key().to_bytes())
-        ))?;
         let mut nar = Vec::new();
         for token in [
             "nix-archive-1",
@@ -650,7 +733,25 @@ pub(super) mod tests {
             nar.extend_from_slice(token.as_bytes());
             nar.resize(nar.len().next_multiple_of(8), 0);
         }
-        let hash = "sha256:1wqx8a5qs99r29xk5zqwq3gbm4f9ffq1g54wj3qwjckia6036l2m";
+        let (client, info) = signed_nar(path, references, &nar)?;
+        Ok((client, path, info, nar))
+    }
+
+    /// A client and the narinfo that it accepts for `nar` at `path`.
+    pub(in super::super) fn signed_nar(
+        path: &str,
+        references: &[&str],
+        nar: &[u8],
+    ) -> Result<(jdix_lib::nix::Client, String)> {
+        use base64::{Engine, prelude::BASE64_STANDARD};
+        use ed25519_dalek::{Signer, SigningKey};
+        use jdix_lib::nix::Client;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let client = Client::new(&format!(
+            "test:{}",
+            BASE64_STANDARD.encode(key.verifying_key().to_bytes())
+        ))?;
+        let hash = nix32_hash(nar);
         let size = nar.len();
         let sig = key.sign(format!("1;{path};{hash};{size};{}", references.join(",")).as_bytes());
         let names: Vec<_> = references
@@ -663,7 +764,21 @@ pub(super) mod tests {
             names.join(" "),
             BASE64_STANDARD.encode(sig.to_bytes())
         );
-        Ok((client, path, info, nar))
+        Ok((client, info))
+    }
+
+    /// The SHA-256 of `bytes` as a narinfo spells it.
+    fn nix32_hash(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        const DIGITS: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+        let digest = Sha256::digest(bytes);
+        let digit = |n: usize| {
+            let (byte, bit) = (n * 5 / 8, n * 5 % 8);
+            let next = digest.get(byte + 1).copied().unwrap_or_default();
+            let pair = u16::from_le_bytes([digest[byte], next]);
+            char::from(DIGITS[usize::from(pair >> bit & 31)])
+        };
+        format!("sha256:{}", (0..52).rev().map(digit).collect::<String>())
     }
 
     #[test]

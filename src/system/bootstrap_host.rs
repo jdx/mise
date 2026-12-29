@@ -159,6 +159,7 @@ impl BootstrapConfig for Config {
         if let Some(results) = self.env_results_cached() {
             let set = results.env.iter().map(|(key, (value, _))| (key, value));
             mise_util::env::overlay(&mut env, &results.env_remove, set);
+            crate::config::env_directive::add_caller_spellings(&mut env, &results.caller_env_keys);
         }
         env
     }

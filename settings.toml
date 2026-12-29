@@ -5509,6 +5509,30 @@ keeps it without scheduling removal. See
 env = "MISE_UPGRADE_AUTO_PRUNE"
 type = "Bool"
 
+[upgrade.pr_forge]
+default_docs = "found from the `origin` remote"
+description = "[experimental] Kind of server that `mise upgrade --pr` opens pull requests on, when it is a self-hosted one."
+docs = """
+mise knows github.com, `*.ghe.com`, gitlab.com and codeberg.org, and ignores
+this setting for them. It takes another server for a GitLab one when
+`GITLAB_HOST` names it, when it runs the current GitLab CI job, or when
+`gitlab_tokens.toml` or the glab CLI has a token for it. It takes one for a
+Forgejo or Gitea server when `FORGEJO_SERVER_URL` names it, when it runs the
+current Forgejo or Gitea Actions job, or when `forgejo_tokens.toml` or the fj CLI
+has a token for it. Otherwise it is a GitHub Enterprise Server. Set this when
+that is wrong. It does not say which token to use; see update pull requests on
+[GitLab](/dev-tools/upgrade-prs.html#gitlab) and
+[Forgejo and Gitea](/dev-tools/upgrade-prs.html#forgejo).
+"""
+enum = [
+  { value = "github", description = "a GitHub Enterprise Server" },
+  { value = "gitlab", description = "a self-managed GitLab server" },
+  { value = "forgejo", description = "a Forgejo or Gitea server" },
+]
+env = "MISE_UPGRADE_PR_FORGE"
+optional = true
+type = "String"
+
 [upgrade.prune_after]
 default = "24h"
 description = "Grace period before mise removes a version that `mise upgrade` replaced."
