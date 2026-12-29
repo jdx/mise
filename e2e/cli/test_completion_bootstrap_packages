@@ -107,3 +107,27 @@ done
 
 # the completer a `usage`-generated script runs
 assert_contains_text "$(mise __complete_word__ --candidates package '--line=mise bootstrap packages upgrade ')" "fake:spotify-bin"
+
+# Completion does not trust a config, not even with `yes` set or on CI.
+mkdir -p "$HOME/untrusted"
+cat >"$HOME/untrusted/mise.toml" <<'TOML'
+[bootstrap.packages]
+"fake:secret" = "latest"
+TOML
+untrusted() {
+  (
+    unset CI GITHUB_ACTIONS GITHUB_ACTION
+    export MISE_TRUSTED_CONFIG_PATHS="" MISE_YES="$1"
+    CI="$2" mise __complete_word__ --shell fish --line "mise -C $HOME/untrusted bootstrap packages upgrade "
+    mise -C "$HOME/untrusted" trust --show
+  )
+}
+for yes in 0 1; do
+  for ci in false true; do
+    answer="$(untrusted "$yes" "$ci")"
+    assert_not_contains_text "$answer" "fake:secret"
+    assert_contains_text "$answer" "untrusted: untrusted"
+  done
+done
+mise trust "$HOME/untrusted"
+assert_contains_text "$(untrusted 0 false)" "fake:secret"

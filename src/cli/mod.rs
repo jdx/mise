@@ -1463,8 +1463,11 @@ impl Cli {
         validate_cd_path(&cli.cd)?;
         let mut command_local = command_local_settings(&cli_settings)?;
         // `mise status` promises a summary without the network, from startup on: the registry
-        // refresh and version aliases read this, not only the toolset it resolves.
-        if matches!(&cli.command, Some(Commands::Status(_))) {
+        // refresh and version aliases read this, not only the toolset it resolves. Pressing Tab
+        // must not wait on the network either.
+        if cli.command.as_ref().is_some_and(|command| {
+            matches!(command, Commands::Status(_)) || command.is_completion_query()
+        }) {
             command_local.offline = Some(true);
         }
         measure!("add_cli_matches", {

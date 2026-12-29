@@ -71,20 +71,28 @@ untrusted() {
   (
     unset CI GITHUB_ACTIONS GITHUB_ACTION
     export MISE_TRUSTED_CONFIG_PATHS="" MISE_YES="$1"
-    CI="$3" tab "mise -C $HOME/untrusted $2 "
+    CI="$2" tab "mise -C $HOME/untrusted daemons start "
     mise -C "$HOME/untrusted" trust --show
   )
 }
 for yes in 0 1; do
-  for command in 'daemons start' 'bootstrap packages upgrade'; do
-    for ci in false true; do
-      answer="$(untrusted "$yes" "$command" "$ci")"
-      assert_not_contains_text "$answer" "secret"
-      assert_contains_text "$answer" "untrusted: untrusted"
-    done
+  for ci in false true; do
+    answer="$(untrusted "$yes" "$ci")"
+    assert_not_contains_text "$answer" "secret"
+    assert_contains_text "$answer" "untrusted: untrusted"
   done
 done
 assert_fail "test -e '$HOME/template-ran'"
+
+# Completion does not use the network: a stale floating registry is not refreshed.
+floating() {
+  MISE_REGISTRY_FLOATING=1 MISE_OFFLINE=0 MISE_HTTP_RETRIES=0 \
+    MISE_URL_REPLACEMENTS='{"regex:^https?://.*": "http://127.0.0.1:9/"}' mise "$@" 2>&1
+}
+assert_contains_text "$(floating registry jq)" "failed to refresh floating mise registry"
+registry="$(floating daemons ls --complete)"
+assert_contains_text "$registry" $'daemon\tserver'
+assert_not_contains_text "$registry" "failed to refresh floating mise registry"
 
 # the completer a `usage`-generated script runs
 assert_contains_text "$(mise __complete_word__ --candidates args '--line=mise daemons restart ')" "server"

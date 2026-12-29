@@ -1354,25 +1354,26 @@ fn split_args(action: &str, args: &[String]) -> Result<(Vec<String>, Vec<String>
     Ok((names, groups, flags))
 }
 
-/// What `ls --complete` prints: a tab-separated kind and name per line, and a group's members.
+/// What `ls --complete` prints: a tab-separated kind and name per line, and the daemons of a group.
 ///
 /// The kind says where the name selects something: `daemon` and `group` as a bare word, and
 /// `--group` only after that flag, because the bare word means something nearer. Only config is
 /// read, not pitchfork's state.
 fn completion_lines(loaded: &daemons::DaemonSet, project_root: &Path) -> Vec<String> {
-    // A group name selects that group in every loaded project that declares it.
+    // A group name selects that group in every loaded project that declares it. One can be empty,
+    // when a nested worktree leaves out every daemon of `default`, and then selects nothing.
     let mut groups: BTreeMap<&str, indexmap::IndexSet<&str>> = BTreeMap::new();
-    for group in &loaded.groups {
+    for group in loaded.groups.iter().filter(|g| !g.daemons.is_empty()) {
         groups
             .entry(group.name.as_str())
             .or_default()
-            .extend(group.members.iter().map(String::as_str));
+            .extend(group.daemons.iter().map(String::as_str));
     }
     // The same answer the command gives for a bare word; see `bare_selector`.
     let names_daemon = |name: &str| match loaded.resolve_bare(project_root, name) {
         Some(daemons::BareName::Daemon | daemons::BareName::Import(_)) => true,
         Some(daemons::BareName::Group | daemons::BareName::Unresolved(_)) => false,
-        None => !groups.contains_key(name),
+        None => !loaded.groups.iter().any(|group| group.name == name),
     };
     let names_group = |name: &str| {
         matches!(
@@ -1649,6 +1650,16 @@ mod tests {
         let group = lines.last().unwrap();
         assert!(group.starts_with("group\tfull\t"), "{group}");
         assert!(group.contains("api") && group.contains("web"), "{group}");
+
+        // A group left with no daemons selects nothing.
+        let mut emptied = set;
+        for group in &mut emptied.groups {
+            group.daemons.clear();
+        }
+        assert_eq!(
+            completion_lines(&emptied, &root),
+            ["daemon\tapi", "daemon\tweb"]
+        );
     }
 
     /// The selector decision for a bare word, which is where an ancestor's
