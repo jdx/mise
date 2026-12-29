@@ -13,7 +13,7 @@ named directory trees of dotfiles, applied with `mise dotfiles apply` or `mise b
 - `dotfile_groups.<name>.depends` (`string[]`): dotfile groups (by name) and whole-file entries (by target path) mise writes before it deploys this group and its entries.
 - `dotfile_groups.<name>.requires_tools` (`boolean`): `mise bootstrap` applies this group and its entries after it installs [tools] instead of before, for files that need one of the tools; `mise dot apply` treats it like any other. What depends on it waits too. Default: `false`.
 - `dotfile_groups.<name>.mode` (`string`): how the tree is deployed. Choices: `"symlink-each"`, `"copy"`, `"symlink"`. Default: `"symlink-each"`.
-- `dotfile_groups.<name>.exclude` (`string[]`): glob patterns of source paths to skip, as for [dotfiles] exclude.
+- `dotfile_groups.<name>.exclude` (`string[]`): glob patterns of source paths to skip, as for [dotfiles] exclude, in addition to the dotfiles.exclude setting.
 - `dotfile_groups.<name>.dot_prefix` (`boolean`): deploy each source path component named `"dot-<name>"` as `".<name>"`, like GNU Stow's --dotfiles. Default: `false`.
 - `dotfile_groups.<name>.manifest` (`string`): source manifest used to select managed files from the tree. Choices: `"git"`.
 - `dotfile_groups.<name>.relative` (`boolean`): link by a path relative to the link's directory; overrides the dotfiles.relative_symlinks setting (ignored on Windows).

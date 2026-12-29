@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# `mise deps upgrade nuget` against stand-ins for nuget.org and a private feed.
+export MISE_EXPERIMENTAL=1
+require_cmd jq
+
+export CALLS="$PWD/calls" REQUESTS="$PWD/requests"
+touch "$CALLS" "$REQUESTS"
+start_http_server --handler - <<'PY'
+import base64
+import http.server
+import json
+import os
+
+OLD, NEW = "2020-01-01T00:00:00.123+00:00", "2999-01-01T00:00:00Z"
+FEEDS = {
+    "org": {
+        "acme.log": {"1.0.0": OLD, "1.2.0": OLD, "1.10.0": OLD, "2.0.0": OLD, "2.1.0": NEW, "3.0.0-rc.1": OLD},
+        "acme.log.sinks": {"1.0.0": OLD, "1.10.0": OLD, "2.0.0": OLD, "2.1.0": NEW},
+        "acme.withdrawn": {"1.0.0": OLD, "1.1.0": OLD, "1.2.0": None},
+        "acme.needy": {"1.0.0": OLD, "1.1.0": OLD},
+        "acme.deep": {"1.0.0": OLD, "1.1.0": NEW},
+        "acme.tool": {"1.0.0": OLD, "1.0.1": OLD},
+        "corp.auth": {"9.0.0": OLD},
+    },
+    "corp": {"corp.auth": {"1.0.0": OLD, "1.1.0": OLD}},
+}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body=None):
+        body = json.dumps(body).encode() if body is not None else b""
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        auth = self.headers.get("Authorization", "-")
+        with open(os.environ["REQUESTS"], "a") as log:
+            log.write(f"{self.path} {auth}\n")
+        base = f"http://{self.headers['Host']}"
+        _, feed, *rest = self.path.split("/")
+        if feed == "corp" and auth != "Basic " + base64.b64encode(b"me:secret").decode():
+            return self.reply(401)
+        if rest == ["v3", "index.json"]:
+            # nuget.org names HTTPS addresses, which mise is told to replace.
+            lists = "https://api.nuget.org/list/" if feed == "org" else f"{base}/corp/list/"
+            return self.reply(200, {"version": "3.0.0", "resources": [{"@id": lists, "@type": "RegistrationsBaseUrl/3.6.0"}]})
+        package = FEEDS[feed].get(rest[1])
+        if package is None:
+            return self.reply(404)
+        leaves = [{"catalogEntry": {"version": v, "published": d or "1900-01-01T00:00:00Z", "listed": d is not None}} for v, d in package.items()]
+        if rest[2] == "page.json":
+            return self.reply(200, {"items": leaves})
+        page = {"@id": "page.json", "lower": min(package), "upper": "99.0.0", "items": leaves}
+        if feed == "org" and rest[1] == "acme.log":
+            # A long list is in pages of its own.
+            page = {"@id": "page.json", "upper": "99.0.0"}
+        self.reply(200, {"items": [page]})
+PY
+export MISE_URL_REPLACEMENTS="{\"https://api.nuget.org\": \"http://127.0.0.1:$HTTP_PORT/org\"}"
+upgrade="mise deps upgrade nuget"
+changes="jq -c '.[] | [.path, .name, .from, .to, .breaking, .deferred]'"
+
+mkdir -p bin
+export PATH="$PWD/bin:$PATH"
+# A restore resolves every reference to the lowest version that fits.
+cat >bin/dotnet <<'PY'
+#!/usr/bin/env python3
+import json
+import os
+import re
+import sys
+
+NEEDS = {("Acme.Needy", "1.1.0"): {"Acme.Deep": "1.1.0"}, ("Acme.Needy", "1.0.0"): {"Acme.Deep": "1.0.0"}}
+with open(os.environ["CALLS"], "a") as log:
+    log.write(" ".join([os.path.basename(a) for a in sys.argv[1:]]) + "\n")
+assert sys.argv[1] == "restore" and "--force-evaluate" in sys.argv
+# Someone else changes the lock file of the project while the first restore runs.
+if drift := os.environ.get("DRIFT"):
+    if len(open(os.environ["CALLS"]).readlines()) == 1:
+        open(drift, "a").write("\n")
+project = sys.argv[2]
+if sdk := os.environ.get("SDK"):
+    assert sdk in open(os.path.join(os.path.dirname(project), "global.json")).read()
+packages = {}
+for name, version in re.findall(r'Include="([^"]+)" Version="([^"]+)"', open(project).read()):
+    needs = NEEDS.get((name, version), {})
+    packages[name] = {"type": "Direct", "resolved": version, "dependencies": needs}
+    for need, low in needs.items():
+        packages.setdefault(need, {"type": "Transitive", "resolved": low})
+path = os.path.join(os.path.dirname(project), "packages.lock.json")
+json.dump({"version": 1, "dependencies": {"net8.0": packages}}, open(path, "w"), indent=2)
+PY
+chmod +x bin/dotnet
+
+mkdir -p project/src/app
+cd project || exit
+reset() {
+  cat >Directory.Packages.props <<'XML'
+<Project>
+  <PropertyGroup>
+    <AcmeLogVersion>1.0.0</AcmeLogVersion> <!-- keep together -->
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageVersion   Include="Acme.Log" Version="$(AcmeLogVersion)" />
+    <PackageVersion Include="Acme.Log.Sinks" Version="$(AcmeLogVersion)" />
+    <PackageVersion Include='Acme.Withdrawn' Version='1.0.0' />
+    <PackageVersion Include="Acme.Range" Version="[1.0,2.0)" />
+  </ItemGroup>
+</Project>
+XML
+  cat >src/app/app.csproj <<'XML'
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Acme.Log" />
+  </ItemGroup>
+</Project>
+XML
+  mkdir -p .config
+  echo '{"version": 1, "tools": {"acme.tool": {"version": "1.0.0", "commands": ["acme"]}}}' >.config/dotnet-tools.json
+}
+reset
+cp Directory.Packages.props before.txt
+
+# Without --bump versions stay within the major one. A withdrawn release is not
+# taken, and packages that share a version move together.
+assert "$upgrade --dry-run --json | $changes" '[".config/dotnet-tools.json","acme.tool","1.0.0","1.0.1",false,false]
+["Directory.Packages.props","Acme.Log","1.0.0","1.10.0",false,false]
+["Directory.Packages.props","Acme.Withdrawn","1.0.0","1.1.0",false,false]'
+assert "cat Directory.Packages.props" "$(cat before.txt)"
+$upgrade
+assert "cat Directory.Packages.props" "$(sed "s/>1.0.0</>1.10.0</; s/'1.0.0'/'1.1.0'/" before.txt)"
+assert_contains "cat .config/dotnet-tools.json" '"version": "1.0.1"'
+assert "$upgrade --dry-run --json" "[]"
+
+# --bump takes new major versions, but no prerelease.
+reset
+assert "$upgrade --bump --package acme.log.sinks --dry-run --json | $changes" '["Directory.Packages.props","Acme.Log.Sinks","1.0.0","2.1.0",true,false]'
+assert "$upgrade --bump --package Acme.Log --minimum-release-age 7d --dry-run --json | $changes" '["Directory.Packages.props","Acme.Log","1.0.0","2.0.0",true,false]'
+# Every package that shares a version has to be old enough, or exempt.
+assert "$upgrade --bump --package Acme.Log --minimum-release-age 7d --age-exclude Acme.Log --dry-run --json | jq -r '.[].to'" "2.0.0"
+assert "$upgrade --bump --package Acme.Log --minimum-release-age 7d --age-exclude 'acme.log*' --dry-run --json | jq -r '.[].to'" "2.1.0"
+assert_contains "$upgrade --minimum-release-age 2010-01-01 --dry-run 2>&1" "keeping Acme.Withdrawn 1.0.0: no eligible release found"
+# One that stays keeps the others with its version.
+assert "$upgrade --exclude-package '*.sinks' --exclude-path .config --dry-run --json | jq -r '.[].name'" "Acme.Withdrawn"
+assert_fail_contains "$upgrade --package Acme.None 2>&1" "no version of acme.none that mise can update"
+assert_empty "cat $CALLS"
+
+# A private package is never looked up on nuget.org, whatever its feed says.
+mkdir ../private
+cd ../private || exit
+cat >app.csproj <<'XML'
+<Project><ItemGroup><PackageReference Include="Corp.Auth" Version="1.0.0" /></ItemGroup></Project>
+XML
+cat >nuget.config <<XML
+<configuration>
+  <packageSources><add key="Corp Feed" value="http://127.0.0.1:$HTTP_PORT/corp/v3/index.json" /></packageSources>
+  <packageSourceCredentials><Corp_x0020_Feed>
+    <add key="Username" value="me" /><add key="ClearTextPassword" value="%FEED_TOKEN%" />
+  </Corp_x0020_Feed></packageSourceCredentials>
+</configuration>
+XML
+: >"$REQUESTS"
+assert_contains "$upgrade --bump --dry-run 2>&1" "keeping Corp.Auth: cannot ask the NuGet source Corp Feed"
+assert_not_contains "cat $REQUESTS" "/org/"
+export FEED_TOKEN=secret
+assert "$upgrade --bump --dry-run --json | jq -r '.[].to'" "1.1.0"
+assert_not_contains "cat $REQUESTS" "/org/"
+# A package the feed lacks comes from nuget.org, which does not get the login.
+sed -i.bak 's/Corp.Auth/Acme.Withdrawn/' app.csproj
+assert "$upgrade --dry-run --json | jq -r '.[].to'" "1.1.0"
+assert_contains "cat $REQUESTS" "/org/list/acme.withdrawn/index.json -"
+# The pattern of a source keeps the name of a private package from the others.
+sed -i.bak 's/Acme.Withdrawn/Corp.Gone/' app.csproj
+sed -i.bak 's|</configuration>|<packageSourceMapping><packageSource key="Corp Feed"><package pattern="Corp.*" /></packageSource><packageSource key="nuget.org"><package pattern="*" /></packageSource></packageSourceMapping></configuration>|' nuget.config
+: >"$REQUESTS"
+assert_contains "$upgrade --dry-run 2>&1" "keeping Corp.Gone: none of its NuGet sources has it"
+assert_not_contains "cat $REQUESTS" "/org/"
+# A source that is not there says nothing about the package either.
+cp nuget.config nuget.config.old
+for value in '%NOT_SET%/index.json' ./unmounted; do
+  echo "<configuration><packageSources><add key='Corp' value='$value' /></packageSources></configuration>" >nuget.config
+  assert_contains "$upgrade --dry-run 2>&1" "keeping Corp.Gone:"
+done
+assert_not_contains "cat $REQUESTS" "/org/"
+# Neither is a source for the whole machine passed over.
+rm nuget.config
+mkdir -p "$PWD/../machine/NuGet/Config"
+echo "<configuration><packageSources><add key='Corp' value='http://127.0.0.1:$HTTP_PORT/corp/v3/index.json' /></packageSources></configuration>" >../machine/NuGet/Config/corp.Config
+# Only Linux can have it elsewhere.
+if [[ $(uname) == Linux ]]; then
+  assert_contains "NUGET_COMMON_APPLICATION_DATA='$PWD/../machine' $upgrade --dry-run 2>&1" "keeping Corp.Gone: cannot ask the NuGet source Corp"
+  assert_not_contains "cat $REQUESTS" "/org/"
+  # dotnet gets the environment of the project, which can say so too.
+  printf '[env]\nNUGET_COMMON_APPLICATION_DATA = "%s"\n' "$PWD/../machine" >mise.toml
+  assert_contains "$upgrade --dry-run 2>&1" "keeping Corp.Gone: cannot ask the NuGet source Corp"
+  assert_not_contains "cat $REQUESTS" "/org/"
+  rm mise.toml
+fi
+mv nuget.config.old nuget.config
+# Sources that MSBuild sets are not guessed at.
+echo '<Project><PropertyGroup><RestoreSources>x</RestoreSources></PropertyGroup></Project>' >Directory.Build.props
+assert_contains "$upgrade --dry-run 2>&1" "Directory.Build.props sets where they come from"
+# Nor is a lock file that mise does not see.
+echo '<Project><PropertyGroup><NuGetLockFilePath>deps.json</NuGetLockFilePath></PropertyGroup></Project>' >Directory.Build.props
+assert_contains "$upgrade --dry-run 2>&1" "NuGetLockFilePath in Directory.Build.props is not a packages.lock.json"
+
+# packages.lock.json is refreshed by a restore of a copy.
+mkdir -p ../locked/app
+cd ../locked || exit
+cat >app/app.csproj <<'XML'
+<Project>
+  <ItemGroup>
+    <PackageReference Include="Acme.Needy" Version="1.0.0" />
+    <PackageReference Include="Acme.Withdrawn" Version="1.0.0" />
+  </ItemGroup>
+</Project>
+XML
+dotnet restore app/app.csproj --force-evaluate
+cp -R app ../before
+rm "$CALLS"
+versions="jq -c '.dependencies[] | map_values(.resolved)' app/packages.lock.json"
+$upgrade --dry-run
+assert_fail "test -e $CALLS"
+$upgrade
+assert "$versions" '{"Acme.Needy":"1.1.0","Acme.Deep":"1.1.0","Acme.Withdrawn":"1.1.0"}'
+assert "cat $CALLS" "restore app.csproj --force-evaluate --no-dependencies -p:RestoreLockedMode=false -nodeReuse:false"
+# What an update brings along has to be old enough too.
+cp ../before/* app/
+assert_contains "$upgrade --minimum-release-age 7d 2>&1" "keeping Acme.Needy 1.0.0: no eligible release found"
+assert "$versions" '{"Acme.Needy":"1.0.0","Acme.Deep":"1.0.0","Acme.Withdrawn":"1.1.0"}'
+# A lock file that changes before the second restore is not overwritten.
+cp ../before/* app/
+: >"$CALLS"
+assert_fail_contains "DRIFT=$PWD/app/packages.lock.json $upgrade --minimum-release-age 7d 2>&1" "app/packages.lock.json changed"
+assert "wc -l <$CALLS | tr -d ' '" "2"
+assert_empty "diff ../before/app.csproj app/app.csproj"
+cp ../before/packages.lock.json ../drifted.json
+echo >>../drifted.json
+assert_empty "diff ../drifted.json app/packages.lock.json"
+cp ../before/* app/
+assert_fail_contains "$upgrade --exclude-package Acme.Deep 2>&1" "the update needs Acme.Deep 1.1.0, which is excluded"
+assert_fail_contains "$upgrade --exclude-path app/packages.lock.json 2>&1" "app/packages.lock.json has to change too, and it is excluded"
+assert_empty "diff -r ../before app"
+# A project that is left out and shares nothing with the others keeps its lock.
+cp -R app old
+sed -i.bak 's/Version="1.0.0"/Version="1.*"/' old/app.csproj
+: >"$CALLS"
+$upgrade --exclude-path old
+assert "wc -l <$CALLS | tr -d ' '" "1"
+assert_empty "diff ../before/packages.lock.json old/packages.lock.json"
+# It has a part in a shared file that it can import.
+mkdir shared
+echo '<Project><PropertyGroup><Gone>1.0.0</Gone></PropertyGroup></Project>' >shared/versions.props
+cp ../before/* app/
+sed -i.bak '/Acme.Withdrawn/s/1.0.0/$(Gone)/' app/app.csproj
+assert_fail_contains "$upgrade --package Acme.Withdrawn --exclude-path old 2>&1" "and it is excluded"
+rm -r old shared
+cp ../before/* app/
+
+# The SDK it asks for counts, also when Git ignores the file that names it.
+git init -q
+echo global.json >.gitignore
+echo '{"sdk": {"version": "8.0.100"}}' >app/global.json
+SDK=8.0.100 $upgrade
+assert_contains "$versions" '"Acme.Needy":"1.1.0"'
+rm -rf .git .gitignore app/global.json
+cp ../before/* app/
+
+# An SDK can change what a lock has, and is in none itself.
+echo '{"msbuild-sdks": {"Acme.Tool": "1.0.0"}}' >global.json
+: >"$CALLS"
+$upgrade --package Acme.Tool
+assert "wc -l <$CALLS | tr -d ' '" "1"
+assert_contains "cat global.json" '"Acme.Tool": "1.0.1"'
+
+# mise's own groups take it, with each new major version on its own.
+cd ../project || exit
+git init -q -b main
+git add -A
+git -c user.name=t -c user.email=t@example.com commit -qm init
+git remote add origin https://github.com/acme/app.git
+assert_contains "mise upgrade --pr --dry-run 2>&1" "mise/upgrade-nuget"
+assert_contains "mise upgrade --pr --dry-run 2>&1" "nuget Acme.Log 1.0.0 -> 2.0.0 (breaking)"
+# A group can name any of the packages that share a version.
+cat >mise.toml <<'TOML'
+[upgrade_prs.groups.sinks]
+nuget = ["Acme.Log.Sinks"]
+TOML
+git add -A
+git -c user.name=t -c user.email=t@example.com commit -qm groups
+assert_contains "mise upgrade --pr --dry-run 2>&1" "nuget Acme.Log.Sinks 1.0.0 -> 1.10.0"

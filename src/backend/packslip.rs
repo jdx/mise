@@ -658,8 +658,13 @@ fn describe(artifact: &Artifact) -> String {
 /// are refused. A gnu host that finds nothing takes a musl build, which
 /// is static, and says so.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct NoHostArtifact(String);
+#[error("{message}")]
+struct NoHostArtifact {
+    message: String,
+    /// The release has a build for the host, under another `variant` than the
+    /// one asked for: the tool's options are at fault, not the release.
+    other_variant: bool,
+}
 
 pub(crate) fn select_artifact<'a>(
     artifacts: &'a [Artifact],
@@ -711,7 +716,26 @@ pub(crate) fn select_artifact<'a>(
     } else {
         ""
     };
-    Err(NoHostArtifact(format!(
+    let other_variant = artifacts
+        .iter()
+        .map(|a| a.variant.as_deref())
+        .unique()
+        .any(|other| {
+            let fits = |host: &Host| {
+                !matches!(
+                    packslip::select_artifact(artifacts, host, other, &FORMAT_PREFERENCE),
+                    Err(Selection::NoMatch)
+                )
+            };
+            fits(&strict)
+                || (host.libc.as_deref() == Some("gnu")
+                    && !host.strict_libc
+                    && fits(&Host {
+                        libc: Some("musl"),
+                        ..strict
+                    }))
+        });
+    let message = format!(
         "no artifact for {}/{}{}{libc_note}{hint}. The release has: {available}",
         host.os,
         host.arch,
@@ -719,8 +743,23 @@ pub(crate) fn select_artifact<'a>(
             .as_deref()
             .map(|l| format!("/{l}"))
             .unwrap_or_default(),
-    ))
+    );
+    Err(NoHostArtifact {
+        message,
+        other_variant,
+    }
     .into())
+}
+
+/// Why an install found no artifact for this host: `UnsupportedTarget` when the
+/// release has no build for it, whatever the tool's options.
+fn install_artifact_error(err: eyre::Report) -> eyre::Report {
+    match err.downcast_ref::<NoHostArtifact>() {
+        Some(none) if !none.other_variant => {
+            crate::errors::Error::UnsupportedTarget(none.message.clone()).into()
+        }
+        _ => err,
+    }
 }
 
 fn lock_artifact_error(err: eyre::Report, target: &PlatformTarget) -> eyre::Report {
@@ -2741,15 +2780,14 @@ impl PackslipBackend {
         let artifact =
             match select_locked_artifact(&statement, tv.lock_platforms.get(&platform_key)) {
                 Some(artifact) => artifact,
-                None => {
-                    select_compatible_artifact(
-                        &statement.predicate.artifacts,
-                        &opts.host(&Platform::current())?,
-                        opts.variant().as_deref(),
-                        raw_opts.get("ignore_requirements") == Some("true"),
-                    )
-                    .await?
-                }
+                None => select_compatible_artifact(
+                    &statement.predicate.artifacts,
+                    &opts.host(&Platform::current())?,
+                    opts.variant().as_deref(),
+                    raw_opts.get("ignore_requirements") == Some("true"),
+                )
+                .await
+                .map_err(install_artifact_error)?,
             }
             .clone();
         if vfox_plugin {
@@ -5873,7 +5911,11 @@ list_identity_prefix = "https://github.com/jdx/packslip/.github/workflows/packsl
 
         let current = PlatformTarget::new(Platform::current());
         let err = lock_artifact_error(
-            NoHostArtifact("no current artifact".into()).into(),
+            NoHostArtifact {
+                message: "no current artifact".into(),
+                other_variant: false,
+            }
+            .into(),
             &current,
         );
         assert!(!matches!(
@@ -5907,6 +5949,21 @@ list_identity_prefix = "https://github.com/jdx/packslip/.github/workflows/packsl
             err.to_string().contains("set `variant` to one of fips"),
             "{err}"
         );
+        // An install reports a release without a build for the host as such,
+        // but not one whose build needs another `variant`.
+        let unsupported = |err| {
+            matches!(
+                install_artifact_error(err).downcast_ref::<crate::errors::Error>(),
+                Some(crate::errors::Error::UnsupportedTarget(_))
+            )
+        };
+        assert!(!unsupported(err));
+        assert!(!unsupported(
+            select_artifact(&with_variant, &linux(), Some("gone")).unwrap_err()
+        ));
+        assert!(unsupported(
+            select_artifact(&artifacts, &host, None).unwrap_err()
+        ));
         let tie = vec![
             artifacts[2].clone(),
             artifact(

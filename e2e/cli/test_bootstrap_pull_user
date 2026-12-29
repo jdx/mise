@@ -118,3 +118,52 @@ tar -C "$config" -cf "$PWD/config.tar" .
 assert_succeed "__MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --part dotfiles --run three --dry-run <'$PWD/config.tar'"
 assert "cat '$state/bootstrap-user/config/dotfile'" "again"
 assert "cat ~/.as-user-dotfile" "again"
+
+# the services parts: a unit or service of the account's own systemd user
+# manager is the account's, and one that waits for the tools is applied by a
+# second part. A fake systemctl stands in for the manager.
+[[ "$(uname)" == Linux ]] || exit 0
+mkdir -p fakebin runtime/systemd/private
+cat <<SH >fakebin/systemctl
+#!/usr/bin/env bash
+echo "\$*" >>"$PWD/systemctl.log"
+[[ \$2 != is-active && \$2 != is-enabled ]]
+SH
+chmod +x fakebin/systemctl
+config="$PWD/units-config"
+mkdir -p "$config"
+cat <<'EOF2' >"$config/mise.toml"
+[bootstrap.linux.systemd.units.sync]
+exec_start = "/bin/true"
+
+[bootstrap.services.agent]
+scope = "user"
+command = "/bin/agent"
+
+[bootstrap.services.late]
+scope = "user"
+command = "/bin/late"
+requires_tools = true
+
+[bootstrap.services.docker]
+state = "running"
+EOF2
+tar -C "$config" -cf "$PWD/units.tar" .
+part="XDG_RUNTIME_DIR='$PWD/runtime' PATH='$PWD/fakebin':\"\$PATH\" __MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --run units <'$PWD/units.tar' --part"
+units="$HOME/.config/systemd/user"
+assert_succeed "$part linux-systemd-units --dry-run"
+assert_fail "test -e '$units/dev.mise.sync.service'"
+assert_succeed "$part linux-systemd-units"
+assert_contains "cat '$units/dev.mise.sync.service'" "ExecStart=/bin/true"
+assert_contains "cat systemctl.log" "--user restart dev.mise.sync.service"
+assert_fail "test -e '$units/dev.mise.agent.service'"
+
+assert_succeed "$part services"
+assert_contains "cat '$units/dev.mise.agent.service'" "ExecStart=/bin/agent"
+assert_fail "test -e '$units/dev.mise.late.service'"
+rm "$units/dev.mise.agent.service"
+assert_succeed "$part services --after-tools"
+assert_contains "cat '$units/dev.mise.late.service'" "ExecStart=/bin/late"
+assert_fail "test -e '$units/dev.mise.agent.service'"
+# root applies the system services
+assert_not_contains "cat systemctl.log" "docker"

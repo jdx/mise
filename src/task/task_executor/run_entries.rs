@@ -245,6 +245,8 @@ impl TaskExecutor {
                             *guard = Some(acquire_runtime_lock(task.interactive).await);
                         }
                         self.exec_script(&script, &args, exec).await?;
+                        // A later entry may start a task that reads what this one wrote.
+                        self.context_builder.note_env_change();
                     }
                 }
                 RunEntry::SingleTask {

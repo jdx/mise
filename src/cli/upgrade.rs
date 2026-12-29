@@ -8,7 +8,7 @@ use crate::backend::ABackend;
 use crate::backend::pipx::PIPXBackend;
 use crate::config::config_file::ToolDeclaration;
 use crate::config::{Config, Settings, SettingsExt, config_file};
-use crate::errors::split_install_result;
+use crate::errors::{Error, split_install_result};
 use crate::file::display_path;
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::install_before::{
@@ -16,9 +16,13 @@ use crate::install_before::{
     resolve_cli_minimum_release_age,
 };
 use crate::install_context::install_dependency_declarations;
+use crate::lockfile::generate::LockfilesPreserved;
+use crate::lockfile::{self, LockResolutionStatus, LockfileTool};
+use crate::platform::Platform;
 use crate::semver::split_version_prefix;
 use crate::skills::{DeclaredUpgrade, SkillsScope};
 use crate::tool_uninstall_hooks;
+use crate::toolset::install_state::state_short;
 use crate::toolset::is_outdated_version;
 use crate::toolset::outdated_info::{
     ConfigBump, apply_config_bumps, compute_config_bumps, is_declared_as_loaded, lock_for_bump,
@@ -44,6 +48,7 @@ use jiff::Timestamp;
 
 use super::configured_args::ConfiguredArgs;
 use super::deps::upgrade as deps_upgrade;
+use super::lock::{LostPlatform, LostPlatforms};
 
 const MAX_OUT_OF_RANGE_UPDATES: usize = 5;
 
@@ -94,8 +99,8 @@ fn loaded_declaration(config: &Config, path: &Path, ba: &BackendArg) -> Option<T
     example(r###"mise upgrade --interactive"###, help = r###"Choose tools from a menu"###),
     example(r###"mise upgrade --vulnerable"###, help = r###"Upgrade only tools with a known vulnerability (see `mise audit`)"###),
     example(r###"mise upgrade --global claude"###, help = r###"Upgrade claude within the global config's request, leaving project config alone"###),
-    example(r###"mise upgrade --pr"###, help = r###"Open GitHub pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images"###),
-    example(r###"mise upgrade --bump --pr"###, help = r###"Open a GitHub pull request that upgrades every tool and relocks mise.lock"###))]
+    example(r###"mise upgrade --pr"###, help = r###"Open pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images"###),
+    example(r###"mise upgrade --bump --pr"###, help = r###"Open a pull request that upgrades every tool and relocks mise.lock"###))]
 pub(crate) struct Upgrade {
     /// Tools to upgrade, such as node@20 python@3.10
     ///
@@ -257,7 +262,7 @@ pub(crate) struct Upgrade {
     #[usage(skip)]
     for_auto_update: bool,
 
-    /// Commit the upgrade to a branch and open a GitHub pull request or GitLab merge request for it
+    /// Commit the upgrade to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
     ///
     /// Upgrades as usual, then commits what changed in the project's config
     /// files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes
@@ -300,8 +305,8 @@ pub(crate) struct Upgrade {
     ///
     /// Needs a clean working tree and a GitHub token (see
     /// https://mise.jdx.dev/dev-tools/github-tokens.html), or for a project on
-    /// GitLab one of that server (see
-    /// https://mise.jdx.dev/dev-tools/upgrade-prs.html#gitlab). Experimental.
+    /// GitLab, Forgejo or Gitea one of that server (see
+    /// https://mise.jdx.dev/dev-tools/upgrade-prs.html). Experimental.
     #[usage(long, conflicts = ["dry_run_code", "global", "local", "inactive", "prune"])]
     pr: bool,
 
@@ -460,6 +465,41 @@ impl Upgrade {
         !self.is_dry_run() && !self.raw && !self.for_auto_update
     }
 
+    // Resolving the current requests can already block on a remote lookup.
+    // Keep that first phase visible and only repeat the tools in verbose mode.
+    fn show_update_check_progress(&self) -> bool {
+        self.show_resolution_progress() && Settings::get().verbose
+    }
+
+    // Installed or locked requests may resolve instantly even when fetching
+    // newer releases takes a while. Keep waiting on the same lookup.
+    async fn wait_for_updates<T>(&self, check: impl Future<Output = T>) -> T {
+        if !self.show_resolution_progress() || self.show_update_check_progress() {
+            return check.await;
+        }
+        let mut check = std::pin::pin!(check);
+        if let Ok(result) = tokio::time::timeout(Duration::from_secs(2), &mut check).await {
+            return result;
+        }
+        let progress = MultiProgressReport::get().add("checking for updates");
+        progress.set_message("waiting for remote versions".into());
+        let result = check.await;
+        progress.finish();
+        result
+    }
+
+    // Use a count only when the suggested outdated command can reproduce
+    // the selection. In particular it has no release-age or exclusion flags.
+    fn summarize_out_of_range(&self) -> bool {
+        self.tool.is_empty()
+            && self.exclude.is_empty()
+            && self.minimum_release_age.is_none()
+            && !self.inactive
+            && !self.installed_only
+            && !self.is_dry_run()
+            && !Settings::get().verbose
+    }
+
     /// How versions upgraded away from should be handled. Either flag wins over
     /// the settings, and `overrides_with` makes the later flag win.
     fn prune_mode(&self) -> Result<PruneMode> {
@@ -539,7 +579,7 @@ impl Upgrade {
                     filter_tools,
                     exclude_tools,
                     named_tools: (!self.tool.is_empty()).then_some(self.tool.as_slice()),
-                    show_progress: self.show_resolution_progress(),
+                    show_progress: self.show_update_check_progress(),
                     select: &|tv| !unrun.contains(&tv.request),
                 },
             )
@@ -725,6 +765,9 @@ impl Upgrade {
         if self.pr_rebase.is_some() && self.is_dry_run() {
             eyre::bail!("--pr-rebase cannot be combined with a dry run");
         }
+        if self.pr {
+            super::upgrade_pr::check_job_token()?;
+        }
         // Checked before anything is read or planned, and unticked however the
         // run ends: the box as it is now is the request this run answers, and
         // one ticked again later is for the next run.
@@ -880,7 +923,7 @@ impl Upgrade {
                 automerge: false,
                 release_notes: self.release_notes,
             };
-            return super::upgrade_pr::run(opts, Box::pin(self.run_tools()))
+            return super::upgrade_pr::run(&opts, Box::pin(self.run_tools()))
                 .await
                 .map(drop);
         }
@@ -1102,47 +1145,50 @@ impl Upgrade {
             })
             .filter(|tools| !tools.is_empty())
             .unwrap_or_default();
-        let (mut checked, left_alone) = if !explicit_filter_tools.is_empty() {
-            let mut explicit = ts
-                .list_outdated_versions_with_progress(
-                    &config,
-                    false,
-                    &opts,
-                    Some(&explicit_filter_tools),
-                    exclude_tools,
-                    self.show_resolution_progress(),
-                )
-                .await;
-            let bare_filter_tools = self
-                .tool
-                .iter()
-                .filter(|tool| tool.tvr.is_none())
-                .cloned()
-                .collect::<Vec<_>>();
-            if !bare_filter_tools.is_empty() {
-                explicit.extend(
-                    ts.list_outdated_versions_with_progress(
+        let check = async {
+            if !explicit_filter_tools.is_empty() {
+                let mut explicit = ts
+                    .list_outdated_versions_with_progress(
                         &config,
-                        true,
+                        false,
                         &opts,
-                        Some(&bare_filter_tools),
+                        Some(&explicit_filter_tools),
                         exclude_tools,
-                        self.show_resolution_progress(),
+                        self.show_update_check_progress(),
                     )
-                    .await,
-                );
+                    .await;
+                let bare_filter_tools = self
+                    .tool
+                    .iter()
+                    .filter(|tool| tool.tvr.is_none())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !bare_filter_tools.is_empty() {
+                    explicit.extend(
+                        ts.list_outdated_versions_with_progress(
+                            &config,
+                            true,
+                            &opts,
+                            Some(&bare_filter_tools),
+                            exclude_tools,
+                            self.show_update_check_progress(),
+                        )
+                        .await,
+                    );
+                }
+                (explicit, vec![])
+            } else {
+                self.list_outdated_leaving_missing_lazy(
+                    &ts,
+                    &config,
+                    &opts,
+                    filter_tools,
+                    exclude_tools,
+                )
+                .await
             }
-            (explicit, vec![])
-        } else {
-            self.list_outdated_leaving_missing_lazy(
-                &ts,
-                &config,
-                &opts,
-                filter_tools,
-                exclude_tools,
-            )
-            .await
         };
+        let (mut checked, left_alone) = self.wait_for_updates(check).await;
         if self.fail_unchecked {
             // A request that did not resolve has no version to check, so the
             // outdated check leaves it out: count its tool as one it could not
@@ -1423,8 +1469,8 @@ impl Upgrade {
             } else {
                 // The note only reports, and installs nothing, so a missing lazy tool
                 // is left out even when a reported tool depends on it.
-                let mut bumps = ts
-                    .list_outdated_versions_selecting(
+                let mut bumps = self
+                    .wait_for_updates(ts.list_outdated_versions_selecting(
                         &config,
                         true,
                         &opts,
@@ -1435,7 +1481,7 @@ impl Upgrade {
                             show_progress: false,
                             select: &|tv| !(self.tool.is_empty() && tv.is_unrun_lazy()),
                         },
-                    )
+                    ))
                     .await;
                 // A tool whose backend-wide lookup failed may be out of date too.
                 checked.unchecked.extend(bumps.unchecked);
@@ -1471,6 +1517,17 @@ impl Upgrade {
                 if checked.unchecked.is_empty() && all_named_configured {
                     info!("All tools are up to date");
                 }
+            } else if !bump_outdated.is_empty() && self.summarize_out_of_range() {
+                let count = bump_outdated.len();
+                let noun = if count == 1 { "update" } else { "updates" };
+                let scope = match self.scope() {
+                    ConfigScope::GlobalOnly => " --global",
+                    ConfigScope::LocalOnly => " --no-global",
+                    ConfigScope::All | ConfigScope::SystemOnly => "",
+                };
+                info!(
+                    "{count} {noun} outside configured version ranges (mise outdated --bump{scope})"
+                );
             } else if !bump_outdated.is_empty() {
                 let hidden = bump_outdated.len().saturating_sub(MAX_OUT_OF_RANGE_UPDATES);
                 let mut updates = bump_outdated
@@ -2025,6 +2082,8 @@ impl Upgrade {
 
         let mut successful_versions = vec![];
         let mut install_errors = vec![];
+        // The locked builds for this platform that the new releases lack.
+        let mut lost_builds = vec![];
         if !user_requests.is_empty() {
             let (installed, result) =
                 split_install_result(ts.install_all_versions(config, user_requests, &opts).await);
@@ -2045,6 +2104,19 @@ impl Upgrade {
             successful_versions.extend(installed);
             if let Err(err) = result {
                 install_errors.push(err);
+            }
+        }
+        // Only a group acts on a missing build. Read before the lockfile changes.
+        if self.fail_unchecked {
+            for err in &install_errors {
+                match missing_builds(config, &outdated, err).await {
+                    Some(lost) => lost_builds.extend(lost),
+                    // Something else failed as well, which the group reports.
+                    None => {
+                        lost_builds.clear();
+                        break;
+                    }
+                }
             }
         }
         let install_error = if install_errors.is_empty() {
@@ -2490,6 +2562,25 @@ impl Upgrade {
             Self::print_summary(&outdated, &successful_versions)?;
         }
 
+        if !lost_builds.is_empty() {
+            // The failed installs also keep the lockfiles from being written. Any
+            // other error is reported with them: the run without these tools may
+            // not get this far again.
+            let only_lost_builds = match &post_install_result {
+                Ok(()) => true,
+                Err(post) => match post.downcast_ref() {
+                    Some(LostPlatforms(lost)) => {
+                        lost_builds.extend(lost.iter().cloned());
+                        true
+                    }
+                    None => post.chain().any(|e| e.is::<LockfilesPreserved>()),
+                },
+            };
+            if only_lost_builds {
+                return Err(LostPlatforms(lost_builds).into());
+            }
+        }
+
         match (install_error, post_install_result) {
             (Err(install), Err(post)) => Err(eyre!("{install:#}\n{post:#}")),
             (Err(install), Ok(())) => Err(install),
@@ -2731,6 +2822,94 @@ fn recorded_request(outdated: &OutdatedInfo) -> ToolRequest {
     let mut request = outdated.tool_request.clone();
     request.record_in_lockfile();
     request
+}
+
+/// The locked builds for this platform that the failed installs of `err` were to
+/// replace, if every one failed because its release has no build for it. None if
+/// any failed for another reason, or that cannot be told.
+async fn missing_builds(
+    config: &Arc<Config>,
+    outdated: &[OutdatedInfo],
+    err: &eyre::Report,
+) -> Option<Vec<LostPlatform>> {
+    let Some(Error::InstallFailed {
+        failed_installations,
+        ..
+    }) = err.downcast_ref()
+    else {
+        return None;
+    };
+    let mut lost = vec![];
+    for (request, report) in failed_installations {
+        // A release that could not be read may well have the build.
+        if mise_util::http::is_unavailable(report) {
+            return None;
+        }
+        let o = outdated.iter().find(|o| {
+            o.tool_request.ba() == request.ba() && o.tool_request.version() == request.version()
+        })?;
+        let (path, _) = lockfile::lockfile_path_for_tool_source(config, &o.source)?;
+        let short = state_short(&request.ba().short);
+        let platform = Platform::current();
+        let lockfile = lockfile::read_lockfile_as_trusted(config, &path).ok()?;
+        let (key, locked) = locked_for(&platform, lockfile.tools_for(&short)?, &o.latest)?;
+        // Only an error that says so shows that the release has no build. A lookup
+        // that merely finds no file can hide any other error, such as an asset filter
+        // that matches nothing.
+        let mut missing = says_missing_build(report);
+        if !missing {
+            // Some backends say it only when they look for a build to lock.
+            let tv = ToolVersion::new(request.clone(), o.latest.clone());
+            let backend = tv.backend().ok()?;
+            let resolution = lockfile::resolve_tool_lock_info(
+                request.ba().as_ref().clone(),
+                tv,
+                platform,
+                Some(backend),
+            )
+            .await;
+            missing = resolution.7 == LockResolutionStatus::Unsupported;
+        }
+        if !missing {
+            return None;
+        }
+        lost.push(LostPlatform {
+            short: short.to_string(),
+            version: o.latest.clone(),
+            platform: key,
+            locked,
+            no_build: true,
+        });
+    }
+    Some(lost)
+}
+
+/// The key `platform` has in the lockfile entries `tools`, and the versions other
+/// than `latest` that are locked for it. `mise lock --platform` can also name a glibc
+/// host by its libc (`linux-x64-gnu`).
+fn locked_for(
+    platform: &Platform,
+    tools: &[LockfileTool],
+    latest: &str,
+) -> Option<(String, Vec<String>)> {
+    let mut keys = vec![platform.to_key()];
+    if platform.os == "linux" && platform.qualifier.is_none() {
+        keys.extend(["gnu", "glibc"].map(|libc| format!("{}-{libc}", platform.to_key())));
+    }
+    keys.into_iter().find_map(|key| {
+        let locked = tools
+            .iter()
+            .filter(|tool| tool.version != latest && tool.platforms.contains_key(&key))
+            .map(|tool| tool.version.clone())
+            .collect_vec();
+        (!locked.is_empty()).then_some((key, locked))
+    })
+}
+
+/// Whether `err` is that a release has no build for this platform.
+fn says_missing_build(err: &eyre::Report) -> bool {
+    err.chain()
+        .any(|e| matches!(e.downcast_ref(), Some(Error::UnsupportedTarget(_))))
 }
 
 /// Upgrade one tool within its global config request, for `auto_update`. Only
@@ -2994,9 +3173,11 @@ async fn configured_installed_version(
 mod tests {
     use super::{
         ExplicitConfigBump, current_version_satisfies_hidden_release,
-        explicit_bump_matches_successful, explicit_config_bump_line,
+        explicit_bump_matches_successful, explicit_config_bump_line, locked_for,
     };
     use crate::args::BackendArg;
+    use crate::lockfile::LockfileTool;
+    use crate::platform::Platform;
     use crate::toolset::outdated_info::OutdatedInfo;
     use crate::toolset::{ToolRequest, ToolSource, ToolVersion};
     use std::sync::Arc;
@@ -3007,6 +3188,33 @@ mod tests {
         assert!(current_version_satisfies_hidden_release("1.1.0", "1.1.0"));
         assert!(current_version_satisfies_hidden_release("1.2.0", "1.1.0"));
     }
+
+    #[test]
+    fn a_glibc_host_finds_its_builds_locked_under_a_libc() {
+        let locked = |version: &str, key: &str| -> LockfileTool {
+            toml::from_str(&format!("version = {version:?}\n[platforms.{key}]\n")).unwrap()
+        };
+        let found = |host: &str, tools: &[LockfileTool]| {
+            locked_for(&Platform::parse(host).unwrap(), tools, "2.0.0")
+        };
+        for key in ["linux-x64", "linux-x64-gnu", "linux-x64-glibc"] {
+            assert_eq!(
+                found("linux-x64", &[locked("1.0.0", key)]),
+                Some((key.to_string(), vec!["1.0.0".to_string()]))
+            );
+        }
+        let other = [
+            locked("1.0.0", "linux-x64-musl"),
+            locked("1.0.0", "linux-arm64-gnu"),
+            locked("2.0.0", "linux-x64"),
+        ];
+        assert_eq!(found("linux-x64", &other), None);
+        assert_eq!(
+            found("linux-x64-musl", &[locked("1.0.0", "linux-x64-gnu")]),
+            None
+        );
+    }
+
     #[test]
     fn test_explicit_bump_matches_its_successful_selector() {
         let backend = Arc::new(BackendArg::from("dummy"));
