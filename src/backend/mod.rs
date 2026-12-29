@@ -59,7 +59,7 @@ mod elf_glibc;
 mod enablement;
 pub(crate) mod expr_env;
 mod external_plugin_cache;
-pub(crate) mod gem;
+pub mod gem;
 pub(crate) mod git_refs;
 pub(crate) mod github;
 pub(crate) mod go;
@@ -487,6 +487,38 @@ mod tests {
             Ok(tv)
         }
     }
+}
+
+/// The default [`Backend::dependency_toolset_of`]: the dependencies as the config
+/// selects them. Apart from the trait so that an override can start from it.
+async fn configured_dependency_toolset<B: Backend + ?Sized>(
+    backend: &B,
+    config: &Arc<Config>,
+    only: Option<&str>,
+) -> jdx_err::Result<Toolset> {
+    let dependencies = backend
+        .get_all_dependencies(true)?
+        .into_iter()
+        .map(|ba| ba.short)
+        .filter(|short| only.is_none_or(|only| short == only))
+        .collect();
+    let mut ts: Toolset = config
+        .get_tool_request_set()
+        .await?
+        .filter_by_tool(dependencies)
+        .into();
+    // Dependency envs only need PATH entries for tools that are already
+    // available. Resolving offline avoids applying global release-age
+    // cutoffs to helper tools like node/npm while querying another backend.
+    ts.resolve_with_opts(
+        config,
+        &ResolveOptions {
+            offline: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(ts)
 }
 
 #[async_trait]
@@ -4120,29 +4152,7 @@ pub trait Backend: Debug + Send + Sync {
         config: &Arc<Config>,
         only: Option<&str>,
     ) -> jdx_err::Result<Toolset> {
-        let dependencies = self
-            .get_all_dependencies(true)?
-            .into_iter()
-            .map(|ba| ba.short)
-            .filter(|short| only.is_none_or(|only| short == only))
-            .collect();
-        let mut ts: Toolset = config
-            .get_tool_request_set()
-            .await?
-            .filter_by_tool(dependencies)
-            .into();
-        // Dependency envs only need PATH entries for tools that are already
-        // available. Resolving offline avoids applying global release-age
-        // cutoffs to helper tools like node/npm while querying another backend.
-        ts.resolve_with_opts(
-            config,
-            &ResolveOptions {
-                offline: true,
-                ..Default::default()
-            },
-        )
-        .await?;
-        Ok(ts)
+        configured_dependency_toolset(self, config, only).await
     }
 
     async fn dependency_which(&self, config: &Arc<Config>, bin: &str) -> Option<PathBuf> {

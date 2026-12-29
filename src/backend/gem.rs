@@ -9,7 +9,8 @@ use crate::file;
 use crate::hash;
 use crate::http::{HTTP_FETCH, error_code};
 use crate::install_context::InstallContext;
-use crate::toolset::ToolVersion;
+use crate::toolset::{ToolSource, ToolVersion, ToolVersionList, Toolset, ToolsetBuilder};
+use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::{Result, config::Config};
 use async_trait::async_trait;
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -17,8 +18,8 @@ use indoc::formatdoc;
 use jdx_err::{WrapErr, ensure};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use std::{fmt::Debug, sync::Arc};
@@ -43,6 +44,8 @@ static GEM_SOURCE: TokioOnceCell<String> = TokioOnceCell::const_new();
 #[derive(Debug)]
 pub(crate) struct GemBackend {
     ba: Arc<BackendArg>,
+    /// Install with this Ruby instead of the one the config selects.
+    ruby: Option<ToolVersion>,
 }
 
 #[async_trait]
@@ -61,6 +64,20 @@ impl Backend for GemBackend {
 
     fn get_dependencies(&self) -> jdx_err::Result<Vec<&str>> {
         Ok(vec!["ruby"])
+    }
+
+    async fn dependency_toolset_of(
+        &self,
+        config: &Arc<Config>,
+        only: Option<&str>,
+    ) -> jdx_err::Result<Toolset> {
+        let mut ts = super::configured_dependency_toolset(self, config, only).await?;
+        if let Some(ruby) = &self.ruby
+            && only.is_none_or(|only| only == "ruby")
+        {
+            select_ruby(&mut ts, ruby);
+        }
+        Ok(ts)
     }
 
     fn mark_prereleases_from_version_pattern(&self) -> bool {
@@ -350,7 +367,10 @@ impl GemBackend {
     }
 
     pub(crate) fn from_arg(ba: BackendArg) -> Self {
-        Self { ba: Arc::new(ba) }
+        Self {
+            ba: Arc::new(ba),
+            ruby: None,
+        }
     }
 
     /// A `source` option, which pins one tool to one gem registry.
@@ -433,6 +453,158 @@ impl GemBackend {
             .await
             .map(String::as_str)
     }
+}
+
+/// Make `ruby` the only Ruby in `ts`.
+fn select_ruby(ts: &mut Toolset, ruby: &ToolVersion) {
+    let ba = ruby.request.ba().clone();
+    let mut versions = ToolVersionList::new(ba.clone(), ruby.request.source().clone());
+    versions.requests.push(ruby.request.clone());
+    versions.versions.push(ruby.clone());
+    ts.versions.insert(ba, versions);
+}
+
+/// The Ruby that the executables of the gem in `install_path` run, as a link that goes
+/// through mise's minor version path. `None` when it is not a Ruby mise installed, and on
+/// Windows, where a gem runs whichever `ruby` is on `PATH`.
+pub(crate) fn bound_ruby(install_path: &Path) -> Option<PathBuf> {
+    let ruby = install_path.join("libexec/bin/ruby");
+    ruby.is_symlink().then_some(ruby)
+}
+
+/// What a gem install needs from Ruby.
+#[derive(Debug, PartialEq)]
+enum RubyBinding {
+    /// It runs on, or has extensions compiled for, these minor versions.
+    Minors(Vec<String>),
+    /// The Ruby it runs on was removed.
+    Missing,
+}
+
+impl RubyBinding {
+    fn of(install_path: &Path) -> Self {
+        if let Some(ruby) = bound_ruby(install_path) {
+            if !ruby.exists() {
+                return Self::Missing;
+            }
+            // `<installs>/ruby/3.4/bin/ruby`, or a link such as `<installs>/ruby/latest`
+            // that follows upgrades and says nothing.
+            let minor = std::fs::read_link(&ruby).ok().and_then(|target| {
+                let version = target.parent()?.parent()?.file_name()?.to_str()?;
+                extract_minor_version(version)
+            });
+            if let Some(minor) = minor {
+                return Self::Minors(vec![minor]);
+            }
+        }
+        // `libexec/extensions/x86_64-linux/3.4.0`, only there with native extensions.
+        // Without any, a gem that is not tied to one Ruby works with every version.
+        let minors = file::ls(&install_path.join("libexec/extensions"))
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|platform| file::ls(platform).unwrap_or_default())
+            .filter_map(|api| extract_minor_version(api.file_name()?.to_str()?))
+            .collect();
+        Self::Minors(minors)
+    }
+
+    /// The Ruby among `upgraded`, pairs of the replaced version and its replacement, that
+    /// the gem has to be reinstalled with. `None` when the upgrade leaves it working.
+    fn replacement<'a, T>(
+        &self,
+        upgraded: &'a [(String, T)],
+        version: impl Fn(&T) -> &str,
+    ) -> Option<&'a T> {
+        let mut upgraded = upgraded.iter();
+        let found = match self {
+            Self::Missing => upgraded.next(),
+            Self::Minors(minors) => upgraded.find(|(old, new)| {
+                let old = extract_minor_version(old);
+                old != extract_minor_version(version(new))
+                    && old.is_some_and(|old| minors.contains(&old))
+            }),
+        };
+        found.map(|(_, new)| new)
+    }
+}
+
+/// Reinstall the `gem:` tools that an upgrade of Ruby to another minor version would
+/// break, using the new Ruby. `upgraded` pairs each replaced version with its replacement,
+/// and the installs in `replaced` are left alone because the upgrade removes them.
+///
+/// A gem that cannot be reinstalled is warned about and stays as it was, on its old Ruby.
+pub async fn reinstall_after_ruby_upgrade(
+    config: &Arc<Config>,
+    upgraded: &[(String, ToolVersion)],
+    replaced: &HashSet<PathBuf>,
+    invocation_locked: bool,
+    use_locked_version: bool,
+) -> Result<()> {
+    let ts = ToolsetBuilder::new().build(config).await?;
+    for (b, tv) in ts.list_installed_versions(config).await? {
+        let install_path = tv.install_path();
+        if b.get_type() != BackendType::Gem || replaced.contains(&install_path) {
+            continue;
+        }
+        let Some(ruby) =
+            RubyBinding::of(&install_path).replacement(upgraded, |ruby| ruby.version.as_str())
+        else {
+            continue;
+        };
+        let style = tv.style();
+        let result = if crate::tool_purgatory::needs_sudo_to_remove(&install_path) {
+            Err(jdx_err::err!("replacing it needs sudo"))
+        } else if from_unconfigured_source(&b, &tv) {
+            Err(jdx_err::err!(
+                "it came from a gem `source` that the current config does not set"
+            ))
+        } else {
+            let mut ts = ts.clone();
+            select_ruby(&mut ts, ruby);
+            let ctx = InstallContext {
+                config: config.clone(),
+                ts: Arc::new(ts),
+                pr: MultiProgressReport::get()
+                    .add(&format!("reinstalling {style}"))
+                    .into(),
+                force: true,
+                dry_run: false,
+                explicit_yes: false,
+                locked: config.invocation_locked_for_request(&tv.request, invocation_locked)
+                    || tv.request.tool_config_locked(config, use_locked_version),
+                verify: false,
+                before_date: None,
+                dependency_context: Default::default(),
+            };
+            let backend = GemBackend {
+                ba: b.ba().clone(),
+                ruby: Some(ruby.clone()),
+            };
+            backend.install_version(ctx, tv.clone()).await.map(|_| ())
+        };
+        if let Err(err) = result {
+            warn!(
+                "could not reinstall {style} for ruby {}, so it stays on the ruby it was installed with: {err:#}\nTo try again, run `mise install --force {}@{}`",
+                ruby.version,
+                tv.ba().short,
+                tv.version
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether the gem came from a registry that only its install record names. That record
+/// leaves out credentials, and asking without them could install a public gem of the same
+/// name in its place.
+fn from_unconfigured_source(backend: &crate::backend::ABackend, tv: &ToolVersion) -> bool {
+    matches!(tv.request.source(), ToolSource::Unknown)
+        && (backend
+            .ba()
+            .install_manifest_opts()
+            .is_some_and(|opts| opts.opts.contains_key("source"))
+            || crate::install_layout::resolver::recorded_options(&tv.install_path())
+                .is_some_and(|opts| opts.contains_key("source")))
 }
 
 /// Parse and validate a configured `source`, returning `None` when it carries
@@ -1145,7 +1317,6 @@ fn to_minor_version_shebang(installs_dir: &Path, ruby_path: &str) -> Option<Stri
     ))
 }
 
-#[cfg(any(unix, test))]
 /// Extracts major.minor from a version string.
 /// e.g., "3.1.0" → "3.1", "3.2.1-preview1" → "3.2"
 fn extract_minor_version(version: &str) -> Option<String> {
@@ -1783,6 +1954,45 @@ mod tests {
         assert_eq!(
             file::resolve_symlink(&install.join("libexec/bin/ruby")).unwrap(),
             Some(installs.join("ruby/3.3.0/bin/ruby"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gem_is_reinstalled_when_the_minor_version_it_is_bound_to_is_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ruby = tmp.path().join("installs/ruby/4.0/bin/ruby");
+        file::create_dir_all(ruby.parent().unwrap()).unwrap();
+        file::write(&ruby, "").unwrap();
+        let gem = tmp.path().join("gem");
+        file::create_dir_all(gem.join("libexec/bin")).unwrap();
+        file::make_symlink(&ruby, &gem.join("libexec/bin/ruby")).unwrap();
+
+        let upgrade = |old: &str, new: &str| {
+            RubyBinding::of(&gem)
+                .replacement(&[(old.to_string(), new.to_string())], |v| v.as_str())
+                .cloned()
+        };
+        assert_eq!(upgrade("4.0.2", "4.1.0"), Some("4.1.0".to_string()));
+        // The minor version link already leads to the new patch release.
+        assert_eq!(upgrade("4.0.2", "4.0.3"), None);
+        // Another project's Ruby.
+        assert_eq!(upgrade("3.3.9", "3.4.1"), None);
+
+        // A gem whose Ruby is gone is broken already.
+        file::remove_file(&ruby).unwrap();
+        assert_eq!(RubyBinding::of(&gem), RubyBinding::Missing);
+        assert_eq!(upgrade("4.1.0", "4.1.1"), Some("4.1.1".to_string()));
+    }
+
+    #[test]
+    fn a_gem_that_finds_ruby_on_path_is_bound_by_its_native_extensions() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(RubyBinding::of(tmp.path()), RubyBinding::Minors(vec![]));
+        file::create_dir_all(tmp.path().join("libexec/extensions/x86_64-linux/3.4.0")).unwrap();
+        assert_eq!(
+            RubyBinding::of(tmp.path()),
+            RubyBinding::Minors(vec!["3.4".to_string()])
         );
     }
 

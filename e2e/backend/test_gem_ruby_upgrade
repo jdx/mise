@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+
+# `mise upgrade` reinstalls `gem:` tools when it moves Ruby to another minor
+# version, and keeps the old Ruby for a gem that cannot be reinstalled.
+# https://github.com/jdx/mise/discussions/17864
+
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+
+# A stand-in for acme/ruby. Its `gem install` writes one executable with the
+# shebang RubyGems would, and fails for gem `picky` on Ruby 3.4 until told otherwise.
+SERVED="$HOME/served"
+make_ruby() {
+  local stage="$HOME/stage/ruby-$1"
+  mkdir -p "$stage/bin" "$SERVED/$1"
+  printf '#!/bin/sh\necho "ruby %s"\n' "$1" >"$stage/bin/ruby"
+  cat >"$stage/bin/gem" <<EOF
+#!/usr/bin/env bash
+if [[ \$1 != install ]]; then
+  echo "https://rubygems.org/"
+  exit 0
+fi
+if [[ \$2 == picky && $1 == 3.4.* && ! -e "$HOME/picky-supports-3.4" ]]; then
+  echo "picky requires Ruby version < 3.4" >&2
+  exit 1
+fi
+mkdir -p "\$GEM_HOME/bin"
+printf '#!%s\n' "\$(cd "\$(dirname "\$0")" && pwd -P)/ruby" >"\$GEM_HOME/bin/\$2"
+chmod +x "\$GEM_HOME/bin/\$2"
+EOF
+  chmod +x "$stage/bin/ruby" "$stage/bin/gem"
+  tar -czf "$SERVED/$1/ruby-$1.test_box.tar.gz" -C "$HOME/stage" "ruby-$1"
+}
+release_json() {
+  local url="https://github.com/acme/ruby/releases/download/$1/ruby-$1.test_box.tar.gz"
+  printf '{"tag_name":"%s","draft":false,"prerelease":false,"created_at":"2025-01-01T00:00:00Z","assets":[{"name":"ruby-%s.test_box.tar.gz","browser_download_url":"%s","url":"%s","digest":"sha256:%s"}]}' \
+    "$1" "$1" "$url" "$url" "$(sha256 "$SERVED/$1/ruby-$1.test_box.tar.gz")"
+}
+make_ruby 3.3.9
+make_ruby 3.4.7
+mkdir -p "$SERVED/tags"
+release_json 3.3.9 >"$SERVED/tags/3.3.9.json"
+release_json 3.4.7 >"$SERVED/tags/3.4.7.json"
+printf '[%s,%s]' "$(release_json 3.4.7)" "$(release_json 3.3.9)" >"$SERVED/releases.json"
+start_http_server --dir "$SERVED"
+
+export MISE_URL_REPLACEMENTS="{\"regex:^https://api\\\\.github\\\\.com/repos/acme/ruby/releases/tags/([^/?]+).*\":\"http://127.0.0.1:$HTTP_PORT/tags/\$1.json\",\"regex:^https://api\\\\.github\\\\.com/repos/acme/ruby/releases(\\\\?.*)?\$\":\"http://127.0.0.1:$HTTP_PORT/releases.json\",\"https://github.com/acme/ruby/releases/download\":\"http://127.0.0.1:$HTTP_PORT\"}"
+export MISE_RUBY_PRECOMPILED_URL=acme/ruby
+export MISE_RUBY_PRECOMPILED_ARCH=test
+export MISE_RUBY_PRECOMPILED_OS=box
+export MISE_RUBY_GITHUB_ATTESTATIONS=false
+export MISE_RUBY_COMPILE=false
+
+write_config() {
+  cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tools]
+ruby = "$1"
+"gem:good" = "1.0.0"
+"gem:picky" = "1.0.0"
+EOF
+}
+installs="$MISE_DATA_DIR/installs"
+shebang_of() {
+  head -n1 "$MISE_DATA_DIR/installs/gem-$1/1.0.0/libexec/bin/$1"
+}
+export -f shebang_of
+
+write_config 3.3.9
+mise install
+assert "shebang_of good" "#!$installs/ruby/3.3/bin/ruby"
+assert "shebang_of picky" "#!$installs/ruby/3.3/bin/ruby"
+
+write_config 3
+output="$(mise upgrade --prune ruby 2>&1)"
+echo "$output"
+assert_contains "mise ls ruby" "3.4.7"
+
+# One gem moved to the new Ruby.
+assert "shebang_of good" "#!$installs/ruby/3.4/bin/ruby"
+assert "readlink '$installs/gem-good/1.0.0/libexec/bin/ruby'" "$installs/ruby/3.4/bin/ruby"
+
+# The other is named in a warning and still has the Ruby it runs on.
+assert_contains_text "$output" "could not reinstall gem:picky@1.0.0 for ruby 3.4.7"
+assert_not_contains_text "$output" "could not reinstall gem:good"
+assert "shebang_of picky" "#!$installs/ruby/3.3/bin/ruby"
+assert "'$installs/gem-picky/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+mise prune --yes
+assert "'$installs/gem-picky/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+
+# Once the gem supports the new Ruby, nothing needs the old one.
+touch "$HOME/picky-supports-3.4"
+mise install --force gem:picky@1.0.0
+assert "shebang_of picky" "#!$installs/ruby/3.4/bin/ruby"
+mise prune --yes
+assert_directory_not_exists "$installs/ruby/3.3.9"
+
+# An upgrade of the global Ruby uses that Ruby for the gems, also when the
+# project it runs in selects another one.
+export MISE_DATA_DIR="$HOME/project-data"
+installs="$MISE_DATA_DIR/installs"
+write_config 3.3.9
+mise install
+mkdir project
+cat >project/mise.toml <<'EOF'
+[tools]
+ruby = "3.3.9"
+EOF
+mise -C project install
+write_config 3
+mise -C project upgrade --global --prune ruby
+assert "shebang_of good" "#!$installs/ruby/3.4/bin/ruby"
+assert "shebang_of picky" "#!$installs/ruby/3.4/bin/ruby"
+assert_directory_exists "$installs/ruby/3.3.9"

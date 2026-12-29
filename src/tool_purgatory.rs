@@ -301,7 +301,7 @@ pub async fn auto_prune() -> Result<()> {
             return Err(err);
         }
     };
-    // Only the due versions go now. An environment that stays keeps its Python.
+    // Only the due versions go now. What stays keeps the Python or Ruby it runs on.
     let going = due
         .iter()
         .filter(|(_, entry)| !needs_sudo_to_prune(&entry.install_path))
@@ -313,7 +313,7 @@ pub async fn auto_prune() -> Result<()> {
         .filter(|tv| !going.contains(&tv.install_path()))
         .cloned()
         .collect::<Vec<_>>();
-    crate::toolset::keep_pythons_of_kept(&staying, &mut prunable)?;
+    crate::toolset::keep_runtimes_of_kept(&staying, &mut prunable)?;
     let prunable_by_path = prunable
         .into_iter()
         .map(|(backend, tv)| (tv.install_path(), (backend, tv)))
@@ -335,13 +335,13 @@ pub async fn auto_prune() -> Result<()> {
     // Uninstalling runs the user's hooks, which may use the network.
     drop(offline);
 
-    // Environments go before Pythons, so a failure partway leaves none of them
-    // without its interpreter.
+    // Environments and gems go before Pythons and Rubies, so a failure partway
+    // leaves none of them without its interpreter.
     let mut due = due;
     due.sort_by_key(|(_, entry)| {
         prunable_by_path
             .get(&entry.install_path)
-            .is_some_and(|(_, tv)| *tv.ba() == BackendArg::from("python"))
+            .is_some_and(|(_, tv)| crate::toolset::is_env_runtime(tv.ba()))
     });
 
     // What each due version runs on, read while it is still whole. If it stays
@@ -352,25 +352,24 @@ pub async fn auto_prune() -> Result<()> {
             let candidates = prunable_by_path.values().map(|(_, tv)| tv);
             runs_on.insert(
                 entry.install_path.clone(),
-                crate::toolset::pythons_run_by(tv, candidates)?,
+                crate::toolset::runtimes_run_by(tv, candidates)?,
             );
         }
     }
     let mut held = HashSet::new();
-    let python = BackendArg::from("python");
     let due_envs = due
         .iter()
         .filter_map(|(_, entry)| prunable_by_path.get(&entry.install_path))
         .map(|(_, tv)| tv)
-        .filter(|tv| *tv.ba() != python)
+        .filter(|tv| !crate::toolset::is_env_runtime(tv.ba()))
         .collect::<Vec<_>>();
-    // An environment that was installed again can run on another Python than before.
+    // An environment or gem that was installed again can run on another one than before.
     let still_runs_an_env = |tv: &ToolVersion| -> Result<bool> {
-        if *tv.ba() != python {
+        if !crate::toolset::is_env_runtime(tv.ba()) {
             return Ok(false);
         }
         for env in due_envs.iter().filter(|env| !is_gone(&env.install_path())) {
-            if !crate::toolset::pythons_run_by(env, [tv])?.is_empty() {
+            if !crate::toolset::runtimes_run_by(env, [tv])?.is_empty() {
                 return Ok(true);
             }
         }

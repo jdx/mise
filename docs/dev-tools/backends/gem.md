@@ -42,18 +42,26 @@ see your bundle's gems. If your `.rubocop.yml` loads plugins such as
 
 ## After a Ruby upgrade {#ruby-upgrades}
 
-A gem is installed against one Ruby. After switching to another Ruby minor
-version (for example 3.3 to 3.4), or when the gem has native extensions,
-reinstall it with the new Ruby selected:
+A gem is installed against one Ruby minor version. When
+[`mise upgrade`](/cli/upgrade.html) moves `ruby` to another one (for example 3.3
+to 3.4), mise reinstalls the gems that were installed with the old one. This
+includes upgrades that [`auto_update`](/dev-tools/#automatic-tool-updates) starts in
+the background.
+
+If a gem cannot be reinstalled, for example because it does not support the new
+Ruby yet, mise warns and names it. The gem keeps working, because mise does not
+prune a Ruby that an installed gem runs on. Try again later, or after changing
+the Ruby version some other way, such as by editing `mise.toml`:
 
 ```sh
 mise install --force gem:rubocop
 ```
 
-Patch upgrades of a mise-managed Ruby keep working on Unix, because mise points
-the gem's executables at Ruby's minor-version path (for example
-`.../ruby/3.4/bin/ruby`). Gems installed with a system Ruby run whichever
-`ruby` is first on `PATH`.
+Patch upgrades of a mise-managed Ruby keep working on Unix without a reinstall,
+because mise points the gem's executables at Ruby's minor-version path (for
+example `.../ruby/3.4/bin/ruby`). Gems installed with a system Ruby, and all gems
+on Windows, run whichever `ruby` is first on `PATH`; `mise upgrade` reinstalls
+those only when they have native extensions built for the old version.
 
 ## Tool options
 
