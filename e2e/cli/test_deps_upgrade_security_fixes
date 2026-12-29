@@ -124,16 +124,20 @@ cat >bin/uv <<'SH'
 #!/bin/sh
 [ "$*" != "workspace dir" ] || exec pwd
 echo "$*" >>uv.calls
+flags="$PWD"
+cd "${UV_PROJECT:-.}"
 lock() {
   printf '[[package]]\nname = "demo"\nversion = "%s"\nsource = { registry = "https://pypi.org/simple" }\nsdist = { url = "x", upload-time = "%s" }\n' "$1" "$2" >uv.lock
+  [ ! -e "$flags/secret-moves" ] || printf '\n[[package]]\nname = "secret"\nversion = "2.0.0"\nsource = { registry = "https://pypi.corp.example/simple" }\n' >>uv.lock
 }
 young=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 case "$*" in
-  *--exclude-newer-package=*) [ ! -e uv-fails ] || exit 1 ;;
+  *--exclude-newer-package=*) [ ! -e "$flags/uv-fails" ] || exit 1 ;;
+  *) ! grep -q "demo==1.0.1" pyproject.toml || exit 1 ;;
 esac
 case "$*" in
   *--upgrade-package=demo==1.0.1*) lock 1.0.1 "$young" ;;
-  *--exclude-newer-package=demo=*) [ -e only-fix ] && lock 1.0.1 "$young" || lock 0.9.9 "$young" ;;
+  *--exclude-newer-package=demo=*) [ -e "$flags/only-fix" ] && lock 1.0.1 "$young" || lock 0.9.9 "$young" ;;
   *) lock 1.0.0 2020-01-01T00:00:00Z ;;
 esac
 SH
@@ -141,9 +145,35 @@ cat >bin/bundle <<'SH'
 #!/bin/sh
 echo "$*" >>bundle.calls
 for arg; do case $arg in --lockfile=*) lock=${arg#*=} ;; esac; done
+[ -z "$MISE_GEMFILE" ] || printf '1\tdemo\trelaxed\n' >"$(dirname "$BUNDLE_GEMFILE")/calls"
+case "$*" in
+  *" missing"*) exit 1 ;;
+  *"--update demo"*) [ ! -e bundle-fails ] || exit 1 ;;
+esac
+# Fails twice for no reason that lasts, and then works.
+case "$*" in
+  *"--cooldown=7 --update demo"*)
+    if [ -e bundle-flaky ]; then
+      echo >>bundle-flaky
+      [ "$(wc -l <bundle-flaky)" -gt 2 ] || exit 1
+      sed 's/demo (.*/demo (0.9.0)/' "$lock" >new && cat new >"$lock"
+      exit
+    fi
+    ;;
+esac
 case "$*" in
   *"--cooldown=3 --update demo --conservative --patch") sed 's/demo (.*/demo (1.0.0.1)/; s/internal (1.0.0)/internal (1.1.0)/' "$lock" >new && cat new >"$lock" ;;
-  *"--cooldown=7 --update") [ ! -e demo-moves ] || { sed 's/demo (.*/demo (1.0.0.0.1)/' "$lock" >new && cat new >"$lock"; } ;;
+  *"--cooldown=3 "*"--update demo"*) ;;
+  # The new release of other does not need demo.
+  *"--cooldown=7 --update other"*) grep -v demo "$lock" >new && cat new >"$lock" ;;
+  # Bundler takes a gem that is too young only when the lockfile has it, and it is
+  # not told to update that gem.
+  *"--cooldown=7 "*"--update demo"*) ! grep -q "demo (1.0.0.1)" "$lock" && ! grep -q 1.0.0.1 Gemfile || exit 1 ;;
+  *"--cooldown=7 --update")
+    ! grep -q 1.0.0.1 Gemfile || exit 1
+    [ ! -e demo-moves ] || { sed 's/demo (.*/demo (1.0.0.0.1)/' "$lock" >new && cat new >"$lock"; }
+    ;;
+  *"--cooldown=7"*) ! grep -q 1.0.0.1 Gemfile || grep -q "demo (1.0.0.1)" "$lock" || exit 1 ;;
   *) exit 1 ;;
 esac
 SH
@@ -181,6 +211,28 @@ uv_lock
 assert_succeed "$upgrade uv"
 assert_contains "cat uv.lock" 'version = "1.0.1"'
 assert_contains "tail -1 uv.calls" "--upgrade-package=demo==1.0.1"
+
+# With --bump, also when the project's requirement rules the fix out.
+touch only-fix
+cat >pyproject.toml <<'TOML'
+[project]
+name = "app"
+version = "1.0.0"
+dependencies = ["demo==1.0.0"]
+TOML
+uv_lock
+assert_json "$upgrade uv --bump --dry-run --json" '[{"path":"pyproject.toml","name":"demo","from":"==1.0.0","to":"==1.0.1","breaking":false}]'
+assert_contains "cat uv.lock" 'version = "1.0.0"'
+assert_succeed "$upgrade uv --bump"
+assert_contains "cat pyproject.toml" 'dependencies = ["demo==1.0.1"]'
+assert_contains "cat uv.lock" 'version = "1.0.1"'
+# An excluded package that moves in the lookup does not matter when nothing is raised.
+sed 's/demo==1.0.1/demo<2/' pyproject.toml >new && mv new pyproject.toml
+uv_lock
+touch secret-moves
+assert "$upgrade uv --bump --exclude-package secret --dry-run --json" "[]"
+rm secret-moves
+: >pyproject.toml
 
 # When uv fails with the exception, the update runs without it and says why.
 touch uv-fails
@@ -222,6 +274,38 @@ touch demo-moves
 assert_succeed "$upgrade bundler"
 assert_contains "cat Gemfile.lock" "demo (1.0.0.1)"
 rm demo-moves
+
+# With --bump, also when the Gemfile's requirement rules the fix out.
+cp Gemfile.lock.before Gemfile.lock
+echo 'gem "demo", "1.0.0"' >Gemfile
+assert_json "$upgrade bundler --bump --dry-run --json" '[{"path":"Gemfile","name":"demo","from":"1.0.0","to":"1.0.0.1","breaking":false}]'
+assert_contains "cat Gemfile.lock" "demo (1.0.0)"
+assert_succeed "$upgrade bundler --bump"
+assert "cat Gemfile" 'gem "demo", "1.0.0.1"'
+assert_contains "cat Gemfile.lock" "demo (1.0.0.1)"
+# The next runs leave it, though it is still young and Bundler has no other.
+assert "$upgrade bundler --bump --dry-run --json" "[]"
+assert_contains "$upgrade bundler --package demo 2>&1" "leaving demo as locked"
+assert_contains "$upgrade bundler 2>&1" "leaving demo as locked"
+# But not when it fails for another reason.
+touch bundle-fails
+assert_fail_contains "$upgrade bundler --package demo" "updating "
+rm bundle-fails
+assert_fail_contains "$upgrade bundler --package missing" "updating "
+assert_fail_contains "$upgrade bundler --package demo --package missing" "updating "
+assert_contains "cat Gemfile.lock" "demo (1.0.0.1)"
+# A failure that does not last is not for the age.
+cp Gemfile.lock Gemfile.lock.young
+touch bundle-flaky
+assert_not_contains "$upgrade bundler --package demo 2>&1" "leaving demo as locked"
+assert_contains "cat Gemfile.lock" "demo (0.9.0)"
+rm bundle-flaky
+# A gem that the update of another one removed gets no update of its own.
+awk '{ print } /^    demo / { print "    other (1.0.0)" }' Gemfile.lock.young >Gemfile.lock
+assert_not_contains "$upgrade bundler --package demo --package other 2>&1" "leaving demo as locked"
+assert_contains "cat Gemfile.lock" "other (1.0.0)"
+assert_not_contains "cat Gemfile.lock" "demo"
+: >Gemfile
 
 # When the fix needs a gem from another source too, that has no date to go by, and
 # rubygems.org is not told its name.
