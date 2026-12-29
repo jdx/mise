@@ -319,9 +319,6 @@ impl Project {
     /// The version of the project or member `name`, unless only its build backend
     /// knows that.
     fn version(&self, name: &str, lock: &Lock) -> Option<String> {
-        if self.unclear.contains(name) {
-            return None;
-        }
         let docs = self.manifests.texts.iter();
         let mut docs = docs.filter_map(|(_, text)| Document::parse(text.as_str()).ok());
         docs.find_map(|doc| {
@@ -1432,14 +1429,13 @@ sibling = { path = "../sibling" }
         let dir = tempfile::tempdir().unwrap();
         let member = dir.path().join("packages/api");
         std::fs::create_dir_all(&member).unwrap();
-        std::fs::write(
-            member.join("pyproject.toml"),
-            "[project]\nname = 'api'\nversion = '1.5'\ndependencies = ['httpx~=0.27', 'demo']\n\
+        let api = "[project]\nname = 'api'\nversion = '1.5'\ndependencies = ['httpx~=0.27', 'demo']\n\
              [dependency-groups]\nDev = ['ruff']\n\
              [tool.uv.dependency-groups]\nDev = { requires-python = '>=3.13' }\n\
-             [tool.uv.sources]\ndemo = { workspace = true }\n",
-        )
-        .unwrap();
+             [tool.uv.sources]\ndemo = { workspace = true }\n";
+        // It is the same project, whatever asks for it.
+        let of_group = api.replace("workspace = true", "workspace = true, group = 'dev'");
+        std::fs::write(member.join("pyproject.toml"), of_group).unwrap();
         let manifest = "[project]\nname = 'demo'\nversion = '1'\ndependencies = ['httpx<1', 'api']\n\
              [dependency-groups]\nmise-member-1 = ['rich']\n\
              [tool.uv]\noverride-dependencies = ['api>=1', 'idna<4']\n\
@@ -1450,12 +1446,15 @@ sibling = { path = "../sibling" }
         let plain = Project::read(&project(dir.path(), &plain)).unwrap();
         let plain = relaxed_copy(&plain, &["httpx"].into(), &lock);
         let plain: toml::Table = plain.parse().unwrap();
+        assert_eq!(plain["project"]["name"].as_str(), Some("demo"));
+        assert_eq!(plain["project"]["version"].as_str(), Some("1"));
         let constraints = plain["tool"]["uv"]["constraint-dependencies"].as_array();
         let stub = stand_in(&std::env::temp_dir(), "api").unwrap();
         assert_eq!(
             constraints.unwrap().as_slice(),
             [format!("api @ {stub}").into()]
         );
+        std::fs::write(member.join("pyproject.toml"), api).unwrap();
         let project = Project::read(&project(dir.path(), manifest)).unwrap();
         assert_eq!(project.manifests.found.len(), 4);
         let copy = relaxed_copy(&project, &["httpx"].into(), &lock);
