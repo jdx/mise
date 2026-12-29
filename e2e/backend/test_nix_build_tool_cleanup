@@ -72,7 +72,7 @@ kill_build() {
   local config
   config=$(<mise.toml)
   tool endless ", build = true"
-  mise install >killed.log 2>&1 &
+  mise install --verbose >killed.log 2>&1 &
   local pid=$!
   for _ in {1..300}; do
     grep -q "it runs" killed.log && break

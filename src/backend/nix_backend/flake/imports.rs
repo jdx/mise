@@ -168,7 +168,7 @@ impl<'a> Generator<'a> {
         if running.is_some() {
             work.disable_cleanup(true);
         }
-        let executed = recorded.execute_source_trusted();
+        let executed = super::build_output::reported(|| recorded.execute_source_trusted());
         if let Some(running) = running
             && running.finish_if_stopped(&executed)?
         {

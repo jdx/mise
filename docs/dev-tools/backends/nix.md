@@ -694,8 +694,11 @@ Like Nix, `mise nix build`, `mise nix run`, `mise nix dev`, and `--flake`
 download every available object from `cache.nixos.org`, fetch uncached fixed
 outputs (such as source tarballs) over HTTPS and verify their pinned hashes,
 and build remaining derivations locally in a sandbox with no network,
-credentials, or home directory (Bubblewrap on Linux, Seatbelt on macOS). mise
-lists what it plans to download and build before starting.
+credentials, or home directory (Bubblewrap on Linux, Seatbelt on macOS). Before
+starting, mise lists what it plans to download and says how many packages it
+builds. It then names each build as it starts. The output of a build is only
+shown if it fails: the last lines, and where the whole log is. To see all of it,
+use `--verbose`.
 
 There is one exception to the missing network: dependencies that mise cannot
 download itself, such as npm packages, are downloaded by their own builder and
