@@ -1095,6 +1095,9 @@ fn unescaped_at(text: &str, ends: &[char]) -> Option<usize> {
     })
 }
 
+/// What Java takes for space in a properties file.
+const SPACE: [char; 3] = [' ', '\t', '\u{c}'];
+
 /// The variables of a gradle.properties file, as Java reads them. What a value has
 /// where it is can differ from it, and one that goes over lines is at no place.
 pub(super) fn properties(source: &str) -> Vec<Variable> {
@@ -1104,12 +1107,12 @@ pub(super) fn properties(source: &str) -> Vec<Variable> {
     while let Some(line) = lines.next() {
         let at = start;
         start += line.len();
-        let first = line.trim_start();
-        if first.is_empty() || first.starts_with(['#', '!']) {
-            continue;
-        }
+        let first = line.trim_start_matches(SPACE);
         let indent = line.len() - first.len();
         let mut text = first.trim_end_matches(['\r', '\n']).to_string();
+        if text.is_empty() || text.starts_with(['#', '!']) {
+            continue;
+        }
         let mut is_one_line = true;
         // One that ends with a backslash goes on in the next line.
         while text.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1 {
@@ -1117,15 +1120,17 @@ pub(super) fn properties(source: &str) -> Vec<Variable> {
             is_one_line = false;
             let Some(next) = lines.next() else { break };
             start += next.len();
-            text.push_str(next.trim_start().trim_end_matches(['\r', '\n']));
+            let next = next.trim_start_matches(SPACE);
+            text.push_str(next.trim_end_matches(['\r', '\n']));
         }
         // A name ends at the first of these, and can have space around the sign.
-        let end = unescaped_at(&text, &['=', ':', ' ', '\t']).unwrap_or(text.len());
+        let end = unescaped_at(&text, &['=', ':', ' ', '\t', '\u{c}']).unwrap_or(text.len());
         let (key, rest) = text.split_at(end);
-        let rest = rest.trim_start();
-        let rest = rest.strip_prefix(['=', ':']).unwrap_or(rest).trim_start();
-        let offset = at + indent + text.len() - rest.len();
-        let value = rest.trim_end();
+        let rest = rest.trim_start_matches(SPACE);
+        let rest = rest.strip_prefix(['=', ':']).unwrap_or(rest);
+        // Space at the end is part of it.
+        let value = rest.trim_start_matches(SPACE);
+        let offset = at + indent + text.len() - value.len();
         let span = if is_one_line {
             offset..offset + value.len()
         } else {
@@ -1555,6 +1560,9 @@ apply from: 'https://c.example/more.gradle'
             ("a=b\\", "a", "b"),
             (r"a=\ud83d\ude00\é", "a", "😀é"),
             ("name", "name", ""),
+            ("a = b \t\r\n", "a", "b \t"),
+            (r"a=secret\ ", "a", "secret "),
+            ("\u{c}a\u{c}\u{a0}b", "a", "\u{a0}b"),
         ] {
             let found = properties(text);
             let found = found.iter().map(|v| (v.name.as_str(), v.value.as_str()));

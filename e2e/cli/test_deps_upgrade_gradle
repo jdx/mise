@@ -58,7 +58,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with open(os.environ["REQUESTS"], "a") as log:
             log.write(f"{self.command} {self.path} {auth}\n")
         repo, _, path = self.path.lstrip("/").partition("/")
-        if repo == "corp" and auth != "Basic " + base64.b64encode(b"me:secret").decode():
+        if repo == "corp" and auth != "Basic " + base64.b64encode(b"me:secret ").decode():
             return self.reply(401)
         if path in FILES.get(repo, {}):
             return self.reply(200, FILES[repo][path])
@@ -168,8 +168,8 @@ GROOVY
 assert_contains "$upgrade --bump --dry-run 2>&1" "keeping com.corp:auth: cannot ask the repository corp"
 assert_not_contains "cat $REQUESTS" "/central/"
 mkdir -p ~/.gradle
-# Java reads that file, with escapes.
-printf 'corpUsername=me\ncorpPassword=sec\\u0072et\n' >~/.gradle/gradle.properties
+# Java reads that file, with escapes and the space at the end.
+printf 'corpUsername=me\ncorpPassword=sec\\u0072et \n' >~/.gradle/gradle.properties
 assert "$upgrade --bump --minimum-release-age 7d --dry-run --json | jq -r '.[].to'" "1.1"
 assert_not_contains "cat $REQUESTS" "/central/"
 # One the repository lacks comes from Maven Central, which gets no login.

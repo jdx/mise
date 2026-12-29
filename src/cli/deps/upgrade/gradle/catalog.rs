@@ -41,8 +41,13 @@ fn version(text: &str, item: &Item) -> Option<(String, Range<usize>)> {
 /// Where `part`, the end of the string `item`, is in `text`.
 fn part(text: &str, item: &Item, part: &str) -> Option<(String, Range<usize>)> {
     let span = item.span()?;
-    // Up to the closing quote. Escapes would make what is there differ.
-    let end = span.end.checked_sub(1)?;
+    let written = text.get(span.clone())?;
+    let quotes = match written.starts_with(r#"""""#) || written.starts_with("'''") {
+        true => 3,
+        false => 1,
+    };
+    // Up to the closing quotes. Escapes would make what is there differ.
+    let end = span.end.checked_sub(quotes)?;
     let start = end.checked_sub(part.len())?;
     let same = text.get(start..end) == Some(part);
     (same && super::script::is_version(part)).then(|| (part.to_string(), start..end))
@@ -143,6 +148,9 @@ stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlin"
 guava = { group = "com.google.guava", name = "guava", version = { ref = "guava" } }
 okio = "com.squareup.okio:okio:3.9.0"
 okhttp = { module = "com.squareup.okhttp3:okhttp", version = "4.12.0" }
+quoted = { module = "a:quoted", version = """1.0""" }
+single = '''a:single:1.1'''
+plain = 'a:plain:1.2'
 ranged = { module = "a:ranged", version.ref = "range" }
 opened = { module = "a:opened", version.ref = "open" }
 managed = { module = "a:managed" }
@@ -162,6 +170,9 @@ spotless = "com.diffplug.spotless:6.25.0"
                 "com.google.guava:guava 32.0-jre",
                 "com.squareup.okio:okio 3.9.0",
                 "com.squareup.okhttp3:okhttp 4.12.0",
+                "a:quoted 1.0",
+                "a:single 1.1",
+                "a:plain 1.2",
                 "org.jetbrains.kotlin.jvm 2.0.0",
                 "com.diffplug.spotless 6.25.0",
             ]
