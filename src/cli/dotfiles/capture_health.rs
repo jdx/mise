@@ -1,6 +1,6 @@
 //! Whether edits are being saved automatically, and what to do when not.
 
-use eyre::Result;
+use jdx_err::Result;
 use serde::Serialize;
 
 use crate::config::Config;

@@ -3,7 +3,7 @@ use crate::file::replace_path;
 use crate::sandbox::SandboxConfig;
 use crate::task::Task;
 use crate::task::task_cache_sandbox::{self, SandboxUse};
-use eyre::Result;
+use jdx_err::Result;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

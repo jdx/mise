@@ -11,7 +11,7 @@
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 
@@ -287,7 +287,7 @@ impl Decoder {
             Decoder::Lzx(lzx) => {
                 let decoded = lzx
                     .decompress_next(data, len)
-                    .map_err(|err| eyre::eyre!("cabinet has a corrupt LZX block: {err}"))?;
+                    .map_err(|err| jdx_err::err!("cabinet has a corrupt LZX block: {err}"))?;
                 out.extend_from_slice(decoded);
             }
         }

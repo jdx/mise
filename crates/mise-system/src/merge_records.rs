@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use mise_util::hash::hash_to_str;
 use mise_util::path::PathExt;
 use mise_util::structured_merge::OwnedKey;
@@ -227,7 +227,7 @@ fn read(path: &Path) -> Option<MergeRecord> {
 pub(crate) fn list() -> Result<Vec<(PathBuf, Option<MergeRecord>)>> {
     let dir = records_dir();
     let unlisted = |err: std::io::Error| {
-        eyre!(
+        err!(
             "failed to list the merge records in {}: {err}",
             dir.display_user()
         )

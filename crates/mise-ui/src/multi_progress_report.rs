@@ -390,7 +390,7 @@ impl MultiProgressReport {
         self.reset_jobs();
     }
 
-    pub fn stop(&self) -> eyre::Result<()> {
+    pub fn stop(&self) -> jdx_err::Result<()> {
         progress::stop_clear();
         self.reset_jobs();
         Ok(())

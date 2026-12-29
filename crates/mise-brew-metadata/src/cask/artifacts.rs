@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use serde_json::Value;
 
 use super::{flight::parse_flight_steps, helpers::*, model::*, types::*};
@@ -18,7 +18,7 @@ pub fn cask_artifacts(cask: &Cask) -> Result<CaskArtifacts> {
     // Parsers that only see one artifact report "brew-cask: ..."; name the
     // cask so a failure in a long bootstrap run can be traced.
     parse_cask_artifacts(cask).map_err(|err| match err.to_string().strip_prefix("brew-cask: ") {
-        Some(rest) => eyre!("brew-cask:{}: {rest}", cask.token),
+        Some(rest) => err!("brew-cask:{}: {rest}", cask.token),
         None => err,
     })
 }

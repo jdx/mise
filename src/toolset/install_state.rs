@@ -9,7 +9,7 @@ use crate::semver::version_sort_key;
 use crate::toolset::tool_version_options::strip_options_credentials;
 use crate::toolset::{EPHEMERAL_OPT_KEYS, parse_tool_options};
 use crate::{dirs, env, file, runtime_symlinks};
-use eyre::{Ok, Result, WrapErr};
+use jdx_err::{Ok, Result, WrapErr};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;

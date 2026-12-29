@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::args::ToolArg;
 use crate::config::Config;
@@ -140,7 +140,7 @@ impl InstallsMigrate {
             failed.len()
         );
         if !failed.is_empty() {
-            eyre::bail!(
+            jdx_err::bail!(
                 "{} could not be migrated and kept the legacy layout",
                 failed.join(", ")
             );
@@ -270,7 +270,7 @@ impl Journal {
 
     fn start(tv: &ToolVersion, logical: &ToolVersion, relocating: bool) -> Result<Self> {
         let (backend, version) = resolver::identity_scope(logical)
-            .ok_or_else(|| eyre::eyre!("the backend of {} cannot be loaded", tv.style()))?;
+            .ok_or_else(|| jdx_err::err!("the backend of {} cannot be loaded", tv.style()))?;
         let journal = Self {
             tool: tv.ba().short.clone(),
             legacy: tv.install_path(),
@@ -307,7 +307,7 @@ impl Journal {
                 continue;
             }
             match std::fs::read_to_string(&path)
-                .map_err(eyre::Report::from)
+                .map_err(jdx_err::Report::from)
                 .and_then(|body| Ok(toml::from_str::<Self>(&body)?))
             {
                 Ok(journal) => journals.push(journal),
@@ -360,7 +360,7 @@ impl Journal {
             if resolver::is_complete(dir) {
                 // Still published, and the only copy: it cannot go back, so
                 // this is a failure, and the journal stays for the next run.
-                eyre::bail!(
+                jdx_err::bail!(
                     "{} is still published and could not be withdrawn; run \
                      `mise installs migrate` again to put {} back",
                     display_path(dir),
@@ -611,7 +611,7 @@ async fn attempt(tv: &ToolVersion, relocate: bool) -> Result<Outcome> {
     let extra_link = extra_link(tv, &logical_tv).filter(|p| std::fs::symlink_metadata(p).is_err());
     let aside = aside_path(&legacy);
     if aside.exists() || Journal::path_for(&legacy).exists() {
-        eyre::bail!(
+        jdx_err::bail!(
             "an earlier migration of {} did not finish; run `mise installs migrate` again \
              to finish or undo it",
             display_path(&legacy)
@@ -625,7 +625,7 @@ async fn attempt(tv: &ToolVersion, relocate: bool) -> Result<Outcome> {
     // The plan was made before the lock: something (`mise link`, an install) may
     // have taken the version's place since.
     if !resolver::is_legacy_install(&legacy) {
-        eyre::bail!(
+        jdx_err::bail!(
             "{} is no longer a legacy installation; it was left alone",
             display_path(&legacy)
         );
@@ -682,7 +682,7 @@ async fn attempt(tv: &ToolVersion, relocate: bool) -> Result<Outcome> {
                 if leads_to_dir {
                     Ok(dir.clone())
                 } else {
-                    Err(eyre::eyre!("the version link names another installation"))
+                    Err(jdx_err::err!("the version link names another installation"))
                 }
             })
             .map_err(|err| {
@@ -739,7 +739,7 @@ async fn attempt(tv: &ToolVersion, relocate: bool) -> Result<Outcome> {
 /// back (`undone`) and the tool's runtime links rebuilt (`rebuilt`). A reinstall
 /// that could not happen leaves nothing broken, so long as both worked; a path
 /// that may not resolve is a failure.
-fn settle(err: eyre::Report, undone: Result<()>, rebuilt: Result<()>) -> Result<Outcome> {
+fn settle(err: jdx_err::Report, undone: Result<()>, rebuilt: Result<()>) -> Result<Outcome> {
     // The next run finishes undoing it, from the journal.
     if let Err(undo_err) = undone {
         return Err(err.wrap_err(format!(
@@ -807,7 +807,7 @@ fn drop_extra_link(extra: &Path, ours: &[PathBuf]) {
 /// through the version link that replaces the old directory. A failure leaves it
 /// where it can be put back, so it is reported like a failed reinstall.
 fn relocate_into_layout(tv: &ToolVersion, aside: &Path) -> Result<PathBuf> {
-    let cannot = |err: eyre::Report| eyre::Report::new(CannotReinstall(format!("{err:#}")));
+    let cannot = |err: jdx_err::Report| jdx_err::Report::new(CannotReinstall(format!("{err:#}")));
     resolver::relocate(tv, aside).map_err(cannot)
 }
 
@@ -840,7 +840,7 @@ async fn reinstall(tv: &ToolVersion) -> Result<PathBuf> {
         .await
         .map_err(|err| {
             let why = format!("{err:#}");
-            eyre::Report::new(CannotReinstall(
+            jdx_err::Report::new(CannotReinstall(
                 why.split_whitespace().collect::<Vec<_>>().join(" "),
             ))
         })?;
@@ -851,7 +851,7 @@ async fn reinstall(tv: &ToolVersion) -> Result<PathBuf> {
         .find(|t| t.ba().short == tv.ba().short && t.version == tv.version)
         .unwrap_or_else(|| ToolVersion::new(request, tv.version.clone()));
     resolver::installation_of(&installed).ok_or_else(|| {
-        eyre::eyre!(
+        jdx_err::err!(
             "{} did not install into the identity layout",
             installed.style()
         )
@@ -867,7 +867,7 @@ fn restore(legacy: &Path, aside: &Path) -> Result<()> {
     // Something else installed a real directory there meanwhile (a mise using
     // the legacy layout): keep both rather than overwrite either.
     file::rename(aside, legacy).map_err(|err| {
-        eyre::eyre!(
+        jdx_err::err!(
             "{err:#}; the old installation is kept at {}",
             display_path(aside)
         )
@@ -981,21 +981,21 @@ mod tests {
 
     #[test]
     fn settle_keeps_only_when_everything_was_put_back() {
-        let cannot = || eyre::Report::new(CannotReinstall("gone".into()));
+        let cannot = || jdx_err::Report::new(CannotReinstall("gone".into()));
         assert!(matches!(
             settle(cannot(), Ok(()), Ok(())),
             Ok(Outcome::Kept(why)) if why == "gone"
         ));
         // the links that were removed while the install failed are still missing
-        let err = settle(cannot(), Ok(()), Err(eyre::eyre!("boom")))
+        let err = settle(cannot(), Ok(()), Err(jdx_err::err!("boom")))
             .err()
             .unwrap();
         assert!(format!("{err:#}").contains("runtime links"));
-        let err = settle(cannot(), Err(eyre::eyre!("boom")), Ok(()))
+        let err = settle(cannot(), Err(jdx_err::err!("boom")), Ok(()))
             .err()
             .unwrap();
         assert!(format!("{err:#}").contains("could not be put back"));
         // any other failure stays one
-        assert!(settle(eyre::eyre!("link"), Ok(()), Ok(())).is_err());
+        assert!(settle(jdx_err::err!("link"), Ok(()), Ok(())).is_err());
     }
 }

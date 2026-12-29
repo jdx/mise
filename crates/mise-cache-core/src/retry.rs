@@ -73,7 +73,7 @@ pub(crate) fn parse_retry_after(headers: &HeaderMap, now: SystemTime) -> Option<
     Some(date.duration_since(now).unwrap_or_default())
 }
 
-fn retry_after(error: &eyre::Report) -> Option<Duration> {
+fn retry_after(error: &jdx_err::Report) -> Option<Duration> {
     error
         .chain()
         .find_map(|source| source.downcast_ref::<StatusError>())
@@ -106,7 +106,7 @@ pub(crate) fn is_dns_error(error: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-pub(crate) fn is_transient(error: &eyre::Report) -> bool {
+pub(crate) fn is_transient(error: &jdx_err::Report) -> bool {
     // An unavailable hostname is a deterministic configuration error. reqwest
     // categorizes it as a connect error, but retrying only delays the diagnosis.
     if is_dns_error(error.as_ref()) {

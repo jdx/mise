@@ -10,10 +10,10 @@
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
-use eyre::bail;
+use jdx_err::bail;
 
 use crate::multi_progress_report::{MultiProgressReport, ProgressPauseGuard};
-use eyre::Result;
+use jdx_err::Result;
 use mise_settings::Settings;
 use mise_util::cmd::CmdLineRunner;
 
@@ -498,7 +498,7 @@ pub fn run_in_dir<Fd: std::os::fd::AsFd>(program: &str, args: &[String], dir: Fd
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
 
-    use eyre::WrapErr;
+    use jdx_err::WrapErr;
 
     let argv = argv_with_env(program, args, &[]);
     let manual_cmd = manual_command(program, args, &[]);
@@ -792,7 +792,7 @@ fn manual_hint(manual_cmd: &str) -> Option<String> {
     ))
 }
 
-fn with_manual_hint(err: eyre::Report, manual_cmd: &str) -> eyre::Report {
+fn with_manual_hint(err: jdx_err::Report, manual_cmd: &str) -> jdx_err::Report {
     match manual_hint(manual_cmd) {
         Some(hint) => err.wrap_err(hint),
         None => err,

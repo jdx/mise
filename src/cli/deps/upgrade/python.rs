@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::LazyLock;
 
-use eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use pep440_rs::{Version, VersionSpecifiers};
 use regex::Regex;
 use toml_edit::{Array, Item, TableLike, Value};

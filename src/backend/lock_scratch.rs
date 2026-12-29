@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::dirs;
 

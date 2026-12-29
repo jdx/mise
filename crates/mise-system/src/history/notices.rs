@@ -10,7 +10,7 @@
 //! log file. So it is written down instead, and the next `mise dot`
 //! command says it before doing what it was asked.
 
-use eyre::Result;
+use jdx_err::Result;
 use std::path::{Path, PathBuf};
 
 /// The notices file of the store kept under `state_dir`.

@@ -63,7 +63,7 @@ pub(super) fn homebrew_installed_versions(token: &str) -> Result<Vec<String>> {
             )
         })?;
         let name = entry.file_name().into_string().map_err(|_| {
-            eyre!(
+            err!(
                 "brew-cask:{token}: Homebrew Caskroom entry name is not valid UTF-8: '{}'",
                 path.display()
             )
@@ -520,7 +520,7 @@ pub(super) fn pkg_info_version(plist: &[u8]) -> Result<String> {
         .and_then(|info| info.get("pkg-version"))
         .and_then(plist::Value::as_string)
         .map(str::to_string)
-        .ok_or_else(|| eyre!("brew-cask: pkgutil receipt has no pkg-version"))
+        .ok_or_else(|| err!("brew-cask: pkgutil receipt has no pkg-version"))
 }
 
 /// Returns the app bundles installed by the package receipts matching
@@ -1322,7 +1322,7 @@ pub(super) fn remove_cask_journals_in(
 pub(super) fn write_durable_file(path: &Path, body: &[u8]) -> Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| eyre!("brew-cask: durable file has no parent"))?;
+        .ok_or_else(|| err!("brew-cask: durable file has no parent"))?;
     file::create_dir_all(parent)?;
     let tmp = path.with_extension("tmp");
     {
@@ -2154,7 +2154,7 @@ pub(super) fn validate_cask_prune_candidate(candidate: &CaskPruneCandidate) -> R
     for path in &receipt.apps {
         let record = records
             .get(path)
-            .ok_or_else(|| eyre!("missing app target record"))?;
+            .ok_or_else(|| err!("missing app target record"))?;
         if record.fingerprint.kind != CaskTargetKind::Directory
             || !allowed_app_target_roots()?
                 .iter()
@@ -2172,7 +2172,7 @@ pub(super) fn validate_cask_prune_candidate(candidate: &CaskPruneCandidate) -> R
     for path in &receipt.binaries {
         let record = records
             .get(path)
-            .ok_or_else(|| eyre!("missing binary target record"))?;
+            .ok_or_else(|| err!("missing binary target record"))?;
         if record.fingerprint.kind != CaskTargetKind::Symlink
             || !allowed_binary_target_roots()
                 .iter()
@@ -2188,7 +2188,7 @@ pub(super) fn validate_cask_prune_candidate(candidate: &CaskPruneCandidate) -> R
     for path in &receipt.fonts {
         let record = records
             .get(path)
-            .ok_or_else(|| eyre!("missing font target record"))?;
+            .ok_or_else(|| err!("missing font target record"))?;
         let fonts = font_dir();
         if record.fingerprint.kind != CaskTargetKind::File
             || !path_is_below(path, &fonts)
@@ -2212,7 +2212,7 @@ pub(super) fn validate_cask_prune_candidate(candidate: &CaskPruneCandidate) -> R
     for path in &receipt.completions {
         let record = records
             .get(path)
-            .ok_or_else(|| eyre!("missing completion target record"))?;
+            .ok_or_else(|| err!("missing completion target record"))?;
         if record.fingerprint.kind != CaskTargetKind::Symlink
             || !completion_roots
                 .iter()
@@ -2363,7 +2363,7 @@ impl ArtifactLinkTransaction {
                 let backup = if target.symlink_metadata().is_ok() {
                     let parent = target
                         .parent()
-                        .ok_or_else(|| eyre!("brew-cask: artifact target has no parent"))?;
+                        .ok_or_else(|| err!("brew-cask: artifact target has no parent"))?;
                     let backup = parent.join(format!(
                         ".mise-link-backup-{}",
                         hash::hash_to_str(&target.display().to_string())

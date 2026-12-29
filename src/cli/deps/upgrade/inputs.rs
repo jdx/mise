@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use regex::{Captures, Regex};
 use toml::Value;
 
@@ -219,7 +219,7 @@ fn read(path: &Path) -> Result<toml::Table> {
     std::fs::read_to_string(path)
         .wrap_err_with(|| format!("reading {}", path.display()))?
         .parse()
-        .map_err(|_| eyre::eyre!("failed to parse {}", path.display()))
+        .map_err(|_| jdx_err::err!("failed to parse {}", path.display()))
 }
 
 /// Adds the symlinks in `repo` that `path` leads through, from its root.
@@ -337,7 +337,7 @@ fn gemfiles(path: &Path, files: &mut Vec<PathBuf>, repo: &Path) -> Result<()> {
             .map(|m| m.as_str())
             .filter(|name| Path::new(name).is_relative())
             .ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "expected eval_gemfile with a literal relative path in {}",
                     path.display()
                 )
@@ -601,7 +601,7 @@ fn cargo_paths(path: &Path, root: &Path, repo: &Path, files: &mut Vec<PathBuf>) 
             let name = entry
                 .as_str()
                 .or_else(|| entry.get("path").and_then(Value::as_str))
-                .ok_or_else(|| eyre::eyre!("invalid Cargo include in {}", path.display()))?;
+                .ok_or_else(|| jdx_err::err!("invalid Cargo include in {}", path.display()))?;
             let included = dir.join(name);
             if included.exists() || entry.get("optional").and_then(Value::as_bool) != Some(true) {
                 files.push(included);
@@ -686,7 +686,7 @@ fn node_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
             .wrap_err_with(|| format!("reading {}", path.display()))?
     } else if path.ends_with("pnpm-workspace.yaml") || path.ends_with("aube-workspace.yaml") {
         mise_util::yaml::from_str(&std::fs::read_to_string(path)?)
-            .map_err(|_| eyre::eyre!("failed to parse {}", path.display()))?
+            .map_err(|_| jdx_err::err!("failed to parse {}", path.display()))?
     } else {
         return Ok(());
     };
@@ -792,7 +792,7 @@ fn direct_references<'a>(
             let reference = reference.replace("${PROJECT_ROOT}", &dir.to_string_lossy());
             let path = url::Url::parse(&reference)?
                 .to_file_path()
-                .map_err(|_| eyre::eyre!("invalid local dependency in {}", path.display()))?;
+                .map_err(|_| jdx_err::err!("invalid local dependency in {}", path.display()))?;
             uv_local_source(path, files);
         }
     }

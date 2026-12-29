@@ -704,13 +704,13 @@ impl Mcp {
         let service = server
             .serve(rmcp::transport::stdio())
             .await
-            .map_err(|e| eyre::eyre!("Failed to create service: {}", e))?;
+            .map_err(|e| jdx_err::err!("Failed to create service: {}", e))?;
 
         // Wait for the service to complete
         service
             .waiting()
             .await
-            .map_err(|e| eyre::eyre!("Service error: {}", e))?;
+            .map_err(|e| jdx_err::err!("Service error: {}", e))?;
 
         Ok(())
     }

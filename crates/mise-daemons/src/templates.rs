@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::Declaration;
 use super::host::{self, ConfigFileView};

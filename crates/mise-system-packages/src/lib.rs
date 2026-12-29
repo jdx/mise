@@ -11,7 +11,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::options::ManagerPackageOptions;
-use eyre::Result;
+use jdx_err::Result;
 
 pub mod apk;
 pub mod apt;
@@ -296,7 +296,7 @@ pub trait SystemPackageManager: Send + Sync {
 
     /// Remove packages declared with `state = "absent"`.
     async fn remove(&self, _pkgs: &[PackageRequest], _opts: &InstallOpts) -> Result<()> {
-        eyre::bail!(
+        jdx_err::bail!(
             "{} does not support declarative package removal",
             self.name()
         )
@@ -437,13 +437,13 @@ pub fn check_name_conflicts(
                     PackageDesiredState::Present => (&pkg.name, &other.name),
                     PackageDesiredState::Absent => (&other.name, &pkg.name),
                 };
-                eyre::bail!(
+                jdx_err::bail!(
                     "[bootstrap.packages]: '{mgr}:{present}' and '{mgr}:{absent}' name the same \
                      package but ask for opposite states; declare it once"
                 );
             }
             if pkg.desired == PackageDesiredState::Present && pkg.version != other.version {
-                eyre::bail!(
+                jdx_err::bail!(
                     "[bootstrap.packages]: '{mgr}:{}' and '{mgr}:{}' name the same package but \
                      ask for different versions ({} and {}); declare it once",
                     pkg.name,
@@ -690,12 +690,12 @@ mod test_harness {
         // Without mise's toolset, the host's tools are whatever is on PATH.
         crate::host::register(crate::host::Host {
             provision_ruby: || {
-                Box::pin(async { eyre::bail!("ruby cannot be provisioned in these tests") })
+                Box::pin(async { jdx_err::bail!("ruby cannot be provisioned in these tests") })
             },
             installed_ruby: || Box::pin(async { Ok(compatible_ruby_on_path().await) }),
             tool_bin: |name| Box::pin(async move { Ok(mise_util::file::which(name)) }),
             package_plugin_names: Vec::new,
-            load_package_plugin: |name| eyre::bail!("no package plugin {name} in these tests"),
+            load_package_plugin: |name| jdx_err::bail!("no package plugin {name} in these tests"),
         });
     }
 

@@ -1,7 +1,7 @@
 use crate::backend::SecurityFeature;
 use crate::ui::style;
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 use serde::Serialize;
 
 use crate::args::BackendArg;

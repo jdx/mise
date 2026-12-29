@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use serde::{Deserialize, Serialize};
 
 use super::limits::Limits;
@@ -1117,7 +1117,7 @@ fn merge_files(
             continue;
         }
         *now = diffy::merge(&before, now, &after).map_err(|_| {
-            eyre!(
+            err!(
                 "two updates change the same lines of {}; put them in separate groups",
                 path.display()
             )

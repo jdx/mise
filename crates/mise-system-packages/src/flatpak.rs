@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::process::Stdio;
 
 use async_trait::async_trait;
-use eyre::bail;
+use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
-use eyre::Result;
+use jdx_err::Result;
 
 #[derive(Clone, Copy)]
 enum FlatpakScope {

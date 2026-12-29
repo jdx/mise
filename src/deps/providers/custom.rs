@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::deps::rule::DepsProviderConfig;
 use crate::deps::{DepsCommand, DepsProvider, DepsProviderApplicability};
-use eyre::Result;
+use jdx_err::Result;
 
 use super::ProviderBase;
 
@@ -39,7 +39,7 @@ impl DepsProvider for CustomDepsProvider {
             .config
             .run
             .as_ref()
-            .ok_or_else(|| eyre::eyre!("deps rule {} has no run command", self.base.id))?;
+            .ok_or_else(|| jdx_err::err!("deps rule {} has no run command", self.base.id))?;
 
         DepsCommand::from_string(run, &self.base.project_root, &self.base.config)
     }

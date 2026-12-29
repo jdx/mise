@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use packslip::forge::{Check, ForgePin};
 use packslip::model::{
     Artifact, Host, ReleaseListStatement, ReleaseRef, Selection, Statement, is_bare_format,
@@ -349,7 +349,7 @@ async fn fetch_policy_text_via(
                 Some(text) => text,
                 None => request_policy_text(url).await?,
             };
-            Ok::<_, eyre::Report>((std::time::Instant::now(), text))
+            Ok::<_, jdx_err::Report>((std::time::Instant::now(), text))
         })
         .await?;
     Ok(text.clone())
@@ -384,7 +384,7 @@ async fn request_policy_text(url: &str) -> Result<Option<String>> {
 /// alone. A 404 is the one answer that says there is no list, so a timeout or
 /// a refused connection, whose message names the URL and so holds `404` for a
 /// repository called that, is never taken for one.
-fn answered_not_found(err: &eyre::Report) -> bool {
+fn answered_not_found(err: &jdx_err::Report) -> bool {
     err.chain()
         .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
         .find_map(reqwest::Error::status)
@@ -753,7 +753,7 @@ pub(crate) fn select_artifact<'a>(
 
 /// Why an install found no artifact for this host: `UnsupportedTarget` when the
 /// release has no build for it, whatever the tool's options.
-fn install_artifact_error(err: eyre::Report) -> eyre::Report {
+fn install_artifact_error(err: jdx_err::Report) -> jdx_err::Report {
     match err.downcast_ref::<NoHostArtifact>() {
         Some(none) if !none.other_variant => {
             crate::errors::Error::UnsupportedTarget(none.message.clone()).into()
@@ -762,7 +762,7 @@ fn install_artifact_error(err: eyre::Report) -> eyre::Report {
     }
 }
 
-fn lock_artifact_error(err: eyre::Report, target: &PlatformTarget) -> eyre::Report {
+fn lock_artifact_error(err: jdx_err::Report, target: &PlatformTarget) -> jdx_err::Report {
     let context = format!("selecting the packslip artifact for {}", target.to_key());
     if !target.is_current() && err.is::<NoHostArtifact>() {
         crate::errors::Error::UnsupportedTarget(format!("{context}: {err}")).into()
@@ -948,7 +948,7 @@ fn pubkey_file_text_with(value: &str, is_file: impl Fn(&Path) -> bool) -> Result
 /// `.pub` file; see [`pubkey_file_text`].
 pub(crate) fn pinned_key(value: &str) -> Result<packslip::minisign::PublicKey> {
     let text = pubkey_file_text(value)?;
-    packslip::minisign::PublicKey::parse(text.as_deref().unwrap_or(value)).map_err(|e| eyre!("{e}"))
+    packslip::minisign::PublicKey::parse(text.as_deref().unwrap_or(value)).map_err(|e| err!("{e}"))
 }
 
 fn pin(project: &str, opts: &PackslipOptions<'_>) -> Result<Pin> {
@@ -961,7 +961,7 @@ fn pin(project: &str, opts: &PackslipOptions<'_>) -> Result<Pin> {
         )?));
     }
     if let Some(pubkey) = opts.pubkey() {
-        let key = pinned_key(&pubkey).map_err(|e| eyre!("packslip:{project}: pubkey: {e}"))?;
+        let key = pinned_key(&pubkey).map_err(|e| err!("packslip:{project}: pubkey: {e}"))?;
         return Ok(Pin::Key(key));
     }
     let explicit = Policy {
@@ -999,11 +999,11 @@ fn workflow_policies(
     }
     let base = Policy::for_project(project)
         .filter(|policy| policy.issuer.as_deref() == Some(GITHUB_ISSUER))
-        .ok_or_else(|| eyre!("packslip:{project}: `workflow` needs a github.com project"))?;
+        .ok_or_else(|| err!("packslip:{project}: `workflow` needs a github.com project"))?;
     let repo = base
         .identity_prefix
         .as_deref()
-        .ok_or_else(|| eyre!("packslip:{project}: no repository to pin `workflow` under"))?;
+        .ok_or_else(|| err!("packslip:{project}: no repository to pin `workflow` under"))?;
     let mut policies = Vec::new();
     for entry in workflows {
         let (file, ref_) = match entry.trim().split_once('@') {
@@ -1232,7 +1232,7 @@ fn verify_bundle(
 ) -> Result<Accepted> {
     file::run_blocking(|| {
         let root = packslip::sigstore::trusted_root(checks.trusted_root.as_deref())
-            .map_err(|e| eyre!("{e}"))?;
+            .map_err(|e| err!("{e}"))?;
         let options = packslip::Options {
             require_log: checks.require_log,
             trusted_root: &root,
@@ -1248,7 +1248,7 @@ fn verify_bundle(
             });
         }
         let verified = pin.verify_any(|trust| {
-            packslip::verify(bundle, trust, options, artifacts).map_err(|e| eyre!("{e}"))
+            packslip::verify(bundle, trust, options, artifacts).map_err(|e| err!("{e}"))
         })?;
         // A workflow pin, verified under its own policies, is held to the
         // repository ID as one verified under the forge's is.
@@ -1271,7 +1271,7 @@ fn verify_bundle(
 
 /// What a bundle signs, for one whose signature has been verified.
 fn payload(bundle: &str) -> Result<Vec<u8>> {
-    packslip::sigstore::peek_statement(bundle).map_err(|e| eyre!("{e}"))
+    packslip::sigstore::peek_statement(bundle).map_err(|e| err!("{e}"))
 }
 
 /// Verify a vendor's release list for `project`: a forge project's by its
@@ -1372,7 +1372,7 @@ async fn verify_project_release_list_uncached(
     };
     file::run_blocking(|| {
         let root = packslip::sigstore::trusted_root(checks.trusted_root.as_deref())
-            .map_err(|e| eyre!("{e}"))?;
+            .map_err(|e| err!("{e}"))?;
         let options = packslip::Options {
             require_log: checks.require_log,
             trusted_root: &root,
@@ -1383,7 +1383,7 @@ async fn verify_project_release_list_uncached(
         // workflow need not belong to.
         let (list, check) = if matches!(pin, Pin::Workflows(_)) {
             let verified = pin.verify_any(|trust| {
-                packslip::verify_release_list(bundle, trust, options).map_err(|e| eyre!("{e}"))
+                packslip::verify_release_list(bundle, trust, options).map_err(|e| err!("{e}"))
             })?;
             let check = forge.check_source(
                 bundle,
@@ -1418,13 +1418,13 @@ pub(crate) fn verify_release_list(
 ) -> Result<ReleaseListStatement> {
     file::run_blocking(|| {
         let root = packslip::sigstore::trusted_root(checks.trusted_root.as_deref())
-            .map_err(|e| eyre!("{e}"))?;
+            .map_err(|e| err!("{e}"))?;
         let options = packslip::Options {
             require_log: checks.require_log,
             trusted_root: &root,
         };
         let verified = pin.verify_any(|trust| {
-            packslip::verify_release_list(bundle, trust, options).map_err(|e| eyre!("{e}"))
+            packslip::verify_release_list(bundle, trust, options).map_err(|e| err!("{e}"))
         })?;
         check_list_current(&verified.list)?;
         Ok(verified.list)
@@ -1846,7 +1846,7 @@ impl PackslipBackend {
         let text = fetch_policy_text(&url)
             .await
             .transpose()
-            .unwrap_or_else(|| Err(eyre!("{url} answered 404 Not Found")))
+            .unwrap_or_else(|| Err(err!("{url} answered 404 Not Found")))
             .wrap_err_with(|| {
                 format!("fetching the release list of packslip:{project} from {url}")
             })?;
@@ -1990,7 +1990,7 @@ impl PackslipBackend {
         // only place left to find it. Only a GitHub project gets here.
         let asset_name = bundle_name(project);
         let repo = Self::repo(project)
-            .ok_or_else(|| eyre!("packslip:{project} publishes no signed release list"))?;
+            .ok_or_else(|| err!("packslip:{project} publishes no signed release list"))?;
         let find = |releases: &[github::GithubRelease]| {
             releases.iter().filter(|r| !r.draft).find_map(|r| {
                 let asset = r.assets.iter().find(|a| a.name == asset_name)?;
@@ -2952,7 +2952,7 @@ impl PackslipBackend {
             runtime.block_on(fut)
         })
         .join()
-        .map_err(|_| eyre!("packslip lookup panicked"))?
+        .map_err(|_| err!("packslip lookup panicked"))?
     }
 
     /// The verified release and the artifact `target` installs, as
@@ -3495,7 +3495,7 @@ impl Backend for PackslipBackend {
                 serde_json::to_vec_pretty(&release.statement)?,
             )?;
             file::write(dest.join(SELECTED_ARTIFACT_FILE), selected.name.as_bytes())?;
-            eyre::Ok(())
+            jdx_err::Ok(())
         })?;
         Self::fetch_install_resources(&tv, &release)
     }
@@ -3604,7 +3604,7 @@ impl Backend for PackslipBackend {
         let url = artifact
             .url
             .clone()
-            .ok_or_else(|| eyre!("the packslip gives no download URL for {}", artifact.name))?;
+            .ok_or_else(|| err!("the packslip gives no download URL for {}", artifact.name))?;
         let scheme = verified.scheme.to_string();
         let mut info = PlatformInfo {
             checksum: statement
@@ -3696,7 +3696,7 @@ fn install_options(
                 key.into(),
                 toml::Value::String(crate::tera::escape_template_syntax(value)),
             )
-            .map_err(|e| eyre!(e))?;
+            .map_err(|e| err!(e))?;
         }
     }
     Ok(opts)
@@ -4382,7 +4382,7 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
         let mut server = mockito::Server::new_async().await;
         mirror_at(&server);
         // How the client reports a request that timed out.
-        let timed_out = eyre!(
+        let timed_out = err!(
             "HTTP timed out after 3s for https://raw.githubusercontent.com/o/repo404/HEAD/.well-known/packslip.json"
         );
         assert!(!answered_not_found(&timed_out), "{timed_out:#}");

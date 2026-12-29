@@ -1,4 +1,4 @@
-use color_eyre::eyre::{Result, eyre};
+use jdx_err::{Result, err};
 
 use crate::args::BackendArg;
 use crate::config::Config;
@@ -40,9 +40,9 @@ impl ToolAliasGet {
                     miseprintln!("{alias}");
                     Ok(())
                 }
-                None => Err(eyre!("Unknown alias: {}", &self.alias)),
+                None => Err(err!("Unknown alias: {}", &self.alias)),
             },
-            None => Err(eyre!("Unknown tool: {}", &self.tool)),
+            None => Err(err!("Unknown tool: {}", &self.tool)),
         }
     }
 }

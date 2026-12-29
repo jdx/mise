@@ -44,7 +44,7 @@ impl SelfUpdate {
         if let Some(instructions) = upgrade_instructions_text() {
             warn!("{}", instructions);
         }
-        eyre::bail!("mise's self-update feature has been disabled at build time, cannot update");
+        jdx_err::bail!("mise's self-update feature has been disabled at build time, cannot update");
     }
     pub(crate) fn is_available() -> bool {
         false

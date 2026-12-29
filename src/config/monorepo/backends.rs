@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use super::{
     MonorepoUnion, UniqueRequests, load_config_hierarchy, lockfile_of, project_tools, same_install,

@@ -22,7 +22,7 @@ pub fn build_cached_tool_layer(
     cache_dir: &Path,
 ) -> Result<(LayerBlob, bool)> {
     if !src_dir.is_dir() {
-        eyre::bail!("not a directory: {}", src_dir.display());
+        jdx_err::bail!("not a directory: {}", src_dir.display());
     }
     let entries = collect_sorted_entries(src_dir, false, owner, Some(relocation))?;
     let key = fingerprint(&entries, target_prefix, owner, relocation)?;
@@ -123,12 +123,12 @@ fn read_cached_layer(record_path: &Path, cache_dir: &Path) -> Result<Option<Laye
     crate::layout::validate_sha256_digest(&record.digest)?;
     crate::layout::validate_sha256_digest(&record.diff_id)?;
     let bytes = std::fs::read(cache_dir.join(record.digest.trim_start_matches("sha256:")))?;
-    eyre::ensure!(
+    jdx_err::ensure!(
         bytes.len() as u64 == record.size,
         "cached OCI layer size mismatch"
     );
     let digest = format!("sha256:{}", hex_encode(&Sha256::digest(&bytes)));
-    eyre::ensure!(digest == record.digest, "cached OCI layer digest mismatch");
+    jdx_err::ensure!(digest == record.digest, "cached OCI layer digest mismatch");
     let mut decoder = flate2::read::GzDecoder::new(bytes.as_slice());
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];
@@ -140,7 +140,7 @@ fn read_cached_layer(record_path: &Path, cache_dir: &Path) -> Result<Option<Laye
         hash.update(&buffer[..n]);
     }
     let diff_id = format!("sha256:{}", hex_encode(&hash.finalize()));
-    eyre::ensure!(
+    jdx_err::ensure!(
         diff_id == record.diff_id,
         "cached OCI layer diff ID mismatch"
     );

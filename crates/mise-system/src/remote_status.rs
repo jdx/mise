@@ -1,8 +1,8 @@
 //! What `mise bootstrap remote status` reports for one host, and how it is
 //! shown. The SSH side lives in [`crate::remote::status`].
 
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use jiff::Timestamp;
 use serde::Serialize;
 

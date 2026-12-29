@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use eyre::{Result, WrapErr, bail, ensure};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, ensure};
 use jiff::Timestamp;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, LAST_MODIFIED};
 use tokio::sync::OnceCell;

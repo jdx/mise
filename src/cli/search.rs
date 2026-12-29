@@ -1,9 +1,9 @@
 use demand::DemandOption;
 use demand::Select;
-use eyre::Result;
-use eyre::bail;
-use eyre::eyre;
 use itertools::Itertools;
+use jdx_err::Result;
+use jdx_err::bail;
+use jdx_err::err;
 use xx::regex;
 
 use crate::backend::packslip as packslip_backend;
@@ -110,7 +110,7 @@ impl Search {
 
     fn interactive(&self, tools: &[ToolCatalogEntry]) -> Result<()> {
         if mise_util::env::prompts_disabled() {
-            eyre::bail!("--interactive needs a prompt, but `prompt` is disabled");
+            jdx_err::bail!("--interactive needs a prompt, but `prompt` is disabled");
         }
         let theme = crate::ui::theme::get_theme();
         let mut s = Select::new("Tool")
@@ -132,7 +132,7 @@ impl Search {
                     // user interrupted, exit gracefully
                     Ok(())
                 } else {
-                    Err(eyre!(err))
+                    Err(err!(err))
                 }
             }
         }

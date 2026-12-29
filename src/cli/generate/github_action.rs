@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use eyre::bail;
+use jdx_err::bail;
 use mise_config::upgrade_prs::DEFAULT_BRANCH_PREFIX;
 use xx::file;
 
@@ -105,7 +105,7 @@ impl GithubAction {
         }
     }
 
-    pub(super) async fn run(self) -> eyre::Result<()> {
+    pub(super) async fn run(self) -> jdx_err::Result<()> {
         let mut dashboard = false;
         let output = if self.upgrade_pr {
             let config = Config::get().await?;
@@ -165,7 +165,7 @@ impl GithubAction {
         );
     }
 
-    fn generate(&self) -> eyre::Result<String> {
+    fn generate(&self) -> jdx_err::Result<String> {
         let branch = Git::new(Git::get_root()?).current_branch()?;
         let name = self.name();
         let task = self.task.as_deref().unwrap_or("ci");
@@ -208,7 +208,7 @@ jobs:
         prefix: Option<&str>,
         has_groups: bool,
         dashboard: bool,
-    ) -> eyre::Result<String> {
+    ) -> jdx_err::Result<String> {
         let name = self.name();
         if has_groups && (self.deps || self.task.is_some()) {
             bail!(

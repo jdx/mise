@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, Settings};
@@ -352,7 +352,7 @@ impl TaskHistory {
                 break lock;
             }
             if Instant::now() >= deadline {
-                eyre::bail!("{} is locked", file::display_path(&lock_path));
+                jdx_err::bail!("{} is locked", file::display_path(&lock_path));
             }
             std::thread::sleep(Duration::from_millis(10));
         };

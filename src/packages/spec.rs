@@ -1,5 +1,5 @@
 //! Native package names are independent of tool names and backend URLs.
-use eyre::{Result, bail, ensure};
+use jdx_err::{Result, bail, ensure};
 
 /// Parse `[provider:]name[@version]` without interpreting a provider's version syntax.
 /// A numeric suffix in `brew:openssl@3` belongs to the formula name. Use

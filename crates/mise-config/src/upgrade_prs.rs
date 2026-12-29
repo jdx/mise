@@ -225,7 +225,7 @@ pub struct SharedUpgradePrs {
 impl SharedUpgradePrs {
     /// Reads a shared file, which holds an `[upgrade_prs]` table and nothing
     /// else, so that it brings no tools, env, hooks, tasks or settings.
-    pub fn parse(body: &str) -> eyre::Result<Self> {
+    pub fn parse(body: &str) -> jdx_err::Result<Self> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct File {
@@ -233,21 +233,21 @@ impl SharedUpgradePrs {
         }
         let config = toml::from_str::<File>(body)?.upgrade_prs;
         if config.extends.is_some() {
-            eyre::bail!("a shared file cannot use extends itself");
+            jdx_err::bail!("a shared file cannot use extends itself");
         }
         for (name, group) in &config.groups {
             // It goes on the command line of `mise run`.
             if let Some(task) = &group.verify
                 && (task.is_empty() || task.starts_with('-'))
             {
-                eyre::bail!(
+                jdx_err::bail!(
                     "[upgrade_prs.groups.{name}] verify: {task:?} is not the name of a task"
                 );
             }
         }
         let mut file = toml::from_str::<toml::Table>(body)?;
         let Some(toml::Value::Table(table)) = file.remove("upgrade_prs") else {
-            eyre::bail!("upgrade_prs is not a table");
+            jdx_err::bail!("upgrade_prs is not a table");
         };
         Ok(Self { table, config })
     }

@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use xx::regex;
 
 use crate::args::BackendArg;
@@ -275,7 +275,7 @@ impl RubyPlugin {
                 if let Some(subdir) = subdir {
                     let subdir_path = tmp.join(subdir);
                     if !subdir_path.is_dir() {
-                        return Err(eyre!(
+                        return Err(err!(
                             "plugin subdirectory does not exist: {}",
                             file::display_path(&subdir_path)
                         ));
@@ -828,7 +828,7 @@ impl RubyPlugin {
                 let got_str = got
                     .map(|g| g.to_string())
                     .unwrap_or_else(|| "no verification".to_string());
-                return Err(eyre!(
+                return Err(err!(
                     "Lockfile requires {expected} provenance for {tv} but {got_str} was used. \
                      This may indicate a downgrade attack. Enable the corresponding verification setting \
                      or update the lockfile."
@@ -1019,7 +1019,7 @@ impl Backend for RubyPlugin {
         _config: &Arc<Config>,
         _ts: &Toolset,
         _tv: &ToolVersion,
-    ) -> eyre::Result<BTreeMap<String, String>> {
+    ) -> jdx_err::Result<BTreeMap<String, String>> {
         let map = BTreeMap::new();
         // No modification to RUBYLIB
         Ok(map)

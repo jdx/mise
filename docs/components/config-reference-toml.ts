@@ -95,6 +95,7 @@ const backendExamples: Record<string, string> = {
   forgejo: "forgejo:forgejo/runner",
   aqua: "aqua:BurntSushi/ripgrep",
   cargo: "cargo:ripgrep",
+  nix: "nix:ripgrep",
   npm: "npm:prettier",
   pypi: "pypi:ruff",
   pipx: "pipx:black",

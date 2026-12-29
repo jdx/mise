@@ -7,9 +7,9 @@ use crate::toolset::env_cache::{
     CachedNonToolEnv, caller_values, compute_settings_hash, get_file_mtime,
 };
 use crate::{dirs, env, file};
-use eyre::Result;
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::Result;
 use std::env::join_paths;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ impl Config {
                 .collect()
         })
     }
-    pub async fn env(self: &Arc<Self>) -> eyre::Result<IndexMap<String, String>> {
+    pub async fn env(self: &Arc<Self>) -> jdx_err::Result<IndexMap<String, String>> {
         Ok(self
             .env_with_sources()
             .await?
@@ -49,7 +49,7 @@ impl Config {
     /// neither reads nor writes the memo or the on-disk `CachedNonToolEnv`, and
     /// a hook that changes an env input is visible to the hooks ordered after
     /// it. The cost is one resolution per tool that declares a hook.
-    pub async fn env_uncached(self: &Arc<Self>) -> eyre::Result<IndexMap<String, String>> {
+    pub async fn env_uncached(self: &Arc<Self>) -> jdx_err::Result<IndexMap<String, String>> {
         Ok(self
             .load_env(false)
             .await?
@@ -59,7 +59,7 @@ impl Config {
             .collect())
     }
 
-    pub async fn env_with_sources(self: &Arc<Self>) -> eyre::Result<&EnvWithSources> {
+    pub async fn env_with_sources(self: &Arc<Self>) -> jdx_err::Result<&EnvWithSources> {
         self.env_with_sources
             .get_or_try_init(async || Ok(self.env_results().await?.env.clone()))
             .await
@@ -76,12 +76,12 @@ impl Config {
     pub fn vars_results_cached(&self) -> Option<&EnvResults> {
         self.vars_results.get()
     }
-    pub async fn path_dirs(self: &Arc<Self>) -> eyre::Result<&Vec<PathBuf>> {
+    pub async fn path_dirs(self: &Arc<Self>) -> jdx_err::Result<&Vec<PathBuf>> {
         Ok(&self.env_results().await?.env_paths)
     }
 
     /// `_.path` entries declared with `position = "append"`
-    pub async fn path_dirs_append(self: &Arc<Self>) -> eyre::Result<&Vec<PathBuf>> {
+    pub async fn path_dirs_append(self: &Arc<Self>) -> jdx_err::Result<&Vec<PathBuf>> {
         Ok(&self.env_results().await?.env_paths_append)
     }
 

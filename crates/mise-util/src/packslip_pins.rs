@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{Report, Result, WrapErr, bail, eyre};
+use jdx_err::{Report, Result, WrapErr, bail, err};
 use packslip::forge::{self, Check, Expected, ForgePin, IdentityError};
 use serde::{Deserialize, Serialize};
 
@@ -396,7 +396,7 @@ fn pinned_as(key: &str, project: &str) -> String {
 
 /// A release that is not the repository a pin recorded.
 fn forge_refusal(project: &str, key: &str, err: IdentityError) -> Report {
-    eyre!(
+    err!(
         "packslip:{project}: this release is not from the repository mise pinned as packslip:{key}: {err}.\n\n\
          If the vendor announced the change, run `mise packslip forget {key}` and install again."
     )

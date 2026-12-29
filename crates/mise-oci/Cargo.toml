@@ -11,7 +11,7 @@ include = ["src/**/*"]
 mise-config = { path = "../mise-config", version = "0.1" }
 zstd = "0.14"
 base64 = "0.23"
-eyre = "0.6"
+jdx-err = "0.1"
 flate2 = "1"
 futures-util = "0.3"
 indexmap = { version = "2", features = ["serde"] }

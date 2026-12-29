@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 
 use crate::args::{BackendArg, BackendResolution};
 use crate::backend::BackendList;
@@ -145,8 +145,8 @@ impl IdiomaticVersionFile {
         Ok(Self { tools, path, text })
     }
 
-    fn read_only_error(&self, action: &str) -> eyre::Report {
-        eyre!(
+    fn read_only_error(&self, action: &str) -> jdx_err::Report {
+        err!(
             "cannot {action} idiomatic version file {}; use mise.toml, .tool-versions, or --path to choose a writable config file",
             file::display_path(&self.path)
         )
@@ -188,7 +188,7 @@ fn package_manager_checksum_backend(
         }
         "yarn" => {
             let version = semver::Version::parse(version).map_err(|error| {
-                eyre!("packageManager checksum requires an exact Yarn version: {error}")
+                err!("packageManager checksum requires an exact Yarn version: {error}")
             })?;
             if version.major < 2 {
                 "npm:yarn"
@@ -338,7 +338,7 @@ mod tests {
         async fn parse_idiomatic_file(&self, _path: &Path) -> Result<Vec<String>> {
             self.read.store(true, std::sync::atomic::Ordering::SeqCst);
             if self.fail {
-                eyre::bail!("mock error");
+                jdx_err::bail!("mock error");
             }
             if let Some(v) = &self.version {
                 Ok(vec![v.clone()])

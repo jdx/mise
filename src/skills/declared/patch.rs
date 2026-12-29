@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use diffy::patch_set::{FileMode, FileOperation, ParseOptions, PatchKind, PatchSet};
-use eyre::{Result, bail, ensure, eyre};
+use jdx_err::{Result, bail, ensure, err};
 
 use crate::file;
 
@@ -117,7 +117,7 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
             None => vec![],
         };
         let content =
-            diffy::apply_bytes(&original, text).map_err(|err| eyre!("{changed_file}: {err}"))?;
+            diffy::apply_bytes(&original, text).map_err(|err| err!("{changed_file}: {err}"))?;
         ensure!(
             !(plain_change && !original.is_empty() && content.is_empty()),
             "{changed_file}: a plain diff that removes every line does not say whether to delete the file or leave it empty; write it with `git diff`"
@@ -189,7 +189,7 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
 /// The file `path` names in the skill at `dir`. A path that could reach out
 /// of it is refused, as is one Windows would read differently.
 fn target(dir: &Path, path: &[u8]) -> Result<PathBuf> {
-    let text = std::str::from_utf8(path).map_err(|_| eyre!("{} is not UTF-8", show(path)))?;
+    let text = std::str::from_utf8(path).map_err(|_| err!("{} is not UTF-8", show(path)))?;
     let plain = !text.is_empty()
         && !text.contains(['\\', ':'])
         && !text.chars().any(char::is_control)

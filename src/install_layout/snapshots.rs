@@ -31,8 +31,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use eyre::Result;
 use indexmap::IndexMap;
+use jdx_err::Result;
 use serde::{Deserialize, Serialize};
 
 use super::catalog::Catalog;

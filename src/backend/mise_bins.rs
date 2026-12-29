@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 
 use crate::file;
 

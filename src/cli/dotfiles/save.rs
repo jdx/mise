@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::file::display_path;
 use crate::system::history::checkpoint::{Draft, Outcome, Store};

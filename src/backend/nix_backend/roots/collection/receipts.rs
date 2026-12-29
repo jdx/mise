@@ -2,8 +2,8 @@
 //! lock. Do not follow ownership markers into slots, projects or symlinks.
 use super::super::super::gc;
 use super::{present, private};
-use eyre::{Result, ensure, eyre};
 use jdix_lib::nix::{Client, Object};
+use jdx_err::{Result, ensure, err};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -47,7 +47,7 @@ pub(super) fn scan(
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name();
-        let name = name.to_str().ok_or_else(|| eyre!("unknown Nix entry"))?;
+        let name = name.to_str().ok_or_else(|| err!("unknown Nix entry"))?;
         match name {
             super::automatic::MARKER => {
                 // Enrollment can stop after create_new. Only automatic cleanup
@@ -57,7 +57,7 @@ pub(super) fn scan(
             }
             ".mise-data" | ".mise-gc.lock" | ".mise-gc-v1" | "store" | "runtime" => continue,
             _ if name.ends_with(".registering") => {
-                eyre::bail!("finish Nix package recovery before cleanup")
+                jdx_err::bail!("finish Nix package recovery before cleanup")
             }
             _ if name.starts_with("package-") && name.ends_with(".json") => {
                 let (root, paths) = crate::packages::collection_receipt(parent, &path, deadline)?;
@@ -105,13 +105,13 @@ pub(super) fn scan(
             marker(&path.join(".mise-package"))?;
         }
         let receipt = gc::Retirement::load(&path, client)?
-            .ok_or_else(|| eyre!("missing Nix GC receipt at {}", path.display()))?;
+            .ok_or_else(|| err!("missing Nix GC receipt at {}", path.display()))?;
         prefixes.insert(path, receipt.objects().collect::<Vec<_>>());
     }
     for (root, paths) in groups {
         let objects = prefixes
             .get(&root)
-            .ok_or_else(|| eyre!("missing Nix package prefix"))?;
+            .ok_or_else(|| err!("missing Nix package prefix"))?;
         ensure!(
             objects
                 .iter()

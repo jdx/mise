@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail, ensure, eyre};
+use jdx_err::{Result, WrapErr, bail, ensure, err};
 use roxmltree::Node;
 
 use super::super::tools::{Tools, is_there};
@@ -395,7 +395,7 @@ fn named(args: &[String], flags: [&str; 2]) -> Result<Option<PathBuf>> {
     while let Some(arg) = args.next() {
         if flags.contains(&arg) {
             let path = args.next().filter(|path| !path.is_empty());
-            let path = path.ok_or_else(|| eyre!("no file follows {arg} for Maven"))?;
+            let path = path.ok_or_else(|| err!("no file follows {arg} for Maven"))?;
             return Ok(Some(path.into()));
         }
         // What follows a short one can be attached to it.

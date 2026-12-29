@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use mise_ui::progress_report::SingleReport;
 use mise_util::file;
 use mise_util::lock_file::LockFile;
@@ -95,7 +95,7 @@ pub(super) async fn prestage(cask: &Cask, pr: Arc<dyn SingleReport>) -> Result<O
         // Made first, so a failed extraction leaves nothing behind.
         let stage = Stage { path, _lock: lock };
         extract_archive_into(&cask, &archive, &stage.path, Some(&*pr))?;
-        Ok::<_, eyre::Report>(Some(stage))
+        Ok::<_, jdx_err::Report>(Some(stage))
     })
     .await
     .wrap_err("brew-cask extraction task failed")?

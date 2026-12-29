@@ -1,4 +1,4 @@
-use eyre::bail;
+use jdx_err::bail;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -215,7 +215,7 @@ impl TaskLoadContext {
 pub fn expand_colon_task_syntax(
     task: &str,
     config: &crate::config::Config,
-) -> eyre::Result<String> {
+) -> jdx_err::Result<String> {
     expand_colon_task_syntax_in(task, config, crate::dirs::CWD.as_deref())
 }
 
@@ -225,7 +225,7 @@ pub(crate) fn expand_colon_task_syntax_in(
     task: &str,
     config: &crate::config::Config,
     cwd: Option<&Path>,
-) -> eyre::Result<String> {
+) -> jdx_err::Result<String> {
     // Skip expansion for absolute monorepo paths or explicit global tasks
     if task.starts_with("//") || task.starts_with("::") || is_workspace_project_task(task) {
         return Ok(task.to_string());

@@ -1,7 +1,7 @@
 //! Portable enrollment metadata stored in the ordinary tracked-file tree.
 //! This is configuration, not a second history or a machine recovery record.
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::ops::ControlFlow;
@@ -241,7 +241,7 @@ impl Manifest {
             let portable = match owner {
                 Some(entry) => roots
                     .branch_path(&path, entry.variant.as_deref())
-                    .ok_or_else(|| eyre::eyre!("cannot map permission path {display}"))?,
+                    .ok_or_else(|| jdx_err::err!("cannot map permission path {display}"))?,
                 // a directory containing entries is one filesystem object:
                 // recorded once, without a variant; one outside every root,
                 // or the root itself, is never recorded
@@ -436,7 +436,7 @@ impl Manifest {
             let local = roots
                 .locate(&enrollment.path)
                 .path()
-                .ok_or_else(|| eyre::eyre!("invalid enrollment path {}", enrollment.path))?
+                .ok_or_else(|| jdx_err::err!("invalid enrollment path {}", enrollment.path))?
                 .to_path_buf();
             if ancestors != Ancestors::Skip
                 && let Err(error) = super::tracked::ensure_portable_ancestors(&local)

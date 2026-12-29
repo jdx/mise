@@ -24,7 +24,7 @@ impl Toolset {
         &self,
         config: &Arc<Config>,
         needed: impl Fn(&BackendArg) -> bool,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         let mut required = IndexMap::<_, Vec<_>>::new();
         let mut others = IndexMap::<_, Vec<_>>::new();
         for (ba, tvl) in &self.versions {
@@ -42,7 +42,7 @@ impl Toolset {
                 .push(format!("{}@{}", ba.short, request.version()));
         }
         if !required.is_empty() {
-            eyre::bail!(
+            jdx_err::bail!(
                 "{}\nlocked mode does not run a command without a tool it needs",
                 describe(&required)
             );

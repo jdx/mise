@@ -5,8 +5,8 @@ use crate::task::{Deps, GetMatchingExt, Task, build_task_ref_map};
 use crate::ui::style::{self};
 use crate::ui::tree::{print_tree, print_tree_compact};
 use console::style;
-use eyre::{Result, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, err};
 use petgraph::dot::Dot;
 
 /// Show the dependency tree of tasks
@@ -224,13 +224,13 @@ impl TasksDeps {
         &self,
         t: &str,
         all_tasks: &std::collections::BTreeMap<String, Task>,
-    ) -> eyre::Report {
+    ) -> jdx_err::Report {
         let task_names = all_tasks
             .values()
             .map(|v| v.display_name.clone())
             .map(style::ecyan)
             .join(", ");
         let t = style(&t).yellow().for_stderr();
-        eyre!("no tasks named `{t}` found. Available tasks: {task_names}")
+        err!("no tasks named `{t}` found. Available tasks: {task_names}")
     }
 }

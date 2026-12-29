@@ -12,7 +12,7 @@ readme = "README.md"
 
 # The crate is `#![cfg(unix)]`, so its dependencies are unused on other targets.
 [target.'cfg(unix)'.dependencies]
-eyre = "0.6"
+jdx-err = "0.1"
 log = "0.4"
 walkdir = "3"
 
