@@ -270,7 +270,7 @@ fn reason(text: &str) -> &str {
 
 /// `text` that can quote a flake, without the secrets in its URLs and without
 /// characters that would change what the terminal shows.
-fn shown(text: &str) -> String {
+pub(super) fn shown(text: &str) -> String {
     printable_text(&jdix_core::redact::text(text))
 }
 
@@ -291,6 +291,24 @@ fn outdated(project: &Project, dir: &Path, exists: bool) -> String {
     } else {
         format!("{name} is missing. Run {write} to create it")
     }
+}
+
+/// The command that updates `input` of the flake of `project` in `dir`, from
+/// any directory. `input` needs no quotes.
+pub(super) fn update_command(project: &Project, dir: &Path, input: &str) -> String {
+    let dir = dir.to_string_lossy();
+    let scheme = if project.explicit_path { "path:" } else { "" };
+    // A flake reference ends its path at either.
+    if dir.contains(['#', '?']) {
+        let here = if project.explicit_path {
+            " --flake path:."
+        } else {
+            ""
+        };
+        return format!("`cd {} && mise nix update {input}{here}`", quoted(&dir));
+    }
+    let flake = format!("{scheme}{dir}");
+    format!("`mise nix update {input} --flake {}`", quoted(&flake))
 }
 
 /// The command that locks the flake of `project` in `dir`, from any directory.

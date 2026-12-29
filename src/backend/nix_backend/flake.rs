@@ -19,6 +19,7 @@ mod project;
 mod revision;
 mod run;
 mod runtime;
+mod separate;
 mod shallow;
 
 pub use super::certificates::update as update_certificates;
@@ -819,7 +820,15 @@ fn evaluate_project<T, A>(
     };
     // `--flake` has no --large-eval, and it alone prompts for trust.
     let explained = |error| explain(error, project, !large_eval && !prompt_trust);
-    let root = project.snapshot(profile).map_err(explained)?;
+    let mut root = project.snapshot(profile).map_err(explained)?;
+    separate::accept(&mut root);
+    let root = root;
+    let show_separate = || separate::show(&separate::warnings(project, &root));
+    // A failed evaluation can have used separate inputs too.
+    let failed = |error| {
+        show_separate();
+        explained(error)
+    };
     if let Some(grants) = &grants {
         grants.check_root(&root)?;
     }
@@ -875,7 +884,7 @@ fn evaluate_project<T, A>(
                 )))
             },
         );
-        Selection::Git(resolved.map_err(|error| explained(error.into()))?)
+        Selection::Git(resolved.map_err(|error| failed(error.into()))?)
     } else {
         let evaluate = || {
             let inputs = verify_inputs()?;
@@ -898,7 +907,7 @@ fn evaluate_project<T, A>(
             #[cfg(not(target_os = "linux"))]
             let traced =
                 root.resolve_installable_traced(&inputs, system, selection, Some(&fetched));
-            traced.map_err(|error| explained(error.into()))
+            traced.map_err(|error| failed(error.into()))
         };
         let (resolved, reads) = if build_import.is_empty() {
             evaluations::resolve(
@@ -916,6 +925,7 @@ fn evaluate_project<T, A>(
         };
         Selection::Plain(resolved, reads)
     };
+    show_separate();
     let ignored = &resolved.resolved().ignored_nix_config;
     if !ignored.is_empty() {
         warn!("Ignored untrusted flake settings {}", ignored.join(", "));

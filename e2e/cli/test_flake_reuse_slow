@@ -169,3 +169,56 @@ assert_contains "cat ../log" "To build it from scratch, delete "
 rm "$(sed -n 's/.*To build it from scratch, delete \([^ ]*\) and run this again.*/\1/p' ../log | head -n 1)"
 assert_succeed "mise install"
 assert "mise x -- sh -c '\$PROJ/bin/proj'" "proj"
+
+# A lock that pins an input of a dependency separately needs a warning at every use, so a
+# shell that is used again must not lose it. Its record has it for uses without an evaluation.
+python3 "$TEST_ROOT/fixtures/nix_separate_pin.py" ../pinned
+cp ../pinned flake.lock
+# Nothing in it reads the whole folder.
+perl -0pi -e 's|inputs.nixpkgs|inputs.dep.url = "github:example/dep";\n  inputs.nixpkgs|; s|\{ self, nixpkgs \}|{ self, nixpkgs, dep }|; s|(        whole = pkgs)|        pinned = pkgs.mkShell { PINNED = dep.label; };\n        always = pkgs.mkShell { PINNED = dep.label; passthru.unused = self; REVISION = self.lastModified; };\n$1|' flake.nix
+sed -i.bak 's/"default"/"pinned"/' mise.toml
+rm mise.toml.bak
+warned() { [[ $(grep -c "'dep/overlay/lib'.*has it follow 'dep/lib'" ../log) == 1 ]] || fail "expected one warning: $(<../log)"; }
+session() { python3 -c 'import os, sys; os.fork() and sys.exit(os.waitstatus_to_exitcode(os.wait()[1])); os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@"; }
+# A new session is like another terminal, where nothing was shown yet.
+use_new() {
+  MISE_DEBUG=1 session mise x -- sh -c 'echo $PINNED' >../out 2>../log || fail "$(<../log)"
+  assert "cat ../out" "overlay-old"
+}
+mise install 2>../log || fail "$(<../log)"
+warned
+for edit in "# one" "# two"; do
+  echo "$edit" >>flake.nix
+  use_new
+  reused
+  warned
+  # Now nothing is evaluated.
+  for _ in 1 2; do
+    use_new
+    ! grep -q "is the one prepared before" ../log || fail "evaluated again: $(<../log)"
+    warned
+  done
+  session mise hook-env -s bash >../out 2>../log || fail "$(<../log)"
+  assert_contains "cat ../out" "overlay-old"
+  warned
+done
+# This shell is evaluated each time, so its record can be up to date and only lack the warning.
+sed -i.bak 's/"pinned"/"always"/' mise.toml
+rm mise.toml.bak
+use_new
+warned
+use_new
+reused
+warned
+sed -i.bak 's/"separate":\[[^]]*\],//; s/"format":2/"format":1/' "$MISE_NIX_ROOT"/runtime/shells/*.json
+rm "$MISE_NIX_ROOT"/runtime/shells/*.bak
+[[ $(records) != *"has it follow"* ]] || fail "the warning is still in $(records)"
+use_new
+reused
+warned
+[[ $(records) == *"has it follow"* ]] || fail "no warning in $(records)"
+# Where the warning is hidden, the shell is not used, evaluated or not.
+assert_fail_contains "mise -q x -- true" "does not match its lock declaration"
+echo "# four" >>flake.nix
+assert_fail_contains "mise -q x -- true" "does not match its lock declaration"
+assert_fail_contains "MISE_LOG_LEVEL=error mise x -- true" "does not match its lock declaration"

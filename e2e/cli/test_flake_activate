@@ -54,6 +54,12 @@ record = dict(
     variables=dict(NO_PATH='1') if os.environ.get('NO_PATH') else dict(
         PATH=':'.join(filter(None, [str(tools), os.environ.get('EXTRA_PATH')])), MIXED=value, FLAKE_ONLY=value,
                    PAGER='flake-pager', BASH_ENV='/flake-bash-env'))
+if os.environ.get('SEPARATE'):
+    # Kept for the same lock, as mise does.
+    secret = digest((Path(project) / 'flake.lock').read_bytes() + b'random')
+    record.update(format=int(os.environ.get('FORMAT', 2)), separate=[os.environ['SEPARATE']], secret=secret)
+if os.environ.get('SESSION'):
+    record['variables']['__MISE_SESSION'] = os.environ['SESSION']
 key = digest(project.encode() + b'\0\0' + name.encode())[:32]
 shells = root / 'runtime/shells'
 shells.mkdir(mode=0o700, exist_ok=True)
@@ -121,6 +127,89 @@ is "${MIXED-none}" none
 is "$PATH" "$before"
 SH
 in_shells
+
+# A lock with a separate pin comes with a warning, once in an activated terminal.
+# Where nobody sees it, the shell is left out, also if the terminal had it before.
+SEPARATE="a separate pin" prepare
+# A Unix session of its own, as another terminal has.
+cat >../terminal <<'PY'
+#!/usr/bin/env python3
+import subprocess, sys
+sys.exit(subprocess.run(sys.argv[1:], start_new_session=True).returncode)
+PY
+chmod +x ../terminal
+cat >steps.sh <<'SH'
+export MISE_STATE_DIR="$PWD/../separate-state"
+says() { is "$("$@" 2>"$messages")" flake; is "$(grep -c "WARN.*a separate pin" "$messages")" 1; }
+silent() { is "$("$@" 2>"$messages")" flake; quiet; }
+# Not activated: every command says it.
+unset __MISE_SESSION __MISE_DIFF
+for _ in 1 2; do says mise x -- printenv FLAKE_ONLY; done
+cd ../outside; prompt; quiet
+cd "$project"; prompt; said "WARN.*a separate pin"
+is "$FLAKE_ONLY" flake
+# Activated: the prompt said it.
+for _ in 1 2; do
+  silent mise x -- printenv FLAKE_ONLY
+  cd sub; prompt; quiet; cd ..; prompt; quiet
+done
+is "$FLAKE_ONLY" flake
+# Another terminal has inherited this one's variables, but shown nothing.
+for _ in 1 2; do
+  says ../terminal mise x -- printenv FLAKE_ONLY
+done
+../terminal mise hook-env --force -s "$MISE_TEST_SHELL" >/dev/null 2>"$messages"; said "a separate pin"
+# Prepared again from another lock.
+cp "$project/flake.lock" ../flake.lock
+echo >>flake.lock
+project="$project" SEPARATE="a separate pin" bash -c prepare
+says mise x -- printenv FLAKE_ONLY
+prompt; said "a separate pin"
+silent mise x -- printenv FLAKE_ONLY
+cp ../flake.lock "$project/flake.lock"
+project="$project" SEPARATE="a separate pin" bash -c prepare
+prompt; said "a separate pin"
+# Hidden.
+eval "$(mise hook-env --force --quiet -s "$MISE_TEST_SHELL" 2>"$messages")"; quiet
+is "${FLAKE_ONLY-none}" none
+eval "$(mise hook-env --force -s "$MISE_TEST_SHELL" 2>"$messages")"; said "a separate pin"
+is "$FLAKE_ONLY" flake
+export MISE_QUIET=1
+is "$(MISE_AUTO_INSTALL=0 mise x -- sh -c 'echo ${FLAKE_ONLY-none}' 2>&1)" none
+eval "$(mise hook-env --force -s "$MISE_TEST_SHELL" 2>"$messages")"; quiet
+is "${FLAKE_ONLY-none}" none
+is "$(MISE_AUTO_INSTALL=0 mise x -- sh -c 'echo ${FLAKE_ONLY-none}' 2>&1)" none
+SH
+export -f prepare
+in_shells
+export MISE_STATE_DIR="$PWD/../separate-state"
+assert_contains "mise env -s bash 2>&1" "a separate pin"
+assert_fail_contains "mise -q env -s bash" "cannot prepare the flake shell"
+# Agents run each command in a new shell. One that needs a warning isn't printed again without it.
+for _ in 1 2; do
+  assert_contains "mise hook-env -s bash --env-only --session-dir ../agent 2>&1" "a separate pin"
+done
+assert_directory_not_exists ../agent
+# A project cannot say that a terminal has shown it, with the variable that a
+# terminal had after showing it. A shell's is left out, and an [env]'s is refused.
+session=$(../terminal bash -c 'eval "$(mise hook-env -s bash 2>/dev/null)"; echo "$__MISE_SESSION"')
+cp mise.toml ../plain.toml
+twice() { assert "mise run nested 2>&1 | grep -c 'a separate pin'" "2"; }
+printf '\n[tasks]\nnested = "echo ${__MISE_SESSION-none} >../session; mise x -- true"\n' >>mise.toml
+SEPARATE="a separate pin" SESSION="$session" prepare
+twice
+assert "cat ../session" "none"
+SEPARATE="a separate pin" prepare
+sed -i.bak "s|^\[env\]\$|&\n__MISE_SESSION = '$session'|" mise.toml
+twice
+assert "cat ../session" "$session"
+cp ../plain.toml mise.toml
+# A mise that does not know the warning ignores such a record, and so does this
+# one if the format does not say that there is one.
+SEPARATE="a separate pin" FORMAT=1 prepare
+assert_contains "mise hook-env -s bash 2>&1" "is not prepared"
+prepare
+export MISE_STATE_DIR="$HOME/.local/state/mise"
 
 # Programs from nixpkgs find the certificates of macOS, unless the user or the
 # project chooses others. mise exec and mise run record trust, which the checks
@@ -269,7 +358,6 @@ done
 cp ../flake.lock flake.lock
 
 # Another named shell that is not prepared, until it is.
-export -f prepare
 cat >steps.sh <<'SH'
 prompt; said "is not prepared"; said "mise install"
 is "${FLAKE_ONLY-none}" none

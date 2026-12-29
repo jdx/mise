@@ -6,9 +6,12 @@
 use super::super::super::{certificates, roots::NixRoot};
 use super::super::build::go;
 use super::super::evaluations::Reads;
-use super::super::{Request, Selection, Settings, SettingsExt, Target, evaluate_with_trees};
+use super::super::{
+    Request, Selection, Settings, SettingsExt, Target, evaluate_with_trees, separate,
+};
 use super::{DevelopOptions, GoApprovals, Session, prepared, signed_transport, slots};
 use crate::config::Config;
+use crate::flake::Notice;
 use crate::toolset::FlakeEnv;
 use jdix_lib::nix::Client;
 use jdix_nix_build::{BuildError, DevShellEnv, DevShellPlan};
@@ -79,8 +82,8 @@ pub struct LastLayer {
     pub exact: bool,
     /// Whether nothing is known to have changed since.
     pub unchanged: bool,
-    /// What the user should know about it, each a sentence.
-    pub notices: Vec<String>,
+    /// What the user should know about it.
+    pub notices: Vec<Notice>,
 }
 
 /// The selected shell as it was last prepared, without evaluating it. The
@@ -98,22 +101,19 @@ pub fn last_layer(
     let Some(record) = prepared::Prepared::load_for(&path, &shell) else {
         return Ok(Err(missing()));
     };
+    if !record.separate.is_empty() && !separate::can_warn() {
+        return Ok(Err(prepared::not_shown(&shell)));
+    }
     let Some(hold) = slots::hold(root.path(), record.slot(), &record.drv) else {
         return Ok(Err(missing()));
     };
     prepared::note_use(&path);
     record.note_build(root.path());
-    let notices = record
-        .changed()
-        .map(|changed| prepared::out_of_date(&shell, changed));
+    let notices = record.notices(&shell);
     let unchanged = record.is_unchanged(&shell);
     let exact = unchanged && !record.needs_evaluation();
     let (attribute, dir) = (record.attribute.clone(), record.dir.clone());
     let env = record.env(shell.position(selection));
-    let notices = notices
-        .into_iter()
-        .chain(prepared::left_out(&attribute, &env.variables))
-        .collect();
     Ok(Ok(LastLayer {
         layer: FlakeLayer {
             env: Arc::new(env),
@@ -228,6 +228,8 @@ pub async fn prepare_layer(
                     started,
                 })
             };
+            // The evaluation has shown these. Later uses of the record have to show them too.
+            let warnings = separate::warnings(project, snapshot);
             if let Some(last) = last(root.path())
                 && let Some(hold) = slots::hold(root.path(), last.slot(), &closure.drv_path)
             {
@@ -235,15 +237,19 @@ pub async fn prepare_layer(
                     "flake shell {} is the one prepared before",
                     closure.attribute
                 );
-                if let Some(left_out) = prepared::left_out(&closure.attribute, last.variables())
+                if let Some(left_out) =
+                    prepared::left_out(&closure.attribute, last.variables()).map(Notice::from)
                     && !crate::flake::already_shown(&left_out)
                 {
-                    warn!("{left_out}");
+                    warn!("{}", left_out.text);
                 }
-                if last.is_unchanged(&shell) && last.has_reads(&shell, &reads) {
+                if last.is_unchanged(&shell)
+                    && last.has_reads(&shell, &reads)
+                    && last.separate == warnings
+                {
                     prepared::note_use(&path);
                 } else if record {
-                    last.read_again(&shell, &source(reads)?)
+                    last.read_again(&shell, &source(reads)?, warnings)
                         .save(&path, &shell)
                         .wrap_err("recording the flake development shell")?;
                 }
@@ -306,10 +312,11 @@ pub async fn prepare_layer(
                 debug!("flake shell {} has no shellHook", closure.attribute);
             }
             if !runs_hook
-                && let Some(left_out) = prepared::left_out(&closure.attribute, &env.variables)
+                && let Some(left_out) =
+                    prepared::left_out(&closure.attribute, &env.variables).map(Notice::from)
                 && !crate::flake::already_shown(&left_out)
             {
-                warn!("{left_out}");
+                warn!("{}", left_out.text);
             }
             debug!(
                 "flake shell {} uses inputs in {}",
@@ -323,6 +330,7 @@ pub async fn prepare_layer(
                     &source(reads)?,
                     (&closure.drv_path, &closure.attribute, hold.slot()),
                     &env.variables,
+                    warnings,
                 )
                 .made_with(conditions, session.local_build()?)
                 .save(&path, &shell)
