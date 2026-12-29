@@ -494,6 +494,9 @@ pub(in crate::cli) struct ProjectLock {
     within_major: bool,
     /// The major versions Go modules move to, in place of the usual update.
     majors: Option<std::sync::Arc<go_majors::MajorPlan>>,
+    /// The lockfile of the lookup that raised requirements to a release that need not
+    /// be older than `cutoff`, which the update that follows has to take too.
+    raised: Option<std::sync::Arc<exempt::Raised>>,
     command: DepsCommand,
 }
 
@@ -902,6 +905,13 @@ impl ProjectLock {
             );
             cmd.args
                 .insert(1, format!("--lockfile={}", output.display()));
+            // Bundler takes a release that is too young when the lockfile has it, and
+            // fails when only the Gemfile requires it.
+            if let Some(raised) = &self.raised
+                && std::fs::read_to_string(&output)? == raised.before
+            {
+                std::fs::write(&output, &raised.after)?;
+            }
         }
         execute(&cmd)?;
         if self.provider == "bundler" {
@@ -1395,6 +1405,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
             selected: vec![],
             within_major: false,
             majors: None,
+            raised: None,
             cutoff,
             provider,
             manifest,

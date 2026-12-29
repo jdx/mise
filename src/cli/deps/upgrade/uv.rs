@@ -17,7 +17,7 @@ use toml_edit::{Array, Document, DocumentMut, InlineTable, Item, Table, TableLik
 
 use super::clauses::{self, Clause, Target};
 use super::python::{self, Requirement, normalize};
-use super::{ProjectLock, bump};
+use super::{DepsCommand, ProjectLock, bump};
 
 /// One requirement in a manifest that mise can read.
 struct Found {
@@ -963,7 +963,7 @@ impl ProjectLock {
     }
 
     /// Plans raising the requirements of `selected`, or of every package.
-    pub(super) fn plan_uv(
+    pub(super) async fn plan_uv(
         &self,
         selected: &[String],
         env: &BTreeMap<String, String>,
@@ -1002,7 +1002,9 @@ impl ProjectLock {
         }
         let text = std::fs::read_to_string(&self.lockfile)?;
         let before = Lock::parse(&text)?;
-        let resolved = self.resolve_uv(&project, &relaxed, &text, &before, env, remove)?;
+        let resolved = self
+            .resolve_uv(&project, &relaxed, &text, &before, env, remove)
+            .await?;
         let after = Lock::parse(&resolved)?;
         let root = project.texts[0].0.parent().expect("absolute manifest path");
         for (path, text) in &project.texts {
@@ -1044,17 +1046,14 @@ impl ProjectLock {
             plan.edit(path, text, edits);
         }
         if !plan.changes.is_empty() {
-            // The project itself can have another version in the copy.
-            let own = &project.left_out;
-            self.limits
-                .check_others(&self.lockfile, &text, &resolved, own)?;
+            plan.raised = self.raised(&plan, &text, &resolved)?;
         }
         Ok(plan)
     }
 
     /// The lock uv makes of a copy of `project` where the packages in `relaxed`
     /// have no ceiling.
-    fn resolve_uv(
+    async fn resolve_uv(
         &self,
         project: &Project,
         relaxed: &BTreeSet<&str>,
@@ -1100,20 +1099,31 @@ impl ProjectLock {
         cmd.args
             .extend(upgrades.map(|name| format!("--upgrade-package={name}")));
         self.configure_age(&mut cmd);
-        let args = cmd.args.iter().map(String::as_str).collect_vec();
         debug!(
             "looking for newer releases of {}",
             relaxed.iter().join(", ")
         );
-        let output = super::probe(&cmd, env, remove, root, &args)?;
-        if !output.status.success() {
-            bail!(
-                "uv could not resolve newer releases of {}: {}",
-                relaxed.iter().join(", "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Ok(std::fs::read_to_string(dir.join("uv.lock"))?)
+        let execute = |cmd: &DepsCommand| -> Result<()> {
+            let args = cmd.args.iter().map(String::as_str).collect_vec();
+            let output = super::probe(cmd, env, remove, root, &args)?;
+            if !output.status.success() {
+                bail!(
+                    "uv could not resolve newer releases of {}: {}",
+                    relaxed.iter().join(", "),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            Ok(())
+        };
+        let copy = ProjectLock {
+            manifest: dir.join("pyproject.toml"),
+            lockfile: dir.join("uv.lock"),
+            // The project itself can have another version in the copy.
+            limits: self.limits.ignoring(&project.left_out).into(),
+            ..self.clone()
+        };
+        copy.update_uv(&cmd, execute).await?;
+        Ok(std::fs::read_to_string(&copy.lockfile)?)
     }
 }
 
@@ -1169,6 +1179,7 @@ mod tests {
             selected: vec![],
             within_major: false,
             majors: None,
+            raised: None,
             cutoff: None,
             command: crate::deps::DepsCommand {
                 inline: false,

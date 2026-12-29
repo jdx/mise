@@ -6,13 +6,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use itertools::Itertools;
 use jdx_err::{Result, bail, err};
 use jiff::Timestamp;
 use serde::Deserialize;
 
-use super::{DepsCommand, ProjectLock};
+use super::{DepsCommand, ProjectLock, bump};
 use crate::audit::Release;
 use crate::cli::upgrade_pr::links::Source;
 use crate::cli::upgrade_pr::lock_changes::{all_packages, public_packages};
@@ -39,6 +40,13 @@ struct Exemption {
 /// same one from another index, is another release.
 type LockedRelease = (String, String, Option<String>);
 
+/// A lockfile before and after a lookup of newer releases for `--bump`.
+#[derive(Debug)]
+pub(super) struct Raised {
+    pub before: String,
+    pub after: String,
+}
+
 /// What uv may take of each package.
 type Exemptions = BTreeMap<String, Exemption>;
 
@@ -62,16 +70,37 @@ impl ProjectLock {
             return self.update_within_limits(|| execute(cmd));
         };
         let before = std::fs::read_to_string(&self.lockfile)?;
-        let held = self.locked_after(&before, cutoff).unwrap_or_else(|err| {
+        let mut held = self.locked_after(&before, cutoff).unwrap_or_else(|err| {
             // uv says itself what is wrong with it.
             debug!("could not read {}: {err:#}", self.lockfile.display());
             Default::default()
         });
         let locked = all_packages(&self.lockfile, &before).unwrap_or_default();
         let public = public_packages(&self.lockfile, &before).unwrap_or_default();
+        let mut raised = BTreeSet::new();
+        if let Some(lookup) = &self.raised {
+            // uv cannot do without these, as the project now requires them.
+            for (name, mut fix) in self.locked_after(&lookup.after, cutoff)? {
+                let package = (name, fix.version.clone());
+                let Some(release) = self.release(&fix.version) else {
+                    continue;
+                };
+                if !self.is_fix(&package.0, &package.1) || locked.contains(&package) {
+                    continue;
+                }
+                let name = package.0;
+                fix.is_locked = false;
+                fix.can_pin = self.can_pin(&locked, &name, &release);
+                if let Some(kept) = held.get(&name) {
+                    fix.published = fix.published.max(kept.published);
+                }
+                raised.insert(name.clone());
+                held.insert(name, fix);
+            }
+        }
         let mut fixes = BTreeMap::<String, Vec<Exemption>>::new();
         for (name, releases) in &self.fixes.releases {
-            if !upgrades(cmd, name) || !self.is_affected(&public, name) {
+            if raised.contains(name) || !upgrades(cmd, name) || !self.is_affected(&public, name) {
                 continue;
             }
             for fix in releases {
@@ -97,6 +126,27 @@ impl ProjectLock {
             }
         }
         self.run_uv(cmd, &before, cutoff, held, fixes, execute)
+    }
+
+    /// What the update after `plan` needs of the lookup that went from `before` to
+    /// `after`: something when that raises a requirement to a fix.
+    pub(super) fn raised(
+        &self,
+        plan: &bump::Plan,
+        before: &str,
+        after: &str,
+    ) -> Result<Option<Arc<Raised>>> {
+        let old = all_packages(&self.lockfile, before)?;
+        let new = all_packages(&self.lockfile, after)?;
+        let has_fix = new.difference(&old).any(|(name, version)| {
+            let mut changes = plan.changes.iter();
+            self.is_fix(name, version) && changes.any(|change| change.name == *name)
+        });
+        let raised = || Raised {
+            before: before.to_string(),
+            after: after.to_string(),
+        };
+        Ok(has_fix.then(|| Arc::new(raised())))
     }
 
     /// Whether the `public` packages of the lockfile still have a version of `name`
@@ -776,6 +826,7 @@ mod tests {
             selected: vec![],
             within_major: false,
             majors: None,
+            raised: None,
             command: DepsCommand {
                 program: "uv".into(),
                 args: vec!["lock".into(), "--upgrade".into()],
@@ -930,6 +981,32 @@ mod tests {
         });
         assert_eq!(runs, [until, ""]);
         assert_eq!(read(&lock), before);
+    }
+
+    #[tokio::test]
+    async fn uv_takes_the_fixes_that_the_project_now_requires() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = lock(dir.path(), &[("a", "1.0.1"), ("b", "1.0.1")]);
+        let before = uv_lock(&[("a", "1.0.0", "2025-01-01"), ("b", "1.0.0", "2025-01-01")]);
+        let after = uv_lock(&[("a", "1.0.1", "2026-01-12"), ("b", "1.0.0", "2025-01-01")]);
+        std::fs::write(&lock.manifest, "").unwrap();
+        std::fs::write(&lock.lockfile, &before).unwrap();
+        lock.raised = Some(Arc::new(Raised {
+            before: before.clone(),
+            after: after.clone(),
+        }));
+        let runs = RefCell::new(vec![]);
+        let execute = |cmd: &DepsCommand| {
+            runs.borrow_mut().push(cmd.args[2..].join(" "));
+            Ok(std::fs::write(&lock.lockfile, &after)?)
+        };
+        lock.update_uv(&lock.command, execute).await.unwrap();
+        // Only the one that the lookup moved, in every run.
+        assert_eq!(
+            runs.into_inner(),
+            ["--exclude-newer-package=a=2026-01-12T00:00:01Z"]
+        );
+        assert_eq!(read(&lock), after);
     }
 
     #[test]

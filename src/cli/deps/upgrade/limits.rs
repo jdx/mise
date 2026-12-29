@@ -21,6 +21,8 @@ use crate::cli::upgrade_pr::lock_changes::all_packages;
 #[derive(Debug, Clone, Default)]
 pub(in crate::cli) struct Limits {
     excluded: Option<GlobSet>,
+    /// Packages that `check` does not look at.
+    ignored: BTreeSet<String>,
     allowed: Vec<(GlobMatcher, Range)>,
 }
 
@@ -136,21 +138,18 @@ impl Limits {
             .all(|(_, range)| range.takes(version))
     }
 
+    /// The same limits, but `check` lets the packages in `names` move.
+    pub(super) fn ignoring(&self, names: &BTreeSet<String>) -> Self {
+        Self {
+            ignored: names.clone(),
+            ..self.clone()
+        }
+    }
+
     /// Fails when the lockfile at `path` went from `before` to `after` with a
     /// version of a package that these limits do not let in. A version that was
     /// there already is fine, and so is an excluded package that was not.
     pub(super) fn check(&self, path: &Path, before: &str, after: &str) -> Result<()> {
-        self.check_others(path, before, after, &BTreeSet::new())
-    }
-
-    /// The same, for every package but the ones in `own`.
-    pub(super) fn check_others(
-        &self,
-        path: &Path,
-        before: &str,
-        after: &str,
-        own: &BTreeSet<String>,
-    ) -> Result<()> {
         if self.is_empty() {
             return Ok(());
         }
@@ -159,7 +158,7 @@ impl Limits {
         let had: BTreeSet<_> = before.iter().map(|(name, _)| name).collect();
         for package in all_packages(path, after)?.difference(&before) {
             let (name, version) = package;
-            if own.contains(name) {
+            if self.ignored.contains(name) {
                 continue;
             }
             if self.excludes(name) && had.contains(name) {

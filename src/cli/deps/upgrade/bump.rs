@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 use jdx_err::{Result, WrapErr, bail};
@@ -13,6 +14,7 @@ use toml_edit::{Document, Item, TableLike};
 
 use super::ProjectLock;
 use super::clauses::Clause;
+use super::exempt::Raised;
 use crate::backend::{crates_io_versions, npm_package_versions};
 use crate::task::workspace::{WorkspaceProvider, cargo::CargoWorkspaceProvider};
 
@@ -227,6 +229,8 @@ impl std::fmt::Display for Change {
 pub(super) struct Plan {
     pub changes: Vec<Change>,
     files: BTreeMap<PathBuf, (String, String)>,
+    /// What `ProjectLock::raised` is for the update.
+    pub raised: Option<Arc<Raised>>,
 }
 
 fn valid_name(name: &str, cargo: bool) -> bool {
@@ -455,8 +459,8 @@ impl ProjectLock {
         removed: &BTreeSet<String>,
     ) -> Result<Plan> {
         match self.provider {
-            "uv" => return self.plan_uv(selected, env, removed),
-            "bundler" => return self.plan_gems(selected, env, removed),
+            "uv" => return self.plan_uv(selected, env, removed).await,
+            "bundler" => return self.plan_gems(selected, env, removed).await,
             _ => {}
         }
         let cargo = self.provider == "cargo";
@@ -650,6 +654,10 @@ impl Plan {
             Some(std::fs::read(&lock.lockfile)?)
         };
         let edited = Edits::apply(&self.files)?;
+        let lock = &ProjectLock {
+            raised: self.raised.clone(),
+            ..lock.clone()
+        };
         let result = super::run_updates(std::slice::from_ref(lock), &[], pr).await;
         let verified = match result {
             Ok(verified) => verified,
