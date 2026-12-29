@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
-use eyre::Result;
 use indexmap::IndexSet;
+use jdx_err::Result;
 use path_absolutize::Absolutize;
 use tera::Context;
 

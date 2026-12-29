@@ -31,9 +31,9 @@ use crate::platform::Platform;
 use crate::toolset::tool_request::LockfileScope;
 use crate::toolset::{ToolRequest, ToolSource, ToolVersion, ToolVersionOptions, Toolset};
 use crate::ui::style::display_path_escaped;
-use eyre::{Report, Result, WrapErr, bail, eyre};
 use indexmap::IndexSet;
 use itertools::Itertools;
+use jdx_err::{Report, Result, WrapErr, bail, err};
 use mise_util::yaml;
 use path_absolutize::Absolutize;
 use serde::{Deserialize, Serialize};
@@ -2129,7 +2129,7 @@ async fn locked_download_checksum(
 ) -> Result<()> {
     // Before the request: finding a forge token can refresh it over the
     // network.
-    eyre::ensure!(!Settings::get().offline(), "offline mode is enabled");
+    jdx_err::ensure!(!Settings::get().offline(), "offline mode is enabled");
     let (url, headers) = crate::backend::github::locked_download_request(download).await?;
     let dir = crate::backend::lock_scratch::download_dir()?;
     let path = dir.path().join("artifact");
@@ -2140,7 +2140,7 @@ async fn locked_download_checksum(
         if let Some((algorithm, hash)) = checksum.as_deref().and_then(|c| c.split_once(':')) {
             crate::hash::ensure_checksum(&path, hash, None, algorithm)?;
         }
-        eyre::Ok(())
+        jdx_err::Ok(())
     };
     fetched
         .await
@@ -2571,7 +2571,7 @@ impl TryFrom<toml::Value> for PlatformInfo {
                 let checksum_source = match t.remove("checksum_source") {
                     Some(value) => Some(
                         ChecksumSource::deserialize(value)
-                            .map_err(|e| eyre!("unrecognized checksum_source in lockfile: {e}"))?,
+                            .map_err(|e| err!("unrecognized checksum_source in lockfile: {e}"))?,
                     ),
                     None => None,
                 };
@@ -2614,7 +2614,7 @@ impl TryFrom<toml::Value> for PlatformInfo {
                     Some(toml::Value::String(s)) => {
                         let mut prov: ProvenanceType = s
                             .parse()
-                            .map_err(|_| eyre!("unrecognized provenance type {s:?} in lockfile"))?;
+                            .map_err(|_| err!("unrecognized provenance type {s:?} in lockfile"))?;
                         // Attach legacy provenance_url to SLSA if present
                         if let ProvenanceType::Slsa { ref mut url } = prov {
                             *url = legacy_provenance_url;
@@ -2711,7 +2711,7 @@ impl TryFrom<toml::Value> for PlatformInfo {
                 let tree_source = match t.remove("tree_source") {
                     Some(value) => Some(
                         ChecksumSource::deserialize(value)
-                            .map_err(|e| eyre!("unrecognized tree_source in lockfile: {e}"))?,
+                            .map_err(|e| err!("unrecognized tree_source in lockfile: {e}"))?,
                     ),
                     None => None,
                 };
@@ -3137,7 +3137,7 @@ impl TryFrom<toml::Value> for CondaPackageInfo {
                         toml::Value::String(s) => Some(s),
                         _ => None,
                     })
-                    .ok_or_else(|| eyre::eyre!("missing url in conda package info"))?;
+                    .ok_or_else(|| jdx_err::err!("missing url in conda package info"))?;
                 let checksum = match t.remove("checksum") {
                     Some(toml::Value::String(s)) => Some(s),
                     _ => None,
@@ -4074,7 +4074,7 @@ impl Lockfile {
         // Write alongside the real target so the rename stays on the same filesystem.
         let parent = target
             .parent()
-            .ok_or_else(|| eyre!("lockfile path has no parent: {}", display_path(&target)))?;
+            .ok_or_else(|| err!("lockfile path has no parent: {}", display_path(&target)))?;
         let mut tmp = tempfile::NamedTempFile::with_prefix_in(".mise.lock.", parent)?;
         tmp.as_file_mut().write_all(content.as_bytes())?;
         apply_lockfile_permissions(&tmp, &target)?;
@@ -4716,7 +4716,7 @@ impl Lockfile {
                     })?;
                 entries.get_mut(index)
             })
-            .ok_or_else(|| eyre!("missing lockfile entry for {short}@{version}"))?;
+            .ok_or_else(|| err!("missing lockfile entry for {short}@{version}"))?;
         let mut lock = lock;
         if let Some(old) = &entry.aube {
             lock.keep_path_from(old);
@@ -4752,7 +4752,7 @@ impl Lockfile {
                     })?;
                 entries.get_mut(index)
             })
-            .ok_or_else(|| eyre!("missing lockfile entry for {short}@{version}"))?;
+            .ok_or_else(|| err!("missing lockfile entry for {short}@{version}"))?;
         let mut lock = lock;
         if let Some(old) = &entry.uv {
             lock.keep_path_from(old);
@@ -4795,7 +4795,7 @@ impl Lockfile {
     /// rendered into the value before it gets here.
     fn ensure_no_credential_queries(&self) -> Result<()> {
         let refuse = |what: &str, field: &str, param: &str| {
-            eyre!(
+            err!(
                 "{what}: mise.lock does not record {field}, because the query string of its \
                  URL carries `{param}`, which looks like a credential. Send the credential \
                  with the tool's `headers` option or a netrc entry instead of the URL."
@@ -5252,7 +5252,7 @@ fn tool_stub_reference(lockfile_path: &Path, stub: &Path) -> Result<String> {
         .ancestors()
         .find(|ancestor| stub.starts_with(ancestor))
         .ok_or_else(|| {
-            eyre!(
+            err!(
                 "tool stub {} is outside the directory of {}",
                 display_path(&stub),
                 display_path(lockfile_path)
@@ -5276,7 +5276,7 @@ fn resolve_off_share(path: &Path) -> Result<PathBuf> {
     let dir = path
         .ancestors()
         .find(|dir| !config_is_on_share(dir))
-        .ok_or_else(|| eyre!("{} is on a network share", display_path(&path)))?;
+        .ok_or_else(|| err!("{} is on a network share", display_path(&path)))?;
     Ok(fs::canonicalize(dir)?.join(path.strip_prefix(dir)?))
 }
 
@@ -6629,7 +6629,7 @@ pub(crate) async fn update_lockfiles(
     // Return all provenance errors after all lockfiles have been saved
     provenance_errors.extend(login_errors);
     if !provenance_errors.is_empty() {
-        return Err(eyre!("{}", provenance_errors.join("\n")));
+        return Err(err!("{}", provenance_errors.join("\n")));
     }
 
     Ok(has_deferred_provenance)
@@ -7632,7 +7632,7 @@ pub(crate) async fn auto_lock_new_versions(
     }
 
     if !all_provenance_errors.is_empty() {
-        return Err(eyre!("{}", all_provenance_errors.join("\n")));
+        return Err(err!("{}", all_provenance_errors.join("\n")));
     }
 
     Ok(())
@@ -8041,7 +8041,7 @@ pub async fn apply_lock_result(
                 &platform_key,
                 info.provenance.as_ref(),
             ) {
-                return Err(eyre!("{err}"));
+                return Err(err!("{err}"));
             }
             if let Some(err) = check_replaced_artifact_provenance(
                 lockfile.tools_for(&short).map(Vec::as_slice),
@@ -8052,7 +8052,7 @@ pub async fn apply_lock_result(
                 &platform_key,
                 &info,
             ) {
-                return Err(eyre!("{err}"));
+                return Err(err!("{err}"));
             }
             if info.is_empty() {
                 let tool_exists = lockfile.tools_for(&short).is_some_and(|tools| {

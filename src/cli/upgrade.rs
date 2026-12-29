@@ -41,9 +41,9 @@ use crate::ui::progress_report::{ProgressIcon, SingleReport};
 use crate::{config, env, exit, runtime_symlinks, ui};
 use console::Term;
 use demand::DemandOption;
-use eyre::{Context, Result, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Context, Result, err};
 use jiff::Timestamp;
 
 use super::configured_args::ConfiguredArgs;
@@ -763,12 +763,12 @@ impl Upgrade {
 
     fn check_group_flags(&self) -> Result<()> {
         if let Some(flag) = self.group_flag() {
-            eyre::bail!(
+            jdx_err::bail!(
                 "{flag} cannot be combined with --pr while mise.toml has [upgrade_prs]: each group sets what it upgrades, its bump, release age, branch and verify task"
             );
         }
         if self.json && !self.dry_run {
-            eyre::bail!("--json requires --dry-run");
+            jdx_err::bail!("--json requires --dry-run");
         }
         Ok(())
     }
@@ -777,7 +777,7 @@ impl Upgrade {
         // A preview would untick the box without redoing anything. The flag
         // conflict misses `mise --dry-run upgrade` and `--dry-run-code`.
         if self.pr_rebase.is_some() && self.is_dry_run() {
-            eyre::bail!("--pr-rebase cannot be combined with a dry run");
+            jdx_err::bail!("--pr-rebase cannot be combined with a dry run");
         }
         if self.pr {
             super::upgrade_pr::check_job_token()?;
@@ -857,13 +857,13 @@ impl Upgrade {
                 false if self.pr_security => "--pr-security",
                 false => "--group",
             };
-            eyre::bail!(
+            jdx_err::bail!(
                 "{flag} works on groups, and {} asks for one pull request instead",
                 self.group_flag().unwrap_or("this run")
             );
         }
         if self.dry_run {
-            eyre::bail!(
+            jdx_err::bail!(
                 "--pr cannot be combined with --dry-run and {}, which asks for one pull request instead of groups",
                 self.group_flag().unwrap_or("other flags")
             );
@@ -884,7 +884,7 @@ impl Upgrade {
                 .as_deref()
                 .unwrap_or(super::upgrade_pr::DEFAULT_BRANCH);
             if request.branch != branch {
-                eyre::bail!(
+                jdx_err::bail!(
                     "{} is on {}, not {branch}, the branch this run updates; pass --pr-branch {} to rebase it",
                     request.label(),
                     request.branch,
@@ -976,7 +976,7 @@ impl Upgrade {
             self.bump = true;
         }
         if self.monorepo {
-            eyre::bail!("--monorepo is not supported by mise upgrade yet");
+            jdx_err::bail!("--monorepo is not supported by mise upgrade yet");
         }
         if self.global && super::tool_update::needs_global_scope() {
             // Its own update would wait for the lock that update holds.
@@ -1588,16 +1588,16 @@ impl Upgrade {
         }
         checked.warn_unchecked();
         if self.fail_unchecked && !checked.unchecked.is_empty() {
-            eyre::bail!(
+            jdx_err::bail!(
                 "could not check {} for updates",
                 checked.unchecked.iter().unique().join(", ")
             );
         }
         if !skills.failed.is_empty() {
-            eyre::bail!("could not upgrade skills: {}", skills.failed.join(", "));
+            jdx_err::bail!("could not upgrade skills: {}", skills.failed.join(", "));
         }
         if !plugins_failed.is_empty() {
-            eyre::bail!("could not upgrade plugins: {}", plugins_failed.join(", "));
+            jdx_err::bail!("could not upgrade plugins: {}", plugins_failed.join(", "));
         }
         if (skills.upgraded > 0 || plugins_upgraded > 0) && self.dry_run_code {
             return Err(exit::request(1));
@@ -2143,7 +2143,7 @@ impl Upgrade {
         let install_error = if install_errors.is_empty() {
             Ok(())
         } else {
-            Err(eyre!(
+            Err(err!(
                 "{}",
                 install_errors
                     .into_iter()
@@ -2195,7 +2195,7 @@ impl Upgrade {
                     Ok(locked) => locked,
                     Err(e) => {
                         let tools = updates.values().map(|(o, _)| &o.name).join(", ");
-                        config_file_errors.push(eyre!("Failed to update config for {tools}: {e}"));
+                        config_file_errors.push(err!("Failed to update config for {tools}: {e}"));
                         continue;
                     }
                 };
@@ -2210,7 +2210,7 @@ impl Upgrade {
                         }
                         Err(e) => {
                             config_file_errors
-                                .push(eyre!("Failed to update config for {}: {e:#}", o.name));
+                                .push(err!("Failed to update config for {}: {e:#}", o.name));
                             update_failed = true;
                             break;
                         }
@@ -2219,7 +2219,7 @@ impl Upgrade {
                     if let Err(e) =
                         latest.replace_versions(o.tool_request.ba(), vec![o.tool_request.clone()])
                     {
-                        config_file_errors.push(eyre!("Failed to update config for {}: {}", o.name, e));
+                        config_file_errors.push(err!("Failed to update config for {}: {}", o.name, e));
                         update_failed = true;
                         break;
                     }
@@ -2228,7 +2228,7 @@ impl Upgrade {
                     continue;
                 }
                 if let Err(e) = latest.save() {
-                    config_file_errors.push(eyre!(
+                    config_file_errors.push(err!(
                         "Failed to save config {}: {}",
                         display_path(&path),
                         e
@@ -2247,7 +2247,7 @@ impl Upgrade {
                     .map(|e| format!("{e:#}"))
                     .collect::<Vec<_>>()
                     .join("\n");
-                return Err(eyre!("Failed to update config files:\n{errors}"));
+                return Err(err!("Failed to update config files:\n{errors}"));
             }
 
             // Only process tools that were successfully installed
@@ -2603,7 +2603,7 @@ impl Upgrade {
         }
 
         match (install_error, post_install_result) {
-            (Err(install), Err(post)) => Err(eyre!("{install:#}\n{post:#}")),
+            (Err(install), Err(post)) => Err(err!("{install:#}\n{post:#}")),
             (Err(install), Ok(())) => Err(install),
             (Ok(()), post) => post,
         }
@@ -2648,7 +2648,7 @@ impl Upgrade {
             || !console::user_attended_stderr()
             || !std::io::IsTerminal::is_terminal(&std::io::stdin())
         {
-            eyre::bail!("--interactive requires an interactive terminal");
+            jdx_err::bail!("--interactive requires an interactive terminal");
         }
         ui::ctrlc::show_cursor_after_ctrl_c();
         let theme = crate::ui::theme::get_theme();
@@ -2663,7 +2663,7 @@ impl Upgrade {
             Ok(selected) => Ok(selected.into_iter().collect()),
             Err(e) => {
                 Term::stderr().show_cursor()?;
-                Err(eyre!(e))
+                Err(err!(e))
             }
         }
     }
@@ -2851,7 +2851,7 @@ fn recorded_request(outdated: &OutdatedInfo) -> ToolRequest {
 async fn missing_builds(
     config: &Arc<Config>,
     outdated: &[OutdatedInfo],
-    err: &eyre::Report,
+    err: &jdx_err::Report,
 ) -> Option<Vec<LostPlatform>> {
     let Some(Error::InstallFailed {
         failed_installations,
@@ -2928,7 +2928,7 @@ fn locked_for(
 }
 
 /// Whether `err` is that a release has no build for this platform.
-fn says_missing_build(err: &eyre::Report) -> bool {
+fn says_missing_build(err: &jdx_err::Report) -> bool {
     err.chain()
         .any(|e| matches!(e.downcast_ref(), Some(Error::UnsupportedTarget(_))))
 }

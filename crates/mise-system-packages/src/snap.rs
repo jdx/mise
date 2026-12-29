@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
 
 use async_trait::async_trait;
-use eyre::bail;
+use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use crate::options::ManagerPackageOptions;
-use eyre::Result;
+use jdx_err::Result;
 use mise_ui::sudo;
 
 /// Snap risk levels. A channel's first segment is a risk rather than a track
@@ -42,7 +42,7 @@ pub(crate) struct SnapManager;
 
 /// Check a snap name, with an optional `_<instance-key>` suffix, against the
 /// store's naming rules. This also keeps a name from reaching `snap` as a flag.
-pub fn validate_name(name: &str) -> eyre::Result<()> {
+pub fn validate_name(name: &str) -> jdx_err::Result<()> {
     let (snap, instance) = match name.split_once('_') {
         Some((snap, instance)) => (snap, Some(instance)),
         None => (name, None),
@@ -73,7 +73,7 @@ pub fn validate_name(name: &str) -> eyre::Result<()> {
 /// A misspelled risk is caught here, so the entry is skipped with a warning
 /// rather than failing inside snap. A bare track cannot be checked: track
 /// names are the publisher's.
-pub fn validate_channel(name: &str, channel: &str) -> eyre::Result<()> {
+pub fn validate_channel(name: &str, channel: &str) -> jdx_err::Result<()> {
     let segments = channel.split('/').collect::<Vec<_>>();
     let well_formed = segments.iter().all(|segment| {
         !segment.is_empty()

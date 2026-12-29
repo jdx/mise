@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -93,7 +93,7 @@ pub(crate) struct Env {
 impl Env {
     pub(crate) async fn run(self) -> Result<()> {
         if self.require_trust {
-            eyre::ensure!(
+            jdx_err::ensure!(
                 crate::config::config_file::requires_agent_trust(),
                 "failed to enable explicit trust"
             );
@@ -125,7 +125,7 @@ impl Env {
         }
         ts.notify_missing_versions(missing);
 
-        eyre::ensure!(
+        jdx_err::ensure!(
             !self.flake.hook,
             "--hook needs a command: use mise x --flake --hook -- COMMAND"
         );
@@ -366,7 +366,7 @@ impl Env {
             .iter()
             .map(|(k, v)| {
                 mise_dotenv::render_var_for_substitution(k, v)
-                    .map_err(|e| eyre::eyre!("cannot write {k} as dotenv: {e}"))
+                    .map_err(|e| jdx_err::err!("cannot write {k} as dotenv: {e}"))
             })
             .collect::<Result<Vec<_>>>()?;
         for line in lines {

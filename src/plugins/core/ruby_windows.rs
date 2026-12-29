@@ -21,8 +21,8 @@ use crate::toolset::{ToolRequest, ToolVersion, Toolset};
 use crate::ui::progress_report::SingleReport;
 use crate::{file, github, plugins};
 use async_trait::async_trait;
-use eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use versions::Versioning;
 use xx::regex;
 
@@ -240,7 +240,7 @@ impl Backend for RubyPlugin {
         &self,
         ctx: &InstallContext,
         mut tv: ToolVersion,
-    ) -> eyre::Result<ToolVersion> {
+    ) -> jdx_err::Result<ToolVersion> {
         if !super::ruby_common::is_mri_version(&tv.version) {
             bail!(
                 "Ruby engine '{}' is not supported on Windows.\n\
@@ -268,7 +268,7 @@ impl Backend for RubyPlugin {
         _config: &Arc<Config>,
         _ts: &Toolset,
         _tv: &ToolVersion,
-    ) -> eyre::Result<BTreeMap<String, String>> {
+    ) -> jdx_err::Result<BTreeMap<String, String>> {
         let map = BTreeMap::new();
         // No modification to RUBYLIB
         Ok(map)

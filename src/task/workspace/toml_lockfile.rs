@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use eyre::Result;
+use jdx_err::Result;
 
 use super::{ProjectId, WorkspaceProjectGraph};
 

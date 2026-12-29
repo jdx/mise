@@ -7,8 +7,8 @@ use crate::config::Config;
 use crate::config::config_file::ConfigFile;
 use crate::file;
 use crate::file::display_path;
-use eyre::{Result, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, bail, err};
 use mise_config::task::TaskDecl;
 use serde::Deserialize;
 use std::path::Path;
@@ -105,9 +105,9 @@ impl MiseHeaderEntry {
     fn parse_toml(&self) -> Result<toml::Value> {
         toml::de::from_str::<toml::Value>(&self.toml).map_err(|e| {
             if self.start == self.end {
-                eyre!("failed to parse task header TOML {:?}: {e}", self.toml)
+                err!("failed to parse task header TOML {:?}: {e}", self.toml)
             } else {
-                eyre!(
+                err!(
                     "failed to parse task header TOML on lines {}-{}:\n{}\n{e}",
                     self.start + 1,
                     self.end + 1,
@@ -325,7 +325,7 @@ fn header_decl(mut info: toml::Table, path: &Path) -> Result<TaskDecl> {
         info.remove(&key);
     }
     TaskDecl::deserialize(toml::Value::Table(info)).map_err(|err| {
-        eyre!(
+        err!(
             "failed to parse task file header: {}: {err}",
             display_path(path)
         )

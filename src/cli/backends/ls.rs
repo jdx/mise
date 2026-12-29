@@ -1,5 +1,5 @@
 use crate::backend::backend_type::BackendType;
-use eyre::Result;
+use jdx_err::Result;
 use strum::IntoEnumIterator;
 
 /// List built-in backends

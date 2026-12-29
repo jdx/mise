@@ -1,7 +1,7 @@
 //! Select the local source tree before taking a flake snapshot.
 
 use super::{ClosureProfile, LocalFlake, revision};
-use eyre::{Result, WrapErr, ensure, eyre};
+use jdx_err::{Result, WrapErr, ensure, err};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -76,7 +76,7 @@ impl Location {
             }
             if entry_type(&dir.join(".git"))?.is_some() {
                 let flake =
-                    flake.ok_or_else(|| eyre!("no flake.nix in Git worktree {}", dir.display()))?;
+                    flake.ok_or_else(|| err!("no flake.nix in Git worktree {}", dir.display()))?;
                 return Ok(Self {
                     root: dir.to_owned(),
                     flake: flake.to_owned(),
@@ -84,7 +84,7 @@ impl Location {
                 });
             }
         }
-        let root = flake.ok_or_else(|| eyre!("no flake.nix found from {}", start.display()))?;
+        let root = flake.ok_or_else(|| err!("no flake.nix found from {}", start.display()))?;
         Ok(Self {
             root: root.to_owned(),
             flake: root.to_owned(),
@@ -109,11 +109,16 @@ impl Project {
         Ok(Self::path(found.root, explicit_path))
     }
 
+    /// A folder that mise wrote, so nobody has to trust it.
+    pub(super) fn own(root: &Path) -> Result<Self> {
+        Ok(Self::path(root.canonicalize()?, true))
+    }
+
     pub(super) fn snapshot(&self, profile: ClosureProfile) -> Result<LocalFlake> {
         let flake_dir = self
             .flake_dir
             .to_str()
-            .ok_or_else(|| eyre!("the flake directory must be valid UTF-8"))?;
+            .ok_or_else(|| err!("the flake directory must be valid UTF-8"))?;
         let root = LocalFlake::snapshot_at_with_gitlinks(
             &self.root,
             flake_dir,
@@ -158,7 +163,7 @@ impl Project {
         // Read the index directly. Do not consult Git environment overrides,
         // external config, worktree filters or the Git executable.
         let repo = gix::open_opts(root, gix::open::Options::isolated())
-            .map_err(|error| eyre!("opening Git worktree {}: {error}", root.display()))?;
+            .map_err(|error| err!("opening Git worktree {}: {error}", root.display()))?;
         ensure!(
             repo.workdir()
                 .and_then(|dir| dir.canonicalize().ok())
@@ -169,7 +174,7 @@ impl Project {
         );
         let index = repo
             .index_or_empty()
-            .map_err(|error| eyre!("reading Git index at {}: {error}", root.display()))?;
+            .map_err(|error| err!("reading Git index at {}: {error}", root.display()))?;
         ensure!(
             !index.is_sparse(),
             "sparse Git indexes are unsupported for local flakes"
@@ -221,7 +226,7 @@ impl Project {
         };
         let index = repo
             .index_or_empty()
-            .map_err(|error| eyre!("reading Git index at {}: {error}", self.root.display()))?;
+            .map_err(|error| err!("reading Git index at {}: {error}", self.root.display()))?;
         let path = path.as_os_str().as_bytes();
         Ok(!index.entries().iter().any(|entry| {
             let tracked: &[u8] = entry.path(&index).as_ref();
@@ -345,7 +350,7 @@ mod tests {
         let result = Project::discover(&nested, false, |source, flake| {
             assert_eq!(source, root);
             assert_eq!(flake, nested);
-            Err(eyre!("trust denied"))
+            Err(err!("trust denied"))
         });
         assert_eq!(result.err().unwrap().to_string(), "trust denied");
         Ok(())

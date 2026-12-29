@@ -1,7 +1,7 @@
 //! Verified apps and development environments share immutable store objects.
 //! Execution stays separate from cache publication and holds no writer lock.
 use super::super::{gc, roots};
-use eyre::{Result, ensure};
+use jdx_err::{Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -148,7 +148,7 @@ pub(crate) fn system_store() -> Result<bool> {
     }
     match system::status() {
         Status::Healthy => Ok(true),
-        status => eyre::bail!(
+        status => jdx_err::bail!(
             "nix.system_store is on, but {status}. Run `mise nix store setup`, or `mise settings unset nix.system_store`"
         ),
     }
@@ -272,7 +272,7 @@ fn receipt_keys(selection: &str) -> Result<Vec<String>> {
             format!("output:{rest}")
         }
     } else {
-        eyre::bail!(
+        jdx_err::bail!(
             "invalid Nix receipt selection `{selection}`; expected `shell:/nix/store/...drv`, `output:/nix/store/...`, or `/nix/store/...`"
         );
     };
@@ -329,7 +329,7 @@ pub fn forget_receipt(selection: &str) -> Result<bool> {
 
 /// Wrap a failed receipt replay so the user learns which selection failed,
 /// that its receipt was left unchanged, and how to forget it explicitly.
-pub(super) fn replay_error(err: impl Into<eyre::Report>, selection: &str) -> eyre::Report {
+pub(super) fn replay_error(err: impl Into<jdx_err::Report>, selection: &str) -> jdx_err::Report {
     err.into().wrap_err(format!(
         "replaying cached Nix receipt for {selection} failed; the receipt was left unchanged. \
          If you want to substitute and record a fresh receipt, run `mise nix store forget-receipt {selection}`"
@@ -456,7 +456,7 @@ mod tests {
     #[test]
     fn replay_error_names_selection_and_forget_command() {
         let selection = format!("output:{OUTPUT_A}");
-        let err = replay_error(eyre::eyre!("hash mismatch"), &selection);
+        let err = replay_error(jdx_err::err!("hash mismatch"), &selection);
         let msg = format!("{err:#}");
         assert!(msg.contains(&selection), "{msg}");
         assert!(msg.contains("left unchanged"), "{msg}");

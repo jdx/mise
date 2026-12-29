@@ -3,7 +3,7 @@
 //! an ordinary repository and keeps its old `--from`/`--adopt`
 //! behaviour; a newer format stops with an upgrade message.
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde::Deserialize;
 
 use super::layout::MARKER_PATH;

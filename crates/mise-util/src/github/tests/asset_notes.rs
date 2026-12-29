@@ -55,7 +55,7 @@ fn test_replaced_asset_note_from_mise_versions_names_its_source() {
 async fn test_checksum_mismatch_note_skips_other_verification_errors() {
     // A size mismatch must not trigger the GitHub lookup or the hint.
     let err = with_checksum_mismatch_note(
-        eyre::eyre!("Size mismatch for rumdl.tar.gz: expected 1, got 2"),
+        jdx_err::err!("Size mismatch for rumdl.tar.gz: expected 1, got 2"),
         "https://github.com/rvben/rumdl/releases/download/v0.2.76/rumdl.tar.gz",
         Path::new("/nonexistent"),
         true,

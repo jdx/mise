@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use console::style;
-use eyre::Result;
+use jdx_err::Result;
 use versions::Versioning;
 
 use crate::build_time::BUILD_TIME;
@@ -100,12 +100,12 @@ impl SelfUpdateSource {
     #[cfg(feature = "self_update")]
     pub(crate) fn repository_parts(&self) -> Result<(&str, &str)> {
         let (owner, repo) = self.repository.split_once('/').ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "self_update.repository must be in owner/repository format, got {:?}",
                 self.repository
             )
         })?;
-        eyre::ensure!(
+        jdx_err::ensure!(
             !owner.is_empty() && !repo.is_empty() && !repo.contains('/'),
             "self_update.repository must be in owner/repository format, got {:?}",
             self.repository
@@ -115,7 +115,7 @@ impl SelfUpdateSource {
 
     pub(crate) fn validate(&self) -> Result<()> {
         let api_url = url::Url::parse(&self.api_url)?;
-        eyre::ensure!(
+        jdx_err::ensure!(
             api_url.scheme() == "https",
             "self_update.api_url must use HTTPS, got {:?}",
             self.api_url
@@ -438,7 +438,7 @@ pub(crate) fn mise_release_key(version: &str) -> Result<(u32, u32, u32)> {
         .trim_start_matches('v')
         .split('.')
         .collect::<Vec<_>>();
-    eyre::ensure!(
+    jdx_err::ensure!(
         parts.len() == 3
             && parts
                 .iter()
@@ -454,7 +454,7 @@ fn select_eligible_release(index: &str, cutoff: jiff::Timestamp) -> Result<Strin
         let mut fields = line.split_whitespace();
         let (Some(version), Some(published), None) = (fields.next(), fields.next(), fields.next())
         else {
-            eyre::bail!("invalid mise release index row");
+            jdx_err::bail!("invalid mise release index row");
         };
         let key = mise_release_key(version)?;
         let published = jiff::Timestamp::from_second(published.parse()?)?;
@@ -464,7 +464,7 @@ fn select_eligible_release(index: &str, cutoff: jiff::Timestamp) -> Result<Strin
     }
     candidates.sort_unstable_by_key(|(key, _)| *key);
     candidates.last().map(|(_, version)| (*version).to_string())
-        .ok_or_else(|| eyre::eyre!("no mise release satisfies minimum release age; lower self_update.minimum_release_age or specify a version"))
+        .ok_or_else(|| jdx_err::err!("no mise release satisfies minimum release age; lower self_update.minimum_release_age or specify a version"))
 }
 
 pub(crate) async fn eligible_self_update_version(
@@ -507,7 +507,7 @@ async fn fetch_release_index(source: &SelfUpdateSource) -> Result<String> {
                     && mise_release_key(&r.tag_name).is_ok()
             }) {
                 let published = release.published_at.ok_or_else(|| {
-                    eyre::eyre!("missing publication date for {}", release.tag_name)
+                    jdx_err::err!("missing publication date for {}", release.tag_name)
                 })?;
                 let published: jiff::Timestamp = published.parse()?;
                 index.push_str(&format!(

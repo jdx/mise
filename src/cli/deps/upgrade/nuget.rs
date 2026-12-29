@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use eyre::{OptionExt, Result, ensure};
+use jdx_err::{OptionExt, Result, ensure};
 
 use self::config::Settings;
 use self::project::Project;
@@ -90,7 +90,7 @@ impl Sources {
 impl Registry for Sources {
     async fn releases(&self, pin: &Pin, package: &str) -> Result<Option<Vec<Release>>> {
         let settings = self.settings.get(&package.to_ascii_lowercase());
-        match settings.ok_or_eyre("the package has no sources")? {
+        match settings.wrap_err("the package has no sources")? {
             Some(settings) => feed::releases(settings, package, &pin.version).await,
             None => {
                 warn_once!(
@@ -152,7 +152,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         if matches!(choice, Choice::Move(_))
             && let Some(path) = project.unseen(&pin.path, &pin.packages)
         {
-            eyre::bail!(
+            jdx_err::bail!(
                 "the lock file of {} has to change too, and it is not a packages.lock.json next to it",
                 path.display()
             );
@@ -210,7 +210,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     if let Some(path) = locks.iter().find_map(|(path, (before, after))| {
         (before != after && is_excluded(path, opts)).then_some(path)
     }) {
-        eyre::bail!(
+        jdx_err::bail!(
             "{} has to change too, and it is excluded; exclude its project as well",
             path.display()
         );
@@ -241,7 +241,7 @@ async fn late(
     let mut late = BTreeSet::new();
     for lock::Changed { path, moved, lost } in lock::moved(locks)? {
         if let Some(package) = lost.iter().find(|package| rules.excludes(package)) {
-            eyre::bail!("the update removes {package}, which is excluded");
+            jdx_err::bail!("the update removes {package}, which is excluded");
         }
         // The project next to a lock says where what is in it comes from.
         let dir = root.join(path.parent().unwrap_or(Path::new("")));

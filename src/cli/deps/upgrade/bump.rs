@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail};
 use semver::{Version, VersionReq};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -460,7 +460,7 @@ impl ProjectLock {
                     .into_iter()
                     .filter(|version| self.limits.allows(&name, version))
                     .collect_vec();
-                Ok::<_, eyre::Report>((name, eligible))
+                Ok::<_, jdx_err::Report>((name, eligible))
             })
             .buffer_unordered(8)
             .try_collect()

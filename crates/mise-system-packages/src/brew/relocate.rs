@@ -2,9 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::bail;
+use jdx_err::bail;
 
-use eyre::Result;
+use jdx_err::Result;
 
 pub(super) use mise_brew_relocation::RelocationReport;
 

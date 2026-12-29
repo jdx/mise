@@ -3,11 +3,11 @@ use std::path::Path;
 use std::process::Stdio;
 
 use async_trait::async_trait;
-use eyre::{WrapErr, bail};
+use jdx_err::{WrapErr, bail};
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use crate::options::ManagerPackageOptions;
-use eyre::Result;
+use jdx_err::Result;
 use mise_settings::Settings;
 use mise_settings::SystemPackagesOstree;
 use mise_ui::sudo;
@@ -41,8 +41,8 @@ fn layering_on(ostree: bool) -> bool {
     ostree && Settings::get().system_packages.ostree == SystemPackagesOstree::Layer
 }
 
-fn ostree_error(verb: &str) -> eyre::Report {
-    eyre::eyre!(
+fn ostree_error(verb: &str) -> jdx_err::Report {
+    jdx_err::err!(
         "cannot {verb} dnf packages: this host is booted from an ostree image, so /usr is read-only\n\
          Bake the packages into the image, install them in a toolbox, or let mise layer them with rpm-ostree:\n  \
          mise settings set system_packages.ostree layer"

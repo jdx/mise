@@ -3,7 +3,7 @@ use std::collections::HashSet;
 #[macro_export]
 macro_rules! parse_error {
     ($key:expr, $val:expr, $t:expr) => {{
-        use eyre::bail;
+        use jdx_err::bail;
 
         bail!(
             r#"expected value of {} to be a {}, got: {}"#,

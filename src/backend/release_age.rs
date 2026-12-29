@@ -69,7 +69,7 @@ pub(super) fn effective_latest_before_date<B: Backend + ?Sized>(
     backend: &B,
     opts: &ToolVersionOptions,
     before_date: Option<Timestamp>,
-) -> eyre::Result<Option<Timestamp>> {
+) -> jdx_err::Result<Option<Timestamp>> {
     if before_date.is_some() {
         return Ok(before_date);
     }

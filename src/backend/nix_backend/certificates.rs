@@ -12,8 +12,8 @@ use super::gc;
 use super::roots::private;
 use crate::config::{Settings, SettingsExt};
 use crate::toolset::certificates;
-use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::{Client, gc::Registry};
+use jdx_err::{Result, WrapErr, ensure, err};
 use mise_util::env::{MACOS_CERTIFICATES as SYSTEM, NIX_CERTIFICATES};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -91,7 +91,7 @@ fn update_at<R: Read>(
     }
     let parent = file
         .parent()
-        .ok_or_else(|| eyre!("no folder for {}", file.display()))?;
+        .ok_or_else(|| err!("no folder for {}", file.display()))?;
     let bytes = download(&parent.canonicalize()?, pin, client, fetch)?;
     // Programs read the file at any time, so it is always a complete one.
     let mut pending = tempfile::Builder::new()
@@ -135,7 +135,7 @@ fn download<R: Read>(
         let package = install
             .objects()
             .first()
-            .ok_or_else(|| eyre!("empty Nix closure"))?;
+            .ok_or_else(|| err!("empty Nix closure"))?;
         let mut bytes = Vec::new();
         fs::File::open(package.path.join(BUNDLE))?
             .take(MAX_BUNDLE)

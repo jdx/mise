@@ -594,7 +594,7 @@ pub fn positional_cmd_command(args: &[String]) -> Option<(&[String], &str)> {
 /// explicit shell path with spaces (when double-quoted) or with backslashes
 /// reaches the spawn verbatim instead of being mangled. Returns `Err` only on
 /// an unbalanced double quote (Windows) or a `shell_words` parse error (Unix).
-pub fn split_shell_command(s: &str) -> eyre::Result<Vec<String>> {
+pub fn split_shell_command(s: &str) -> jdx_err::Result<Vec<String>> {
     #[cfg(windows)]
     {
         split_shell_command_windows(s)
@@ -611,7 +611,7 @@ pub fn split_shell_command(s: &str) -> eyre::Result<Vec<String>> {
 /// survive). Single quotes are literal. Errors only on an unterminated
 /// double-quoted span.
 #[cfg(windows)]
-fn split_shell_command_windows(s: &str) -> eyre::Result<Vec<String>> {
+fn split_shell_command_windows(s: &str) -> jdx_err::Result<Vec<String>> {
     let mut args: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_token = false;
@@ -642,7 +642,7 @@ fn split_shell_command_windows(s: &str) -> eyre::Result<Vec<String>> {
         }
     }
     if in_quotes {
-        return Err(eyre::eyre!("unbalanced quote in shell command: {s}"));
+        return Err(jdx_err::err!("unbalanced quote in shell command: {s}"));
     }
     if in_token {
         args.push(cur);

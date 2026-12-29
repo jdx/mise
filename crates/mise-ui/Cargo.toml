@@ -12,7 +12,7 @@ clx = "3"
 comfy-table = "8"
 console = "0.16"
 demand = "2"
-eyre = "0.6"
+jdx-err = "0.1"
 itertools = "0.16"
 log = "0.4"
 mise-settings = { path = "../mise-settings", version = "2026" }

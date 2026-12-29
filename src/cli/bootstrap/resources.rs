@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::BootstrapFollowUp;
 

@@ -10,7 +10,7 @@ include = ["src/**/*"]
 [dependencies]
 async-trait = "0.1"
 base64 = "0.23"
-eyre = "0.6"
+jdx-err = "0.1"
 flate2 = "1"
 fslock = "0.2"
 futures-util = "0.3"

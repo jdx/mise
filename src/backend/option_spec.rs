@@ -7,7 +7,7 @@ use super::backend_type::BackendType;
 use super::s3;
 use super::{aqua, cargo, github, go, http, npm, packslip, pipx, spinel, spm};
 use crate::toolset::ToolVersionOptions;
-use eyre::bail;
+use jdx_err::bail;
 
 /// Returns backend option keys whose cached values should be replaced by current config.
 ///
@@ -294,7 +294,7 @@ impl OptionSpec {
         backend_type: &BackendType,
         opts: &ToolVersionOptions,
         allowed: &[&str],
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         for unknown in self.unknown_options(backend_type, opts, allowed) {
             let message = self.unknown_option_message(tool, backend_type, &unknown);
             if !self.warn_only {
@@ -615,6 +615,7 @@ mod tests {
             ),
             (BackendType::Go, &["tool_go_options"]),
             (BackendType::Http, &["tool_http_options"]),
+            (BackendType::Nix, &["tool_nix_options"]),
             (BackendType::Npm, &["tool_npm_options"]),
             (BackendType::Packslip, &["tool_packslip_options"]),
             (BackendType::Pipx, &["tool_pypi_options"]),

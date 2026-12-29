@@ -6,11 +6,11 @@ pub fn parse_command_wrapper_artifact(value: &Value) -> Result<Option<CommandWra
     };
     let values = wrapper
         .as_array()
-        .ok_or_else(|| eyre!("brew-cask: command_wrapper metadata must be an array"))?;
+        .ok_or_else(|| err!("brew-cask: command_wrapper metadata must be an array"))?;
     let name = values
         .first()
         .and_then(Value::as_str)
-        .ok_or_else(|| eyre!("brew-cask: command_wrapper requires a command name"))?;
+        .ok_or_else(|| err!("brew-cask: command_wrapper requires a command name"))?;
     let name_path = Path::new(name);
     if name_path.file_name().and_then(|name| name.to_str()) != Some(name)
         || matches!(name, "." | "..")
@@ -20,7 +20,7 @@ pub fn parse_command_wrapper_artifact(value: &Value) -> Result<Option<CommandWra
     let options = values
         .get(1)
         .and_then(Value::as_object)
-        .ok_or_else(|| eyre!("brew-cask: command_wrapper requires options"))?;
+        .ok_or_else(|| err!("brew-cask: command_wrapper requires options"))?;
     let mut unsupported = options
         .keys()
         .filter(|key| !matches!(key.as_str(), "content" | "executable" | "args" | "env"))
@@ -55,7 +55,7 @@ pub fn parse_command_wrapper_artifact(value: &Value) -> Result<Option<CommandWra
         .get("env")
         .map(|env| {
             env.as_object()
-                .ok_or_else(|| eyre!("brew-cask: command_wrapper env must be an object"))?
+                .ok_or_else(|| err!("brew-cask: command_wrapper env must be an object"))?
                 .iter()
                 .map(|(key, value)| {
                     if !is_shell_env_name(key) {
@@ -65,7 +65,7 @@ pub fn parse_command_wrapper_artifact(value: &Value) -> Result<Option<CommandWra
                         .as_str()
                         .map(|value| (key.clone(), value.to_string()))
                         .ok_or_else(|| {
-                            eyre!("brew-cask: command_wrapper environment values must be strings")
+                            err!("brew-cask: command_wrapper environment values must be strings")
                         })
                 })
                 .collect::<Result<BTreeMap<_, _>>>()
@@ -122,19 +122,19 @@ pub fn parse_pkg_artifact(value: &Value) -> Result<Option<PkgArtifact>> {
 fn parse_pkg_choices(options: &Value) -> Result<Vec<PkgChoice>> {
     let options = options
         .as_object()
-        .ok_or_else(|| eyre!("brew-cask: pkg options must be an object"))?;
+        .ok_or_else(|| err!("brew-cask: pkg options must be an object"))?;
     reject_unsupported_artifact_fields("pkg", options, &["choices"])?;
     let Some(choices) = options.get("choices") else {
         return Ok(Vec::new());
     };
     choices
         .as_array()
-        .ok_or_else(|| eyre!("brew-cask: pkg choices must be an array"))?
+        .ok_or_else(|| err!("brew-cask: pkg choices must be an array"))?
         .iter()
         .map(|choice| {
             let choice = choice
                 .as_object()
-                .ok_or_else(|| eyre!("brew-cask: pkg choices must be objects"))?;
+                .ok_or_else(|| err!("brew-cask: pkg choices must be objects"))?;
             reject_unsupported_artifact_fields(
                 "pkg choice",
                 choice,
@@ -145,7 +145,7 @@ fn parse_pkg_choices(options: &Value) -> Result<Vec<PkgChoice>> {
                     .get(field)
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
-                    .ok_or_else(|| eyre!("brew-cask: pkg choice {field} must be a string"))
+                    .ok_or_else(|| err!("brew-cask: pkg choice {field} must be a string"))
             };
             let identifier = string_field("choiceIdentifier")?.to_string();
             let attribute = string_field("choiceAttribute")?;
@@ -164,7 +164,7 @@ fn parse_pkg_choices(options: &Value) -> Result<Vec<PkgChoice>> {
                         .and_then(Value::as_str)
                         .filter(|path| !path.is_empty())
                         .ok_or_else(|| {
-                            eyre!("brew-cask: pkg choice customLocation setting must be a path")
+                            err!("brew-cask: pkg choice customLocation setting must be a path")
                         })?
                         .to_string(),
                 ),
@@ -192,7 +192,7 @@ pub(super) fn parse_installer_artifact(value: &Value) -> Result<Option<Installer
         .and_then(Value::as_object)
         .and_then(|value| value.get("script"))
         .and_then(Value::as_object)
-        .ok_or_else(|| eyre!("brew-cask: only script installers are supported"))?;
+        .ok_or_else(|| err!("brew-cask: only script installers are supported"))?;
     reject_unsupported_artifact_fields(
         "installer script",
         script,
@@ -201,7 +201,7 @@ pub(super) fn parse_installer_artifact(value: &Value) -> Result<Option<Installer
     let executable = script
         .get("executable")
         .and_then(Value::as_str)
-        .ok_or_else(|| eyre!("brew-cask: installer script requires an executable"))?;
+        .ok_or_else(|| err!("brew-cask: installer script requires an executable"))?;
     let args = string_args(script, "installer script")?;
     let sudo = optional_installer_bool(script, "sudo")?;
     // Homebrew only uses `print_stderr: false` to hide a noisy installer's
@@ -229,12 +229,12 @@ fn string_args(object: &serde_json::Map<String, Value>, kind: &str) -> Result<Ve
         return Ok(Vec::new());
     };
     args.as_array()
-        .ok_or_else(|| eyre!("brew-cask: {kind} args must be an array"))?
+        .ok_or_else(|| err!("brew-cask: {kind} args must be an array"))?
         .iter()
         .map(|arg| {
             arg.as_str()
                 .map(str::to_string)
-                .ok_or_else(|| eyre!("brew-cask: {kind} args must be strings"))
+                .ok_or_else(|| err!("brew-cask: {kind} args must be strings"))
         })
         .collect()
 }
@@ -264,13 +264,13 @@ pub fn parse_generic_artifact(value: &Value) -> Result<Option<GenericArtifact>> 
     };
     let values = artifact
         .as_array()
-        .ok_or_else(|| eyre!("brew-cask: artifact metadata must be an array"))?;
+        .ok_or_else(|| err!("brew-cask: artifact metadata must be an array"))?;
     let source = values
         .first()
         .and_then(Value::as_str)
-        .ok_or_else(|| eyre!("brew-cask: artifact requires a source"))?;
+        .ok_or_else(|| err!("brew-cask: artifact requires a source"))?;
     let target = artifact_target(value, values)
-        .ok_or_else(|| eyre!("brew-cask: artifact requires a target"))?;
+        .ok_or_else(|| err!("brew-cask: artifact requires a target"))?;
     Ok(Some(GenericArtifact {
         source: source.to_string(),
         target,
@@ -343,7 +343,7 @@ pub fn parse_generated_completion_artifact(
         .first()
         .and_then(Value::as_str)
         .ok_or_else(|| {
-            eyre!("brew-cask: generate_completions_from_executable requires an executable")
+            err!("brew-cask: generate_completions_from_executable requires an executable")
         })?
         .to_string();
     let args = command_values
@@ -351,7 +351,7 @@ pub fn parse_generated_completion_artifact(
         .skip(1)
         .map(|value| {
             value.as_str().map(str::to_string).ok_or_else(|| {
-                eyre!("brew-cask: generate_completions_from_executable arguments must be strings")
+                err!("brew-cask: generate_completions_from_executable arguments must be strings")
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -366,11 +366,11 @@ pub fn parse_generated_completion_artifact(
             shells
                 .iter()
                 .map(|shell| {
-                    let shell = shell.as_str().ok_or_else(|| {
-                        eyre!("brew-cask: completion shell names must be strings")
-                    })?;
+                    let shell = shell
+                        .as_str()
+                        .ok_or_else(|| err!("brew-cask: completion shell names must be strings"))?;
                     CompletionShell::parse(shell)
-                        .ok_or_else(|| eyre!("brew-cask: unsupported completion shell '{shell}'"))
+                        .ok_or_else(|| err!("brew-cask: unsupported completion shell '{shell}'"))
                 })
                 .collect::<Result<Vec<_>>>()
         })

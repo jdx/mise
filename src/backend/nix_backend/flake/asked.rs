@@ -2,8 +2,8 @@
 //! it has the package by now. That needs an attempt in which only the network failed.
 use super::super::hosted::got_no_answer;
 use super::output::is_miss;
-use eyre::Result;
 use jdix_nix_build::BuildError;
+use jdx_err::Result;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -77,7 +77,7 @@ impl<R: Read> Read for Body<'_, R> {
     }
 }
 
-fn is_unanswered(err: &eyre::Report) -> bool {
+fn is_unanswered(err: &jdx_err::Report) -> bool {
     err.chain()
         .any(|cause| match cause.downcast_ref::<BuildError>() {
             Some(BuildError::Cache(jdix_store::Error::Fetch { key, source })) => {
@@ -92,7 +92,11 @@ fn is_unanswered(err: &eyre::Report) -> bool {
 
 /// The result of using the finished build of `package` instead of asking the cache, which
 /// failed with `no_answer`.
-pub(super) fn instead<T>(package: &str, no_answer: &eyre::Report, build: Result<T>) -> Result<T> {
+pub(super) fn instead<T>(
+    package: &str,
+    no_answer: &jdx_err::Report,
+    build: Result<T>,
+) -> Result<T> {
     // The errors around it repeat it and name only the hash of the package.
     let reason = no_answer.root_cause();
     match build {
@@ -119,9 +123,9 @@ mod tests {
         io::Error::other(HttpStatus(reqwest::StatusCode::from_u16(code).unwrap()))
     }
 
-    fn failed(key: &str, source: io::Error) -> eyre::Report {
+    fn failed(key: &str, source: io::Error) -> jdx_err::Report {
         let key = key.to_owned();
-        eyre::Report::from(BuildError::from(jdix_store::Error::Fetch { key, source }))
+        jdx_err::Report::from(BuildError::from(jdix_store::Error::Fetch { key, source }))
             .wrap_err("context")
     }
 
@@ -166,14 +170,15 @@ mod tests {
     #[test]
     fn a_failed_check_or_another_error_is_no_missing_answer() {
         let outage = || failed("a.narinfo", status(503));
-        let unanswered =
-            |attempt: &dyn Fn() -> eyre::Report| Asked::default().run(|| Err::<(), _>(attempt())).1;
+        let unanswered = |attempt: &dyn Fn() -> jdx_err::Report| {
+            Asked::default().run(|| Err::<(), _>(attempt())).1
+        };
         assert!(unanswered(&outage));
         assert!(!unanswered(&|| {
             jdix_core::checks::refused("/nix/store/b: no valid trusted signature");
             outage()
         }));
-        assert!(!unanswered(&|| eyre::eyre!("damaged")));
+        assert!(!unanswered(&|| jdx_err::err!("damaged")));
         assert!(!unanswered(&|| status(503).into()));
         assert!(!Asked::default().run(|| Ok(())).1);
     }

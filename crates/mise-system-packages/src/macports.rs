@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use async_trait::async_trait;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use mise_ui::sudo;
@@ -119,7 +119,7 @@ fn upgrade_each_on_failure(
     // that could not start, was killed, or was stopped with Ctrl-C. A refused
     // sudo password also exits with 1, but it stops the `port sync` before this.
     let port_failed =
-        |err: &eyre::Report| ProcessError::get_exit_status(err).is_some() && !interrupted();
+        |err: &jdx_err::Report| ProcessError::get_exit_status(err).is_some() && !interrupted();
     match run(pkgs) {
         Err(err) if pkgs.len() > 1 && port_failed(&err) => {
             warn!("macports: {err}; upgrading each port separately");

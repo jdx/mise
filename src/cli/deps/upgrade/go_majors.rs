@@ -10,8 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 
 use super::go::{Go, GoMod, MAX_STEPS, NewerGo, Refused, Target, Targets, go_version, is_crossing};
 use super::go_imports::{Import, imports, is_generated, rewrite};

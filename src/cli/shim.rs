@@ -11,8 +11,8 @@ use crate::sandbox::SandboxConfig;
 use crate::shims::*;
 use crate::toolset::{ResolveOptions, Toolset, ToolsetBuilder};
 use crate::{env, file};
-use color_eyre::eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 #[cfg(windows)]
 use path_absolutize::Absolutize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};

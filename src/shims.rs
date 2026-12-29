@@ -20,13 +20,13 @@ use crate::toolset::{
     Toolset,
 };
 use crate::{backend, dirs, env, fake_asdf, file};
-use color_eyre::eyre::{Result, bail, eyre};
-use eyre::WrapErr;
 use heck::ToKebabCase;
 use indexmap::IndexMap;
 #[cfg(windows)]
 use indoc::formatdoc;
 use itertools::Itertools;
+use jdx_err::WrapErr;
+use jdx_err::{Result, bail, err};
 use path_absolutize::Absolutize;
 use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
@@ -242,7 +242,7 @@ pub async fn backend_which_shim(
 /// surfaces the opaque `cannot find binary path`; symlink shims already get
 /// this message directly from `which_shim`. See discussion #11183.
 #[cfg(not(test))]
-pub async fn err_shim_not_found(bin_name: &str) -> color_eyre::Report {
+pub async fn err_shim_not_found(bin_name: &str) -> jdx_err::Report {
     // Windows exe shims are invoked as `<tool>.exe`; name `<tool>` in the message.
     let bin_stem = bin_name
         .strip_suffix(std::env::consts::EXE_SUFFIX)
@@ -254,7 +254,7 @@ pub async fn err_shim_not_found(bin_name: &str) -> color_eyre::Report {
         // err_no_version_set always returns Err; map its Ok arm defensively.
         err_no_version_set(&config, ts, bin_stem, tvs)
             .await
-            .map(|_| eyre!("cannot find binary path: {bin_stem}"))
+            .map(|_| err!("cannot find binary path: {bin_stem}"))
     };
     match build.await {
         Ok(report) | Err(report) => report,
@@ -445,7 +445,7 @@ fn write_bootstrap_shims(
     shims_dir: &Path,
     shims: &BTreeSet<String>,
     _prune_stale_windows_variants: bool,
-) -> Result<Option<eyre::Report>> {
+) -> Result<Option<jdx_err::Report>> {
     // Taking the lock writes a file, so a farm that is already complete must
     // not take it: `mise x` and wrapper shims run on read-only filesystems
     // (#15296).
@@ -560,13 +560,13 @@ fn validate_windows_shim_source(mise_bin: &Path) -> Result<()> {
     match effective_shim_mode(mise_bin).as_ref() {
         "exe" => {
             let source =
-                find_mise_shim_bin(mise_bin).ok_or_else(|| eyre!("mise-shim.exe not found"))?;
+                find_mise_shim_bin(mise_bin).ok_or_else(|| err!("mise-shim.exe not found"))?;
             fs::File::open(&source)
-                .wrap_err_with(|| eyre!("Failed to open shim source {}", display_path(&source)))?;
+                .wrap_err_with(|| err!("Failed to open shim source {}", display_path(&source)))?;
         }
         "hardlink" => {
             fs::metadata(mise_bin).wrap_err_with(|| {
-                eyre!("Failed to access shim source {}", display_path(mise_bin))
+                err!("Failed to access shim source {}", display_path(mise_bin))
             })?;
         }
         _ => {}
@@ -574,7 +574,7 @@ fn validate_windows_shim_source(mise_bin: &Path) -> Result<()> {
     Ok(())
 }
 
-fn is_permission_denied(err: &eyre::Report) -> bool {
+fn is_permission_denied(err: &jdx_err::Report) -> bool {
     err.chain().any(|cause| {
         cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
             matches!(
@@ -1859,7 +1859,7 @@ fn is_lock_os_error(err: &std::io::Error) -> bool {
     matches!(err.raw_os_error(), Some(5) | Some(32))
 }
 
-fn is_windows_lock_error(err: &eyre::Report) -> bool {
+fn is_windows_lock_error(err: &jdx_err::Report) -> bool {
     err.chain()
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
         .any(is_lock_os_error)
@@ -2121,10 +2121,10 @@ fn add_shim(mise_bin: &Path, symlink_path: &Path, shim: &str) -> Result<()> {
             // `.exe` magic, so emitting one is redundant and only pollutes WSL via
             // /mnt/c PATH interop (#10299).
             let mise_shim_bin =
-                find_mise_shim_bin(mise_bin).ok_or_else(|| eyre!("mise-shim.exe not found"))?;
+                find_mise_shim_bin(mise_bin).ok_or_else(|| err!("mise-shim.exe not found"))?;
             // Copy mise-shim.exe as <tool>.exe
             fs::copy(&mise_shim_bin, symlink_path).wrap_err_with(|| {
-                eyre!(
+                err!(
                     "Failed to copy {} to {}",
                     display_path(&mise_shim_bin),
                     display_path(symlink_path)
@@ -2134,7 +2134,7 @@ fn add_shim(mise_bin: &Path, symlink_path: &Path, shim: &str) -> Result<()> {
         }
         "file" => add_file_shim(symlink_path, shim),
         "hardlink" => fs::hard_link(mise_bin, symlink_path).wrap_err_with(|| {
-            eyre!(
+            err!(
                 "Failed to create hardlink from {} to {}",
                 display_path(mise_bin),
                 display_path(symlink_path)
@@ -2142,7 +2142,7 @@ fn add_shim(mise_bin: &Path, symlink_path: &Path, shim: &str) -> Result<()> {
         }),
         "symlink" => {
             std::os::windows::fs::symlink_file(mise_bin, symlink_path).wrap_err_with(|| {
-                eyre!(
+                err!(
                     "Failed to create symlink from {} to {}",
                     display_path(mise_bin),
                     display_path(symlink_path)
@@ -2166,13 +2166,13 @@ fn add_file_shim(symlink_path: &Path, shim: &str) -> Result<()> {
         None => bash_shim_script(shim),
     };
     file::write(symlink_path, body)
-        .wrap_err_with(|| eyre!("Failed to write shim {}", display_path(symlink_path)))
+        .wrap_err_with(|| err!("Failed to write shim {}", display_path(symlink_path)))
 }
 
 #[cfg(unix)]
 fn add_shim(mise_bin: &Path, symlink_path: &Path, _shim: &str) -> Result<()> {
     file::make_symlink(mise_bin, symlink_path).wrap_err_with(|| {
-        eyre!(
+        err!(
             "Failed to create symlink from {} to {}",
             display_path(mise_bin),
             display_path(symlink_path)
@@ -3370,12 +3370,10 @@ pub async fn err_no_version_set(
         // A shim left over from an older version: the configured tool may now ship the
         // executable under another name, which is more useful to say than "invalid shim".
         if let Some(msg) = unavailable_configured_tool_message(config, &ts, bin_name).await {
-            return Err(eyre!(msg));
+            return Err(err!(msg));
         }
         if is_active_command_wrapper(bin_name) {
-            return Err(eyre!(
-                reentered_wrapper_message(config, &ts, bin_name).await
-            ));
+            return Err(err!(reentered_wrapper_message(config, &ts, bin_name).await));
         }
         bail!(
             "{bin_name} is not a valid shim. This likely means you uninstalled a tool and the shim does not point to anything. Run `mise use <TOOL>` to reinstall the tool."
@@ -3392,15 +3390,15 @@ pub async fn err_no_version_set(
         let lacks = active_version_lacks_bin_message(&ts, bin_name, &missing_plugins, &tvs);
         // Naming the installed version that does provide the executable beats a generic hint.
         if let Some(msg) = lacks.as_ref().filter(|m| m.contains("is provided by:")) {
-            return Err(eyre!(msg.clone()));
+            return Err(err!(msg.clone()));
         }
         if let Some(msg) = unavailable_configured_tool_message(config, &ts, bin_name).await {
-            return Err(eyre!(msg));
+            return Err(err!(msg));
         }
         if let Some(msg) = lacks {
-            return Err(eyre!(msg));
+            return Err(err!(msg));
         }
-        Err(eyre!(no_version_message(bin_name, &tvs)))
+        Err(err!(no_version_message(bin_name, &tvs)))
     } else {
         let mut msg = format!(
             "Tool{} not installed for shim: {}\n",
@@ -3411,7 +3409,7 @@ pub async fn err_no_version_set(
             msg.push_str(&format!("Missing tool version: {t}\n"));
         }
         msg.push_str("Install all missing tools with: mise install\n");
-        Err(eyre!(msg.trim().to_string()))
+        Err(err!(msg.trim().to_string()))
     }
 }
 

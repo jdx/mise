@@ -15,10 +15,10 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::{bail, eyre};
+use jdx_err::{bail, err};
 use serde::Deserialize;
 
-use eyre::Result;
+use jdx_err::Result;
 use mise_ui::sudo;
 use mise_util::http::HTTP_FETCH;
 
@@ -48,7 +48,7 @@ impl DnfRepo {
         let Some(copr) = config.copr else {
             bail!("{name}: set copr to the COPR project, as in 'scottames/ghostty'");
         };
-        let (owner, project) = parse_copr(&copr).map_err(|err| eyre!("{name}: {err}"))?;
+        let (owner, project) = parse_copr(&copr).map_err(|err| err!("{name}: {err}"))?;
         Ok(Self {
             name: name.to_string(),
             owner,
@@ -309,7 +309,7 @@ impl Release {
                 .as_deref()
                 .and_then(|v| v.split('.').next())
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| eyre!("/etc/os-release has no VERSION_ID"))
+                .ok_or_else(|| err!("/etc/os-release has no VERSION_ID"))
         };
         if self.id == "amzn" {
             return Ok(format!("amazonlinux-{}", major()?));
@@ -336,7 +336,7 @@ pub(crate) async fn apply(
     repos: &[DnfRepo],
     dry_run: bool,
     ask: bool,
-) -> Result<Vec<eyre::Report>> {
+) -> Result<Vec<jdx_err::Report>> {
     let pending = repos
         .iter()
         .filter(|repo| {

@@ -246,6 +246,10 @@ const keyGuides: Record<string, Guide> = {
     text: "The cargo backend",
     link: "/dev-tools/backends/cargo.html",
   },
+  "tools.<nix:…>": {
+    text: "The Nix backend",
+    link: "/dev-tools/backends/nix.html",
+  },
   "tools.<npm:…>": {
     text: "The npm backend",
     link: "/dev-tools/backends/npm.html",

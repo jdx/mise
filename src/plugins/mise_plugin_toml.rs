@@ -1,8 +1,8 @@
 use std::path::Path;
 
-use color_eyre::Result;
-use color_eyre::eyre::eyre;
-use eyre::WrapErr;
+use jdx_err::Result;
+use jdx_err::WrapErr;
+use jdx_err::err;
 use toml_edit::{DocumentMut, Item, Value};
 
 use crate::{file, parse_error};
@@ -71,7 +71,7 @@ impl MisePluginToml {
                 }
                 // These obsolete keys make the file invalid, so stop parsing if we see them.
                 "idiomatic-filenames" | "legacy-filenames" => return Ok(()),
-                _ => Err(eyre!("unknown key: {}", k))?,
+                _ => Err(err!("unknown key: {}", k))?,
             }
         }
         Ok(())

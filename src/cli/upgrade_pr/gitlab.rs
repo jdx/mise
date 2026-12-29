@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use regex::Regex;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
@@ -238,7 +238,7 @@ impl GitlabRepo {
     fn api_client(&self) -> Result<Api<'static>> {
         let token = self.token();
         let token =
-            token.ok_or_else(|| eyre!("there is no GitLab token for {}", self.address.server))?;
+            token.ok_or_else(|| err!("there is no GitLab token for {}", self.address.server))?;
         Ok(Api {
             service: "GitLab",
             token,

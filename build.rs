@@ -9,7 +9,7 @@ use std::{env, fs};
 
 use aqua_registry::encode_package_rkyv;
 use aqua_registry::types::{AquaPackage, AquaPackageType, RegistryPackageRow, RegistryYaml};
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 
 #[path = "build/agent_docs/mod.rs"]
 mod agent_docs;
@@ -53,7 +53,7 @@ fn codegen_archive_list_hosts() -> Result<()> {
     let registry = fs::read_to_string("vendor/aqua-registry/registry.yml")?;
     let hosts = mise_archive_list::registry_hosts(&registry);
     if hosts.len() < 20 {
-        return Err(eyre!(
+        return Err(err!(
             "vendor/aqua-registry/registry.yml names only {} download hosts",
             hosts.len()
         ));
@@ -99,8 +99,8 @@ fn pack_builtin_skill() -> Result<()> {
     }
     files.sort();
 
-    let pages = agent_docs::render(&root, false)
-        .map_err(|err| eyre!("docs for mise's own skill: {err}"))?;
+    let pages =
+        agent_docs::render(&root, false).map_err(|err| err!("docs for mise's own skill: {err}"))?;
     // Not an error: the task that writes the index again builds mise first.
     if let Some(stale) = agent_docs::stale_index(&pages) {
         println!("cargo:warning={stale}");
@@ -254,7 +254,7 @@ fn build_enclave_helper() -> Result<()> {
     }
     let signed_out = codesign.arg(&app).output()?;
     if !signed_out.status.success() {
-        return Err(eyre!(
+        return Err(err!(
             "failed to sign the macOS Secure Enclave helper: {}",
             String::from_utf8_lossy(&signed_out.stderr).trim()
         ));
@@ -878,7 +878,7 @@ fn codegen_aqua_standard_registry(registry_yaml: &RegistryYaml) -> Result<()> {
 
     let registries = aqua_package_registries(&registry_yaml.packages)?;
     if registries.is_empty() {
-        return Err(eyre!(
+        return Err(err!(
             "Aqua registry file {} contains no packages",
             "vendor/aqua-registry/registry.yml"
         ));
@@ -900,13 +900,13 @@ fn codegen_aqua_standard_registry(registry_yaml: &RegistryYaml) -> Result<()> {
     let metadata: AquaRegistryMetadata =
         serde_saphyr::from_str(&fs::read_to_string(metadata_file)?)?;
     let repository = metadata.repository.ok_or_else(|| {
-        eyre!(
+        err!(
             "Aqua registry metadata file {} does not contain a repository",
             metadata_file.display()
         )
     })?;
     let tag = metadata.tag.ok_or_else(|| {
-        eyre!(
+        err!(
             "Aqua registry metadata file {} does not contain a tag",
             metadata_file.display()
         )
@@ -932,7 +932,7 @@ fn aqua_package_registries(rows: &[RegistryPackageRow]) -> Result<Vec<AquaPackag
             continue;
         };
         if let Some(existing) = canonical_ids.insert(id.clone(), index) {
-            return Err(eyre!(
+            return Err(err!(
                 "baked aqua registry package id collision for {id:?}: rows {existing} and {index}"
             ));
         }
@@ -1018,7 +1018,7 @@ fn aqua_registry_files_code(
         .map(|registry| {
             let stem = aqua_package_file_stem(&registry.id);
             if let Some(other_id) = used_stems.insert(stem.clone(), registry.id.as_str()) {
-                return Err(eyre!(
+                return Err(err!(
                     "baked aqua registry package filename collision for {other_id:?} and {:?}: {stem}",
                     registry.id
                 ));
@@ -1077,7 +1077,7 @@ fn aqua_registry_aliases_code(registries: &[AquaPackageRegistry]) -> Result<Stri
                 && let Some(existing) = aliases.insert(alias.clone(), registry.id.clone())
                 && existing != registry.id
             {
-                return Err(eyre!(
+                return Err(err!(
                     "baked aqua registry alias collision for {alias:?}: {existing:?} and {:?}",
                     registry.id
                 ));

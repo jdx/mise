@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use std::sync::LazyLock as Lazy;
 
 use crate::backend::retain_path_entries;

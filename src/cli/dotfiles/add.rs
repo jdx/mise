@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::path::PathBuf;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, Value};
 
 use crate::config::config_file::ConfigFile;
@@ -154,7 +154,7 @@ impl DotfilesAdd {
                 "`--mode fnox` takes no source; store the file with `fnox set --file <path>` and declare `mode = \"fnox\"` in [dotfiles]"
             ),
             Some(mode) => {
-                FileMode::parse(mode).ok_or_else(|| eyre::eyre!("unknown dotfile mode: {mode}"))
+                FileMode::parse(mode).ok_or_else(|| jdx_err::err!("unknown dotfile mode: {mode}"))
             }
             None => Ok(system::files::default_mode()),
         }
@@ -1005,7 +1005,7 @@ pub(super) fn stage_target(
     source: &std::path::Path,
 ) -> Result<MovedTarget> {
     let parent = target.parent().ok_or_else(|| {
-        eyre::eyre!(
+        jdx_err::err!(
             "cannot stage target without a parent: {}",
             target.display_user()
         )

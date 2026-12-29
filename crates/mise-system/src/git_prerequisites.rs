@@ -8,7 +8,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::packages::{
     InstallOpts, PackageDesiredState, PackageRequest, SystemPackageManager, builtin_managers,

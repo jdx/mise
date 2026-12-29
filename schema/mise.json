@@ -6522,11 +6522,23 @@
           "allOf": [
             {
               "$ref": "#/$defs/tool"
+            },
+            {
+              "$ref": "#/$defs/tool_nix_options"
             }
           ],
           "type": "object"
         }
       ]
+    },
+    "tool_nix_options": {
+      "type": "object",
+      "properties": {
+        "build": {
+          "description": "build the tool on this machine if the Nix binary cache doesn't have it (default false)",
+          "$ref": "#/$defs/tool_bool_text"
+        }
+      }
     },
     "tool_npm": {
       "description": "a tool installed with the npm backend",

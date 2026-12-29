@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::short;
 use crate::system::history::purge::{self, Options, Outcome, Target};

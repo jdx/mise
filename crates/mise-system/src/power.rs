@@ -5,8 +5,8 @@
 
 use std::fmt;
 
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::host::Config;

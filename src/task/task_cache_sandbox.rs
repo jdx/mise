@@ -15,7 +15,7 @@ use crate::task::task_source_checker::{
     is_glob_pattern, output_glob_patterns, task_cwd, task_source_match_root, task_source_paths,
 };
 use crate::task::{Task, TaskRunPhase};
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};

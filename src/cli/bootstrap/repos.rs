@@ -1,6 +1,6 @@
 //! `mise bootstrap repos`: Git repositories from `[bootstrap.repos]`.
 
-use eyre::Result;
+use jdx_err::Result;
 use serde_json::json;
 
 use crate::cli::system::install;
@@ -215,7 +215,7 @@ fn filter_repos(
             .iter()
             .any(|repo| repo.path_raw == *filter || repo.path == expanded)
         {
-            eyre::bail!("no configured repo matched path: {filter}");
+            jdx_err::bail!("no configured repo matched path: {filter}");
         }
     }
     Ok(repos

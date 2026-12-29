@@ -4,8 +4,8 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::IndexMap;
+use jdx_err::{Result, WrapErr, bail, err};
 use serde::{Deserialize, Serialize};
 
 use crate::host::Config;
@@ -2254,8 +2254,7 @@ impl AccountAction {
         let mut steps = vec![];
         match self {
             Self::CreateGroup { name, gid, .. } => {
-                let gid =
-                    gid.ok_or_else(|| eyre!("bootstrap group '{name}' needs gid on macOS"))?;
+                let gid = gid.ok_or_else(|| err!("bootstrap group '{name}' needs gid on macOS"))?;
                 let record = format!("/Groups/{name}");
                 check_new_record(directory, &record)?;
                 check_free_id(directory, "/Groups", "PrimaryGroupID", gid, &name)?;
@@ -2298,9 +2297,9 @@ impl AccountAction {
                 defer_default_subordinate_ids: _,
                 linger: _,
             } => {
-                let uid = uid.ok_or_else(|| eyre!("bootstrap user '{name}' needs uid on macOS"))?;
+                let uid = uid.ok_or_else(|| err!("bootstrap user '{name}' needs uid on macOS"))?;
                 let gid = primary_gid
-                    .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
+                    .ok_or_else(|| err!("cannot find the GID of group '{group}' for '{name}'"))?;
                 let record = format!("/Users/{name}");
                 check_new_record(directory, &record)?;
                 check_free_id(directory, "/Users", "UniqueID", uid, &name)?;
@@ -2375,7 +2374,7 @@ impl AccountAction {
                 linger: _,
             } => {
                 let gid = primary_gid
-                    .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
+                    .ok_or_else(|| err!("cannot find the GID of group '{group}' for '{name}'"))?;
                 let mut groups = groups.unwrap_or_default();
                 let record = format!("/Users/{name}");
                 // `dscl -create` writes an attribute by creating the record
@@ -2705,7 +2704,7 @@ fn create_home(path: &Path, uid: u32, gid: u32) -> Result<Option<CreatedHome>> {
             {
                 warn!("could not remove {}: {cleanup}", path.display());
             }
-            return Err(eyre!("could not open new home {}: {error}", path.display()));
+            return Err(err!("could not open new home {}: {error}", path.display()));
         }
     };
     let created = CreatedHome {
@@ -2760,7 +2759,7 @@ impl MacosDirectory for DsclDirectory {
         parse_dscl_attribute(&output, "PrimaryGroupID")
             .map(|gid| {
                 gid.parse()
-                    .map_err(|_| eyre!("group '{group}' has an invalid PrimaryGroupID '{gid}'"))
+                    .map_err(|_| err!("group '{group}' has an invalid PrimaryGroupID '{gid}'"))
             })
             .transpose()
     }
@@ -2844,7 +2843,7 @@ fn account_program(program: &str) -> Option<PathBuf> {
 
 fn run_account_command(program: &str, args: &[String]) -> Result<()> {
     let path = account_program(program)
-        .ok_or_else(|| eyre!("required account command '{program}' was not found"))?;
+        .ok_or_else(|| err!("required account command '{program}' was not found"))?;
     info!("$ {} {}", path.display(), args.join(" "));
     let status = Command::new(&path).args(args).status()?;
     if !status.success() {
@@ -2905,7 +2904,7 @@ impl std::error::Error for AccountCommandFailed {}
 /// account from another tool's. Every failure is reported either way.
 fn useradd_wrote_account(
     result: &Result<()>,
-    exit_code: impl Fn(&eyre::Report) -> Option<i32>,
+    exit_code: impl Fn(&jdx_err::Report) -> Option<i32>,
 ) -> bool {
     match result {
         Ok(()) => true,
@@ -2913,7 +2912,7 @@ fn useradd_wrote_account(
     }
 }
 
-fn account_command_exit_code(error: &eyre::Report) -> Option<i32> {
+fn account_command_exit_code(error: &jdx_err::Report) -> Option<i32> {
     error
         .downcast_ref::<AccountCommandFailed>()
         .and_then(|failed| failed.status.code())
@@ -4080,7 +4079,7 @@ mod tests {
 
     #[test]
     fn useradd_wrote_the_account_unless_it_failed_early() {
-        let failed: Result<()> = Err(eyre!("useradd failed"));
+        let failed: Result<()> = Err(err!("useradd failed"));
         assert!(useradd_wrote_account(&Ok(()), |_| None));
         assert!(useradd_wrote_account(&failed, |_| Some(12)));
         assert!(useradd_wrote_account(&failed, |_| Some(13)));
@@ -4090,9 +4089,9 @@ mod tests {
         assert!(!useradd_wrote_account(&failed, |_| Some(9)));
         // Killed by a signal, or not an account command at all.
         assert!(!useradd_wrote_account(&failed, |_| None));
-        assert_eq!(account_command_exit_code(&eyre!("other")), None);
+        assert_eq!(account_command_exit_code(&err!("other")), None);
         use std::os::unix::process::ExitStatusExt;
-        let home = eyre::Report::new(AccountCommandFailed {
+        let home = jdx_err::Report::new(AccountCommandFailed {
             program: "useradd".to_string(),
             status: std::process::ExitStatus::from_raw(12 << 8),
         });

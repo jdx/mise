@@ -57,7 +57,7 @@ struct VersionEntry {
 }
 /// List versions from the versions host (mise-versions.jdx.dev).
 /// Returns Vec<VersionInfo> with created_at timestamps from the TOML endpoint.
-pub(crate) async fn list_versions(tool: &str) -> eyre::Result<Option<Vec<VersionInfo>>> {
+pub(crate) async fn list_versions(tool: &str) -> jdx_err::Result<Option<Vec<VersionInfo>>> {
     if !lists_versions_for(tool) {
         log_versions_host_trace(
             VersionsHostLogContext::version_list(tool),
@@ -72,10 +72,10 @@ pub(crate) async fn list_versions(tool: &str) -> eyre::Result<Option<Vec<Version
 /// added, so listing python does not need a pyenv clone. Not the list python
 /// shows when it only installs precompiled builds, which is why `python` stays
 /// out of [`lists_versions_for`].
-pub(crate) async fn list_python_build_definitions() -> eyre::Result<Option<Vec<VersionInfo>>> {
+pub(crate) async fn list_python_build_definitions() -> jdx_err::Result<Option<Vec<VersionInfo>>> {
     fetch_version_list("python").await
 }
-async fn fetch_version_list(tool: &str) -> eyre::Result<Option<Vec<VersionInfo>>> {
+async fn fetch_version_list(tool: &str) -> jdx_err::Result<Option<Vec<VersionInfo>>> {
     let ctx = VersionsHostLogContext::version_list(tool);
     let settings = Settings::get();
     if settings.prefer_offline() || !settings.use_versions_host {
@@ -148,7 +148,7 @@ async fn fetch_version_list(tool: &str) -> eyre::Result<Option<Vec<VersionInfo>>
     Ok(Some(versions))
 }
 /// A `data/<tool>.toml` body as the version list it describes, in file order.
-pub(crate) fn parse_version_list(body: &str) -> eyre::Result<Vec<VersionInfo>> {
+pub(crate) fn parse_version_list(body: &str) -> jdx_err::Result<Vec<VersionInfo>> {
     let response: VersionsResponse = toml::from_str(body)?;
     Ok(response
         .versions
@@ -165,7 +165,7 @@ pub(crate) fn parse_version_list(body: &str) -> eyre::Result<Vec<VersionInfo>> {
 }
 /// Fetch and unpack a gzipped python-build-standalone index
 /// (`python-precompiled-<arch>-<os>.gz`).
-pub(crate) async fn python_precompiled(file: &str) -> eyre::Result<String> {
+pub(crate) async fn python_precompiled(file: &str) -> jdx_err::Result<String> {
     let gz = HTTP_FETCH
         .get_bytes_with_headers(python_precompiled_url(file), VERSIONS_HOST_HEADERS.clone())
         .await?;
@@ -174,14 +174,14 @@ pub(crate) async fn python_precompiled(file: &str) -> eyre::Result<String> {
 
 /// Unpacks gzipped text held in memory, failing once it passes `limit` bytes:
 /// a few kilobytes of gzip can unpack to gigabytes.
-fn gunzip_text(gz: &[u8], limit: usize) -> eyre::Result<String> {
+fn gunzip_text(gz: &[u8], limit: usize) -> jdx_err::Result<String> {
     use std::io::Read;
 
     let mut raw = String::new();
     flate2::read::GzDecoder::new(gz)
         .take(limit as u64 + 1)
         .read_to_string(&mut raw)?;
-    eyre::ensure!(
+    jdx_err::ensure!(
         raw.len() <= limit,
         "unpacked index is larger than {limit} bytes"
     );
@@ -307,19 +307,19 @@ fn parse_archive_list(
     body: &str,
     sha256: &str,
     format: mise_archive_list::Format,
-) -> eyre::Result<mise_archive_list::ArchiveList> {
+) -> jdx_err::Result<mise_archive_list::ArchiveList> {
     let list: mise_archive_list::ArchiveList = serde_json::from_str(body)?;
     list.check_limits()?;
-    eyre::ensure!(
+    jdx_err::ensure!(
         list.v == mise_archive_list::VERSION,
         "list format v{}",
         list.v
     );
-    eyre::ensure!(
+    jdx_err::ensure!(
         list.sha256.eq_ignore_ascii_case(sha256),
         "list of another artifact"
     );
-    eyre::ensure!(list.format == format.name(), "list read as {}", list.format);
+    jdx_err::ensure!(list.format == format.name(), "list read as {}", list.format);
     Ok(list)
 }
 
