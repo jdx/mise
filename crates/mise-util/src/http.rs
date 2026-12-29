@@ -434,10 +434,12 @@ impl std::fmt::Display for GithubRefused {
 
 impl std::error::Error for GithubRefused {}
 
-/// Whether the server refused a request for want of a token, or of a permission
-/// the token does not have. Not for a rate limit.
-pub fn is_refused(err: &Report) -> bool {
-    err.downcast_ref::<GithubRefused>().is_some() || matches!(error_code(err), Some(401 | 403))
+/// Whether GitHub refused a request for want of a token, or of a permission the
+/// token does not have. Not for a rate limit, nor for what a mirror answered.
+pub fn is_github_refusal(err: &Report) -> bool {
+    // GitHub does not always send the headers that tell a secondary limit.
+    err.downcast_ref::<GithubRefused>()
+        .is_some_and(|refused| !refused.0.contains("secondary rate limit"))
 }
 
 /// A response whose status is outside HTTP's 100–599 range.

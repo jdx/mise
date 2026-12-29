@@ -21,7 +21,7 @@ use super::super::planner::{Change, Plan, Planner, Takes, cutoff};
 use super::kubernetes;
 use super::{included, workflow};
 use crate::config::Settings;
-use crate::http::{HTTP, error_code, is_refused};
+use crate::http::{HTTP, error_code, is_github_refusal};
 
 /// The images in Dockerfiles, workflows and Compose files.
 pub(in super::super) struct Docker;
@@ -177,6 +177,7 @@ async fn hub(
     };
     let base = format!("https://hub.docker.com/v2/repositories/{repo}/tags/");
     let exact: Tag = HTTP.json(format!("{base}{tag}")).await?;
+    let undated = deadline.is_some() && exact.digest.is_some() && exact.tag_last_pushed.is_none();
     // A young tag already pinned to this digest requires no change.
     let unchanged = pinned.is_some() && exact.digest.as_deref() == pinned;
     let mut best = (unchanged || eligible(&exact, deadline)).then_some(exact);
@@ -210,6 +211,7 @@ async fn hub(
     }
     Ok(match best.and_then(|t| Some((t.name, t.digest?))) {
         Some((tag, digest)) => Resolution::Found(tag, digest),
+        None if undated => Resolution::Undated,
         None => Resolution::Nothing,
     })
 }
@@ -258,7 +260,7 @@ async fn ghcr_published(repo: &str, digest: &str) -> Result<Option<Timestamp>> {
         }
     }
     match failed {
-        Some(err) if is_refused(&err) => Err(err.wrap_err(
+        Some(err) if is_github_refusal(&err) => Err(err.wrap_err(
             "GitHub only shows it to a classic token with the read:packages scope, or in a workflow with `packages: read`",
         )),
         Some(err) => Err(err),
