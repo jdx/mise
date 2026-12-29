@@ -312,8 +312,9 @@ if "audit" in args:
     print(json.dumps({"advisories": {"acme/bad": [{}], "acme/stuck": [{}], **pair}}))
     sys.exit(1)
 names = args[args.index("--") + 1 :] if "--" in args else [p["name"] for p in lock["packages"]]
-# These two can need each other's new version.
-is_apart = "COMPOSER_PAIR" in os.environ and len({"acme/bad", "acme/fine"} & set(names)) == 1
+# These two can need each other's new version, which is old enough for the second.
+is_pair = "COMPOSER_PAIR" in os.environ
+is_apart = is_pair and len({"acme/bad", "acme/fine"} & set(names)) == 1
 if "acme/stuck" in names or is_apart:
     # Composer refuses to install any version with an advisory.
     print("Your requirements could not be resolved to an installable set of packages.")
@@ -322,9 +323,10 @@ for package in lock["packages"]:
     if package["name"] not in names:
         continue
     allowed = rules.get(package["name"], {}).get("constraint", "").split(" || ")
-    ripe = [v for v, age in AGES.items() if age * 86400 >= period or v in allowed]
+    ages = {"1.0.0": 900, "1.0.1": 800} if is_pair and package["name"] == "acme/fine" else AGES
+    ripe = [v for v, age in ages.items() if age * 86400 >= period or v in allowed]
     package["version"] = ripe[-1]
-    time = now - datetime.timedelta(days=AGES[ripe[-1]])
+    time = now - datetime.timedelta(days=ages[ripe[-1]])
     package["time"] = time.strftime("%Y-%m-%dT%H:%M:%S+00:00")
 json.dump(lock, open(path, "w"))
 PY
@@ -370,7 +372,7 @@ cp before.lock composer.lock
 COMPOSER_PAIR=1 $upgrade composer >../out 2>&1 || fail "the update failed: $(cat ../out)"
 assert_contains "cat ../out" "keeping acme/stuck 1.0.0, which has an advisory"
 assert_not_contains "cat ../out" "keeping acme/bad"
-assert "$php" '["1.0.1","1.0.0","1.0.0"]'
+assert "$php" '["1.0.1","1.0.1","1.0.0"]'
 
 # So do NuGet packages, but for a fix that has an advisory of its own.
 mkdir ../net

@@ -439,6 +439,8 @@ only = dict(arg.removeprefix("--with=").split(":", 1) for arg in args if arg.sta
 for package in lock["packages"]:
     if package["name"] in names:
         package["version"] = only.get(package["name"], os.environ.get("COMPOSER_TAKES", "1.0.2"))
+        if "COMPOSER_PRIVATE" in os.environ:
+            package["notification-url"] = "https://satis.corp.example/downloads/"
 json.dump(lock, open(path, "w"))
 PY
 chmod +x ../bin/composer
@@ -491,6 +493,8 @@ rm "$API_LOG.later-php"
 # A version without the fix is no update for the advisory.
 assert "COMPOSER_TAKES=1.0.0.1 $security --dry-run --json --group php 2>../out" "[]"
 assert_contains "cat ../out" "acme/bad (composer) has an advisory that 1.0.1 fixes, but it is held back"
+# Nor is a later one from another repository, which can lack the fix.
+assert "COMPOSER_PRIVATE=1 $security --dry-run --json --group php 2>../out" "[]"
 $security >../out 2>&1 || fail "the security run failed: $(cat ../out)"
 assert "git -C $REMOTE show mise/upgrade-php--security:composer.lock | jq -c '[.packages[].version]'" '["1.0.2","1.0.0"]'
 assert_contains "git -C $REMOTE show mise/upgrade-net--security:app.csproj" "<Shared>1.0.1</Shared>"

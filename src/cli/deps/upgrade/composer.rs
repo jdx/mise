@@ -579,10 +579,12 @@ impl Update<'_> {
             && old.is_some_and(|old| self.known.is_fix(name, &old.version, &new.version))
     }
 
-    /// Whether the locked version of `name` moves to one with its fix.
+    /// Whether the locked version of `name` moves to one with its fix. Another
+    /// repository can have a later version without it.
     fn is_fixed(&self, name: &str, new: &Locked) -> bool {
         let old = self.project.locked.get(name);
-        old.is_some_and(|old| self.known.is_fixed(name, &old.version, &new.version))
+        new.is_public()
+            && old.is_some_and(|old| self.known.is_fixed(name, &old.version, &new.version))
     }
 
     /// For each package to update that has a fix, the versions of it that Composer
@@ -1004,7 +1006,7 @@ impl Update<'_> {
             return Ok(vulnerable);
         }
         for (name, old, new) in self.moved(resolved) {
-            if new.is_public() && self.is_fixed(name, new) {
+            if self.is_fixed(name, new) {
                 let (from, to) = (&old.version, &new.version);
                 if !self.known.is_safe(name, from, to).await? {
                     vulnerable.insert(name.clone());
@@ -1179,6 +1181,7 @@ impl Update<'_> {
                     debug!("not every requirement can be raised at once: {err:#}");
                     raises = self.fitting(raises, &held)?;
                     checked = true;
+                    audited = false;
                     continue;
                 }
                 resolved => resolved?,
