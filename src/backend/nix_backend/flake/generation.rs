@@ -506,6 +506,11 @@ impl Entry {
         Ok(read_pin(&pin)?.is_some())
     }
 
+    /// [from_scratch] for the build that this entry pins.
+    pub(super) fn rebuild_hint(&self, err: &jdx_err::Report) -> String {
+        from_scratch(&self.pin, err)
+    }
+
     pub(super) fn existing(&self) -> Result<Option<(LocalBuildReceipt, PathBuf, PathBuf)>> {
         let Some((id, pin)) = read_pin(&self.pin)? else {
             return Ok(None);

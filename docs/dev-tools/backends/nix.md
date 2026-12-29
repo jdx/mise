@@ -582,7 +582,9 @@ commands don't check the package files:
 | `mise install`                         | If something it read changed                                                           | Always                          |
 
 If a program of the shell stopped working, for example after a disk error, run
-`mise install`: it finds files that changed and replaces them.
+`mise install`. It finds files that changed and replaces them. If the damage is in
+a package that mise built itself, it stops and says which file to delete so that
+the package is built again.
 
 An edit that doesn't change the shell, such as one in a README, doesn't prepare
 it again. The shell is the same if the evaluation gives the same derivation, so

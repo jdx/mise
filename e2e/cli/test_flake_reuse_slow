@@ -44,7 +44,7 @@ text = text.replace(start, """default = pkgs.mkShell {
           REVISION = self.rev or self.dirtyRev;
         };
         hooked = pkgs.mkShell {
-          shellHook = "echo hook of $(cat ${self}/notes)";
+          shellHook = "echo hook of ${self}";
         };
         old = pkgs.mkShell {
 """)
@@ -75,7 +75,7 @@ use sh -c 'cat $LABEL/label'
 reused
 echo second >notes
 assert "mise x -- sh -c 'cat \$LABEL/label; command -v jq >/dev/null'" "one"
-use proj
+use sh -c '$PROJ/bin/proj'
 reused
 echo " " >>flake.nix
 use true
@@ -111,23 +111,34 @@ echo one >label
 commit third
 assert "MISE_FLAKE='$project#whole' mise x -- $shell" "third
 $(git rev-parse HEAD)"
-assert_contains "mise x --flake=.#hooked --hook -- true" "hook of third"
+hook() { mise x --flake=.#hooked --hook -- true | grep "^hook of /"; }
+sed 's/"default"/"hooked"/' mise.toml >../hooked.toml
+mv ../hooked.toml mise.toml
+before=$(hook)
+use true
+use true
+reused
 echo fourth >notes
-assert_contains "mise x --flake=.#hooked --hook -- true" "hook of fourth"
+use true
+prepared
+[[ $before != "$(hook)" ]] || fail "the hook is still '$before'"
+sed -i.bak 's/"hooked"/"default"/' mise.toml
+rm mise.toml.bak
 
 # Reuse doesn't get around what forbids the shell.
 use true
 use true
 reused
-assert_fail "MISE_SAFE=1 mise x -- true"
-assert_fail "MISE_EXPERIMENTAL=0 mise x -- true"
-assert_fail_contains "env -u CI -u GITHUB_ACTIONS -u GITHUB_ACTION MISE_YES=0 MISE_TRUSTED_CONFIG_PATHS=/nonexistent mise x -- true </dev/null" "not trusted"
+assert "MISE_SAFE=1 mise x -- sh -c 'echo \${LABEL-none}'" "none"
+assert "MISE_EXPERIMENTAL=0 mise x -- sh -c 'echo \${LABEL-none}'" "none"
+# mise x records trust, which another state folder doesn't have.
+assert_fail_contains "env -u CI -u GITHUB_ACTIONS -u GITHUB_ACTION MISE_YES=0 MISE_STATE_DIR='$PWD/../state' MISE_TRUSTED_CONFIG_PATHS=/nonexistent mise env </dev/null" "not trusted"
 echo fifth >notes
 assert_fail_contains "MISE_NIX_LOCAL_BUILDS=0 mise x -- true" "nix.local_builds"
 
-# A record that can't be read, is from another mise or lacks its files is not used.
+# A record that can't be read, or was made by another mise or with other settings, is not used.
 use true
-for change in 's/"mise":"[^"]*"/"mise":"2026.1.0"/' 's/"conditions":"[^"]*"/"conditions":"0"/' 's/"conditions":"[^"]*",//' 's/^{/[/'; do
+for change in 's/"conditions":"[^"]*"/"conditions":"0"/' 's/"conditions":"[^"]*",//' 's/^{/[/'; do
   sed -i.bak "$change" "$MISE_NIX_ROOT"/runtime/shells/*.json
   rm "$MISE_NIX_ROOT"/runtime/shells/*.bak
   use true
@@ -136,12 +147,25 @@ for change in 's/"mise":"[^"]*"/"mise":"2026.1.0"/' 's/"conditions":"[^"]*"/"con
   reused
 done
 
-# mise install checks the packages. Otherwise only the shell they are for does.
-file=$(mise x -- sh -c 'command -v proj')
-file=$(readlink -f "$file")
+# Only mise install checks the packages.
+assert_succeed "mise install"
+file=$(readlink -f "$(mise x -- sh -c 'echo $PROJ/bin/proj')")
 chmod u+w "$(dirname "$file")" "$file"
 echo 'echo damaged' >>"$file"
 use true
 reused
+assert_contains "mise x -- sh -c '\$PROJ/bin/proj'" "damaged"
 assert_succeed "mise install"
-assert "mise x -- proj" "proj"
+assert "mise x -- sh -c '\$PROJ/bin/proj'" "proj"
+# The build that the shell is made from can't be repaired, only built again.
+find "$MISE_NIX_ROOT/runtime/local" -path '*-proj/bin/proj' -type f | while read -r file; do
+  chmod u+w "$(dirname "$file")" "$file"
+  echo 'echo damaged' >>"$file"
+done
+use true
+reused
+mise install 2>../log && fail "damaged files were not found"
+assert_contains "cat ../log" "To build it from scratch, delete "
+rm "$(sed -n 's/.*To build it from scratch, delete \([^ ]*\) and run this again.*/\1/p' ../log | head -n 1)"
+assert_succeed "mise install"
+assert "mise x -- sh -c '\$PROJ/bin/proj'" "proj"

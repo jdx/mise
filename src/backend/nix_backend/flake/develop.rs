@@ -569,7 +569,18 @@ impl Session<'_> {
         )?
         .with_origin(self.origin()?);
         if let Some((receipt, store, builds)) = entry.existing()? {
-            return self.restore_receipt(&receipt, client, (&store, &builds), offline);
+            return self
+                .restore_receipt(&receipt, client, (&store, &builds), offline)
+                .map_err(|err| {
+                    // An input that is missing or wrong is not a fault of the build.
+                    let hint = match err.is::<super::inputs::Unverified>() {
+                        true => String::new(),
+                        false => entry.rebuild_hint(&err),
+                    };
+                    err.wrap_err(format!(
+                        "cannot use the finished local build of this shell{hint}"
+                    ))
+                });
         }
         ensure!(!offline, OFFLINE_LOCAL_MISS);
         ensure!(
