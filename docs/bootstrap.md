@@ -509,8 +509,9 @@ in the repository, <code v-pre>{{ config_root }}</code> is that copy, and
 run a task as the account, start it from the hook, as in
 `run = "mise run setup-account"`.
 
-Declare the hook in the repository, or in `/etc/mise`. The account does not read
-root's own global configuration, so mise refuses a `run_as` hook from there.
+Declare the hook in the repository. That is the configuration the account gets a
+copy of, so mise refuses a `run_as` hook from root's global configuration or
+from `/etc/mise`.
 
 When the account runs `mise bootstrap` itself, or
 [`mise bootstrap remote`](/bootstrap/remote.html) logs in as it, hooks already

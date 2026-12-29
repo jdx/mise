@@ -591,7 +591,7 @@ pub(super) fn run_part_deferring(
 /// it. A dry run prints the command as the account would run it.
 pub(super) fn run_hook(user: &BootstrapUser, hook: &BootstrapHook, dry_run: bool) -> Result<()> {
     let mut hook = hook.clone();
-    // the account finds the file in its copy; the system's keeps its path
+    // the account finds the file in its copy
     if let Ok(path) = hook.config_path.strip_prefix(std::env::current_dir()?) {
         hook.config_path = path.to_path_buf();
     }

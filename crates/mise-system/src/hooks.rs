@@ -106,17 +106,12 @@ impl BootstrapHook {
                 "{declared}, but root runs this bootstrap and acts for no account; name one with `mise bootstrap pull install --user`, or run `mise bootstrap` as the account"
             );
         }
-        // the account's mise renders the hook, with the variables of the
-        // configuration it reads: its copy of the checkout and the system's
-        let system: &Path = &mise_util::dirs::SYSTEM_CONFIG;
-        if ![checkout, system]
-            .iter()
-            .any(|dir| self.config_path.starts_with(dir))
-        {
+        // the account's mise renders the hook, and of root's configuration only
+        // the checkout is sure to be there
+        if !self.config_path.starts_with(checkout) {
             bail!(
-                "{declared}, but the account does not read that file; declare the hook in {} or {}",
-                checkout.display(),
-                system.display()
+                "{declared}, but the account gets only the configuration in {}; declare the hook there",
+                checkout.display()
             );
         }
         Ok(user)
@@ -494,19 +489,15 @@ mod tests {
             account(hook(true, &config), Some("me")).unwrap(),
             Some("me")
         );
-        let system = mise_util::dirs::SYSTEM_CONFIG.join("config.toml");
-        assert_eq!(
-            account(hook(true, &system), Some("me")).unwrap(),
-            Some("me")
-        );
         let err = account(hook(true, &config), None).unwrap_err().to_string();
         assert!(err.contains("acts for no account"), "{err}");
-        // root's own global config is not part of what the account gets
-        let global = Path::new("/root/.config/mise/config.toml");
-        let err = account(hook(true, global), Some("me"))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("does not read that file"), "{err}");
+        // the account may not be able to read these
+        for config in ["/root/.config/mise/config.toml", "/etc/mise/config.toml"] {
+            let err = account(hook(true, Path::new(config)), Some("me"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("declare the hook there"), "{err}");
+        }
     }
 
     #[test]
