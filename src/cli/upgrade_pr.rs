@@ -1246,14 +1246,19 @@ where
         None => None,
     };
     // A merge that "Update branch" makes adds nothing of its own, but one of
-    // another branch brings that branch's commits.
+    // another branch brings that branch's commits. The service says which it
+    // is, as a shallow checkout cannot, and also once the pull request closed.
     let own = match own {
-        Some(own) if !own.merges.is_empty() => {
-            match repo.open_target_pull(target, opts.only).await? {
-                Some(pull) if carries_only(repo, &pull, &own).await? => Some(own),
-                _ => None,
+        Some(own) if !own.merged.is_empty() => match git.remote_tip(repo, &target.base)? {
+            Some(base) => {
+                let mut on_base = true;
+                for merged in &own.merged {
+                    on_base = on_base && repo.contains(&base, merged).await.unwrap_or(false);
+                }
+                on_base.then_some(own)
             }
-        }
+            None => None,
+        },
         own => own,
     };
     let foreign = tip.is_some() && own.is_none();
@@ -2994,9 +2999,10 @@ struct OwnCommit {
     commit: String,
     fixups: Vec<String>,
     /// Clean merges into the branch, as GitHub's "Update branch" button makes.
-    /// That what they merged is on the base is for the caller to check, with
-    /// [`carries_only`].
     merges: Vec<String>,
+    /// What each of them merged. That it is on the base is for the caller to
+    /// check.
+    merged: Vec<String>,
     /// The commit the branch's own changes start from: the last one merged
     /// into it, or the parent of mise's commit.
     start: String,
@@ -3637,15 +3643,20 @@ impl GitRepo {
             if merged.is_none() && has_trailers(message, branch, tree) {
                 let mut start = parent.to_string();
                 for (_, tree, [ours, theirs]) in merges.iter().rev() {
-                    if self.merge(&start, ours, theirs).as_ref() != Some(tree) {
+                    if !self.merges_to(&start, ours, theirs, tree) {
                         return Ok(None);
                     }
                     start.clone_from(theirs);
                 }
+                let (merges, merged) = merges
+                    .into_iter()
+                    .map(|(merge, _, [_, theirs])| (merge, theirs))
+                    .unzip();
                 return Ok(Some(OwnCommit {
                     commit,
                     fixups,
-                    merges: merges.into_iter().map(|(merge, ..)| merge).collect(),
+                    merges,
+                    merged,
                     start,
                 }));
             }
@@ -3699,12 +3710,19 @@ impl GitRepo {
         }
     }
 
+    /// Whether merging `a` and `b`, whose changes started from `start`, leaves
+    /// `tree`. Asked both ways, as a merge driver from the checkout's config
+    /// that keeps one side, such as `ours`, would drop the changes of the other.
+    fn merges_to(&self, start: &str, a: &str, b: &str, tree: &str) -> bool {
+        self.merge(start, a, b).as_deref() == Some(tree)
+            && self.merge(start, b, a).as_deref() == Some(tree)
+    }
+
     /// Whether merging `tip`, whose changes started from `start`, leaves `base`
-    /// as it is. Asked both ways, as a merge driver from the checkout's config
-    /// that keeps one side, such as `ours`, would drop the changes of `tip`.
+    /// as it is.
     fn merges_to_nothing(&self, start: &str, base: &str, tip: &str) -> Result<bool> {
-        let tree = Some(self.git(&["rev-parse", "--verify", &format!("{base}^{{tree}}")])?);
-        Ok(self.merge(start, base, tip) == tree && self.merge(start, tip, base) == tree)
+        let tree = self.git(&["rev-parse", "--verify", &format!("{base}^{{tree}}")])?;
+        Ok(self.merges_to(start, base, tip, &tree))
     }
 
     /// Whether `files` are the same in commits `a` and `b`.

@@ -126,6 +126,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ).stdout.strip()
             head = {"ref": pull["head"], "repo": {"full_name": "acme/app"}}
             return self.send(200, dict(pull, commits=int(count or 0), head=head))
+        if self.path.startswith("/api/v3/repos/acme/app/compare/"):
+            commit, _, base = self.path.rsplit("/", 1)[1].partition("...")
+            on_base = subprocess.run(
+                ["git", "-C", f"{GIT_ROOT}/acme/app.git", "merge-base", "--is-ancestor", commit, base]
+            ).returncode == 0
+            return self.send(200, {"status": "ahead" if on_base else "diverged"})
         if self.path == "/index/de/mo/demo-lib":
             now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             dates = {"1.0.0": "2020-01-01T00:00:00Z", "1.0.1": now, "1.0.2": now}
@@ -819,6 +825,20 @@ echo mine >>../merger/multi.lock
 human commit -qam "merge main and more"
 human push -q -f origin "multi:$branch"
 assert_contains "$multi" "commits mise did not make"
+# So is one that kept only the pull request's side of a file, though a merge
+# driver in the checkout would do the same.
+human switch -q -C multi "$own"
+sed -i.bak "s/^last 2$/last 2b/" multi.lock && rm multi.lock.bak
+on_main "change the last one"
+human merge -q --no-commit --no-ff origin/main
+human checkout -q "$own" -- multi.lock
+human commit -qm "merge main, but not its multi.lock"
+human push -q -f origin "multi:$branch"
+echo "multi.lock merge=ours" >.git/info/attributes
+git config merge.ours.driver true
+assert_contains "$multi" "commits mise did not make"
+git config --unset merge.ours.driver
+rm .git/info/attributes
 human switch -q -C other origin/main
 echo other >../merger/other.txt
 human add other.txt
@@ -836,15 +856,17 @@ assert "git -C $REMOTE rev-parse $branch" "$theirs"
 human switch -q -C multi "$own"
 human merge -q --no-edit origin/main
 human push -q -f origin "multi:$branch"
-sed -i.bak "s/^last 2$/last 3/" multi.lock && rm multi.lock.bak
+sed -i.bak "s/^last 2b$/last 3/" multi.lock && rm multi.lock.bak
 on_main "move the last one again"
 assert_contains "FIRST=1 $multi" "still has updates that are not on main"
 # A merge driver that keeps the checkout's side does not make it look empty.
+human push -q -f origin "$own:refs/heads/$branch"
 echo "multi.lock merge=ours" >.git/info/attributes
 git config merge.ours.driver true
 assert_contains "FIRST=1 $multi" "still has updates that are not on main"
 git config --unset merge.ours.driver
 rm .git/info/attributes
+human push -q -f origin "multi:$branch"
 sed -i.bak "s/^first 1$/first 2/" multi.lock && rm multi.lock.bak
 on_main "take the update"
 git clone -q --depth 1 -b main "http://127.0.0.1:$HTTP_PORT/acme/app.git" ../shallow-multi
@@ -852,3 +874,14 @@ assert "git -C ../shallow-multi rev-parse --is-shallow-repository" "true"
 mise trust -q ../shallow-multi
 assert_contains "mise --cd ../shallow-multi deps upgrade multi --pr 2>&1" "closing pull request #"
 assert_contains "tail -1 $API_LOG" "would change nothing on main"
+
+# The branch it leaves behind, merge included, is still mise's to update.
+sed -i.bak "s/^first 2$/first 1/" multi.lock && rm multi.lock.bak
+on_main "undo the update"
+git -C ../shallow-multi config user.email test@example.com
+git -C ../shallow-multi config user.name Test
+git -C ../shallow-multi fetch -q --depth 1 origin main
+git -C ../shallow-multi reset -q --hard FETCH_HEAD
+assert "git -C $REMOTE rev-list --count --merges main..$branch" "1"
+assert_contains "mise --cd ../shallow-multi deps upgrade multi --pr 2>&1" "https://github.example/acme/app/pull/"
+assert "git -C $REMOTE rev-parse $branch^" "$(git rev-parse HEAD)"
