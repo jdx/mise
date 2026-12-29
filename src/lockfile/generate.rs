@@ -1416,6 +1416,10 @@ async fn without_moved_rolling_versions<'a>(
         // Requests for one version with other options have entries of their own.
         let mut options = BTreeSet::new();
         for platform in platforms {
+            // Nothing is locked here, so options that cannot be read do not matter.
+            if !tv.request.is_os_supported_on(platform) {
+                continue;
+            }
             for platform in backend.platform_variants_for(tv, platform) {
                 options
                     .insert(backend.lockfile_options(&tv.request, &PlatformTarget::new(platform))?);
@@ -5455,6 +5459,39 @@ mod tests {
             .map(|entry| (entry.options.clone(), entry.platforms.len()))
             .collect::<BTreeMap<_, _>>();
         assert_eq!(pinned, BTreeMap::from([(BTreeMap::new(), 0), (variant, 1)]));
+    }
+
+    #[tokio::test]
+    async fn options_of_a_tool_for_another_os_are_not_read() {
+        crate::backend::load_tools().await.unwrap();
+        let ba = BackendArg::new(
+            "windows-only".into(),
+            Some("github:example/windows-only".into()),
+        );
+        let mut options = ToolVersionOptions {
+            core: mise_config::tools::CoreToolOptions {
+                os: Some(vec!["windows".into()]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        options.opts.insert("libc".into(), "glibc2".into());
+        let request =
+            ToolRequest::new_with_options(Arc::new(ba.clone()), "1", options, ToolSource::Argument)
+                .unwrap();
+        let tools = [(ba, ToolVersion::new(request, "1".into()))];
+        let previous = Lockfile::default();
+        for (platform, readable) in [("linux-x64", true), ("windows-x64", false)] {
+            let pins = without_moved_rolling_versions(
+                &previous,
+                &tools,
+                &[Platform::parse(platform).unwrap()],
+                &Retained::none(),
+                &[],
+            )
+            .await;
+            assert_eq!(pins.is_ok(), readable, "{platform}");
+        }
     }
 
     #[tokio::test]
