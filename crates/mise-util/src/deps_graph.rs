@@ -373,13 +373,13 @@ mod tests {
             initial.push(id);
         }
         assert_eq!(initial.len(), 2);
-        assert!(initial.contains(&"a".to_string()));
-        assert!(initial.contains(&"d".to_string()));
+        assert!(initial.iter().any(|i| i == "a"));
+        assert!(initial.iter().any(|i| i == "d"));
 
         deps.complete_failure(&"a".into());
         let blocked = deps.blocked_keys();
-        assert!(blocked.contains(&"b".to_string()));
-        assert!(blocked.contains(&"c".to_string()));
+        assert!(blocked.iter().any(|i| i == "b"));
+        assert!(blocked.iter().any(|i| i == "c"));
 
         deps.complete_success(&"d".into());
         let done = rx.try_recv().unwrap();
@@ -397,8 +397,8 @@ mod tests {
         let mut deps = DepsGraph::new(nodes, edges, String::clone).unwrap();
 
         let blocked = deps.blocked_keys();
-        assert!(blocked.contains(&"a".to_string()));
-        assert!(blocked.contains(&"b".to_string()));
+        assert!(blocked.iter().any(|i| i == "a"));
+        assert!(blocked.iter().any(|i| i == "b"));
 
         let mut rx = deps.subscribe();
         let first = rx.try_recv().unwrap().unwrap();

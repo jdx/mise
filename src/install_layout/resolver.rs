@@ -2123,6 +2123,9 @@ pub fn migration_target(tv: &ToolVersion) -> std::result::Result<PathBuf, String
 /// The move is a rename: it fails (and changes nothing) where the directory
 /// cannot be renamed, for instance across file systems.
 pub fn relocate(tv: &ToolVersion, from: &Path) -> Result<PathBuf> {
+    // Rebuilding aliases after a failed reinstall can cache the restored
+    // legacy path. The caller has since moved that directory aside again.
+    forget_legacy_installs();
     let mut bare = tv.clone();
     bare.install_path = None;
     let allocated = allocate(&bare, false)?

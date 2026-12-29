@@ -940,10 +940,14 @@ A root bootstrap acting for an account (see `mise bootstrap pull install
 and streams a copy of its configuration on stdin. The first part of each
 root run replaces `bootstrap-user/config` in mise's state directory,
 which only this account can read, with the copy, and `mise bootstrap --only <PART>` runs there, trusted,
-without hooks: the root bootstrap runs those.
+without hooks: the root bootstrap runs those, and starts this with `--hook`
+for one that belongs to the account.
 """#
-        flag --part help="The part to apply, as `--only` names it" required=#true {
+        flag --part help="The part to apply, as `--only` names it" required_unless=--hook {
             arg <PART>
+        }
+        flag --hook help="The hook to run instead of a part, as JSON" conflicts=--part {
+            arg <HOOK>
         }
         flag --dry-run help="Show what would change without changing anything"
         flag --update help="Refresh package metadata and update repositories first"
@@ -955,6 +959,16 @@ without hooks: the root bootstrap runs those.
             arg <ID>
         }
         flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd __run-hook hide=#true help="Run one bootstrap hook in the account's copy of the configuration" {
+        long_help #"""
+Run one bootstrap hook in the account's copy of the configuration
+
+`mise bootstrap __as-user --hook` starts this there.
+"""#
+        flag --dry-run help="Print the command instead of running it"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <HOOK> help="The hook, as JSON"
     }
     cmd accounts subcommand_required=#true help="Manage Linux and macOS users and groups" effect=read {
         long_help #"""
@@ -4699,6 +4713,10 @@ records for it, without reinstalling anything. A tool whose files differ is
 a problem; one whose files differ from a digest from mise-versions that no
 install has confirmed is only a warning. See
 https://mise.jdx.dev/dev-tools/verify-tools.html#verifying-installed-tools.
+
+If the config uses `nix:` tools or a flake, it also shows the folder of mise's
+Nix store, its free disk space and how many installed tools are in it, and
+warns if mise cannot use it.
 """#
     flag "-J --json" help="Output in JSON format"
     flag "-h --help" help="Print help" action=help builtin=#true
