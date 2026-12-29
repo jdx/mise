@@ -424,7 +424,7 @@ fn versioned_tool(
 fn locked_choice(
     tool: Arc<Tool>,
     locked: Option<&PlatformInfo>,
-    select: impl Fn(&str) -> Option<Arc<Tool>>,
+    select: impl Fn(&str) -> Result<Arc<Tool>>,
 ) -> Result<(Arc<Tool>, Option<Arc<Tool>>)> {
     let Some(named) = tool.named_output().map(Arc::new) else {
         return Ok((tool, None));
@@ -443,12 +443,19 @@ fn locked_choice(
         return Ok((named, None));
     }
     let own = &tool.output().record().system;
-    for system in ["x86_64-linux", "aarch64-linux", "aarch64-darwin"] {
+    let mut failure = None;
+    for (_, system) in SYSTEMS {
         if system == own {
             continue;
         }
-        let Some(other) = select(system) else {
-            continue;
+        let other = match select(system) {
+            Ok(other) => other,
+            // nixpkgs does not have it there, so the entry is not from there.
+            Err(error) if error.is::<Refused>() => continue,
+            Err(error) => {
+                failure = Some(error);
+                continue;
+            }
         };
         if is(&other)? {
             return Ok((tool, None));
@@ -459,7 +466,48 @@ fn locked_choice(
             return Ok((named, None));
         }
     }
+    // A new selection could be another output than the one that the entry has.
+    if let Some(error) = failure {
+        return Err(error.wrap_err(format!(
+            "cannot find out which output of nix:{} is in mise.lock",
+            tool.output().record().attr
+        )));
+    }
     Ok((tool, Some(named)))
+}
+
+/// The platforms that nixpkgs has packages for, and what it calls them.
+const SYSTEMS: [(&str, &str); 3] = [
+    ("linux-x64", "x86_64-linux"),
+    ("linux-arm64", "aarch64-linux"),
+    ("macos-arm64", "aarch64-darwin"),
+];
+
+/// The output that a name stands for, on the platform of the selection and on all that have it.
+#[derive(Debug, Clone)]
+pub(super) struct Named {
+    pub(super) own: Arc<Tool>,
+    pub(super) all: Vec<(&'static str, Arc<Tool>)>,
+    /// Platforms where mise could not find out what the package is.
+    pub(super) unknown: Vec<&'static str>,
+}
+
+impl Named {
+    fn new(own: Arc<Tool>, select: impl Fn(&str) -> Result<Arc<Tool>>) -> Self {
+        let (mut all, mut unknown) = (vec![], vec![]);
+        for (platform, system) in SYSTEMS {
+            match select(system) {
+                Ok(tool) => all.extend(tool.named_output().map(|tool| (platform, Arc::new(tool)))),
+                // A platform without the package is in no lockfile entry.
+                Err(error) if error.is::<Refused>() => {}
+                Err(error) => {
+                    debug!("{}: {platform}: {error:#}", own.output().record().attr);
+                    unknown.push(platform);
+                }
+            }
+        }
+        Self { own, all, unknown }
+    }
 }
 
 /// What a lockfile entry has of a selection from the nixpkgs at `url`.
@@ -481,14 +529,19 @@ pub(super) async fn evaluate(
     let attr = name.to_owned();
     let source = locked.map(locked_source).transpose()?;
     let locked = locked.cloned();
+    let has_version = version.is_some();
     let wanted = version.filter(|_| suggest).map(str::to_owned);
     let ((tool, named, instead), url) = resolve_progress::spawn_blocking(move || -> Result<_> {
         let lookup = |source: &LargeSource<'_>| {
             static TOOLS: Tools = Tools::new();
             let tool = TOOLS.select(source, system, &attr)?;
             let (tool, named) = locked_choice(tool, locked.as_ref(), |system| {
-                TOOLS.select(source, system, &attr).ok()
+                TOOLS.select(source, system, &attr)
             })?;
+            // Only a selection of a version is for a lockfile or an install.
+            let named = named
+                .filter(|_| has_version)
+                .map(|own| Named::new(own, |system| TOOLS.select(source, system, &attr)));
             // Not kept in TOOLS, which has the tools that were asked for.
             let candidate = |attr: &str| {
                 let _permit = admit();
@@ -1235,9 +1288,8 @@ mod tests {
         let tools = Tools::new();
         let choose = |system: &'static str, attr: &str, locked: Option<&PlatformInfo>| {
             let tool = tools.select(&source, system, attr)?;
-            let (tool, named) = locked_choice(tool, locked, |system| {
-                tools.select(&source, system, attr).ok()
-            })?;
+            let (tool, named) =
+                locked_choice(tool, locked, |system| tools.select(&source, system, attr))?;
             Ok::<_, jdx_err::Report>((from_tool(tool, "linux-x64", None, None, None)?, named))
         };
         let selected = |output: &Output| output.tool().unwrap().output().record().output.clone();
@@ -1269,6 +1321,33 @@ mod tests {
         entry.nix_record = Some(format!("{PREFIX}{}", "0".repeat(64)));
         let (output, named) = choose(x64, "netcat", Some(&entry))?;
         assert!(named.is_some() && output.check_lock(Some(&entry)).is_err());
+        // It decides nothing either if nixpkgs does not have the package elsewhere. But if mise
+        // cannot tell, the entry could be one that has the other output.
+        let own = tools.select(&source, x64, "netcat")?;
+        let named = |error: fn() -> jdx_err::Report| {
+            let named = Named::new(own.clone(), |system| match system {
+                "aarch64-darwin" => Err(error()),
+                _ => tools.select(&source, x64, "netcat"),
+            });
+            let all: Vec<_> = named.all.iter().map(|(platform, _)| *platform).collect();
+            (all, named.unknown)
+        };
+        let linux = vec!["linux-x64", "linux-arm64"];
+        assert_eq!(
+            named(|| Refused("not there".into()).into()),
+            (linux.clone(), vec![])
+        );
+        assert_eq!(
+            named(|| err!("cannot read nixpkgs")),
+            (linux, vec!["macos-arm64"])
+        );
+        let choose = |error: fn() -> jdx_err::Report| {
+            let tool = tools.select(&source, x64, "netcat")?;
+            locked_choice(tool, Some(&entry), |_| Err(error()))
+        };
+        assert!(choose(|| Refused("not there".into()).into())?.1.is_some());
+        let error = choose(|| err!("cannot read nixpkgs")).unwrap_err();
+        assert!(format!("{error:#}").contains("which output of nix:netcat is in mise.lock"));
         Ok(())
     }
 

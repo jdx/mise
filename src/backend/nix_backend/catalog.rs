@@ -72,7 +72,35 @@ pub(super) struct Output {
     /// The output that the name stands for, if this is another one and no lockfile entry
     /// decided. See [Output::or_named].
     #[cfg(nix_store)]
-    named: Option<std::sync::Arc<jdix_lib::nix::nixpkgs::Tool>>,
+    named: Option<native::Named>,
+}
+
+/// What the cache's list of files says about each of `outputs`: whether it shows a program, or
+/// none if there is no list. Asks only once for each in this run, so that all platforms of a
+/// lockfile entry get the same answer.
+#[cfg(nix_store)]
+async fn shown_programs(outputs: &[Output]) -> Result<Vec<Option<bool>>> {
+    use std::collections::HashMap;
+    static ANSWERS: std::sync::LazyLock<tokio::sync::Mutex<HashMap<String, Option<bool>>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut answers = ANSWERS.lock().await;
+    let mut shown = Vec::new();
+    for tool in outputs.iter().filter_map(Output::tool) {
+        let path = tool.output().record().store_path.clone();
+        let answer = match answers.get(&path) {
+            Some(answer) => *answer,
+            None => {
+                let asked = path.clone();
+                let list =
+                    tokio::task::spawn_blocking(move || super::install::lists_program(&asked));
+                let answer = list.await??;
+                answers.insert(path, answer);
+                answer
+            }
+        };
+        shown.push(answer);
+    }
+    Ok(shown)
 }
 
 #[derive(Debug, Clone)]
@@ -556,64 +584,83 @@ impl Output {
         Ok(self.with_build(missing))
     }
 
-    /// Select the output that the name stands for, as `nc` of libressl for netcat, if it has
-    /// a program. Only for a new selection: a lockfile entry keeps the output it has.
+    /// Select the output that the name stands for, as `nc` of libressl for netcat, if the cache
+    /// shows a program in it for each platform that has the package. So one lockfile entry has
+    /// the same output for all of them, whatever the order they are locked in. With `build`, an
+    /// output that the cache does not have is fine, too, since mise can build it. Only for a new
+    /// selection: a lockfile entry keeps the output it has.
     #[cfg(nix_store)]
-    pub(super) async fn or_named(mut self) -> Result<Self> {
-        let Some(tool) = self.named.take() else {
+    pub(super) async fn or_named(mut self, build: bool) -> Result<Self> {
+        let Some(named) = self.named.take() else {
             return Ok(self);
         };
-        let named = native::from_tool(tool, self.platform, None, self.url.clone(), None)?;
-        let record = (named.tool()).map(|tool| tool.output().record().clone());
-        let record = record.ok_or_else(|| err!("expected a package from nixpkgs"))?;
-        // It was installed before, so it has one.
+        let select = |tool: &std::sync::Arc<jdix_lib::nix::nixpkgs::Tool>, platform| {
+            native::from_tool(tool.clone(), platform, None, self.url.clone(), None)
+        };
+        let own = select(&named.own, self.platform)?;
+        let everywhere = (named.all.iter())
+            .map(|(platform, tool)| select(tool, platform))
+            .collect::<Result<Vec<_>>>()?;
         let was_installed = |output: &Self| {
             super::roots::installation_root(output, true)
                 .is_ok_and(|root| super::install::metadata(&root, output).is_file())
         };
-        if was_installed(&named) {
-            return Ok(named);
-        }
-        if super::install::is_offline() {
+        let record = named.own.output().record();
+        let default = |reason: String| {
             // [Self::warn_ignored_output] says it for a name with an output in it.
-            if self
-                .tool()
-                .is_some_and(|tool| tool.ignored_output().is_none())
+            if let Some(tool) = self.tool()
+                && tool.ignored_output().is_none()
             {
                 warn_once!(
-                    "nix:{} stands for the output `{}` of its package. mise cannot check offline \
-                     whether that has a program, so it uses the default output",
+                    "nix:{} stands for the output `{}` of its package. {reason}, so it uses the \
+                     default output `{}` on every platform",
                     record.attr,
-                    record.output
+                    record.output,
+                    tool.output().record().output
                 );
             }
+        };
+        if super::install::is_offline() {
+            // It was installed before, so it has a program.
+            if everywhere.iter().any(was_installed) {
+                return Ok(own);
+            }
+            default("mise cannot check offline whether that has a program".into());
             return Ok(self);
         }
-        let path = record.store_path.clone();
-        let lists = tokio::task::spawn_blocking(move || super::install::lists_program(&path));
-        match lists.await? {
-            Ok(true) => Ok(named),
-            Ok(false) => {
-                debug!(
-                    "nix:{}: the output {} has no program",
-                    record.attr, record.output
-                );
-                Ok(self)
-            }
-            // This one may need no download, so it can go on working without the cache.
+        let shown = match shown_programs(&everywhere).await {
+            Ok(shown) => shown,
+            // These may need no download, so they can go on working without the cache.
+            Err(_) if everywhere.iter().any(was_installed) => return Ok(own),
             Err(error) if was_installed(&self) => {
-                warn_once!(
-                    "nix:{} stays on the output `{}`, since mise cannot find out whether `{}` \
-                     has a program: {error:#}",
-                    record.attr,
-                    self.tool()
-                        .map_or("", |tool| &tool.output().record().output),
-                    record.output
-                );
-                Ok(self)
+                default(format!(
+                    "mise cannot find out whether that has a program ({error:#})"
+                ));
+                return Ok(self);
             }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
+        };
+        let is_confirmed = |shown: &Option<bool>| *shown == Some(true) || build && shown.is_none();
+        if named.unknown.is_empty() && shown.iter().all(is_confirmed) {
+            return Ok(own);
         }
+        if named.unknown.is_empty() && shown.iter().all(|shown| *shown == Some(false)) {
+            debug!(
+                "nix:{}: the output {} has no program",
+                record.attr, record.output
+            );
+        } else {
+            let unconfirmed: Vec<_> = (everywhere.iter().zip(&shown))
+                .filter(|(_, shown)| !is_confirmed(shown))
+                .map(|(output, _)| output.platform)
+                .chain(named.unknown.iter().copied())
+                .collect();
+            default(format!(
+                "mise cannot see a program in that for {}",
+                unconfirmed.join(", ")
+            ));
+        }
+        Ok(self)
     }
 
     /// The package, if it was selected by evaluating nixpkgs.

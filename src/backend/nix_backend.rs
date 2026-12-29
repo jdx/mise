@@ -381,7 +381,7 @@ impl Backend for NixBackend {
         let output = output.map_err(unreachable);
         let output = output?;
         #[cfg(nix_store)]
-        let output = output.or_named().await.map_err(unreachable)?;
+        let output = output.or_named(build).await.map_err(unreachable)?;
         #[cfg(nix_store)]
         let output = if !build {
             output.with_build(false)
@@ -446,7 +446,7 @@ impl Backend for NixBackend {
                 output.check_lock(locked)?;
                 output
             } else {
-                output.or_named().await?
+                output.or_named(may_build(&tv)?).await?
             };
             self.choose_build(_ctx, &tv, locked, output).await?
         };

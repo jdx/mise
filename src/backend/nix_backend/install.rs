@@ -500,38 +500,41 @@ fn warn_missing(name: &str, missing: &str, package: &Path) {
 
 /// Whether the cache's list of files shows a program in the `bin` of `store_path`. The list is
 /// not signed. It only decides between two outputs of the package that nixpkgs names, and
-/// installing verifies what it downloads. `false` if a working cache has no list. Any other
-/// answer is an error.
-pub(super) fn lists_program(store_path: &str) -> Result<bool> {
-    const MAX_LIST: u64 = 32 << 20;
+/// installing verifies what it downloads. None if a working cache has no list, or one that mise
+/// does not read. Any other answer is an error.
+pub(super) fn lists_program(store_path: &str) -> Result<Option<bool>> {
     let key = jdix_lib::narinfo_path(store_path).ok_or_else(|| err!("invalid Nix output path"))?;
     let key = key.replace(".narinfo", ".ls");
-    let response = respond(client()?.get(format!("{CACHE}/{key}")))
-        .wrap_err_with(|| format!("asking the Nix cache for the programs of {store_path}"))?;
+    let asking = || format!("asking the Nix cache for the programs of {store_path}");
+    let response = respond(client()?.get(format!("{CACHE}/{key}"))).wrap_err_with(asking)?;
     if response.status() == reqwest::StatusCode::NOT_FOUND && is_cache(transport()) {
-        return Ok(false);
+        return Ok(None);
     }
     // The cache has it compressed, whatever the request accepts.
     let encoding = response.headers().get("content-encoding").cloned();
-    let body = read(response)
-        .wrap_err_with(|| format!("asking the Nix cache for the programs of {store_path}"))?;
-    let mut list = Vec::new();
-    match encoding.as_ref().map(|encoding| encoding.as_bytes()) {
-        None => body.take(MAX_LIST).read_to_end(&mut list)?,
-        Some(b"zstd") => (zstd::Decoder::new(body)?.take(MAX_LIST)).read_to_end(&mut list)?,
-        Some(other) => {
-            // As before mise knew such outputs, since this does not go away by itself.
-            warn_once!(
-                "mise cannot read the Nix cache's list of files for {store_path}, which is \
-                 compressed as {}, so it uses the default output",
-                String::from_utf8_lossy(other)
-            );
-            return Ok(false);
+    let body = read_list(read(response).wrap_err_with(asking)?).wrap_err_with(asking)?;
+    let list = match (body, encoding.as_ref().map(|encoding| encoding.as_bytes())) {
+        (Some(body), None) => Some(body),
+        (Some(body), Some(b"zstd")) => {
+            read_list(zstd::Decoder::new(body.as_slice())?).wrap_err_with(asking)?
         }
+        _ => None,
+    };
+    let Some(list) = list else {
+        return Ok(None);
     };
     let list = serde_json::from_slice(&list)
         .wrap_err_with(|| format!("the answer for {key} is not from a Nix cache"))?;
-    Ok(has_listed_program(&list))
+    Ok(Some(has_listed_program(&list)))
+}
+
+/// All of `list`. None if it is far larger than that of an output that a name stands for. That
+/// of jre8 has 11 kB.
+fn read_list(list: impl Read) -> io::Result<Option<Vec<u8>>> {
+    const MAX: usize = 1 << 20;
+    let mut read = Vec::new();
+    list.take(MAX as u64 + 1).read_to_end(&mut read)?;
+    Ok((read.len() <= MAX).then_some(read))
 }
 
 /// Whether `list`, as in a `.ls` file of a Nix cache, has a visible program in `bin`.

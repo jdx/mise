@@ -35,7 +35,8 @@ let
     outputHashAlgo = "sha256";
     outputHash = "1m08r8mq0k8fv7nccf3f7x4116dd4appcs2zm4zmccy10jfw9d22";
   };
-  sh = name: script: derivation {
+  sh = shWith { };
+  shWith = extra: name: script: derivation (extra // {
     inherit system name;
     builder = busybox;
     args = [ "sh" "-c" script ];
@@ -47,7 +48,7 @@ let
       args = [ "sh" "-c" "echo > $out" ];
       shell = busybox;
     };
-  };
+  });
   goModules = derivation {
     inherit system;
     name = "mise-e2e-gotool-1-go-modules";
@@ -90,6 +91,14 @@ in {
     echo from the package > $out/share/data
     b tar xf ${./sample.tar} -C $out/bin
   '') // { version = "VERSION"; meta.mainProgram = "sample"; };
+  # The name of an output, as nixpkgs' netcat is libressl's `nc`.
+  part = (shWith { outputs = [ "out" "part" ]; } "mise-e2e-whole-1" (bb + ''
+    b mkdir -p $out/bin $out/share $part/bin $part/share
+    echo the whole > $out/share/data
+    echo a part > $part/share/data
+    b tar xf ${./sample.tar} -C $part/bin
+    b tar xf ${./sample.tar} -C $out/bin
+  '')).part // { version = "1"; outputSpecified = true; };
   # As buildGoModule makes it, for what mise reads of it.
   gotool = sh "mise-e2e-gotool-1" (bb + ''
     b mkdir -p $out/bin $out/share

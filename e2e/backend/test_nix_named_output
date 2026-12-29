@@ -100,10 +100,11 @@ request() {
 nixpkgs 4.4
 request netcat
 lock
-assert "wc -l <asked | tr -d ' '" "2"
+# The choice is for all platforms, also those that aren't locked.
+assert "wc -l <asked | tr -d ' '" "3"
 cp mise.lock old.lock
 rm mise.lock && touch mise.lock
-assert_contains "MISE_OFFLINE=1 mise lock $both 2>&1" "nix:netcat stands for the output \`nc\` of its package"
+assert_contains "MISE_OFFLINE=1 mise lock $both 2>&1" 'nix:netcat stands for the output `nc` of its package'
 assert_succeed "cmp mise.lock old.lock"
 
 # A name with the output in it gets one warning.
@@ -111,7 +112,7 @@ request tls.nc
 rm mise.lock && touch mise.lock
 MISE_OFFLINE=1 bash -c "mise lock $both" >offline 2>&1
 assert "grep -c 'WARN' offline" "1"
-assert_contains "cat offline" "nix:tls.nc names the output \`nc\`, but mise installs \`bin\`"
+assert_contains "cat offline" 'nix:tls.nc names the output `nc`, but mise installs `bin`'
 request netcat
 
 # With a program in the named output, a new entry has that one.
@@ -121,6 +122,48 @@ cp mise.lock new.lock
 assert "grep -c '^nix_record = ' new.lock" "2"
 assert "grep '^nix_record = ' old.lock new.lock | sed 's/.*://' | sort -u | wc -l | tr -d ' '" "4"
 assert "grep -v '^nix_record' new.lock" "$(grep -v '^nix_record' old.lock)"
+
+# If one platform has no list, or one that is too long, all get the main output, with a warning.
+# So an entry never has different outputs, and a platform can be added later.
+cp asked lists-of-all
+while read -r name; do
+  mv "proxy/files/$name" list
+  for long in "" plain packed; do
+    case $long in
+      "") rm -f "proxy/files/$name" ;;
+      # The same list with 2 MiB of spaces after it, as it is or in 16 blocks of one repeated byte.
+      *) python3 - $long >"proxy/files/$name" <<'PY' ;;
+import sys
+body = open("list", "rb").read()[9:]
+block = lambda last: (last | 1 << 1 | 1 << 20).to_bytes(3, "little") + b" "
+packed = b"\x28\xb5\x2f\xfd\x00\x38" + (len(body) << 3).to_bytes(3, "little") + body
+packed += block(0) * 15 + block(1)
+sys.stdout.buffer.write(packed if sys.argv[1] == "packed" else body + b" " * (2 << 20))
+PY
+    esac
+    rm mise.lock && touch mise.lock
+    assert_contains "mise lock $both 2>&1" "mise cannot see a program in that for"
+    assert_succeed "cmp mise.lock old.lock"
+  done
+  rm mise.lock && touch mise.lock
+  assert_succeed "mise lock --platform $MISE_PLATFORM"
+  assert_succeed "mise lock $both"
+  assert_succeed "cmp mise.lock old.lock"
+  mv list "proxy/files/$name"
+done <lists-of-all
+
+# With `build`, mise can build the named output if the cache doesn't have it.
+printf '[tools]\n"nix:netcat" = { version = "latest", build = true }\n' >mise.toml
+mv proxy/files lists
+mkdir proxy/files
+cp lists/nix-cache-info proxy/files
+lock
+rm -r proxy/files
+mv lists proxy/files
+digests() { sed -n 's/^nix_record = .*sha256:\(.*\)"/\1/p' "$1"; }
+assert "grep -c 'nix_record = .nixpkgs-build-v1' mise.lock" "2"
+assert "echo '$(digests mise.lock)'" "$(digests new.lock)"
+request netcat
 
 # Both kinds of entries stay, and mise doesn't ask about them again.
 for lock in old new; do
@@ -156,7 +199,7 @@ cp old.lock mise.lock
 assert_succeed "mise lock --bump $both"
 assert_contains "cat mise.lock" 'version = "4.5"'
 sed -n 's#^GET /\([a-z0-9]*\.ls\) .*#\1#p' proxy/requests | sort -u >asked
-assert "wc -l <asked | tr -d ' '" "2"
+assert "wc -l <asked | tr -d ' '" "3"
 cp mise.lock default.lock
 list "$program"
 cp old.lock mise.lock
