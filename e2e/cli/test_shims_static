@@ -128,6 +128,20 @@ assert_fail_contains "cd untrusted && which-one -c true 2>&1" "not trusted"
 mise reshim --force
 assert_fail_contains "cd untrusted && which-one -c true 2>&1" "not trusted"
 runs . 1.0.0
+# not even while the command has no static shim
+MISE_EXPERIMENTAL=0 mise reshim >/dev/null 2>&1
+assert_fail "$is_static"
+mise reshim
+assert_succeed "$is_static"
+assert_fail_contains "cd untrusted && which-one -c true 2>&1" "not trusted"
+echo '[tools]
+jq = "1.0.0"' >"$config"
+mise reshim
+assert_fail "$is_static"
+write_global 1.0.0
+mise reshim
+assert_succeed "$is_static"
+assert_fail_contains "cd untrusted && which-one -c true 2>&1" "not trusted"
 rm -r untrusted
 
 # changing the global version updates the shim
@@ -182,7 +196,32 @@ runs . 3.0.0
 MISE_ENV=other mise reshim
 runs . 3.0.0
 assert_contains "MISE_ENV= which-one -c 'echo \"\$BASH\"'" "/2.0.0/"
-rm "$MISE_CONFIG_DIR/miserc.toml" "$MISE_CONFIG_DIR/config.ci.toml"
+# the lockfile of that environment counts as well, though not for linked versions
+for version in 1.0.0 2.0.0 3.0.0; do
+  rm "$MISE_DATA_DIR/installs/jq/$version"
+  mkdir "$MISE_DATA_DIR/installs/jq/$version"
+  cp "src/jq-$version/bin/which-one" "$MISE_DATA_DIR/installs/jq/$version/"
+done
+sed -i 's/3.0.0/latest/' "$MISE_CONFIG_DIR/config.ci.toml"
+lock_ci() {
+  cat >"$MISE_CONFIG_DIR/mise.ci.lock" <<TOML
+[[tools.jq]]
+version = "$1"
+backend = "aqua:jqlang/jq"
+TOML
+}
+lock_ci 1.0.0
+assert "mise current jq" "1.0.0"
+mise env >/dev/null
+assert_succeed "$is_static"
+runs . 1.0.0
+lock_ci 3.0.0
+mise env >/dev/null
+runs . 3.0.0
+rm "$MISE_CONFIG_DIR/miserc.toml" "$MISE_CONFIG_DIR/config.ci.toml" "$MISE_CONFIG_DIR/mise.ci.lock"
+for version in 1.0.0 2.0.0 3.0.0; do
+  mise link -f "jq@$version" "src/jq-$version"
+done
 mise reshim
 runs . 2.0.0
 
@@ -212,6 +251,7 @@ runs . 2.0.0
 echo >other.toml
 cp "$shim_dir/which-one" before
 MISE_TRUSTED_CONFIG_PATHS="$HOME" MISE_GLOBAL_CONFIG_FILE="$PWD/other.toml" mise env >/dev/null
+MISE_USE_TOML=0 mise env >/dev/null 2>&1
 assert_succeed "cmp before '$shim_dir/which-one'"
 mise env >/dev/null
 assert_succeed "$is_static"

@@ -34,6 +34,7 @@ use crate::config::{
 };
 use crate::env::TaskEnvironments;
 use crate::file::{GENERATED_SHELL_SHIM_HEADER, display_path};
+use crate::lockfile::lockfile_path_for_config;
 use crate::toolset::{
     ResolveOptions, ToolRequest, ToolRequestSet, ToolVersion, Toolset, ToolsetBuilder,
     tool_env_var_name,
@@ -73,9 +74,23 @@ pub(super) struct StaticShim {
 /// What the static shims in a directory were made from.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Index {
-    config: GlobalConfig,
+    /// `None` when global config asks for no static shims.
+    config: Option<GlobalConfig>,
     /// By command. Empty when global config asks for static shims and none could be made.
     shims: BTreeMap<String, StaticShim>,
+    /// The projects of commands that had static shims, for when they have them again.
+    former: BTreeMap<String, BTreeSet<PathBuf>>,
+}
+
+impl Index {
+    /// The projects of each command that has a static shim or had one.
+    fn into_projects(self) -> BTreeMap<String, BTreeSet<PathBuf>> {
+        let mut projects = self.former;
+        for (name, shim) in self.shims {
+            projects.entry(name).or_default().extend(shim.projects);
+        }
+        projects
+    }
 }
 
 /// The global config that static shims go by.
@@ -90,37 +105,55 @@ struct GlobalConfig {
 }
 
 impl GlobalConfig {
-    /// The one `config` was loaded from, as it is now.
+    /// The one `config` was loaded from. An edit made since then is one that the shims made from
+    /// `config` do not have.
     fn of(config: &Config) -> Self {
-        let included = config
-            .config_files
-            .iter()
-            .filter(|(path, _)| is_global_config(path))
+        let files = || {
+            config
+                .config_files
+                .iter()
+                .filter(|(path, _)| is_global_config(path))
+        };
+        let included = files()
             .flat_map(|(_, cf)| cf.included_paths())
             .filter_map(|path| path.to_str().map(str::to_string))
             .collect();
-        Self::current(included)
+        let loaded = files()
+            .filter_map(|(path, cf)| Some((path.as_path(), cf.loaded_text()?)))
+            .collect();
+        Self::read(included, &loaded)
     }
 
     /// As it is now, for a command that selects no environment. A change of what it includes is
     /// one of its own text, so the files it `included` before are the ones to look at.
     fn current(included: BTreeSet<String>) -> Self {
+        Self::read(included, &HashMap::new())
+    }
+
+    fn read(included: BTreeSet<String>, loaded: &HashMap<&Path, &str>) -> Self {
         let environments = TaskEnvironments::unselected();
         let (overrides, global, system) = global_config_files_for_task(&environments.with_auto);
         let files: Vec<PathBuf> = [overrides, global, system].into_iter().flatten().collect();
-        let locks: BTreeSet<PathBuf> = files
-            .iter()
-            .filter_map(|path| path.parent())
-            .flat_map(|dir| [dir.join("mise.lock"), dir.join("mise.local.lock")])
-            .collect();
-        let contents: Vec<(PathBuf, Option<Vec<u8>>)> = files
+        let lock_names: Vec<String> = ["mise".to_string()]
             .into_iter()
+            .chain(environments.with_auto.iter().map(|e| format!("mise.{e}")))
+            .flat_map(|name| [format!("{name}.lock"), format!("{name}.local.lock")])
+            .collect();
+        let lock_dirs: BTreeSet<PathBuf> = files
+            .iter()
+            .filter_map(|path| {
+                let (lock, _) = lockfile_path_for_config(path, None);
+                lock.parent().map(Path::to_path_buf)
+            })
+            .collect();
+        let locks = lock_dirs
+            .iter()
+            .flat_map(|dir| lock_names.iter().map(|name| dir.join(name)));
+        let paths: Vec<PathBuf> = files
+            .iter()
+            .cloned()
             .chain(locks)
             .chain(included.iter().map(PathBuf::from))
-            .map(|path| {
-                let contents = fs::read(&path).ok();
-                (path, contents)
-            })
             .collect();
         let place: [Option<&Path>; 4] = [
             Some(&dirs::CONFIG),
@@ -129,11 +162,27 @@ impl GlobalConfig {
             env::MISE_SYSTEM_CONFIG_FILE.as_deref(),
         ];
         Self {
-            place: hash::hash_to_str(&place),
+            // `MISE_USE_TOML=0` adds `~/.tool-versions`.
+            place: hash::hash_to_str(&(place, *env::MISE_USE_TOML)),
             included,
-            contents: hash::hash_to_str(&contents),
+            contents: hash_contents(&paths, loaded),
         }
     }
+}
+
+/// A hash of the files at `paths`, with the text of those that are `loaded` already.
+fn hash_contents(paths: &[PathBuf], loaded: &HashMap<&Path, &str>) -> String {
+    let contents: Vec<(&PathBuf, Option<Vec<u8>>)> = paths
+        .iter()
+        .map(|path| {
+            let contents = match loaded.get(path.as_path()) {
+                Some(text) => Some(text.as_bytes().to_vec()),
+                None => fs::read(path).ok(),
+            };
+            (path, contents)
+        })
+        .collect();
+    hash::hash_to_str(&contents)
 }
 
 impl StaticShim {
@@ -379,13 +428,13 @@ impl ProjectUse {
     }
 }
 
-/// The projects that the static shims in `shims_dir` list now.
+/// The projects that the static shims in `shims_dir` list now, or did when they were static.
 pub(super) fn listed_projects(shims_dir: &Path) -> BTreeSet<PathBuf> {
     read_index(shims_dir)
         .unwrap_or_default()
-        .shims
+        .into_projects()
         .into_values()
-        .flat_map(|shim| shim.projects)
+        .flatten()
         .collect()
 }
 
@@ -525,7 +574,7 @@ impl StaticShims {
         }
         plan.shims.retain(|name, _| desired.names.contains(name));
         let known: BTreeSet<&PathBuf> = projects.iter().map(|project| &project.dir).collect();
-        let mut index = read_index(shims_dir).unwrap_or_default().shims;
+        let mut listed = read_index(shims_dir).unwrap_or_default().into_projects();
         for (name, shim) in &mut plan.shims {
             shim.providers.extend(desired.unlisted.iter().cloned());
             if let Some(providers) = desired.providers.get(&shim_name_key(name)) {
@@ -538,9 +587,9 @@ impl StaticShims {
                 .collect();
             // A project can be listed that mise does not track, such as one that is not trusted.
             // Nothing says anymore why it is, so it stays for as long as it exists.
-            let listed = index.remove(name).map(|shim| shim.projects);
             shim.projects.extend(
                 listed
+                    .remove(name)
                     .into_iter()
                     .flatten()
                     .filter(|dir| !known.contains(dir) && dir.is_dir()),
@@ -675,19 +724,24 @@ impl StaticShims {
 
     /// Record what the shims just published to `shims_dir` were made from.
     pub(super) fn save(&self, shims_dir: &Path) -> Result<()> {
-        match &self.config {
-            Some(config) => save_index(
+        let mut former = read_index(shims_dir).unwrap_or_default().into_projects();
+        former.retain(|name, projects| {
+            projects.retain(|dir| dir.is_dir());
+            !self.contains(name) && !projects.is_empty()
+        });
+        if self.config.is_some() || !former.is_empty() {
+            save_index(
                 shims_dir,
                 &Index {
-                    config: config.clone(),
+                    config: self.config.clone(),
                     shims: self.shims.clone(),
+                    former,
                 },
-            )?,
-            None => {
-                let path = index_path(shims_dir);
-                if path.exists() {
-                    file::remove_file(path)?;
-                }
+            )?;
+        } else {
+            let path = index_path(shims_dir);
+            if path.exists() {
+                file::remove_file(path)?;
             }
         }
         let Ok(links) = fallback_dir(shims_dir).read_dir() else {
@@ -823,16 +877,16 @@ pub async fn ensure_static_shims(config: &Arc<Config>) {
         return;
     }
     let shims_dir = dirs::shims();
-    let Some(index) = read_index(&shims_dir) else {
+    let Some(made_from) = read_index(&shims_dir).and_then(|index| index.config) else {
         return;
     };
-    let current = GlobalConfig::current(index.config.included.clone());
+    let current = GlobalConfig::current(made_from.included.clone());
     // With global config from another place, for this command alone, the usual one can count as the
     // config of a project, such as the home directory. That says nothing about the shims.
-    if index.config.place != current.place {
+    if made_from.place != current.place {
         return;
     }
-    let edited = index.config.contents != current.contents;
+    let edited = made_from.contents != current.contents;
     let updated = async {
         if edited {
             debug!("global config changed, updating the static shims");
@@ -983,6 +1037,20 @@ mod tests {
         // No project needs a check, so none is made.
         let script = shim(Path::new("/t/rg"), &[]).script(Path::new("/shims"), "rg");
         assert!(!script.unwrap().contains("pwd"));
+    }
+
+    #[test]
+    fn an_edit_after_config_was_loaded_changes_the_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.toml");
+        file::write(&config, "old").unwrap();
+        let paths = [config.clone(), tmp.path().join("missing")];
+        let loaded = HashMap::from([(config.as_path(), "old")]);
+        let hash = hash_contents(&paths, &loaded);
+        assert_eq!(hash_contents(&paths, &HashMap::new()), hash);
+        file::write(&config, "new").unwrap();
+        assert_eq!(hash_contents(&paths, &loaded), hash);
+        assert_ne!(hash_contents(&paths, &HashMap::new()), hash);
     }
 
     #[test]
