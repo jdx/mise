@@ -513,6 +513,9 @@ pub(in crate::cli) struct ProjectLock {
     within_major: bool,
     /// The major versions Go modules move to, in place of the usual update.
     majors: Option<std::sync::Arc<go_majors::MajorPlan>>,
+    /// The lockfile of the lookup that raised requirements to a release that need not
+    /// be older than `cutoff`, which the update that follows has to take too.
+    raised: Option<std::sync::Arc<exempt::Raised>>,
     command: DepsCommand,
 }
 
@@ -966,10 +969,11 @@ impl ProjectLock {
             cmd.args
                 .insert(1, format!("--lockfile={}", output.display()));
         }
-        execute(&cmd)?;
         if self.provider == "bundler" {
             let copy = dir.join("Gemfile.lock");
-            self.take_gem_fixes(&cmd, &copy, &execute).await?;
+            self.update_gems(&cmd, &copy, &execute).await?;
+        } else {
+            execute(&cmd)?;
         }
         if tidy {
             // go get leaves checksums in go.sum that nothing uses any more.
@@ -1280,6 +1284,20 @@ impl Planned {
         }
     }
 
+    /// Whether this update has to run before `lock` refreshes the same lockfile. A
+    /// bump of a gem to a release that is too young works only from the lockfile it
+    /// was planned with.
+    fn goes_before(&self, lock: &ProjectLock) -> bool {
+        match &self.edit {
+            PlannedEdit::Bump(bump) => {
+                lock.provider == "bundler"
+                    && bump.0.lockfile == lock.lockfile
+                    && bump.1.raised.is_some()
+            }
+            PlannedEdit::Majors(_) | PlannedEdit::Files(..) => false,
+        }
+    }
+
     async fn apply(
         &self,
         pr: Option<(&Path, &BTreeSet<PathBuf>)>,
@@ -1469,6 +1487,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
             selected: vec![],
             within_major: false,
             majors: None,
+            raised: None,
             cutoff,
             provider,
             manifest,
@@ -1560,18 +1579,25 @@ pub(in crate::cli) async fn update(upgrades: &Upgrades, dry_run: bool) -> Result
 }
 
 /// Runs every update: lockfile refreshes and custom providers first, then
-/// the planned edits. Returns the Cargo.lock a release age check verified.
+/// the planned edits. A refresh that would keep one of those from working goes last. Returns the Cargo.lock a release age check verified.
 pub(in crate::cli) async fn run_all(
     upgrades: &Upgrades,
     pr: Option<(&Path, &BTreeSet<PathBuf>)>,
 ) -> Result<Option<(PathBuf, String)>> {
     let mut verified = None;
-    if !upgrades.locks.is_empty() || !upgrades.custom.is_empty() {
-        verified = run_updates(&upgrades.locks, &upgrades.custom, pr).await?;
+    let (after_bump, locks): (Vec<_>, Vec<_>) = (upgrades.locks.iter().cloned())
+        .partition(|lock| upgrades.planned.iter().any(|p| p.goes_before(lock)));
+    if !locks.is_empty() || !upgrades.custom.is_empty() {
+        verified = run_updates(&locks, &upgrades.custom, pr).await?;
     }
     for planned in &upgrades.planned {
         if let Some(lock) = planned.apply(pr).await? {
             verified = Some(lock);
+        }
+    }
+    for lock in after_bump {
+        if let Some(lock) = lock.without_gone_gems()? {
+            run_updates(&[lock], &[], pr).await?;
         }
     }
     for lock in &upgrades.locks {
@@ -1806,6 +1832,7 @@ mod tests {
             selected: vec![],
             within_major: false,
             majors: None,
+            raised: None,
             limits: Default::default(),
             cutoff: None,
             command: DepsCommand {
