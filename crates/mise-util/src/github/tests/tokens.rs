@@ -703,12 +703,22 @@ fn a_token_for_a_host_names_all_its_ports() {
         ("GitHub.MyCompany.com", true),
         ("github.mycompany.com:8443", true),
         ("github.mycompany.com:9443", false),
+        // The usual ports, written out, are not every port either.
+        ("github.mycompany.com:80", false),
+        ("github.mycompany.com:443", false),
         ("git.example.com", false),
     ] {
         assert_eq!(token_names_server(name, &server, false), expected, "{name}");
     }
     let server = url::Url::parse("https://[2001:db8::1]:8443").unwrap();
     assert!(token_names_server("[2001:db8::1]", &server, false));
+    assert!(!token_names_server("[2001:db8::1]:443", &server, false));
+    let server = url::Url::parse("https://github.mycompany.com").unwrap();
+    assert!(token_names_server(
+        "github.mycompany.com:443",
+        &server,
+        false
+    ));
 }
 
 #[test]

@@ -2635,9 +2635,12 @@ pub fn is_known_server(server: &url::Url, any_port: bool) -> bool {
 /// Whether `name`, a key of a file of GitHub tokens, is `server`. One without a
 /// port is for every port of its host.
 fn token_names_server(name: &str, server: &url::Url, any_port: bool) -> bool {
-    let every_port =
-        url::Url::parse(&format!("http://{name}")).is_ok_and(|named| named.port().is_none());
-    tokens::names_server(name, server, any_port || every_port)
+    // Read from the text: a parsed URL does not tell a scheme's own port, written
+    // out, from none.
+    let has_port = name
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()));
+    tokens::names_server(name, server, any_port || !has_port)
 }
 
 /// Whether one of the settings names `server`. A listed Enterprise host is that
