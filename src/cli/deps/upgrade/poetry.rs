@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use eyre::{Result, WrapErr, bail};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail};
 use serde::Deserialize;
 use toml_edit::{Array, Document, DocumentMut, Item, Table, TableLike, Value};
 

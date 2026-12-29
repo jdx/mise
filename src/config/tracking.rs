@@ -3,7 +3,7 @@ use std::fs::{read_dir, remove_file};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::config::{Settings, SettingsExt};
 use crate::dirs::{TRACKED_CONFIGS, TRACKED_STUBS};
@@ -71,7 +71,7 @@ impl Tracker {
             let entry = entry?.path();
             // `tracked_path` alone takes an entry it may not look at for one mise did not write
             let tracked = fs::symlink_metadata(&entry)
-                .map_err(eyre::Report::from)
+                .map_err(jdx_err::Report::from)
                 .and_then(|_| Self::tracked_path(&entry));
             match tracked {
                 Ok(Some(path)) if is_unreadable(&path) => output.push(path),

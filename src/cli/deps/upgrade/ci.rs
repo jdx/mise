@@ -6,7 +6,7 @@ mod kubernetes;
 
 use std::path::{Path, PathBuf};
 
-use eyre::Result;
+use jdx_err::Result;
 
 fn workflow(path: &Path) -> bool {
     path.parent() == Some(Path::new(".github/workflows"))
@@ -58,7 +58,7 @@ pub(super) fn files(root: &Path, actions: bool) -> impl Iterator<Item = Result<P
                 || entry.path().join("action.yml").is_file()
                 || entry.path().join("action.yaml").is_file()
             {
-                Some(Err(eyre::eyre!(
+                Some(Err(jdx_err::err!(
                     "refusing to follow symlink {}",
                     path.display()
                 )))

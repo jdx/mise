@@ -14,7 +14,7 @@ enum Commands {
 }
 
 impl Github {
-    pub(crate) async fn run(self) -> eyre::Result<()> {
+    pub(crate) async fn run(self) -> jdx_err::Result<()> {
         deprecated_at!(
             "2026.5.1",
             "2027.5.0",

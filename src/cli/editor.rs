@@ -1,4 +1,4 @@
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -30,11 +30,9 @@ fn open_in_editor_with(editor: &str, file: &Path) -> Result<()> {
 
 fn split_editor_command(editor: &str) -> Result<(String, Vec<OsString>)> {
     let mut parts = shell_words::split(editor)
-        .map_err(|e| eyre!("failed to parse EDITOR/VISUAL value {:?}: {}", editor, e))?
+        .map_err(|e| err!("failed to parse EDITOR/VISUAL value {:?}: {}", editor, e))?
         .into_iter();
-    let program = parts
-        .next()
-        .ok_or_else(|| eyre!("EDITOR/VISUAL is empty"))?;
+    let program = parts.next().ok_or_else(|| err!("EDITOR/VISUAL is empty"))?;
 
     Ok((program, parts.map(Into::into).collect()))
 }

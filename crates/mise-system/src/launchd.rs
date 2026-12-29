@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 pub use mise_config::launchd::{
     LaunchdCalendarInterval, LaunchdCalendarIntervals, LaunchdResourceLimits, LaunchdTomlConfig,
 };
@@ -176,7 +176,7 @@ impl LaunchdRequest {
             for (event, properties) in events {
                 let value =
                     DefaultsValue::from_toml(&toml::Value::Table(properties)).ok_or_else(|| {
-                        eyre::eyre!(
+                        jdx_err::err!(
                             "{job} `launch_events.{stream}.{event}` contains an unsupported \
                              datetime value; use strings, booleans, numbers, arrays, or tables"
                         )
@@ -822,7 +822,7 @@ fn canonical_process_type(value: &str, job: &str) -> Result<String> {
         .find(|candidate| candidate.eq_ignore_ascii_case(value.trim()))
         .map(|candidate| format!(" (did you mean '{candidate}'?)"))
         .unwrap_or_default();
-    Err(eyre::eyre!(
+    Err(jdx_err::err!(
         "{job} `process_type` must be one of {}, got '{value}'{suggestion}",
         PROCESS_TYPES.join(", ")
     ))

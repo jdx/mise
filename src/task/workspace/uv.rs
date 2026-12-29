@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use eyre::{Context, Result, bail};
 use glob::{MatchOptions, Pattern};
+use jdx_err::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::config::config_file::diagnostic::hide_linked_source_below;
@@ -128,7 +128,7 @@ impl WorkspaceProvider for UvWorkspaceProvider {
                 read_pyproject(context, &pyproject_path, &canonical_root)?
             };
             let project = pyproject.project.as_ref().ok_or_else(|| {
-                eyre::eyre!("uv project at {} is missing [project]", relative.display())
+                jdx_err::err!("uv project at {} is missing [project]", relative.display())
             })?;
             if project.name.is_empty() {
                 bail!(
@@ -507,7 +507,7 @@ fn match_options() -> MatchOptions {
 
 fn relative_root(workspace_root: &Path, project_root: &Path) -> Result<PathBuf> {
     let relative = project_root.strip_prefix(workspace_root).map_err(|_| {
-        eyre::eyre!(
+        jdx_err::err!(
             "uv workspace member {} is outside workspace root {}",
             project_root.display(),
             workspace_root.display()

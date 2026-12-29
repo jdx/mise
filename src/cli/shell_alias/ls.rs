@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 use tabled::Tabled;
 
 use crate::config::Config;

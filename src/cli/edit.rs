@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail, eyre};
 use indoc::formatdoc;
+use jdx_err::{Result, WrapErr, bail, err};
 use mise_interactive_config::{
     BackendInfo, BackendProvider, ConfigResult, InteractiveConfig, ToolInfo, ToolProvider,
     VersionProvider,
@@ -350,7 +350,7 @@ impl Edit {
         // Create the interactive config editor
         let mut editor = if path.exists() {
             pr.set_message("Loading config...".into());
-            InteractiveConfig::open(path.to_path_buf()).map_err(|e| eyre!(e))?
+            InteractiveConfig::open(path.to_path_buf()).map_err(|e| err!(e))?
         } else {
             InteractiveConfig::new(path.to_path_buf())
         };
@@ -407,7 +407,7 @@ impl Edit {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                 return Err(crate::request_exit(130));
             }
-            Err(e) => return Err(eyre!(e)),
+            Err(e) => return Err(err!(e)),
         }
 
         Ok(())

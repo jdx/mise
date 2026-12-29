@@ -1,5 +1,5 @@
-use eyre::{Result, ensure};
 use itertools::Itertools;
+use jdx_err::{Result, ensure};
 
 use crate::audit::sarif;
 use crate::cli::project_tools::{ProjectTools, Resolution};

@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{Config, DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
 use serde_json::json;
@@ -223,7 +223,7 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
             // operation), and why it gave up, and whether that final save
             // happened, is on record for `doctor` and `status`
             let err = match outcome {
-                Ok(_) => eyre::eyre!("no watch could be installed for the tracked set"),
+                Ok(_) => jdx_err::err!("no watch could be installed for the tracked set"),
                 Err(err) => err,
             };
             stop_after_install_failure(&mut capture, &state.tracked, &err, "installed").await;
@@ -661,7 +661,7 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                     if let Some(task) = sync_task.take()
                         && let Ok(joined) = tokio::time::timeout(UPGRADE_SYNC_GRACE, task).await
                     {
-                        let outcome = joined.unwrap_or_else(|err| Err(eyre::eyre!("the sync task stopped unexpectedly: {err}")));
+                        let outcome = joined.unwrap_or_else(|err| Err(jdx_err::err!("the sync task stopped unexpectedly: {err}")));
                         finish_sync(&mut capture, &state.tracked, outcome).await;
                     }
                     // an upgrade happens once, and a watcher started by hand
@@ -723,7 +723,7 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                 sync_task = None;
                 let outcome = match joined {
                     Ok(outcome) => outcome,
-                    Err(err) => Err(eyre::eyre!("the sync task stopped unexpectedly: {err}")),
+                    Err(err) => Err(jdx_err::err!("the sync task stopped unexpectedly: {err}")),
                 };
                 if finish_sync(&mut capture, &state.tracked, outcome).await == Some(true) {
                     // the configuration that arrived may declare more:
@@ -763,7 +763,7 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
             _ = shutdown.wait() => {
                 if let Some(task) = sync_task.take() {
                     // a publication in flight finishes; nothing is started after
-                    let outcome = task.await.unwrap_or_else(|err| Err(eyre::eyre!("the sync task stopped unexpectedly: {err}")));
+                    let outcome = task.await.unwrap_or_else(|err| Err(jdx_err::err!("the sync task stopped unexpectedly: {err}")));
                     finish_sync(&mut capture, &state.tracked, outcome).await;
                 }
                 finish(&mut capture, &state.tracked, Restart::Final).await;
@@ -926,7 +926,7 @@ async fn once_sync(capture: &mut Capture, state: &State) -> bool {
     };
     let outcome = task
         .await
-        .unwrap_or_else(|err| Err(eyre::eyre!("the sync task stopped unexpectedly: {err}")));
+        .unwrap_or_else(|err| Err(jdx_err::err!("the sync task stopped unexpectedly: {err}")));
     finish_sync(capture, &state.tracked, outcome)
         .await
         .is_some()
@@ -1131,7 +1131,7 @@ impl SyncPlan {
 async fn stop_after_install_failure(
     capture: &mut Capture,
     tracked: &TrackedSet,
-    err: &eyre::Report,
+    err: &jdx_err::Report,
     phase: &str,
 ) {
     capture.out.emit(

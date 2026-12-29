@@ -10,8 +10,8 @@ use super::{DaemonSet, runtime};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::task::Task;
 use crate::ui::ctrlc;
-use eyre::{Result, bail};
 use indexmap::{IndexMap, IndexSet};
+use jdx_err::{Result, bail};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -57,7 +57,7 @@ fn project_for_task(project_root: Option<&Path>, task: &Task) -> Result<Option<P
         .or_else(|| project_root.map(Path::to_path_buf))
         .map(Some)
         .ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "task {} requires daemons but has no project root",
                 task.display_name
             )

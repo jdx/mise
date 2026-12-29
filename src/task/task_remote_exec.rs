@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::SystemTime;
 
-use eyre::{Context, Result, bail, eyre};
+use jdx_err::{Context, Result, bail, err};
 use jdx_tar::{Builder, EntryType, Header};
 
 use crate::config::Config;
@@ -332,10 +332,10 @@ impl RemoteExec {
         // only ever under the lock, so nothing is there yet
         self.session
             .set(session)
-            .map_err(|_| eyre!("the host's workspace was opened twice"))?;
+            .map_err(|_| err!("the host's workspace was opened twice"))?;
         self.session
             .get()
-            .ok_or_else(|| eyre!("the host's workspace was not kept"))
+            .ok_or_else(|| err!("the host's workspace was not kept"))
     }
 
     /// End what the task of `job` still runs on the host, after its command here ended
@@ -1146,7 +1146,7 @@ fn append(
     } else if metadata.is_dir() {
         EntryType::Directory
     } else {
-        return Err(eyre!(
+        return Err(err!(
             "it is neither a file, a directory nor a symbolic link"
         ));
     };

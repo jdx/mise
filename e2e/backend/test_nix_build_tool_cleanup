@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Once a nix: tool that mise built works, mise deletes what only its build needed. That
+# needs mise's own store, so this has a home directory with a short path.
+# shellcheck source=e2e/fixtures/nix_build_tool.sh
+source "$ROOT/e2e/fixtures/nix_build_tool.sh"
+home="$nix_tmp/h"
+unset MISE_NIX_ROOT
+export HOME="$home" MISE_DATA_DIR="$home/data"
+mkdir -m 700 "$home" "$MISE_DATA_DIR"
+local_builds="$home/.mpkg/runtime/local"
+records="$home/.mpkg/runtime/builds"
+slot="$MISE_DATA_DIR/installs/nix-sample"
+
+# Everything that only builds need, in all generations.
+inputs() {
+  find "$local_builds" -path '*/store/*' -o -path '*/builds/*' | wc -l
+}
+want() {
+  nixpkgs "$1"
+  tool sample ", build = true" "$1"
+}
+# Let the cleanup of unused builds run again, and find everything unused for a week.
+age() {
+  find "$records" -type f -exec touch -d "9 days ago" {} +
+}
+
+want 1.0
+assert_succeed "MISE_NIX_AUTO_GC=0 mise install"
+[[ $(inputs) != 0 ]] || fail "MISE_NIX_AUTO_GC=0 did not keep the inputs"
+
+# Another mise uses the store, so nothing is deleted.
+exec 9<"$home/.mpkg"
+flock -s 9
+assert_succeed "mise install --force"
+[[ $(inputs) != 0 ]] || fail "the inputs were deleted while the store was in use"
+exec 9<&-
+
+# Then the next build does it, and the tool still works.
+want 2.0
+assert_succeed "mise install"
+[[ $(inputs) == 0 ]] || fail "the inputs are still there"
+[[ -z $(find "$records" -name '.removing-*') ]] || fail "deleted files are left"
+assert_contains "mise x -- sample" "sample 2.0"
+assert_contains "$slot/1.0/bin/sample" "sample 1.0"
+# The finished build is enough to install it again without a network.
+assert_succeed "mise uninstall nix:sample@2.0"
+assert_succeed "MISE_OFFLINE=1 mise install"
+assert_contains "mise x -- sample" "sample 2.0"
+
+# An installed tool stays, however old its build is. An uninstalled one goes after a week.
+want 1.0
+assert_succeed "mise uninstall nix:sample@1.0"
+age
+want 3.0
+assert_succeed "mise install"
+assert "find '$home/.mpkg' -maxdepth 3 -path '*/r/*mise-e2e-sample-*' | sed 's/.*sample-//' | sort | xargs" "2.0 3.0"
+assert_contains "$slot/2.0/bin/sample" "sample 2.0"
+
+# It is then built again from scratch.
+want 1.0
+assert_fail "MISE_OFFLINE=1 mise install"
+assert_contains "mise install 2>&1" "building 2 in the sandbox"
+assert_contains "mise x -- sample" "sample 1.0"
+
+# What a killed build leaves goes with the next build of any tool, or with `mise nix store gc`.
+unfinished() {
+  find "$local_builds" -mindepth 2 -maxdepth 2 -type d | while read -r dir; do
+    [[ -e $dir/receipt ]] || echo "$dir"
+  done | wc -l
+}
+kill_build() {
+  local config
+  config=$(<mise.toml)
+  tool endless ", build = true"
+  mise install >killed.log 2>&1 &
+  local pid=$!
+  for _ in {1..300}; do
+    grep -q "it runs" killed.log && break
+    sleep 0.1
+  done
+  grep -q "it runs" killed.log || fail "$(<killed.log)"
+  [[ $(unfinished) == 1 ]] || fail "there are $(unfinished) unfinished builds, not 1"
+  # A build that runs is left alone.
+  mise nix store gc >/dev/null 2>&1 || true
+  [[ $(unfinished) == 1 ]] || fail "there are $(unfinished) unfinished builds, not 1"
+  kill -9 "$pid"
+  wait "$pid" || true
+  [[ $(unfinished) == 1 ]] || fail "there are $(unfinished) unfinished builds, not 1"
+  echo "$config" >mise.toml
+}
+kill_build
+want 4.0
+assert_succeed "mise install"
+[[ $(unfinished) == 0 ]] || fail "there are $(unfinished) unfinished builds, not 0"
+assert_contains "mise x -- sample" "sample 4.0"
+kill_build
+assert_contains "mise nix store gc --dry-run 2>&1 || true" "unfinished builds: 1"
+[[ $(unfinished) == 1 ]] || fail "there are $(unfinished) unfinished builds, not 1"
+assert_contains "mise nix store gc 2>&1 || true" "unfinished builds: 1"
+[[ $(unfinished) == 0 ]] || fail "there are $(unfinished) unfinished builds, not 0"
+want 1.0
+
+# So is one whose finished build somebody deleted.
+built=$(readlink "$slot/1.0/.mise-nix-build")
+chmod -R u+w "$built"
+rm -rf "$built"
+assert_contains "mise install 2>&1" "building 2 in the sandbox"
+assert_contains "mise x -- sample" "sample 1.0"

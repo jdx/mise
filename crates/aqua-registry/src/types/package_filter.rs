@@ -28,7 +28,7 @@ impl AquaPackage {
 
     fn expr(&self, v: &str, program: &Program) -> Result<Value> {
         let expr = self.expr_parser(v);
-        expr.run(program, &self.expr_ctx(v)).map_err(|e| eyre!(e))
+        expr.run(program, &self.expr_ctx(v)).map_err(|e| err!(e))
     }
 
     pub(super) fn expr_parser(&self, v: &str) -> Environment<'_> {

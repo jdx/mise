@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use eyre::Result;
+use jdx_err::Result;
 use toml_edit::{Document, Item, TableLike};
 
 use super::script::{Found, Name};

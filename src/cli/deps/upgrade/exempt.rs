@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use eyre::{Result, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, bail, err};
 use jiff::Timestamp;
 use serde::Deserialize;
 
@@ -601,7 +601,7 @@ impl Gems<'_> {
             self.dates.insert(name.to_string(), dates);
         }
         let date = self.dates[name].get(version).copied();
-        date.ok_or_else(|| eyre!("rubygems.org does not say when {name} {version} was published"))
+        date.ok_or_else(|| err!("rubygems.org does not say when {name} {version} was published"))
     }
 }
 

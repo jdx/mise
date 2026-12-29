@@ -10,8 +10,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 
 use super::directories::Step as DirectoryStep;
 use super::layout::Roots;
@@ -353,7 +353,7 @@ impl Pull<'_> {
                     && shared_report.unheld.contains_key(&conflict.branch_path)
                 {
                     let entry = tracked.entry_for(&local).ok_or_else(|| {
-                        eyre::eyre!("{} is not tracked here", display_path(&local))
+                        jdx_err::err!("{} is not tracked here", display_path(&local))
                     })?;
                     // Holding a directory holds every file in it: a sibling
                     // missing here would be saved as a deletion, and a stale one
@@ -820,7 +820,7 @@ impl Applying<'_> {
             let current = heads
                 .local
                 .as_deref()
-                .ok_or_else(|| eyre::eyre!("local history disappeared"))?;
+                .ok_or_else(|| jdx_err::err!("local history disappeared"))?;
             // The operation's own protective commit may save the unsaved
             // versions that an explicit --take-remote decision will replace.
             // Permit only changes at those preflighted paths; any other saved
@@ -882,7 +882,7 @@ impl Applying<'_> {
             }
             let candidate = heads
                 .candidate(repo, tree)?
-                .ok_or_else(|| eyre::eyre!("setup branch disappeared"))?;
+                .ok_or_else(|| jdx_err::err!("setup branch disappeared"))?;
             audit_incoming_history(repo, &candidate.commit)?;
         }
         Ok(())
@@ -942,7 +942,7 @@ impl Applying<'_> {
             let remote = heads
                 .remote
                 .as_deref()
-                .ok_or_else(|| eyre::eyre!("setup branch disappeared during adoption"))?;
+                .ok_or_else(|| jdx_err::err!("setup branch disappeared during adoption"))?;
             audit_incoming_history(repo, remote)?;
             repo.update_history_head(remote, None)?;
             self.adopted_head = Some(remote.to_owned());
@@ -1085,7 +1085,7 @@ impl Applying<'_> {
                 .unwrap_or(repo.output_tree_of(remote)?);
             let candidate = heads
                 .candidate(repo, &tree)?
-                .ok_or_else(|| eyre::eyre!("setup branch disappeared during adoption"))?;
+                .ok_or_else(|| jdx_err::err!("setup branch disappeared during adoption"))?;
             candidate.adopt(repo)?;
         }
         Ok(())
@@ -1097,13 +1097,13 @@ impl Applying<'_> {
     /// as a failure stopped the watcher's automatic applies until someone
     /// pulled by hand, though all it had hit was a save landing while it
     /// planned.
-    fn is_stale_before_first_write(&self, error: &eyre::Report) -> bool {
+    fn is_stale_before_first_write(&self, error: &jdx_err::Report) -> bool {
         !self.fresh_adoption
             && self.touched.is_empty()
             && error.downcast_ref::<StalePlan>().is_some()
     }
 
-    fn finish_planned_again(self, error: &eyre::Report) {
+    fn finish_planned_again(self, error: &jdx_err::Report) {
         self.scope.finish(
             Some(format!("{error:#}")),
             Some(Summary {
@@ -1113,7 +1113,7 @@ impl Applying<'_> {
     }
 
     /// Restores what was written and pauses sharing until the failure is looked at.
-    fn record_failure(self, error: &eyre::Report, status: &mut SyncStatus) -> Result<()> {
+    fn record_failure(self, error: &jdx_err::Report, status: &mut SyncStatus) -> Result<()> {
         let Self {
             pull,
             scope,
@@ -1344,7 +1344,7 @@ pub(crate) async fn apply_locked_with_scope(
     tracked.refuse_unusable_exclusions()?;
     let repo = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("applying requires git"))?;
+        .ok_or_else(|| jdx_err::err!("applying requires git"))?;
     let state_dir = store.state_dir();
     if operation_scope.is_none() && !req.dry_run {
         crate::history::scope::recover_before_planning(store, tracked)?;
@@ -1735,14 +1735,14 @@ impl std::fmt::Display for StalePlan {
 
 impl std::error::Error for StalePlan {}
 
-fn stale(reason: impl Into<String>) -> eyre::Report {
-    eyre::Report::new(StalePlan(reason.into()))
+fn stale(reason: impl Into<String>) -> jdx_err::Report {
+    jdx_err::Report::new(StalePlan(reason.into()))
 }
 
 /// Each of these names the path, because a blanket resolution repeats the
 /// reason it could not decide one and by then the path is all it still has.
-fn unusable(path: &Path, what: impl std::fmt::Display) -> eyre::Report {
-    eyre::Report::new(UnusableLive(format!("{} {what}", display_path(path))))
+fn unusable(path: &Path, what: impl std::fmt::Display) -> jdx_err::Report {
+    jdx_err::Report::new(UnusableLive(format!("{} {what}", display_path(path))))
 }
 
 /// Whether a live file read stands for a recorded object. NTFS has no
@@ -1989,15 +1989,15 @@ mod tests {
     }
 
     #[test]
-    fn staged_lookup_batches_checkouts_and_preserves_filename_boundaries() -> eyre::Result<()> {
+    fn staged_lookup_batches_checkouts_and_preserves_filename_boundaries() -> jdx_err::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = crate::history::tracked::normalize_target(temp.path());
         let git = mise_util::git::plumbing_binary().expect("git is required for history tests");
-        let run = |args: &[&str]| -> eyre::Result<()> {
+        let run = |args: &[&str]| -> jdx_err::Result<()> {
             let mut command = std::process::Command::new(git);
             mise_util::git::sanitize_git_command(&mut command);
             let output = command.arg("-C").arg(&root).args(args).output()?;
-            eyre::ensure!(
+            jdx_err::ensure!(
                 output.status.success(),
                 "{}",
                 String::from_utf8_lossy(&output.stderr)

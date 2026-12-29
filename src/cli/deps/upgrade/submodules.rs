@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use async_trait::async_trait;
-use eyre::{ContextCompat, Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{ContextCompat, Result, WrapErr, bail, err};
 use jiff::Timestamp;
 
 use super::DepsUpgrade;
@@ -882,7 +882,7 @@ fn literal(path: &str) -> String {
 
 fn path_text(path: &Path) -> Result<&str> {
     path.to_str()
-        .ok_or_else(|| eyre!("{} is not valid UTF-8", path.display()))
+        .ok_or_else(|| err!("{} is not valid UTF-8", path.display()))
 }
 
 /// Applies `links` to the checkout at `root` for a person to commit.

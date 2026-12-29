@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::Result;
+use jdx_err::Result;
 use serde::{Deserialize, Serialize};
 
 use mise_util::file::{self, display_path};
@@ -559,7 +559,7 @@ pub(crate) fn begin_changes_with(
                 if let Err(err) = super::scope::record_all(entries) {
                     warn!("history: {err:#}");
                 }
-                eyre::bail!(
+                jdx_err::bail!(
                     "cannot safely change {} without a recovery preimage: {reason}",
                     display_path(&path)
                 );

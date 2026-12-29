@@ -8,7 +8,7 @@
 //! syntax tree.
 
 use crate::yaml;
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use std::str::FromStr;
 use yaml_edit::{Mapping, YamlFile, YamlNode};
 
@@ -24,10 +24,10 @@ use yaml_edit::{Mapping, YamlFile, YamlNode};
 /// mapping. Both roots must otherwise be a single mapping.
 pub fn merge_yaml(target: &str, source: &str) -> Result<String> {
     let source_file =
-        YamlFile::from_str(source).map_err(|e| eyre!("failed to parse the YAML source: {e}"))?;
+        YamlFile::from_str(source).map_err(|e| err!("failed to parse the YAML source: {e}"))?;
     let source_map = root_mapping(&source_file, "source", false)?;
     let target_file =
-        YamlFile::from_str(target).map_err(|e| eyre!("failed to parse the YAML target: {e}"))?;
+        YamlFile::from_str(target).map_err(|e| err!("failed to parse the YAML target: {e}"))?;
     let target_map = root_mapping(&target_file, "target", true)?;
     let (Some(source_map), Some(target_map)) = (source_map, target_map) else {
         bail!("the YAML source and target must each hold a mapping at the top level");
@@ -41,7 +41,7 @@ pub fn merge_yaml(target: &str, source: &str) -> Result<String> {
 /// Remove the top-level `keys` from the mapping `text` holds, leaving the rest
 /// as written. A key that is not there is not an error.
 pub fn remove_yaml_keys(text: &str, keys: &[String]) -> Result<String> {
-    let file = YamlFile::from_str(text).map_err(|e| eyre!("failed to parse the YAML: {e}"))?;
+    let file = YamlFile::from_str(text).map_err(|e| err!("failed to parse the YAML: {e}"))?;
     let Some(map) = root_mapping(&file, "target", true)? else {
         bail!("the YAML must hold a mapping at the top level");
     };

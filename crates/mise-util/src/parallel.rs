@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 use mise_settings::Settings;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -31,7 +31,7 @@ where
         jset.spawn(crate::quiet_problems::inherit(task));
     }
     while let Some(result) = jset.join_next().await {
-        let err: eyre::Report = match result {
+        let err: jdx_err::Report = match result {
             Ok(Ok((i, result))) => {
                 results[i] = Some(result);
                 continue;
@@ -101,7 +101,7 @@ mod tests {
                 // the trigger: nudge the sibling into actually running first, so the usual case is
                 // a cancelled *in-flight* task rather than one aborted before it was ever polled
                 yield_until(&VICTIM_STARTED).await;
-                Err(eyre::eyre!("task {i} failed"))
+                Err(jdx_err::err!("task {i} failed"))
             } else {
                 // the victim: finishing this would mean the abort never happened
                 VICTIM_STARTED.store(true, Ordering::SeqCst);

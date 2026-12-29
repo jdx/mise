@@ -16,8 +16,8 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use eyre::Result;
 use futures_util::{StreamExt, future};
+use jdx_err::Result;
 use reqwest::{Body, Response, ResponseBuilderExt};
 
 use super::{MAX_BODY_BYTES, log_url};

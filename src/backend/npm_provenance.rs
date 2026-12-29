@@ -103,12 +103,12 @@ impl NpmAttestation {
 /// provenance whose payload is not (or cannot be read) is an error rather than
 /// being skipped, so a mislabelled bundle cannot stand in for provenance or
 /// hide it.
-fn select_provenance(entries: Vec<NpmAttestation>) -> eyre::Result<Vec<Attestation>> {
+fn select_provenance(entries: Vec<NpmAttestation>) -> jdx_err::Result<Vec<Attestation>> {
     let mut provenance = Vec::new();
     for entry in entries {
         let payload = entry.attestation.matches_predicate_type("provenance");
         if entry.labelled_provenance() && !payload {
-            eyre::bail!(
+            jdx_err::bail!(
                 "an attestation labelled as SLSA provenance does not carry SLSA provenance"
             );
         }
@@ -126,9 +126,9 @@ fn unverified(
     name: &str,
     version: &str,
     why: &str,
-) -> eyre::Result<Option<String>> {
+) -> jdx_err::Result<Option<String>> {
     match pinned {
-        Some(repository) => eyre::bail!(
+        Some(repository) => jdx_err::bail!(
             "npm:{name}@{version} {why}, but mise.lock pins its provenance to {repository}"
         ),
         None => {
@@ -151,7 +151,7 @@ pub(crate) async fn verify_package(
     version: &str,
     integrity: Option<&str>,
     pinned: Option<&str>,
-) -> eyre::Result<Option<String>> {
+) -> jdx_err::Result<Option<String>> {
     let registry = npm_registry::package_registry(config, name).await?;
     let public = npm_registry::is_public_registry(&registry);
     // Another registry is asked only when it is listed as a mirror of the
@@ -222,7 +222,7 @@ pub(crate) async fn verify_package(
     // could forge the 404 too. A body too large to read is refused first, so
     // it never reaches that exception.
     mise_util::http::ensure_json_values_bounded(body.as_bytes())
-        .map_err(|e| eyre::eyre!("npm attestations for {name}@{version} are malformed: {e:#}"))?;
+        .map_err(|e| jdx_err::err!("npm attestations for {name}@{version} are malformed: {e:#}"))?;
     let response: AttestationsResponse = match mise_util::http::parse_json(body.as_bytes()) {
         Ok(response) => response,
         Err(_) if is_not_json(body.as_bytes()) => {
@@ -234,7 +234,7 @@ pub(crate) async fn verify_package(
             return unverified(pinned, name, version, "serves no readable attestations");
         }
         Err(err) => {
-            eyre::bail!("npm attestations for {name}@{version} are malformed: {err:#}")
+            jdx_err::bail!("npm attestations for {name}@{version} are malformed: {err:#}")
         }
     };
     // npm also returns its own publish attestation, which names no repository
@@ -249,17 +249,17 @@ pub(crate) async fn verify_package(
     // against; an older release pinned by sha1 and one with no attestations
     // install as they do with this off.
     let integrity = integrity.ok_or_else(|| {
-        eyre::eyre!("npm:{name}@{version} has no pinned integrity to verify provenance against")
+        jdx_err::err!("npm:{name}@{version} has no pinned integrity to verify provenance against")
     })?;
     let sha512 = sha512_from_integrity(integrity).ok_or_else(|| {
-        eyre::eyre!(
+        jdx_err::err!(
             "npm:{name}@{version} publishes provenance but is pinned by {integrity}, and verifying it needs a sha512 integrity"
         )
     })?;
 
     let mut sources = verify_forge_attestation_sources_for_sha512(&sha512, &provenance)
         .await
-        .map_err(|e| eyre::eyre!("npm provenance for {name}@{version} did not verify: {e}"))?;
+        .map_err(|e| jdx_err::err!("npm provenance for {name}@{version} did not verify: {e}"))?;
     sources.sort();
     sources.dedup();
     debug!(
@@ -270,7 +270,7 @@ pub(crate) async fn verify_package(
         Some(pinned) if sources.iter().any(|source| source == pinned) => {
             Ok(Some(pinned.to_string()))
         }
-        Some(pinned) => eyre::bail!(
+        Some(pinned) => jdx_err::bail!(
             "npm:{name}@{version} was built from {}, but mise.lock pins its provenance to {pinned}",
             sources.join(", ")
         ),
@@ -287,7 +287,7 @@ fn is_not_json(body: &[u8]) -> bool {
         .is_err_and(|e| e.is_syntax() || e.is_eof())
 }
 
-fn is_not_found(err: &eyre::Report) -> bool {
+fn is_not_found(err: &jdx_err::Report) -> bool {
     err.downcast_ref::<reqwest::Error>()
         .and_then(|e| e.status())
         .is_some_and(|s| s == reqwest::StatusCode::NOT_FOUND)

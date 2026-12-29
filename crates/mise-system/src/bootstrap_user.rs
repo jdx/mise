@@ -19,7 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 
 /// The account the bootstrap acts for, set by pull mode. Honored only when
 /// mise runs as root; also what hooks, tasks and templates read

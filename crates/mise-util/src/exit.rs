@@ -1,38 +1,17 @@
 //! Exit statuses requested from deep inside a command, applied once it has unwound.
 
 use crate::cmd::CmdLineRunner;
-use eyre::Report;
+use jdx_err::Report;
 #[cfg(unix)]
 use nix::sys::signal::SIGTERM;
-use std::error::Error;
-use std::fmt::{self, Display, Formatter};
-
-#[derive(Debug)]
-struct ExitRequest {
-    code: i32,
-}
-
-impl Display for ExitRequest {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "exit with status {}", self.code)
-    }
-}
-
-impl Error for ExitRequest {}
 
 /// Request a process status without terminating before callers can unwind.
 pub fn request(code: i32) -> Report {
-    Report::new(ExitRequest { code })
+    Report::exit(code)
 }
 
 pub fn requested_exit_code(err: &Report) -> Option<i32> {
-    err.downcast_ref::<ExitRequest>().map(|exit| exit.code)
-}
-
-/// Whether `err` is the error [`request`] makes. An eyre hook can skip its work
-/// for one: it carries a status, not a failure, and is never printed.
-pub fn is_exit_request(err: &(dyn Error + 'static)) -> bool {
-    err.is::<ExitRequest>()
+    err.requested_exit_code()
 }
 
 pub fn kill_all() {
@@ -72,10 +51,8 @@ mod tests {
     }
 
     #[test]
-    fn tells_exit_requests_from_other_errors() {
-        let exit = ExitRequest { code: 1 };
-        assert!(is_exit_request(&exit));
-        let other = std::io::Error::other("failure");
-        assert!(!is_exit_request(&other));
+    fn non_exit_errors_have_no_requested_exit_code() {
+        let other = Report::new(std::io::Error::other("failure"));
+        assert_eq!(requested_exit_code(&other), None);
     }
 }

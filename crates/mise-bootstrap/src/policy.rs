@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::plan::BootstrapPlan;
 use crate::resource::ResourceId;

@@ -20,8 +20,8 @@ use crate::toolset::ToolVersion;
 use crate::ui::progress_report::SingleReport;
 use crate::{file, minisign, plugins};
 use async_trait::async_trait;
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 use rand::seq::SliceRandom;
 use versions::Versioning;
 use xx::regex;
@@ -139,7 +139,7 @@ impl ZigPlugin {
         let url = match locked_url {
             Some(url) => url,
             None => self.get_tarball_url(tv, &target).await?.ok_or_else(|| {
-                eyre::eyre!("Failed to resolve zig tarball URL for {}", tv.version)
+                jdx_err::err!("Failed to resolve zig tarball URL for {}", tv.version)
             })?,
         };
 
@@ -240,7 +240,7 @@ impl ZigPlugin {
         let trusted_comment = sig.split('\n').nth(2).unwrap_or_default();
         // Verify that this is the desired version using trusted comment to prevent downgrade attacks
         if !trusted_comment.contains(&format!("file:{filename}")) {
-            return Err(eyre::eyre!(
+            return Err(jdx_err::err!(
                 "Expected {}, but signature {}.minisig had:\n{}",
                 filename,
                 base,
@@ -288,7 +288,7 @@ impl ZigPlugin {
         let zig_tarball_url = version_json
             .pointer(&format!("/{version}/{arch}-{os}/tarball"))
             .and_then(|v| v.as_str())
-            .ok_or_else(|| eyre::eyre!("Failed to get zig tarball url from {:?}", json_url))?;
+            .ok_or_else(|| jdx_err::err!("Failed to get zig tarball url from {:?}", json_url))?;
         Ok(zig_tarball_url.to_string())
     }
 
@@ -304,12 +304,12 @@ impl ZigPlugin {
         let version_json: serde_json::Value = HTTP_FETCH.json_cached(json_url).await?;
         let platform_info = version_json
             .pointer(&format!("/{version}/{arch}-{os}"))
-            .ok_or_else(|| eyre::eyre!("Failed to get zig platform info from {:?}", json_url))?;
+            .ok_or_else(|| jdx_err::err!("Failed to get zig platform info from {:?}", json_url))?;
 
         let tarball_url = platform_info
             .get("tarball")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| eyre::eyre!("Failed to get zig tarball url from {:?}", json_url))?
+            .ok_or_else(|| jdx_err::err!("Failed to get zig tarball url from {:?}", json_url))?
             .to_string();
 
         let shasum = platform_info
@@ -388,7 +388,7 @@ impl Backend for ZigPlugin {
             let index_json: serde_json::Value = HTTP_FETCH.json(index).await?;
             let index_obj = index_json
                 .as_object()
-                .ok_or_else(|| eyre::eyre!("Failed to get zig version from {:?}", index))?;
+                .ok_or_else(|| jdx_err::err!("Failed to get zig version from {:?}", index))?;
 
             for (version, data) in index_obj {
                 let date = data.get("date").and_then(|d| d.as_str()).map(String::from);
@@ -497,7 +497,7 @@ impl Backend for ZigPlugin {
         if let Some(ref expected) = locked_provenance
             && !expected.is_minisign()
         {
-            return Err(eyre::eyre!(
+            return Err(jdx_err::err!(
                 "Lockfile requires {expected} provenance for {tv} but minisign was used. \
                      This may indicate a downgrade attack."
             ));

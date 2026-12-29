@@ -1,6 +1,6 @@
 use crate::github;
 use crate::tokens;
-use eyre::bail;
+use jdx_err::bail;
 
 /// Show the GitHub token mise uses for a host
 ///
@@ -65,7 +65,7 @@ pub(crate) struct Github {
 }
 
 impl Github {
-    pub(crate) fn run(self) -> eyre::Result<()> {
+    pub(crate) fn run(self) -> jdx_err::Result<()> {
         if let Some(operation) = &self.git_credential {
             return super::git_credential::run(operation);
         }

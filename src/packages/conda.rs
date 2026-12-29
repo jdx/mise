@@ -6,9 +6,9 @@ use super::provider::CondaGroup as Group;
 use crate::backend::conda::CondaBackend;
 use crate::config::{Settings, SettingsExt};
 use crate::{dirs, file, hash};
-use eyre::{Result, WrapErr, bail, ensure, eyre};
 use jdix_conda::{LockedPackage, solve_group};
 use jdix_core::{Availability, PackageRequest};
+use jdx_err::{Result, WrapErr, bail, ensure, err};
 use rattler_conda_types::{
     Channel, ChannelConfig, GenericVirtualPackage, MatchSpec, PackageNameMatcher, ParseStrictness,
     RepoDataRecord, Subdir, VersionSpec,
@@ -37,7 +37,7 @@ impl Target {
     fn current() -> Result<Self> {
         let config = ChannelConfig::default_with_root_dir(std::env::current_dir()?);
         let channel = Channel::from_str(&Settings::get().conda.channel, &config)
-            .map_err(|_| eyre!("invalid Conda channel for native packages"))?;
+            .map_err(|_| err!("invalid Conda channel for native packages"))?;
         let url = channel.base_url.url();
         ensure!(
             matches!(url.scheme(), "https" | "file")
@@ -102,7 +102,7 @@ impl Target {
         let data = CondaBackend::query_channel(&specs, self.platform, self.channel.clone())
             .await
             .map_err(|_| {
-                eyre!(
+                err!(
                     "failed to fetch native Conda metadata for {}",
                     self.platform
                 )
@@ -213,7 +213,7 @@ pub(super) fn check_lock(group: &Group, requests: &[PackageRequest]) -> Result<(
             .packages
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case(&request.name))
-            .ok_or_else(|| eyre!("missing native package {}", request.name))?;
+            .ok_or_else(|| err!("missing native package {}", request.name))?;
         let spec = VersionSpec::from_str(&request.version, ParseStrictness::Strict)?;
         ensure!(
             spec.matches(&selected.version.parse()?),
@@ -244,7 +244,7 @@ pub(super) fn check_lock(group: &Group, requests: &[PackageRequest]) -> Result<(
 pub(super) fn installed_for(group: &Group, requests: &[PackageRequest]) -> Result<PathBuf> {
     let dir = group_dir(group)?;
     let records = receipt::records(&dir)?
-        .ok_or_else(|| eyre!("missing verified Conda metadata, run mise install"))?;
+        .ok_or_else(|| err!("missing verified Conda metadata, run mise install"))?;
     let target = Target::current()?;
     target
         .host_lock(group)?
@@ -256,20 +256,20 @@ pub(super) fn installed_for(group: &Group, requests: &[PackageRequest]) -> Resul
         )
         .wrap_err("installed Conda group does not match these requests")?;
     receipt::prefix(&dir, receipt::Verification::Metadata)?
-        .ok_or_else(|| eyre!("native Conda packages are not installed"))
+        .ok_or_else(|| err!("native Conda packages are not installed"))
 }
 
 async fn archive(channel: &Channel, package: &LockedPackage, temp: &Path) -> Result<PathBuf> {
     // Called only after verifying the lock against the selected channel.
     let mut url = channel.platform_url(package.subdir.parse()?);
     url.path_segments_mut()
-        .map_err(|_| eyre!("invalid Conda channel"))?
+        .map_err(|_| err!("invalid Conda channel"))?
         .pop_if_empty()
         .push(&package.filename);
     if url.scheme() == "file" {
         return url
             .to_file_path()
-            .map_err(|_| eyre!("invalid local Conda channel"));
+            .map_err(|_| err!("invalid local Conda channel"));
     }
     if Settings::get().offline() {
         let cached = CondaBackend::archive_cache_path(url.as_str());
@@ -289,7 +289,7 @@ async fn archive(channel: &Channel, package: &LockedPackage, temp: &Path) -> Res
     )
     .await
     .map_err(|_| {
-        eyre!(
+        err!(
             "failed to download or verify Conda archive for {}",
             package.name
         )

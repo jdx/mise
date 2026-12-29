@@ -3,8 +3,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use demand::Input;
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use tera::{Kwargs, State, TeraResult, Value};
@@ -221,11 +221,11 @@ impl SecretValues {
             let earlier = earlier
                 .resolution
                 .lock()
-                .map_err(|_| eyre::eyre!("bootstrap secret resolver is unavailable"))?;
+                .map_err(|_| jdx_err::err!("bootstrap secret resolver is unavailable"))?;
             let mut resolution = self
                 .resolution
                 .lock()
-                .map_err(|_| eyre::eyre!("bootstrap secret resolver is unavailable"))?;
+                .map_err(|_| jdx_err::err!("bootstrap secret resolver is unavailable"))?;
             for (name, value) in &earlier.values {
                 let declaration = earlier.declarations.get(name);
                 if declaration.is_some() && resolution.declarations.get(name) == declaration {
@@ -242,7 +242,7 @@ impl SecretValues {
         let resolution = self
             .resolution
             .lock()
-            .map_err(|_| eyre::eyre!("bootstrap secret resolver is unavailable"))?;
+            .map_err(|_| jdx_err::err!("bootstrap secret resolver is unavailable"))?;
         Ok(resolution
             .declarations
             .values()
@@ -305,7 +305,7 @@ impl SecretValues {
             self.render_dotfile_with(config, input, base, config_path, Some(calls.clone()))?;
         let calls = calls
             .lock()
-            .map_err(|_| eyre::eyre!("bootstrap secret resolver is unavailable"))?;
+            .map_err(|_| jdx_err::err!("bootstrap secret resolver is unavailable"))?;
         let found = deferred_counts(&rendered);
         for (name, called) in calls.iter() {
             if found.get(name).copied().unwrap_or(0) < *called {
@@ -327,7 +327,7 @@ impl SecretValues {
         let mut values = BTreeMap::new();
         for name in names {
             let value = resolve_secret(&self.resolution, &used, self.prompt, name)
-                .map_err(|err| eyre::eyre!(err))?;
+                .map_err(|err| jdx_err::err!(err))?;
             values.insert(name.clone(), value);
         }
         self.finish_render(Some(config), used, Ok(String::new()))?;
@@ -476,7 +476,7 @@ impl SecretValues {
         let resolution = self
             .resolution
             .lock()
-            .map_err(|_| eyre::eyre!("bootstrap secret resolver is unavailable"))?;
+            .map_err(|_| jdx_err::err!("bootstrap secret resolver is unavailable"))?;
         if let Some(config) = config {
             config.add_redactions_excluding(
                 resolution.redaction_env.keys().cloned().collect(),
@@ -486,7 +486,7 @@ impl SecretValues {
         }
         let used = used
             .lock()
-            .map_err(|_| eyre::eyre!("bootstrap secret resolver is unavailable"))?;
+            .map_err(|_| jdx_err::err!("bootstrap secret resolver is unavailable"))?;
         let unavailable = used
             .iter()
             .filter_map(|name| resolution.unavailable.get(name))
@@ -611,7 +611,7 @@ fn resolve_secret(
     }
 }
 
-pub(crate) fn is_unavailable(error: &eyre::Report) -> bool {
+pub(crate) fn is_unavailable(error: &jdx_err::Report) -> bool {
     error
         .chain()
         .any(|cause| cause.downcast_ref::<SecretUnavailable>().is_some())
@@ -706,8 +706,8 @@ fn fnox_value(declaration: &SecretDeclaration) -> Result<String> {
     let fnox = declaration
         .fnox
         .as_ref()
-        .ok_or_else(|| eyre::eyre!("no fnox secret is declared"))?;
-    let missing = || eyre::eyre!("fnox is not installed or not on PATH");
+        .ok_or_else(|| jdx_err::err!("no fnox secret is declared"))?;
+    let missing = || jdx_err::err!("fnox is not installed or not on PATH");
     let mut cmd = crate::tool_path::command_in("fnox", &fnox.dir).ok_or_else(missing)?;
     cmd.arg("get");
     if let Some(profile) = &fnox.profile {
@@ -725,7 +725,7 @@ fn fnox_value(declaration: &SecretDeclaration) -> Result<String> {
         if err.kind() == std::io::ErrorKind::NotFound {
             missing()
         } else {
-            eyre::eyre!("failed to run fnox: {err}")
+            jdx_err::err!("failed to run fnox: {err}")
         }
     })?;
     if !output.status.success() {
@@ -742,7 +742,7 @@ fn fnox_output(key: &str, stdout: Vec<u8>) -> Result<String> {
         bail!("`fnox get {key}` found no value");
     }
     let mut value = String::from_utf8(stdout)
-        .map_err(|_| eyre::eyre!("`fnox get {key}` printed non-Unicode data"))?;
+        .map_err(|_| jdx_err::err!("`fnox get {key}` printed non-Unicode data"))?;
     if value.ends_with('\n') {
         value.pop();
     }
@@ -898,7 +898,7 @@ impl ForwardedSecrets {
                 );
             }
             let declaration = declarations.get(&name).cloned().ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "[bootstrap.remote.forward] in {} forwards '{name}', which no [bootstrap.secrets] declares",
                     path.display()
                 )
@@ -987,12 +987,12 @@ impl ForwardedSecrets {
             let cached = self
                 .cache
                 .lock()
-                .map_err(|_| eyre::eyre!("bootstrap secret resolver is unavailable"))?
+                .map_err(|_| jdx_err::err!("bootstrap secret resolver is unavailable"))?
                 .get(&declaration.name)
                 .cloned();
             let value = match cached {
                 Some(value) => value,
-                None => match env_value(declaration).map_err(|detail| eyre::eyre!(detail))? {
+                None => match env_value(declaration).map_err(|detail| jdx_err::err!(detail))? {
                     Some(value) => self.keep(declaration, value)?,
                     None => match &secret.command {
                         Some(command) => {
@@ -1007,7 +1007,7 @@ impl ForwardedSecrets {
                                 .cache
                                 .lock()
                                 .map_err(|_| {
-                                    eyre::eyre!("bootstrap secret resolver is unavailable")
+                                    jdx_err::err!("bootstrap secret resolver is unavailable")
                                 })?
                                 .get(&declaration.name)
                                 .cloned();
@@ -1055,7 +1055,7 @@ impl ForwardedSecrets {
     fn keep(&self, declaration: &SecretDeclaration, value: String) -> Result<String> {
         self.cache
             .lock()
-            .map_err(|_| eyre::eyre!("bootstrap secret resolver is unavailable"))?
+            .map_err(|_| jdx_err::err!("bootstrap secret resolver is unavailable"))?
             .insert(declaration.name.clone(), value.clone());
         Ok(value)
     }
@@ -1103,7 +1103,7 @@ async fn run_secret_command(
         .kill_on_drop(true)
         .spawn()
         .map_err(|err| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "bootstrap secret '{name}': failed to run its command with {program}: {err}"
             )
         })?;
@@ -1126,7 +1126,7 @@ async fn run_secret_command(
         bail!("bootstrap secret '{name}': its command failed with {status}");
     }
     let mut value = String::from_utf8(output).map_err(|_| {
-        eyre::eyre!("bootstrap secret '{name}': its command printed non-Unicode data")
+        jdx_err::err!("bootstrap secret '{name}': its command printed non-Unicode data")
     })?;
     // like a shell's command substitution
     let trimmed = value.trim_end_matches(['\n', '\r']).len();

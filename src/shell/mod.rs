@@ -216,8 +216,8 @@ pub const EXAMPLE_SHELL: &str = "zsh";
 ///
 /// `how` is the caller's own instruction, because the commands differ: `mise activate` takes the
 /// shell as an argument, `mise hook-env` takes `--shell`, and `mise shell` takes neither.
-pub fn require_shell(shell: Option<ShellType>, how: &str) -> eyre::Result<Box<dyn Shell>> {
-    get_shell(shell).ok_or_else(|| eyre::eyre!(no_shell_error(how)))
+pub fn require_shell(shell: Option<ShellType>, how: &str) -> jdx_err::Result<Box<dyn Shell>> {
+    get_shell(shell).ok_or_else(|| jdx_err::err!(no_shell_error(how)))
 }
 
 /// Split out from [`require_shell`] so it can be tested: the detection it fails on reads

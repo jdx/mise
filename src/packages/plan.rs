@@ -3,7 +3,7 @@ use crate::config::{Config, SettingsExt};
 use crate::lock_file::LockFile;
 use crate::lockfile::Lockfile;
 use crate::platform::Platform;
-use eyre::{Result, ensure};
+use jdx_err::{Result, ensure};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -202,7 +202,7 @@ impl Plan {
                 let groups = file
                     .native_packages_mut()
                     .get_mut(platform)
-                    .ok_or_else(|| eyre::eyre!("native package lock changed concurrently"))?;
+                    .ok_or_else(|| jdx_err::err!("native package lock changed concurrently"))?;
                 for (id, expected) in stale {
                     ensure!(
                         groups.get(id) == Some(expected),

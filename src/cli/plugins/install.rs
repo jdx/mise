@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use color_eyre::eyre::{Result, bail, eyre};
 use contracts::ensures;
 use heck::ToKebabCase;
+use jdx_err::{Result, bail, err};
 use tokio::{sync::Semaphore, task::JoinSet};
 use url::Url;
 
@@ -241,7 +241,7 @@ fn get_name_from_url(url: &str) -> Result<String> {
     } else if let Some(name) = url.split('/').next_back().map(|s| s.to_string()) {
         name
     } else {
-        return Err(eyre!("could not infer plugin name from url: {}", url));
+        return Err(err!("could not infer plugin name from url: {}", url));
     };
     let name = name.strip_prefix("asdf-").unwrap_or(&name);
     let name = name.strip_prefix("mise-").unwrap_or(name);

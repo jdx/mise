@@ -46,7 +46,7 @@ pub(crate) struct Token {
 }
 
 impl Token {
-    pub(crate) fn run(self) -> eyre::Result<()> {
+    pub(crate) fn run(self) -> jdx_err::Result<()> {
         Github::from(self).run()
     }
 }

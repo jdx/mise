@@ -11,8 +11,8 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use jiff::Timestamp;
 use pep508_rs::{MarkerEnvironment, MarkerTree};
 use regex::Regex;
@@ -399,7 +399,7 @@ impl Compile {
                 (true, Some(value)) => Some(value),
                 (true, None) => {
                     let value = args.next();
-                    Some(*value.ok_or_else(|| eyre!("{name} has no value in `{command}`"))?)
+                    Some(*value.ok_or_else(|| err!("{name} has no value in `{command}`"))?)
                 }
                 (false, None) => None,
                 (false, Some(_)) => bail!("{name} takes no value in `{command}`"),
@@ -523,14 +523,14 @@ impl Run<'_> {
 }
 
 /// Why `program` failed, by what it wrote.
-fn failure(program: &str, output: &std::process::Output) -> eyre::Report {
+fn failure(program: &str, output: &std::process::Output) -> jdx_err::Report {
     let said = String::from_utf8_lossy(&output.stderr);
     if said.contains("--uploaded-prior-to") && said.contains("no such option") {
-        return eyre!(
+        return err!(
             "--minimum-release-age requires pip 26.0 or newer; upgrade it or use --minimum-release-age 0s"
         );
     }
-    eyre!("{program} could not resolve the update: {}", said.trim())
+    err!("{program} could not resolve the update: {}", said.trim())
 }
 
 /// The requirements files of a project, by path relative to it.
@@ -1363,7 +1363,7 @@ fn is_constraints(path: &Path) -> bool {
     name.is_some_and(|name| name.to_ascii_lowercase().contains("constraints"))
 }
 
-fn is_missing(err: &eyre::Report) -> bool {
+fn is_missing(err: &jdx_err::Report) -> bool {
     let err = err
         .chain()
         .find_map(|err| err.downcast_ref::<std::io::Error>());

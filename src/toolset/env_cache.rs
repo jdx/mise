@@ -9,8 +9,8 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Key, KeyInit, Nonce,
     aead::{Aead, Generate},
 };
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::env_directive::venv::{SeenVenvs, reuse_venvs};
@@ -56,11 +56,11 @@ fn get_encryption_key() -> Option<[u8; 32]> {
 
 fn encrypt_data(data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>> {
     let cipher = ChaCha20Poly1305::new_from_slice(key)
-        .map_err(|e| eyre::eyre!("failed to create cipher: {}", e))?;
+        .map_err(|e| jdx_err::err!("failed to create cipher: {}", e))?;
     let nonce = Nonce::generate();
     let ciphertext = cipher
         .encrypt(&nonce, data)
-        .map_err(|e| eyre::eyre!("encryption failed: {}", e))?;
+        .map_err(|e| jdx_err::err!("encryption failed: {}", e))?;
 
     // Format: nonce || ciphertext
     let mut result = nonce.to_vec();
@@ -74,15 +74,15 @@ fn decrypt_data(data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>> {
     }
 
     let nonce =
-        Nonce::try_from(&data[..12]).map_err(|e| eyre::eyre!("failed to read nonce: {}", e))?;
+        Nonce::try_from(&data[..12]).map_err(|e| jdx_err::err!("failed to read nonce: {}", e))?;
     let ciphertext = &data[12..];
 
     let cipher = ChaCha20Poly1305::new_from_slice(key)
-        .map_err(|e| eyre::eyre!("failed to create cipher: {}", e))?;
+        .map_err(|e| jdx_err::err!("failed to create cipher: {}", e))?;
 
     let plaintext = cipher
         .decrypt(&nonce, ciphertext)
-        .map_err(|e| eyre::eyre!("decryption failed: {}", e))?;
+        .map_err(|e| jdx_err::err!("decryption failed: {}", e))?;
     Ok(plaintext)
 }
 

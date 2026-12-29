@@ -7,7 +7,7 @@ use crate::task::task_context_builder::TaskContextBuilder;
 use crate::task::task_script_parser::subcommand_name_from_parse;
 use crate::toolset::PROJECT_TOOLS_ONLY_ENV;
 use crate::toolset::env_cache::CachedEnv;
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::iter::once;
 use std::path::PathBuf;
@@ -457,7 +457,7 @@ impl TaskExecutor {
             let po = usage::Parser::new(spec)
                 .with_env(env_map)
                 .parse(&args)
-                .map_err(|err| eyre!(err))?;
+                .map_err(|err| err!(err))?;
             for (k, v) in po.as_env() {
                 trace!("Adding key {} value {} in env", k, v);
                 env.insert(k, v);

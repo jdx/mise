@@ -6,7 +6,6 @@
 
 use crate::config::SettingsExt;
 use std::{
-    panic,
     process::ExitCode,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -14,9 +13,8 @@ use std::{
 
 use crate::cli::Cli;
 use crate::version::VERSION;
-use color_eyre::{Section, SectionExt};
-use eyre::Report;
 use indoc::indoc;
+use jdx_err::{ColorChoice, Mode, PanicHook, Renderer, Report};
 
 #[macro_use]
 extern crate mise;
@@ -115,12 +113,7 @@ fn main() -> ExitCode {
         #[cfg(not(windows))]
         return exit::status(code);
     }
-    // Before the hook-env fast path: anything that builds an `eyre::Report` there makes eyre
-    // install its default handler, after which this install fails (mise#14954).
-    if let Err(err) = install_error_hooks() {
-        eprintln!("Error: {err:?}");
-        return exit::status(1);
-    }
+    install_panic_hook();
     if cli::Cli::exit_early_for_unchanged_hook_env(&early_args) {
         return ExitCode::SUCCESS;
     }
@@ -167,10 +160,8 @@ fn main() -> ExitCode {
             }
             None => {
                 // Printed outside the logger, so redacted here as the logger would.
-                eprintln!(
-                    "Error: {}",
-                    mise_util::redactions::redact_output(&format!("{err:?}"))
-                );
+                let rendered = make_renderer(Mode::Verbose).render(&err);
+                safe_eprintln!("{rendered}");
                 (1, false)
             }
         },
@@ -189,65 +180,27 @@ fn main() -> ExitCode {
     }
 }
 
-fn install_error_hooks() -> eyre::Result<()> {
-    // Configure color-eyre based on color preferences
-    let hook_builder = if *env::CLICOLOR == Some(false) {
-        // Use blank theme (no colors) when colors are disabled
-        color_eyre::config::HookBuilder::new().theme(color_eyre::config::Theme::new())
-    } else {
-        color_eyre::config::HookBuilder::default()
-    };
-    // The hook below wraps color-eyre's, so a captured backtrace starts with the
-    // frames of both closures and the boxed calls between them. color-eyre hides
-    // its own frames by name but not these, so drop everything up to the last of
-    // them. A panic never passes through the wrapper, so this leaves its trace as is.
-    let hook_builder = hook_builder.add_frame_filter(Box::new(|frames| {
-        let wrapper = frames.iter().rposition(|frame| {
-            frame.name.as_deref().is_some_and(|name| {
-                name.contains("install_error_hooks") || name.contains("EyreHandler")
-            })
-        });
-        if let Some(last) = wrapper {
-            frames.drain(..=last);
-        }
-    }));
-    let (panic_hook, eyre_hook) = hook_builder.into_hooks();
-    // color-eyre resolves a backtrace for every report when RUST_BACKTRACE or
-    // RUST_LIB_BACKTRACE is set, which reads the symbols of the whole binary.
-    // A requested exit is a report nobody prints, so it skips the hook.
-    let eyre_hook = eyre_hook.into_eyre_hook();
-    eyre::set_hook(Box::new(move |err| {
-        if mise_util::exit::is_exit_request(err) {
-            Box::new(ExitRequestHandler)
-        } else {
-            eyre_hook(err)
-        }
-    }))?;
-    install_panic_hook(panic_hook);
-    Ok(())
-}
-
-/// The eyre handler for a requested exit: just its message, no backtrace.
-struct ExitRequestHandler;
-
-impl eyre::EyreHandler for ExitRequestHandler {
-    fn debug(
-        &self,
-        error: &(dyn std::error::Error + 'static),
-        f: &mut std::fmt::Formatter<'_>,
-    ) -> std::fmt::Result {
-        write!(f, "{error}")
+fn color_choice() -> ColorChoice {
+    match *env::CLICOLOR {
+        Some(false) => ColorChoice::Never,
+        Some(true) => ColorChoice::Always,
+        None => ColorChoice::Auto,
     }
 }
 
-async fn main_() -> eyre::Result<()> {
+fn make_renderer(mode: Mode) -> Renderer {
+    Renderer::new()
+        .mode(mode)
+        .color(color_choice())
+        .redactor(mise_util::redactions::redact_output)
+        .footer(format!("Version: {}", *VERSION))
+}
+
+async fn main_() -> jdx_err::Result<()> {
     let _downloads = http::InvocationDownloads;
     measure!("main", {
         let args = env::args_safe();
-        match Cli::run(&args)
-            .await
-            .with_section(|| VERSION.to_string().header("Version:"))
-        {
+        match Cli::run(&args).await {
             Ok(()) => Ok(()),
             Err(err) => handle_err(err),
         }?;
@@ -258,7 +211,7 @@ async fn main_() -> eyre::Result<()> {
     Ok(())
 }
 
-fn handle_err(err: Report) -> eyre::Result<()> {
+fn handle_err(err: Report) -> jdx_err::Result<()> {
     // Startup queues warnings found before the logger exists and flushes them once CLI flags are
     // known. Half a dozen steps sit between those two points and any of them can fail — a bad flag,
     // an unusable `--cd`, an untrusted config — so this is where a queued diagnostic gets its last
@@ -275,9 +228,7 @@ fn handle_err(err: Report) -> eyre::Result<()> {
     if exit::requested_exit_code(&err).is_some() {
         return Err(err);
     }
-    if let Some(err) = err.downcast_ref::<std::io::Error>()
-        && err.kind() == std::io::ErrorKind::BrokenPipe
-    {
+    if err.is_broken_pipe() {
         return Ok(());
     }
     if is_interrupted_io_error(&err) {
@@ -285,13 +236,14 @@ fn handle_err(err: Report) -> eyre::Result<()> {
         return Err(request_exit(130));
     }
 
-    // Check for miette diagnostic errors and render them specially
-    if let Some(diagnostic) = err.downcast_ref::<config::config_file::diagnostic::MiseDiagnostic>()
-    {
-        safe_eprintln!(
-            "{}",
-            mise_util::redactions::redact_output(diagnostic.render())
-        );
+    // Render source-span diagnostics (such as TOML parse errors) with snippets directly.
+    if !err.labels().is_empty() {
+        let mode = if *env::MISE_FRIENDLY_ERROR {
+            Mode::Friendly
+        } else {
+            Mode::Verbose
+        };
+        safe_eprintln!("{}", make_renderer(mode).render(&err));
         return Err(request_exit(1));
     }
 
@@ -303,11 +255,14 @@ fn handle_err(err: Report) -> eyre::Result<()> {
         return Err(request_exit(1));
     }
     let async_backtrace = async_backtrace::taskdump_tree(true);
-    Err(err.section(async_backtrace.header("Async Tasks")))
+    if !async_backtrace.trim().is_empty() {
+        return Err(err.verbose_section("Async Tasks", async_backtrace));
+    }
+    Err(err)
 }
 
 fn show_github_rate_limit_err(err: &Report) {
-    let msg = format!("{err:?}");
+    let msg = format!("{err:#}");
     if msg.contains("HTTP status client error (403 Forbidden) for url (https://api.github.com") {
         warn!(
             "GitHub API returned a 403 Forbidden error. This is most commonly caused by exceeding the rate limit, though other causes (e.g. insufficient token permissions) are possible."
@@ -326,17 +281,19 @@ fn display_friendly_err(err: &Report) {
     for message in errors::cause_messages(err) {
         error!("{message}");
     }
+    for help in err.help_messages() {
+        error!("help: {help}");
+    }
+    for note in err.notes() {
+        error!("note: {note}");
+    }
     error!("Version: {}", *VERSION);
     let msg = ui::style::edim("Run with --verbose or MISE_VERBOSE=1 for more information");
     error!("{msg}");
 }
 
 fn is_interrupted_io_error(err: &Report) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
-    })
+    err.is_cancelled()
 }
 
 fn stop_multi_progress() {
@@ -347,61 +304,58 @@ fn stop_multi_progress() {
 
 static ASYNC_PANIC_OCCURRED: AtomicBool = AtomicBool::new(false);
 
-fn install_panic_hook(panic_hook: color_eyre::config::PanicHook) {
-    panic::set_hook(Box::new(move |panic_info| {
-        // Serious release builds abort after this hook returns, so destructors
-        // and catch_unwind cleanup will not run. Terminate registered child
-        // process trees synchronously while we still can.
-        #[cfg(panic = "abort")]
-        cmd::kill_all_on_panic();
-
-        if tokio::runtime::Handle::try_current().is_ok()
-            && !ASYNC_PANIC_OCCURRED.swap(true, Ordering::SeqCst)
-        {
-            let bt = async_backtrace::backtrace();
-            let mut bt_buffer = String::new();
-            if let Some(bt) = bt {
-                let locations = &*bt;
-                for (index, loc) in locations.iter().enumerate() {
-                    bt_buffer.push_str(&format!("{index:3}: {loc:?}\n"));
+fn install_panic_hook() {
+    PanicHook::new()
+        .app("mise", VERSION.to_string())
+        .issues_url("https://github.com/jdx/mise/issues")
+        .color(color_choice())
+        .on_panic(|| {
+            // Serious release builds abort after this hook returns, so destructors
+            // and catch_unwind cleanup will not run. Terminate registered child
+            // process trees synchronously while we still can.
+            #[cfg(panic = "abort")]
+            cmd::kill_all_on_panic();
+        })
+        .extra_section(|_| {
+            if tokio::runtime::Handle::try_current().is_ok()
+                && !ASYNC_PANIC_OCCURRED.swap(true, Ordering::SeqCst)
+            {
+                let mut bt_buffer = String::new();
+                if let Some(bt) = async_backtrace::backtrace() {
+                    for (index, loc) in bt.iter().enumerate() {
+                        bt_buffer.push_str(&format!("{index:3}: {loc:?}\n"));
+                    }
+                } else {
+                    bt_buffer.push_str("[no accessible async backtrace]\n");
                 }
+                // An aborting panic cannot wait for every running task to reach a
+                // frame boundary: some may be blocked on the panicking task, and
+                // the process must return from this hook to reach abort.
+                let all = async_backtrace::taskdump_tree(cfg!(panic = "unwind"));
+                Some((
+                    "Async Backtrace".to_string(),
+                    format!("{bt_buffer}\n------- TASK DUMP TREE -------\n{all}"),
+                ))
             } else {
-                bt_buffer.push_str("[no accessible async backtrace]");
+                None
             }
-            // An aborting panic cannot wait for every running task to reach a
-            // frame boundary: some may be blocked on the panicking task, and
-            // the process must return from this hook to reach abort.
-            let all = async_backtrace::taskdump_tree(cfg!(panic = "unwind"));
-            // A panic hook must never panic: a panic while the hook runs
-            // aborts the process with SIGABRT.
-            safe_eprintln!(
-                "=== Async Backtrace (panic occurred in tokio runtime) ===\n\
-                {bt_buffer}\n\
-                ------- TASK DUMP TREE -------\n\
-                {all}\n\
-                === End Async Backtrace ===\n"
-            );
-        }
-
-        // color_eyre's own panic hook prints its report with eprintln!, which
-        // panics when stderr is unwritable — render the report ourselves
-        // instead of chaining to it
-        safe_eprintln!("{}", panic_hook.panic_report(panic_info));
-    }));
+        })
+        .redactor(mise_util::redactions::redact_output)
+        .install();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eyre::eyre;
+    use jdx_err::err;
 
     #[test]
     fn detects_interrupted_io_error() {
-        assert!(is_interrupted_io_error(&eyre!(std::io::Error::new(
+        assert!(is_interrupted_io_error(&err!(std::io::Error::new(
             std::io::ErrorKind::Interrupted,
             "user cancelled"
         ))));
-        assert!(!is_interrupted_io_error(&eyre!(std::io::Error::other(
+        assert!(!is_interrupted_io_error(&err!(std::io::Error::other(
             "user cancelled"
         ))));
     }

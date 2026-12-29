@@ -24,14 +24,14 @@ pub trait TaskOutputsExt {
         tera: &mut TeraEngine,
         ctx: &tera::Context,
         defer_usage: bool,
-    ) -> eyre::Result<RawOutputTemplates>;
+    ) -> jdx_err::Result<RawOutputTemplates>;
     fn re_render_with_env(
         &mut self,
         raw: &mut RawOutputTemplates,
         path_env: &mut Option<std::collections::BTreeMap<String, String>>,
         env: &indexmap::IndexMap<String, String>,
         config_root: &std::path::Path,
-    ) -> eyre::Result<()>;
+    ) -> jdx_err::Result<()>;
 }
 
 impl TaskOutputsExt for TaskOutputs {
@@ -64,7 +64,7 @@ impl TaskOutputsExt for TaskOutputs {
         tera: &mut TeraEngine,
         ctx: &tera::Context,
         defer_usage: bool,
-    ) -> eyre::Result<RawOutputTemplates> {
+    ) -> jdx_err::Result<RawOutputTemplates> {
         match self {
             TaskOutputs::Files(files) => {
                 let raw = files.clone();
@@ -91,7 +91,7 @@ impl TaskOutputsExt for TaskOutputs {
         path_env: &mut Option<std::collections::BTreeMap<String, String>>,
         env: &indexmap::IndexMap<String, String>,
         config_root: &std::path::Path,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         // Keep the dependency-level environment for the later usage render of
         // both sources and outputs. Sources share this context because the env
         // override applies to the task invocation as a whole.

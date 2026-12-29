@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 
 use age::ssh;
 use age::{Decryptor, Encryptor, Identity, IdentityFile, Recipient};
-use eyre::{Result, bail, eyre};
 use indexmap::IndexSet;
+use jdx_err::{Result, bail, err};
 
 use crate::file::{self, display_path, replace_path};
 use crate::{dirs, env};
@@ -189,7 +189,7 @@ pub fn encrypt_bytes(
     }
     let encryptor =
         Encryptor::with_recipients(recipients.iter().map(|r| r.as_ref() as &dyn Recipient))
-            .map_err(|e| eyre!("creating the age encryptor: {e}"))?;
+            .map_err(|e| err!("creating the age encryptor: {e}"))?;
     let mut out = Vec::new();
     let mut writer = encryptor.wrap_output(&mut out)?;
     writer.write_all(&compressed)?;
@@ -307,7 +307,7 @@ pub fn parse_recipient_mode(
         return trimmed
             .parse::<age::tagpq::Recipient>()
             .map(|r| Some(Box::new(r) as Box<dyn Recipient + Send>))
-            .map_err(|e| eyre!("invalid tagged post-quantum age recipient: {e}"));
+            .map_err(|e| err!("invalid tagged post-quantum age recipient: {e}"));
     }
     // `age1pq1…` is also a well-formed plugin recipient (for a plugin named
     // `pq`), so it has to be claimed before the plugin check below.
@@ -315,7 +315,7 @@ pub fn parse_recipient_mode(
         return trimmed
             .parse::<age::pq::Recipient>()
             .map(|r| Some(Box::new(r) as Box<dyn Recipient + Send>))
-            .map_err(|e| eyre!("invalid post-quantum age recipient {trimmed:?}: {e}"));
+            .map_err(|e| err!("invalid post-quantum age recipient {trimmed:?}: {e}"));
     }
     if trimmed.starts_with("age1") && trimmed.parse::<age::plugin::Recipient>().is_err() {
         classic::x25519(trimmed).map(Some)
@@ -323,12 +323,12 @@ pub fn parse_recipient_mode(
         classic::ssh(trimmed).map(Some)
     } else if let Ok(recipient) = trimmed.parse::<age::plugin::Recipient>() {
         if !interactive {
-            return Err(eyre!(
+            return Err(err!(
                 "plugin-dependent age recipients require interactive synchronization; use a native age, SSH, or tagged public recipient for background encryption"
             ));
         }
         let plugin = PluginRecipient::new(&recipient)
-            .map_err(|hint| eyre!("cannot encrypt to {trimmed}: {hint}"))?;
+            .map_err(|hint| err!("cannot encrypt to {trimmed}: {hint}"))?;
         Ok(Some(Box::new(plugin)))
     } else {
         Ok(None)
@@ -345,25 +345,25 @@ pub fn parse_recipient_mode(
 )]
 mod classic {
     use age::Recipient;
-    use eyre::{Result, eyre};
+    use jdx_err::{Result, err};
 
     pub(super) fn x25519(s: &str) -> Result<Box<dyn Recipient + Send>> {
         s.parse::<age::x25519::Recipient>()
             .map(|r| Box::new(r) as Box<dyn Recipient + Send>)
-            .map_err(|e| eyre!("invalid age recipient {s:?}: {e}"))
+            .map_err(|e| err!("invalid age recipient {s:?}: {e}"))
     }
 
     pub(super) fn tag(s: &str) -> Result<Box<dyn Recipient + Send>> {
         s.parse::<age::tag::Recipient>()
             .map(|r| Box::new(r) as Box<dyn Recipient + Send>)
-            .map_err(|e| eyre!("invalid tagged age recipient: {e}"))
+            .map_err(|e| err!("invalid tagged age recipient: {e}"))
     }
 
     /// The age crate validates the key material.
     pub(super) fn ssh(s: &str) -> Result<Box<dyn Recipient + Send>> {
         s.parse::<age::ssh::Recipient>()
             .map(|r| Box::new(r) as Box<dyn Recipient + Send>)
-            .map_err(|e| eyre!("invalid SSH recipient: {e:?}"))
+            .map_err(|e| err!("invalid SSH recipient: {e:?}"))
     }
 }
 
@@ -567,7 +567,7 @@ pub fn decrypt_sync(ciphertext: &[u8], interactive: bool) -> Result<Vec<u8>> {
                     .map_err(Into::into)
             })
             .join()
-            .map_err(|_| eyre!("age decryption worker failed"))?
+            .map_err(|_| err!("age decryption worker failed"))?
     })
 }
 

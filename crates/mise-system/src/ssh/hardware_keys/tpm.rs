@@ -369,7 +369,7 @@ pub(super) fn create(account: &Account, name: &str, state: &KeyState) -> Result<
         let key = read(&sealed_path)?
             .and_then(|pem| SealedKey::from_pem(&pem)?.public_key())
             .ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "{} is a kind of key that ssh does not know, so it has no .pub file",
                     sealed_path.display()
                 )
@@ -391,7 +391,7 @@ fn new_key(tpm: &mut dyn Tpm, comment: &str) -> Result<(String, AuthorizedKey)> 
     let key = SealedKey::from_pem(&pem)
         .filter(|key| key.unusable.is_none())
         .and_then(|key| key.public_key())
-        .ok_or_else(|| eyre::eyre!("the TPM made a key that mise cannot use"))?;
+        .ok_or_else(|| jdx_err::err!("the TPM made a key that mise cannot use"))?;
     Ok((pem, key))
 }
 
