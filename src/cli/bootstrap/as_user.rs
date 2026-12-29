@@ -150,12 +150,13 @@ impl BootstrapRunHook {
         if !self.dry_run {
             return hook.run(&*config).await;
         }
-        // this is the staging copy, gone after the dry run; the real run uses
-        // the one beside it
-        let shown = dir.with_file_name(COPY_DIR);
+        // this is `<base>/<staging>/config`, gone after the dry run; the real
+        // run uses `<base>/config`
+        let staging = dir.parent().unwrap_or(&dir);
+        let base = staging.parent().unwrap_or(staging);
         let command = hook
             .preview(&*config)?
-            .replace(&*dir.to_string_lossy(), &shown.to_string_lossy());
+            .replace(&*staging.to_string_lossy(), &base.to_string_lossy());
         // root set this one to the account's name
         let user = std::env::var("USER").unwrap_or_default();
         miseprintln!("{command} # as {user}");
@@ -369,8 +370,16 @@ impl BootstrapAsUser {
             .prefix(".config-")
             .tempdir_in(&ceiling)
             .wrap_err("creating a directory for the configuration")?;
+        // a dry run uses this copy, so it has the name of the real one: a
+        // template can ask for that
+        let staged = if self.dry_run {
+            staging.path().join(COPY_DIR)
+        } else {
+            staging.path().to_path_buf()
+        };
+        std::fs::create_dir_all(&staged)?;
         #[cfg(unix)]
-        bootstrap_user::unpack_tree(std::io::stdin().lock(), staging.path())?;
+        bootstrap_user::unpack_tree(std::io::stdin().lock(), &staged)?;
         let config = ceiling.join(COPY_DIR);
         // The first part of a root run replaces the copy. A later part lays
         // root's copy over it: what a root hook has changed in root's
@@ -394,11 +403,7 @@ impl BootstrapAsUser {
             config.is_dir() && std::fs::read_to_string(&run_file).is_ok_and(|run| run == self.run);
         // A dry run previews from the staging copy: dotfiles linked into the
         // live copy must not change before a real apply.
-        let workdir = if self.dry_run {
-            staging.path().to_path_buf()
-        } else {
-            config.clone()
-        };
+        let workdir = if self.dry_run { staged } else { config.clone() };
         let mut now = Digests::new();
         if !self.dry_run {
             now = digests_of(staging.path());

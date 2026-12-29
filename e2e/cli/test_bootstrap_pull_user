@@ -146,6 +146,7 @@ assert_fail "$as_user <'$PWD/config.tar'"
 rm ~/account-hook
 assert_contains "USER=me $as_user --dry-run --hook '$hook' <'$PWD/config.tar'" "'sh scripts/setup.sh $copy' # as me"
 assert_contains "$as_user --dry-run --hook '${hook/sh scripts*root \}\}/echo {{ env.HOME \}\}}' <'$PWD/config.tar'" "'echo $HOME' # as"
+assert_contains "$as_user --dry-run --hook '${hook/config_root/config_root | basename}' <'$PWD/config.tar'" "'sh scripts/setup.sh config' # as"
 assert_fail "test -e ~/account-hook"
 
 # the account that runs bootstrap itself is already the one the hook names
