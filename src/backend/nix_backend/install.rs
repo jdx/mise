@@ -19,8 +19,10 @@ use tokio_util::io::{StreamReader, SyncIoBridge};
 
 type Reader = Box<dyn Read>;
 
+/// Also for the inputs of a flake, so it doesn't name a Nix cache. The error around it
+/// has the URL.
 #[derive(Debug, thiserror::Error)]
-#[error("Nix cache returned {0}")]
+#[error("the server returned {0}")]
 pub(super) struct HttpStatus(pub(super) reqwest::StatusCode);
 
 /// The cache works, and it has no build of the output itself, which this names. A missing

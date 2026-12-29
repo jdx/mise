@@ -30,13 +30,22 @@ const REMOVING: &str = ".removing-";
 enum Pass {
     /// Does a little, says nothing, and nothing at all while something uses the root.
     Automatic,
-    /// Does everything and lists it.
-    OnDemand { dry_run: bool },
+    /// Does everything and lists it, with `now` without waiting for [GRACE]. The locks and
+    /// markers tell what is in use.
+    OnDemand { dry_run: bool, now: bool },
 }
 
 impl Pass {
     fn is_dry_run(self) -> bool {
-        self == Pass::OnDemand { dry_run: true }
+        matches!(self, Pass::OnDemand { dry_run: true, .. })
+    }
+
+    /// How long nothing must have used something before it goes.
+    fn grace(self) -> Duration {
+        match self {
+            Self::OnDemand { now: true, .. } => Duration::ZERO,
+            _ => GRACE,
+        }
     }
 
     /// Lock `root` for a cleanup. Every build, and every program that `mise nix run` starts,
@@ -64,7 +73,7 @@ impl Pass {
 
     /// Say what is removed from `root`, if someone asked for this pass.
     fn log(self, root: &Path, what: impl std::fmt::Display) {
-        if let Pass::OnDemand { dry_run } = self {
+        if let Pass::OnDemand { dry_run, .. } = self {
             let done = if dry_run { "[dryrun]" } else { "removing" };
             info!("{} {done} {what}", root.display());
         }
@@ -74,7 +83,8 @@ impl Pass {
 #[derive(Serialize, Deserialize)]
 struct Record {
     logical: String,
-    /// The prefix directory, as ids are short and get reused.
+    /// The prefix directory, as ids are short and get reused. Only older versions of mise
+    /// compare `dev`, which Btrfs, ZFS and others change each time they are mounted.
     dev: u64,
     ino: u64,
     /// `--out-link` paths. The output stays while any still points into it.
@@ -366,8 +376,9 @@ fn all_done(errors: Vec<jdx_err::Report>) -> Result<()> {
 }
 
 /// Do on demand all that [clean] would do over time, or with `dry_run` only list it. Returns
-/// whether there is a root with builds. An error comes after everything else was done.
-pub(in super::super::super) fn collect_local_builds(dry_run: bool) -> Result<bool> {
+/// whether there is a root with builds. An error comes after everything else was done. With
+/// `now`, what was used lately goes too.
+pub(in super::super::super) fn collect_local_builds(dry_run: bool, now: bool) -> Result<bool> {
     let (data, roots) = roots::with_builds()?;
     let mut errors = Vec::new();
     let failed = |root: &Path, err: jdx_err::Report| {
@@ -379,7 +390,7 @@ pub(in super::super::super) fn collect_local_builds(dry_run: bool) -> Result<boo
     let done = if dry_run { "[dryrun]" } else { "removed" };
     // First, as this works while other builds run, which stop the rest.
     for root in &roots {
-        if let Err(err) = remove_ended_markers(root, Pass::OnDemand { dry_run }) {
+        if let Err(err) = remove_ended_markers(root, Pass::OnDemand { dry_run, now }) {
             errors.push(failed(root, err));
         }
         match remove_unfinished(root, dry_run) {
@@ -399,7 +410,7 @@ pub(in super::super::super) fn collect_local_builds(dry_run: bool) -> Result<boo
             continue;
         }
         found = true;
-        let pass = Pass::OnDemand { dry_run };
+        let pass = Pass::OnDemand { dry_run, now };
         let (count, errs) = remove_finished(root, &data, SystemTime::now(), None, pass);
         if errs.is_empty() || count > 0 {
             info!("{} {done} {count} old local builds", root.display());
@@ -414,6 +425,10 @@ fn older(path: &Path, now: SystemTime, age: Duration) -> Result<bool> {
     Ok(now
         .duration_since(path.symlink_metadata()?.modified()?)
         .is_ok_and(|elapsed| elapsed >= age))
+}
+
+fn is_not_found(err: &jdx_err::Report) -> bool {
+    (err.downcast_ref::<io::Error>()).is_some_and(|err| err.kind() == io::ErrorKind::NotFound)
 }
 
 /// Remove what killed builds left in `root`, which [roots::with_builds] checked.
@@ -485,18 +500,12 @@ fn is_due(root: &Path, now: SystemTime) -> Result<bool> {
         return Ok(false);
     }
     match older(&records.join(STAMP), now, INTERVAL) {
-        Err(err)
-            if err
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-        {
-            Ok(true)
-        }
+        Err(err) if is_not_found(&err) => Ok(true),
         due => due,
     }
 }
 
-/// Remove outputs that nothing used for [GRACE], and what an interrupted removal left.
+/// Remove outputs that nothing used for the time that `pass` waits, and what an interrupted removal left.
 /// Returns how many outputs.
 fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usize> {
     let is_due = || match pass {
@@ -504,7 +513,7 @@ fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usiz
         Pass::OnDemand { .. } => Ok(match Records::existing(root)? {
             Some(records) => {
                 !generations::interrupted(&records.dir)?.is_empty()
-                    || !unused(root, &records, now)?.0.is_empty()
+                    || !unused(root, &records, now, pass.grace())?.0.is_empty()
             }
             None => false,
         }),
@@ -521,7 +530,7 @@ fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usiz
     }
     let records = Records::open(root)?;
     let mut doomed = generations::interrupted(&records.dir)?;
-    let (mut outputs, stale) = unused(root, &records, now)?;
+    let (mut outputs, stale) = unused(root, &records, now, pass.grace())?;
     if pass == Pass::Automatic {
         File::create(records.dir.join(STAMP))?.set_modified(now)?;
         doomed.truncate(BATCH);
@@ -535,8 +544,11 @@ fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usiz
         );
     }
     for (_, record) in &outputs {
-        let what = format!("{}, as nothing used it for 7 days", record.logical);
-        pass.log(root, what);
+        let why = match pass.grace() {
+            Duration::ZERO => "as no --out-link or installed tool needs it",
+            _ => "as nothing used it for 7 days",
+        };
+        pass.log(root, format!("{}, {why}", record.logical));
     }
     if pass.is_dry_run() {
         return Ok(outputs.len());
@@ -560,15 +572,20 @@ fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usiz
 /// An output and its id.
 type Output = (String, Record);
 
-/// The outputs that nothing used for [GRACE], and the records of those that are gone.
-fn unused(root: &Path, records: &Records, now: SystemTime) -> Result<(Vec<Output>, Vec<PathBuf>)> {
+/// The outputs that nothing used for `grace`, and the records of those that are gone.
+fn unused(
+    root: &Path,
+    records: &Records,
+    now: SystemTime,
+    grace: Duration,
+) -> Result<(Vec<Output>, Vec<PathBuf>)> {
     let (mut outputs, mut stale) = (Vec::new(), Vec::new());
     for entry in fs::read_dir(&records.dir)? {
         let path = entry?.path();
         let Some(id) = prefix_id(&path) else {
             continue;
         };
-        if !older(&path, now, GRACE)? {
+        if !older(&path, now, grace)? {
             continue;
         }
         let Some(record) = records.read(id)? else {
@@ -590,7 +607,7 @@ fn same_build(prefix: &Path, record: &Record) -> Result<bool> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err.into()),
     };
-    if !meta.is_dir() || (meta.dev(), meta.ino()) != (record.dev, record.ino) {
+    if !meta.is_dir() || meta.ino() != record.ino {
         return Ok(false);
     }
     Ok(fs::read(prefix.join(MARKER)).is_ok_and(|bytes| bytes == record.logical.as_bytes()))
@@ -774,6 +791,40 @@ mod tests {
         assert!(prefix.exists());
         assert_eq!(fixture.collect_after(LATER)?, 1);
         assert!(!prefix.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_file_is_told_from_other_errors_behind_contexts() {
+        let error = |kind| jdx_err::Report::from(io::Error::from(kind));
+        let missing = error(io::ErrorKind::NotFound);
+        assert!(is_not_found(&missing));
+        assert!(is_not_found(
+            &missing.wrap_err("reading").wrap_err("a build")
+        ));
+        assert!(!is_not_found(
+            &error(io::ErrorKind::PermissionDenied).wrap_err("a build")
+        ));
+        assert!(!is_not_found(&jdx_err::err!("not found")));
+    }
+
+    #[test]
+    fn a_new_device_number_after_a_restart_does_not_matter() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let build = |dev: u64, ino: u64| -> Result<PathBuf> {
+            let prefix = fixture.build()?;
+            let records = Records::open(&fixture.root)?;
+            let id = prefix_id(&prefix).unwrap();
+            let mut record = records.read(id)?.unwrap();
+            record.dev += dev;
+            record.ino += ino;
+            records.write(id, &record)?;
+            Ok(prefix)
+        };
+        let (renumbered, replaced) = (build(1, 0)?, build(0, 1)?);
+        assert_eq!(fixture.collect_after(LATER)?, 1);
+        assert!(!renumbered.exists());
+        assert!(replaced.exists());
         Ok(())
     }
 
@@ -1040,7 +1091,10 @@ mod tests {
     fn on_demand_removes_all_unused_outputs_and_a_dry_run_nothing() -> Result<()> {
         let fixture = Fixture::new()?;
         let run = |now, dry_run| {
-            let pass = Pass::OnDemand { dry_run };
+            let pass = Pass::OnDemand {
+                dry_run,
+                now: false,
+            };
             collect(&fixture.root, &fixture.data, now, pass)
         };
         let now = SystemTime::now();
@@ -1071,7 +1125,10 @@ mod tests {
         let left = fixture.root.join("runtime/builds/.removing-a-store");
         fs::create_dir(&left)?;
         let run = |dry_run| {
-            let pass = Pass::OnDemand { dry_run };
+            let pass = Pass::OnDemand {
+                dry_run,
+                now: false,
+            };
             collect(&fixture.root, &fixture.data, SystemTime::now(), pass)
         };
         assert_eq!(run(true)?, 0);

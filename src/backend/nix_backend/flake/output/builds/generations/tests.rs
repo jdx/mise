@@ -31,6 +31,16 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     )?)
 }
 
+/// Read-only folders with files, as in the store, would stay.
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let dirs = walkdir::WalkDir::new(self._temp.path()).into_iter();
+        for dir in dirs.flatten().filter(|entry| entry.file_type().is_dir()) {
+            let _ = fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
 impl Fixture {
     fn new() -> Result<Self> {
         let temp = tempfile::tempdir()?;
@@ -394,7 +404,10 @@ fn a_dry_run_changes_nothing() -> Result<()> {
     let before = list();
     assert!(!runtime.join("builds").exists());
     let place = (&*fixture.root, &*fixture.data);
-    let pass = Pass::OnDemand { dry_run: true };
+    let pass = Pass::OnDemand {
+        dry_run: true,
+        now: false,
+    };
     assert_eq!(collect(place, fixture.now, None, pass)?, 1);
     assert_eq!(list(), before);
     assert!(old.exists());
@@ -409,6 +422,20 @@ fn leaves_the_root_of_another_installation_alone() -> Result<()> {
     fs::write(fixture.root.join(".mise-data"), "/elsewhere")?;
     assert!(fixture.collect().is_err());
     assert!(old.exists());
+    Ok(())
+}
+
+#[test]
+fn a_build_that_another_cleanup_took_is_no_error() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let dir = fixture.finished(1)?;
+    let selection = selections(&fixture.root, &fixture.data, fixture.now)?.remove(0);
+    fs::rename(&dir, fixture.root.join("taken"))?;
+    assert!(
+        selection
+            .leftovers(fixture.now, super::super::GRACE)?
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -441,7 +468,15 @@ fn removes_a_batch_at_a_time() -> Result<()> {
     assert_eq!(unpinned()?, 0);
     abandon()?;
     let place = (&*fixture.root, &*fixture.data);
-    collect(place, fixture.now, None, Pass::OnDemand { dry_run: false })?;
+    collect(
+        place,
+        fixture.now,
+        None,
+        Pass::OnDemand {
+            dry_run: false,
+            now: false,
+        },
+    )?;
     assert_eq!(unpinned()?, 0);
     Ok(())
 }
@@ -454,7 +489,10 @@ fn on_demand_removes_everything_and_a_dry_run_nothing() -> Result<()> {
     }
     fixture.build(100, "default", "last", 0)?;
     let run = |dry_run| {
-        let pass = Pass::OnDemand { dry_run };
+        let pass = Pass::OnDemand {
+            dry_run,
+            now: false,
+        };
         collect((&fixture.root, &fixture.data), fixture.now, None, pass)
     };
     let kept = || {
@@ -594,7 +632,10 @@ fn on_demand_takes_the_inputs_of_a_tool_that_works() -> Result<()> {
     // Its tool was not tried yet.
     let other = fixture.finished(2)?;
     let run = |dry_run| {
-        let pass = Pass::OnDemand { dry_run };
+        let pass = Pass::OnDemand {
+            dry_run,
+            now: false,
+        };
         super::super::remove_inputs(&fixture.root, &fixture.data, pass)
     };
     let work = tool.join("a".repeat(16));
@@ -628,7 +669,10 @@ fn inputs_go_again_after_an_interrupted_removal_and_a_new_install() -> Result<()
     private_dir(&store)?;
     generation::mark_spent(&tool)?;
     let place = (&*fixture.root, &*fixture.data);
-    let pass = Pass::OnDemand { dry_run: false };
+    let pass = Pass::OnDemand {
+        dry_run: false,
+        now: false,
+    };
     let (_, errors) = super::super::remove_finished(place.0, place.1, fixture.now, None, pass);
     assert!(errors.is_empty(), "{errors:?}");
     assert!(!store.exists() && interrupted(&builds)?.is_empty());
@@ -647,7 +691,10 @@ fn a_failed_step_does_not_stop_the_others() -> Result<()> {
     let left = fixture.root.join("runtime/builds/.removing-a-store");
     private_dir(left.parent().unwrap())?;
     fs::create_dir(&left)?;
-    let pass = Pass::OnDemand { dry_run: false };
+    let pass = Pass::OnDemand {
+        dry_run: false,
+        now: false,
+    };
     let run =
         || super::super::remove_finished(&fixture.root, &fixture.data, fixture.now, None, pass);
     let (count, errors) = run();
@@ -674,10 +721,16 @@ fn a_build_that_cannot_be_read_does_not_keep_the_others() -> Result<()> {
     let local = fixture.root.join("runtime/local");
     let left = || -> Result<usize> { Ok(fs::read_dir(&local)?.count()) };
     let run = |pass| collect(place, fixture.now, None, pass).unwrap_err();
-    let err = run(Pass::OnDemand { dry_run: true });
+    let err = run(Pass::OnDemand {
+        dry_run: true,
+        now: false,
+    });
     assert!(err.to_string().contains(bad.to_str().unwrap()), "{err}");
     assert_eq!(left()?, 3);
-    drop(run(Pass::OnDemand { dry_run: false }));
+    drop(run(Pass::OnDemand {
+        dry_run: false,
+        now: false,
+    }));
     assert_eq!(left()?, 2);
     // It is still an error when there is nothing else to do, and on its own too.
     fixture.build(2, "two", "old", 9)?;
@@ -700,7 +753,10 @@ fn a_tool_with_a_damaged_pin_does_not_keep_the_inputs_of_others() -> Result<()> 
     }
     write_private(&fixture.pin(&tools[1]), b"damaged")?;
     let place = (&*fixture.root, &*fixture.data);
-    let pass = Pass::OnDemand { dry_run: false };
+    let pass = Pass::OnDemand {
+        dry_run: false,
+        now: false,
+    };
     let err = super::super::remove_inputs(place.0, place.1, pass).unwrap_err();
     assert!(
         err.to_string().contains(tools[1].to_str().unwrap()),
@@ -729,6 +785,37 @@ fn a_failed_output_cleanup_does_not_skip_the_local_builds() -> Result<()> {
 }
 
 #[test]
+fn now_does_not_wait_but_keeps_what_is_in_use() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let place = (&*fixture.root, &*fixture.data);
+    let link = fixture.data.join("result");
+    let (old, last) = (
+        fixture.build(1, "one", "old", 2)?,
+        fixture.build(2, "one", "new", 1)?,
+    );
+    let linked = fixture.build(3, "two", "old", 2)?;
+    let new = fixture.output(&linked, &link)?;
+    // The link leads to this copy only.
+    let output = fixture.output(&linked, &link)?;
+    fixture.build(4, "two", "new", 1)?;
+    let later = fixture.now + Duration::from_secs(60);
+    let run = |dry_run, now| {
+        let pass = Pass::OnDemand { dry_run, now };
+        let (count, errors) = super::super::remove_finished(place.0, place.1, later, None, pass);
+        assert!(errors.is_empty(), "{errors:?}");
+        count
+    };
+    assert_eq!(run(false, false), 0);
+    assert_eq!(run(true, true), 1);
+    assert!(new.exists() && old.exists());
+    // Also an output that was just built, if nothing links to it.
+    assert_eq!(run(false, true), 1);
+    assert!(!new.exists() && !old.exists());
+    assert!(output.exists() && linked.exists() && last.exists());
+    Ok(())
+}
+
+#[test]
 fn a_dry_run_lists_a_tool_once() -> Result<()> {
     let fixture = Fixture::new()?;
     let flake = fixture.data.join(generation::TOOLS).join("b".repeat(64));
@@ -743,12 +830,25 @@ fn a_dry_run_lists_a_tool_once() -> Result<()> {
     fixture.used(&tool, 0)?;
     let later = fixture.now + DAY * 9;
     let place = (&*fixture.root, &*fixture.data);
-    let run = |dry_run| collect(place, later, None, Pass::OnDemand { dry_run });
+    let run = |dry_run| {
+        collect(
+            place,
+            later,
+            None,
+            Pass::OnDemand {
+                dry_run,
+                now: false,
+            },
+        )
+    };
     // With its inputs, there is more to remove than the output.
     assert_eq!(run(true)?, 1);
     generation::mark_spent(&tool)?;
     assert_eq!(run(true)?, 0);
-    let pass = Pass::OnDemand { dry_run: false };
+    let pass = Pass::OnDemand {
+        dry_run: false,
+        now: false,
+    };
     let (count, errors) = super::super::remove_finished(place.0, place.1, later, None, pass);
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(count, 0);
@@ -778,7 +878,10 @@ fn a_build_for_a_tool_goes_once_nothing_links_to_it() -> Result<()> {
     // An installed one doesn't make each pass lock the root.
     let place = (&*fixture.root, &*fixture.data);
     let held = hold(&fixture.root)?;
-    let on_demand = Pass::OnDemand { dry_run: false };
+    let on_demand = Pass::OnDemand {
+        dry_run: false,
+        now: false,
+    };
     assert_eq!(collect(place, fixture.now, None, on_demand)?, 0);
     drop(held);
     fs::remove_file(&link)?;
