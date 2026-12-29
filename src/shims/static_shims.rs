@@ -208,9 +208,9 @@ impl StaticShim {
     ///
     /// The variables it checks select another version than the global one: a task that uses
     /// project tools only, a `MISE_ENV` (or an older name of it) whose config may pin the tool,
-    /// a `MISE_FLAKE` whose shell may have the command, and the tool's own `MISE_<TOOL>_VERSION`. An empty `MISE_ENV` counts, as it turns off the
-    /// environments that the global `miserc.toml` selects, and so does a `MISE_AUTO_ENV` that says
-    /// no.
+    /// a `MISE_FLAKE` whose shell may have the command, and the tool's own `MISE_<TOOL>_VERSION`.
+    /// An empty `MISE_ENV` counts, as it turns off the environments that the global `miserc.toml`
+    /// selects, and so does a `MISE_AUTO_ENV` that says no.
     fn script(&self, shims_dir: &Path, name: &str) -> Option<String> {
         let target = quote(&self.target)?;
         let fallback = quote(&fallback_path(shims_dir, name))?;

@@ -484,9 +484,9 @@ tool with mise updates the script.
 
 A project that declares the tool still gets its own version. The script lists the
 projects mise knows of that declare the tool, declare another tool with the same
-command, wrap the command, or have a [`[flake]` shell](/dev-tools/backends/nix.html#project-flake),
-and goes through mise anywhere inside them. A
-project mise has not seen gets the global version until you run a mise command
+command, wrap the command, or have a
+[`[flake]` shell](/dev-tools/backends/nix.html#project-flake), and goes through
+mise anywhere inside them. A project mise has not seen gets the global version until you run a mise command
 there, such as `mise install` or `mise exec`, or enter it in an activated shell.
 The same goes for a project whose `.miserc.toml` selects
 [environments](/configuration/environments.html). What counts is the directory
