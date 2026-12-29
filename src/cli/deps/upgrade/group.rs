@@ -640,7 +640,11 @@ fn options(req: &Request) -> DepsUpgrade {
         allowed_version: vec![],
         keep_tags: req.keep_tags,
         without_breaking: req.breaking == Some(false),
-        age_exclude: req.age_exclude.clone(),
+        // It can be for another provider of the group.
+        age_exclude: match exempts_packages(&req.provider) {
+            true => req.age_exclude.clone(),
+            false => vec![],
+        },
         json: false,
         dry_run: req.dry_run,
         // Keeps the token that publishes the pull request from the tools
@@ -1147,6 +1151,29 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn an_exemption_is_only_for_the_providers_that_have_one() {
+        let exempt = |provider: &str| {
+            let req = Request {
+                provider: provider.into(),
+                selection: Selection::All,
+                bump: false,
+                minimum_release_age: Some("7d".into()),
+                age_exclude: vec!["react".into()],
+                exclude_paths: vec![],
+                exclude_packages: vec![],
+                allowed_versions: IndexMap::new(),
+                keep_tags: false,
+                dry_run: true,
+                breaking: None,
+                held: vec![],
+            };
+            options(&req).age_exclude
+        };
+        assert_eq!(exempt("docker"), ["react"]);
+        assert!(exempt("pip").is_empty());
+    }
 
     #[test]
     fn go_mod_requires_lines_and_blocks() {

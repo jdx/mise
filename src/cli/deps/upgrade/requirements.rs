@@ -781,7 +781,7 @@ impl Project {
                 })
             });
             let set = sets.iter().position(|set| !set.iter().any(waits));
-            let count = plan.changes.len();
+            let count = self.changed.len();
             // Without either, some are made from each other.
             let reads = if ready.is_some() || set.is_none() && !compiled.is_empty() {
                 let (path, compile, mut reads) = compiled.remove(ready.unwrap_or_default());
@@ -794,7 +794,7 @@ impl Project {
                 self.plan_set(&set, run, &mut plan)?;
                 set
             };
-            if plan.changes.len() > count {
+            if self.changed.len() > count {
                 inputs.extend(reads);
             }
         }
@@ -1087,7 +1087,9 @@ impl Project {
         let old = file.pins();
         let names = old.keys().filter(|name| run.takes(name));
         let names = names.collect_vec();
-        if names.is_empty() {
+        let changed = reads.intersection(&self.changed).collect_vec();
+        // What this one is made from can need other versions here now.
+        if names.is_empty() && changed.is_empty() {
             return Ok(());
         }
         let temp = super::private_tempdir()?;
@@ -1101,7 +1103,7 @@ impl Project {
         args.push("--quiet".into());
         args.extend(compile.options.iter().cloned());
         args.push(format!("--output-file={}", copy.display()));
-        if names.len() == old.len() {
+        if !names.is_empty() && names.len() == old.len() {
             args.push("--upgrade".into());
         } else {
             args.extend(names.iter().map(|name| format!("--upgrade-package={name}")));
@@ -1120,7 +1122,7 @@ impl Project {
             Tool::PipCompile => ("pip-compile", "CUSTOM_COMPILE_COMMAND"),
         };
         let env = [(variable, compile.command.as_str())];
-        let changed = reads.intersection(&self.changed).collect_vec();
+        let is_input_changed = !changed.is_empty();
         let mirror = temp.path().join("project");
         let dir = if changed.is_empty() {
             compile.dir.clone()
@@ -1229,7 +1231,7 @@ impl Project {
             return Ok(());
         }
         // Another version of the tool can lay the same versions out anew.
-        if !changes.is_empty() {
+        if !changes.is_empty() || is_input_changed && new.pins() != old {
             plan.changes.extend(changes);
             plan.edit(run.root, path, file.text.clone(), new.text.clone());
             self.change(path, new.text);

@@ -209,6 +209,25 @@ assert_contains "cat requirements.txt" "helper==2.0"
 assert_contains "cat dev-requirements.txt" "helper==2.0"
 assert_not_contains "cat dev-requirements.txt" "/project"
 
+# So does one that pins none of the packages that were asked for.
+mkdir ../follow
+cd ../follow || exit 1
+mise use uv@0.14.0
+echo "needs-helper" >requirements.in
+printf 'needs-helper==1.0\nhelper==1.0\n' >requirements.txt
+printf -- '-c requirements.txt\nhelper\n' >dev.in
+printf 'helper==1.0\n' | tee uv-requirements.txt >pip-requirements.txt
+mise x -- uv pip compile -q requirements.in -o requirements.txt
+mise x -- uv pip compile -q dev.in -o uv-requirements.txt
+pip-compile -q --no-emit-index-url --output-file=pip-requirements.txt dev.in
+assert_contains "cat uv-requirements.txt" "helper==1.0"
+assert_contains "cat pip-requirements.txt" "helper==1.0"
+mise deps upgrade pip --package needs-helper
+assert_contains "cat requirements.txt" "needs-helper==2.0"
+assert_contains "cat requirements.txt" "helper==2.0"
+assert_contains "cat uv-requirements.txt" "helper==2.0"
+assert_contains "cat pip-requirements.txt" "helper==2.0"
+
 # A breaking update that comes along with another one is not in its group.
 mkdir ../along
 cd ../along || exit 1

@@ -667,7 +667,7 @@ or in the command that the file names.
 A constraints file that you write yourself is left alone when no requirements file
 includes it, because pip finds versions only for something to install. When one
 generated file is made from another, such as `dev.in` with `-c requirements.txt`, mise
-updates them in that order.
+updates them in that order, and moves the versions they share in both.
 In a group with `breaking = "separate"`, the ordinary pull request leaves a generated
 file as it is when its update would also take a breaking release of a package that the
 group does not list. When a listed package has a breaking update in the file too, the
