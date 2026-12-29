@@ -517,6 +517,13 @@ fn ordered_managers(
     managers
 }
 
+/// Whether a tool's hints for `manager` name packages this host's repositories
+/// have. The apt ones are Debian's names, which Termux does not use:
+/// `libssl-dev` is `openssl` there.
+fn hints_name_packages_of(manager: &str) -> bool {
+    !(cfg!(target_os = "android") && manager == "apt")
+}
+
 /// Pick the first available, settings-enabled package manager that has a hint
 /// for `dep`. Mirrors the manager selection [`crate`] applies so we
 /// never propose a manager the driver would reject.
@@ -533,9 +540,7 @@ pub async fn pick_manager(dep: &SystemDep) -> Option<Arc<dyn SystemPackageManage
         if m.unavailable_reason_async().await.is_some() {
             continue;
         }
-        // The hints are Debian's package names, which Termux does not use:
-        // `libssl-dev` is `openssl` there.
-        if cfg!(target_os = "android") && name == "apt" {
+        if !hints_name_packages_of(name) {
             continue;
         }
         // An empty candidate list names no package, so this manager cannot
@@ -817,7 +822,7 @@ mod tests {
     /// the wrong reason and proves nothing.
     async fn available_manager_name() -> Option<String> {
         for m in packages::all_managers() {
-            if m.unavailable_reason_async().await.is_none() {
+            if hints_name_packages_of(m.name()) && m.unavailable_reason_async().await.is_none() {
                 return Some(m.name().to_string());
             }
         }
@@ -872,6 +877,12 @@ mod tests {
         let (by_mgr, unremediable) = build_requests(&[&empty]).await;
         assert!(by_mgr.is_empty());
         assert_eq!(unremediable.len(), 1);
+    }
+
+    #[test]
+    fn apt_hints_do_not_apply_in_termux() {
+        assert_eq!(hints_name_packages_of("apt"), !cfg!(target_os = "android"));
+        assert!(hints_name_packages_of("brew"));
     }
 
     #[test]

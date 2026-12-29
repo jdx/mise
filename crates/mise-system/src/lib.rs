@@ -5271,8 +5271,8 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
     }
 
     /// A source declared absent is removed even once no apt package is left in
-    /// the config.
-    #[cfg(unix)]
+    /// the config. Android skips apt sources.
+    #[cfg(all(unix, not(target_os = "android")))]
     #[test]
     fn absent_apt_source_runs_apt_without_packages() -> Result<()> {
         let apt = |toml: &str| -> Result<Option<ManagerPackages>> {
