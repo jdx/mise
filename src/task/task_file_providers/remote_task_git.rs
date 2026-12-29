@@ -153,12 +153,9 @@ impl RemoteTaskGit {
                     repo_structure.path, repo_structure.url_without_path
                 )
             })?;
-            if destination.exists() {
-                crate::file::remove_all(destination)?;
-            }
-            std::fs::rename(&tmp_destination, destination).map_err(|e| {
-                jdx_err::err!(
-                    "failed to move cloned repo into cache at {}: {e}",
+            Self::replace_checkout(&tmp_destination, destination).wrap_err_with(|| {
+                format!(
+                    "failed to move cloned repo into cache at {}",
                     display_path(destination)
                 )
             })
@@ -167,6 +164,28 @@ impl RemoteTaskGit {
             let _ = crate::file::remove_all(&tmp_destination);
         }
         result
+    }
+
+    /// Moves `new` to `destination`. What was there is only removed once that has worked.
+    fn replace_checkout(new: &Path, destination: &Path) -> Result<()> {
+        if !destination.exists() {
+            return Ok(std::fs::rename(new, destination)?);
+        }
+        let mut old = destination.as_os_str().to_os_string();
+        old.push(".clone-old");
+        let old = PathBuf::from(old);
+        if old.exists() {
+            file::remove_all(&old)?;
+        }
+        std::fs::rename(destination, &old)?;
+        if let Err(err) = std::fs::rename(new, destination) {
+            let _ = std::fs::rename(&old, destination);
+            return Err(err.into());
+        }
+        if let Err(err) = file::remove_all(&old) {
+            debug!("failed to remove {}: {err:#}", display_path(&old));
+        }
+        Ok(())
     }
 
     /// Make fetched task files executable while leaving task include directories intact.
@@ -194,11 +213,14 @@ impl RemoteTaskGit {
     }
 
     fn get_cache_key(&self, repo_structure: &GitRepoStructure) -> String {
-        let key = format!(
-            "{}{}",
-            repo_structure.url_without_path,
-            repo_structure.branch.to_owned().unwrap_or("".to_string())
-        );
+        // With the length of the URL, no other URL and ref give the same key.
+        let key = match &repo_structure.branch {
+            Some(branch) => {
+                let url = &repo_structure.url_without_path;
+                format!("{}\n{url}\n{branch}", url.len())
+            }
+            None => repo_structure.url_without_path.clone(),
+        };
         hash::hash_sha256_to_str(&key)
     }
 
@@ -480,6 +502,35 @@ mod tests {
         assert!(read("link.toml").is_err());
         assert!(read("missing.toml").is_err());
         assert_eq!(read("base.toml").unwrap(), "[tools]\n");
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_the_old_checkout() {
+        let storage = tempfile::tempdir().unwrap();
+        let path = |name: &str| storage.path().join(name);
+        let checkout = path("checkout");
+        for (dir, body) in [(&checkout, "old"), (&path("new"), "new")] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("file"), body).unwrap();
+        }
+        let body = || std::fs::read_to_string(checkout.join("file")).unwrap();
+
+        assert!(RemoteTaskGit::replace_checkout(&path("missing"), &checkout).is_err());
+        assert_eq!(body(), "old");
+        RemoteTaskGit::replace_checkout(&path("new"), &checkout).unwrap();
+        assert_eq!(body(), "new");
+        assert_eq!(std::fs::read_dir(storage.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_ref_and_the_end_of_a_url_give_different_cache_keys() {
+        let provider = RemoteTaskGitBuilder::new().build();
+        let key = |url: &str| provider.get_cache_key(&parse_https(url).unwrap());
+        let url = "git::https://dev.azure.com/org/project/_git/platform";
+        assert_ne!(
+            key(&format!("{url}//base.toml?ref=0123abc")),
+            key(&format!("{url}0123abc//base.toml"))
+        );
     }
 
     #[test]
