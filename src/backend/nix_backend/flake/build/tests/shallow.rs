@@ -134,6 +134,7 @@ fn cold_git_build_rechecks_both_pins_before_offline_replay() -> Result<()> {
         let local = Local {
             snapshot: &snapshot,
             project: project.path(),
+            flake_dir: b"",
             data: data.path(),
             go: None,
             trees: trees.as_ref(),
@@ -232,6 +233,7 @@ fn reviewed_git_generator_and_consumer_replay_offline() -> Result<()> {
         let local = Local {
             snapshot: &snapshot,
             project: project.path(),
+            flake_dir: b"",
             data: data.path(),
             go: None,
             trees: trees.as_ref(),
