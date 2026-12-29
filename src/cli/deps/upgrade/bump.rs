@@ -588,6 +588,7 @@ impl Plan {
                 to: change.to.clone(),
                 shown: None,
                 release: None,
+                planner: None,
             })
             .collect()
     }
