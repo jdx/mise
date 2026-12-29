@@ -832,7 +832,8 @@ mod tests {
         // Not a folder of builds, and one that leads elsewhere.
         fs::write(local.join("file"), "")?;
         let photos = make("photos", &"a".repeat(ID))?;
-        let upper = make(&"A".repeat(64), &"a".repeat(ID))?;
+        // Another letter than the others, as macOS doesn't tell `A` from `a`.
+        let upper = make(&"E".repeat(64), &"a".repeat(ID))?;
         let elsewhere = tmp.path().join("elsewhere").join("c".repeat(ID));
         fs::create_dir_all(&elsewhere)?;
         symlink(elsewhere.parent().unwrap(), local.join("c".repeat(64)))?;
