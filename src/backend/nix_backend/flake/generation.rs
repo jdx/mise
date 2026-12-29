@@ -138,6 +138,19 @@ pub(super) fn take_inputs(
     Ok(taken)
 }
 
+/// What is in `dir`. One that can't be listed is an error of its own, so that the caller can go
+/// on with the others.
+pub(super) fn entries(dir: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+    let entries = fs::read_dir(dir)?;
+    // Nothing that a test can make causes the real error.
+    #[cfg(test)]
+    let entries = entries.map(|entry| match entry {
+        Ok(entry) if entry.file_name() == "unlistable" => Err(io::Error::other("unlistable")),
+        other => other,
+    });
+    Ok(entries)
+}
+
 /// Remove what builds in `local` left behind because mise was killed, which can be gigabytes,
 /// and return how many there were, and what failed. The lock of [Entry] shows which builds still have a mise.
 /// The caller has checked that `local` itself is a private folder and no link.
@@ -146,16 +159,26 @@ pub(super) fn remove_unfinished(
     dry_run: bool,
 ) -> Result<(usize, Vec<jdx_err::Report>)> {
     let (mut count, mut errors) = (0, Vec::new());
-    let entries = match fs::read_dir(local) {
+    let entries = match entries(local) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((count, errors)),
         other => other?,
     };
     for entry in entries {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() || !is_key(&entry.file_name()) {
-            continue;
-        }
-        let generations = entry.path();
+        let found = entry.and_then(|entry| {
+            let is_build = entry.file_type()?.is_dir() && is_key(&entry.file_name());
+            Ok(is_build.then(|| entry.path()))
+        });
+        let generations = match found {
+            Ok(Some(generations)) => generations,
+            Ok(None) => continue,
+            Err(err) => {
+                errors.push(jdx_err::Report::from(err).wrap_err(format!(
+                    "failed to look for unfinished local Nix builds in {}",
+                    local.display()
+                )));
+                continue;
+            }
+        };
         // One bad folder must not keep the others, or the rest of a cleanup.
         let removed = open_generations(&generations)
             .map_err(jdx_err::Report::from)
@@ -190,22 +213,32 @@ fn remove_unfinished_of(
     errors: &mut Vec<jdx_err::Report>,
 ) -> Result<usize> {
     let mut count = 0;
-    for entry in fs::read_dir(generations)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.as_encoded_bytes();
-        let receipt = entry.path().join("receipt").symlink_metadata();
-        if name.len() != ID
-            || !name.iter().all(u8::is_ascii_alphanumeric)
-            || !entry.file_type()?.is_dir()
-            || !receipt.is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
-        {
-            continue;
-        }
-        if !dry_run && let Err(err) = crate::file::remove_all(entry.path()) {
+    for entry in entries(generations)? {
+        let found = entry.and_then(|entry| {
+            let name = entry.file_name();
+            let name = name.as_encoded_bytes();
+            let receipt = entry.path().join("receipt").symlink_metadata();
+            let is_unfinished = name.len() == ID
+                && name.iter().all(u8::is_ascii_alphanumeric)
+                && entry.file_type()?.is_dir()
+                && receipt.is_err_and(|err| err.kind() == io::ErrorKind::NotFound);
+            Ok(is_unfinished.then(|| entry.path()))
+        });
+        let build = match found {
+            Ok(Some(build)) => build,
+            Ok(None) => continue,
+            Err(err) => {
+                errors.push(jdx_err::Report::from(err).wrap_err(format!(
+                    "failed to look for unfinished local Nix builds in {}",
+                    generations.display()
+                )));
+                continue;
+            }
+        };
+        if !dry_run && let Err(err) = crate::file::remove_all(&build) {
             errors.push(err.wrap_err(format!(
                 "failed to remove the unfinished local Nix build {}",
-                entry.path().display()
+                build.display()
             )));
             continue;
         }
@@ -1048,6 +1081,21 @@ mod tests {
         let missing = error(io::ErrorKind::NotFound);
         let found = missing.downcast_ref::<io::Error>().map(io::Error::kind);
         assert_eq!(found, Some(io::ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_listed_does_not_keep_the_others() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let builds = tmp.path().join("a".repeat(64));
+        let killed = builds.join("a".repeat(ID));
+        fs::create_dir_all(&killed)?;
+        for dir in [tmp.path(), &builds] {
+            fs::write(dir.join("unlistable"), "")?;
+        }
+        let (count, errors) = remove_unfinished(tmp.path(), false)?;
+        assert_eq!((count, errors.len()), (1, 2));
+        assert!(!killed.exists());
+        Ok(())
     }
 
     #[test]
