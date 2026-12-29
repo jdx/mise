@@ -957,6 +957,18 @@ impl Backend for VfoxBackend {
         Some(&self.plugin_enum)
     }
 
+    async fn can_restore_install(&self, _config: &Arc<Config>, _tv: &ToolVersion) -> bool {
+        if !self.plugin.is_installed() {
+            return true;
+        }
+        // What an uninstall hook removes is up to the plugin.
+        let (vfox, _log_rx) = self.plugin.vfox();
+        vfox.metadata(&self.pathname).await.is_ok_and(|metadata| {
+            !metadata.hooks.contains("pre_uninstall")
+                && !metadata.hooks.contains("backend_uninstall")
+        })
+    }
+
     async fn uninstall_version_impl(
         &self,
         config: &Arc<Config>,

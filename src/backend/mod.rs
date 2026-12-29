@@ -89,6 +89,7 @@ pub mod pipx;
 pub mod platform_target;
 mod platform_tokens;
 mod postinstall;
+mod previous_install;
 mod release_age;
 pub(crate) mod release_dates;
 mod remote_versions;
@@ -3329,6 +3330,14 @@ pub trait Backend: Debug + Send + Sync {
         false
     }
 
+    /// Whether the install of `tv` works again once its directory is moved away
+    /// and back, with its uninstall run in between. A reinstall then keeps it
+    /// until the new one is in place. Not so when uninstalling changes
+    /// something outside that directory.
+    async fn can_restore_install(&self, _config: &Arc<Config>, _tv: &ToolVersion) -> bool {
+        true
+    }
+
     /// Check if a rolling version has changed (by comparing checksums)
     /// Returns true if the version should be updated
     async fn is_rolling_version_outdated(&self, config: &Arc<Config>, tv: &ToolVersion) -> bool {
@@ -3738,6 +3747,10 @@ pub trait Backend: Debug + Send + Sync {
         }
         self.uninstall_version_unlocked(config, tv, pr, false)
             .await?;
+        // Not before: if the removal fails, this can be the only copy that works.
+        if previous_install::remove_leftover(&tv.install_path()) {
+            self.cleanup_empty_installs_dir(tv);
+        }
         Ok(true)
     }
     async fn uninstall_version_unlocked(
