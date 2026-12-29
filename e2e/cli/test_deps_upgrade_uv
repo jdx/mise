@@ -18,6 +18,7 @@ cat >index.json <<JSON
     "pair-a": {"1.0": {"requires": ["pair-b==1.0"]}, "1.1": {"requires": ["pair-b==1.0"]}, "2.0": {"requires": ["pair-b==2.0"]}},
     "pair-b": {"1.0": {}, "2.0": {}},
     "pytest": {"7.4.4": {}, "9.2.0": {}},
+    "member-plugin": {"0.1": {}, "1.0": {"requires": ["member>=1"]}, "2.0": {"requires": ["member>=2"]}},
     "own-plugin": {"0.1": {}, "1.0": {"requires": ["own>=1"]}, "2.0": {"requires": ["own>=2"]}},
     "dynamic-plugin": {"0.1": {}, "1.0": {"requires": ["dynamic>=1"]}},
     "internal": {"99.0": {}}
@@ -377,3 +378,24 @@ assert "locked django" "6.1.2"
 # The newest one that works with this version of the project.
 assert "locked own-plugin" "1.0"
 assert_contains "cat pyproject.toml" 'all = ["own[web]==1.2"]'
+
+# The same goes for the version of another member of the workspace.
+mkdir -p "$HOME/crew/member"
+cd "$HOME/crew" || exit 1
+mise use uv@0.14.0
+cat >pyproject.toml <<TOML
+[project]
+name = "crew"
+version = "1.0"
+requires-python = ">=3.12"
+dependencies = ["member-plugin==0.1"]
+[tool.uv.workspace]
+members = ["member"]
+[[tool.uv.index]]
+url = "$URL/public/simple"
+default = true
+TOML
+printf '[project]\nname = "member"\nversion = "1.4"\nrequires-python = ">=3.12"\n' >member/pyproject.toml
+mise x -- uv lock
+mise deps upgrade uv --bump
+assert "locked member-plugin" "1.0"
