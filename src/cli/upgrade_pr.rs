@@ -3727,29 +3727,25 @@ impl GitRepo {
     }
 
     /// Whether merging `a` and `b`, whose changes started from `start`, leaves
-    /// `tree` without conflicts. A merge driver from the checkout's config can
-    /// settle a conflict on its own, so each one fails here, which leaves a
-    /// conflict in a file both changed. Asked both ways, as Git's own `union`
-    /// driver needs no config and depends on the order.
+    /// `tree` without conflicts. A merge driver can settle a conflict on its
+    /// own, so each one fails here, which leaves a conflict in a file both
+    /// changed: the ones in the checkout's config, and Git's own `union`.
     fn merges_to(&self, start: &str, a: &str, b: &str, tree: &str) -> Result<bool> {
         let config = self.git(&["config", "--list", "--name-only", "-z"])?;
         let drivers = config
             .split_terminator('\0')
             .filter(|key| key.starts_with("merge.") && key.ends_with(".driver"))
-            .unique()
-            .collect_vec();
-        // `-c` ends the name at the first `=`, so this one can't be turned off.
-        if drivers.iter().any(|key| key.contains('=')) {
-            return Ok(false);
-        }
-        let merges = |ours: &str, theirs: &str| {
-            let mut cmd = self.cmd();
-            for key in &drivers {
-                cmd.args(["-c", &format!("{key}=false")]);
+            .chain(["merge.union.driver"])
+            .unique();
+        let mut cmd = self.cmd();
+        for key in drivers {
+            // `-c` ends the name at the first `=`, so this one can't be turned off.
+            if key.contains('=') {
+                return Ok(false);
             }
-            self.merge_with(cmd, start, ours, theirs).as_deref() == Some(tree)
-        };
-        Ok(merges(a, b) && merges(b, a))
+            cmd.args(["-c", &format!("{key}=false")]);
+        }
+        Ok(self.merge_with(cmd, start, a, b).as_deref() == Some(tree))
     }
 
     /// Whether merging `tip`, whose changes started from `start`, leaves `base`

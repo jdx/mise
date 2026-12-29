@@ -847,6 +847,19 @@ git config merge.ours.driver "echo resolved >%A"
 assert_contains "$multi" "commits mise did not make"
 assert_contains "GIT_CONFIG=/dev/null $multi" "commits mise did not make"
 git config --unset merge.ours.driver
+# Nor does the one Git has without any config.
+echo "multi.lock merge=union" >.git/info/attributes
+sed -i.bak "s/^first 1$/first 9/" multi.lock && rm multi.lock.bak
+on_main "change the first one"
+human switch -q -C multi "$own"
+human merge -q --no-edit origin/main || true
+(echo "first 2" && cat multi.lock) >../merger/multi.lock
+human commit -qam "merge main and keep both"
+human push -q -f origin "multi:$branch"
+assert "git merge-tree --write-tree '$own' main" "$(git -C "$REMOTE" rev-parse "$branch^{tree}")"
+assert_contains "$multi" "commits mise did not make"
+sed -i.bak "s/^first 9$/first 1/" multi.lock && rm multi.lock.bak
+on_main "change it back"
 rm .git/info/attributes
 human switch -q -C other origin/main
 echo other >../merger/other.txt
