@@ -1565,7 +1565,7 @@ apply from: 'https://c.example/more.gradle'
         assert_eq!(names.collect_vec(), ["a", "c"]);
         assert_eq!(two[1].span, 14..15);
         // The text at where the value would be in one line can look like it.
-        let source = "a\\\n1.0=1.0\nb=2.0\n";
+        let source = "a\\\n1=1\nb=2.0\n";
         let spans = properties(source).into_iter().map(|v| &source[v.span]);
         assert_eq!(spans.collect_vec(), ["", "2.0"]);
     }
