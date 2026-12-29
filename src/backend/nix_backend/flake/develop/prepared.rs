@@ -564,13 +564,12 @@ impl Prepared {
     }
 
     /// What the user should know when a command or the prompt uses `shell` as
-    /// recorded.
+    /// recorded. The prompt also says what is [left_out].
     pub(super) fn notices(&self, shell: &Shell) -> Vec<Notice> {
         let session = rustix::process::getsid(None).ok();
         self.changed()
             .map(|changed| out_of_date(shell, changed))
             .into_iter()
-            .chain(left_out(&self.attribute, &self.variables))
             .map(Notice::from)
             .chain(self.separate.iter().map(|warning| {
                 // Without a terminal to name, no mark is like another one.
@@ -776,7 +775,8 @@ fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activa
         });
     }
     prepared.note_build(&root);
-    let notices = prepared.notices(&shell);
+    let mut notices = prepared.notices(&shell);
+    notices.extend(left_out(&prepared.attribute, &prepared.variables).map(Notice::from));
     let position = shell.position(selection);
     Ok(Activation {
         needs_warning: !prepared.separate.is_empty(),

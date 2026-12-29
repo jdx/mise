@@ -73,6 +73,9 @@ pub struct Prepare {
     /// Use the shell as it was last prepared, without checking its packages, if the
     /// evaluation gives the same one.
     pub reuse: bool,
+    /// List the variables that are left out even if the last command that prepared this
+    /// same shell did.
+    pub repeat: bool,
 }
 
 /// A layer from the record of an earlier [prepare_layer].
@@ -120,6 +123,10 @@ pub fn last_layer(
     let exact = unchanged && !record.needs_evaluation();
     let (attribute, dir) = (record.attribute.clone(), record.dir.clone());
     let env = record.env(shell.position(selection));
+    // What is left out of it was said when it was prepared.
+    if let Some(left_out) = prepared::left_out(&attribute, &env.variables) {
+        debug!("{left_out}");
+    }
     Ok(Ok(LastLayer {
         layer: FlakeLayer {
             env: Arc::new(env),
@@ -180,6 +187,7 @@ pub async fn prepare_layer(
         selection: selected,
         record,
         reuse,
+        repeat,
     } = prepare;
     let started = std::time::SystemTime::now();
     let build_local = request.downloads;
@@ -248,7 +256,11 @@ pub async fn prepare_layer(
                     prepared::left_out(&closure.attribute, last.variables()).map(Notice::from)
                     && !crate::flake::already_shown(&left_out)
                 {
-                    warn!("{}", left_out.text);
+                    // It was said when the shell was prepared.
+                    match record && !repeat {
+                        true => debug!("{}", left_out.text),
+                        false => warn!("{}", left_out.text),
+                    }
                 }
                 if last.is_unchanged(&shell)
                     && last.has_reads(&shell, &reads)
@@ -324,7 +336,15 @@ pub async fn prepare_layer(
                     prepared::left_out(&closure.attribute, &env.variables).map(Notice::from)
                 && !crate::flake::already_shown(&left_out)
             {
-                warn!("{}", left_out.text);
+                // A shell that is evaluated for every command gets here each time.
+                let is_known = record
+                    && !repeat
+                    && prepared::Prepared::load_for(&path, &shell)
+                        .is_some_and(|last| last.drv == closure.drv_path);
+                match is_known {
+                    true => debug!("{}", left_out.text),
+                    false => warn!("{}", left_out.text),
+                }
             }
             debug!(
                 "flake shell {} uses inputs in {}",

@@ -446,6 +446,13 @@ async fn spawn_recording_server(
     (port, count, requests)
 }
 
+/// A client for a server that sends a byte every 10ms, for tests of a total
+/// budget. Its idle read timeout is longer than the 5s those tests allow, so a
+/// stalled CI runner cannot make it fire before the budget does.
+fn trickling_client() -> Client {
+    Client::new(Duration::from_secs(10), ClientKind::Http).unwrap()
+}
+
 async fn spawn_trickling_server() -> u16 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

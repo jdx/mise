@@ -2724,7 +2724,12 @@ impl Upgrade {
                 );
                 continue;
             }
-            if opts_with_effective_before_date.before_date.is_none() {
+            // A cutoff that is not in the past hides no release. That is what
+            // `--minimum-release-age 0s` resolves to; the setting gives none.
+            if opts_with_effective_before_date
+                .before_date
+                .is_none_or(|before| before >= crate::duration::process_now())
+            {
                 continue;
             }
             // The raw age value for display: a cutoff already present in
