@@ -47,7 +47,8 @@ cat >flake.in <<'NIX'
         builder = sh;
         args = (if linux then [ "sh" ] else [ ]) ++ [ "-c" script "TOKEN" ];
       };
-      stdenv = derivation (make "echo > $out" // { name = "mise-e2e-stdenv"; shell = sh; });
+      # The shell has to be from the cache, also on macOS, where nothing runs it.
+      stdenv = derivation (make "echo > $out" // { name = "mise-e2e-stdenv"; shell = busybox; });
       package = name: script: derivation (make script // { inherit name stdenv; });
       forever = "while :; do :; done";
       endless = "echo it runs; ${forever}";
@@ -165,10 +166,20 @@ macos() {
     read -r signal target expected <<<"$case"
     status=$(python3 interrupt.py "build .#endless" "$signal" "$target" late once) || fail "$status"
     [[ $status == "$expected fast" ]] || fail "$signal: $status: $(<log)"
-    # The builder has a process group of its own.
+    # The builder has a process group of its own, so it can still run.
     pkill -KILL -f "$token" || true
     marker_stays
   done
+  # What it left in /tmp goes with the next build of the same package, once that fails.
+  : >log
+  mise nix build .#endless >log 2>&1 &
+  for _ in {1..200}; do
+    [[ $(<log) == *"it runs"* ]] && break
+    sleep 0.1
+  done
+  pkill -KILL -f "$token" || fail "the next build did not start: $(<log)"
+  wait $! && fail "a killed build succeeded"
+  [[ $(markers) == 0 ]] || fail "a build that ended left a marker: $(<log)"
 }
 endless() {
   interrupt "build .#endless" SIGINT group late 130

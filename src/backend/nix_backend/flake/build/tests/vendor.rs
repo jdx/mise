@@ -525,7 +525,10 @@ fn interrupt_vendoring(when: &str) -> Result<()> {
             ),
         )
     });
-    let error = format!("{:#}", result.err().expect("it was interrupted"));
+    let Err(error) = result else {
+        panic!("it was not interrupted");
+    };
+    let error = format!("{error:#}");
     let started = started.into_inner().unwrap().expect(&error);
     assert!(started.elapsed().as_secs() < 5, "{error}");
     assert!(mise_util::wind_down::interrupted(), "{error}");
