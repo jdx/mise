@@ -575,6 +575,6 @@ mod tests {
             first("PasswordAuthentication").as_deref(),
             Some("PasswordAuthentication=no")
         );
-        assert!(args.contains(&"BatchMode=yes".to_string()), "{args:?}");
+        assert!(args.iter().any(|i| i == "BatchMode=yes"), "{args:?}");
     }
 }
