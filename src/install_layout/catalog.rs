@@ -624,11 +624,6 @@ fn removal_marker(install_dir: &Path) -> Option<toml::Table> {
     (table.get(REMOVING).and_then(|v| v.as_bool()) == Some(true)).then_some(table)
 }
 
-/// Whether the removal of an installation began and did not finish.
-pub(crate) fn removal_began(install_dir: &Path) -> bool {
-    removal_marker(install_dir).is_some()
-}
-
 /// The spelling an installation was requested with, including one whose removal
 /// has begun.
 pub(crate) fn requested_as(install_dir: &Path) -> Option<String> {

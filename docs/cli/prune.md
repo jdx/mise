@@ -19,11 +19,9 @@ only for `mise exec <TOOL>@<VERSION>` or through `MISE_<TOOL>_VERSION` are
 deleted. Versions that a running process was started from are kept, so a
 long-running program keeps its files.
 
-It also deletes what an install or uninstall that did not finish left in your
-installs directory, for example because a program in it was still running:
-partial installations, temporary directories older than a day, and links to
-versions that are gone. Partial installations stay when `always_keep_install`
-is set.
+It also deletes partial installations in your installs directory: what an install
+or uninstall that did not finish left behind, for example because a program in it
+was still running. They stay when `always_keep_install` is set.
 
 It also forgets tracked, trusted, and ignored config files that no longer
 exist; without it, mise forgets a missing tracked file a week after its last
@@ -42,9 +40,9 @@ of them names.
 ## Flags
 - **`-n --dry-run`** — Show what would change without changing anything
 - **`--configs`** — Only forget tracked, trusted, and ignored config files that no longer exist
-- **`--dry-run-code`** — Like --dry-run, but exit with code 1 if there is anything to delete
+- **`--dry-run-code`** — Like --dry-run, but exit with code 1 if tool versions or partial installations would be deleted
 
-  Use it in scripts that check whether tools need pruning.
+  Use it in scripts that check whether tools need pruning. Config files that no longer exist do not change the exit code.
 - **`--system`** — Delete unused versions from the system installs directory instead of your own
 
   A version is kept when a config file your user has loaded, such as the system config, still selects it, or when a process you can inspect runs from it. Config files of other users are not known. mise uses `sudo` when it cannot write to the directory. Implies `--tools`.

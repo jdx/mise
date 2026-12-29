@@ -2514,7 +2514,11 @@ impl Upgrade {
                                 e
                             );
                             // It may be half deleted, and then no other command lists it.
-                            if file::entry_exists(old_tv.install_path()) {
+                            // `mise prune` only looks in the user's own installs directory.
+                            let path = old_tv.install_path();
+                            if env::install_path_category(&path) == env::InstallPathCategory::Local
+                                && file::entry_exists(&path)
+                            {
                                 info!(
                                     "run `mise prune` to delete what is left of it once nothing uses it"
                                 );

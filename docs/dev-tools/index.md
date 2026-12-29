@@ -300,11 +300,10 @@ such as under `mise exec --deny-write` on Linux and macOS or `mise exec --deny-e
 macOS, it deletes nothing. Run `mise ls --prunable` or
 `mise prune --dry-run` to see what it would delete.
 
-`mise prune` also cleans up after installs and uninstalls that did not finish. On Windows,
-for example, `mise upgrade --prune` cannot delete the files of a tool that is still running,
-and leaves a partial installation behind. Once the tool has exited, `mise prune` deletes that
-directory, links to versions that are gone, and temporary directories (`.tmp*`) that are more
-than a day old. With `mise prune node` it only looks at that tool, it leaves tools in
+`mise prune` also deletes partial installations, which an install or uninstall that did not
+finish leaves behind. On Windows, for example, `mise upgrade --prune` cannot delete the files
+of a tool that is still running. Once the tool has exited, `mise prune` deletes the rest.
+With `mise prune node` it only looks at that tool, it leaves tools in
 [`prune.exclude`](/configuration/settings.html#prune.exclude) alone, and it keeps partial
 installations when [`always_keep_install`](/configuration/settings.html#always_keep_install)
 is set.

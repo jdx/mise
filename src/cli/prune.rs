@@ -7,7 +7,7 @@ use crate::config::tracking::Tracker;
 use crate::config::{Config, ReadProblem, Settings};
 use crate::file::display_path;
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
-use crate::install_leftovers::{self, LeftoverKind, Leftovers};
+use crate::install_leftovers::{self, Leftovers, Removal};
 use crate::runtime_symlinks;
 use crate::tool_uninstall_hooks;
 use crate::toolset::{
@@ -34,11 +34,9 @@ use super::trust::Trust;
 /// deleted. Versions that a running process was started from are kept, so a
 /// long-running program keeps its files.
 ///
-/// It also deletes what an install or uninstall that did not finish left in your
-/// installs directory, for example because a program in it was still running:
-/// partial installations, temporary directories older than a day, and links to
-/// versions that are gone. Partial installations stay when `always_keep_install`
-/// is set.
+/// It also deletes partial installations in your installs directory: what an install
+/// or uninstall that did not finish left behind, for example because a program in it
+/// was still running. They stay when `always_keep_install` is set.
 ///
 /// It also forgets tracked, trusted, and ignored config files that no longer
 /// exist; without it, mise forgets a missing tracked file a week after its last
@@ -78,9 +76,10 @@ pub(crate) struct Prune {
     #[usage(long, conflicts = ["system"])]
     pub configs: bool,
 
-    /// Like --dry-run, but exit with code 1 if there is anything to delete
+    /// Like --dry-run, but exit with code 1 if tool versions or partial installations would be deleted
     ///
-    /// Use it in scripts that check whether tools need pruning.
+    /// Use it in scripts that check whether tools need pruning. Config files that no
+    /// longer exist do not change the exit code.
     #[usage(long)]
     pub dry_run_code: bool,
 
@@ -143,7 +142,7 @@ impl Prune {
             keep_unremovable(&mut to_delete);
             explain_remembered(&remembered);
             explain_running(&running);
-            // Those in the system installs directory can belong to other users.
+            // Partial ones in the system installs directory can belong to other users.
             let leftovers = if self.system {
                 Leftovers::default()
             } else {
@@ -306,45 +305,41 @@ fn keep_unremovable(to_delete: &mut Vec<(Arc<dyn Backend>, ToolVersion)>) {
     let _ = to_delete;
 }
 
-/// Confirms and deletes what unfinished installs and uninstalls left behind. One that
-/// cannot be deleted, for example because it is in use, does not keep the others.
+/// Confirms and deletes partial installations. One that cannot be deleted, for example
+/// because it is in use, does not keep the others.
 fn remove_leftovers(leftovers: &Leftovers, dry_run: bool) -> Result<()> {
+    const WHAT: &str = "an install or uninstall that did not finish";
     let mut failed = 0;
     for leftover in &leftovers.found {
         let path = display_path(&leftover.path);
-        let what = leftover.kind.describe();
         if dry_run {
-            info!("{} remove {path}: {what}", style("[dryrun]").bold());
-            continue;
-        }
-        // Links are kept in step with the versions without asking, here as elsewhere.
-        if leftover.kind == LeftoverKind::Link {
+            info!("{} remove {path}: {WHAT}", style("[dryrun]").bold());
             continue;
         }
         if !Settings::get().yes {
-            match prompt::confirm_with_all(format!("remove {path} ({what}) ?"))? {
+            match prompt::confirm_with_all(format!("remove {path} ({WHAT}) ?"))? {
                 Confirmation::Yes => {}
                 Confirmation::No | Confirmation::Unanswered => continue,
                 Confirmation::Unavailable => jdx_err::bail!(CONFIRMATION_UNAVAILABLE),
             }
         }
         match install_leftovers::remove(leftover) {
-            Ok(true) => info!("removed {path}: {what}"),
-            Ok(false) => info!("{path} is kept: it is being installed"),
+            Ok(Removal::Removed) => info!("removed {path}: {WHAT}"),
+            Ok(Removal::Taken) => info!("{path} is kept: it is being installed"),
+            Ok(Removal::Running(processes)) => {
+                info!("{path} is kept: still running as {}", held_by(&processes));
+            }
+            Ok(Removal::Unknown) => {
+                warn!("{path} is kept: some of your running processes are hidden from mise");
+            }
             Err(err) => {
                 warn!("{err:#}");
                 failed += 1;
             }
         }
     }
-    if !dry_run {
-        leftovers.remove_links()?;
-    }
     if failed > 0 {
-        jdx_err::bail!(
-            "failed to remove {failed} director{} left behind by unfinished installs or uninstalls",
-            if failed == 1 { "y" } else { "ies" }
-        );
+        jdx_err::bail!("failed to remove {failed} partial installation(s)");
     }
     Ok(())
 }

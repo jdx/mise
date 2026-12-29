@@ -1803,62 +1803,57 @@ pub(crate) fn clear_incomplete_markers(ba: &BackendArg) -> Result<()> {
     cleared
 }
 
-/// The version directories in `tool_dir` whose install or removal did not finish, by
-/// their incomplete marker. Without links.
-pub(crate) fn unfinished_version_dirs(tool_dir: &Path) -> Result<Vec<PathBuf>> {
-    Ok(file::dir_subdirs(tool_dir)?
-        .into_iter()
-        .filter(|version| !version.starts_with('.'))
-        .map(|version| tool_dir.join(version))
-        .filter(|path| is_unfinished_version_dir(path))
-        .collect())
+/// Every incomplete marker: the directory name of its tool, and the version or
+/// identity-layout installation it is for.
+pub(crate) fn incomplete_markers() -> Result<Vec<(String, String)>> {
+    let mut markers = vec![];
+    for tool in file::dir_subdirs(&dirs::STATE.join("incomplete-installs"))? {
+        for version in file::dir_subdirs(&incomplete_markers_dir(&tool))? {
+            if incomplete_marker(&tool, &version).exists() {
+                markers.push((tool.clone(), version));
+            }
+        }
+    }
+    Ok(markers)
 }
 
-/// Whether `path`, a `<tool>/<version>` directory in the installs directory, is marked
-/// incomplete.
-pub(crate) fn is_unfinished_version_dir(path: &Path) -> bool {
-    let (Some(tool_dir), Some(version)) = (path.parent(), path.file_name()) else {
-        return false;
-    };
-    let Some(dir_name) = tool_dir.file_name() else {
-        return false;
-    };
-    let dir_name = dir_name.to_string_lossy();
-    // The markers go by the tool's short name. A directory that is named otherwise
-    // must not be judged by the markers of another tool.
-    let named_otherwise = read_tool_manifest_from(&tool_dir.join(".mise.backend.toml"))
-        .or_else(|| root_manifest().get(&*dir_name).cloned())
-        .is_some_and(|tool| crate::backend::tool_directory_name(&tool.short) != *dir_name);
-    !named_otherwise
-        && !file::is_symlink_or_junction(path)
-        && is_incomplete_in(&*dir_name, &version.to_string_lossy())
+/// Whether one of `tools`, by directory name, has an incomplete marker for the
+/// installation `path`.
+pub(crate) fn is_marked_incomplete(tools: &[String], path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        tools.iter().any(|tool| {
+            incomplete_marker(tool, &name).exists()
+                // A directory recorded for another spelling is not what the marker is about.
+                && recorded_short(tool)
+                    .is_none_or(|short| crate::backend::tool_directory_name(&short) == *tool)
+        })
+    })
 }
 
-/// Clears the incomplete marker of a deleted installation, whose tool may not be known
-/// in the identity layout. An installation's name there is its own, so a marker by that
-/// name is about nothing else.
-pub(crate) fn clear_incomplete_markers_of(install_path: &Path) -> Result<()> {
-    let Some(version) = install_path.file_name() else {
-        return Ok(());
-    };
-    let tools = if crate::install_layout::resolver::is_primary_install(install_path) {
-        file::dir_subdirs(&dirs::STATE.join("incomplete-installs"))?
-            .into_iter()
-            .collect()
-    } else {
-        install_path
-            .parent()
-            .and_then(Path::file_name)
-            .map(|tool| tool.to_string_lossy().into_owned())
-            .into_iter()
-            .collect::<Vec<_>>()
-    };
-    let version = version.to_string_lossy();
-    for tool in tools {
-        remove_incomplete_marker_in(&tool, &version)?;
+/// Clears the markers of `tools`, by directory name, for the deleted installation `path`.
+pub(crate) fn clear_incomplete_markers_of(tools: &[String], path: &Path) -> Result<()> {
+    if let Some(name) = path.file_name() {
+        for tool in tools {
+            remove_incomplete_marker_in(tool, &name.to_string_lossy())?;
+        }
     }
     forget_installed_checks();
     Ok(())
+}
+
+/// The short name recorded for the tool directory called `dir_name`.
+fn recorded_short(dir_name: &str) -> Option<String> {
+    read_tool_manifest_from(&dirs::INSTALLS.join(dir_name).join(".mise.backend.toml"))
+        .or_else(|| root_manifest().get(dir_name).cloned())
+        .map(|tool| tool.short)
+}
+
+/// The tool whose directory is called `dir_name`: the one recorded for it, else the one
+/// the name says.
+pub(crate) fn tool_of_dir(dir_name: &str) -> BackendArg {
+    let short = recorded_short(dir_name).unwrap_or_else(|| dir_name.to_string());
+    BackendArg::from(short.as_str())
 }
 
 fn remove_marker(path: &Path) -> Result<()> {
