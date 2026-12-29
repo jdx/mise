@@ -31,10 +31,12 @@ static OVERTAKEN: Mutex<Vec<Overtaken>> = Mutex::new(Vec::new());
 
 /// Starts over after this run put the config files back as they were, as `mise upgrade --pr` does
 /// between two groups. Otherwise what the first one wrote would look like another command's
-/// change to the next.
+/// change to the next, and an install that failed in the first would keep the next from updating
+/// its lockfiles.
 pub fn forget_config_changes() {
     OVERTAKEN.lock().unwrap().clear();
     config_file::forget_saved_texts();
+    super::generate::forget_install_failure();
 }
 
 /// Loads the config again after `installed` were installed as `config` asks. An install can take
