@@ -96,12 +96,21 @@ struct Record {
 impl Record {
     /// Whether a link still leads to `prefix`, or may do so once its disk is back.
     fn is_linked(&self, prefix: &Path) -> bool {
+        self.is_linked_with(prefix, installs_of)
+    }
+
+    /// As [Self::is_linked]. `installs_of` finds the folder of installed tools that one is in.
+    fn is_linked_with(
+        &self,
+        prefix: &Path,
+        installs_of: impl Fn(&Path) -> Result<PathBuf>,
+    ) -> bool {
         let away = |link: &Path| {
             let of = |(dir, _): &&(OsString, _)| link.starts_with(dir);
             let mut installs = self.installs.iter().filter(of).peekable();
             // A tool whose folder was not recorded, or another one was.
             if installs.peek().is_none() && link.ends_with(BUILT_LINK) {
-                let dir = link.parent().map(installs_of);
+                let dir = link.parent().map(&installs_of);
                 return !dir
                     .is_some_and(|dir| dir.is_ok_and(|dir| generation::is_there(&dir, None)));
             }
@@ -156,9 +165,22 @@ impl Records {
         }
     }
 
+    /// `None` if there is no record. A damaged one is an error.
     fn read(&self, id: &str) -> Result<Option<Record>> {
+        let record = self.parse(id)?.transpose();
+        record.wrap_err_with(|| {
+            let root = self.dir.ancestors().nth(2).unwrap_or(&self.dir);
+            format!(
+                "the record of an output is damaged, so the output stays. Once nothing uses {}, \
+                 delete it and this file",
+                root.join(id).display()
+            )
+        })
+    }
+
+    fn parse(&self, id: &str) -> Result<Option<serde_json::Result<Record>>> {
         match fs::read(self.dir.join(id)) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes))),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
@@ -229,7 +251,8 @@ pub(in super::super) fn keep_in(
         "{} was removed; build it again",
         prefix.display()
     );
-    let Some(mut record) = records.read(id)? else {
+    // Without one that says something, the output is never removed, so it needs no link.
+    let Some(Ok(mut record)) = records.parse(id)? else {
         return Ok(());
     };
     if let Some(link) = link {
@@ -397,8 +420,9 @@ fn remove_unfinished(root: &Path, dry_run: bool) -> Result<(usize, Vec<jdx_err::
 fn remove_inputs(root: &Path, data: &Path, pass: Pass) -> Result<usize> {
     let local = root.join("runtime/local");
     let spent = || -> io::Result<Vec<PathBuf>> {
-        let entries = fs::read_dir(&local)?.map(|entry| Ok(entry?.path()));
-        let mut dirs = entries.collect::<io::Result<Vec<_>>>()?;
+        // [generations::collect] lists this too, and reports what can't be listed.
+        let entries = generation::entries(&local)?.flatten();
+        let mut dirs = entries.map(|entry| entry.path()).collect::<Vec<_>>();
         dirs.retain(|dir| generation::is_spent(dir));
         Ok(dirs)
     };
@@ -557,31 +581,42 @@ fn unused(
     errors: &mut Errors,
 ) -> Result<(Vec<Output>, Vec<PathBuf>)> {
     let (mut outputs, mut stale) = (Vec::new(), Vec::new());
-    for entry in fs::read_dir(&records.dir)? {
-        let path = entry?.path();
+    for entry in generation::entries(&records.dir)? {
+        let Some(entry) = errors.note(&records.dir, entry.map_err(Into::into)) else {
+            continue;
+        };
+        let path = entry.path();
         let Some(id) = prefix_id(&path) else {
             continue;
         };
         let prefix = root.join(id);
-        let read = || -> Result<Option<(Record, bool)>> {
+        // The record, or `None` in it if that says nothing about what is there now.
+        let read = || -> Result<Option<Option<Record>>> {
             if !older(&path, now, GRACE)? {
                 return Ok(None);
+            }
+            if is_missing(&prefix) {
+                return Ok(Some(None));
             }
             let Some(record) = records.read(id)? else {
                 return Ok(None);
             };
             let same = same_build(&prefix, &record)?;
-            Ok(Some((record, same)))
+            Ok(Some(same.then_some(record)))
         };
         match errors.note(&path, read()).flatten() {
-            Some((_, false)) => stale.push(path),
-            Some((record, true)) if !record.is_linked(&prefix) => {
+            Some(None) => stale.push(path),
+            Some(Some(record)) if !record.is_linked(&prefix) => {
                 outputs.push((id.to_owned(), record));
             }
             _ => {}
         }
     }
     Ok((outputs, stale))
+}
+
+fn is_missing(path: &Path) -> bool {
+    (path.symlink_metadata()).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
 }
 
 fn same_build(prefix: &Path, record: &Record) -> Result<bool> {
@@ -726,6 +761,7 @@ mod tests {
     use super::super::Prefix;
     use super::super::runtime::{Runtime, receipt_file};
     use super::*;
+    use crate::backend::nix_backend::install::one_of;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     const LOGICAL: &str = "/nix/store/11111111111111111111111111111111-pkg";
@@ -1153,6 +1189,66 @@ mod tests {
         let left = left.collect::<io::Result<Vec<_>>>()?;
         let is_leftover = |name: &&OsString| name.to_string_lossy().starts_with(REMOVING);
         assert_eq!(left.iter().filter(is_leftover).count(), BATCH, "{left:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_store_inside_a_shared_folder_keeps_its_outputs() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let shared = fixture.data.join("shared");
+        let store = shared.join("disk/i");
+        let link = store.join("sample-abcdefgh").join(BUILT_LINK);
+        fs::create_dir_all(link.parent().unwrap())?;
+        fs::create_dir_all(shared.join("other"))?;
+        // As the first versions with built tools recorded it.
+        keep_in(&prefix, Some(&link), None)?;
+        symlink(&prefix, &link)?;
+        let records = Records::open(&fixture.root)?;
+        let record = records.read(prefix_id(&prefix).unwrap())?.unwrap();
+        assert!(record.installs.is_empty());
+        let is_linked = || {
+            record.is_linked_with(&prefix, |slot| {
+                one_of([shared.clone(), store.clone()].into_iter(), slot)
+            })
+        };
+        assert!(is_linked());
+        fs::rename(shared.join("disk"), fixture.data.join("away"))?;
+        assert!(is_linked());
+        // It is back, but without this tool.
+        fs::rename(fixture.data.join("away"), shared.join("disk"))?;
+        fs::create_dir(store.join("other-abcdefgh"))?;
+        fs::remove_dir_all(link.parent().unwrap())?;
+        assert!(!is_linked());
+        Ok(())
+    }
+
+    #[test]
+    fn what_cannot_be_read_or_listed_does_not_keep_the_other_outputs() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let damaged = fixture.build()?;
+        let good = fixture.build()?;
+        let records = fixture.root.join("runtime/builds");
+        let record = records.join(prefix_id(&damaged).unwrap());
+        fs::write(&record, "{")?;
+        fs::write(records.join("unlistable"), "")?;
+        // A new use of it goes on as before.
+        keep(&damaged, None)?;
+        let err = fixture.collect_after(LATER).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("{}: the record", record.display())),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!("{}: unlistable", records.display())),
+            "{err}"
+        );
+        assert!(damaged.exists() && !good.exists());
+        // Following the message helps, also if it's only half done.
+        fs::remove_dir_all(&damaged)?;
+        fs::remove_file(records.join("unlistable"))?;
+        assert_eq!(fixture.collect_after(LATER * 2)?, 0);
+        assert!(!record.exists());
         Ok(())
     }
 

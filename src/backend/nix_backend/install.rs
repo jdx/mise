@@ -409,7 +409,7 @@ pub(super) fn installs_of(slot: &Path) -> Result<PathBuf> {
 }
 
 /// The innermost of the folders `known` that `slot` is in, or else the one that contains it.
-fn one_of(known: impl Iterator<Item = PathBuf>, slot: &Path) -> Result<PathBuf> {
+pub(super) fn one_of(known: impl Iterator<Item = PathBuf>, slot: &Path) -> Result<PathBuf> {
     // One whose disk is missing counts too, or a folder around it would seem to be the one.
     let known = known.map(|dir| target(&dir, 40));
     let known = known.filter(|dir| slot != dir && slot.starts_with(dir));

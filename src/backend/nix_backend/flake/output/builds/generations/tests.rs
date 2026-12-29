@@ -337,6 +337,51 @@ fn an_unreadable_record_keeps_only_the_builds_of_its_output() -> Result<()> {
 }
 
 #[test]
+fn a_damaged_record_keeps_the_builds_of_its_output() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let linked = fixture.build(1, "one", "old", 90)?;
+    fixture.build(2, "one", "new", 0)?;
+    let other = fixture.build(3, "two", "old", 90)?;
+    fixture.build(4, "two", "new", 0)?;
+    let output = fixture.output(&linked, &fixture.data.join("result"))?;
+    // Nothing but the record leads from this output to the build, as if it had one of its own.
+    fs::remove_file(fixture.pin(&linked).with_extension("build"))?;
+    let record = fixture.root.join("runtime/builds");
+    let record = record.join(prefix_id(&output).unwrap());
+    fs::write(&record, "{")?;
+    let err = fixture.collect().unwrap_err().to_string();
+    assert!(err.contains(record.to_str().unwrap()), "{err}");
+    assert!(linked.exists() && !other.exists());
+    Ok(())
+}
+
+#[test]
+fn an_entry_that_cannot_be_listed_keeps_only_what_it_may_need() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let old = fixture.build(1, "one", "old", 90)?;
+    fixture.build(2, "one", "new", 0)?;
+    let unpinned = fixture.build(3, "two", "old", 90)?;
+    fs::remove_file(fixture.pin(&unpinned))?;
+    fs::File::open(unpinned.join("a".repeat(16)))?.set_modified(fixture.now - DAY * 90)?;
+    let records = fixture.root.join("runtime/builds");
+    private_dir(&records)?;
+    // It could be the record of an output that a link needs.
+    let entry = records.join("unlistable");
+    fs::write(&entry, "")?;
+    let err = fixture.collect().unwrap_err().to_string();
+    assert!(err.contains(records.to_str().unwrap()), "{err}");
+    assert!(old.exists() && !unpinned.join("a".repeat(16)).exists());
+    fs::remove_file(entry)?;
+    // One of the builds only keeps itself.
+    let local = fixture.root.join("runtime/local");
+    fs::write(local.join("unlistable"), "")?;
+    let err = fixture.collect().unwrap_err().to_string();
+    assert!(err.contains(local.to_str().unwrap()), "{err}");
+    assert!(!old.exists());
+    Ok(())
+}
+
+#[test]
 fn an_output_of_an_unknown_build_keeps_only_the_finished_builds() -> Result<()> {
     let fixture = Fixture::new()?;
     let linked = fixture.build(1, "one", "old", 90)?;
@@ -647,7 +692,12 @@ fn a_build_without_its_inputs_goes_with_the_note_of_that() -> Result<()> {
     let id = "a".repeat(16);
     assert!(!old.join(&id).join("store").exists() && old.join(&id).join("receipt").exists());
     assert_eq!(fixture.removing()?, 0);
-    let selections = selections(&fixture.root, &fixture.data, fixture.now)?;
+    let selections = selections(
+        &fixture.root,
+        &fixture.data,
+        fixture.now,
+        &mut Errors::default(),
+    )?;
     let selection = selections.iter().find(|s| s.dir == old).unwrap();
     assert!(selection.is_finished() && old.join(".emptied").exists());
     // Interrupted before it moves the folder. The next build in it has its inputs.

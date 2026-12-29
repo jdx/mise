@@ -12,7 +12,8 @@
 //! a time in the future, from a clock that was wrong.
 use super::super::super::generation::{self, Origin};
 use super::{
-    Errors, GRACE, MARKER, Pass, REMOVING, Records, TRANSFORM, delete, older, prefix_id, unused,
+    Errors, GRACE, MARKER, Pass, REMOVING, Records, TRANSFORM, delete, is_missing, older,
+    prefix_id, unused,
 };
 use crate::backend::nix_backend::{gc, roots};
 use jdx_err::{Result, WrapErr};
@@ -171,7 +172,14 @@ enum Reason {
 /// Why `selection` can go, and what of it.
 type Due<'a> = (&'a Selection, Reason, Vec<PathBuf>);
 
-fn selections(root: &Path, data: &Path, now: SystemTime) -> Result<Vec<Selection>> {
+/// One that can't be listed adds to `errors`. It only makes others look needed, as it could be
+/// the one that was used last.
+fn selections(
+    root: &Path,
+    data: &Path,
+    now: SystemTime,
+    errors: &mut Errors,
+) -> Result<Vec<Selection>> {
     let pins = data.join("nix-local-pins");
     let mut selections = Vec::new();
     let local = root.join("runtime/local");
@@ -180,8 +188,10 @@ fn selections(root: &Path, data: &Path, now: SystemTime) -> Result<Vec<Selection
     }
     // Not through a link, which could lead to files of the user.
     roots::private(&local)?;
-    for entry in fs::read_dir(local)? {
-        selections.extend(Selection::read(entry?.path(), &pins, now));
+    for entry in generation::entries(&local)? {
+        if let Some(entry) = errors.note(&local, entry.map_err(Into::into)) {
+            selections.extend(Selection::read(entry.path(), &pins, now));
+        }
     }
     Ok(selections)
 }
@@ -245,24 +255,26 @@ fn due<'a>(
     due
 }
 
-fn is_missing(path: &Path) -> bool {
-    (path.symlink_metadata()).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
-}
-
 /// The outputs that an `--out-link` still leads to, by the store path they were copied from.
 /// There can be several copies of one, as another version of mise relocates it again. One whose
 /// record can't be read may have a link, and adds to `errors`. `None` if it can't be told what
 /// that one was copied from.
 fn linked(root: &Path, records: &Records, errors: &mut Errors) -> Result<Option<BTreeSet<String>>> {
     let (mut linked, mut known) = (BTreeSet::new(), true);
-    for entry in fs::read_dir(&records.dir)? {
-        let path = entry?.path();
+    for entry in generation::entries(&records.dir)? {
+        let Some(entry) = errors.note(&records.dir, entry.map_err(Into::into)) else {
+            known = false;
+            continue;
+        };
+        let path = entry.path();
         let Some(id) = prefix_id(&path) else {
             continue;
         };
         let prefix = root.join(id);
+        if is_missing(&prefix) {
+            continue;
+        }
         match errors.note(&path, records.read(id)) {
-            _ if is_missing(&prefix) => {}
             Some(Some(record)) if record.is_linked(&prefix) => {
                 linked.insert(record.logical);
             }
@@ -344,13 +356,13 @@ fn unneeded<'a>(
 
 /// What an interrupted removal left in the folder `records`.
 pub(super) fn interrupted(records: &Path) -> Result<Vec<PathBuf>> {
-    let entries = match fs::read_dir(records) {
+    let entries = match generation::entries(records) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         other => other?,
     };
     let mut found = Vec::new();
-    for entry in entries {
-        let entry = entry?;
+    // [unused] lists this too, and reports what can't be listed.
+    for entry in entries.flatten() {
         if (entry.file_name().as_encoded_bytes()).starts_with(REMOVING.as_bytes()) {
             found.push(entry.path());
         }
@@ -370,8 +382,8 @@ pub(super) fn collect(
     // Without the root, as there is nothing to do nearly every time.
     if interrupted(&root.join("runtime/builds"))?.is_empty() {
         let records = Records::existing(root)?;
-        let selections = selections(root, data, now)?;
         let mut errors = Errors::default();
+        let selections = selections(root, data, now, &mut errors)?;
         let place = (root, data);
         if unneeded(
             place,
@@ -407,8 +419,8 @@ pub(super) fn collect(
     };
     let outputs = outputs.into_iter().map(|(id, _)| id).collect();
     let mut removed = 0;
-    let selections = selections(root, data, now)?;
     let mut errors = Errors::default();
+    let selections = selections(root, data, now, &mut errors)?;
     let place = (root, data);
     for (selection, reason, trees) in unneeded(
         place,
