@@ -486,8 +486,8 @@ struct Update<'a> {
     deadline: Option<Timestamp>,
     /// The releases that fix an advisory for what is locked.
     known: Known,
-    /// The packages that may only go to one of their fixes, as the release that
-    /// Composer chose has an advisory of its own.
+    /// The packages that may only go to one of their fixes, or stay where they are
+    /// without one, as the release that Composer chose has an advisory of its own.
     capped: BTreeSet<String>,
     /// A Composer home that lists the packages of `exempt`, and the fixes.
     home: Option<(tempfile::TempDir, String)>,
@@ -741,10 +741,11 @@ impl Update<'_> {
         cmd.args(["update", "--no-install", "--no-progress", "--no-audit"]);
         let mut with = with.to_vec();
         for name in self.capped.difference(held) {
-            with.push(format!(
-                "{name}:{}",
-                self.fixes_for(name).iter().join(" || ")
-            ));
+            let versions = match self.fixes_for(name) {
+                fixes if fixes.is_empty() => self.project.locked[name].version.clone(),
+                fixes => fixes.iter().join(" || "),
+            };
+            with.push(format!("{name}:{versions}"));
         }
         if others {
             cmd.args(["--with-all-dependencies", "--minimal-changes"]);
@@ -998,15 +999,16 @@ impl Update<'_> {
         moved.map(|(name, ..)| name.clone()).collect()
     }
 
-    /// The packages that an update for advisories would move to a version after the
-    /// fix that has an advisory of its own. Composer refuses those itself from 2.9 on.
+    /// The packages that an update for advisories would move to a version with an
+    /// advisory of its own, also those that only come along. Composer refuses such
+    /// versions itself from 2.9 on.
     async fn vulnerable(&self, resolved: &Resolved) -> Result<BTreeSet<String>> {
         let mut vulnerable = BTreeSet::new();
         if !self.opts.security {
             return Ok(vulnerable);
         }
         for (name, old, new) in self.moved(resolved) {
-            if self.is_fixed(name, new) {
+            if new.is_public() && self.known.is_public(name) {
                 let (from, to) = (&old.version, &new.version);
                 if !self.known.is_safe(name, from, to).await? {
                     vulnerable.insert(name.clone());
