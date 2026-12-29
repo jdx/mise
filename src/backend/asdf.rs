@@ -491,6 +491,11 @@ impl Backend for AsdfBackend {
         Ok(tv)
     }
 
+    async fn can_restore_install(&self, _config: &Arc<Config>, _tv: &ToolVersion) -> bool {
+        // What the script removes is up to the plugin.
+        !self.plugin_path.join("bin/uninstall").exists()
+    }
+
     async fn uninstall_version_impl(
         &self,
         config: &Arc<Config>,

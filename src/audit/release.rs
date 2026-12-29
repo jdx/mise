@@ -6,6 +6,9 @@ use std::fmt::{self, Display};
 
 use crate::backend::gem::gem_version_cmp;
 
+pub mod composer;
+pub mod nuget;
+
 /// A version of a package. Only versions of the same ecosystem compare.
 #[derive(Debug, Clone)]
 pub struct Release {
@@ -18,6 +21,8 @@ enum Order {
     Semver(semver::Version),
     Pep440(pep440_rs::Version),
     Gem,
+    Composer(composer::Version),
+    NuGet(nuget::Version),
 }
 
 impl Release {
@@ -38,6 +43,14 @@ impl Release {
                 (version.to_string(), Order::Gem)
             }
             "RubyGems" => return None,
+            "Packagist" => (
+                version.to_string(),
+                Order::Composer(composer::version(version)?),
+            ),
+            "NuGet" => (
+                version.to_string(),
+                Order::NuGet(nuget::Version::parse(version)?),
+            ),
             "GitHub Actions" => semver(&padded(version))?,
             // An advisory starts at `0` when every version has it.
             _ if version == "0" => semver("0.0.0")?,
@@ -69,6 +82,8 @@ impl Release {
             (Order::Semver(a), Order::Semver(b)) => {
                 a.major == b.major && (a.major > 0 || a.minor == b.minor)
             }
+            (Order::Composer(a), Order::Composer(b)) => !composer::breaking(a.min(b), a.max(b)),
+            (Order::NuGet(a), Order::NuGet(b)) => !a.breaks(b),
             _ => true,
         }
     }
@@ -95,6 +110,8 @@ impl Ord for Release {
         match (&self.order, &other.order) {
             (Order::Semver(a), Order::Semver(b)) => a.cmp(b),
             (Order::Pep440(a), Order::Pep440(b)) => a.cmp(b),
+            (Order::Composer(a), Order::Composer(b)) => a.cmp(b),
+            (Order::NuGet(a), Order::NuGet(b)) => a.cmp(b),
             _ => gem_version_cmp(&self.text, &other.text),
         }
     }
@@ -134,6 +151,11 @@ mod tests {
             ("RubyGems", "3.0.9.1", "3.0.10"),
             ("RubyGems", "4.0.0.beta2", "4.0.0"),
             ("GitHub Actions", "v45.0.7", "46"),
+            ("Packagist", "v1.0.0-RC1", "1.0.0"),
+            ("Packagist", "1.0.0", "1.0.0-p1"),
+            ("Packagist", "1.0.0", "1.0.0.1"),
+            ("NuGet", "1.0.0-rc.1", "1.0.0"),
+            ("NuGet", "1.0.0", "1.0.0.1"),
         ] {
             assert_eq!(cmp(ecosystem, less, more), Ordering::Less, "{less} {more}");
         }
@@ -142,6 +164,8 @@ mod tests {
             ("PyPI", "1.0", "1.0.0"),
             ("RubyGems", "1.0", "1.0.0"),
             ("GitHub Actions", "v4", "4.0.0"),
+            ("Packagist", "v1.0", "1.0.0.0"),
+            ("NuGet", "1.0-RC", "1.0.0.0-rc+build"),
         ] {
             assert_eq!(cmp(ecosystem, a, b), Ordering::Equal, "{a} {b}");
         }
@@ -150,8 +174,23 @@ mod tests {
             ("PyPI", "main"),
             ("RubyGems", "main"),
             ("GitHub Actions", "main"),
+            ("Packagist", "dev-main"),
+            ("NuGet", "1.*"),
         ] {
             assert!(Release::parse(ecosystem, version).is_none(), "{version}");
+        }
+    }
+    #[test]
+    fn a_line_ends_where_a_requirement_usually_does() {
+        for (ecosystem, a, b, expected) in [
+            ("Packagist", "v1.2.0", "1.9.0", true),
+            ("Packagist", "2.0.0", "1.9.0", false),
+            ("Packagist", "0.2.0", "0.3.0", false),
+            ("NuGet", "1.2", "1.9.0", true),
+            ("NuGet", "2.0.0", "1.9.0", false),
+        ] {
+            let parse = |v| Release::parse(ecosystem, v).unwrap();
+            assert_eq!(parse(a).is_same_line(&parse(b)), expected, "{a} {b}");
         }
     }
 }

@@ -44,7 +44,7 @@ mod native;
 #[cfg(all(test, nix_store))]
 pub(super) use native::fallback_error;
 #[cfg(nix_store)]
-pub(super) use native::{explain_not_built, is_build, left_out, to_build};
+pub(super) use native::{explain_not_built, is_build, left_out, not_known, to_build};
 
 enum Record {
     Indexed(Box<InstallRecord>),

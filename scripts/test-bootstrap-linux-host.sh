@@ -123,13 +123,14 @@ wait_timeout = 60
 depends_on = ["service:docker"]
 TOML
 
-# busybox comes from AWS's mirror of the Docker Hub official image: Docker Hub
-# rate-limits anonymous pulls from shared CI runners and fails this job.
+# The image is made below from the container's own busybox, so nothing is pulled:
+# Docker Hub and AWS's mirror of it both rate-limit shared CI runners, which
+# failed this job.
 cat >"$case_dir/compose.yaml" <<'YAML'
 services:
   smoke:
-    image: public.ecr.aws/docker/library/busybox:1.36.1
-    command: ["sh", "-c", "while true; do sleep 3600; done"]
+    image: mise-case-smoke:local
+    command: ["/usr/bin/busybox", "sleep", "86400"]
 YAML
 
 # Only the image build is retried: it pulls the base image and apt packages, so
@@ -168,6 +169,16 @@ if [[ $system_state != running && $system_state != degraded ]]; then
 	echo "container systemd failed to start: $system_state" >&2
 	exit 1
 fi
+
+# systemd can report "degraded" before the container's Docker accepts requests.
+for _ in {1..30}; do
+	if docker exec "$container" docker info >/dev/null 2>&1; then
+		break
+	fi
+	sleep 1
+done
+docker exec "$container" bash -o pipefail -c \
+	'tar --create --dereference --directory / usr/bin/busybox | docker import - mise-case-smoke:local' >/dev/null
 
 docker exec --interactive "$container" bash -c \
 	'install -d -m 0700 /root/.ssh && install -m 0600 /dev/stdin /root/.ssh/authorized_keys' \

@@ -7643,6 +7643,43 @@
                   "type": "string",
                   "description": "value of this environment variable"
                 }
+              },
+              "daemons": {
+                "description": "[experimental] project daemons that must be running and ready before the wrapper runs its command",
+                "oneOf": [
+                  {
+                    "type": "boolean",
+                    "description": "true requires every daemon declared in [daemons]"
+                  },
+                  {
+                    "type": "string",
+                    "description": "a daemon declared in [daemons]"
+                  },
+                  {
+                    "type": "array",
+                    "description": "daemons declared in [daemons]",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "daemons declared in [daemons], each with whether this call requires it",
+                    "additionalProperties": {
+                      "description": "whether a call of the wrapper requires this daemon",
+                      "oneOf": [
+                        {
+                          "type": "boolean",
+                          "description": "true always requires the daemon, false never does"
+                        },
+                        {
+                          "type": "string",
+                          "description": "template that renders to true or false; `argv` holds the arguments of the call"
+                        }
+                      ]
+                    }
+                  }
+                ]
               }
             },
             "required": ["command"],
@@ -7955,10 +7992,20 @@
           }
         },
         "pip": {
-          "$ref": "#/$defs/deps_provider"
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
         },
         "poetry": {
-          "$ref": "#/$defs/deps_provider"
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
         },
         "uv": {
           "type": "object",
@@ -13908,7 +13955,7 @@
           "description": "the groups, each opening its own pull request on the branch named after it",
           "additionalProperties": {
             "type": "object",
-            "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, composer, nuget, maven, gradle, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
+            "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, poetry, uv, composer, nuget, maven, gradle, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, pip, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
             "properties": {
               "enabled": {
                 "type": "boolean",
@@ -13971,14 +14018,14 @@
               },
               "exclude_paths": {
                 "type": "array",
-                "description": "project-relative files or directories the nuget, maven, gradle, docker, kubernetes, helm and terraform providers skip",
+                "description": "project-relative files or directories the nuget, maven, gradle, docker, kubernetes, helm, terraform and pip providers skip",
                 "items": {
                   "type": "string"
                 }
               },
               "exclude_packages": {
                 "type": "array",
-                "description": "packages this group leaves as they are: globs of cargo, npm, go, bundler, composer, nuget, maven, gradle, uv and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. Custom `run` providers update everything, so a group that takes one cannot set it",
+                "description": "packages this group leaves as they are: globs of cargo, npm, go, bundler, composer, nuget, maven, gradle, poetry, uv, pip and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. Custom `run` providers update everything, so a group that takes one cannot set it",
                 "items": {
                   "type": "string"
                 }

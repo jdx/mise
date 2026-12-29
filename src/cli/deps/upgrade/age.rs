@@ -8,6 +8,14 @@ use super::limits::excluded_moved;
 use super::{DepsCommand, ProjectLock};
 use crate::backend::{VersionInfo, crates_io_versions};
 
+/// How many days ago `cutoff` was, for a manager that counts in those.
+pub(super) fn days(cutoff: Timestamp) -> u64 {
+    // Match the clock used to resolve the cutoff. A small delay between
+    // discovery and execution must not turn 7d into 8d.
+    let seconds = crate::duration::elapsed_seconds_ceil(cutoff, crate::duration::process_now());
+    seconds.div_ceil(86_400)
+}
+
 impl ProjectLock {
     pub(super) fn configure_age(&self, cmd: &mut DepsCommand) {
         let Some(cutoff) = self.cutoff else {
@@ -15,12 +23,13 @@ impl ProjectLock {
         };
         match self.provider {
             "bundler" => {
-                // Match the clock used to resolve the cutoff. A small delay
-                // between discovery and execution must not turn 7d into 8d.
-                let seconds =
-                    crate::duration::elapsed_seconds_ceil(cutoff, crate::duration::process_now());
-                let days = seconds.div_ceil(86_400);
-                cmd.args.insert(1, format!("--cooldown={days}"));
+                cmd.args.insert(1, format!("--cooldown={}", days(cutoff)));
+            }
+            "poetry" => {
+                cmd.env.insert(
+                    "POETRY_SOLVER_MIN_RELEASE_AGE".into(),
+                    days(cutoff).to_string(),
+                );
             }
             "uv" => cmd.args.push(format!("--exclude-newer={cutoff}")),
             "npm" => {
@@ -395,6 +404,7 @@ mod tests {
             selected: vec![],
             within_major: false,
             majors: None,
+            raised: None,
             cutoff: Some("2026-01-01T00:00:00Z".parse().unwrap()),
             command: DepsCommand {
                 inline: false,

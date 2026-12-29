@@ -1166,6 +1166,11 @@ impl Backend for RustPlugin {
         Ok(tv)
     }
 
+    async fn can_restore_install(&self, _config: &Arc<Config>, _tv: &ToolVersion) -> bool {
+        // Uninstalling removes the toolchain from rustup.
+        false
+    }
+
     async fn uninstall_version_impl(
         &self,
         config: &Arc<Config>,

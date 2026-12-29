@@ -13,7 +13,9 @@ use indexmap::IndexMap;
 use jdx_err::{Result, WrapErr, bail, err};
 use semver::{Prerelease, Version, VersionReq};
 
-use super::{DepsCommand, ProjectLock, bump, group, install_instead_of_update, probe, python, uv};
+use super::{
+    DepsCommand, ProjectLock, bump, group, install_instead_of_update, poetry, probe, python, uv,
+};
 use crate::audit::Release;
 use crate::cli::upgrade_pr::lock_changes::all_packages;
 
@@ -22,6 +24,8 @@ use crate::cli::upgrade_pr::lock_changes::all_packages;
 #[derive(Debug, Clone, Default)]
 pub(in crate::cli) struct Limits {
     excluded: Option<GlobSet>,
+    /// Packages that `check` does not look at.
+    ignored: BTreeSet<String>,
     allowed: Vec<(GlobMatcher, Range)>,
     /// The releases of a package that an update for advisories must not take, as
     /// they have one themselves.
@@ -115,10 +119,10 @@ impl Limits {
         if !exclude.is_empty() {
             let mut set = GlobSetBuilder::new();
             for pattern in exclude {
-                // As uv.lock has the names.
-                let pattern = match provider {
-                    "uv" => python::normalize_glob(pattern),
-                    _ => pattern.clone(),
+                // As the lockfile has the names.
+                let pattern = match python::names(provider) {
+                    true => python::normalize_glob(pattern),
+                    false => pattern.clone(),
                 };
                 set.add(Glob::new(&pattern)?);
             }
@@ -186,6 +190,14 @@ impl Limits {
             .all(|(_, range)| range.takes(version))
     }
 
+    /// The same limits, but `check` lets the packages in `names` move.
+    pub(super) fn ignoring(&self, names: &BTreeSet<String>) -> Self {
+        Self {
+            ignored: names.clone(),
+            ..self.clone()
+        }
+    }
+
     /// Why an update that takes a release that is not allowed does not go through.
     pub(super) fn disallowed(&self, name: &str, version: &str) -> String {
         if self.in_ranges(name, version) {
@@ -218,17 +230,6 @@ impl Limits {
     /// version of a package that these limits do not let in. A version that was
     /// there already is fine, and so is an excluded package that was not.
     pub(super) fn check(&self, path: &Path, before: &str, after: &str) -> Result<()> {
-        self.check_others(path, before, after, &BTreeSet::new())
-    }
-
-    /// The same, for every package but the ones in `own`.
-    pub(super) fn check_others(
-        &self,
-        path: &Path,
-        before: &str,
-        after: &str,
-        own: &BTreeSet<String>,
-    ) -> Result<()> {
         if self.is_empty() {
             return Ok(());
         }
@@ -237,7 +238,7 @@ impl Limits {
         let had: BTreeSet<_> = before.iter().map(|(name, _)| name).collect();
         for package in all_packages(path, after)?.difference(&before) {
             let (name, version) = package;
-            if own.contains(name) {
+            if self.ignored.contains(name) {
                 continue;
             }
             if self.excludes(name) && had.contains(name) {
@@ -348,9 +349,13 @@ impl ProjectLock {
                 let text = read(&self.lockfile)?;
                 (all_packages(&self.lockfile, &text)?, text)
             }
-            "uv" => {
+            "uv" | "poetry" => {
                 let text = read(&self.lockfile)?;
-                let names = uv::locked_names(&text)?.into_iter();
+                let names = match self.provider {
+                    "uv" => uv::locked_names(&text)?,
+                    _ => poetry::locked_names(&text)?,
+                };
+                let names = names.into_iter();
                 (names.map(|name| (name, String::new())).collect(), text)
             }
             "go" => {
@@ -811,6 +816,14 @@ mod tests {
         assert!(err.to_string().contains("aws-config is excluded"), "{err}");
         let err = check(&before, &[("rand", "0.9.1")]).unwrap_err();
         assert!(err.to_string().contains("0.9.1 is not an allowed"), "{err}");
+        // Poetry can write a name as its package does.
+        let lock = |version: &str| {
+            format!("[[package]]\nname = \"Flask_Login\"\nversion = \"{version}\"\n")
+        };
+        let limits = self::limits("poetry", &["flask-*"], &[]).unwrap();
+        let path = Path::new("poetry.lock");
+        assert!(limits.check(path, &lock("0.6"), &lock("0.6")).is_ok());
+        assert!(limits.check(path, &lock("0.6"), &lock("0.7")).is_err());
     }
 
     #[test]
