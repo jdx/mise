@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use console::style;
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 use serde::Serialize;
 
 use crate::backend::{Backend, VersionInfo};

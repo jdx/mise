@@ -20,7 +20,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 
 use super::parse_nightly_manifest;
 use crate::file;
@@ -146,7 +146,7 @@ fn replace_if_unchanged(
     if AliasState::read(dest) != *observed {
         return Ok(false);
     }
-    let keep = |staging: tempfile::TempDir, err: eyre::Report, name: &str| {
+    let keep = |staging: tempfile::TempDir, err: jdx_err::Report, name: &str| {
         let kept = staging.keep();
         err.wrap_err(format!(
             "rustup's previous {alias} toolchain was left at {}",

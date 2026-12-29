@@ -1,5 +1,5 @@
-use eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 
 use super::write::{self, Action, Definition, Kind, Report, TargetArgs};
 use crate::config::Settings;

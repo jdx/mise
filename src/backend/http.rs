@@ -29,7 +29,7 @@ use crate::toolset::install_state;
 use crate::ui::progress_report::SingleReport;
 use crate::{dirs, env, file, hash};
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use mise_util::redactions::{strip_credentials_in_value, strip_url_credentials_in_value};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -406,7 +406,7 @@ fn header_map(
             .wrap_err_with(|| format!("invalid header name `{name}`"))?;
         // The error from `from_str` never echoes the value, which is a credential.
         let mut header_value = HeaderValue::from_str(rendered.trim())
-            .map_err(|_| eyre::eyre!("header `{name}` has an invalid value"))?;
+            .map_err(|_| jdx_err::err!("header `{name}` has an invalid value"))?;
         header_value.set_sensitive(true);
         headers.insert(header_name, header_value);
     }
@@ -426,7 +426,7 @@ fn header_map(
                     .iter()
                     .map(|host| {
                         host.as_str().map(str::to_string).ok_or_else(|| {
-                            eyre::eyre!("`headers_forward.{name}` must contain only strings")
+                            jdx_err::err!("`headers_forward.{name}` must contain only strings")
                         })
                     })
                     .collect::<Result<Vec<_>>>()?,
@@ -659,13 +659,13 @@ impl HttpBackend {
     /// Built in one place so the dry-run check and the install itself cannot drift apart.
     /// Names the platform it looked for and the ones the tool does declare, because the fix is
     /// usually to add that key rather than to pick a different tool.
-    fn missing_url_error(&self, opts: &HttpOptions<'_>) -> eyre::Report {
+    fn missing_url_error(&self, opts: &HttpOptions<'_>) -> jdx_err::Report {
         let platform_key = self.platform_key_for(Some(opts.raw()));
         let available = opts.url_platforms();
         if available.is_empty() {
-            eyre::eyre!("Http backend requires 'url' option")
+            jdx_err::err!("Http backend requires 'url' option")
         } else {
-            eyre::eyre!(
+            jdx_err::err!(
                 "No URL for platform {platform_key}. Available: {}. \
                  Provide 'url' or add 'platforms.{platform_key}.url'",
                 available.join(", ")
@@ -842,7 +842,7 @@ impl HttpBackend {
             .strip_components()
             .map(|s| {
                 s.parse::<usize>()
-                    .map_err(|_| eyre::eyre!("Invalid strip_components value: {s}"))
+                    .map_err(|_| jdx_err::err!("Invalid strip_components value: {s}"))
             })
             .transpose()?;
 
@@ -991,7 +991,7 @@ impl HttpBackend {
         let install_path = Self::install_path_for(tv, &cache_plan.key);
         let parent = install_path
             .parent()
-            .ok_or_else(|| eyre::eyre!("HTTP install path must have a parent"))?;
+            .ok_or_else(|| jdx_err::err!("HTTP install path must have a parent"))?;
         file::create_dir_all(parent)?;
         let tmp_path = parent.join(Self::tmp_dir_name(".mise-tmp", &cache_plan.key)?);
         file::remove_all(&tmp_path)?;
@@ -1334,7 +1334,7 @@ impl HttpBackend {
         let content_path = Self::install_path_for(tv, cache_key);
         let tool_dir = content_path
             .parent()
-            .ok_or_else(|| eyre::eyre!("HTTP install path must have a parent"))?;
+            .ok_or_else(|| jdx_err::err!("HTTP install path must have a parent"))?;
         let original_path = tool_dir.join(&tv.version);
 
         Self::remove_install_path(&original_path)?;
@@ -1369,7 +1369,7 @@ impl HttpBackend {
             ctx.pr.set_message(format!("checksum {filename}"));
             let (algo, check) = checksum
                 .split_once(':')
-                .ok_or_else(|| eyre::eyre!("Invalid checksum format: {checksum}"))?;
+                .ok_or_else(|| jdx_err::err!("Invalid checksum format: {checksum}"))?;
             hash::ensure_checksum(file_path, check, Some(ctx.pr.as_ref()), algo)?;
         } else if lockfile_enabled {
             ctx.pr.set_message(format!("generate checksum {filename}"));
@@ -1382,7 +1382,7 @@ impl HttpBackend {
             ctx.pr.set_message(format!("verify size {filename}"));
             let actual_size = file_path.metadata()?.len();
             if actual_size != expected_size {
-                return Err(eyre::eyre!(
+                return Err(jdx_err::err!(
                     "Size mismatch for {filename}: expected {expected_size}, got {actual_size}"
                 ));
             }
@@ -1633,19 +1633,21 @@ fn windows_script_launcher(script: &Path, interpreter: &str) -> Result<(PathBuf,
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
     {
-        eyre::bail!("windows_script_interpreter: {interpreter:?} must be a plain executable name");
+        jdx_err::bail!(
+            "windows_script_interpreter: {interpreter:?} must be a plain executable name"
+        );
     }
     let filename = script
         .file_name()
         .and_then(|filename| filename.to_str())
-        .ok_or_else(|| eyre::eyre!("Windows script launcher requires a UTF-8 file name"))?;
+        .ok_or_else(|| jdx_err::err!("Windows script launcher requires a UTF-8 file name"))?;
     ensure_plain_bin_name("windows script", filename)?;
     if filename.is_empty()
         || !filename
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
     {
-        eyre::bail!("Windows script file name {filename:?} contains unsupported characters");
+        jdx_err::bail!("Windows script file name {filename:?} contains unsupported characters");
     }
     let launcher = script.with_file_name(format!("{filename}.cmd"));
     let body = format!("@echo off\r\n{interpreter} \"%~dp0{filename}\" %*\r\n");
@@ -1886,7 +1888,7 @@ impl Backend for HttpBackend {
             if let Some(bins) = opts.filter_bins() {
                 self.create_symlink_bin_dir(&tv, &opts, bins)?;
             }
-            eyre::Ok(())
+            jdx_err::Ok(())
         })
     }
 
@@ -1947,7 +1949,7 @@ impl Backend for HttpBackend {
         // drop of checksum verification.
         if checksum.is_none() && opts.checksum_url_for_target(target).is_some() {
             if Settings::get().generate_lockfiles() {
-                eyre::bail!(
+                jdx_err::bail!(
                     "could not resolve the configured checksum for {} on {}",
                     self.ba.full(),
                     target.to_key()
@@ -2067,7 +2069,7 @@ impl Backend for HttpBackend {
                 .resolve_lock_checksum(&opts, &tv, &target, &url)
                 .await
                 .ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "could not resolve the checksum from checksum_url for {} on {}",
                         self.ba.full(),
                         platform_key
@@ -2456,9 +2458,9 @@ pub(crate) fn local_artifact_path(tr: &ToolRequest, url: &str) -> Result<Option<
     };
     let path = parsed
         .to_file_path()
-        .map_err(|_| eyre::eyre!("invalid file URL: {url}"))?;
+        .map_err(|_| jdx_err::err!("invalid file URL: {url}"))?;
     if !path.is_file() {
-        eyre::bail!("local artifact not found: {}", path.display());
+        jdx_err::bail!("local artifact not found: {}", path.display());
     }
     Ok(Some(path))
 }

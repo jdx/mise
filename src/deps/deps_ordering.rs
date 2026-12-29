@@ -1,4 +1,4 @@
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use tokio::sync::mpsc;
 
 use crate::deps_graph::DepsGraph;

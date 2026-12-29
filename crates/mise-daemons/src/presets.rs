@@ -1,7 +1,7 @@
 use super::ports::PortClaim;
 use super::{Daemon, state_dir};
-use eyre::{Context, Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Context, Result, bail};
 use serde::Deserialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -247,7 +247,7 @@ impl OptionDef {
     }
 
     fn coerce(&self, name: &str, value: &toml::Value, root: &Path) -> Result<OptionValue> {
-        let mismatch = || eyre::eyre!("daemon option {name:?} must be {}", self.kind.name());
+        let mismatch = || jdx_err::err!("daemon option {name:?} must be {}", self.kind.name());
         Ok(match self.kind {
             OptionKind::String => {
                 let text = value.as_str().ok_or_else(mismatch)?;
@@ -297,7 +297,7 @@ fn preset(name: &str) -> Result<Preset> {
         .find(|(n, _)| *n == name)
         .map(|(_, s)| s)
         .ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "unknown daemon preset {name:?}; available presets: {}",
                 PRESETS
                     .iter()
@@ -401,7 +401,7 @@ fn port_value(name: &str, key: &str, value: &toml::Value) -> Result<u16> {
         .as_integer()
         .and_then(|n| u16::try_from(n).ok())
         .filter(|n| *n > 0)
-        .ok_or_else(|| eyre::eyre!("[daemons.{name}].{key} must be an integer from 1 to 65535"))
+        .ok_or_else(|| jdx_err::err!("[daemons.{name}].{key} must be an integer from 1 to 65535"))
 }
 
 /// Resolve declared options against user overrides. The result is ordered by the
@@ -420,7 +420,7 @@ fn resolve_options(
     if let Some(overrides) = overrides {
         let overrides = overrides
             .as_table()
-            .ok_or_else(|| eyre::eyre!("daemon options must be a table"))?;
+            .ok_or_else(|| jdx_err::err!("daemon options must be a table"))?;
         for (key, value) in overrides {
             if !preset.options.contains_key(key) {
                 bail!("unknown {preset_name} option {key:?}");
@@ -450,7 +450,7 @@ fn resolve_options(
             let other_default = preset
                 .options
                 .get(other)
-                .ok_or_else(|| eyre::eyre!("preset option {key:?} requires unknown {other:?}"))?
+                .ok_or_else(|| jdx_err::err!("preset option {key:?} requires unknown {other:?}"))?
                 .define(other)?
                 .default;
             if values.get(other) == Some(&other_default) {
@@ -511,7 +511,7 @@ fn ignored_options(
             let other_default = preset
                 .options
                 .get(&other)
-                .ok_or_else(|| eyre::eyre!("preset option {key:?} names unknown {other:?}"))?
+                .ok_or_else(|| jdx_err::err!("preset option {key:?} names unknown {other:?}"))?
                 .define(&other)?
                 .default;
             if overrides.get(&other).is_some_and(|v| *v != other_default) {
@@ -726,7 +726,7 @@ pub fn expand(
         Some(value) => value
             .as_table()
             .cloned()
-            .ok_or_else(|| eyre::eyre!("[daemons.{name}].ports must be a table"))?,
+            .ok_or_else(|| jdx_err::err!("[daemons.{name}].ports must be a table"))?,
         None => toml::Table::new(),
     };
     if let Some(key) = port_overrides
@@ -766,7 +766,7 @@ pub fn expand(
                     .and_then(|offset| default.checked_add(offset))
                     .filter(|p| *p > 0)
                     .ok_or_else(|| {
-                        eyre::eyre!(
+                        jdx_err::err!(
                             "[daemons.{name}].ports.{key} {default} with stride {} exceeds 65535 for this worktree",
                             claim.stride
                         )
@@ -840,11 +840,11 @@ pub fn expand(
             // take away, so name that cause rather than reporting a bare
             // template error about an undefined variable.
             if host.is_none() {
-                eyre::eyre!(
+                jdx_err::err!(
                     "[daemons.{name}] sets proxy = false, but the {preset_name} preset derives {key} from the proxy hostname; drop proxy = false, or set {key} yourself in [env]"
                 )
             } else {
-                eyre::Report::from(err)
+                jdx_err::Report::from(err)
             }
         })?;
     }
@@ -965,7 +965,7 @@ fn major(preset: &Preset, preset_name: &str, output: &str) -> Result<String> {
         .captures(output)
         .and_then(|caps| caps.get(1))
         .map(|m| m.as_str())
-        .ok_or_else(|| eyre::eyre!("unrecognized {preset_name} version output: {output}"))?;
+        .ok_or_else(|| jdx_err::err!("unrecognized {preset_name} version output: {output}"))?;
     if version.is_empty() || !version.chars().all(|c| c.is_ascii_digit()) {
         bail!("unrecognized {preset_name} version: {version}");
     }
@@ -979,7 +979,7 @@ fn json_to_toml(name: &str, value: &serde_json::Value) -> Result<toml::Value> {
         serde_json::Value::Number(n) => n
             .as_i64()
             .map(toml::Value::Integer)
-            .ok_or_else(|| eyre::eyre!("daemon option {name:?} must be an integer"))?,
+            .ok_or_else(|| jdx_err::err!("daemon option {name:?} must be an integer"))?,
         serde_json::Value::Array(items) => toml::Value::Array(
             items
                 .iter()
@@ -1301,8 +1301,9 @@ fn run_steps(preset: &Preset, init: &InitContext, data: &Path, only_always: bool
                 }
             }
             if server.is_none() {
-                return Err(failure
-                    .unwrap_or_else(|| eyre::eyre!("daemon initialization server did not start")));
+                return Err(failure.unwrap_or_else(|| {
+                    jdx_err::err!("daemon initialization server did not start")
+                }));
             }
         }
     }
@@ -1400,7 +1401,7 @@ pub fn initialize(
     };
     let parent = data
         .parent()
-        .ok_or_else(|| eyre::eyre!("daemon data must have a parent directory"))?;
+        .ok_or_else(|| jdx_err::err!("daemon data must have a parent directory"))?;
     std::fs::create_dir_all(parent)?;
     let _lock = mise_util::lock_file::LockFile::new(data).lock()?;
     let output = Command::new(program(&preset.binary))

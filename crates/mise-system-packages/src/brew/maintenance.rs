@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{WrapErr, bail};
+use jdx_err::{WrapErr, bail};
 use serde::Deserialize;
 use walkdir::WalkDir;
 
 use super::{api, pour, prefix, resolve};
 use crate::PackageRequest;
-use eyre::Result;
+use jdx_err::Result;
 use mise_ui::progress_report::SingleReport;
 use mise_util::file;
 

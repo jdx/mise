@@ -1,8 +1,8 @@
 use super::glob::{expand_glob_braces, keep_trailing_space, source_glob_patterns};
 use crate::task::task_source_gitignore::{GitIgnored, is_gitignore_entry};
-use eyre::Result;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::overrides::{Override, OverrideBuilder};
+use jdx_err::Result;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 

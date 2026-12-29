@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use tokio::io::AsyncWriteExt as _;
 
 use crate::remote::{RemoteHost, SshSession};
@@ -361,7 +361,7 @@ impl SharedStdin {
 /// read once and sent to every host.
 pub async fn exec(hosts: &[RemoteHost], options: &ExecOptions) -> Result<ExecReport> {
     let ssh = mise_util::file::which_spawnable("ssh")
-        .ok_or_else(|| eyre!("required command 'ssh' not found"))?;
+        .ok_or_else(|| err!("required command 'ssh' not found"))?;
     let stdin_is_terminal = std::io::stdin().is_terminal();
     let input = if hosts.len() <= 1 || (stdin_is_terminal && !options.parallel) {
         Input::Inherit
@@ -489,7 +489,7 @@ async fn run_host(
     }
     let mut child = command
         .spawn()
-        .map_err(|error| eyre!("failed to run ssh for '{}': {error}", host.name))?;
+        .map_err(|error| err!("failed to run ssh for '{}': {error}", host.name))?;
     let stdin = child.stdin.take();
     let output = prefix.as_ref().map(|prefix| {
         let stdout = child.stdout.take().expect("piped stdout");

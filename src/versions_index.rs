@@ -28,7 +28,7 @@ use crate::dirs;
 use crate::file;
 use crate::http::HTTP_FETCH;
 use crate::versions_host::VERSIONS_HOST_HEADERS;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use reqwest::StatusCode;
 use reqwest::header::{ETAG, HeaderValue, IF_NONE_MATCH};
 use serde::de::{self, IgnoredAny, SeqAccess, Visitor};

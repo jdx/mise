@@ -22,7 +22,7 @@ use crate::toolset::{
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::{cli::args::ToolArg, config::Settings};
 use console::style;
-use eyre::{Result, WrapErr, bail, eyre};
+use jdx_err::{Result, WrapErr, bail, err};
 use jiff::Timestamp;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -1630,7 +1630,7 @@ impl Lock {
         if !platform_regressions.is_empty() {
             let known = platform_regressions.iter().all(|lost| lost.no_build);
             let lost = LostPlatforms(platform_regressions);
-            return Err(if known { lost.into() } else { eyre!("{lost}") });
+            return Err(if known { lost.into() } else { err!("{lost}") });
         }
 
         // Format upgrades are committed as a batch only after every target has
@@ -4340,7 +4340,7 @@ impl Lock {
         for (path, stub) in live_tool_stubs(target_lockfile_path, config_paths, merged)? {
             // The error of a file that does not parse quotes its content, and the
             // file is one the lockfile names, so only the debug log carries it.
-            let skip = |err: eyre::Report| {
+            let skip = |err: jdx_err::Report| {
                 warn!(
                     "skipping tool stub {}: not a valid tool stub",
                     display_path(&path)
@@ -5224,7 +5224,7 @@ mod tests {
         .unwrap();
         let result = super::publish_or_restore(rollbacks, |_| {
             fs::write(&target, "new contents")?;
-            eyre::bail!("later publication failed")
+            jdx_err::bail!("later publication failed")
         });
         assert!(result.is_err());
         assert_eq!(

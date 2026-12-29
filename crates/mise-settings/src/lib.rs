@@ -10,9 +10,9 @@
 
 use confique::Config;
 use confique::env::parse::{list_by_colon, list_by_comma};
-use eyre::{Result, bail};
 use indexmap::{IndexMap, indexmap};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use serde::ser::Error;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeSet, HashSet};

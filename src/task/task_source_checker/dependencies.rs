@@ -11,8 +11,8 @@ use crate::task::Task;
 use crate::task::deps::{TaskKey, task_key};
 use crate::task::task_sources::TaskOutputs;
 use crate::task::workspace::uv;
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -243,7 +243,7 @@ pub(crate) async fn unkeyed_dependency_inputs(
             let root = task_cwd(dep, config).await?;
             let upstream = recorded_dependency_state(dep, &root)?
                 .map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string());
-            Ok::<_, eyre::Report>((sources, upstream))
+            Ok::<_, jdx_err::Report>((sources, upstream))
         }
         .await;
         let (sources, upstream) = match state {

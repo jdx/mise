@@ -1,4 +1,4 @@
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::display_arg;
 use crate::system::history::shadow::DiffOpts;
@@ -78,19 +78,18 @@ impl HistoryDiff {
                         .rev()
                         .find(|entry| entry.checkpoint.operation.is_some())
                         .cloned()
-                        .ok_or_else(|| eyre::eyre!("no recorded operation"))?,
+                        .ok_or_else(|| jdx_err::err!("no recorded operation"))?,
                 };
-                let operation =
-                    outcome.checkpoint.operation.as_ref().ok_or_else(|| {
-                        eyre::eyre!("checkpoint {} is not an operation", outcome.id)
-                    })?;
+                let operation = outcome.checkpoint.operation.as_ref().ok_or_else(|| {
+                    jdx_err::err!("checkpoint {} is not an operation", outcome.id)
+                })?;
                 capture = operation.kind == crate::system::history::store::OperationKind::Capture;
                 let before = operation
                     .before
                     .as_ref()
                     .and_then(|uuid| entries.iter().find(|entry| &entry.checkpoint.uuid == uuid))
                     .ok_or_else(|| {
-                        eyre::eyre!("operation's protective checkpoint is unavailable or pruned")
+                        jdx_err::err!("operation's protective checkpoint is unavailable or pruned")
                     })?;
                 (
                     tree_of(before)?,
@@ -205,5 +204,5 @@ fn tree_of(entry: &crate::system::history::store::Entry) -> Result<String> {
         .tree
         .snapshot
         .clone()
-        .ok_or_else(|| eyre::eyre!("checkpoint {} has no content snapshot", entry.id))
+        .ok_or_else(|| jdx_err::err!("checkpoint {} has no content snapshot", entry.id))
 }

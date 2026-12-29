@@ -25,7 +25,7 @@ enum OneOrManyTags {
 }
 
 impl TaskDep {
-    pub fn parse_shell_style_env(&mut self) -> eyre::Result<&mut Self> {
+    pub fn parse_shell_style_env(&mut self) -> jdx_err::Result<&mut Self> {
         // Parse shell-style "FOO=bar BAZ=qux taskname arg1 arg2" if args/env not already set
         if self.args.is_empty() && self.env.is_empty() {
             let s = self.task.clone();
@@ -59,7 +59,7 @@ impl TaskDep {
 
                 // Validate that a task name was found (not just env vars)
                 if !task_found {
-                    return Err(eyre::eyre!(
+                    return Err(jdx_err::err!(
                         "invalid task dependency '{}': missing task name (only environment variables found)",
                         s
                     ));

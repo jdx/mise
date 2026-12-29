@@ -411,7 +411,7 @@ fn owned_by_user(_path: &Path) -> bool {
 ///
 /// A project whose `[settings]` fail to load once trusted keeps no record: every later command,
 /// `mise untrust` too, would fail on that setting at startup, so the user could not undo it.
-pub(super) fn trust_typed_command(path: &Path, config_root: &Path) -> eyre::Result<bool> {
+pub(super) fn trust_typed_command(path: &Path, config_root: &Path) -> jdx_err::Result<bool> {
     if !consents(read_signals(path, config_root)) {
         return Ok(false);
     }

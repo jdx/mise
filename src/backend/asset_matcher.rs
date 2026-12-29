@@ -15,7 +15,7 @@
 //!     .pick_from(&assets)?;
 //! ```
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -1076,7 +1076,7 @@ pub(crate) fn validate_matching_regex(matching_regex: Option<&str>) -> Result<()
     let picker = AssetPicker::with_libc(String::new(), String::new(), None)
         .with_matching_regex(matching_regex.unwrap_or_default());
     if let Some(msg) = picker.matching_regex_error() {
-        return Err(eyre::eyre!("{msg}"));
+        return Err(jdx_err::err!("{msg}"));
     }
     Ok(())
 }
@@ -1254,7 +1254,7 @@ impl AssetMatcher {
     fn match_by_auto_detection(&self, assets: &[String]) -> Result<MatchedAsset> {
         let picker = self
             .create_picker()
-            .ok_or_else(|| eyre::eyre!("Target OS and arch must be set for auto-detection"))?;
+            .ok_or_else(|| jdx_err::err!("Target OS and arch must be set for auto-detection"))?;
 
         // Reject an invalid `matching_regex` as a hard error that names it, rather
         // than letting it silently drop to plain autodetection and install the
@@ -1262,7 +1262,7 @@ impl AssetMatcher {
         // cached the result, so this just surfaces that error. This is the single
         // Result-returning choke point all binary-asset selection funnels through.
         if let Some(msg) = picker.matching_regex_error() {
-            return Err(eyre::eyre!("{msg}"));
+            return Err(jdx_err::err!("{msg}"));
         }
 
         let best = picker.pick_best_asset(assets).ok_or_else(|| {
@@ -1298,9 +1298,9 @@ impl AssetMatcher {
                 assets.join("\n")
             );
             if active_filters.is_empty() {
-                eyre::Report::new(crate::errors::Error::UnsupportedTarget(message))
+                jdx_err::Report::new(crate::errors::Error::UnsupportedTarget(message))
             } else {
-                eyre::eyre!(message)
+                jdx_err::err!(message)
             }
         })?;
 
@@ -4037,7 +4037,7 @@ abc123def456abc123def456abc123def456abc123def456abc123def456abcd  tool-darwin.ta
         async fn fetch_text(&self, file: &Asset) -> Result<String> {
             match self.0.iter().find(|(name, _)| *name == file.name) {
                 Some((_, Ok(text))) => Ok(text.clone()),
-                Some((_, Err(e))) => Err(eyre::eyre!("{e}")),
+                Some((_, Err(e))) => Err(jdx_err::err!("{e}")),
                 None => panic!("fetched {}, which no test file lists", file.name),
             }
         }

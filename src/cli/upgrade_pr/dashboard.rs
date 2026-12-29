@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::BODY_LIMIT;

@@ -10,8 +10,8 @@ use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::SingleReport;
 use crate::{config::Config, dirs};
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail, eyre};
 use heck::ToKebabCase;
+use jdx_err::{Result, WrapErr, bail, err};
 use regex::Regex;
 pub(crate) use script_manager::{Script, ScriptManager};
 use std::collections::{BTreeMap, HashMap};
@@ -87,7 +87,7 @@ impl PluginEnum {
         }
     }
 
-    pub fn get_remote_url(&self) -> eyre::Result<Option<String>> {
+    pub fn get_remote_url(&self) -> jdx_err::Result<Option<String>> {
         match self {
             PluginEnum::Asdf(plugin) => plugin.get_remote_url(),
             PluginEnum::Vfox(plugin) => plugin.get_remote_url(),
@@ -109,7 +109,7 @@ impl PluginEnum {
         }
     }
 
-    pub fn current_abbrev_ref(&self) -> eyre::Result<Option<String>> {
+    pub fn current_abbrev_ref(&self) -> jdx_err::Result<Option<String>> {
         match self {
             PluginEnum::Asdf(plugin) => plugin.current_abbrev_ref(),
             PluginEnum::Vfox(plugin) => plugin.current_abbrev_ref(),
@@ -120,7 +120,7 @@ impl PluginEnum {
         }
     }
 
-    pub fn current_sha_short(&self) -> eyre::Result<Option<String>> {
+    pub fn current_sha_short(&self) -> jdx_err::Result<Option<String>> {
         match self {
             PluginEnum::Asdf(plugin) => plugin.current_sha_short(),
             PluginEnum::Vfox(plugin) => plugin.current_sha_short(),
@@ -131,7 +131,7 @@ impl PluginEnum {
         }
     }
 
-    pub fn remote_sha(&self) -> eyre::Result<Option<String>> {
+    pub fn remote_sha(&self) -> jdx_err::Result<Option<String>> {
         match self {
             PluginEnum::Asdf(plugin) => plugin.remote_sha(),
             PluginEnum::Vfox(plugin) => plugin.remote_sha(),
@@ -142,7 +142,7 @@ impl PluginEnum {
         }
     }
 
-    pub fn external_commands(&self) -> eyre::Result<Vec<ExternalCommand>> {
+    pub fn external_commands(&self) -> jdx_err::Result<Vec<ExternalCommand>> {
         match self {
             PluginEnum::Asdf(plugin) => plugin.external_commands(),
             PluginEnum::Vfox(plugin) => plugin.external_commands(),
@@ -153,7 +153,11 @@ impl PluginEnum {
         }
     }
 
-    pub fn execute_external_command(&self, command: &str, args: Vec<String>) -> eyre::Result<()> {
+    pub fn execute_external_command(
+        &self,
+        command: &str,
+        args: Vec<String>,
+    ) -> jdx_err::Result<()> {
         match self {
             PluginEnum::Asdf(plugin) => plugin.execute_external_command(command, args),
             PluginEnum::Vfox(plugin) => plugin.execute_external_command(command, args),
@@ -164,7 +168,11 @@ impl PluginEnum {
         }
     }
 
-    pub async fn update(&self, pr: &dyn SingleReport, gitref: Option<String>) -> eyre::Result<()> {
+    pub async fn update(
+        &self,
+        pr: &dyn SingleReport,
+        gitref: Option<String>,
+    ) -> jdx_err::Result<()> {
         match self {
             PluginEnum::Asdf(plugin) => plugin.update(pr, gitref).await,
             PluginEnum::Vfox(plugin) => plugin.update(pr, gitref).await,
@@ -175,7 +183,7 @@ impl PluginEnum {
         }
     }
 
-    pub async fn uninstall(&self, pr: &dyn SingleReport) -> eyre::Result<()> {
+    pub async fn uninstall(&self, pr: &dyn SingleReport) -> jdx_err::Result<()> {
         match self {
             PluginEnum::Asdf(plugin) => plugin.uninstall(pr).await,
             PluginEnum::Vfox(plugin) => plugin.uninstall(pr).await,
@@ -197,7 +205,7 @@ impl PluginEnum {
         }
     }
 
-    pub(crate) fn is_installed_err(&self) -> eyre::Result<()> {
+    pub(crate) fn is_installed_err(&self) -> jdx_err::Result<()> {
         match self {
             PluginEnum::Asdf(plugin) => plugin.is_installed_err(),
             PluginEnum::Vfox(plugin) => plugin.is_installed_err(),
@@ -214,7 +222,7 @@ impl PluginEnum {
         mpr: &MultiProgressReport,
         force: bool,
         dry_run: bool,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         match self {
             PluginEnum::Asdf(plugin) => plugin.ensure_installed(config, mpr, force, dry_run).await,
             PluginEnum::Vfox(plugin) => plugin.ensure_installed(config, mpr, force, dry_run).await,
@@ -229,14 +237,14 @@ impl PluginEnum {
 }
 
 impl PluginType {
-    pub fn from_full(full: &str) -> eyre::Result<Self> {
+    pub fn from_full(full: &str) -> jdx_err::Result<Self> {
         match full.split(':').next() {
             Some("asdf") => Ok(Self::Asdf),
             Some("vfox") => Ok(Self::Vfox),
             Some("vfox-backend") => Ok(Self::VfoxBackend),
             Some("package") => Ok(Self::Package),
             Some("bootstrap-settings") => Ok(Self::BootstrapSettings),
-            _ => Err(eyre!("unknown plugin type: {full}")),
+            _ => Err(err!("unknown plugin type: {full}")),
         }
     }
 
@@ -422,17 +430,17 @@ pub fn get(short: &str) -> Result<PluginEnum> {
 pub(crate) trait Plugin: Debug + Send {
     fn name(&self) -> &str;
     fn path(&self) -> PathBuf;
-    fn get_remote_url(&self) -> eyre::Result<Option<String>>;
+    fn get_remote_url(&self) -> jdx_err::Result<Option<String>>;
     fn set_remote_url(&self, url: String) {}
-    fn current_abbrev_ref(&self) -> eyre::Result<Option<String>>;
-    fn current_sha_short(&self) -> eyre::Result<Option<String>>;
-    fn remote_sha(&self) -> eyre::Result<Option<String>> {
+    fn current_abbrev_ref(&self) -> jdx_err::Result<Option<String>>;
+    fn current_sha_short(&self) -> jdx_err::Result<Option<String>>;
+    fn remote_sha(&self) -> jdx_err::Result<Option<String>> {
         Ok(None)
     }
     fn is_installed(&self) -> bool {
         true
     }
-    fn is_installed_err(&self) -> eyre::Result<()> {
+    fn is_installed_err(&self) -> jdx_err::Result<()> {
         if !self.is_installed() {
             return Err(PluginNotInstalled(self.name().to_string()).into());
         }
@@ -445,23 +453,23 @@ pub(crate) trait Plugin: Debug + Send {
         _mpr: &MultiProgressReport,
         _force: bool,
         _dry_run: bool,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         Ok(())
     }
-    async fn update(&self, _pr: &dyn SingleReport, _gitref: Option<String>) -> eyre::Result<()> {
+    async fn update(&self, _pr: &dyn SingleReport, _gitref: Option<String>) -> jdx_err::Result<()> {
         Ok(())
     }
-    async fn uninstall(&self, _pr: &dyn SingleReport) -> eyre::Result<()> {
+    async fn uninstall(&self, _pr: &dyn SingleReport) -> jdx_err::Result<()> {
         Ok(())
     }
-    async fn install(&self, _config: &Arc<Config>, _pr: &dyn SingleReport) -> eyre::Result<()> {
+    async fn install(&self, _config: &Arc<Config>, _pr: &dyn SingleReport) -> jdx_err::Result<()> {
         Ok(())
     }
-    fn external_commands(&self) -> eyre::Result<Vec<ExternalCommand>> {
+    fn external_commands(&self) -> jdx_err::Result<Vec<ExternalCommand>> {
         Ok(vec![])
     }
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn execute_external_command(&self, _command: &str, _args: Vec<String>) -> eyre::Result<()> {
+    fn execute_external_command(&self, _command: &str, _args: Vec<String>) -> jdx_err::Result<()> {
         unimplemented!(
             "execute_external_command not implemented for {}",
             self.name()
@@ -614,7 +622,7 @@ pub(crate) fn install_git_plugin_source(
         let subdir_path = repo_path.join(subdir);
         if !subdir_path.is_dir() {
             let _ = file::remove_all(&repo_path);
-            return Err(eyre!(
+            return Err(err!(
                 "plugin subdirectory does not exist: {}",
                 file::display_path(&subdir_path)
             ));
@@ -1099,7 +1107,7 @@ pub(crate) fn install_local_plugin_source(
     pr: &dyn SingleReport,
 ) -> Result<()> {
     let parent = plugin_path.parent().ok_or_else(|| {
-        eyre!(
+        err!(
             "plugin install path has no parent: {}",
             display_path(plugin_path)
         )

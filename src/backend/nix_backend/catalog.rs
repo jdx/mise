@@ -1,7 +1,7 @@
 use super::CACHE;
 use crate::lockfile::PlatformInfo;
-use eyre::{Result, ensure, eyre};
 use jdix_lib::nix::catalog::{self, InstallRecord, Shard};
+use jdx_err::{Result, ensure, err};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,11 +25,11 @@ impl Source {
             Some(name) if name == "nixpkgs" => Ok(Self::Nixpkgs),
             #[cfg(not(nix_store))]
             Some(name) if name == "nixpkgs" => {
-                eyre::bail!(
+                jdx_err::bail!(
                     "MISE_NIX_INDEX=nixpkgs requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
                 )
             }
-            _ => eyre::bail!("MISE_NIX_INDEX must be hosted or nixpkgs"),
+            _ => jdx_err::bail!("MISE_NIX_INDEX must be hosted or nixpkgs"),
         }
     }
 
@@ -85,7 +85,7 @@ fn target(name: &str, platform: &str) -> Result<(&'static str, &'static str)> {
     }
 }
 
-pub(super) fn unsupported(name: &str, platform: &str) -> eyre::Report {
+pub(super) fn unsupported(name: &str, platform: &str) -> jdx_err::Report {
     crate::errors::Error::UnsupportedTarget(format!(
         "no indexed Nix output for nix:{name} on {platform}"
     ))
@@ -96,7 +96,7 @@ pub(super) fn unsupported(name: &str, platform: &str) -> eyre::Report {
 // output on replay, including when a newer version has become preferred.
 fn preferred<'a>(name: &str, record: Option<&'a InstallRecord>) -> Result<(&'a str, &'a str)> {
     let r = &record
-        .ok_or_else(|| eyre!("ambiguous Nix version preference for {name}"))?
+        .ok_or_else(|| err!("ambiguous Nix version preference for {name}"))?
         .resolution;
     ensure!(
         r.tool == name && r.attr == name && matches!(r.output.as_str(), "bin" | "out"),
@@ -130,7 +130,7 @@ pub(super) fn check_entry(name: &str, platform: &str, info: Option<&PlatformInfo
     }
     match source {
         #[cfg(nix_store)]
-        Source::Nixpkgs => eyre::bail!("missing nixpkgs lock"),
+        Source::Nixpkgs => jdx_err::bail!("missing nixpkgs lock"),
         Source::Automatic | Source::Hosted => {
             target(name, platform)?;
             check_hosted_pin(info)
@@ -166,13 +166,13 @@ pub(super) fn receipt(info: &PlatformInfo) -> Result<String> {
     let identity = info
         .nix_record
         .as_deref()
-        .ok_or_else(|| eyre!("missing Nix record"))?;
+        .ok_or_else(|| err!("missing Nix record"))?;
     #[cfg(nix_store)]
     if identity.starts_with(native::PREFIX) || is_build(Some(info)) {
         let checksum = info
             .checksum
             .as_deref()
-            .ok_or_else(|| eyre!("missing nixpkgs checksum"))?;
+            .ok_or_else(|| err!("missing nixpkgs checksum"))?;
         return Ok(format!("{identity}\n{checksum}"));
     }
     Ok(identity.to_owned())
@@ -203,7 +203,7 @@ fn check_pin(info: Option<&PlatformInfo>, record_prefix: &str) -> Result<()> {
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         })
     }
-    let info = info.ok_or_else(|| eyre::eyre!("missing Nix lock entry"))?;
+    let info = info.ok_or_else(|| jdx_err::err!("missing Nix lock entry"))?;
     ensure!(
         digest(info.nix_record.as_deref(), record_prefix),
         "missing or invalid Nix record in mise.lock"
@@ -301,7 +301,7 @@ impl Output {
         #[cfg(not(nix_store))]
         {
             let _ = (platform, system, read);
-            eyre::bail!(
+            jdx_err::bail!(
                 "the hosted Nix index requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
             )
         }
@@ -407,7 +407,7 @@ impl Output {
             })?;
         let record = pin.record().clone();
         let key = jdix_lib::narinfo_path(&record.resolution.store_path)
-            .ok_or_else(|| eyre!("invalid Nix output path for {name}"))?;
+            .ok_or_else(|| err!("invalid Nix output path for {name}"))?;
         Ok(Self {
             identity: identity(&record)?,
             record: Record::Indexed(Box::new(record)),

@@ -5,9 +5,9 @@ use crate::env_diff::EnvMap;
 use crate::shell::Shell;
 use crate::toolset::{ResolveOptions, ToolVersion, Toolset};
 use crate::{dirs, hook_env};
-use eyre::Result;
 use indexmap::IndexSet;
 use itertools::Itertools;
+use jdx_err::Result;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock as Lazy;
 use std::sync::Mutex;
@@ -917,7 +917,7 @@ async fn execute(
             c.stdout(std::io::stderr().as_handle().try_clone_to_owned()?);
             let status = c.status()?;
             if !status.success() {
-                eyre::bail!("hook command failed: {status}");
+                jdx_err::bail!("hook command failed: {status}");
             }
             return Ok(());
         }

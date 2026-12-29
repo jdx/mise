@@ -21,8 +21,8 @@ use crate::ui::progress_report::SingleReport;
 use crate::{Result, lock_file::LockFile};
 use crate::{dirs, file, plugins, sysconfig, versions_host};
 use async_trait::async_trait;
-use eyre::{bail, eyre};
 use itertools::Itertools;
+use jdx_err::{bail, err};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock as Lazy;
@@ -215,7 +215,7 @@ impl PythonPlugin {
             })
             .lock()
     }
-    fn install_or_update_python_build(&self, ctx: Option<&InstallContext>) -> eyre::Result<()> {
+    fn install_or_update_python_build(&self, ctx: Option<&InstallContext>) -> jdx_err::Result<()> {
         ensure_not_windows()?;
         let _lock = self.lock_pyenv();
         if self.python_build_bin().exists() {
@@ -224,7 +224,7 @@ impl PythonPlugin {
             self.install_python_build(ctx)
         }
     }
-    fn install_python_build(&self, ctx: Option<&InstallContext>) -> eyre::Result<()> {
+    fn install_python_build(&self, ctx: Option<&InstallContext>) -> jdx_err::Result<()> {
         if self.python_build_bin().exists() {
             return Ok(());
         }
@@ -241,7 +241,7 @@ impl PythonPlugin {
         git.clone(&Settings::get().python.pyenv_repo, clone_options)?;
         Ok(())
     }
-    fn update_python_build(&self) -> eyre::Result<()> {
+    fn update_python_build(&self) -> jdx_err::Result<()> {
         // TODO: do not update if recently updated
         debug!(
             "Updating python-build in {}",
@@ -264,12 +264,12 @@ impl PythonPlugin {
             }
         }
     }
-    fn python_build_definition_created_at(&self) -> eyre::Result<BTreeMap<String, String>> {
+    fn python_build_definition_created_at(&self) -> jdx_err::Result<BTreeMap<String, String>> {
         git_python_build_definition_created_at(&self.python_build_path())
     }
 
     /// Runs `python-build --definitions` from the pyenv clone, cloning or updating it first.
-    async fn list_python_build_definitions(&self) -> eyre::Result<Vec<VersionInfo>> {
+    async fn list_python_build_definitions(&self) -> jdx_err::Result<Vec<VersionInfo>> {
         self.install_or_update_python_build(None)?;
         let python_build_bin = self.python_build_bin();
         let python_build_str = python_build_bin.to_string_lossy().to_string();
@@ -297,7 +297,7 @@ impl PythonPlugin {
 
     async fn fetch_precompiled_remote_versions(
         &self,
-    ) -> eyre::Result<&Vec<(String, String, String)>> {
+    ) -> jdx_err::Result<&Vec<(String, String, String)>> {
         static PRECOMPILED_CACHE: Lazy<CacheManager<Vec<(String, String, String)>>> =
             Lazy::new(|| {
                 CacheManagerBuilder::new(dirs::CACHE.join("python").join("precompiled.msgpack.z"))
@@ -348,7 +348,7 @@ impl PythonPlugin {
             .await
     }
 
-    async fn fetch_pypy_releases(&self) -> eyre::Result<&Vec<PypyRelease>> {
+    async fn fetch_pypy_releases(&self) -> jdx_err::Result<&Vec<PypyRelease>> {
         static PYPY_CACHE: Lazy<CacheManager<Vec<PypyRelease>>> = Lazy::new(|| {
             CacheManagerBuilder::new(dirs::CACHE.join("python").join("pypy.msgpack.z"))
                 .with_fresh_duration(Settings::get().fetch_remote_versions_cache())
@@ -383,7 +383,7 @@ impl PythonPlugin {
             (target.os_name(), target.arch_name())
         };
         let no_build = || {
-            eyre::Report::new(crate::errors::Error::UnsupportedTarget(format!(
+            jdx_err::Report::new(crate::errors::Error::UnsupportedTarget(format!(
                 "PyPy publishes no {version} build for {}",
                 target.to_key()
             )))
@@ -409,7 +409,11 @@ impl PythonPlugin {
     /// rests on `verify_checksum`, which locks the digest on first install and enforces it after,
     /// the same treatment every backend gives a source without upstream checksums. There is no
     /// provenance step for the same reason: PyPy publishes no attestations.
-    async fn install_pypy(&self, ctx: &InstallContext, tv: &mut ToolVersion) -> eyre::Result<()> {
+    async fn install_pypy(
+        &self,
+        ctx: &InstallContext,
+        tv: &mut ToolVersion,
+    ) -> jdx_err::Result<()> {
         let platform_key = self.get_platform_key();
         let url = if let Some(url) = tv
             .lock_platforms
@@ -424,14 +428,14 @@ impl PythonPlugin {
             let settings = Settings::get();
             let os = settings.os();
             let (platform, arch) = pypy_platform_arch(os, settings.arch())
-                .ok_or_else(|| eyre!("pypy publishes no build for {os}-{}", settings.arch()))?;
+                .ok_or_else(|| err!("pypy publishes no build for {os}-{}", settings.arch()))?;
             let releases = self.fetch_pypy_releases().await?;
             let release = releases
                 .iter()
                 .find(|r| pypy_version_str(r).as_deref() == Some(tv.version.as_str()))
-                .ok_or_else(|| eyre!("no pypy release found for {tv}"))?;
+                .ok_or_else(|| err!("no pypy release found for {tv}"))?;
             let file = pypy_file_for(release, platform, arch).ok_or_else(|| {
-                eyre!(
+                err!(
                     "pypy {} publishes no {platform}/{arch} build",
                     release.pypy_version
                 )
@@ -489,7 +493,7 @@ impl PythonPlugin {
         &self,
         ctx: &InstallContext,
         tv: &mut ToolVersion,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         // Only where the precompiled list is actually the source of truth. With `compile` unset on
         // unix this function is still entered, but a `pypy*` version falls through to python-build
         // below and installs fine today — no reason to change that here.
@@ -665,10 +669,14 @@ impl PythonPlugin {
         Ok(())
     }
 
-    async fn install_compiled(&self, ctx: &InstallContext, tv: &ToolVersion) -> eyre::Result<()> {
+    async fn install_compiled(
+        &self,
+        ctx: &InstallContext,
+        tv: &ToolVersion,
+    ) -> jdx_err::Result<()> {
         self.install_or_update_python_build(Some(ctx))?;
         if matches!(&tv.request, ToolRequest::Ref { .. }) {
-            return Err(eyre!("Ref versions not supported for python"));
+            return Err(err!("Ref versions not supported for python"));
         }
         ctx.pr.set_message("python-build".into());
         file::create_dir_all(tv.install_path())?;
@@ -712,7 +720,7 @@ impl PythonPlugin {
         packages_file: &Path,
         tv: &ToolVersion,
         pr: &dyn SingleReport,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         if !packages_file.exists() {
             return Ok(());
         }
@@ -745,7 +753,7 @@ impl PythonPlugin {
         &self,
         config: &Arc<Config>,
         tv: &ToolVersion,
-    ) -> eyre::Result<Option<PathBuf>> {
+    ) -> jdx_err::Result<Option<PathBuf>> {
         let raw_opts = tv.request.options().literal();
         let opts = PythonOptions::new(&raw_opts);
         if let Some(virtualenv) = opts.virtualenv() {
@@ -829,7 +837,7 @@ impl PythonPlugin {
         }
     }
 
-    // fn check_venv_python(&self, virtualenv: &Path, tv: &ToolVersion) -> eyre::Result<()> {
+    // fn check_venv_python(&self, virtualenv: &Path, tv: &ToolVersion) -> jdx_err::Result<()> {
     //     let symlink = virtualenv.join("bin/python");
     //     let target = python_path(tv);
     //     let symlink_target = symlink.read_link().unwrap_or_default();
@@ -848,7 +856,7 @@ impl PythonPlugin {
         config: &Arc<Config>,
         tv: &ToolVersion,
         pr: &dyn SingleReport,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         pr.set_message("python --version".into());
         CmdLineRunner::new(python_path(tv))
             .with_pr(pr)
@@ -868,7 +876,7 @@ impl PythonPlugin {
         version: &str,
         target: &PlatformTarget,
         locked_filename: Option<&str>,
-    ) -> eyre::Result<Option<(String, String)>> {
+    ) -> jdx_err::Result<Option<(String, String)>> {
         let settings = Settings::get();
         let platform = python_precompiled_platform_for_target(&settings, target);
         let url_path = format!("python-precompiled-{platform}.gz");
@@ -1003,7 +1011,7 @@ impl PythonPlugin {
         crate::backend::ensure_provenance_setting_enabled(tv, platform_key, |provenance| {
             match provenance {
                 ProvenanceType::GithubAttestations => Ok(!Self::github_attestations_enabled()),
-                _ => Err(eyre!(
+                _ => Err(err!(
                     "Lockfile has unexpected provenance type {provenance} for python tool {tv}. \
                      Update the lockfile to remove the stale provenance entry."
                 )),
@@ -1050,7 +1058,7 @@ impl PythonPlugin {
                 let got_str = got
                     .map(|g| g.to_string())
                     .unwrap_or_else(|| "no verification".to_string());
-                return Err(eyre!(
+                return Err(err!(
                     "Lockfile requires {expected} provenance for {tv} but {got_str} was used. \
                      This may indicate a downgrade attack. Enable the corresponding verification setting \
                      or update the lockfile."
@@ -1080,7 +1088,7 @@ impl PythonPlugin {
         // The URL is left out of the error: a mirror's URL can carry a login
         // or a signed query.
         let Some(tag) = python_precompiled_release_from_url(url, version) else {
-            return Err(eyre!(
+            return Err(err!(
                 "The download URL is not a python-build-standalone build of python@{version}, so its GitHub artifact attestations cannot vouch for python@{version}\n{ATTESTATION_HELP}"
             ));
         };
@@ -1106,13 +1114,13 @@ impl PythonPlugin {
                 );
                 Ok(true)
             }
-            Ok(false) => Err(eyre!(
+            Ok(false) => Err(err!(
                 "GitHub artifact attestations verification failed for python@{version}\n{ATTESTATION_HELP}"
             )),
-            Err(crate::github::sigstore::AttestationError::NoAttestations) => Err(eyre!(
+            Err(crate::github::sigstore::AttestationError::NoAttestations) => Err(err!(
                 "No GitHub artifact attestations found for python@{version}\n{ATTESTATION_HELP}"
             )),
-            Err(e) => Err(eyre!(
+            Err(e) => Err(err!(
                 "GitHub artifact attestations verification failed for python@{version}: {e}\n{ATTESTATION_HELP}"
             )),
         }
@@ -1136,7 +1144,10 @@ impl Backend for PythonPlugin {
         cfg!(windows) || Settings::get().python_compile(CompilePurpose::Install) != Some(true)
     }
 
-    async fn _list_remote_versions(&self, _config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
+    async fn _list_remote_versions(
+        &self,
+        _config: &Arc<Config>,
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         if cfg!(windows) || Settings::get().python_compile(CompilePurpose::Inspect) == Some(false) {
             // python-build-standalone is CPython only, so pypy comes from its own index — and only
             // the releases that publish an archive for this platform, the way the CPython list is
@@ -1265,7 +1276,7 @@ impl Backend for PythonPlugin {
         &self,
         _config: &Arc<Config>,
         tv: &ToolVersion,
-    ) -> eyre::Result<Vec<PathBuf>> {
+    ) -> jdx_err::Result<Vec<PathBuf>> {
         // The install root holds python.exe/python3.exe and the synthesized
         // pip wrappers; Scripts is where pip installs console-script
         // launchers (black.exe, ...). Root stays first so interpreter/pip
@@ -1281,7 +1292,7 @@ impl Backend for PythonPlugin {
         config: &Arc<Config>,
         _ts: &Toolset,
         tv: &ToolVersion,
-    ) -> eyre::Result<BTreeMap<String, String>> {
+    ) -> jdx_err::Result<BTreeMap<String, String>> {
         let mut hm = BTreeMap::new();
         match self.get_virtualenv(config, tv).await {
             Err(e) => warn!("failed to get virtualenv: {e}"),
@@ -1482,7 +1493,7 @@ fn python_build_definitions_may_come_from_versions_host(settings: &Settings) -> 
 /// The python-build listing to use from the versions host, or `None` to run python-build from a
 /// pyenv clone instead: the host is turned off, has no list, or failed.
 fn python_build_definitions_from_versions_host(
-    host: eyre::Result<Option<Vec<VersionInfo>>>,
+    host: jdx_err::Result<Option<Vec<VersionInfo>>>,
 ) -> Option<Vec<VersionInfo>> {
     match host {
         // Keep only what a pyenv clone gives, so the list cannot depend on where it came from:
@@ -1513,7 +1524,9 @@ fn python_build_version_infos(versions: impl IntoIterator<Item = VersionInfo>) -
 }
 
 /// When each definition file first appeared in the pyenv clone at `repo`.
-fn git_python_build_definition_created_at(repo: &Path) -> eyre::Result<BTreeMap<String, String>> {
+fn git_python_build_definition_created_at(
+    repo: &Path,
+) -> jdx_err::Result<BTreeMap<String, String>> {
     let output = crate::cmd!(
         "git",
         "-C",
@@ -1980,7 +1993,7 @@ fn pypy_file_for<'a>(release: &'a PypyRelease, platform: &str, arch: &str) -> Op
         .find(|f| f.platform == platform && f.arch == arch)
 }
 
-fn ensure_not_windows() -> eyre::Result<()> {
+fn ensure_not_windows() -> jdx_err::Result<()> {
     if cfg!(windows) {
         bail!(
             "python cannot currently be compiled on windows with core:python, use vfox:python instead"
@@ -2673,7 +2686,7 @@ cpython-3.12.13+20260805-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
     #[test]
     fn test_python_build_definitions_fall_back_to_pyenv_without_a_host_list() {
         assert!(python_build_definitions_from_versions_host(Ok(None)).is_none());
-        assert!(python_build_definitions_from_versions_host(Err(eyre!("status 500"))).is_none());
+        assert!(python_build_definitions_from_versions_host(Err(err!("status 500"))).is_none());
     }
 
     #[test]

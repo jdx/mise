@@ -2,8 +2,8 @@
 use crate::config::Config;
 use crate::env;
 use crate::env_diff::{EnvDiff, EnvMap};
-use eyre::{Result, eyre};
 use jdix_core::PackageEnvironment;
+use jdx_err::{Result, err};
 use std::collections::BTreeSet;
 
 const DISCOVERY_PATHS: [&str; 3] = jdix_env::VARIABLES;
@@ -90,11 +90,11 @@ fn installed_paths(
     for (key, value) in jdix_env::activation(std::slice::from_ref(package), &inherited)? {
         let key = key
             .into_string()
-            .map_err(|_| eyre!("invalid package environment key"))?;
+            .map_err(|_| err!("invalid package environment key"))?;
         if !remove.contains(&key) {
             let value = value
                 .into_string()
-                .map_err(|_| eyre!("non-UTF-8 package path in {key}"))?;
+                .map_err(|_| err!("non-UTF-8 package path in {key}"))?;
             paths.insert(key, value);
         }
     }

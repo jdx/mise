@@ -12,7 +12,7 @@ use crate::ui::progress_report::SingleReport;
 use crate::{backend::Backend, backend::VersionInfo, config::Config};
 use crate::{file, github, gpg, plugins};
 use async_trait::async_trait;
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -190,7 +190,7 @@ fn verify_release_name(tarball_path: &Path) -> Result<()> {
 ///
 /// See: <https://github.com/jdx/mise/discussions/13306>
 #[cfg(target_os = "linux")]
-fn explain_missing_libraries(tv: &ToolVersion, err: eyre::Report) -> eyre::Report {
+fn explain_missing_libraries(tv: &ToolVersion, err: jdx_err::Report) -> jdx_err::Report {
     let missing = missing_sonames(&tv.install_path(), &tv.install_env());
     if missing.is_empty() {
         return err;
@@ -202,7 +202,7 @@ fn explain_missing_libraries(tv: &ToolVersion, err: eyre::Report) -> eyre::Repor
 }
 
 #[cfg(not(target_os = "linux"))]
-fn explain_missing_libraries(_tv: &ToolVersion, err: eyre::Report) -> eyre::Report {
+fn explain_missing_libraries(_tv: &ToolVersion, err: jdx_err::Report) -> jdx_err::Report {
     err
 }
 
@@ -923,7 +923,7 @@ async fn fetch_linux_builds(version: &str) -> Result<Vec<LinuxBuild>> {
     let release = releases
         .iter()
         .find(|release| release.name == version)
-        .ok_or_else(|| eyre!("swift.org publishes no release named {version}"))?;
+        .ok_or_else(|| err!("swift.org publishes no release named {version}"))?;
     Ok(release
         .platforms
         .iter()

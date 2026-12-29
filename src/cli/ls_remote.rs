@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use eyre::Result;
+use jdx_err::Result;
 use jiff::Timestamp;
 use serde::Serialize;
 
@@ -263,7 +263,7 @@ impl LsRemote {
 
 fn ensure_version_listing_succeeded(ba: &BackendArg, id: &str) -> Result<()> {
     if let Some(cause) = backend::version_listing_failure(ba) {
-        return Err(eyre::eyre!("unable to fetch versions for {id}: {cause}"));
+        return Err(jdx_err::err!("unable to fetch versions for {id}: {cause}"));
     }
     Ok(())
 }
@@ -295,7 +295,7 @@ mod tests {
     async fn test_single_tool_listing_surfaces_recorded_backend_failure() {
         let _config = Config::get().await.unwrap();
         let ba: BackendArg = "test-ls-remote-recorded-failure".into();
-        backend::record_version_listing_failure(&ba, &eyre::eyre!("second page request failed"));
+        backend::record_version_listing_failure(&ba, &jdx_err::err!("second page request failed"));
 
         let err = ensure_version_listing_succeeded(&ba, &ba.short).unwrap_err();
         assert_eq!(

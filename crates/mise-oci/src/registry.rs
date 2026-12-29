@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eyre::{Context, Result, bail};
+use jdx_err::{Context, Result, bail};
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Deserialize;
@@ -737,7 +737,7 @@ async fn download_blob_once(
         pr.set_position(0);
     }
     let too_large =
-        || eyre::eyre!("blob {url} is larger than the {size} bytes its descriptor declares");
+        || jdx_err::err!("blob {url} is larger than the {size} bytes its descriptor declares");
     if resp.content_length().is_some_and(|len| len > size) {
         return Err(too_large());
     }
@@ -929,7 +929,7 @@ async fn resolve_manifest(
             a == arch && o == os
         });
         let picked = picked.ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "no matching platform {arch}/{os} in manifest index for {}",
                 r.repository
             )
@@ -937,7 +937,7 @@ async fn resolve_manifest(
         let digest = picked
             .get("digest")
             .and_then(|d| d.as_str())
-            .ok_or_else(|| eyre::eyre!("manifest entry missing digest"))?;
+            .ok_or_else(|| jdx_err::err!("manifest entry missing digest"))?;
         // Fetched by digest, the manifest is checked against it; a tag here would be trusted
         // as served, and a path could leave the repository.
         crate::layout::validate_sha256_digest(digest)
@@ -1370,7 +1370,7 @@ pub async fn push_image(
     reference: &str,
     update_index: bool,
 ) -> Result<PushSummary> {
-    eyre::ensure!(
+    jdx_err::ensure!(
         !network::offline(&mise_settings::Settings::get()),
         "offline mode is enabled"
     );
@@ -1579,10 +1579,10 @@ fn platform_from_config(
 fn platform_from_config_value(config: &serde_json::Value) -> Result<crate::manifest::Platform> {
     let get = |k: &str| config.get(k).and_then(|v| v.as_str());
     let architecture = crate::normalize_arch(
-        get("architecture").ok_or_else(|| eyre::eyre!("image config has no architecture"))?,
+        get("architecture").ok_or_else(|| jdx_err::err!("image config has no architecture"))?,
     )
     .to_string();
-    let os = crate::normalize_os(get("os").ok_or_else(|| eyre::eyre!("image config has no os"))?)
+    let os = crate::normalize_os(get("os").ok_or_else(|| jdx_err::err!("image config has no os"))?)
         .to_string();
     Ok(crate::manifest::Platform {
         architecture,
@@ -1919,7 +1919,7 @@ impl Pusher {
             .headers()
             .get("location")
             .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| eyre::eyre!("registry returned no Location for blob upload"))?;
+            .ok_or_else(|| jdx_err::err!("registry returned no Location for blob upload"))?;
         let base = url::Url::parse(&self.base_url)?;
         base.join(location)
             .wrap_err_with(|| format!("resolving upload Location {location:?}"))
@@ -2063,21 +2063,21 @@ impl Pusher {
             .get("config")
             .and_then(|c| c.get("digest"))
             .and_then(|d| d.as_str())
-            .ok_or_else(|| eyre::eyre!("manifest has no config digest"))?
+            .ok_or_else(|| jdx_err::err!("manifest has no config digest"))?
             .to_string();
         crate::layout::validate_sha256_digest(&config_digest)?;
         let config_size = body
             .get("config")
             .and_then(|c| c.get("size"))
             .and_then(|s| s.as_u64())
-            .ok_or_else(|| eyre::eyre!("manifest has no config size"))?;
+            .ok_or_else(|| jdx_err::err!("manifest has no config size"))?;
         let config_url = format!(
             "{}/v2/{}/blobs/{config_digest}",
             self.base_url, self.repository
         );
         let config_bytes = download_blob(&mut self.session, &config_url, config_size, None).await?;
         mise_util::http::ensure_json_values_bounded(&config_bytes)
-            .map_err(|e| eyre::Report::new(ConfigOverJsonLimit(format!("{e:#}"))))?;
+            .map_err(|e| jdx_err::Report::new(ConfigOverJsonLimit(format!("{e:#}"))))?;
         let config: serde_json::Value = parse_json(&config_bytes)?;
         let platform = platform_from_config_value(&config)?;
         Ok(Descriptor {
@@ -2189,7 +2189,7 @@ fn build_upload_request(
 /// Return an error if an upload-body closure stashed one in `slot`.
 fn check_upload_err(slot: &UploadErrSlot, path: &Path) -> Result<()> {
     if let Some(e) = slot.lock().unwrap().error.take() {
-        return Err(eyre::Report::new(e))
+        return Err(jdx_err::Report::new(e))
             .wrap_err_with(|| format!("reading blob {} during upload", path.display()));
     }
     Ok(())

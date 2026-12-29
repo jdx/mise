@@ -5,7 +5,7 @@ use std::path::Path;
 use super::version_list;
 use crate::file;
 use crate::registry::RegistryIdiomaticFile;
-use eyre::Result;
+use jdx_err::Result;
 
 /// Normalize idiomatic file contents by removing comments and empty lines.
 /// Full-line and inline comments are supported by .python-version, .nvmrc, etc.

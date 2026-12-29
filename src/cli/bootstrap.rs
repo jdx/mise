@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, bail};
 use futures_util::future::LocalBoxFuture;
+use jdx_err::{Result, WrapErr, bail};
 
 use super::dotfiles::{
     ConfigPass, Dotfiles, apply_config_entries, prune_orphans, write_and_reload_with,

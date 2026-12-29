@@ -220,7 +220,7 @@ enum SystemLoginShellDiagnosis {
 }
 
 impl Doctor {
-    pub(crate) async fn run(self) -> eyre::Result<()> {
+    pub(crate) async fn run(self) -> jdx_err::Result<()> {
         if let Some(cmd) = self.subcommand {
             match cmd {
                 Commands::Path(cmd) => cmd.run().await,
@@ -482,7 +482,7 @@ impl Doctor {
         Ok(written?)
     }
 
-    async fn doctor(mut self) -> eyre::Result<()> {
+    async fn doctor(mut self) -> jdx_err::Result<()> {
         info::inline_section("version", &*VERSION)?;
         #[cfg(unix)]
         info::inline_section("activated", yn(env::is_activated()))?;
@@ -693,7 +693,7 @@ impl Doctor {
         }
     }
 
-    fn analyze_settings(&mut self) -> eyre::Result<()> {
+    fn analyze_settings(&mut self) -> jdx_err::Result<()> {
         match cmd!(&*env::MISE_BIN, "settings").read() {
             Ok(settings) => {
                 info::section("settings", settings)?;
@@ -702,7 +702,7 @@ impl Doctor {
         }
         Ok(())
     }
-    async fn analyze_config(&mut self, config: &Arc<Config>) -> eyre::Result<()> {
+    async fn analyze_config(&mut self, config: &Arc<Config>) -> jdx_err::Result<()> {
         info::section("config_files", render_config_files(config))?;
         info::section("env_files", render_env_files(config).await?)?;
         if IGNORED_CONFIG_FILES.is_empty() {
@@ -1022,7 +1022,7 @@ impl Doctor {
         Some(json)
     }
 
-    async fn analyze_system_defaults(&mut self, config: &Arc<Config>) -> eyre::Result<()> {
+    async fn analyze_system_defaults(&mut self, config: &Arc<Config>) -> jdx_err::Result<()> {
         let Some(diagnosis) = self.check_system_defaults(config).await else {
             return Ok(());
         };
@@ -1211,7 +1211,7 @@ impl Doctor {
         serde_json::to_value(diagnosis).ok()
     }
 
-    async fn analyze_dotfiles(&mut self) -> eyre::Result<()> {
+    async fn analyze_dotfiles(&mut self) -> jdx_err::Result<()> {
         let Some(diagnosis) = self.check_dotfiles().await else {
             return Ok(());
         };
@@ -1361,7 +1361,7 @@ impl Doctor {
         Some(json)
     }
 
-    async fn analyze_system_login_shell(&mut self, config: &Arc<Config>) -> eyre::Result<()> {
+    async fn analyze_system_login_shell(&mut self, config: &Arc<Config>) -> jdx_err::Result<()> {
         let Some(diagnosis) = self.check_system_login_shell(config).await else {
             return Ok(());
         };
@@ -1382,7 +1382,7 @@ impl Doctor {
         Ok(())
     }
 
-    async fn analyze_system_packages(&mut self, config: &Arc<Config>) -> eyre::Result<()> {
+    async fn analyze_system_packages(&mut self, config: &Arc<Config>) -> jdx_err::Result<()> {
         // a contradictory [bootstrap.packages] declaration is exactly the kind
         // of thing doctor exists to report, so it lands in the error list
         // rather than aborting the rest of the diagnostics
@@ -1456,7 +1456,7 @@ impl Doctor {
         Ok(())
     }
 
-    async fn analyze_toolset(&mut self, ts: &Toolset) -> eyre::Result<()> {
+    async fn analyze_toolset(&mut self, ts: &Toolset) -> jdx_err::Result<()> {
         let config = Config::get().await?;
         let tools = ts
             .list_current_versions()
@@ -1499,7 +1499,7 @@ impl Doctor {
 
     /// With install verification on, list how each installed tool compares
     /// with the tree digest mise.lock records, failing for one that differs.
-    fn analyze_install_trees(&mut self, config: &Arc<Config>, ts: &Toolset) -> eyre::Result<()> {
+    fn analyze_install_trees(&mut self, config: &Arc<Config>, ts: &Toolset) -> jdx_err::Result<()> {
         let checked = match install_trees::check(config, ts) {
             Ok(Some(checked)) => checked,
             Ok(None) => return Ok(()),
@@ -1723,16 +1723,16 @@ async fn recommends_unsupported_backend(
 }
 
 impl Doctor {
-    async fn paths(&mut self, ts: &Toolset) -> eyre::Result<Vec<PathBuf>> {
+    async fn paths(&mut self, ts: &Toolset) -> jdx_err::Result<Vec<PathBuf>> {
         let config = Config::get().await?;
         let env = ts.full_env(&config).await?;
         let path = env
             .get(&*PATH_KEY)
-            .ok_or_else(|| eyre::eyre!("Path not found"))?;
+            .ok_or_else(|| jdx_err::err!("Path not found"))?;
         Ok(split_paths(path).collect())
     }
 
-    async fn analyze_paths(&mut self, ts: &Toolset) -> eyre::Result<()> {
+    async fn analyze_paths(&mut self, ts: &Toolset) -> jdx_err::Result<()> {
         let paths = self
             .paths(ts)
             .await?
@@ -1941,7 +1941,7 @@ fn render_config_files(config: &Config) -> String {
         .join("\n")
 }
 
-async fn render_env_files(config: &Arc<Config>) -> eyre::Result<String> {
+async fn render_env_files(config: &Arc<Config>) -> jdx_err::Result<String> {
     let env_files = &config.env_results().await?.env_files;
     if env_files.is_empty() {
         Ok("(none)".to_string())

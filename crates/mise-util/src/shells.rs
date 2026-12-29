@@ -1,6 +1,6 @@
 //! The shells mise runs inline commands and task files with, from settings.
 
-use eyre::Result;
+use jdx_err::Result;
 use mise_settings::Settings;
 use std::path::Path;
 #[cfg(windows)]

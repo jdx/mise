@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use eyre::Result;
+use jdx_err::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::file::modified_duration;
@@ -86,7 +86,7 @@ async fn load_patrons(refresh: bool) -> Result<PatronsPayload> {
                 let _ = file::write(&cache_path, &body);
                 return Ok(payload);
             }
-            Err(err) => ("parse", eyre::Report::from(err)),
+            Err(err) => ("parse", jdx_err::Report::from(err)),
         },
         Err(err) => ("fetch", err),
     };

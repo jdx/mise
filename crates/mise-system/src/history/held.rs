@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use eyre::Result;
+use jdx_err::Result;
 use serde::{Deserialize, Serialize};
 
 use super::shadow::HistoryRepo;

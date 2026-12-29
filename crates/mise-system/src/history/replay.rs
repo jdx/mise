@@ -18,8 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 
 use super::checkpoint::Store;
 use super::journal;
@@ -125,7 +125,7 @@ pub async fn rollback(req: RollbackRequest) -> Result<()> {
     tracked.refuse_unusable_exclusions()?;
     let repo = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("rolling back requires git"))?;
+        .ok_or_else(|| jdx_err::err!("rolling back requires git"))?;
     let live = live_tree(repo, &tracked)?;
     let paths: Vec<PathBuf> = req
         .paths
@@ -273,7 +273,7 @@ pub async fn undo(req: UndoRequest) -> Result<()> {
     let (store, tracked, entries) = crate::history::open().await?;
     let repo = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("undoing requires git"))?;
+        .ok_or_else(|| jdx_err::err!("undoing requires git"))?;
     let live = live_tree(repo, &tracked)?;
     // an operation counts as undone only when an undo actually changed
     // something for it: a declined or failed undo that touched nothing
@@ -311,7 +311,7 @@ pub async fn undo(req: UndoRequest) -> Result<()> {
                 }) && !undone.contains(&entry.checkpoint.uuid)
             })
             .cloned()
-            .ok_or_else(|| eyre::eyre!("nothing to undo: no tracked-file operation is left"))?,
+            .ok_or_else(|| jdx_err::err!("nothing to undo: no tracked-file operation is left"))?,
     };
     let Some(op) = operation.checkpoint.operation.clone() else {
         bail!("checkpoint {} is not an operation", operation.id);
@@ -577,7 +577,7 @@ async fn apply_steps(
             .tree
             .snapshot
             .clone()
-            .ok_or_else(|| eyre::eyre!("the protective checkpoint has no content"))?;
+            .ok_or_else(|| jdx_err::err!("the protective checkpoint has no content"))?;
         let mut missing = vec![];
         for step in steps.iter().filter(|step| step.action.mutates()) {
             let Some(current) = repo.restored_object_at(&live, &step.tree_path)? else {
@@ -1044,7 +1044,7 @@ mod store {
             .list()?
             .into_iter()
             .find(|entry| entry.id == id)
-            .ok_or_else(|| eyre::eyre!("no history checkpoint {id}"))
+            .ok_or_else(|| jdx_err::err!("no history checkpoint {id}"))
     }
 }
 

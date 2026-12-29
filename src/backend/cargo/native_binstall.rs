@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use eyre::{Context, bail, eyre};
+use jdx_err::{Context, bail, err};
 use url::Url;
 
 use crate::Result;
@@ -52,7 +52,7 @@ pub(super) async fn install(
     }
     let package = CratesIoPackage::fetch(&crate_name, version).await?;
     let target = cargo_target_triple(&PlatformTarget::from_current())
-        .ok_or_else(|| eyre!("unsupported platform for native cargo binary install"))?;
+        .ok_or_else(|| err!("unsupported platform for native cargo binary install"))?;
 
     let target_platform = PlatformTarget::from_current();
     let manifest = download_crate_manifest(&package, tv, ctx).await?;
@@ -1153,7 +1153,7 @@ fn native_package_format(pkg_fmt: &str) -> Result<NativePackageFormat<'_>> {
             template_value: pkg_fmt,
             extraction_format: None,
         }),
-        other => Err(eyre!(
+        other => Err(err!(
             "unsupported native cargo binary package format: {other}"
         )),
     }

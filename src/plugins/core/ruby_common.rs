@@ -4,7 +4,7 @@ use crate::backend::normalize_idiomatic_contents;
 use crate::file;
 use crate::github;
 use crate::lockfile::PlatformInfo;
-use eyre::Result;
+use jdx_err::Result;
 use xx::regex;
 
 const RUBYINSTALLER_REPO: &str = "oneclick/rubyinstaller2";

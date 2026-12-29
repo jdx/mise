@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 
 use crate::git::Git;
 
@@ -240,7 +240,7 @@ impl WorkspaceGitRevisions {
                 untracked: on_checkout,
             }
         } else if self.sources.wants_working_tree() && !on_checkout {
-            return Err(eyre!(
+            return Err(err!(
                 "--affected-uncommitted and --affected-untracked need the head revision to be the current checkout, but head is {}",
                 self.head
             ));

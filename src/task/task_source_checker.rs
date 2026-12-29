@@ -4,7 +4,7 @@ use crate::file::{self, display_path};
 use crate::hash;
 use crate::task::Task;
 use crate::task::task_sources::TaskOutputsExt;
-use eyre::Result;
+use jdx_err::Result;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;

@@ -63,7 +63,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use sha2::{Digest, Sha256};
 
 use crate::backend::platform_target::PlatformTarget;
@@ -387,7 +387,7 @@ pub(crate) fn digest_listed(
         None if crate::backend::mise_bins::is_source_record(path) => {
             crate::hash::file_hash_sha256(path, None)
         }
-        None => Err(eyre::eyre!(
+        None => Err(jdx_err::err!(
             "{} does not come from the artifacts",
             path.display()
         )),
@@ -541,7 +541,7 @@ impl Walk<'_> {
             .ok()
             .filter(|resolved| resolved.starts_with(self.root) && resolved.is_file())
             .ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "{} links to something other than a file in the install, which an install on Windows may not have",
                     relative.display()
                 )
@@ -583,7 +583,7 @@ pub(crate) fn ensure_windows_name(name: &std::ffi::OsStr, relative: &Path) -> Re
                 c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
             })
     });
-    eyre::ensure!(
+    jdx_err::ensure!(
         allowed,
         "{} has a name no file on Windows can have",
         relative.display()
@@ -598,7 +598,7 @@ fn ensure_case_distinct(records: &[Record]) -> Result<()> {
     for (path, _) in records {
         let path = String::from_utf8_lossy(path);
         if let Some(other) = seen.insert(path.to_lowercase(), path.clone()) {
-            eyre::bail!(
+            jdx_err::bail!(
                 "{other} and {path} differ only in case, which Windows does not tell apart"
             );
         }

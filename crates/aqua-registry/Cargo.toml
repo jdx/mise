@@ -24,7 +24,7 @@ blake3 = "1"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "3"
 thiserror = "2"
-eyre = "0.6"
+jdx-err = "0.1"
 indexmap = { version = "2", features = ["serde"] }
 itertools = "0.16"
 rkyv = { version = "0.8", features = ["unaligned"] }

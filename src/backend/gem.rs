@@ -13,8 +13,8 @@ use crate::toolset::ToolVersion;
 use crate::{Result, config::Config};
 use async_trait::async_trait;
 use base64::{Engine, prelude::BASE64_STANDARD};
-use eyre::{WrapErr, ensure};
 use indoc::formatdoc;
+use jdx_err::{WrapErr, ensure};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
@@ -59,7 +59,7 @@ impl Backend for GemBackend {
         &self.ba
     }
 
-    fn get_dependencies(&self) -> eyre::Result<Vec<&str>> {
+    fn get_dependencies(&self) -> jdx_err::Result<Vec<&str>> {
         Ok(vec!["ruby"])
     }
 
@@ -171,7 +171,10 @@ impl Backend for GemBackend {
         crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
     }
 
-    async fn _list_remote_versions(&self, config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
+    async fn _list_remote_versions(
+        &self,
+        config: &Arc<Config>,
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         // Resolution and installation have to agree on where the gem comes
         // from. Listing versions from rubygems.org and then installing from a
         // private registry would resolve `latest` against the wrong catalogue.
@@ -224,7 +227,7 @@ impl Backend for GemBackend {
         &self,
         _config: &Arc<Config>,
         version: &str,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         // RubyGems allows non-semver versions (4-part like rails 5.0.0.1,
         // dotted prereleases like 1.2.3.rc1) — those keep using remote
         // discovery. A full semver request is exact; `gem install --version`
@@ -423,9 +426,9 @@ impl GemBackend {
             .get_or_try_init(|| async {
                 let output = crate::cmd::cmd_read_async(&gem, &["sources"], &env)
                     .await
-                    .map_err(|e| eyre::eyre!("failed to run `gem sources`: {e}"))?;
+                    .map_err(|e| jdx_err::err!("failed to run `gem sources`: {e}"))?;
 
-                Ok::<_, eyre::Report>(parse_gem_source_output(&output))
+                Ok::<_, jdx_err::Report>(parse_gem_source_output(&output))
             })
             .await
             .map(String::as_str)
@@ -588,7 +591,7 @@ fn with_github_packages_token(mut url: Url, token: impl FnOnce() -> Option<Strin
 /// Name the token scope when a request to GitHub Packages fails. It answers a
 /// missing or under-scoped token with a bare 401, which `gem install` reports
 /// as "Could not find a valid gem".
-fn with_github_packages_hint(source: &Url, e: eyre::Report) -> eyre::Report {
+fn with_github_packages_hint(source: &Url, e: jdx_err::Report) -> jdx_err::Report {
     if source.host_str() == Some(GITHUB_PACKAGES_HOST) {
         e.wrap_err(format!("GitHub Packages needs {GITHUB_PACKAGES_TOKEN}"))
     } else {
@@ -831,7 +834,7 @@ fn parse_gem_source_output(output: &str) -> String {
 }
 
 #[cfg(unix)]
-fn env_script_all_bin_files(install_path: &Path) -> eyre::Result<bool> {
+fn env_script_all_bin_files(install_path: &Path) -> jdx_err::Result<bool> {
     let install_bin_path = install_path.join("bin");
     let install_libexec_path = install_path.join("libexec");
 
@@ -840,16 +843,16 @@ fn env_script_all_bin_files(install_path: &Path) -> eyre::Result<bool> {
     for path in get_gem_executables(install_path)? {
         let file_name = path
             .file_name()
-            .ok_or_else(|| eyre::eyre!("invalid gem executable path: {}", path.display()))?;
+            .ok_or_else(|| jdx_err::err!("invalid gem executable path: {}", path.display()))?;
         let exec_path = install_bin_path.join(file_name);
         let gem_exec_path = path.to_str().ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "gem executable path contains invalid UTF-8: {}",
                 path.display()
             )
         })?;
         let gem_home = install_libexec_path.to_str().ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "libexec path contains invalid UTF-8: {}",
                 install_libexec_path.display()
             )
@@ -885,7 +888,7 @@ fn single_quote(s: &str) -> String {
 }
 
 #[cfg(windows)]
-fn env_script_all_bin_files(install_path: &Path) -> eyre::Result<bool> {
+fn env_script_all_bin_files(install_path: &Path) -> jdx_err::Result<bool> {
     let install_bin_path = install_path.join("bin");
     let install_libexec_path = install_path.join("libexec");
 
@@ -895,17 +898,17 @@ fn env_script_all_bin_files(install_path: &Path) -> eyre::Result<bool> {
         // On Windows, create .cmd wrapper scripts
         let file_stem = path
             .file_stem()
-            .ok_or_else(|| eyre::eyre!("invalid gem executable path: {}", path.display()))?
+            .ok_or_else(|| jdx_err::err!("invalid gem executable path: {}", path.display()))?
             .to_string_lossy();
         let exec_path = install_bin_path.join(format!("{}.cmd", file_stem));
         let gem_exec_path = path.to_str().ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "gem executable path contains invalid UTF-8: {}",
                 path.display()
             )
         })?;
         let gem_home = install_libexec_path.to_str().ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "libexec path contains invalid UTF-8: {}",
                 install_libexec_path.display()
             )
@@ -926,7 +929,7 @@ fn env_script_all_bin_files(install_path: &Path) -> eyre::Result<bool> {
     Ok(true)
 }
 
-fn get_gem_executables(install_path: &Path) -> eyre::Result<Vec<std::path::PathBuf>> {
+fn get_gem_executables(install_path: &Path) -> jdx_err::Result<Vec<std::path::PathBuf>> {
     // TODO: Find a way to get the list of executables from the gemspec of the
     //       installed gem rather than just listing the files in the bin directory.
     let install_libexec_bin_path = install_path.join("libexec/bin");
@@ -944,13 +947,13 @@ fn get_gem_executables(install_path: &Path) -> eyre::Result<Vec<std::path::PathB
 /// This fallback runs when the script is executed via /bin/sh instead of ruby.
 /// We create a symlink to the mise-managed Ruby (using minor version) so
 /// the fallback works correctly.
-fn create_ruby_symlink(install_path: &Path) -> eyre::Result<()> {
+fn create_ruby_symlink(install_path: &Path) -> jdx_err::Result<()> {
     create_ruby_symlink_in(&env::MISE_INSTALLS_DIR, install_path)
 }
 
 #[cfg(unix)]
 /// [`create_ruby_symlink`] for the installs root `installs_dir`.
-fn create_ruby_symlink_in(installs_dir: &Path, install_path: &Path) -> eyre::Result<()> {
+fn create_ruby_symlink_in(installs_dir: &Path, install_path: &Path) -> jdx_err::Result<()> {
     let libexec_bin = install_path.join("libexec/bin");
     let ruby_symlink = libexec_bin.join("ruby");
 
@@ -1003,13 +1006,13 @@ fn create_ruby_symlink_in(installs_dir: &Path, install_path: &Path) -> eyre::Res
 ///
 /// Handles both regular Ruby scripts and RubyGems polyglot scripts which have
 /// `#!/bin/sh` on line 1 but the actual Ruby shebang after `=end`.
-fn rewrite_gem_shebangs(install_path: &Path) -> eyre::Result<()> {
+fn rewrite_gem_shebangs(install_path: &Path) -> jdx_err::Result<()> {
     rewrite_gem_shebangs_in(&env::MISE_INSTALLS_DIR, install_path)
 }
 
 #[cfg(unix)]
 /// [`rewrite_gem_shebangs`] for the installs root `installs_dir`.
-fn rewrite_gem_shebangs_in(installs_dir: &Path, install_path: &Path) -> eyre::Result<()> {
+fn rewrite_gem_shebangs_in(installs_dir: &Path, install_path: &Path) -> jdx_err::Result<()> {
     let executables = get_gem_executables(install_path)?;
 
     for exec_path in executables {

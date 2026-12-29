@@ -5,7 +5,7 @@ use crate::env;
 use crate::env::PATH_KEY;
 
 #[cfg(windows)]
-pub(crate) fn setup() -> color_eyre::Result<PathBuf> {
+pub(crate) fn setup() -> jdx_err::Result<PathBuf> {
     let path = env::MISE_DATA_DIR.join(".fake-asdf");
     Ok(path)
 }

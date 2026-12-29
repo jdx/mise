@@ -7,7 +7,7 @@ use std::io::Seek;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::config::{self, Config};
 use crate::dirs;

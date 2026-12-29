@@ -1,8 +1,8 @@
 use crate::redactions::strip_url_credentials_in_arg;
 use crate::tokens;
 use crate::yaml::{self, Value};
-use eyre::Result;
 use heck::ToKebabCase;
+use jdx_err::Result;
 use mise_settings::Settings;
 use reqwest::IntoUrl;
 use reqwest::header::HeaderMap;
@@ -344,7 +344,7 @@ pub async fn get_release_for_url(api_url: &str, repo: &str, tag: &str) -> Result
 /// this check may be in.
 fn ensure_release_tag(release: GitlabRelease, repo: &str, tag: &str) -> Result<GitlabRelease> {
     if tag != "latest" && release.tag_name != tag {
-        eyre::bail!(
+        jdx_err::bail!(
             "refusing GitLab release {}: the API was asked for {repo}@{tag}; \
              check the host `url_replacements` sends the GitLab API to",
             release.tag_name

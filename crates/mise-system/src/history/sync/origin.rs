@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use toml_edit::{Item, Value};
 
 use super::SyncMode;
@@ -35,7 +35,7 @@ pub fn absolute_local_path(url: &str) -> Result<String> {
     std::path::absolute(path)?
         .into_os_string()
         .into_string()
-        .map_err(|path| eyre::eyre!("the repository path is not valid UTF-8: {path:?}"))
+        .map_err(|path| jdx_err::err!("the repository path is not valid UTF-8: {path:?}"))
 }
 
 /// Whether the saved origin `stored` may name `url`. An older mise saved a
@@ -54,7 +54,7 @@ pub(super) fn may_be_saved_as(stored: &str, url: &str) -> Result<bool> {
 pub(super) fn holds_synced_history(store: &Store) -> Result<bool> {
     let repo = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("connecting a setup repository requires git"))?;
+        .ok_or_else(|| jdx_err::err!("connecting a setup repository requires git"))?;
     let (Some(synced), Some(fetched)) = (
         run::read_status(store.state_dir())?.upstream_commit,
         repo.ref_oid(UPSTREAM_REF)?,
@@ -87,7 +87,7 @@ pub async fn set(store: &Store, tracked: &TrackedSet, opts: &SetOptions) -> Resu
     let mut preview_lock = Some(run::lock(store)?);
     let repo = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("connecting requires git"))?;
+        .ok_or_else(|| jdx_err::err!("connecting requires git"))?;
     // Kept as a ref, so converting the history's object format while
     // previewing carries it to its new id.
     match repo.ref_oid(UPSTREAM_REF)? {
@@ -119,7 +119,7 @@ pub async fn set(store: &Store, tracked: &TrackedSet, opts: &SetOptions) -> Resu
             );
             return Err(match result {
                 Err(err) => err.wrap_err(message),
-                Ok(()) => eyre::eyre!(message),
+                Ok(()) => jdx_err::err!(message),
             });
         }
     }
@@ -138,7 +138,7 @@ async fn set_inner(
     }
     let repo = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("connecting a setup repository requires git"))?;
+        .ok_or_else(|| jdx_err::err!("connecting a setup repository requires git"))?;
     let state_dir = store.state_dir();
     // the connection as it was: another repository or branch starts from a
     // clean slate, and a scheme change on the same one replaces its refs
