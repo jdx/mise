@@ -330,6 +330,11 @@ fn an_out_link_keeps_one_of_several_builds_with_the_same_output() -> Result<()> 
     fixture.build(4, "default", "last", 0)?;
     assert_eq!(fixture.collect()?, 2);
     assert!(builds[2].exists());
+    // Also of two with the same time.
+    let same = fixture.build(5, "default", "5", 30)?;
+    fixture.output(&same, &link)?;
+    assert_eq!(fixture.collect()?, 1);
+    assert!(builds[2].exists() != same.exists());
     fs::remove_file(&link)?;
     assert_eq!(fixture.collect()?, 1);
     Ok(())

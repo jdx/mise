@@ -164,7 +164,7 @@ days_later 1
 assert_contains "mise nix store gc --dry-run 2>&1" "project#packages.$system.default, as that folder is gone"
 assert_contains "builds" "last"
 assert_contains "mise nix store gc 2>&1" "project#packages.$system.default, as that folder is gone"
-assert "builds" ""
+assert_empty "builds"
 assert "find '$pins' -type f | wc -l | xargs" "0"
 
 # Also for someone who only installs tools from then on.
@@ -176,4 +176,4 @@ assert "builds" "one"
 assert_succeed "MISE_NIX_AUTO_GC=0 mise install nix:jq@1.8.2"
 assert "builds" "one"
 assert_succeed "mise uninstall nix:jq@1.8.2"
-assert "builds" ""
+assert_empty "builds"
