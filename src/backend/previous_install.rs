@@ -29,8 +29,6 @@ pub(super) struct PreviousInstall {
     ba: BackendArg,
     state_key: String,
     name: String,
-    /// What `mise install` takes to install this version, in a config or not.
-    install_arg: String,
     install_path: PathBuf,
     aside: PathBuf,
     /// What mise records about the installation outside its directory.
@@ -66,7 +64,6 @@ impl PreviousInstall {
             ba: tv.ba().clone(),
             state_key: tv.state_key(),
             name: tv.style(),
-            install_arg: format!("{}@{}", tv.ba().short, tv.version),
             receipt: catalog::receipt_text(&install_path),
             record: resolver::record_of(&install_path),
             links: resolver::version_links(&install_path),
@@ -140,11 +137,11 @@ impl Drop for PreviousInstall {
         install_state::reset_tools();
         match restored {
             Ok(()) => info!("{}: kept the previous installation", self.name),
+            // No command to copy: it would need the options and destination of this install.
             Err(err) if self.aside.symlink_metadata().is_err() => warn!(
-                "{}: the previous installation is back in {}, but not completely; run `mise install --force {}` to replace it: {err:#}",
+                "{}: the previous installation is back in {}, but not completely; run the same install again with `--force` to replace it: {err:#}",
                 self.name,
-                display_path(&self.install_path),
-                self.install_arg
+                display_path(&self.install_path)
             ),
             Err(err) => warn!(
                 "{}: could not put the previous installation back from {}: {err:#}",
