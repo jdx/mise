@@ -211,7 +211,7 @@ impl Vfox {
     /// Download the artifact the lockfile pins when the plugin names another
     /// one at `url`. `None` when the plugin's own URL is the one to download:
     /// it names the pinned artifact, the lockfile pins none, or the recorded
-    /// URL no longer works. The locked checksum applies to that download too,
+    /// URL does not work. The locked checksum applies to that download too,
     /// so falling back never installs other bytes than the pinned ones.
     async fn download_locked(
         &self,
@@ -233,7 +233,13 @@ impl Vfox {
         if plugin_names_pinned_bytes || (locked.same_artifact)(&locked.url, url.as_str()) {
             return Ok(None);
         }
-        let mut locked_url = Url::from_str(&locked.url)?;
+        let Ok(mut locked_url) = Url::from_str(&locked.url) else {
+            self.log_emit(format!(
+                "cannot read {:?}, the URL the lockfile records; trying the plugin's URL",
+                locked.url
+            ));
+            return Ok(None);
+        };
         // The lockfile records no login, so take the plugin's for its own server.
         carry_login_to_same_origin(url, &mut locked_url);
         // The plugin made its headers for its own URL's server.

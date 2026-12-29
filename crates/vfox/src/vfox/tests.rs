@@ -1106,11 +1106,11 @@ async fn locked_without_url_refuses_a_plugin_that_returns_a_url() {
     assert!(err.to_string().contains("No lockfile URL found"), "{err}");
 }
 
-/// Installs a version whose lockfile pins `locked` (path `/old.txt` on `server`),
+/// Installs a version whose lockfile pins the bytes `locked` at `locked_url`,
 /// while the plugin names `/new.txt` on `plugin_server` with an `x-token` header
 /// and a login. `attestation` is the Lua table it returns, or `nil`.
 async fn install_moved(
-    server: &wiremock::MockServer,
+    locked_url: String,
     plugin_server: &wiremock::MockServer,
     locked: &str,
     attestation: &str,
@@ -1141,7 +1141,7 @@ async fn install_moved(
         xx::hash::file_hash_sha256(&pinned).unwrap()
     ));
     vfox.locked_url = Some(LockedUrl {
-        url: format!("{}/old.txt", server.uri()),
+        url: locked_url,
         same_artifact: |locked, url| locked == url,
     });
     vfox.install_with_download_dir(
@@ -1166,7 +1166,7 @@ async fn the_locked_url_gets_the_plugin_credentials_only_on_the_plugins_server()
     let other = wiremock::MockServer::start().await;
     for server in [&plugin_server, &other] {
         serve(server, "/old.txt", "old").await;
-        install_moved(server, &plugin_server, "old", "nil")
+        install_moved(server.uri() + "/old.txt", &plugin_server, "old", "nil")
             .await
             .unwrap();
     }
@@ -1174,33 +1174,57 @@ async fn the_locked_url_gets_the_plugin_credentials_only_on_the_plugins_server()
         requests
             .iter()
             .map(|r| {
-                let has = |name| r.headers.contains_key(name);
+                let header = |name| Some(r.headers.get(name)?.to_str().unwrap().to_string());
                 (
                     r.url.path().to_string(),
-                    has("x-token"),
-                    has("authorization"),
+                    header("x-token"),
+                    header("authorization"),
                 )
             })
             .collect::<Vec<_>>()
     };
-    let old = |token| vec![("/old.txt".to_string(), token, token)];
+    let old = |token: Option<&str>, login: Option<&str>| {
+        vec![(
+            "/old.txt".to_string(),
+            token.map(str::to_string),
+            login.map(str::to_string),
+        )]
+    };
     assert_eq!(
         sent(plugin_server.received_requests().await.unwrap()),
-        old(true)
+        // `user:pass`
+        old(Some("secret"), Some("Basic dXNlcjpwYXNz"))
     );
-    assert_eq!(sent(other.received_requests().await.unwrap()), old(false));
+    assert_eq!(
+        sent(other.received_requests().await.unwrap()),
+        old(None, None)
+    );
 }
 
 #[tokio::test]
 async fn a_locked_url_that_is_gone_falls_back_to_the_same_bytes_only() {
     let server = wiremock::MockServer::start().await;
     serve(&server, "/new.txt", "moved, same bytes").await;
-    install_moved(&server, &server, "moved, same bytes", "nil")
-        .await
-        .unwrap();
-    install_moved(&server, &server, "other bytes", "nil")
+    install_moved(
+        server.uri() + "/old.txt",
+        &server,
+        "moved, same bytes",
+        "nil",
+    )
+    .await
+    .unwrap();
+    install_moved(server.uri() + "/old.txt", &server, "other bytes", "nil")
         .await
         .unwrap_err();
+}
+
+#[tokio::test]
+async fn a_locked_url_that_cannot_be_read_falls_back_to_the_plugins() {
+    let server = wiremock::MockServer::start().await;
+    serve(&server, "/new.txt", "moved, same bytes").await;
+    install_moved("not a url".to_string(), &server, "moved, same bytes", "nil")
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1208,7 +1232,7 @@ async fn a_locked_build_the_plugins_attestation_does_not_cover_is_refused() {
     let server = wiremock::MockServer::start().await;
     serve(&server, "/old.txt", "old").await;
     let attestation = "{ cosign_sig_or_bundle_path = \"/nonexistent/new.sig\", cosign_public_key_path = \"/nonexistent/key.pub\" }";
-    let err = install_moved(&server, &server, "old", attestation)
+    let err = install_moved(server.uri() + "/old.txt", &server, "old", attestation)
         .await
         .unwrap_err()
         .to_string();
