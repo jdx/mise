@@ -108,7 +108,7 @@ struct Source {
     reference: Option<String>,
 
     /// Raise evaluation limits for large nixpkgs expressions. Each attempt
-    /// can use over 2 GiB of memory. Trust and build approvals still apply.
+    /// can use over 4 GiB of memory. Trust and build approvals still apply.
     #[usage(long)]
     large_eval: bool,
 

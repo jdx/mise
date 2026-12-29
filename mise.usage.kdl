@@ -6384,7 +6384,7 @@ An older mise sharing the root does not record what it links or reuses.
 Before cleanup runs again, repeat those builds with --out-link using this
 version, or set MISE_NIX_AUTO_GC=0.
 """#
-        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
@@ -6480,7 +6480,7 @@ before setup. If a run is interrupted, first confirm that mise and all its
 children have stopped. Remove only the directory printed for that run.
 If you cannot identify it, leave it in place.
 """#
-        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
@@ -6521,7 +6521,7 @@ changes. Evaluations that import generated files or fetch other sources
 always run again.
 Neither flake.lock nor mise.lock is written.
 """#
-        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
@@ -6585,7 +6585,7 @@ A locally built app runs under the same restrictions with --sandbox,
 including during offline replay.
 A sandbox error stops the command without retrying it on the host.
 """#
-        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
