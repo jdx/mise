@@ -2316,7 +2316,13 @@ pub fn runs_an_installed_env(tv: &ToolVersion) -> Result<bool> {
         crate::file::dir_subdirs(dir)
     };
     let store = &*crate::dirs::INSTALL_STORE;
-    envs.extend(subdirs(store)?.into_iter().map(|name| store.join(name)));
+    // By default the tools' own directories are in it as well.
+    envs.extend(
+        subdirs(store)?
+            .into_iter()
+            .filter(|name| crate::install_layout::resolver::has_hash_suffix(name))
+            .map(|name| store.join(name)),
+    );
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
     for root in [crate::dirs::INSTALLS.to_path_buf(), system_installs] {
         for tool in subdirs(&root)? {
@@ -2325,7 +2331,8 @@ pub fn runs_an_installed_env(tv: &ToolVersion) -> Result<bool> {
             envs.extend(versions.into_iter().map(|version| tool.join(version)));
         }
     }
-    let runtimes = EnvRuntimes::of(envs.into_iter().filter(|env| *env != own_path))?;
+    // Neither it nor a directory around it is an environment that runs on it.
+    let runtimes = EnvRuntimes::of(envs.into_iter().filter(|env| !own_path.starts_with(env)))?;
     Ok(runtimes.env_running_on(&needed_key(tv), tv).is_some())
 }
 

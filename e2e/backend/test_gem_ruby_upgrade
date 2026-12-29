@@ -162,12 +162,13 @@ ruby = "$1"
 "gem:configured" = { version = "1.0.0", source = "https://token@gems.example.com" }
 "gem:moved" = { version = "1.0.0", source = "https://$3.example.com/" }
 "gem:blank" = { version = "1.0.0", source = " " }
+"gem:public" = { version = "1.0.0"$4 }
 "gem:hooked" = { version = "1.0.0", postinstall = "test ! -e '$HOME/fail-hook'" }
 EOF
 }
-write_options_config 3.3.9 ', source = "https://gems.example.com/"' gems
+write_options_config 3.3.9 ', source = "https://gems.example.com/"' gems ""
 mise install
-write_options_config 3 "" others
+write_options_config 3 "" others ', source = "https://gems.example.com/"'
 touch "$HOME/fail-hook"
 output="$(mise upgrade --prune ruby 2>&1)"
 echo "$output"
@@ -177,6 +178,8 @@ assert_directory_exists "$installs/ruby/3.3.9"
 assert "shebang_of configured" "#!$installs/ruby/3.4/bin/ruby"
 assert_contains_text "$output" "could not reinstall gem:moved@1.0.0 for ruby 3.4.7, so it stays on the ruby"
 assert "shebang_of moved" "#!$installs/ruby/3.3/bin/ruby"
+assert_contains_text "$output" "could not reinstall gem:public@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "shebang_of public" "#!$installs/ruby/3.3/bin/ruby"
 assert "shebang_of blank" "#!$installs/ruby/3.4/bin/ruby"
 assert_contains_text "$output" "could not reinstall gem:hooked@1.0.0 for ruby 3.4.7, and it does not work until it is reinstalled"
 

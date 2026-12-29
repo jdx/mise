@@ -653,7 +653,7 @@ async fn from_unconfigured_source(config: &Arc<Config>, tv: &ToolVersion) -> Res
         return Ok(effective.is_some());
     }
     // The receipt is of this very install. Without one, the manifest names the source the
-    // tool was last installed from, if mise recorded it.
+    // tool was last installed from.
     if let Some(opts) = crate::install_layout::resolver::recorded_options(&tv.install_path()) {
         let recorded = opts.get("source").and_then(|source| registry(source));
         return Ok(recorded != effective);
@@ -661,7 +661,7 @@ async fn from_unconfigured_source(config: &Arc<Config>, tv: &ToolVersion) -> Res
     let recorded = install_state::list_tools()
         .get(&*install_state::state_short(&tv.ba().short))
         .and_then(|tool| registry(tool.opts.get("source")?.as_str()?));
-    Ok(recorded.is_some() && recorded != effective)
+    Ok(recorded != effective)
 }
 
 /// Parse and validate a configured `source`, returning `None` when it carries
