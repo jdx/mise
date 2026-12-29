@@ -122,10 +122,6 @@ pub(super) async fn moved(
         if !project.sources.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let is_for = |change: &PlannedChange, pin: &Pin| {
-            let has = pin.packages.contains(&change.name);
-            has && pin.path == change.path && pin.version == change.to
-        };
         let pins = project.pins.iter();
         let pins = pins.filter(|pin| changes.iter().any(|change| is_for(change, pin)));
         let pins = pins.collect_vec();
@@ -133,19 +129,30 @@ pub(super) async fn moved(
         let sources = Sources::read(root, &project, &tools)?;
         let public = sources.in_use(pins.clone()).await?.packages;
         let mut moved = BTreeSet::new();
-        for (change, pin) in changes.iter().cartesian_product(pins) {
-            if !is_for(change, pin) {
-                continue;
-            }
-            for package in &pin.packages {
-                if public.contains(&(package.clone(), pin.version.clone())) {
-                    moved.insert((package.clone(), change.from.clone()));
+        for change in changes {
+            for package in moved_with(change, &pins) {
+                if public.contains(&(package.clone(), change.to.clone())) {
+                    moved.insert((package, change.from.clone()));
                 }
             }
         }
         Ok(moved)
     };
     mise_util::untrusted_hosts::with_untrusted_url_scope(Box::pin(found)).await
+}
+
+/// Whether `change` can have been the one of `pin`, which has the new version.
+fn is_for(change: &PlannedChange, pin: &Pin) -> bool {
+    let has = pin.packages.contains(&change.name);
+    has && pin.path == change.path && pin.version == change.to
+}
+
+/// The packages that `change` moved. Another place in the file can have had the new
+/// version before, so these are only the ones in every place it can be about.
+fn moved_with(change: &PlannedChange, pins: &[&Pin]) -> BTreeSet<String> {
+    let pins = pins.iter().filter(|pin| is_for(change, pin));
+    let packages = pins.map(|pin| pin.packages.clone());
+    packages.reduce(|a, b| &a & &b).unwrap_or_default()
 }
 
 /// The versions that the project files at `root` have of `names`, each with the
@@ -436,4 +443,39 @@ async fn late(
         }
     }
     Ok(late)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_moves_what_shares_its_version() {
+        let pin = |version: &str, packages: &[&str]| Pin {
+            path: "a.csproj".into(),
+            span: 0..1,
+            version: version.into(),
+            packages: packages.iter().map(|name| name.to_string()).collect(),
+        };
+        let change = PlannedChange {
+            path: "a.csproj".into(),
+            name: "A".into(),
+            from: "0.9.0".into(),
+            to: "1.0.0".into(),
+            shown: None,
+            release: None,
+            planner: Some("nuget"),
+        };
+        let (shared, own, other) = (
+            pin("1.0.0", &["A", "B"]),
+            pin("1.0.0", &["A"]),
+            pin("2.0.0", &["A", "C"]),
+        );
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let found = moved_with(&change, &[&shared, &other]);
+        assert_eq!(found, names(&["A", "B"]));
+        // B can have been at the new version all along.
+        assert_eq!(moved_with(&change, &[&shared, &own]), names(&["A"]));
+        assert_eq!(moved_with(&change, &[&other]), BTreeSet::new());
+    }
 }

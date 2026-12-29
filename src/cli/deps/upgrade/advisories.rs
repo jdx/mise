@@ -28,6 +28,9 @@ pub(super) struct Fixes {
     /// For each package, the releases that fix an advisory for a version the
     /// lockfile holds.
     pub releases: BTreeMap<String, BTreeSet<Release>>,
+    /// The same with the locked version that each release fixes an advisory for,
+    /// which comes first.
+    pub(super) by_version: BTreeMap<String, BTreeSet<(Release, Release)>>,
     /// For npm, the locked versions of packages with an advisory that an older one
     /// cannot be better than, such as a fix that an earlier run took.
     pub(super) kept: BTreeMap<String, BTreeSet<Release>>,
@@ -113,9 +116,12 @@ impl Fixes {
             for (candidate, ids) in checked {
                 let name = candidate.package.name.clone();
                 let fix = candidate.fix.clone();
+                let version = candidate.version.clone();
                 match candidate.check(ids.iter().filter_map(|id| known.get(id))) {
                     Checked::Safe => {
                         debug!("{name} {fix} fixes an advisory for a locked version");
+                        let by_version = fixes.by_version.entry(name.clone()).or_default();
+                        by_version.insert((version, fix.clone()));
                         fixes.releases.entry(name).or_default().insert(fix);
                     }
                     Checked::Later(candidate) => candidates.push(*candidate),

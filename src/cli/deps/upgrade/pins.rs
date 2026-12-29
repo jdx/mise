@@ -452,17 +452,13 @@ mod tests {
     #[tokio::test]
     async fn only_a_fix_need_not_be_old_enough() {
         let registry = Versions(&[("1.0.1", 1), ("1.0.2", 20), ("1.0.3", 21), ("2.0.0", 1)]);
-        let known =
-            |affected: &[(&str, &str)], fixes: &[(&str, &str)]| Known::of("NuGet", affected, fixes);
-        let one = known(&[("A", "1.0.0")], &[("A", "1.0.2")]);
-        let both = known(
-            &[("A", "1.0.0"), ("B", "1.0.0")],
-            &[("A", "1.0.2"), ("B", "1.0.2")],
-        );
-        let far = known(&[("A", "1.0.0")], &[("A", "2.0.0")]);
-        let old = known(&[("A", "1.0.0")], &[("A", "1.0.1")]);
+        let known = |fixed: &[(&str, &str, &str)]| Known::of("NuGet", &[], fixed);
+        let one = known(&[("A", "1.0.0", "1.0.2")]);
+        let both = known(&[("A", "1.0.0", "1.0.2"), ("B", "1.0.0", "1.0.2")]);
+        let far = known(&[("A", "1.0.0", "2.0.0")]);
+        let old = known(&[("A", "1.0.0", "1.0.1")]);
         // The newest one that is old enough has an advisory for B.
-        let companion = known(&[("A", "1.0.0"), ("B", "1.0.1")], &[("A", "1.0.1")]);
+        let companion = Known::of("NuGet", &[("B", "1.0.1")], &[("A", "1.0.0", "1.0.1")]);
         for (packages, known, security, expected) in [
             (&["A"][..], Known::default(), false, "1.0.1"),
             // Not the later 1.0.3, which is as young.

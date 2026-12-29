@@ -101,20 +101,14 @@ impl Known {
     }
 
     /// The releases that fix an advisory for `version` of `name`, the first one
-    /// first. Of the ones that other versions need, only those of its own line, if
-    /// it has any.
+    /// first. One that only fixes another version in use is none of them.
     pub(super) fn fixes_for(&self, name: &str, version: &str) -> Vec<&Release> {
-        let key = (name.to_string(), version.to_string());
         let Some(from) = self.release(version) else {
             return vec![];
         };
-        if !self.fixes.affected.contains(&key) {
-            return vec![];
-        }
-        let fixes = self.fixes.releases.get(name).into_iter().flatten();
-        let later = fixes.filter(|fix| **fix > from);
-        let (own, others): (Vec<_>, Vec<_>) = later.partition(|fix| fix.is_same_line(&from));
-        if own.is_empty() { others } else { own }
+        let fixes = self.fixes.by_version.get(name).into_iter().flatten();
+        let fixes = fixes.filter(|(version, _)| *version == from);
+        fixes.map(|(_, fix)| fix).collect()
     }
 
     /// Whether going from `from` to `to` need not wait for the release age: that
@@ -165,22 +159,27 @@ impl Known {
         Release::parse(self.ecosystem, version)
     }
 
-    /// As if OSV had answered that each of `affected` has an advisory, and that
-    /// `releases` fix them.
+    /// As if OSV had answered that each of `affected` has an advisory without a
+    /// fix, and that each of `fixed` has one that its last version fixes.
     #[cfg(test)]
     pub(super) fn of(
         ecosystem: &'static str,
         affected: &[(&str, &str)],
-        releases: &[(&str, &str)],
+        fixed: &[(&str, &str, &str)],
     ) -> Self {
         let mut fixes = Fixes::default();
-        for (name, version) in affected {
+        let with_fix = fixed.iter().map(|(name, version, _)| (name, version));
+        let without = affected.iter().map(|(name, version)| (name, version));
+        for (name, version) in without.chain(with_fix) {
             let key = (name.to_string(), version.to_string());
             fixes.affected.insert(key);
         }
-        for (name, version) in releases {
+        for (name, version, fix) in fixed {
+            let [version, fix] = [version, fix].map(|v| Release::parse(ecosystem, v).unwrap());
             let known = fixes.releases.entry(name.to_string()).or_default();
-            known.insert(Release::parse(ecosystem, version).unwrap());
+            known.insert(fix.clone());
+            let known = fixes.by_version.entry(name.to_string()).or_default();
+            known.insert((version, fix));
         }
         let names = fixes.affected.iter().map(|(name, _)| name.clone());
         Self {
@@ -199,8 +198,12 @@ mod tests {
     fn only_the_fix_for_the_version_in_use_skips_the_age() {
         let known = Known::of(
             "NuGet",
-            &[("Acme", "1.2.0"), ("Acme", "2.0.0"), ("Old", "1.0.0")],
-            &[("Acme", "1.2.4"), ("Acme", "2.1.0"), ("Old", "3.0.0")],
+            &[("Acme", "1.0.0")],
+            &[
+                ("Acme", "1.2.0", "1.2.4"),
+                ("Acme", "2.0.0", "2.1.0"),
+                ("Old", "1.0.0", "3.0.0"),
+            ],
         );
         for (name, from, to, is_fix, is_fixed) in [
             ("Acme", "1.2.0", "1.2.4", true, true),
@@ -211,7 +214,9 @@ mod tests {
             ("Acme", "1.2.0", "1.2.3", false, false),
             ("Acme", "1.2.0", "2.1.0", false, true),
             ("Acme", "2.0.0", "2.1.0", true, true),
-            // Without a fix in its own line, that of a later one.
+            // Nothing fixes this one, only later versions that are in use too.
+            ("Acme", "1.0.0", "1.2.4", false, false),
+            // A fix in a later line.
             ("Old", "1.0.0", "3.0.0", true, true),
             // One that is used without an advisory.
             ("Acme", "2.0.5", "2.1.0", false, false),

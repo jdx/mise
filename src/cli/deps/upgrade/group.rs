@@ -947,6 +947,10 @@ impl Security {
                 "a breaking update needs `bump = true`, and arbitre needs a tag with the full version and a `uses` on a line of its own",
             ),
         };
+        let affected: BTreeSet<_> = match &self.found {
+            Affected::Planned { known, .. } => known.affected().collect(),
+            _ => BTreeSet::new(),
+        };
         let moves = |pin: &Pin| {
             packages.iter().any(|package| {
                 pin.packages.contains(&package.name)
@@ -956,7 +960,11 @@ impl Security {
         };
         let planned = |name: &String| {
             let mut pins = pins.iter().filter(|pin| pin.packages.contains(name));
-            packages.iter().any(|package| package.name == *name) || pins.any(moves)
+            if pins.clone().next().is_none() {
+                return packages.iter().any(|package| package.name == *name);
+            }
+            // Another place can have a version without an advisory.
+            pins.any(|pin| affected.contains(&(name.clone(), pin.version.clone())) && moves(pin))
         };
         for name in std::mem::take(&mut self.taken) {
             if planned(&name) {
@@ -1489,16 +1497,19 @@ mod tests {
             packages: packages.iter().map(|name| name.to_string()).collect(),
         };
         let mut security = Security {
-            taken: ["A".to_string(), "B".to_string()].into(),
+            taken: ["A", "B", "C"].map(String::from).into(),
             found: Affected::Planned {
                 provider: "nuget",
                 exclude_paths: vec![],
-                known: Default::default(),
-                // Z also has a version of its own, which is the one that moves.
+                known: Known::of("NuGet", &[("A", "1.0"), ("B", "2.0"), ("C", "4.0")], &[]),
+                // Z also has a version of its own, which is the one that moves. So
+                // does C, where it has no advisory.
                 pins: vec![
                     pin("1.0", &["A", "Y"]),
                     pin("2.0", &["B", "Z"]),
                     pin("3.0", &["Z"]),
+                    pin("4.0", &["C"]),
+                    pin("5.0", &["C"]),
                 ],
             },
             ..Default::default()
@@ -1508,10 +1519,10 @@ mod tests {
             from: Some(from.into()),
             ..refreshed("nuget", name)
         };
-        let packages = [moved("Y", "1.0"), moved("Z", "3.0")];
+        let packages = [moved("Y", "1.0"), moved("Z", "3.0"), moved("C", "5.0")];
         security.keep_planned(&packages).unwrap();
         assert_eq!(security.taken, ["A".to_string()].into());
-        assert!(security.limited.contains_key("B"));
+        assert!(security.limited.keys().eq(["B", "C"]));
     }
 
     #[test]
