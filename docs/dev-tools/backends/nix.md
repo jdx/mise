@@ -783,10 +783,11 @@ mise cleans up unused store data automatically in the background:
   - It removes up to 8 old local builds. mise keeps the sources, tools and
     libraries of each local build, often hundreds of megabytes, and every change
     to a project makes another set. A set goes after 7 unused days if you have
-    built the same package or shell from newer sources, or if the project's
-    folder is gone. While the project is there, its last build stays.
+    since used a build of the same package or shell from other sources, or if
+    the project's folder is gone. While the project is there, the build you used
+    last stays, and so does one whose output has a tracked `--out-link`.
 
-If you go back to old sources whose set is gone, mise downloads and builds them
+If you go back to sources whose set is gone, mise downloads and builds them
 again. The same happens after you move or rename a project. If the folder may only be
 missing because its disk isn't connected, mise keeps the build as far as it can tell. Sets that
 mise 2026.12.21 or older made stay until a newer mise uses them again.
@@ -800,10 +801,10 @@ automatic cleanup only removes old build outputs and local builds. Tools install
 unused packages stay on disk.
 
 [`mise nix store gc`](/cli/nix/store/gc.html) runs store cleanup on demand with
-the same 7-day grace period, removing up to 32 objects per store per run.
-`--dry-run` counts reclaimable objects without deleting anything or advancing
-the grace timer. It also removes all old local builds that the automatic cleanup would, and
-lists them. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
+the same 7-day grace period, removing up to 32 objects per store per run. It also removes and
+lists all old local builds that the automatic cleanup would remove over time.
+`--dry-run` only counts the objects and lists the builds, without deleting anything or advancing
+the grace timer. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
 
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
 removed as usual, and a warning names it and says [what to do](#repair). The same happens to
@@ -854,7 +855,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | Variable           | Values / format                         | Effect                                                                                                                                                                                      |
 | ------------------ | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `MISE_NIX_ROOT`    | Absolute directory outside `/nix`       | Moves mise's private Nix store to a shorter path for ELF relocation; disables automatic GC, `mise nix store gc`, and `repair` on it.                                                        |
-| `MISE_NIX_AUTO_GC` | `0` (disable) or `1` / `true`           | Controls automatic cleanup of unreferenced store objects, untracked `mise nix build` outputs and old local builds.                                                                                            |
+| `MISE_NIX_AUTO_GC` | `0` (disable) or `1` / `true`           | Controls automatic cleanup of unreferenced store objects, untracked `mise nix build` outputs and old local builds.                                                                          |
 | `MISE_NIX_INDEX`   | Unset (default), `hosted`, or `nixpkgs` | Unset tries the hosted `nix.jdx.dev` catalog first, then embedded `nixpkgs`. `hosted` uses the catalog, or an entry locked from `nixpkgs`; `nixpkgs` evaluates embedded `nixpkgs` directly. |
 
 ## Troubleshooting {#troubleshooting}

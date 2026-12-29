@@ -44,6 +44,13 @@ cat >flake.nix <<'NIX'
       stdenv = derivation (make "echo > $out" // { name = "mise-e2e-stdenv"; shell = sh; });
       # This shell has no `sleep` and can't count.
       wait = builtins.replaceStrings [ "\n" ] [ "" ] (builtins.readFile ./wait);
+      tar = if system == "aarch64-darwin" then "${inputs.nixpkgs.legacyPackages.${system}.gnutar}/bin/tar" else "${sh} tar";
+      mkdir = if system == "aarch64-darwin" then "${inputs.nixpkgs.legacyPackages.${system}.coreutils}/bin/mkdir" else "${sh} mkdir";
+      # Nothing else here can make a file executable.
+      app = derivation (make "${mkdir} $out; cd $out; ${tar} -xf ${./app.tar}; echo '#!${sh} ${toString applet}' > bin/app; echo 'echo app ${builtins.readFile ./source}' >> bin/app" // {
+        name = "mise-e2e-app";
+        inherit stdenv;
+      });
       many = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20";
       loop = "for a in ${many}; do for b in ${many}; do for c in ${many}; do for d in ${many}; do :; done; done; done; done";
     in {
@@ -52,6 +59,7 @@ cat >flake.nix <<'NIX'
           name = "mise-e2e-cleanup";
           inherit stdenv;
         });
+      apps.${system}.default = { type = "app"; program = "${app}/bin/app"; };
     };
 }
 NIX
@@ -62,6 +70,11 @@ if [[ $MISE_PLATFORM_OS == macos ]]; then
   assert_succeed "mise nix lock"
 fi
 echo >wait
+mkdir bin
+touch bin/app
+chmod 755 bin/app
+tar -cf app.tar bin
+rm -r bin
 
 build() {
   printf '%s' "$1" >source
@@ -121,6 +134,16 @@ printf one >source
 assert_fail "MISE_OFFLINE=1 mise nix build"
 build one
 assert "builds" "one three"
+
+# A command first removes old builds, but not the one of the sources it is for.
+for source in one two; do
+  printf '%s' "$source" >source
+  assert "mise nix run" "app $source"
+  sleep 1
+done
+days_later 8
+printf one >source
+assert "MISE_OFFLINE=1 mise nix run" "app one"
 
 # A cleanup that was interrupted while it deleted is finished.
 mkdir "$HOME/.mpkg/runtime/builds/.removing-local-1-1"

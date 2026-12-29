@@ -114,7 +114,35 @@ impl Fixture {
     }
 
     fn collect(&self) -> Result<usize> {
-        collect(&self.root, &self.data, self.now, Pass::Automatic)
+        self.collect_using(None)
+    }
+
+    fn collect_using(&self, source: Option<&str>) -> Result<usize> {
+        let place = (&*self.root, &*self.data);
+        collect(place, self.now, source, Pass::Automatic)
+    }
+
+    /// Another copy of the output that `build` made, with an `--out-link`.
+    fn output(&self, build: &Path, link: &Path) -> Result<PathBuf> {
+        const LOGICAL: &str = "/nix/store/11111111111111111111111111111111-pkg";
+        let time = build.join(".origin.json").metadata()?.modified()?;
+        let (origin, _) = Origin::read(build).unwrap();
+        origin.with_output(LOGICAL.into()).write(build)?;
+        let file = fs::File::options()
+            .write(true)
+            .open(build.join(".origin.json"))?;
+        file.set_modified(time)?;
+        let cache = Runtime::open(&self.root, "output:test")?;
+        let mut prefix = super::super::super::Prefix::new(&self.root, &cache.lease)?;
+        prefix.retain(LOGICAL)?;
+        let output = prefix.path.clone();
+        keep(&output, Some(link))?;
+        let _ = fs::remove_file(link);
+        symlink(output.join("r/pkg"), link)?;
+        let mut pin = prefix_id(&output).unwrap().as_bytes().to_vec();
+        pin.extend([0; 32]);
+        write_private(&self.pin(build).with_extension("build"), &pin)?;
+        Ok(output)
     }
 
     fn removing(&self) -> Result<usize> {
@@ -257,7 +285,7 @@ fn finishes_an_interrupted_cleanup() -> Result<()> {
     assert!(unpinned.join("a".repeat(16)).exists());
     let later = fixture.now + DAY * 8;
     assert_eq!(
-        collect(&fixture.root, &fixture.data, later, Pass::Automatic)?,
+        collect((&fixture.root, &fixture.data), later, None, Pass::Automatic)?,
         1
     );
     assert!(!unpinned.join("a".repeat(16)).exists());
@@ -270,22 +298,76 @@ fn an_out_link_keeps_the_build_too() -> Result<()> {
     let fixture = Fixture::new()?;
     let old = fixture.build(1, "default", "one", 90)?;
     fixture.build(2, "default", "two", 0)?;
-    let cache = Runtime::open(&fixture.root, "output:test")?;
-    let mut prefix = super::super::super::Prefix::new(&fixture.root, &cache.lease)?;
-    prefix.retain("/nix/store/11111111111111111111111111111111-pkg")?;
-    let output = prefix.path.clone();
-    drop((prefix, cache));
     let link = fixture.data.join("result");
-    keep(&output, Some(&link))?;
-    symlink(output.join("r/pkg"), &link)?;
-    let mut pin = prefix_id(&output).unwrap().as_bytes().to_vec();
-    pin.extend([0; 32]);
-    write_private(&fixture.pin(&old).with_extension("build"), &pin)?;
+    let output = fixture.output(&old, &link)?;
+    assert_eq!(fixture.collect()?, 0);
+    // Another version of mise relocated the output again, and the link stayed.
+    let newer = fixture.output(&old, &fixture.data.join("other"))?;
+    fs::remove_file(fixture.data.join("other"))?;
+    assert_eq!(fixture.collect()?, 0);
+    // Also once that copy and what names it are gone.
+    fs::remove_dir_all(&newer)?;
+    fs::remove_file(fixture.pin(&old).with_extension("build"))?;
     assert_eq!(fixture.collect()?, 0);
     fs::remove_file(&link)?;
     assert_eq!(fixture.collect()?, 1);
     // The output is a copy with a cleanup of its own.
     assert!(!old.exists() && output.exists());
+    Ok(())
+}
+
+#[test]
+fn an_out_link_keeps_one_of_several_builds_with_the_same_output() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let link = fixture.data.join("result");
+    let mut builds = Vec::new();
+    // Edits of a file that the package doesn't use.
+    for (key, days_ago) in [(1, 90), (2, 60), (3, 30)] {
+        let build = fixture.build(key, "default", &key.to_string(), days_ago)?;
+        fixture.output(&build, &link)?;
+        builds.push(build);
+    }
+    fixture.build(4, "default", "last", 0)?;
+    assert_eq!(fixture.collect()?, 2);
+    assert!(builds[2].exists());
+    fs::remove_file(&link)?;
+    assert_eq!(fixture.collect()?, 1);
+    Ok(())
+}
+
+#[test]
+fn keeps_the_builds_that_the_command_is_about_to_use() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let old = fixture.build(1, "default", "one", 90)?;
+    let other = fixture.build(2, "default", "two", 60)?;
+    fixture.build(3, "default", "three", 30)?;
+    assert_eq!(fixture.collect_using(Some("one"))?, 1);
+    assert!(old.exists() && !other.exists());
+    assert_eq!(fixture.collect()?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_dry_run_changes_nothing() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let old = fixture.build(1, "default", "one", 90)?;
+    fixture.build(2, "default", "two", 0)?;
+    let runtime = fixture.root.join("runtime");
+    let list = || {
+        let mut names: Vec<_> = walkdir::WalkDir::new(&fixture.root)
+            .into_iter()
+            .map(|entry| entry.unwrap().into_path())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = list();
+    assert!(!runtime.join("builds").exists());
+    let place = (&*fixture.root, &*fixture.data);
+    let pass = Pass::OnDemand { dry_run: true };
+    assert_eq!(collect(place, fixture.now, None, pass)?, 1);
+    assert_eq!(list(), before);
+    assert!(old.exists());
     Ok(())
 }
 
@@ -310,6 +392,26 @@ fn removes_a_batch_at_a_time() -> Result<()> {
     assert_eq!(fixture.collect()?, BATCH);
     assert_eq!(fixture.collect()?, 1);
     assert_eq!(fixture.collect()?, 0);
+    // Also of several unfinished ones of the same sources.
+    let dir = fixture.finished(101)?;
+    let unfinished = || -> Result<usize> { Ok(fs::read_dir(&dir)?.count() - 1) };
+    let abandon = || -> Result<()> {
+        for n in 0..BATCH + 2 {
+            let build = dir.join(format!("{n:0>16}"));
+            private_dir(&build)?;
+            fs::File::open(build)?.set_modified(fixture.now - DAY * 8)?;
+        }
+        Ok(())
+    };
+    abandon()?;
+    fixture.collect()?;
+    assert_eq!(unfinished()?, 2);
+    fixture.collect()?;
+    assert_eq!(unfinished()?, 0);
+    abandon()?;
+    let place = (&*fixture.root, &*fixture.data);
+    collect(place, fixture.now, None, Pass::OnDemand { dry_run: false })?;
+    assert_eq!(unfinished()?, 0);
     Ok(())
 }
 
@@ -322,7 +424,7 @@ fn on_demand_removes_everything_and_a_dry_run_nothing() -> Result<()> {
     fixture.build(100, "default", "last", 0)?;
     let run = |dry_run| {
         let pass = Pass::OnDemand { dry_run };
-        collect(&fixture.root, &fixture.data, fixture.now, pass)
+        collect((&fixture.root, &fixture.data), fixture.now, None, pass)
     };
     let kept = || {
         fs::read_dir(fixture.root.join("runtime/local"))

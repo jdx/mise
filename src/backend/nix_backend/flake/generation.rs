@@ -283,6 +283,8 @@ pub(super) struct Origin {
     flake: OsString,
     /// What people call this package or shell.
     name: String,
+    /// The store path that a package builds, of which its outputs are copies.
+    pub(super) output: Option<String>,
 }
 
 impl Origin {
@@ -306,7 +308,13 @@ impl Origin {
             device: project.metadata().ok().map(|meta| meta.dev()),
             flake: OsStr::from_bytes(flake_dir).to_owned(),
             name: name.to_owned(),
+            output: None,
         })
+    }
+
+    pub(super) fn with_output(mut self, output: String) -> Self {
+        self.output = Some(output);
+        self
     }
 
     /// Whether the project's folder was deleted, moved or renamed. If its disk may only be

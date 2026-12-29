@@ -132,9 +132,9 @@ impl Store {
 /// objects before grace and batch limits, without advancing the timer.
 ///
 /// Also removes and lists the sources and tools that mise kept of old local
-/// flake builds. They are old if nothing used them for seven days, and the
-/// same package or shell was built from newer sources or the project's folder
-/// is gone.
+/// flake builds. They are old if nothing used them for seven days, and a build
+/// of the same package or shell from other sources was used later or the
+/// project's folder is gone. An --out-link to the output keeps them.
 ///
 /// After Nix installs and tool removals, mise also checks eligible stores
 /// it created, removing up to eight objects per store per day. Then, and
