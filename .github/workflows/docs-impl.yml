@@ -22,6 +22,8 @@ on:
         required: false
       MISE_GH_TOKEN:
         required: false
+      MISE_VERSIONS_API_SECRET:
+        required: false
 
 permissions:
   contents: read
@@ -288,13 +290,20 @@ jobs:
         with:
           fetch-depth: 0 # for lastUpdated
           persist-credentials: false
+      - name: Use a token from the pool
+        id: pool
+        uses: $/.github/actions/fetch-token
+        with:
+          api-secret: ${{ secrets.MISE_VERSIONS_API_SECRET }}
+          github-token: ${{ secrets.MISE_GH_TOKEN }}
+          export: "true"
       # mise-action exports its github_token as MISE_GITHUB_TOKEN, which takes
       # precedence over the GITHUB_TOKEN set above. Left at its default that is
       # the ephemeral installation token, whose budget is shared by every
       # workflow in the repository — so a release, which starts eight workflows
       # at once, can finish off what the hour's other CI already spent before
-      # this job installs its tools. Pass the PAT through so mise draws on its
-      # own budget instead.
+      # this job installs its tools. Pass the PAT, or a pool token on pull
+      # requests, so mise draws on its own budget instead.
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           # 2026.12.0 retries GitHub's status 618 download responses (#16283).
@@ -304,7 +313,7 @@ jobs:
           # tables need 2026.12.11 or later.
           version: 2026.12.20
           install_args: aube node
-          github_token: ${{ secrets.MISE_GH_TOKEN || github.token }}
+          github_token: ${{ secrets.MISE_GH_TOKEN || steps.pool.outputs.token || github.token }}
       # Check the API directly instead of bootstrapping the rate-limit helper,
       # since installing the helper itself requires GitHub API access.
       - name: Wait for GitHub rate limit

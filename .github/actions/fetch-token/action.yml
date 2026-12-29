@@ -8,6 +8,14 @@ inputs:
     description: "Number of tokens to fetch sequentially so the pool can rotate"
     required: false
     default: "1"
+  export:
+    description: "Set GITHUB_TOKEN and MISE_GITHUB_TOKEN to the first fetched token for the job's later steps"
+    required: false
+    default: "false"
+  github-token:
+    description: "Token the job already uses. When it is set, nothing is fetched"
+    required: false
+    default: ""
 outputs:
   token:
     description: "The GitHub token (first fetched token)"
@@ -47,7 +55,13 @@ runs:
       env:
         API_SECRET: ${{ inputs.api-secret }}
         TOKEN_COUNT: ${{ inputs.count }}
+        EXPORT: ${{ inputs.export }}
+        HAS_TOKEN: ${{ inputs.github-token != '' }}
       run: |
+        if [ "$HAS_TOKEN" = true ]; then
+          echo "The job has its own token, skipping token fetch"
+          exit 0
+        fi
         if [ -z "$API_SECRET" ]; then
           echo "No API secret provided, skipping token fetch"
           exit 0
@@ -90,6 +104,11 @@ runs:
           if [ "$i" -eq 0 ]; then
             echo "token=$token" >> "$GITHUB_OUTPUT"
             echo "token_id=$token_id" >> "$GITHUB_OUTPUT"
+            if [ "$EXPORT" = true ]; then
+              echo "GITHUB_TOKEN=$token" >> "$GITHUB_ENV"
+              echo "MISE_GITHUB_TOKEN=$token" >> "$GITHUB_ENV"
+              echo "Later steps use a token from the pool"
+            fi
           fi
         }
 

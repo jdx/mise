@@ -9,6 +9,8 @@ on:
     secrets:
       MISE_GH_TOKEN:
         required: false
+      MISE_VERSIONS_API_SECRET:
+        required: false
 
 permissions:
   contents: read
@@ -30,6 +32,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Use a token from the pool
+        uses: $/.github/actions/fetch-token
+        with:
+          api-secret: ${{ secrets.MISE_VERSIONS_API_SECRET }}
+          github-token: ${{ secrets.MISE_GH_TOKEN }}
+          export: "true"
       - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         if: inputs.trusted
         with:

@@ -62,12 +62,14 @@ jobs:
       trusted: true
       rerender-showreel: ${{ inputs.rerender-showreel || false }}
       deploy: ${{ (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main') }}
-    # Pull requests run their own scripts, so they get no stored secret. The storage
-    # keys go only to a run that deploys (the same condition as `deploy` above).
+    # Pull requests run their own scripts, so they use the token pool, not the GitHub
+    # token. The storage keys go only to a run that deploys (the same condition as
+    # `deploy` above).
     secrets:
       CLOUDFLARE_ACCESS_KEY_ID: ${{ ((github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main')) && secrets.CLOUDFLARE_ACCESS_KEY_ID || '' }}
       CLOUDFLARE_SECRET_ACCESS_KEY: ${{ ((github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main')) && secrets.CLOUDFLARE_SECRET_ACCESS_KEY || '' }}
       MISE_GH_TOKEN: ${{ (github.event_name == 'release' || github.ref == 'refs/heads/main') && secrets.MISE_GH_TOKEN || '' }}
+      MISE_VERSIONS_API_SECRET: ${{ secrets.MISE_VERSIONS_API_SECRET }}
 
   untrusted:
     if: ${{ github.event_name != 'release' && ((github.actor != 'jdx' && github.actor != 'mise-en-dev') || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')))) }}
