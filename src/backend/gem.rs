@@ -3,7 +3,6 @@ use crate::backend::Backend;
 use crate::backend::VersionInfo;
 use crate::backend::backend_type::BackendType;
 use crate::cmd::CmdLineRunner;
-#[cfg(unix)]
 use crate::env;
 use crate::file;
 use crate::hash;
