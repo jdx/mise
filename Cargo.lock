@@ -7750,6 +7750,7 @@ dependencies = [
  "notify",
  "notify-debouncer-full",
  "once_cell",
+ "p256",
  "path-absolutize",
  "pathdiff",
  "plist",

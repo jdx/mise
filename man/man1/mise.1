@@ -413,6 +413,9 @@ Show each setting in `[bootstrap.settings]` and its current value
 \fBbootstrap ssh\fR
 Manage SSH trust from `[bootstrap.ssh]`
 .TP
+\fBbootstrap ssh agent\fR
+Serve this machine's TPM keys to ssh
+.TP
 \fBbootstrap ssh apply\fR
 Write the configured authorized keys and ~/.ssh/config Host entries, and create missing hardware keys
 .TP
@@ -4658,6 +4661,36 @@ Apply without a prompt
 .PP
 .RS 4
 mise bootstrap ssh apply \-\-yes
+.RE
+.SH "MISE BOOTSTRAP SSH AGENT"
+Serve this machine's TPM keys to ssh
+
+ssh can only use a key that a TPM holds through an agent. This one serves
+every key in your `~/.ssh` that `[bootstrap.ssh.hardware_keys]` created on
+Linux, until you stop it. Point ssh at its socket with
+`identity_agent = "~/.ssh/tpm\-agent.sock"` in `[bootstrap.ssh.config]`.
+
+It reads the keys anew for each request, so a key that is added later needs
+no restart. It holds no secrets and refuses to add or remove keys.
+
+On macOS ssh reaches the Secure Enclave without an agent.
+.PP
+\fBUsage:\fR mise bootstrap ssh agent [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-socket\fR \fI<PATH>\fR
+The socket to listen on, ~/.ssh/tpm\-agent.sock by default
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+Listen on ~/.ssh/tpm\-agent.sock until stopped
+.PP
+.RS 4
+mise bootstrap ssh agent
 .RE
 .SH "MISE BOOTSTRAP SSH APPLY"
 Write the configured authorized keys and ~/.ssh/config Host entries, and create missing hardware keys

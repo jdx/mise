@@ -51,6 +51,7 @@ mise bootstrap ssh apply --yes
 
 ## Subcommands
 
+- [`mise bootstrap ssh agent [--socket <PATH>]`](/cli/bootstrap/ssh/agent.html)
 - [`mise bootstrap ssh apply [FLAGS]`](/cli/bootstrap/ssh/apply.html)
 - [`mise bootstrap ssh status [-J --json] [--missing]`](/cli/bootstrap/ssh/status.html)
 

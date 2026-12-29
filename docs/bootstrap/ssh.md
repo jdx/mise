@@ -17,9 +17,8 @@ over SSH:
   marked region of your `~/.ssh/config`, such as the agent socket that holds
   your keys.
 
-mise is not a key agent, and it never creates or copies a private key that
-could leave the machine. Keep private keys in hardware: in a key that mise
-creates there, in an app such as
+mise never creates or copies a private key that could leave the machine. Keep
+private keys in hardware: in a key that mise creates there, in an app such as
 [Secretive](https://github.com/maxgoedjen/secretive), or in a security key.
 Other machines only need its `.pub` line.
 
@@ -82,7 +81,7 @@ identities_only = true
 
 `IdentityFile` names the `.pub` file, which tells ssh which of the agent's keys
 to offer; the private half never leaves the TPM. See
-[Run ssh-tpm-agent](#run-ssh-tpm-agent) for the agent itself.
+[Run the TPM agent](#tpm-agent) for the agent itself.
 
 ## Authorized keys {#authorized-keys}
 
@@ -216,11 +215,11 @@ fingerprint that `mise bootstrap ssh status` shows.
 |                     | macOS                                              | Linux                                                                 |
 | ------------------- | -------------------------------------------------- | --------------------------------------------------------------------- |
 | Held by             | the Secure Enclave                                 | the TPM 2.0                                                           |
-| Created with        | `sc_auth`, part of macOS                           | `ssh-tpm-keygen`, from [ssh-tpm-agent](#run-ssh-tpm-agent)            |
+| Created with        | `sc_auth`, part of macOS                           | mise                                                                  |
 | Key type            | `sk-ecdsa-sha2-nistp256@openssh.com`               | `ecdsa-sha2-nistp256`                                                 |
 | `~/.ssh/<name>`     | a reference to the key, useless on another machine | does not exist                                                        |
 | `~/.ssh/<name>.tpm` | does not exist                                     | the private key, encrypted so that only this machine's TPM can use it |
-| Used by ssh         | directly, through `security_key_provider`          | through the agent, with `identity_agent`                              |
+| Used by ssh         | directly, through `security_key_provider`          | through [mise's agent](#tpm-agent), with `identity_agent`             |
 
 The key has no passphrase and asks for no touch, so that scripts and services
 can use it. Anyone who can run commands as the user can log in with it while
@@ -287,11 +286,18 @@ macOS 15 and 27.
 
 ### On Linux {#tpm}
 
-The user needs `ssh-tpm-keygen` and access to `/dev/tpmrm0`, which most
-distributions give to the group `tss`. See [Run ssh-tpm-agent](#run-ssh-tpm-agent)
-for a complete example. mise runs `ssh-tpm-keygen` with the groups the account
-database lists, so a membership that the same run has just added counts, even
-though it does not reach sessions that are already open.
+The user needs access to `/dev/tpmrm0`, which most distributions give to the
+group `tss`, and nothing else: mise talks to the TPM itself. It creates the key
+with the groups the account database lists, so a membership that the same run
+has just added counts, even though it does not reach sessions that are already
+open.
+
+ssh reaches the key through [mise's agent](#tpm-agent), which has to be running.
+
+The `.tpm` file is in the TPM 2.0 key file format, which
+[ssh-tpm-agent](https://github.com/Foxboron/ssh-tpm-agent) uses too. Its
+P-256 keys without a PIN work here, and mise's keys work there. Clearing the
+TPM, in the firmware settings for example, makes every such key useless.
 
 To remove a key, delete its two files.
 
@@ -384,15 +390,25 @@ Secretive is a GUI app; to install it with mise, add its cask to
 "brew-cask:secretive" = "latest"
 ```
 
-### Run ssh-tpm-agent {#run-ssh-tpm-agent}
+### Run the TPM agent {#tpm-agent}
 
-ssh reaches a key in the TPM through
-[ssh-tpm-agent](https://github.com/Foxboron/ssh-tpm-agent). This creates the
-key for the user `deploy` on Debian or Ubuntu, and runs the agent as a system
-unit, so that it is there without a login:
+<a id="run-ssh-tpm-agent"></a>
+
+On Linux, ssh reaches a key in the TPM through an agent, and mise has one:
+
+```sh
+mise bootstrap ssh agent
+```
+
+It listens on `~/.ssh/tpm-agent.sock` until you stop it, and serves every `.tpm`
+key in `~/.ssh`. Keys added later need no restart. Only the user who started it
+can connect, and it refuses to add, remove or lock keys.
+
+This creates the key for the user `deploy` on Debian or Ubuntu, and runs the
+agent as a system unit, so that it is there without a login:
 
 ```toml
-# may open the TPM; declared here because the packages that create it come later
+# may open the TPM; declared here because the package that creates it comes later
 [bootstrap.groups.tss]
 system = true
 
@@ -403,41 +419,37 @@ group = "deploy"
 groups = ["tss"]
 
 [bootstrap.packages]
-"apt:ssh-tpm-agent" = "latest"
 "apt:tpm-udev" = "latest" # gives /dev/tpmrm0 to the group tss
 
-[bootstrap.files."/etc/systemd/system/ssh-tpm-agent-deploy.service"]
+[bootstrap.files."/etc/systemd/system/mise-ssh-agent-deploy.service"]
 content = """
 [Unit]
-Description=ssh-tpm-agent for deploy
+Description=SSH agent for the TPM keys of deploy
 
 [Service]
 User=deploy
-ExecStart=/usr/bin/ssh-tpm-agent -l /home/deploy/.ssh/tpm-agent.sock
+ExecStart=/usr/local/bin/mise bootstrap ssh agent
 Restart=on-failure
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 """
-notify = ["ssh-tpm-agent-deploy"]
+notify = ["mise-ssh-agent-deploy"]
 
 [bootstrap.ssh.hardware_keys.deploy]
 
-[bootstrap.services.ssh-tpm-agent-deploy]
+[bootstrap.services.mise-ssh-agent-deploy]
 state = "running"
 ```
 
-Bootstrap applies these [in the order shown](/bootstrap.html#how-it-runs), so
-the key exists before the agent starts. The agent loads the keys in `~/.ssh`
-only when it starts: when you add a key later, restart it with
-`systemctl restart ssh-tpm-agent-deploy`.
+Put the path of your mise in `ExecStart`. The user must be able to run it, so a
+mise in another user's home does not work. Bootstrap applies these
+[in the order shown](/bootstrap.html#how-it-runs).
 
-Arch Linux, Debian 14, Ubuntu 26.04, and later releases package ssh-tpm-agent.
-Elsewhere, leave `apt:ssh-tpm-agent` out of the example, put the programs from
-its [releases](https://github.com/Foxboron/ssh-tpm-agent/releases) in
-`/usr/local/bin`, and use that path in `ExecStart`. A `pre-packages`
-[hook](/bootstrap.html#hooks) can do that: it always runs before the `ssh`
-step, which `post-packages` does not.
+For keys with a PIN or RSA keys, which mise's agent does not serve, run
+`ssh-tpm-agent -l ~/.ssh/tpm-agent.sock` instead. It loads keys only when it
+starts, so restart it after adding one.
 
 ## Preview and apply
 

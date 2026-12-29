@@ -455,6 +455,9 @@ export const commands: { [key: string]: Command } = {
       ssh: {
         hide: false,
         subcommands: {
+          agent: {
+            hide: false,
+          },
           apply: {
             hide: false,
           },
