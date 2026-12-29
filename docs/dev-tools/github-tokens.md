@@ -92,7 +92,7 @@ token = "ghp_yyyyyyyyyyyy"
 ```
 
 The GitLab and Forgejo files use the same layout, keyed by hosts such as
-`gitlab.com` and `codeberg.org`. For GitLab, an entry can
+`gitlab.com` and `codeberg.org`. An entry in them can
 name a port, such as `"gitlab.example.com:8443"`, and mise prefers it to the one
 for the host. [Update pull requests](/dev-tools/upgrade-prs.html#gitlab-hosts) use
 only that one for a server on a port of its own. Use a token file when you do not use the

@@ -22,7 +22,7 @@ use crate::toolset::{
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::{cli::args::ToolArg, config::Settings};
 use console::style;
-use eyre::{Result, WrapErr, bail};
+use eyre::{Result, WrapErr, bail, eyre};
 use jiff::Timestamp;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -1067,12 +1067,37 @@ struct ResolvedTarget<'a> {
     update: Option<lockfile::write::LockfileUpdate<'static>>,
 }
 
+/// A locked platform that the version a tool moves to has no build for.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, thiserror::Error)]
+#[error(
+    "failed to resolve {short}@{version} for {platform}; refusing to replace locked version(s) {} that support this platform",
+    .locked.join(", ")
+)]
+pub(super) struct LostPlatform {
+    /// The tool, by its name in the lockfile.
+    pub short: String,
+    pub version: String,
+    pub platform: String,
+    /// The locked versions that have the platform.
+    pub locked: Vec<String>,
+    /// The release is known to have no build for the platform, as opposed to a
+    /// lookup that found none, which can hide another error.
+    pub no_build: bool,
+}
+
+/// Why a lockfile was left as it was, when releases without a build for a locked
+/// platform are the only reason: without the updates of these tools, the others can
+/// be locked.
+#[derive(Debug, thiserror::Error)]
+#[error("{}", .0.iter().join("\n"))]
+pub(super) struct LostPlatforms(pub Vec<LostPlatform>);
+
 /// What the per-target phases accumulate for the final phases.
 #[derive(Default)]
 struct LockOutcome {
     has_lock_targets: bool,
     resolution_errors: Vec<String>,
-    platform_regressions: Vec<String>,
+    platform_regressions: Vec<LostPlatform>,
     changes: Vec<LockChange>,
     staged_writes: Vec<StagedUpgradeWrite>,
 }
@@ -1081,6 +1106,8 @@ struct LockOutcome {
 enum LockTaskStatus {
     Updated,
     Unresolved,
+    /// The backend found that the version has no build for the platform.
+    NoBuild,
     Failed,
     ProvenanceFailed,
 }
@@ -1591,14 +1618,19 @@ impl Lock {
 
         let LockOutcome {
             resolution_errors,
-            mut platform_regressions,
+            platform_regressions,
             changes,
             mut staged_writes,
             ..
         } = outcome;
-        platform_regressions.extend(resolution_errors);
+        if !resolution_errors.is_empty() {
+            let regressions = platform_regressions.iter().map(ToString::to_string);
+            bail!("{}", regressions.chain(resolution_errors).join("\n"));
+        }
         if !platform_regressions.is_empty() {
-            return Err(eyre::eyre!(platform_regressions.join("\n")));
+            let known = platform_regressions.iter().all(|lost| lost.no_build);
+            let lost = LostPlatforms(platform_regressions);
+            return Err(if known { lost.into() } else { eyre!("{lost}") });
         }
 
         // Format upgrades are committed as a batch only after every target has
@@ -3460,7 +3492,7 @@ impl Lock {
         lockfile: &Lockfile,
         stale_versions: &ReplacedVersions,
         results: &[LockTaskResult],
-    ) -> Vec<String> {
+    ) -> Vec<LostPlatform> {
         // Cross-platform locking is best-effort because many tools intentionally
         // support only a subset of the targeted platforms. A skipped platform is
         // only fatal when pruning the stale version would remove an entry that was
@@ -3503,18 +3535,19 @@ impl Lock {
                                     && self.may_leave_out_nix(tool, new, &result.platform)
                             })
                     })
-                    .map(|tool| tool.version.as_str())
+                    .map(|tool| tool.version.clone())
                     .collect::<Vec<_>>();
                 if lost_versions.is_empty() {
                     return None;
                 }
-                Some(format!(
-                    "failed to resolve {}@{} for {}; refusing to replace locked version(s) {} that support this platform",
-                    result.short,
-                    result.version,
-                    result.platform,
-                    lost_versions.join(", ")
-                ))
+                Some(LostPlatform {
+                    short: result.short.clone(),
+                    version: result.version.clone(),
+                    platform: result.platform.clone(),
+                    locked: lost_versions,
+                    // Not from the entry, which can have it from an earlier run.
+                    no_build: matches!(result.status, LockTaskStatus::NoBuild),
+                })
             })
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -3534,7 +3567,7 @@ impl Lock {
         tools: &[LockTool],
         platforms: &[Platform],
         stale_versions: &ReplacedVersions,
-    ) -> Vec<String> {
+    ) -> Vec<LostPlatform> {
         let current_versions = self.current_tool_versions(tools);
         let mut errors = Vec::new();
         for (short, stale) in stale_versions {
@@ -3618,15 +3651,27 @@ impl Lock {
                                 })
                             })
                     })
-                    .map(|tool| tool.version.as_str())
+                    .map(|tool| tool.version.clone())
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect::<Vec<_>>();
                 if !lost_versions.is_empty() {
-                    errors.push(format!(
-                        "failed to resolve {short}@{version} for {key}; refusing to replace locked version(s) {} that support this platform",
-                        lost_versions.join(", ")
-                    ));
+                    let no_build = lacking.iter().all(|variant| {
+                        generated.tools_for(short).is_some_and(|entries| {
+                            entries.iter().any(|new| {
+                                new.version == *version
+                                    && is_variant(new, variant)
+                                    && new.unsupported_platforms.contains(&key)
+                            })
+                        })
+                    });
+                    errors.push(LostPlatform {
+                        short: short.clone(),
+                        version: version.clone(),
+                        platform: key,
+                        locked: lost_versions,
+                        no_build,
+                    });
                 }
             }
         }
@@ -4779,6 +4824,8 @@ impl Lock {
                     let resolution_error = resolution.4.as_ref().err().cloned();
                     let error_is_fatal =
                         resolution.7 == crate::lockfile::LockResolutionStatus::Required;
+                    let no_build =
+                        resolution.7 == crate::lockfile::LockResolutionStatus::Unsupported;
                     if let Some(msg) = &resolution_error {
                         skip_warnings.record(&short, &version, &platform_key, msg, resolution.7);
                     }
@@ -4821,6 +4868,10 @@ impl Lock {
                             if let Some(error) = resolution_error {
                                 resolution_errors.push(error);
                             }
+                            let status = match status {
+                                LockTaskStatus::Unresolved if no_build => LockTaskStatus::NoBuild,
+                                status => status,
+                            };
                             results.push(LockTaskResult {
                                 short,
                                 version,
@@ -4938,9 +4989,9 @@ mod tests {
     }
 
     use super::{
-        Lock, LockTaskResult, LockTaskStatus, LockfileSnapshot, SkipWarnings, classify_lock_result,
-        distinct_lockfile_targets, prepare_lockfile_rollback, push_unique_lock_tool,
-        restore_lockfile_snapshots, with_platform,
+        Lock, LockTaskResult, LockTaskStatus, LockfileSnapshot, LostPlatform, SkipWarnings,
+        classify_lock_result, distinct_lockfile_targets, prepare_lockfile_rollback,
+        push_unique_lock_tool, restore_lockfile_snapshots, with_platform,
     };
     use crate::args::{BackendArg, ToolArg};
     use crate::lockfile::{Lockfile, PlatformInfo, apply_lock_result};
@@ -5608,8 +5659,12 @@ mod tests {
         let errors = cmd.platform_regression_errors(&lockfile, &stale_versions, &results);
 
         assert_eq!(errors.len(), 1);
-        assert!(errors[0].contains("failed to resolve dummy@2.0.0 for linux-x64"));
-        assert!(errors[0].contains("locked version(s) 1.0.0"));
+        assert!(
+            errors[0]
+                .to_string()
+                .contains("failed to resolve dummy@2.0.0 for linux-x64")
+        );
+        assert!(errors[0].to_string().contains("locked version(s) 1.0.0"));
     }
 
     fn replaced_versions_of<'a>(replaced: &'a ReplacedVersions, short: &str) -> Vec<&'a str> {
@@ -5647,7 +5702,7 @@ mod tests {
         backends: [&str; 2],
         platform: &str,
         unsupported: bool,
-    ) -> [Vec<String>; 2] {
+    ) -> [Vec<LostPlatform>; 2] {
         let [old, new] = backends;
         let none = BTreeMap::new();
         let mut previous = Lockfile::default();
@@ -5688,10 +5743,41 @@ mod tests {
             platform: platform.to_string(),
             backend: Some(new.to_string()),
             options: Some(none),
-            status: LockTaskStatus::Unresolved,
+            status: if unsupported {
+                LockTaskStatus::NoBuild
+            } else {
+                LockTaskStatus::Unresolved
+            },
         }];
         let merge = cmd.platform_regression_errors(&merged, &stale, &results);
         [generate, merge]
+    }
+
+    #[test]
+    fn test_platform_regression_does_not_trust_an_earlier_runs_no_build_marker() {
+        let none = BTreeMap::new();
+        let mut lockfile = lockfile_with_dummy_version("1.0.0", &["linux-x64"]);
+        lockfile.set_unsupported_platform("dummy", "2.0.0", Some("dummy"), &none, "linux-x64");
+        let stale = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
+        for (status, no_build) in [
+            (LockTaskStatus::Unresolved, false),
+            (LockTaskStatus::NoBuild, true),
+        ] {
+            let results = [LockTaskResult {
+                short: "dummy".to_string(),
+                version: "2.0.0".to_string(),
+                platform: "linux-x64".to_string(),
+                backend: Some("dummy".to_string()),
+                options: Some(none.clone()),
+                status,
+            }];
+            let errors = lock_cmd(&[]).platform_regression_errors(&lockfile, &stale, &results);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].no_build, no_build);
+        }
     }
 
     #[test]
@@ -5721,9 +5807,14 @@ mod tests {
         ] {
             for errors in left_out_errors(cmd, backends, platform, unsupported) {
                 assert!(
-                    errors
-                        .iter()
-                        .any(|error| error.contains("refusing to replace locked version(s) 1.0.0")),
+                    errors.iter().any(|error| error
+                        .to_string()
+                        .contains("refusing to replace locked version(s) 1.0.0")),
+                    "{backends:?} {platform} {unsupported}: {errors:?}"
+                );
+                // Only a platform the backend said it has no build for.
+                assert!(
+                    errors.iter().all(|error| error.no_build == unsupported),
                     "{backends:?} {platform} {unsupported}: {errors:?}"
                 );
             }
@@ -5754,8 +5845,12 @@ mod tests {
         );
 
         assert_eq!(errors.len(), 1);
-        assert!(errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"));
-        assert!(errors[0].contains("locked version(s) 1.0.0"));
+        assert!(
+            errors[0]
+                .to_string()
+                .contains("failed to resolve dummy@2.0.0 for windows-x64")
+        );
+        assert!(errors[0].to_string().contains("locked version(s) 1.0.0"));
     }
 
     #[test]
@@ -5784,7 +5879,11 @@ mod tests {
         );
 
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"));
+        assert!(
+            errors[0]
+                .to_string()
+                .contains("failed to resolve dummy@2.0.0 for windows-x64")
+        );
 
         // A pin the skipped task still holds stays in the lockfile and is not replaced.
         let mut kept = generated.clone();
@@ -5840,7 +5939,11 @@ mod tests {
             &previous, &generated, &tools, &platforms, &replaced,
         );
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"));
+        assert!(
+            errors[0]
+                .to_string()
+                .contains("failed to resolve dummy@2.0.0 for windows-x64")
+        );
 
         // Nothing is replaced when the visible request already held 2.0.0 and only the
         // skipped pin held 1.0.0.
@@ -6093,7 +6196,9 @@ mod tests {
         );
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
-            errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+            errors[0]
+                .to_string()
+                .contains("failed to resolve dummy@2.0.0 for windows-x64"),
             "{errors:?}"
         );
         // Merge mode keeps the old pin in place and checks it the same way.
@@ -6109,7 +6214,10 @@ mod tests {
         }];
         let errors = cmd.platform_regression_errors(&merged, &replaced, &results);
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+        assert!(
+            errors[0].to_string().contains("locked version(s) 1.0.0"),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -6461,7 +6569,9 @@ mod tests {
         );
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
-            errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+            errors[0]
+                .to_string()
+                .contains("failed to resolve dummy@2.0.0 for windows-x64"),
             "{errors:?}"
         );
         // Merge mode updates the lockfile in place and keeps every entry it had.
@@ -6484,10 +6594,15 @@ mod tests {
         let errors = cmd.platform_regression_errors(&merged, &replaced, &results);
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
-            errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+            errors[0]
+                .to_string()
+                .contains("failed to resolve dummy@2.0.0 for windows-x64"),
             "{errors:?}"
         );
-        assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+        assert!(
+            errors[0].to_string().contains("locked version(s) 1.0.0"),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -6614,7 +6729,9 @@ mod tests {
         );
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
-            errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+            errors[0]
+                .to_string()
+                .contains("failed to resolve dummy@2.0.0 for windows-x64"),
             "{errors:?}"
         );
         let results = vec![result(
@@ -6631,7 +6748,9 @@ mod tests {
     /// Bump a request with download options `b-*` from 1.0.0 to 2.0.0 when its old pin
     /// was recorded with `old_options` (another pattern, or none at all) and had windows,
     /// and 2.0.0 resolves only linux. Returns the generate- and merge-mode errors.
-    fn orphaned_old_pin_errors(old_options: Option<(&str, &str)>) -> (Vec<String>, Vec<String>) {
+    fn orphaned_old_pin_errors(
+        old_options: Option<(&str, &str)>,
+    ) -> (Vec<LostPlatform>, Vec<LostPlatform>) {
         let cmd = lock_cmd(&[]);
         let backend = "github:jdx/dummy";
         let (ba, tv) = lock_tool_with_options(
@@ -6798,10 +6917,15 @@ mod tests {
         for errors in check(&["linux-x64"]) {
             assert_eq!(errors.len(), 1, "{errors:?}");
             assert!(
-                errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+                errors[0]
+                    .to_string()
+                    .contains("failed to resolve dummy@2.0.0 for windows-x64"),
                 "{errors:?}"
             );
-            assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+            assert!(
+                errors[0].to_string().contains("locked version(s) 1.0.0"),
+                "{errors:?}"
+            );
         }
         for errors in check(&["linux-x64", "windows-x64"]) {
             assert!(errors.is_empty(), "{errors:?}");
@@ -6986,10 +7110,15 @@ mod tests {
         for errors in check(&["linux-x64"]) {
             assert_eq!(errors.len(), 1, "{errors:?}");
             assert!(
-                errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+                errors[0]
+                    .to_string()
+                    .contains("failed to resolve dummy@2.0.0 for windows-x64"),
                 "{errors:?}"
             );
-            assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+            assert!(
+                errors[0].to_string().contains("locked version(s) 1.0.0"),
+                "{errors:?}"
+            );
         }
     }
 
@@ -6998,10 +7127,15 @@ mod tests {
         for errors in <[_; 2]>::from(orphaned_old_pin_errors(Some(("asset_pattern", "a-*")))) {
             assert_eq!(errors.len(), 1, "{errors:?}");
             assert!(
-                errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+                errors[0]
+                    .to_string()
+                    .contains("failed to resolve dummy@2.0.0 for windows-x64"),
                 "{errors:?}"
             );
-            assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+            assert!(
+                errors[0].to_string().contains("locked version(s) 1.0.0"),
+                "{errors:?}"
+            );
         }
     }
 
@@ -7010,10 +7144,15 @@ mod tests {
         for errors in <[_; 2]>::from(orphaned_old_pin_errors(None)) {
             assert_eq!(errors.len(), 1, "{errors:?}");
             assert!(
-                errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+                errors[0]
+                    .to_string()
+                    .contains("failed to resolve dummy@2.0.0 for windows-x64"),
                 "{errors:?}"
             );
-            assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+            assert!(
+                errors[0].to_string().contains("locked version(s) 1.0.0"),
+                "{errors:?}"
+            );
         }
     }
 
@@ -7198,8 +7337,12 @@ mod tests {
         let errors = cmd.platform_regression_errors(&lockfile, &stale_versions, &results);
 
         assert_eq!(errors.len(), 1);
-        assert!(errors[0].contains("failed to resolve dummy@2.0.0 for linux-x64"));
-        assert!(errors[0].contains("locked version(s) 1.0.0"));
+        assert!(
+            errors[0]
+                .to_string()
+                .contains("failed to resolve dummy@2.0.0 for linux-x64")
+        );
+        assert!(errors[0].to_string().contains("locked version(s) 1.0.0"));
     }
 
     #[test]

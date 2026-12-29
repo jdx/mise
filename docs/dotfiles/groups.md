@@ -34,6 +34,21 @@ directory of the config file that declares the group. Group names can contain
 letters, digits, `-`, `_`, and `.`. If a more local config file defines a
 group with the same name, its table replaces the whole group.
 
+To skip the same files in every group, such as `.DS_Store` or `node_modules`,
+list them once in the
+[`dotfiles.exclude`](/configuration/settings.html#dotfiles.exclude) setting. A
+group's own `exclude` adds to that list:
+
+```toml
+[settings.dotfiles]
+exclude = [".git", ".DS_Store", "node_modules", "__pycache__"]
+
+[dotfile_groups.zsh]
+
+[dotfile_groups.kitty]
+exclude = ["README.md"]   # and the four names above
+```
+
 ### Group keys {#group-keys}
 
 | Key              | Default        | Meaning                                                                                                                                                                                                                    |
@@ -116,7 +131,7 @@ dot_prefix = true
   `{ mode = "copy", permissions = "0600" }`.
 - An entry that walks a directory inherits the group's `dot_prefix` and
   `manifest`, and the group's `exclude` patterns that contain no `/`, unless
-  it sets its own.
+  it sets its own. The `dotfiles.exclude` setting always applies to it.
 - An entry, and each target its `variants` name, cannot be the group's target
   or a directory that contains it. An entry beneath another walking entry is
   cut out of that one too. An entry beneath a directory linked as a whole
@@ -358,6 +373,7 @@ Groups cover the same ground as Stow packages:
 | Relative links (Stow's default) | [`dotfiles.relative_symlinks`](/configuration/settings.html#dotfiles.relative_symlinks) or `relative = true`                     |
 | `stow -D <package>`             | `mise dot unapply --group <name>`                                                                                                |
 | `stow --adopt`                  | `mise dot add --group <name> <file>`                                                                                             |
+| `--ignore` in `.stowrc`         | [`dotfiles.exclude`](/configuration/settings.html#dotfiles.exclude), with globs instead of regular expressions                   |
 | Choosing which packages to stow | `[bootstrap] dotfile_groups`                                                                                                     |
 
 Stow links a whole directory when nothing else lives in it. A `symlink-each`

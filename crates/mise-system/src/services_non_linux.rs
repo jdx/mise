@@ -13,6 +13,13 @@ pub struct ServiceRequest {
     existing_user_unit: bool,
 }
 
+impl ServiceRequest {
+    /// Whether it names a unit of the systemd user manager.
+    pub fn is_user_unit(&self) -> bool {
+        self.existing_user_unit
+    }
+}
+
 pub fn prepare_requests_from_config(config: &Config) -> Result<Vec<ServiceRequest>> {
     reject_existing_user_units(config)?;
     Ok(compose_system_declarations(config)?
