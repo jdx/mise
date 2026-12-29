@@ -2908,6 +2908,7 @@ mod tests {
                 dry_run: true,
                 breaking: None,
                 held: vec![],
+                security: false,
             };
             // There is no such project here, so looking would fail.
             let waiting = waiting(req, &[]).await;
