@@ -111,6 +111,8 @@ mod collection;
 #[cfg(nix_store)]
 pub(super) use collection::{automatic, lock_runtime};
 mod removal;
+#[cfg(nix_store)]
+pub mod report;
 pub(crate) mod slots;
 pub use removal::NixStoreRemoval;
 

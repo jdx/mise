@@ -13,6 +13,9 @@ use eyre::{Result, eyre};
 
 #[path = "build/agent_docs/mod.rs"]
 mod agent_docs;
+#[path = "build/registry_platform.rs"]
+mod registry_platform;
+use registry_platform::platforms_disjoint;
 #[path = "build/registry_url.rs"]
 mod registry_url;
 
@@ -72,6 +75,7 @@ fn codegen_archive_list_hosts() -> Result<()> {
 fn pack_builtin_skill() -> Result<()> {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let skill = root.join("skills/mise");
+    println!("cargo:rerun-if-changed=build/registry_platform.rs");
     println!("cargo:rerun-if-changed=build/agent_docs");
     println!("cargo:rerun-if-changed=skills/mise");
     println!("cargo:rerun-if-changed=settings.toml");
@@ -1157,38 +1161,4 @@ fn aqua_canonical_package_id(package: &AquaPackage) -> Option<String> {
             }
         })
         .or_else(|| package.path.clone())
-}
-
-/// Whether no platform matches both registry selector lists; mirrors
-/// `registry::platforms_disjoint`.
-fn platforms_disjoint(a: &[String], b: &[String]) -> bool {
-    const ARCHES: [&str; 5] = ["x64", "arm64", "x86", "loongarch64", "riscv64"];
-    let split = |selector: &str| -> (Option<String>, Option<String>) {
-        match selector.split_once('-') {
-            Some((os, arch)) => (Some(os.to_string()), Some(arch.to_string())),
-            None if ARCHES.contains(&selector) => (None, Some(selector.to_string())),
-            None => (Some(selector.to_string()), None),
-        }
-    };
-    let differ =
-        |x: &Option<String>, y: &Option<String>| matches!((x, y), (Some(x), Some(y)) if x != y);
-    // Windows on arm64 also matches x64 selectors, as `backend_matches_platform` does.
-    let windows_arm64 = |list: &[String]| {
-        list.iter().any(|s| {
-            matches!(
-                s.as_str(),
-                "windows" | "arm64" | "windows-arm64" | "x64" | "windows-x64"
-            )
-        })
-    };
-    if a.is_empty() || b.is_empty() || (windows_arm64(a) && windows_arm64(b)) {
-        return false;
-    }
-    a.iter().all(|a| {
-        let (a_os, a_arch) = split(a);
-        b.iter().all(|b| {
-            let (b_os, b_arch) = split(b);
-            differ(&a_os, &b_os) || differ(&a_arch, &b_arch)
-        })
-    })
 }

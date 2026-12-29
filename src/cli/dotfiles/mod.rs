@@ -11,6 +11,7 @@ mod capture;
 pub(crate) mod capture_health;
 mod conflicts;
 mod diff;
+mod dir_capture;
 mod edit;
 mod exclude;
 mod files;

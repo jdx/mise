@@ -1330,70 +1330,13 @@ fn request_range(request: &str) -> Option<(semver::Version, semver::Version)> {
     }
 }
 
-/// Whether no platform matches both selector lists. An empty list matches
-/// every platform. A selector is an OS, an architecture, or `os-arch`.
-pub(crate) fn platforms_disjoint<S: AsRef<str>>(a: &[S], b: &[S]) -> bool {
-    const ARCHES: [&str; 5] = ["x64", "arm64", "x86", "loongarch64", "riscv64"];
-    let split = |selector: &str| -> (Option<String>, Option<String>) {
-        match selector.split_once('-') {
-            Some((os, arch)) => (Some(os.to_string()), Some(arch.to_string())),
-            None if ARCHES.contains(&selector) => (None, Some(selector.to_string())),
-            None => (Some(selector.to_string()), None),
-        }
-    };
-    let differ =
-        |x: &Option<String>, y: &Option<String>| matches!((x, y), (Some(x), Some(y)) if x != y);
-    // Windows on arm64 also matches x64 selectors, as `backend_matches_platform` does.
-    let windows_arm64 = |list: &[S]| {
-        list.iter().any(|s| {
-            matches!(
-                s.as_ref(),
-                "windows" | "arm64" | "windows-arm64" | "x64" | "windows-x64"
-            )
-        })
-    };
-    if a.is_empty() || b.is_empty() || (windows_arm64(a) && windows_arm64(b)) {
-        return false;
-    }
-    a.iter().all(|a| {
-        let (a_os, a_arch) = split(a.as_ref());
-        b.iter().all(|b| {
-            let (b_os, b_arch) = split(b.as_ref());
-            differ(&a_os, &b_os) || differ(&a_arch, &b_arch)
-        })
-    })
-}
+#[path = "../build/registry_platform.rs"]
+mod registry_platform;
+use registry_platform::platforms_disjoint;
 
-/// Matches registry backend selectors using the schema's normalized platform names.
-///
-/// Unlike `backends.options.platforms.*` lookup, this is deliberately not
-/// alias-tolerant: registry selectors use canonical names such as `macos-x64`,
-/// while option lookup accepts release asset aliases such as `darwin-amd64`.
-///
-/// Windows on arm64 additionally matches the x64 selectors. That is not alias
-/// tolerance creeping in — `windows-x64` still names a different platform than
-/// `windows-arm64` — it is the same capability rule the aqua backend already
-/// applies in `is_platform_supported`: Windows arm64 runs amd64 binaries under
-/// emulation. Without it the registry drops a backend here, before aqua is ever
-/// asked whether it supports the platform, and aqua would have said yes.
 fn backend_matches_platform(platforms: &[&str], settings: &Settings) -> bool {
-    if platforms.is_empty() {
-        return true;
-    }
-    let os = settings.os();
-    let arch = settings.arch();
-
-    platforms.contains(&os)
-        || platforms.contains(&arch)
-        // `{os}-{arch}`, compared without building the string.
-        || platforms.iter().any(|p| {
-            p.strip_prefix(os)
-                .and_then(|rest| rest.strip_prefix('-'))
-                .is_some_and(|rest| rest == arch)
-        })
-        || (os == "windows"
-            && arch == "arm64"
-            && (platforms.contains(&"x64") || platforms.contains(&"windows-x64")))
+    platforms.is_empty()
+        || registry_platform::matches_platform(platforms, settings.os(), settings.arch())
 }
 
 /// Whether the mise registry says `full` (a backend, without options) publishes
@@ -1798,6 +1741,11 @@ backends = [
             (&["linux-x64"], &["arm64"], true),
             (&["windows-x64"], &["windows-arm64"], false),
             (&["x64"], &["arm64"], false),
+            (&["=windows-x64"], &["windows-arm64"], true),
+            (&["windows", "!windows-arm64"], &["arm64"], true),
+            (&["!windows"], &["windows-x64"], true),
+            (&["!windows"], &["!linux"], false),
+            (&["!windows-arm64"], &["x64"], false),
             (&["linux-x64"], &["windows-arm64"], true),
             (&["macos"], &["macos-arm64"], false),
             (&[], &["windows"], false),
@@ -2550,6 +2498,25 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
 
         assert!(!keys.is_empty());
         assert_eq!(keys, sorted);
+    }
+
+    #[test]
+    fn test_backend_platform_exclusions() {
+        use super::registry_platform::matches_platform;
+        let matches = |selectors: &[&str]| matches_platform(selectors, "windows", "arm64");
+        assert!(!matches(&["windows-x64", "!windows-arm64"]));
+        assert!(!matches(&["!arm64", "windows"]));
+        assert!(!matches(&["!windows"]));
+        assert!(matches(&["!windows-x64", "!linux"]));
+        assert!(matches(&["windows-x64", "!x64"]));
+        assert!(!matches(&["=windows-x64"]));
+        assert!(matches(&["=windows-arm64"]));
+        assert!(matches_platform(&["=windows-x64"], "windows", "x64"));
+        assert!(!matches_platform(
+            &["windows", "!windows-arm64"],
+            "linux",
+            "x64"
+        ));
     }
 
     #[test]

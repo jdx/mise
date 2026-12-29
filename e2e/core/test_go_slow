@@ -6,7 +6,8 @@ cat >"$MISE_GO_DEFAULT_PACKAGES_FILE" <<EOF
 github.com/jdx/go-example # comment
 EOF
 
-mise use golang@1.20
+# During migration the activated Go installation has already moved aside.
+GOROOT="$MISE_DATA_DIR/installs/go/missing" mise use golang@1.20
 
 assert_contains "mise x -- go version" "go version go1.20"
 assert "mise x -- go env GOBIN" "${MISE_DATA_DIR}/installs/go/1.20/bin"

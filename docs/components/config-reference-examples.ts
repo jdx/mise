@@ -1246,6 +1246,12 @@ run = "helm dependency build chart"
 sources = ["chart/Chart.lock"]
 outputs = ["chart/charts/*.tgz"]
 `,
+  "deps.gradle": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.gradle]
+run = "./gradlew dependencies"
+sources = ["**/*.gradle", "**/*.gradle.kts", "gradle/libs.versions.toml"]
+`,
   "deps.maven": toml`
 # Optional installation hook, independent of the built-in upgrade command
 [deps.maven]

@@ -18,6 +18,8 @@ use crate::system::history::OperationScope;
 use crate::system::history::journal;
 use crate::ui::prompt;
 
+use super::dir_capture::{Captured, DirCapture};
+
 /// Start deploying a file, or copy its edits back to the source
 ///
 /// For a target that is not managed yet, saves its contents as a source under
@@ -548,6 +550,7 @@ impl DotfilesAdd {
         let mut source_backups = vec![];
         let mut target_backups = vec![];
         let mut moved_targets = vec![];
+        let mut captured = Captured::default();
         let mut restored_sources = vec![];
         let mut apply_started = false;
         let result = (|| -> Result<()> {
@@ -565,9 +568,6 @@ impl DotfilesAdd {
                             &item.source,
                         )
                     });
-                    let move_before_apply = item.mode == FileMode::Symlink
-                        || (item.mode == FileMode::SymlinkEach
-                            && (item.already_managed.is_none() || item.group_capture));
                     // an interrupted move leaves only excluded files in the
                     // live directory, and maybe a new entry in the config; the
                     // source it filled must not be emptied for them. In copy
@@ -580,8 +580,33 @@ impl DotfilesAdd {
                         Some(capture) if resumes => capture.holds_only_excluded()?,
                         _ => false,
                     };
+                    // `capture_git_manifest` compares each file itself
+                    let git_manifest = item.already_managed.as_ref().filter(|request| {
+                        request.manifest == Some(FileManifest::Git) && !item.group_capture
+                    });
+                    let dir_capture = if git_manifest.is_some() || keep_source {
+                        None
+                    } else {
+                        DirCapture::plan(
+                            &request,
+                            capture.as_ref(),
+                            item.mode,
+                            // it was deployed from there, or a path before it
+                            // in this command is stored there
+                            item.already_managed.is_some() && !item.group_capture
+                                || captured.is_in(&item.source),
+                            &item.target,
+                            &item.source,
+                        )?
+                    };
+                    let move_before_apply = item.mode == FileMode::Symlink
+                        || (item.mode == FileMode::SymlinkEach
+                            && (item.already_managed.is_none()
+                                || item.group_capture
+                                || dir_capture.is_some()));
                     if item.source.exists()
                         && !keep_source
+                        && !dir_capture.as_ref().is_some_and(DirCapture::is_empty)
                         && !self.force
                         && prompt::should_ask(self.yes)
                     {
@@ -596,18 +621,34 @@ impl DotfilesAdd {
                             continue;
                         }
                     }
-                    source_backups.push((
-                        item.source.clone(),
-                        backup_path(
-                            &item.source,
-                            &backup_dir.path().join("sources").join(index.to_string()),
-                        )?,
-                    ));
+                    let source = dir_capture
+                        .as_ref()
+                        .map_or(&item.source, |capture| &capture.root);
+                    let source_backup = backup_dir.path().join("sources").join(index.to_string());
+                    source_backups.push((source.clone(), backup_path(source, &source_backup)?));
+                    let moves = !self.no_apply && move_before_apply && !item.target.is_symlink();
+                    if !keep_source {
+                        captured.check(&item.target, &item.source, dir_capture.as_ref(), moves)?;
+                    }
+                    // a link in the source can lead to a secret outside it
+                    if let Some(capture) = &dir_capture
+                        && let Some(req) = managed.iter().find(|req| {
+                            req.mode == FileMode::Fnox && capture.copies_from(&req.target)
+                        })
+                    {
+                        bail!(
+                            "{}: a link in it reaches {}, which {} stores in fnox; capturing it would copy the secret into the dotfiles root, so remove the link first",
+                            item.target_raw,
+                            req.target.display_user(),
+                            req.origin.config.display_user()
+                        );
+                    }
                     // the source's own excluded files, which replacing it
                     // would lose
                     let own_excluded = match &capture {
                         Some(capture)
-                            if item.source.is_dir()
+                            if dir_capture.is_none()
+                                && item.source.is_dir()
                                 && !file::is_symlink_or_junction(&item.source) =>
                         {
                             capture.excluded_in_source()?
@@ -630,58 +671,54 @@ impl DotfilesAdd {
                             item.source.display_user()
                         );
                         warn_left_excluded(item, capture, own_excluded);
-                    } else if !self.no_apply && move_before_apply && !item.target.is_symlink() {
+                    } else if moves {
                         let pending = journal::begin_changes(
                             "dotfiles",
                             &item.target_raw,
-                            [item.target.clone(), item.source.clone()],
+                            [item.target.clone(), source.clone()],
                         )?;
                         let entries = capture
                             .as_ref()
                             .map(|capture| capture.deployed_entries())
                             .unwrap_or_default();
-                        remove_path(&item.source)?;
-                        if let Some(parent) = item.source.parent() {
-                            file::create_dir_all(parent)?;
-                        }
-                        match file::try_rename(&item.target, &item.source) {
-                            Ok(()) => {
-                                moved_targets.push(MovedTarget {
-                                    target: item.target.clone(),
-                                    source: item.source.clone(),
-                                    recovery: None,
-                                });
+                        if item.mode == FileMode::SymlinkEach {
+                            // apply links the rest of the source too, and
+                            // keeps what it wrote when it fails
+                            for path in missing_targets(&item.managed_request(&config_path))? {
+                                target_backups.push((path, PathBackup::Missing));
                             }
-                            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
-                                let parent = item.target.parent().ok_or_else(|| {
-                                    eyre::eyre!(
-                                        "cannot stage target without a parent: {}",
-                                        item.target.display_user()
-                                    )
-                                })?;
-                                let recovery = tempfile::Builder::new()
-                                    .prefix(".mise-dotfiles-rollback-")
-                                    .tempdir_in(parent)?;
-                                let recovery_path = recovery.path().join("target");
-                                // Keep the original on its own filesystem until
-                                // the entire transaction succeeds. This makes
-                                // rollback an atomic rename instead of another
-                                // potentially failing recursive removal.
-                                file::rename(&item.target, &recovery_path)?;
-                                moved_targets.push(MovedTarget {
-                                    target: item.target.clone(),
-                                    source: item.source.clone(),
-                                    recovery: Some(recovery),
-                                });
-                                system::files::copy_path(&recovery_path, &item.source)?;
-                            }
-                            Err(err) => bail!(
-                                "failed rename: {} -> {}: {err}",
-                                item.target.display_user(),
-                                item.source.display_user()
-                            ),
                         }
-                        if let Some(capture) = &capture {
+                        if let Some(capture) = &dir_capture {
+                            capture.move_live(&source_backup, &mut moved_targets)?;
+                            // a directory that an entry in this one links whole
+                            for entry in &entries {
+                                if entry.mode == FileMode::Symlink
+                                    && entry.target.is_dir()
+                                    && !file::is_symlink_or_junction(&entry.target)
+                                {
+                                    moved_targets.push(stage_target(&entry.target, &entry.source)?);
+                                }
+                            }
+                            if item.mode == FileMode::Symlink {
+                                // only links into the source are left, and the
+                                // whole directory becomes a link
+                                moved_targets.push(stage_target(&item.target, source)?);
+                            } else {
+                                // apply can rewrite them, as relative links say
+                                for link in &capture.linked {
+                                    target_backups.push((
+                                        link.clone(),
+                                        PathBackup::Symlink(file::SavedLink::read(link)?),
+                                    ));
+                                }
+                            }
+                        } else {
+                            remove_path(&item.source)?;
+                            move_target(&item.target, &item.source, &mut moved_targets)?;
+                        }
+                        if let Some(capture) = &capture
+                            && dir_capture.is_none()
+                        {
                             put_back_excluded(
                                 capture.excluded_from_capture()?,
                                 item,
@@ -710,11 +747,19 @@ impl DotfilesAdd {
                                 .filter(|req| req.content.is_some() || req.source.exists()),
                         );
                         journal::commit_changes(pending);
-                        info!(
-                            "dotfiles: moved {} to {}",
-                            item.target.display_user(),
-                            item.source.display_user()
-                        );
+                        if dir_capture.as_ref().is_some_and(DirCapture::is_empty) {
+                            info!(
+                                "dotfiles: {} already holds everything in {}",
+                                item.source.display_user(),
+                                item.target.display_user()
+                            );
+                        } else {
+                            info!(
+                                "dotfiles: moved {} to {}",
+                                item.target.display_user(),
+                                item.source.display_user()
+                            );
+                        }
                     } else {
                         target_backups.push((
                             item.target.clone(),
@@ -723,10 +768,10 @@ impl DotfilesAdd {
                                 &backup_dir.path().join("targets").join(index.to_string()),
                             )?,
                         ));
-                        if let Some(request) = item.already_managed.as_ref().filter(|request| {
-                            request.manifest == Some(FileManifest::Git) && !item.group_capture
-                        }) {
+                        if let Some(request) = git_manifest {
                             system::files::capture_git_manifest(request)?;
+                        } else if let Some(capture) = &dir_capture {
+                            capture.copy_live(&source_backup)?;
                         } else {
                             system::files::copy_path(&item.target, &item.source)?;
                             if let Some(capture) = &capture {
@@ -754,6 +799,9 @@ impl DotfilesAdd {
                             item.target.display_user(),
                             item.source.display_user()
                         );
+                    }
+                    if git_manifest.is_none() && !keep_source {
+                        captured.record(&item.target, &item.source, dir_capture.as_ref());
                     }
                 } else if !item.source.exists() {
                     target_backups.push((
@@ -908,6 +956,86 @@ impl DotfilesAdd {
         }
         Ok(())
     }
+}
+
+/// Move a live path into the source, recording it in `moved` so that a failed
+/// add can put it back.
+pub(super) fn move_target(
+    target: &std::path::Path,
+    source: &std::path::Path,
+    moved: &mut Vec<MovedTarget>,
+) -> Result<()> {
+    if let Some(parent) = source.parent() {
+        file::create_dir_all(parent)?;
+    }
+    match file::try_rename(target, source) {
+        Ok(()) => moved.push(MovedTarget {
+            target: target.to_path_buf(),
+            source: source.to_path_buf(),
+            recovery: None,
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+            let staged = stage_target(target, source)?;
+            let original = staged
+                .recovery
+                .as_ref()
+                .map(|dir| dir.path().join("target"));
+            moved.push(staged);
+            let original = original.expect("a staged target has a recovery directory");
+            if file::is_symlink_or_junction(&original) {
+                file::SavedLink::read(&original)?.write(source)?;
+            } else {
+                system::files::copy_path(&original, source)?;
+            }
+        }
+        Err(err) => bail!(
+            "failed rename: {} -> {}: {err}",
+            target.display_user(),
+            source.display_user()
+        ),
+    }
+    Ok(())
+}
+
+/// Take `target` out of its place, keeping the original on its own filesystem
+/// until the entire transaction succeeds. This makes rollback an atomic rename
+/// instead of another potentially failing recursive removal.
+pub(super) fn stage_target(
+    target: &std::path::Path,
+    source: &std::path::Path,
+) -> Result<MovedTarget> {
+    let parent = target.parent().ok_or_else(|| {
+        eyre::eyre!(
+            "cannot stage target without a parent: {}",
+            target.display_user()
+        )
+    })?;
+    let recovery = tempfile::Builder::new()
+        .prefix(".mise-dotfiles-rollback-")
+        .tempdir_in(parent)?;
+    file::rename(target, recovery.path().join("target"))?;
+    Ok(MovedTarget {
+        target: target.to_path_buf(),
+        source: source.to_path_buf(),
+        recovery: Some(recovery),
+    })
+}
+
+/// The outermost paths that deploying the source directory of `req` creates.
+fn missing_targets(req: &FileRequest) -> Result<HashSet<PathBuf>> {
+    if !req.source.is_dir() {
+        return Ok(HashSet::new());
+    }
+    Ok(system::files::directory_source_files(req)?
+        .iter()
+        .filter_map(|(_, target)| {
+            target
+                .ancestors()
+                .take_while(|path| std::fs::symlink_metadata(path).is_err())
+                .last()
+                .map(|path| path.to_path_buf())
+        })
+        .collect())
 }
 
 /// Move the `excluded` paths from the source, where they went with their
@@ -1420,9 +1548,12 @@ fn backup_path(path: &std::path::Path, backup: &std::path::Path) -> Result<PathB
 }
 
 /// Restore each path from its backup, except one that holds a path in `keep`.
-fn restore_paths(backups: &[(PathBuf, PathBackup)], keep: &[PathBuf]) -> Result<()> {
+fn restore_paths<'a>(
+    backups: impl IntoIterator<Item = &'a (PathBuf, PathBackup), IntoIter: DoubleEndedIterator>,
+    keep: &[PathBuf],
+) -> Result<()> {
     let mut errors = vec![];
-    for (path, backup) in backups.iter().rev() {
+    for (path, backup) in backups.into_iter().rev() {
         if let Some(kept) = keep.iter().find(|kept| kept.starts_with(path)) {
             errors.push(format!(
                 "{}: not restored, to keep {}",
@@ -1455,7 +1586,7 @@ fn restore_paths(backups: &[(PathBuf, PathBackup)], keep: &[PathBuf]) -> Result<
     Ok(())
 }
 
-fn remove_path(path: &std::path::Path) -> Result<()> {
+pub(super) fn remove_path(path: &std::path::Path) -> Result<()> {
     if file::is_symlink_or_junction(path) {
         file::remove_symlink_or_junction(path)?;
     } else if path.is_file() {
@@ -1466,7 +1597,7 @@ fn remove_path(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-struct MovedTarget {
+pub(super) struct MovedTarget {
     target: PathBuf,
     source: PathBuf,
     /// A same-filesystem staging directory used by cross-device captures.
@@ -1492,6 +1623,14 @@ fn rollback_add(
     original_config: Option<&[u8]>,
 ) -> Result<()> {
     let mut errors = vec![];
+    let (missing, saved): (Vec<_>, Vec<_>) = target_backups
+        .iter()
+        .partition(|(_, backup)| matches!(backup, PathBackup::Missing));
+    // what apply wrote goes first: one capture can have recorded a path as
+    // missing because an earlier one had moved it
+    if restore_targets && let Err(err) = restore_paths(missing, &[]) {
+        errors.push(format!("targets: {err}"));
+    }
     for path in restored_sources {
         if let Err(err) = with_owner_access(path.parent(), || remove_path(path)) {
             errors.push(format!("{}: {err}", path.display_user()));
@@ -1535,7 +1674,7 @@ fn rollback_add(
             errors.push(message);
         }
     }
-    if restore_targets && let Err(err) = restore_paths(target_backups, &keep) {
+    if restore_targets && let Err(err) = restore_paths(saved, &keep) {
         errors.push(format!("targets: {err}"));
     }
     if let Err(err) = restore_paths(source_backups, &keep) {
