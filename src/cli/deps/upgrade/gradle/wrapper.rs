@@ -34,7 +34,7 @@ pub(super) fn read(source: &str) -> Option<Wrapper> {
     {
         return None;
     }
-    let properties = script::properties(source);
+    let properties = script::raw_properties(source);
     // A name can be written with escapes, and then be any of these.
     if properties
         .iter()
@@ -109,7 +109,7 @@ impl Wrapper {
             sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()),
             "{url} is not a checksum"
         );
-        let mut properties = script::properties(&text).into_iter();
+        let mut properties = script::raw_properties(&text).into_iter();
         let new = properties.rfind(|property| property.name == old.name);
         let mut text = text;
         if let Some(new) = new {

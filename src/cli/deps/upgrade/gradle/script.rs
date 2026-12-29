@@ -1055,8 +1055,89 @@ fn declared(kind: &str, args: &[Token], body: &[Token]) -> Declared {
     repo
 }
 
-/// The variables of a gradle.properties file.
+/// `text` of a properties file with its escapes worked out.
+fn unescaped(text: &str) -> String {
+    let mut units: Vec<u16> = vec![];
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('\\') {
+        units.extend(before.encode_utf16());
+        let code = after.strip_prefix('u').and_then(|code| code.get(..4));
+        if let Some(unit) = code.and_then(|code| u16::from_str_radix(code, 16).ok()) {
+            units.push(unit);
+            rest = &after[5..];
+            continue;
+        }
+        let mut chars = after.chars();
+        let char = chars.next().map(|char| match char {
+            't' => '\t',
+            'n' => '\n',
+            'r' => '\r',
+            'f' => '\u{c}',
+            other => other,
+        });
+        units.extend(
+            char.iter()
+                .flat_map(|c| c.encode_utf16(&mut [0; 2]).to_vec()),
+        );
+        rest = chars.as_str();
+    }
+    units.extend(rest.encode_utf16());
+    String::from_utf16_lossy(&units)
+}
+
+/// Where the first of `ends` is in `text` that no backslash is for.
+fn unescaped_at(text: &str, ends: &[char]) -> Option<usize> {
+    let mut is_escaped = false;
+    text.char_indices().find_map(|(at, char)| {
+        let is_end = !is_escaped && ends.contains(&char);
+        is_escaped = !is_escaped && char == '\\';
+        is_end.then_some(at)
+    })
+}
+
+/// The variables of a gradle.properties file, as Java reads them. What a value has
+/// where it is can differ from it.
 pub(super) fn properties(source: &str) -> Vec<Variable> {
+    let mut found = vec![];
+    let mut lines = source.split_inclusive('\n');
+    let mut start = 0;
+    while let Some(line) = lines.next() {
+        let at = start;
+        start += line.len();
+        let first = line.trim_start();
+        if first.is_empty() || first.starts_with(['#', '!']) {
+            continue;
+        }
+        let indent = line.len() - first.len();
+        let mut text = first.trim_end_matches(['\r', '\n']).to_string();
+        // One that ends with a backslash goes on in the next line.
+        while text.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1 {
+            text.pop();
+            let Some(next) = lines.next() else { break };
+            start += next.len();
+            text.push_str(next.trim_start().trim_end_matches(['\r', '\n']));
+        }
+        // A name ends at the first of these, and can have space around the sign.
+        let end = unescaped_at(&text, &['=', ':', ' ', '\t']).unwrap_or(text.len());
+        let (key, rest) = text.split_at(end);
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix(['=', ':']).unwrap_or(rest).trim_start();
+        let offset = at + indent + text.len() - rest.len();
+        let value = rest.trim_end();
+        // The place counts only for a value in one line.
+        let end = source.floor_char_boundary(offset + value.len());
+        found.push(Variable {
+            uses: vec![],
+            name: unescaped(key),
+            value: unescaped(value),
+            span: source.floor_char_boundary(offset)..end,
+        });
+    }
+    found
+}
+
+/// The lines of a properties file as they are written, escapes and all.
+pub(super) fn raw_properties(source: &str) -> Vec<Variable> {
     let mut found = vec![];
     let mut start = 0;
     for line in source.split_inclusive('\n') {
@@ -1452,6 +1533,32 @@ apply from: 'https://c.example/more.gradle'
         let own = "repositories { maven(\"https://a.example/$v\") }";
         assert!(Script::parse(own).parts.contains("v"));
         assert_eq!(read(only), [("maven".to_string(), None, true)]);
+    }
+
+    #[test]
+    fn properties_are_read_the_way_java_does() {
+        for (text, name, value) in [
+            (r"repoPath=rel\u0065ases", "repoPath", "releases"),
+            (r"repo\u0050ath : a", "repoPath", "a"),
+            (
+                r"url=https\://corp.example/m2",
+                "url",
+                "https://corp.example/m2",
+            ),
+            (r"a\=b=c\\d", "a=b", r"c\d"),
+            ("path = a/\\\n    b/\\\r\n  c\n", "path", "a/b/c"),
+            ("a=b\\", "a", "b"),
+            (r"a=\ud83d\ude00\é", "a", "😀é"),
+            ("name", "name", ""),
+        ] {
+            let found = properties(text);
+            let found = found.iter().map(|v| (v.name.as_str(), v.value.as_str()));
+            assert_eq!(found.collect_vec(), [(name, value)], "{text}");
+        }
+        let two = properties("a=1\\\\\n# b=\\\nc=3\n\n");
+        let names = two.iter().map(|v| v.name.as_str());
+        assert_eq!(names.collect_vec(), ["a", "c"]);
+        assert_eq!(two[1].span, 14..15);
     }
 
     #[test]

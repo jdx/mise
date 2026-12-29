@@ -168,7 +168,8 @@ GROOVY
 assert_contains "$upgrade --bump --dry-run 2>&1" "keeping com.corp:auth: cannot ask the repository corp"
 assert_not_contains "cat $REQUESTS" "/central/"
 mkdir -p ~/.gradle
-printf 'corpUsername=me\ncorpPassword=secret\n' >~/.gradle/gradle.properties
+# Java reads that file, with escapes.
+printf 'corpUsername=me\ncorpPassword=sec\\u0072et\n' >~/.gradle/gradle.properties
 assert "$upgrade --bump --minimum-release-age 7d --dry-run --json | jq -r '.[].to'" "1.1"
 assert_not_contains "cat $REQUESTS" "/central/"
 # One the repository lacks comes from Maven Central, which gets no login.
