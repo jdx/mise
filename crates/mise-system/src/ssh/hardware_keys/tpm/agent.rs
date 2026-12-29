@@ -10,7 +10,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -53,6 +53,7 @@ pub(in super::super) fn serve(
     socket: Option<PathBuf>,
     dry_run: bool,
 ) -> Result<()> {
+    let default = socket.is_none();
     let socket = socket.unwrap_or_else(|| directory.join(SOCKET));
     if dry_run {
         miseprintln!(
@@ -66,6 +67,9 @@ pub(in super::super) fn serve(
         .map_or_else(|| "this user".to_string(), |user| user.name);
     if let Some(obstacle) = device_obstacle(&user) {
         bail!(obstacle);
+    }
+    if default {
+        make_directory(directory)?;
     }
     let (listener, _lock) = listen(&socket)?;
     info!("ssh agent: listening on {}", socket.display());
@@ -126,6 +130,17 @@ fn accept(
         if let Err(error) = thread {
             warn!("ssh agent: refused a connection: {error}");
         }
+    }
+}
+
+/// Make `~/.ssh` as ssh wants it, if it is missing: the agent may start before
+/// there is any key.
+fn make_directory(directory: &Path) -> Result<()> {
+    match std::fs::DirBuilder::new().mode(0o700).create(directory) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => {
+            Err(error).wrap_err_with(|| format!("failed to create {}", directory.display()))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -527,6 +542,21 @@ mod tests {
         std::fs::write(&file, "mine").unwrap();
         assert!(listen(&file).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+    }
+
+    #[test]
+    fn an_agent_can_start_before_there_is_a_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join(".ssh");
+        let mode = || directory.metadata().unwrap().permissions().mode() & 0o777;
+        make_directory(&directory).unwrap();
+        assert_eq!(mode(), 0o700);
+        listen(&directory.join(SOCKET)).unwrap();
+        // one that exists stays as it is
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o750)).unwrap();
+        make_directory(&directory).unwrap();
+        assert_eq!(mode(), 0o750);
+        assert!(make_directory(&home.path().join("missing/.ssh")).is_err());
     }
 
     #[test]
