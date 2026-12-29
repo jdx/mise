@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock as Lazy};
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use serde::{Deserialize, Serialize};
 use versions::Versioning;
 
@@ -159,7 +159,7 @@ impl DotnetPlugin {
             }) {
                 return Ok(());
             }
-            eyre::bail!(
+            jdx_err::bail!(
                 "dotnet runtime {framework} {} was not found in `dotnet {list}` output:\n{}",
                 tv.version,
                 sdk_list_display(&versions)
@@ -169,7 +169,7 @@ impl DotnetPlugin {
         if sdk_list_contains_version(&versions, &tv.version) {
             Ok(())
         } else {
-            eyre::bail!(
+            jdx_err::bail!(
                 "dotnet SDK {} was not found in `dotnet --list-sdks` output:\n{}",
                 tv.version,
                 sdk_list_display(&versions)
@@ -238,7 +238,7 @@ impl Backend for DotnetPlugin {
         let stale;
         let channels = if Settings::get().offline() {
             stale = CHANNELS.get_cached().map_err(|_| {
-                eyre::eyre!("offline mode is enabled and no .NET channel list is cached")
+                jdx_err::err!("offline mode is enabled and no .NET channel list is cached")
             })?;
             &stale
         } else {
@@ -261,7 +261,7 @@ impl Backend for DotnetPlugin {
         };
         select_channel(channels, release_type)
             .map(|channel| Some(channel.version.clone()))
-            .ok_or_else(|| eyre::eyre!("no supported .NET {release_type} channel found"))
+            .ok_or_else(|| jdx_err::err!("no supported .NET {release_type} channel found"))
     }
 
     async fn _parse_idiomatic_file(&self, path: &Path) -> Result<Vec<String>> {
@@ -271,7 +271,7 @@ impl Backend for DotnetPlugin {
             mise_util::structured_merge::from_json_with_comments_str(&content)?;
         let sdk = global_json
             .sdk
-            .ok_or_else(|| eyre::eyre!("no sdk.version found in {}", path.display()))?;
+            .ok_or_else(|| jdx_err::err!("no sdk.version found in {}", path.display()))?;
         if sdk.version.is_empty() {
             return Ok(vec![]);
         }
@@ -348,7 +348,7 @@ impl Backend for DotnetPlugin {
         tv: ToolVersion,
     ) -> Result<ToolVersion> {
         if !ctx.force && has_unrecorded_link(&tv) {
-            eyre::bail!(
+            jdx_err::bail!(
                 "{tv} points to an unrecorded .NET root. Run `mise link {tv}` with its current target to keep the link, or `mise install --force {tv}` to reinstall in the active mode."
             );
         }
@@ -382,7 +382,7 @@ impl Backend for DotnetPlugin {
         if let Some(ref rt) = runtime
             && opts.runtime_framework_name().is_none()
         {
-            return Err(eyre::eyre!(
+            return Err(jdx_err::err!(
                 "Invalid runtime option '{}'. Valid options: dotnet, aspnetcore, windowsdesktop",
                 rt
             ));

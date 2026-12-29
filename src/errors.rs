@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::args::BackendArg;
 use crate::toolset::{ToolRequest, ToolSource, ToolVersion};
 use crate::ui::style::display_path_escaped;
-use eyre::Report;
+use jdx_err::Report;
 use thiserror::Error;
 
 pub(crate) use mise_util::errors::ProcessError;
@@ -356,7 +356,7 @@ mod tests {
             "step: cannot publish: no program: no program"
         );
         assert_eq!(with_causes(&err), "step: cannot publish: no program");
-        let err = eyre::eyre!("cause").wrap_err("one").wrap_err("two");
+        let err = jdx_err::err!("cause").wrap_err("one").wrap_err("two");
         assert_eq!(with_causes(&err), format!("{err:#}"));
     }
 

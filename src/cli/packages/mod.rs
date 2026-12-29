@@ -1,7 +1,7 @@
 use crate::config::{Config, Settings};
 use crate::packages::{self, Mode, Plan, Scope};
 use crate::task::{Task, TaskLoadContext, expand_colon_task_syntax};
-use eyre::{Result, ensure, eyre};
+use jdx_err::{Result, ensure, err};
 
 mod edit;
 pub(super) use edit::remove_replaced;
@@ -273,7 +273,7 @@ async fn resolve_task(config: &Config, name: Option<&str>) -> Result<Option<Box<
         .get(&expanded)
         .or_else(|| (!name.starts_with(':')).then(|| tasks.get(name)).flatten())
         .copied()
-        .ok_or_else(|| eyre!("task {name} not found"))?;
+        .ok_or_else(|| err!("task {name} not found"))?;
     Ok(Some(Box::new(task.clone())))
 }
 

@@ -14,7 +14,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::file;
 

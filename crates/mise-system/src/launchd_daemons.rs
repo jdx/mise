@@ -14,7 +14,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use plist::{Dictionary, Value};
 
 pub use mise_config::launchd::LaunchdDaemonTomlConfig;

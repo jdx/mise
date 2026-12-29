@@ -6,8 +6,8 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use eyre::{Result, WrapErr, bail};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail};
 
 use super::DepsUpgrade;
 use super::advisories::{self, Fixes};

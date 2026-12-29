@@ -1,11 +1,11 @@
 mod packslip;
 
 use crate::github::GithubAsset as ReleaseAsset;
-use color_eyre::Result;
-use color_eyre::eyre::bail;
 use console::style;
 #[cfg(windows)]
 use indoc::formatdoc;
+use jdx_err::Result;
+use jdx_err::bail;
 
 use crate::cli::version::SelfUpdateSource;
 use crate::config::{Settings, SettingsExt};
@@ -218,13 +218,15 @@ pub(crate) async fn update_before_tools() -> Result<bool> {
         Ok(true)
     }
     .await
-    .map_err(|err: eyre::Report| eyre::eyre!("updating mise before the tools failed: {err:#}"));
+    .map_err(|err: jdx_err::Report| {
+        jdx_err::err!("updating mise before the tools failed: {err:#}")
+    });
     record_result(
         SELF_UPDATE_ID,
         &result
             .as_ref()
             .map(|_| ())
-            .map_err(|e| eyre::eyre!("{e:#}")),
+            .map_err(|e| jdx_err::err!("{e:#}")),
     );
     result
 }
@@ -500,7 +502,7 @@ fn replace_binary_at(
     swap: impl FnMut() -> std::io::Result<()>,
     delays: &[Duration],
 ) -> Result<()> {
-    use color_eyre::eyre::WrapErr;
+    use jdx_err::WrapErr;
 
     let result = retry_while_locked(swap, || exe.exists(), delays);
     match result {
@@ -693,20 +695,20 @@ fn stage_update_binary(archive: &Path, dest: &Path, keys: &[[u8; 32]]) -> Result
 
 /// Verify the embedded signature and archive filename before extracting anything.
 fn verify_update_archive(path: &Path, keys: &[[u8; 32]]) -> Result<()> {
-    eyre::ensure!(!keys.is_empty(), "self-update requires a verification key");
+    jdx_err::ensure!(!keys.is_empty(), "self-update requires a verification key");
     let context = path
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| eyre::eyre!("non-UTF8 archive path"))?;
+        .ok_or_else(|| jdx_err::err!("non-UTF8 archive path"))?;
     let keys = zipsign_api::verify::collect_keys(keys.iter().copied().map(Ok))
-        .map_err(|err| eyre::eyre!("invalid verification keys: {err}"))?;
+        .map_err(|err| jdx_err::err!("invalid verification keys: {err}"))?;
     let mut archive = std::fs::File::open(path)?;
     if context.ends_with(".tar.gz") {
         zipsign_api::verify::verify_tar(&mut archive, &keys, Some(context.as_bytes()))
-            .map_err(|err| eyre::eyre!("release signature verification failed: {err}"))?;
+            .map_err(|err| jdx_err::err!("release signature verification failed: {err}"))?;
     } else if context.ends_with(".zip") {
         zipsign_api::verify::verify_zip(&mut archive, &keys, Some(context.as_bytes()))
-            .map_err(|err| eyre::eyre!("release signature verification failed: {err}"))?;
+            .map_err(|err| jdx_err::err!("release signature verification failed: {err}"))?;
     } else {
         bail!("unsupported self-update archive: {context}");
     }
@@ -719,7 +721,7 @@ fn extract_update_binary(archive: &Path, dest: &Path) -> Result<()> {
     if archive.extension().is_some_and(|ext| ext == "zip") {
         let mut archive = zip::ZipArchive::new(file)?;
         let mut entry = archive.by_name("mise/bin/mise.exe")?;
-        eyre::ensure!(
+        jdx_err::ensure!(
             entry.is_file() && !entry.is_symlink(),
             "release executable is not a regular file"
         );
@@ -729,7 +731,7 @@ fn extract_update_binary(archive: &Path, dest: &Path) -> Result<()> {
         for entry in archive.entries()? {
             let mut entry = entry?;
             if entry.path()? == Path::new("mise/bin/mise") {
-                eyre::ensure!(
+                jdx_err::ensure!(
                     entry.header().entry_type().is_file(),
                     "release executable is not a regular file"
                 );
@@ -771,7 +773,7 @@ fn extract_update_shim(archive: &Path, dest: &Path) -> Result<Option<PathBuf>> {
             return Ok(None);
         }
     };
-    eyre::ensure!(
+    jdx_err::ensure!(
         entry.is_file() && !entry.is_symlink(),
         "release mise-shim.exe is not a regular file"
     );
@@ -962,7 +964,7 @@ impl SelfUpdate {
             crate::build_time::TARGET,
         );
         let asset = release_archive_asset(&release.assets, &archive_name)
-            .ok_or_else(|| eyre::eyre!("release v{version} has no asset named {archive_name}"))?;
+            .ok_or_else(|| jdx_err::err!("release v{version} has no asset named {archive_name}"))?;
         if !(self.yes
             || settings.yes
             || crate::ui::prompt::confirm(format!("Update mise to {version}?"))?.is_yes())
@@ -1037,14 +1039,14 @@ impl SelfUpdate {
             source.api_url, source.repository
         ))?;
         url.path_segments_mut()
-            .map_err(|()| eyre::eyre!("invalid release API URL"))?
+            .map_err(|()| jdx_err::err!("invalid release API URL"))?
             .pop_if_empty()
             .push(&tag);
         let headers = Self::request_headers(source, url.as_str())?;
         let response = Self::get_checked(client, url.as_str(), headers).await?;
         let body = Self::read_body_limited(response, MAX_RELEASE_BYTES, "release").await?;
         serde_json::from_slice(&body)
-            .map_err(|err| eyre::eyre!("error decoding release {tag} from {url}: {err}"))
+            .map_err(|err| jdx_err::err!("error decoding release {tag} from {url}: {err}"))
     }
 
     fn request_headers(source: &SelfUpdateSource, url: &str) -> Result<reqwest::header::HeaderMap> {
@@ -1113,7 +1115,7 @@ impl SelfUpdate {
     ) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            eyre::ensure!(
+            jdx_err::ensure!(
                 bytes.len() + chunk.len() <= limit,
                 "self-update {what} exceeds {} MiB",
                 limit / (1024 * 1024)
@@ -1187,7 +1189,7 @@ impl SelfUpdate {
         // Set every attempt so a retry without Content-Length drops a stale total.
         progress.set_length(response.content_length().unwrap_or(0));
         let too_large = || {
-            eyre::eyre!(
+            jdx_err::err!(
                 "self-update archive exceeds {} MiB",
                 MAX_ARCHIVE_BYTES / (1024 * 1024)
             )

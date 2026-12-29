@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 
 use crate::backend::ABackend;
 use crate::config::{Config, Settings};
@@ -519,7 +519,7 @@ where
     let base = match opts.base.clone() {
         Some(base) => base,
         None => git.current_branch()?.ok_or_else(|| {
-            eyre!("HEAD is not on a branch; pass --pr-base to name the branch the pull request targets")
+            err!("HEAD is not on a branch; pass --pr-base to name the branch the pull request targets")
         })?,
     };
     let branch = opts
@@ -727,8 +727,8 @@ where
             failures.iter().map(|f| format!("  {f}")).join("\n")
         );
         return Err(match result {
-            Err(err) => eyre!("{err:#}\n\n{restoring}"),
-            Ok(_) => eyre!(restoring),
+            Err(err) => err!("{err:#}\n\n{restoring}"),
+            Ok(_) => err!(restoring),
         });
     }
     result.map(|pr| match (left_alone.get(), pr, turned_down.get()) {
@@ -768,7 +768,7 @@ impl RebaseRequest {
         git.check_push_urls(&*repo)?;
         repo.check_token("--pr-rebase")?;
         let pull = repo.pull_branches(number).await?;
-        let refuse = |why: &str| eyre!("{} {why}, so it was not rebased", repo.label(number));
+        let refuse = |why: &str| err!("{} {why}, so it was not rebased", repo.label(number));
         if !pull.open {
             return Err(refuse("is not open"));
         }
@@ -878,7 +878,7 @@ fn remote_repo(base: Option<&str>, what: &str) -> Result<(GitRepo, Box<dyn Forge
     let base = match base {
         Some(base) => base.to_string(),
         None => git.current_branch()?.ok_or_else(|| {
-            eyre!("HEAD is not on a branch; pass --pr-base to name the branch the pull requests target")
+            err!("HEAD is not on a branch; pass --pr-base to name the branch the pull requests target")
         })?,
     };
     let repo = forge::from_remote_url(&git.remote_url(REMOTE)?)?;
@@ -2530,7 +2530,7 @@ async fn fixed_advisories(
     let scan = async {
         let old = crate::audit::scan(old).await?;
         let new = crate::audit::scan(new).await?;
-        Ok::<_, eyre::Report>((old, new))
+        Ok::<_, jdx_err::Report>((old, new))
     };
     let (old, new) = match scan.await {
         Ok(reports) => reports,

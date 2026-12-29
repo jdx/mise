@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::config::Config;
 use crate::deps::{DepsEngine, DepsOptions, DepsProviderApplicability, DepsStepResult};

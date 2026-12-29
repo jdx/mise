@@ -38,10 +38,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use eyre::{Result, WrapErr, bail, eyre};
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use mise_config::upgrade_prs::{Breaking, GROUP_NAME_PATTERN, UpgradePrGroup, UpgradePrsConfig};
 use serde::{Deserialize, Serialize};
 
@@ -1576,7 +1576,7 @@ async fn run_groups(
         let result = if dir == cwd {
             let claims = &claims[name.as_str()];
             match &claims.error {
-                Some(err) => Err(eyre!("{err}")),
+                Some(err) => Err(err!("{err}")),
                 None => {
                     if ctx.watch {
                         dashboard::collect_held();
@@ -1590,7 +1590,7 @@ async fn run_groups(
                         result = match (result, one) {
                             (Ok(all), Ok(one)) => Ok(all.into_iter().chain(one).collect()),
                             (Err(err), Ok(_)) | (Ok(_), Err(err)) => Err(err),
-                            (Err(first), Err(err)) => Err(eyre!("{first:#}; {err:#}")),
+                            (Err(first), Err(err)) => Err(err!("{first:#}; {err:#}")),
                         };
                     }
                     status.wait(dashboard::take_held());
@@ -1599,7 +1599,7 @@ async fn run_groups(
             }
         } else if inherited {
             // The parent started this run in the group's directory.
-            Err(eyre!(
+            Err(err!(
                 "this run was started for {} in {}, which is not {}",
                 name,
                 cwd.display(),
@@ -1774,7 +1774,7 @@ fn owning_group(config: &UpgradePrsConfig, branch: &str) -> Result<String> {
         .find(|name| is_branch_of(config, name, branch))
         .cloned()
         .ok_or_else(|| {
-            eyre!(
+            err!(
                 "{branch} is the branch of no [upgrade_prs] group; the groups are {}",
                 config.groups.keys().join(", ")
             )
@@ -2419,7 +2419,7 @@ impl Subject {
         // No mise functions: the template only words the subject.
         let rendered = tera::Tera::default()
             .render_str(&self.template, &context, false)
-            .map_err(|err| eyre!("{err}"))
+            .map_err(|err| err!("{err}"))
             .wrap_err_with(|| {
                 format!(
                     "[upgrade_prs] commit_message of group {}: {:?}",
@@ -2473,7 +2473,7 @@ async fn forget_upgrade() -> Result<()> {
 
 /// The tools among `tools`, by the names the config gives them, whose updates
 /// `err` says would drop a locked platform.
-fn losing_platforms(err: &eyre::Report, tools: &[String]) -> Result<Vec<HeldTool>> {
+fn losing_platforms(err: &jdx_err::Report, tools: &[String]) -> Result<Vec<HeldTool>> {
     let Some(LostPlatforms(lost)) = err.downcast_ref() else {
         return Ok(vec![]);
     };
@@ -2788,7 +2788,7 @@ fn run_child(
         bail!("the {name} group failed in {}", dir.display());
     }
     serde_json::from_slice(&output.stdout).map_err(|err| {
-        eyre!(
+        err!(
             "reading the {name} group's plan from {}: {err}",
             dir.display()
         )
@@ -3183,7 +3183,7 @@ mod tests {
             locked: vec!["1.0".into()],
             no_build: true,
         };
-        let err: eyre::Report = LostPlatforms(vec![
+        let err: jdx_err::Report = LostPlatforms(vec![
             lost("lychee", "macos-arm64"),
             lost("lychee", "linux-arm64"),
             lost("other", "macos-arm64"),
@@ -3201,7 +3201,7 @@ mod tests {
             }]
         );
         assert_eq!(losing_platforms(&err, &tools[..1]).unwrap(), []);
-        assert_eq!(losing_platforms(&eyre!("{err}"), &tools).unwrap(), []);
+        assert_eq!(losing_platforms(&err!("{err}"), &tools).unwrap(), []);
     }
 
     #[test]

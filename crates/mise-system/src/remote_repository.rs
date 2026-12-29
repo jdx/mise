@@ -1,5 +1,5 @@
 //! Transfer a pinned repository without copying its configuration or credentials.
-use eyre::{Context, Result, bail};
+use jdx_err::{Context, Result, bail};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -213,7 +213,7 @@ impl Source {
                 "create",
                 bundle
                     .to_str()
-                    .ok_or_else(|| eyre::eyre!("non-UTF8 staging path"))?,
+                    .ok_or_else(|| jdx_err::err!("non-UTF8 staging path"))?,
                 "HEAD",
                 &branch,
             ],
@@ -297,7 +297,7 @@ fn install_at(
     }
     let parent = destination
         .parent()
-        .ok_or_else(|| eyre::eyre!("missing parent directory"))?;
+        .ok_or_else(|| jdx_err::err!("missing parent directory"))?;
     if !dry_run {
         std::fs::create_dir_all(parent)?;
     }
@@ -404,7 +404,7 @@ fn install_at(
                     "--no-tags",
                     bundle
                         .to_str()
-                        .ok_or_else(|| eyre::eyre!("invalid bundle path"))?,
+                        .ok_or_else(|| jdx_err::err!("invalid bundle path"))?,
                     "HEAD",
                 ],
             )?;

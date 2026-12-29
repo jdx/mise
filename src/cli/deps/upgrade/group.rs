@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{OptionExt, Result, WrapErr, bail, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{OptionExt, Result, WrapErr, bail, err};
 use serde::{Deserialize, Serialize};
 
 use super::advisories::ActionAdvisories;
@@ -182,7 +182,7 @@ impl Security {
                 known,
                 ..
             } => {
-                let planner = planner::find(provider).ok_or_eyre("no such provider")?;
+                let planner = planner::find(provider).wrap_err("no such provider")?;
                 let root = std::env::current_dir()?;
                 match planner
                     .versions_at(&root, exclude_paths, name, &read)
@@ -1475,7 +1475,7 @@ fn merge_files(
             continue;
         }
         *now = diffy::merge(&before, now, &after).map_err(|_| {
-            eyre!(
+            err!(
                 "two updates change the same lines of {}; put them in separate groups",
                 path.display()
             )

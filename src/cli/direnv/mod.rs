@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::config::Config;
 

@@ -14,8 +14,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-use eyre::Result;
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use jdx_err::Result;
 use walkdir::WalkDir;
 
 use super::select::{self, Selection};
@@ -224,7 +224,7 @@ impl TrackedEntry {
         super::sync::layout::Roots::current()
             .branch_path(path, self.variant.as_deref())
             .ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "cannot represent tracked path {} portably",
                     display_path(path)
                 )
@@ -670,7 +670,7 @@ impl TrackedSet {
     /// rather than storing.
     pub(crate) fn refuse_unusable_exclusions(&self) -> Result<()> {
         match unusable_exclusions(&self.exclude_set()?) {
-            Some(report) => eyre::bail!(
+            Some(report) => jdx_err::bail!(
                 "{report}, so nothing is saved, applied, or published; fix or remove the pattern, then try again"
             ),
             None => Ok(()),
@@ -971,7 +971,7 @@ impl TrackedSet {
         let mut roots: BTreeMap<String, CaptureRoot> = BTreeMap::new();
         for (path, (owner, _)) in &walk.files {
             if path.to_str().is_none() {
-                eyre::bail!(
+                jdx_err::bail!(
                     "history cannot represent a non-UTF-8 filename; refusing to change its bytes"
                 );
             }
@@ -2886,7 +2886,7 @@ pub(crate) fn mode_from(
 }
 
 pub fn ensure_portable_ancestors(path: &Path) -> Result<()> {
-    eyre::ensure!(
+    jdx_err::ensure!(
         path.to_str().is_some(),
         "tracking does not support non-UTF-8 filenames"
     );
@@ -2903,7 +2903,7 @@ pub fn ensure_portable_ancestors(path: &Path) -> Result<()> {
         .filter_map(|base| relative(base).map(|rest| (base, rest)))
         .max_by_key(|(base, _)| base.components().count())
     else {
-        eyre::bail!(
+        jdx_err::bail!(
             "tracking requires a portable path under home or the mise configuration directory"
         );
     };
@@ -2914,7 +2914,7 @@ pub fn ensure_portable_ancestors(path: &Path) -> Result<()> {
     {
         ancestor.push(component);
         if file::is_symlink_or_junction(&ancestor) {
-            eyre::bail!(
+            jdx_err::bail!(
                 "cannot track {} through symlinked parent {}; explicitly track the link itself and its real target instead",
                 display_path(path),
                 display_path(&ancestor)

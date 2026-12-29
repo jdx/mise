@@ -8,7 +8,7 @@ use std::fmt;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use serde::{Deserialize, Serialize};
 
 pub use mise_config::accounts::SubordinateIdRange;
@@ -360,7 +360,7 @@ pub fn apply(
     }
     let uid = mise_util::unix_accounts::user_by_name(user)?
         .map(|user| user.uid.as_raw())
-        .ok_or_else(|| eyre::eyre!("user {user} does not exist"))?;
+        .ok_or_else(|| jdx_err::err!("user {user} does not exist"))?;
     // The account may have been removed and created again since the plan
     // looked at it; its ranges are not the ones the plan was about.
     if let Some(planned) = planned_uid
@@ -687,7 +687,7 @@ pub fn apply_defaults(
         let range = loop {
             let range = defaults.free_range(&entries, &reserved).ok_or_else(|| {
                 let (min, max) = kind.login_defs_bounds();
-                eyre::eyre!(
+                jdx_err::err!(
                     "no free range of {} IDs left between {min} and {max} in {} for new user {user}; declare `{}` for it, since mise does not give an existing user a default range later",
                     defaults.count,
                     kind.path().display(),

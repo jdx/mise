@@ -17,7 +17,7 @@ use crate::file::{self, ExtractionFormat};
 use crate::github;
 use crate::github::actions::{RUNS_PER_PAGE, WorkflowArtifact, WorkflowRun};
 use crate::toolset::ToolVersion;
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -111,7 +111,7 @@ impl UnifiedGitBackend {
             let pattern = template_string_for_target(&pattern, tv, target);
             self.pick_by_pattern(artifacts.iter(), &pattern, |a| &a.name)
                 .ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "No matching artifact found for pattern: {pattern}\nAvailable artifacts: {}",
                         names.join(", ")
                     )
@@ -128,7 +128,7 @@ impl UnifiedGitBackend {
             artifacts
                 .iter()
                 .find(|a| a.name == name)
-                .ok_or_else(|| eyre::eyre!("Auto-detected artifact not found: {name}"))?
+                .ok_or_else(|| jdx_err::err!("Auto-detected artifact not found: {name}"))?
         };
         if artifact.expired {
             bail!(expired_error(&artifact.name));
@@ -193,7 +193,7 @@ impl WorkflowSource {
                         );
                     }
                 }
-                eyre::Ok(Arc::new(artifacts))
+                jdx_err::Ok(Arc::new(artifacts))
             })
             .await?;
         Ok(artifacts.clone())
@@ -363,7 +363,8 @@ fn started_after(run: &WorkflowRun, before: jiff::Timestamp) -> bool {
 }
 
 fn compile_version_regex(pattern: &str) -> Result<Regex> {
-    Regex::new(pattern).map_err(|e| eyre::eyre!("invalid artifact_version_regex {pattern:?}: {e}"))
+    Regex::new(pattern)
+        .map_err(|e| jdx_err::err!("invalid artifact_version_regex {pattern:?}: {e}"))
 }
 
 /// The version of a run no `artifact_version_regex` names: which run it is, and of what commit.
@@ -428,7 +429,11 @@ fn refused_status(message: &str) -> Option<u16> {
 }
 
 /// Says why GitHub refused the download of a workflow artifact.
-pub(super) fn explain_download_error(err: eyre::Report, name: &str, api_url: &str) -> eyre::Report {
+pub(super) fn explain_download_error(
+    err: jdx_err::Report,
+    name: &str,
+    api_url: &str,
+) -> jdx_err::Report {
     match refused_status(&err.to_string()) {
         Some(404 | 410) => err.wrap_err(expired_error(name)),
         Some(401 | 403) if github::resolve_token_for_api_url(api_url).is_none() => {

@@ -3,7 +3,7 @@
 use crate::cmd::cmd;
 use crate::config::Settings;
 use base64::{Engine, prelude::BASE64_STANDARD};
-use eyre::Result;
+use jdx_err::Result;
 use reqwest::Url;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 

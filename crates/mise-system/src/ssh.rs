@@ -12,8 +12,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
-use eyre::{Result, WrapErr, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, WrapErr, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::host::Config;
@@ -927,7 +927,7 @@ fn lookup_account(name: &str) -> Result<Option<UserAccount>> {
         let group = mise_util::unix_accounts::group_by_gid(user.gid)?
             .map(|group| group.name)
             .ok_or_else(|| {
-                eyre::eyre!("user '{name}' has a primary group with no name; mise cannot set it")
+                jdx_err::err!("user '{name}' has a primary group with no name; mise cannot set it")
             })?;
         (user.dir, Some(user.name.clone()), Some(group))
     };

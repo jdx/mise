@@ -1,12 +1,12 @@
 //! Bind Git metadata to the immutable bytes used by the evaluator. Reading
 //! HEAD or consulting the index alone would mislabel dirty worktree files.
-use eyre::Result;
 use gix::objs::{
     Kind, Tree, WriteTo, compute_hash,
     tree::{Entry as GitEntry, EntryKind},
 };
 use jdix_nix_build::LocalFlake;
 use jdix_store::source::{Entry, LargeSource};
+use jdx_err::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 

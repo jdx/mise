@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use eyre::Result;
+use jdx_err::Result;
 use jiff::civil::date;
 use jiff::{Span, Timestamp};
 

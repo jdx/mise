@@ -7,7 +7,7 @@
 use std::process::Command;
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Settings;

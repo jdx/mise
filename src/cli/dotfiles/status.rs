@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 use serde_json::json;
 
 use crate::args::TruncateOptions;

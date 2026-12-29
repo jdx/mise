@@ -3,8 +3,8 @@
 
 use std::path::Path;
 
-use eyre::{Result, bail};
 use indexmap::{IndexMap, IndexSet};
+use jdx_err::{Result, bail};
 
 use crate::host::{Config, ConfigMap};
 use crate::resources::{ResourceId, ResourceOrigin};

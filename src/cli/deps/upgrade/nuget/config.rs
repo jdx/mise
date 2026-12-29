@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use roxmltree::Node;
 use url::Url;

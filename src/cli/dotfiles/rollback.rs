@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::system::history::replay::{self, RollbackRequest};
 

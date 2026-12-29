@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
-use eyre::{Result, bail, ensure};
+use jdx_err::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::Backend;
@@ -139,7 +139,7 @@ pub(crate) async fn install<B: Backend + ?Sized>(
     let directory = destination
         .parent()
         .and_then(Path::parent)
-        .ok_or_else(|| eyre::eyre!("invalid system install destination"))?
+        .ok_or_else(|| jdx_err::err!("invalid system install destination"))?
         .to_path_buf();
     // Validate before downloading, but the privileged helper checks again.
     validate_directory(&directory, 0)?;
@@ -270,7 +270,7 @@ fn archive(source: &Path, output: impl Write) -> Result<()> {
             if target.is_absolute() {
                 target = fs::canonicalize(&target).unwrap_or(target);
                 let within = target.strip_prefix(source).map_err(|_| {
-                    eyre::eyre!("cannot relocate external symlink {}", path.display())
+                    jdx_err::err!("cannot relocate external symlink {}", path.display())
                 })?;
                 target = relative
                     .parent()
@@ -678,7 +678,7 @@ fn unpack(input: impl Read, directory: &Path) -> Result<()> {
             let target = entry
                 .header()
                 .link_name()
-                .ok_or_else(|| eyre::eyre!("missing link target"))?
+                .ok_or_else(|| jdx_err::err!("missing link target"))?
                 .into_owned();
             safe_link(&path, &target)?;
             links.push((destination, target));

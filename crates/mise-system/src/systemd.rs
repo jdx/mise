@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use eyre::{Result, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
+use jdx_err::{Result, bail, err};
 pub use mise_config::systemd::{SystemdTomlConfig, SystemdUnitState};
 
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1022,7 +1022,7 @@ async fn is_enabled(unit: &str) -> Result<bool> {
         .kill_on_drop(true);
     let output = tokio::time::timeout(SYSTEMCTL_TIMEOUT, cmd.output())
         .await
-        .map_err(|_| eyre!("`systemctl --user {}` timed out", shell_words::join(&args)))??;
+        .map_err(|_| err!("`systemctl --user {}` timed out", shell_words::join(&args)))??;
     let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
     debug!(
         "`systemctl --user {}` state: {}",
@@ -1057,7 +1057,7 @@ async fn systemctl_status(args: &[String]) -> Result<bool> {
         .kill_on_drop(true);
     let output = tokio::time::timeout(SYSTEMCTL_TIMEOUT, cmd.output())
         .await
-        .map_err(|_| eyre!("`systemctl --user {}` timed out", shell_words::join(args)))??;
+        .map_err(|_| err!("`systemctl --user {}` timed out", shell_words::join(args)))??;
     if output.status.success() {
         return Ok(true);
     }
@@ -1083,7 +1083,7 @@ async fn systemctl(args: &[String]) -> Result<()> {
         .kill_on_drop(true);
     let output = tokio::time::timeout(SYSTEMCTL_TIMEOUT, cmd.output())
         .await
-        .map_err(|_| eyre!("`systemctl --user {}` timed out", shell_words::join(args)))??;
+        .map_err(|_| err!("`systemctl --user {}` timed out", shell_words::join(args)))??;
     if !output.status.success() {
         bail!(
             "`systemctl --user {}` failed: {}",

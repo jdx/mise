@@ -1,8 +1,8 @@
 use crate::semver::version_sort_key;
 use comfy_table::{Attribute, Cell, Color};
-use eyre::{Result, ensure};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Result, ensure};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;

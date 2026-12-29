@@ -1,5 +1,5 @@
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 use tabled::Tabled;
 
 use crate::args::BackendArg;

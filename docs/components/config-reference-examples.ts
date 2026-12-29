@@ -239,6 +239,19 @@ locked = true
 version = "latest"
 features = ["vendored-libgit2"]
 `,
+  "tools.<nix:…>": toml`
+[tools]
+"nix:ripgrep" = "latest"
+
+[tools."nix:pulumi-bin"]
+version = "latest"
+build = true
+`,
+  "tools.<nix:…>.build": toml`
+[tools."nix:pulumi-bin"]
+version = "latest"
+build = true
+`,
   "tools.<npm:…>": toml`
 [tools]
 "npm:prettier" = "3"

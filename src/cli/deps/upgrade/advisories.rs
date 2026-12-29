@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, LazyLock as Lazy, Mutex};
 
-use eyre::{Result, WrapErr, bail};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail};
 use regex::Regex;
 use semver::{Version, VersionReq};
 

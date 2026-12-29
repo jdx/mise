@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 use std::process::Command;
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -173,7 +173,7 @@ impl GithubRepo {
         // The URL can carry a token, which must not reach a log.
         let shown = mise_util::redactions::redact_url_userinfo_in_arg(remote);
         let invalid = |hint| {
-            eyre!("cannot read a GitHub repository from the {REMOTE} remote URL {shown}{hint}")
+            err!("cannot read a GitHub repository from the {REMOTE} remote URL {shown}{hint}")
         };
         let address = Address::parse(remote).ok_or_else(|| invalid(""))?;
         let host = address.host;
@@ -376,7 +376,7 @@ impl GithubRepo {
         .into_iter()
         .find(|(setting, _, _)| settings[*setting] == true)
         .map(|(_, method, name)| (method, name))
-        .ok_or_else(|| eyre!("the repository allows no merge method"))?;
+        .ok_or_else(|| err!("the repository allows no merge method"))?;
         Ok((method, name))
     }
 
@@ -577,7 +577,7 @@ impl Forge for GithubRepo {
         let id = pull
             .id
             .as_deref()
-            .ok_or_else(|| eyre!("GitHub named no node id for pull request #{}", pull.number))?;
+            .ok_or_else(|| err!("GitHub named no node id for pull request #{}", pull.number))?;
         self.graphql(
             "mutation($id: ID!) { disablePullRequestAutoMerge(input: { pullRequestId: $id }) { clientMutationId } }",
             json!({ "id": id }),
@@ -782,7 +782,7 @@ impl Forge for GithubRepo {
         let pull: serde_json::Value = self.request(Method::GET, url, None).await?;
         let sha = pull["head"]["sha"].as_str();
         Ok(sha
-            .ok_or_else(|| eyre!("GitHub did not say what commit it is at"))?
+            .ok_or_else(|| err!("GitHub did not say what commit it is at"))?
             .to_string())
     }
 
@@ -890,7 +890,7 @@ impl Forge for GithubRepo {
             .await?;
         let login = data["viewer"]["login"]
             .as_str()
-            .ok_or_else(|| eyre!("GitHub did not say whose token this is"))?;
+            .ok_or_else(|| err!("GitHub did not say whose token this is"))?;
         let name = |login: &str| login.trim_end_matches("[bot]").to_ascii_lowercase();
         Ok(user.is_some_and(|user| name(&user.login) == name(login)))
     }

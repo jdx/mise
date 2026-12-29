@@ -106,10 +106,10 @@ pub fn mark_deferred(code: &str) -> String {
 /// Fails when a marker has no partner, as when a filter in the first render cut off one end of
 /// a span, since the output can then no longer be split into code and data, and when a filter
 /// changed the code of a span, as a `{% filter upper %}` around `{{ version }}` does.
-pub fn escape_rendered_data(rendered: &str) -> eyre::Result<String> {
+pub fn escape_rendered_data(rendered: &str) -> jdx_err::Result<String> {
     let stem = DEFERRED_STEM.as_str();
     let unmatched = || {
-        eyre::eyre!(
+        jdx_err::err!(
             "a filter cut into code that mise keeps for the backend's render, such as `os()` or `version`, so that code can no longer be told apart from substituted text"
         )
     };
@@ -130,7 +130,7 @@ pub fn escape_rendered_data(rendered: &str) -> eyre::Result<String> {
             // The changed code is not quoted: a re-emitted `os()` or `arch()` call carries its
             // arguments, which can come from `env` or `vars`, and the filter that changed them
             // can also have changed them past the redaction of secrets.
-            eyre::bail!(
+            jdx_err::bail!(
                 "a filter or section changed code that mise keeps for the backend's render, such as `os()`, `arch()` or `version`; move that code out of the filter"
             );
         }
@@ -2360,7 +2360,7 @@ pub fn tera1_exec(
                 strip_shims_from_path_in(&path_val, dir.as_deref().unwrap_or(Path::new("."))),
             );
         }
-        let run_once = || -> eyre::Result<String> {
+        let run_once = || -> jdx_err::Result<String> {
             #[cfg(windows)]
             {
                 if let Some(mut c) =
@@ -2373,7 +2373,7 @@ pub fn tera1_exec(
                     }
                     let out = c.output()?;
                     if !out.status.success() {
-                        eyre::bail!(
+                        jdx_err::bail!(
                             "exec command failed: {}",
                             String::from_utf8_lossy(&out.stderr)
                         );
@@ -2521,9 +2521,9 @@ pub fn tera_exec_scoped(
                 // Run the command capturing stdout (duct `.read()` trims one
                 // trailing newline). On Windows a `cmd /c` command is passed
                 // verbatim so inner double quotes survive (#9355); non-cmd shells
-                // and Unix keep the duct path. Returns eyre::Result so it can feed
+                // and Unix keep the duct path. Returns jdx_err::Result so it can feed
                 // the cache's get_or_try_init directly.
-                let run_once = || -> eyre::Result<String> {
+                let run_once = || -> jdx_err::Result<String> {
                     #[cfg(windows)]
                     {
                         if let Some(mut c) =
@@ -2536,7 +2536,7 @@ pub fn tera_exec_scoped(
                             }
                             let out = c.output()?;
                             if !out.status.success() {
-                                eyre::bail!(
+                                jdx_err::bail!(
                                     "exec command failed: {}",
                                     String::from_utf8_lossy(&out.stderr)
                                 );

@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, err};
 use serde::Deserialize;
 
 use super::deps_upgrade::composer;
@@ -388,7 +388,7 @@ fn js_packages(file: &str, contents: &str) -> Result<Vec<Locked>> {
         "yarn.lock" => aube_lockfile::LockfileKind::Yarn,
         "npm-shrinkwrap.json" => aube_lockfile::LockfileKind::NpmShrinkwrap,
         "package-lock.json" => aube_lockfile::LockfileKind::Npm,
-        _ => return Err(eyre!("unsupported lockfile {file}")),
+        _ => return Err(err!("unsupported lockfile {file}")),
     };
     let dir = tempfile::tempdir()?;
     std::fs::write(dir.path().join(file), contents)?;

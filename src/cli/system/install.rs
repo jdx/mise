@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::config::{Config, Settings};
 use crate::system;
@@ -22,7 +22,7 @@ pub(crate) struct MacosHostReport {
     /// power setting that could not be read or set. The caller
     /// reports it after the rest of the run, so a host that needs a hand fix
     /// still converges everything else.
-    pub check_error: Option<eyre::Report>,
+    pub check_error: Option<jdx_err::Report>,
 }
 
 /// Apply `[bootstrap.settings.macos.power]` and run the
@@ -184,7 +184,7 @@ pub(crate) async fn apply_defaults(
     defaults: Vec<system::defaults::DefaultsRequest>,
     dry_run: bool,
     yes: bool,
-) -> Result<Option<eyre::Report>> {
+) -> Result<Option<jdx_err::Report>> {
     apply_defaults_with_report(defaults, dry_run, yes, true)
         .await
         .map(|(_, write_error)| write_error)
@@ -195,7 +195,7 @@ pub(crate) async fn apply_defaults_with_report(
     dry_run: bool,
     yes: bool,
     print_follow_up: bool,
-) -> Result<(BootstrapApplyReport, Option<eyre::Report>)> {
+) -> Result<(BootstrapApplyReport, Option<jdx_err::Report>)> {
     use crate::system::defaults::{self, DefaultsState};
     if defaults.is_empty() {
         return Ok(Default::default());
@@ -247,21 +247,21 @@ pub(crate) async fn apply_defaults_with_report(
     Ok((report, unwritten_error(&unwritten)))
 }
 
-fn unwritten_error(unwritten: &[system::defaults::UnwrittenDomain]) -> Option<eyre::Report> {
+fn unwritten_error(unwritten: &[system::defaults::UnwrittenDomain]) -> Option<jdx_err::Report> {
     let lines: Vec<_> = unwritten
         .iter()
         .map(|u| format!("{:#} (not written: {})", u.error, u.keys.join(", ")))
         .collect();
-    (!lines.is_empty()).then(|| eyre::eyre!("{}", lines.join("\n")))
+    (!lines.is_empty()).then(|| jdx_err::err!("{}", lines.join("\n")))
 }
 
 /// Join two failures that are reported together after the rest of a run.
 pub(crate) fn join_errors(
-    first: Option<eyre::Report>,
-    second: Option<eyre::Report>,
-) -> Option<eyre::Report> {
+    first: Option<jdx_err::Report>,
+    second: Option<jdx_err::Report>,
+) -> Option<jdx_err::Report> {
     match (first, second) {
-        (Some(first), Some(second)) => Some(eyre::eyre!("{first:#}\n{second:#}")),
+        (Some(first), Some(second)) => Some(jdx_err::err!("{first:#}\n{second:#}")),
         (first, second) => first.or(second),
     }
 }

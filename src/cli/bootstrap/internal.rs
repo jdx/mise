@@ -2,7 +2,7 @@
 //! child process to apply or inspect a plan it passes on stdin, and
 //! `__service-exec`, which a Windows user service's task starts.
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::system;
 

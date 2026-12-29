@@ -15,8 +15,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail};
 use jiff::Timestamp;
 use semver::Version;
 use serde::Deserialize;
@@ -861,7 +861,7 @@ impl ProjectLock {
 
     /// Whether `err`, which is Go's, is about a newer release, and the project
     /// allows that one.
-    pub(super) fn asked_go(&self, go: &Go, err: &eyre::Report) -> Result<NewerGo> {
+    pub(super) fn asked_go(&self, go: &Go, err: &jdx_err::Report) -> Result<NewerGo> {
         let Some(toolchain) = &go.toolchain else {
             return Ok(NewerGo::No);
         };

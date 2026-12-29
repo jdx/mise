@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use packslip::model::{Artifact, Resource, ResourceSource, Statement, resource_fits};
 use packslip::{ResourceFile, ResourceFiles};
 use reqwest::header::HeaderMap;
@@ -192,17 +192,17 @@ fn headers_for(url: &str) -> Result<HeaderMap> {
 enum Unreachable {
     /// The request failed outright — for a private repository, the 404 GitHub
     /// answers a browser-facing release URL with.
-    Failed(eyre::Report),
+    Failed(jdx_err::Report),
     /// The request succeeded and GitHub returned its sign-in page instead of
     /// the file, which is the other way it refuses a private release.
     SignIn,
 }
 
 impl Unreachable {
-    fn into_error(self, url: &str) -> eyre::Report {
+    fn into_error(self, url: &str) -> jdx_err::Report {
         match self {
             Self::Failed(err) => err,
-            Self::SignIn => eyre!(
+            Self::SignIn => err!(
                 "GitHub answered {url} with its sign-in page instead of the file, so the token mise is using cannot read that repository"
             ),
         }
@@ -1560,7 +1560,7 @@ pub(crate) async fn fetch_github_config(
     // As text, so that a listing over its own limit does not pass for a file over `max_bytes`.
     let listing = github::list_repo_dir(source.api_url, repo, commit, dir)
         .await
-        .map_err(|err| eyre!("{err:#}"))?;
+        .map_err(|err| err!("{err:#}"))?;
     let is_file = listing.entries.iter().any(|entry| {
         entry.name == name && repo_entry_action(name, &entry.kind) == RepoEntryAction::Download
     });
@@ -2306,9 +2306,9 @@ fn derive_from_spec(format: &str, bin: &str, spec: &Path, shell: &str) -> Result
     // falls through to another resource source.
     file::read_to_string(spec)?
         .parse::<usage::Spec>()
-        .map_err(|err| eyre!("invalid usage specification: {err}"))?;
+        .map_err(|err| err!("invalid usage specification: {err}"))?;
     let shell = usage_rs::complete::Shell::from_name(shell)
-        .ok_or_else(|| eyre!("unsupported completion shell: {shell}"))?;
+        .ok_or_else(|| err!("unsupported completion shell: {shell}"))?;
     let path = completions::encode_spec_path(spec);
     let script = usage_rs::script::script_for("mise", bin, shell);
     Ok(script.replace(
@@ -2487,7 +2487,7 @@ async fn find_completion(
     // cached beside the install so the command runs once per version and
     // shell rather than at every tab.
     let bin = completion_bin(&statement, Some(command)).ok_or_else(|| {
-        eyre!(
+        err!(
             "{} provides several executables; name the command to complete",
             tv.style()
         )
@@ -5140,7 +5140,7 @@ mod tests {
         file::write(staging.join("SKILL.md"), "# partial").unwrap();
         let target = dir.path().join("skills/probe");
 
-        assert!(into_place(&staging, &target, Err(eyre!("listing traversal failed"))).is_err());
+        assert!(into_place(&staging, &target, Err(err!("listing traversal failed"))).is_err());
         assert!(
             !target.exists(),
             "a failed traversal must not publish SKILL.md"

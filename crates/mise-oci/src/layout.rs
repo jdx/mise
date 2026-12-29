@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::manifest::{
@@ -65,7 +65,7 @@ impl ImageLayout {
         h.update(bytes);
         let actual = format!("sha256:{}", crate::layer::hex_encode(&h.finalize()));
         if actual != digest {
-            eyre::bail!("blob digest mismatch: got {actual}, expected {digest}");
+            jdx_err::bail!("blob digest mismatch: got {actual}, expected {digest}");
         }
         self.store_blob(digest, bytes)
     }
@@ -167,14 +167,14 @@ impl ImageLayout {
 /// would be used directly as a filesystem path component.
 pub(crate) fn validate_sha256_digest(digest: &str) -> Result<()> {
     let Some(hex) = digest.strip_prefix("sha256:") else {
-        eyre::bail!("invalid blob digest (expected sha256: prefix): {digest}");
+        jdx_err::bail!("invalid blob digest (expected sha256: prefix): {digest}");
     };
     if hex.len() != 64
         || !hex
             .chars()
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
     {
-        eyre::bail!("invalid blob digest (expected 64 lowercase hex chars): {digest}");
+        jdx_err::bail!("invalid blob digest (expected 64 lowercase hex chars): {digest}");
     }
     Ok(())
 }

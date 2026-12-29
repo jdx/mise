@@ -1,7 +1,7 @@
 use super::CACHE;
 use crate::lockfile::PlatformInfo;
-use eyre::{Result, ensure, eyre};
 use jdix_lib::nix::catalog::{self, InstallRecord, Shard};
+use jdx_err::{Result, ensure, err};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,11 +25,11 @@ impl Source {
             Some(name) if name == "nixpkgs" => Ok(Self::Nixpkgs),
             #[cfg(not(nix_store))]
             Some(name) if name == "nixpkgs" => {
-                eyre::bail!(
+                jdx_err::bail!(
                     "MISE_NIX_INDEX=nixpkgs requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
                 )
             }
-            _ => eyre::bail!("MISE_NIX_INDEX must be hosted or nixpkgs"),
+            _ => jdx_err::bail!("MISE_NIX_INDEX must be hosted or nixpkgs"),
         }
     }
 
@@ -44,7 +44,7 @@ mod native;
 #[cfg(all(test, nix_store))]
 pub(super) use native::fallback_error;
 #[cfg(nix_store)]
-pub(super) use native::{explain_not_built, left_out};
+pub(super) use native::{explain_not_built, is_build, left_out, to_build};
 
 enum Record {
     Indexed(Box<InstallRecord>),
@@ -63,6 +63,9 @@ pub(super) struct Output {
     url: Option<String>,
     platform: &'static str,
     identity: String,
+    /// The cache did not have it when it was selected, so mise may build it.
+    #[cfg(nix_store)]
+    build: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -82,7 +85,7 @@ fn target(name: &str, platform: &str) -> Result<(&'static str, &'static str)> {
     }
 }
 
-pub(super) fn unsupported(name: &str, platform: &str) -> eyre::Report {
+pub(super) fn unsupported(name: &str, platform: &str) -> jdx_err::Report {
     crate::errors::Error::UnsupportedTarget(format!(
         "no indexed Nix output for nix:{name} on {platform}"
     ))
@@ -93,7 +96,7 @@ pub(super) fn unsupported(name: &str, platform: &str) -> eyre::Report {
 // output on replay, including when a newer version has become preferred.
 fn preferred<'a>(name: &str, record: Option<&'a InstallRecord>) -> Result<(&'a str, &'a str)> {
     let r = &record
-        .ok_or_else(|| eyre!("ambiguous Nix version preference for {name}"))?
+        .ok_or_else(|| err!("ambiguous Nix version preference for {name}"))?
         .resolution;
     ensure!(
         r.tool == name && r.attr == name && matches!(r.output.as_str(), "bin" | "out"),
@@ -127,7 +130,7 @@ pub(super) fn check_entry(name: &str, platform: &str, info: Option<&PlatformInfo
     }
     match source {
         #[cfg(nix_store)]
-        Source::Nixpkgs => eyre::bail!("missing nixpkgs lock"),
+        Source::Nixpkgs => jdx_err::bail!("missing nixpkgs lock"),
         Source::Automatic | Source::Hosted => {
             target(name, platform)?;
             check_hosted_pin(info)
@@ -145,7 +148,9 @@ pub(super) fn only_hosted() -> bool {
 /// [Output::lock] writes: locking downloads any other artifact without a strong checksum, and
 /// in safe mode nobody has reviewed the URLs of the entry.
 pub(super) fn unevaluated(info: &PlatformInfo) -> Option<PlatformInfo> {
-    check_pin(Some(info), "nixpkgs-v1-sha256:").ok()?;
+    ["nixpkgs-v1-sha256:", "nixpkgs-build-v1-sha256:"]
+        .into_iter()
+        .find(|prefix| check_pin(Some(info), prefix).is_ok())?;
     Some(PlatformInfo {
         url: info.url.clone(),
         checksum: info.checksum.clone(),
@@ -161,13 +166,13 @@ pub(super) fn receipt(info: &PlatformInfo) -> Result<String> {
     let identity = info
         .nix_record
         .as_deref()
-        .ok_or_else(|| eyre!("missing Nix record"))?;
+        .ok_or_else(|| err!("missing Nix record"))?;
     #[cfg(nix_store)]
-    if identity.starts_with(native::PREFIX) {
+    if identity.starts_with(native::PREFIX) || is_build(Some(info)) {
         let checksum = info
             .checksum
             .as_deref()
-            .ok_or_else(|| eyre!("missing nixpkgs checksum"))?;
+            .ok_or_else(|| err!("missing nixpkgs checksum"))?;
         return Ok(format!("{identity}\n{checksum}"));
     }
     Ok(identity.to_owned())
@@ -198,7 +203,7 @@ fn check_pin(info: Option<&PlatformInfo>, record_prefix: &str) -> Result<()> {
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         })
     }
-    let info = info.ok_or_else(|| eyre::eyre!("missing Nix lock entry"))?;
+    let info = info.ok_or_else(|| jdx_err::err!("missing Nix lock entry"))?;
     ensure!(
         digest(info.nix_record.as_deref(), record_prefix),
         "missing or invalid Nix record in mise.lock"
@@ -222,7 +227,8 @@ impl Output {
         let source = Source::configured()?;
         #[cfg(nix_store)]
         if native::replay(source, locked)? {
-            return native::evaluate(name, platform, Some(version), locked, _suggest).await;
+            let output = native::evaluate(name, platform, Some(version), locked, _suggest).await?;
+            return Ok(output.with_build(is_build(locked)));
         }
         let automatic = source.allows_fallback(locked);
         let exact = version.to_owned();
@@ -295,7 +301,7 @@ impl Output {
         #[cfg(not(nix_store))]
         {
             let _ = (platform, system, read);
-            eyre::bail!(
+            jdx_err::bail!(
                 "the hosted Nix index requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
             )
         }
@@ -359,7 +365,9 @@ impl Output {
         locked: Option<&PlatformInfo>,
     ) -> Result<Self> {
         let output = if native::replay(Source::configured()?, locked)? {
-            native::evaluate(name, platform, Some(version), locked, false).await?
+            native::evaluate(name, platform, Some(version), locked, false)
+                .await?
+                .with_build(is_build(locked))
         } else {
             let (platform, system) = target(name, platform)?;
             super::hosted::with_cached(name, system, |shard| {
@@ -399,12 +407,14 @@ impl Output {
             })?;
         let record = pin.record().clone();
         let key = jdix_lib::narinfo_path(&record.resolution.store_path)
-            .ok_or_else(|| eyre!("invalid Nix output path for {name}"))?;
+            .ok_or_else(|| err!("invalid Nix output path for {name}"))?;
         Ok(Self {
             identity: identity(&record)?,
             record: Record::Indexed(Box::new(record)),
             url: Some(format!("{CACHE}/{key}")),
             platform,
+            #[cfg(nix_store)]
+            build: false,
         })
     }
 
@@ -420,6 +430,50 @@ impl Output {
                 shard, &r.tool, &r.system, &r.attr, &r.version, &r.output, record,
             )?))
         })
+    }
+
+    /// Whether mise builds it if the cache still does not have it.
+    #[cfg(nix_store)]
+    pub(super) fn is_build(&self) -> bool {
+        self.build
+    }
+
+    /// What the hosted index has, the cache has, so only a package from nixpkgs changes.
+    #[cfg(nix_store)]
+    pub(super) fn with_build(mut self, build: bool) -> Self {
+        if let Record::Native(_) = self.record {
+            let prefix = if build {
+                native::BUILD_PREFIX
+            } else {
+                native::PREFIX
+            };
+            self.identity = format!("{prefix}{}", self.metadata_key());
+            self.build = build;
+        }
+        self
+    }
+
+    /// Ask the cache for the package, and select a build if it surely has none. Any other
+    /// answer than that is no reason to build.
+    #[cfg(nix_store)]
+    pub(super) async fn or_build(self) -> Result<Self> {
+        let Some(tool) = self.tool() else {
+            return Ok(self);
+        };
+        let path = tool.output().record().store_path.clone();
+        let fetch = super::install::transport();
+        let missing =
+            tokio::task::spawn_blocking(move || super::install::is_missing(fetch, &path)).await??;
+        Ok(self.with_build(missing))
+    }
+
+    /// The package, if it was selected by evaluating nixpkgs.
+    #[cfg(nix_store)]
+    pub(super) fn tool(&self) -> Option<&jdix_lib::nix::nixpkgs::Tool> {
+        match &self.record {
+            Record::Native(tool) => Some(tool),
+            Record::Indexed(_) => None,
+        }
     }
 
     pub(super) fn version(&self) -> &str {
@@ -452,7 +506,7 @@ impl Output {
     pub(super) fn metadata_key(&self) -> &str {
         match &self.record {
             Record::Indexed(record) => &record.narinfo_sha256,
-            Record::Native(_) => self.identity.strip_prefix(native::PREFIX).unwrap(),
+            Record::Native(_) => self.identity.rsplit(':').next().unwrap(),
         }
     }
 

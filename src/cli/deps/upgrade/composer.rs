@@ -9,9 +9,9 @@ use std::process::Command;
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
-use eyre::{OptionExt, Result, WrapErr, bail, ensure};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use itertools::Itertools;
+use jdx_err::{OptionExt, Result, WrapErr, bail, ensure};
 use jiff::Timestamp;
 use regex::Regex;
 use serde::Deserialize;
@@ -500,7 +500,7 @@ struct Conflict(String);
 
 /// Whether `err` says that no versions fit together, and not that Composer
 /// could not tell, such as when a repository does not answer.
-fn is_conflict(err: &eyre::Report) -> bool {
+fn is_conflict(err: &jdx_err::Report) -> bool {
     /// About a `--with` that leaves nothing of a requirement, found before
     /// Composer looks for versions.
     const APART: &str = "must be a subset of the constraint in your composer.json";
@@ -603,7 +603,7 @@ impl Update<'_> {
     }
 
     fn command(&self, manifest: &Path) -> Result<Command> {
-        let mut cmd = self.tools.command("composer", self.root).ok_or_eyre(
+        let mut cmd = self.tools.command("composer", self.root).wrap_err(
             "Composer is not installed; add it with `mise use composer`, and PHP to run it",
         )?;
         for key in [
@@ -644,7 +644,7 @@ impl Update<'_> {
         let output = tools::run(cmd.arg("--version"), "composer --version")?;
         let text = String::from_utf8_lossy(&output.stdout);
         let found = release(&text).ok_or_else(|| {
-            eyre::eyre!("cannot read the version of Composer in {:?}", text.trim())
+            jdx_err::err!("cannot read the version of Composer in {:?}", text.trim())
         })?;
         let needs = |(major, minor): (u64, u64), what: &str| {
             ensure!(
@@ -1122,7 +1122,7 @@ impl Update<'_> {
     /// is in the way of the rest, which can need each other. Otherwise, each is
     /// added to the ones before it.
     fn fitting(&self, raises: Vec<Raise>, held: &BTreeSet<String>) -> Result<Vec<Raise>> {
-        let keeping = |raise: &Raise, err: eyre::Report| {
+        let keeping = |raise: &Raise, err: jdx_err::Report| {
             let Required { name, text, .. } = &raise.from;
             warn!("keeping {name} {text}: other packages do not allow a newer one");
             debug!("{err:#}");
@@ -1133,7 +1133,7 @@ impl Update<'_> {
                 let one = rest.remove(at);
                 match self.resolve(&rest, held) {
                     Ok(_) => {
-                        keeping(&one, eyre::eyre!("the others fit without it"));
+                        keeping(&one, jdx_err::err!("the others fit without it"));
                         return Ok(rest);
                     }
                     Err(err) if !is_conflict(&err) => return Err(err),
@@ -1348,7 +1348,7 @@ fn without_own_bump(manifest: &str) -> Result<String> {
         (None, _) => {
             let start = manifest
                 .find('{')
-                .ok_or_eyre("composer.json is not a table")?;
+                .wrap_err("composer.json is not a table")?;
             let comma = if doc.is_empty() { "" } else { "," };
             text.insert_str(start + 1, &format!(r#""config":{{{OFF}}}{comma}"#));
         }

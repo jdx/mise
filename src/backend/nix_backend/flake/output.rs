@@ -3,11 +3,11 @@
 pub(super) use super::super::install::is_miss;
 use super::super::{gc, roots};
 use super::runtime::{self, Lease, Runtime, private_dir};
-use eyre::{Result, ensure};
 use jdix_lib::nix::{Client, Report};
 use jdix_nix_build::{
     AppProgram, ClosurePlan, FlakeClosure, ResolvedInstallable, SubstitutionReceipt,
 };
+use jdx_err::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -256,7 +256,7 @@ pub(super) fn selected(report: &Report, logical: &str) -> Result<PathBuf> {
         .objects
         .first()
         .filter(|object| object.source.store_path == logical)
-        .ok_or_else(|| eyre::eyre!("unexpected Nix package output"))?;
+        .ok_or_else(|| jdx_err::err!("unexpected Nix package output"))?;
     Ok(selected.path.clone())
 }
 

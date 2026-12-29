@@ -11,11 +11,11 @@ use crate::hash;
 use crate::rand::random_string;
 use crate::task::Task;
 use crate::task::workspace::uv;
-use eyre::Result;
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use itertools::Itertools;
+use jdx_err::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -132,7 +132,7 @@ fn listed_metadata(file: &Path, walk_errors: WalkErrors) -> Result<Option<fs::Me
         {
             Ok(None)
         }
-        Err(err) => Err(eyre::eyre!("cannot read {}: {err}", display_path(file))),
+        Err(err) => Err(jdx_err::err!("cannot read {}: {err}", display_path(file))),
     }
 }
 

@@ -8,10 +8,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use eyre::{Result, bail};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use jiff::Timestamp;
 
 use super::DepsUpgrade;
@@ -94,7 +94,7 @@ pub(super) struct Release {
 
 /// The status a server answered with, if `err` is about that. Not from what it
 /// says: the name of a package in it can have a number too.
-pub(super) fn status(err: &eyre::Report) -> Option<u16> {
+pub(super) fn status(err: &jdx_err::Report) -> Option<u16> {
     let mut statuses = err
         .chain()
         .filter_map(|err| err.downcast_ref::<reqwest::Error>()?.status());
@@ -502,7 +502,7 @@ mod tests {
 
     #[test]
     fn a_number_in_a_message_is_no_status() {
-        let err = eyre::eyre!("https://a.example/acme.404/index.json timed out");
+        let err = jdx_err::err!("https://a.example/acme.404/index.json timed out");
         assert_eq!(status(&err), None);
     }
 }

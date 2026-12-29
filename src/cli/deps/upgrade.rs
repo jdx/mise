@@ -31,8 +31,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use eyre::{Result, WrapErr, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, WrapErr, bail};
 
 use crate::config::{Config, Settings, SettingsExt};
 use crate::deps::{DepsCommand, DepsEngine};
@@ -796,7 +796,7 @@ impl ProjectLock {
             let path = dir
                 .strip_prefix(&base)?
                 .to_str()
-                .ok_or_else(|| eyre::eyre!("workspace path is not UTF-8"))?;
+                .ok_or_else(|| jdx_err::err!("workspace path is not UTF-8"))?;
             let exclude = if dir == project { "" } else { "!" };
             let suffix = if path.is_empty() { "" } else { "/" };
             args.push(format!("--filter={exclude}./{path}{suffix}"));
@@ -1024,7 +1024,7 @@ fn aube_members(root: &Path) -> Result<Vec<PathBuf>> {
     // Match aube's CLI, including parent-relative workspace patterns.
     // Its default discovery returns lexical paths, even for symlinked members.
     aube::embed::discover_workspace_packages(root, Default::default())
-        .map_err(|err| eyre::eyre!("discovering aube workspace members: {err}"))?
+        .map_err(|err| jdx_err::err!("discovering aube workspace members: {err}"))?
         .into_iter()
         .map(|path| Ok(path.canonicalize()?))
         .collect()
@@ -1313,7 +1313,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
             let exe = std::env::current_exe()?
                 .into_os_string()
                 .into_string()
-                .map_err(|_| eyre::eyre!("mise executable path is not UTF-8"))?;
+                .map_err(|_| jdx_err::err!("mise executable path is not UTF-8"))?;
             (exe, description)
         } else {
             (

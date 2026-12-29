@@ -19,8 +19,8 @@ use std::sync::{Arc, LazyLock as Lazy, Mutex};
 use aube_registry::NetworkMode;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::NpmConfig;
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 use serde::Deserialize;
 use url::Url;
 
@@ -147,7 +147,7 @@ pub(crate) fn serves_unrevalidated_packuments() -> bool {
 
 impl RegistryContext {
     fn client(&self) -> Result<&RegistryClient> {
-        self.client.as_ref().map_err(|err| eyre::eyre!("{err}"))
+        self.client.as_ref().map_err(|err| jdx_err::err!("{err}"))
     }
 }
 
@@ -560,7 +560,7 @@ pub(crate) async fn get_text_for_package(
     name: &str,
     url: &str,
 ) -> Result<String> {
-    eyre::ensure!(!Settings::get().offline(), "offline mode is enabled");
+    jdx_err::ensure!(!Settings::get().offline(), "offline mode is enabled");
     let context = context(config).await?;
     let response = context
         .client()?
@@ -592,7 +592,7 @@ pub(crate) async fn download_tarball(
     let metadata = client.fetch_single_version_metadata(name, version).await?;
     let dist = metadata
         .dist
-        .ok_or_else(|| eyre::eyre!("npm package {name}@{version} has no dist metadata"))?;
+        .ok_or_else(|| jdx_err::err!("npm package {name}@{version} has no dist metadata"))?;
     let bytes = client.fetch_tarball_bytes(&dist.tarball, false).await?;
     crate::file::write(path, bytes)?;
     Ok(())

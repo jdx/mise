@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use mise_ui::progress_report::SingleReport;
 use mise_util::http::{HTTP, HTTP_FETCH};
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};

@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use eyre::{OptionExt, Result, WrapErr, ensure, eyre};
 use futures_util::{StreamExt, TryStreamExt, stream};
+use jdx_err::{OptionExt, Result, WrapErr, ensure, err};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::OnceCell;
@@ -109,7 +109,7 @@ async fn json<T: DeserializeOwned>(source: &Source, url: &Url) -> Result<Option<
             // The status in it still counts.
             Some(query) => match err.downcast::<reqwest::Error>() {
                 Ok(err) => err.without_url().into(),
-                Err(err) => eyre!("{}", format!("{err:#}").replace(query, "..")),
+                Err(err) => err!("{}", format!("{err:#}").replace(query, "..")),
             },
             None => err,
         }),
@@ -140,12 +140,12 @@ async fn lists(source: &Source, feed: &Url) -> Result<Url> {
     }
     let service: Service = json(source, feed)
         .await?
-        .ok_or_eyre("there is no package source at its address")?;
+        .wrap_err("there is no package source at its address")?;
     let mut kinds = LISTS.iter().filter_map(|kind| {
         let mut resources = service.resources.iter();
         resources.find(|resource| resource.kind.has(kind))
     });
-    let list = kinds.next().ok_or_eyre("it does not list versions")?;
+    let list = kinds.next().wrap_err("it does not list versions")?;
     let list = follow(feed, &format!("{}/", list.id.trim_end_matches('/')))?;
     known.insert(source.clone(), list.clone());
     Ok(list)
@@ -177,10 +177,10 @@ async fn ask(
             if let Some(leaves) = page.items {
                 return Ok(leaves);
             }
-            let link = page.id.ok_or_eyre("the list of versions has a gap")?;
+            let link = page.id.wrap_err("the list of versions has a gap")?;
             let page: Option<Page> = json(source, &follow(&list, &link)?).await?;
             page.and_then(|page| page.items)
-                .ok_or_eyre("the list of versions has a gap")
+                .wrap_err("the list of versions has a gap")
         })
         .buffered(PAGES)
         .try_collect()

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::args::ToolArg;
 use crate::cli::lock::Lock;

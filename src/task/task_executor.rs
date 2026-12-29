@@ -21,7 +21,7 @@ use crate::task::{FailedTasks, Task, TaskCacheMode, TaskCacheOutput};
 use crate::task::{TaskCompletionState, TaskDependencyState, TaskTemplateExtras};
 use crate::toolset::Toolset;
 use crate::ui::{style, time};
-use eyre::{Context, Report, Result};
+use jdx_err::{Context, Report, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -747,7 +747,7 @@ impl TaskExecutor {
         // A task without `interactive` holds the terminal shared with other tasks, so an
         // interactive task it covers could only take it by waiting on its own parent.
         if task.interactive && covered == Cover::Shared {
-            eyre::bail!(
+            jdx_err::bail!(
                 "task {}: an interactive task cannot run from a `run` entry of a locked task \
                  that is not interactive; set `interactive = true` on the task that holds the lock",
                 task.name
