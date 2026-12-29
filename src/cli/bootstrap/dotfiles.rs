@@ -26,14 +26,18 @@ use crate::system::hooks::{BootstrapHook, BootstrapHookPhase, check_accounts};
 pub(super) struct DryRunTexts {
     bodies: indexmap::IndexMap<PathBuf, String>,
     unavailable: HashSet<PathBuf>,
+    /// the paths the main config has had for these files, also once a pass has
+    /// taken a file out of it
+    main_paths: HashSet<PathBuf>,
     pub(super) changes: config::DryRunChanges,
 }
 
 impl DryRunTexts {
     /// The paths of the config file that an entry calls `target`, or `None`
-    /// when the simulation does not follow that file.
+    /// when the simulation does not follow that file. The first one is the main
+    /// config's.
     fn config_paths(
-        &self,
+        &mut self,
         config: &Config,
         target: &std::path::Path,
     ) -> Option<indexmap::IndexSet<PathBuf>> {
@@ -42,7 +46,21 @@ impl DryRunTexts {
         std::iter::once(target)
             .chain(paths.iter().map(PathBuf::as_path))
             .any(|path| is_simulated_config_target(config, path))
-            .then_some(paths)
+            .then(|| self.main_path_first(paths))
+    }
+
+    /// The same file keeps the path that it first had in the main config, so a
+    /// pass that writes a file puts it where an earlier one took it out.
+    fn main_path_first(
+        &mut self,
+        mut paths: indexmap::IndexSet<PathBuf>,
+    ) -> indexmap::IndexSet<PathBuf> {
+        if let Some(i) = paths.iter().position(|path| self.main_paths.contains(path)) {
+            paths.move_index(i, 0);
+        } else if let Some(path) = paths.first() {
+            self.main_paths.insert(path.clone());
+        }
+        paths
     }
 
     /// Take a file out of the simulated config. `body` is the text a later edit
@@ -343,4 +361,35 @@ pub(crate) async fn run_dotfiles_apply(cmd: DotfilesApply) -> Result<()> {
         run_bootstrap_hooks(&config, &hooks, BootstrapHookPhase::PostDotfiles, dry_run).await
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file that one pass removes and a later one writes goes back to the
+    /// path the main config had for it, whatever path the later pass finds first.
+    #[test]
+    fn test_dry_run_write_after_a_removal_keeps_the_main_path() {
+        let [linked, real] = ["/link/mise.toml", "/root/mise.toml"].map(PathBuf::from);
+        let mut texts = DryRunTexts::default();
+        let mut config_files = config::ConfigMap::new();
+
+        let paths = texts.main_path_first([linked.clone(), real.clone()].into());
+        texts
+            .write(&mut config_files, paths.clone(), "[vars]\nx = \"old\"\n")
+            .unwrap();
+        texts.remove(&mut config_files, paths, Some(""));
+        assert!(config_files.is_empty());
+        assert!(texts.changes.root_files.is_empty());
+        assert_eq!(texts.changes.removed.len(), 2);
+
+        let paths = texts.main_path_first([real.clone(), linked.clone()].into());
+        texts
+            .write(&mut config_files, paths, "[vars]\nx = \"new\"\n")
+            .unwrap();
+        assert!(config_files.keys().eq([&linked]));
+        assert!(texts.changes.root_files.keys().eq([&real]));
+        assert!(texts.changes.removed.is_empty());
+    }
 }
