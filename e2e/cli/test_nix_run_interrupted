@@ -88,6 +88,20 @@ nothing_left() {
   done
   fail "[$*] left $(markers) markers and $(pgrep -af "$token" || true): $(<log)"
 }
+# As if the markers were from before a restart of the computer.
+restart() {
+  python3 - "$store" <<'PY'
+import glob, os, sys
+for marker in glob.glob(sys.argv[1] + "/.mise-running-*"):
+    try:
+        saved = os.getxattr(marker, "user.mise.boot").decode().split()
+    except OSError:
+        sys.exit(0)
+    saved[1] = "2f0c8d1e-6a51-4d0b-9c3e-0a7be4d15f62"
+    os.setxattr(marker, "user.mise.boot", " ".join(saved).encode())
+print("yes")
+PY
+}
 # HOW SIGNAL MODE STATUS WHAT-IT-SAYS [--sandbox]
 stop() {
   local status said
@@ -121,7 +135,14 @@ for sandbox in "" --sandbox; do
   [[ $(markers) == 1 ]] || fail "there are $(markers) markers after a second signal"
   assert_contains "mise nix store gc 2>&1 || true" "rm $store/.mise-running-"
   pkill -KILL -f "$token" || true
-  rm "$store"/.mise-running-*
+  # After a restart of the computer it stops nothing. mise saves which boot it is where that
+  # is certain, which is not so in most containers.
+  if [[ $(restart) == yes ]]; then
+    assert_succeed "mise nix store gc"
+    [[ $(markers) == 0 ]] || fail "a marker from before a restart is still there"
+  else
+    rm "$store"/.mise-running-*
+  fi
 done
 
 # What the program leaves in the background goes on, and the marker stays until it ends.

@@ -408,7 +408,7 @@ impl NixStoreRemoval {
             Ok(_) => {
                 let guard = open_directory(&store)?;
                 try_lock_exclusive(&guard, &store)?;
-                Self::check_no_running_markers(root, &store)?;
+                Self::check_no_running_markers(root, &store, Some(&guard))?;
                 Some(guard)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
@@ -419,7 +419,7 @@ impl NixStoreRemoval {
         // Scan it without locking `/nix/store`.
         if let Some(system) = system_store {
             match system.symlink_metadata() {
-                Ok(meta) if meta.is_dir() => Self::check_no_running_markers(root, system)?,
+                Ok(meta) if meta.is_dir() => Self::check_no_running_markers(root, system, None)?,
                 Ok(_) => {}
                 Err(err)
                     if err.kind() == std::io::ErrorKind::NotFound
@@ -433,9 +433,10 @@ impl NixStoreRemoval {
         Ok(guard)
     }
 
-    fn check_no_running_markers(root: &Path, store: &Path) -> Result<()> {
+    fn check_no_running_markers(root: &Path, store: &Path, lock: Option<&File>) -> Result<()> {
         super::super::flake::check_no_markers(
             store,
+            lock,
             &format!("{} can't be removed", root.display()),
         )
     }

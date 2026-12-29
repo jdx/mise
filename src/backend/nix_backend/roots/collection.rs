@@ -357,6 +357,10 @@ pub(in crate::backend::nix_backend) fn lock_runtime(root: &Path) -> Result<Optio
     }
     private(&path)?;
     let guard = exclusive(&path)?;
-    super::super::flake::check_no_markers(&path, "the Nix store can't be cleaned up")?;
+    super::super::flake::check_no_markers(
+        &path,
+        Some(&guard),
+        "the Nix store can't be cleaned up",
+    )?;
     Ok(Some(guard))
 }

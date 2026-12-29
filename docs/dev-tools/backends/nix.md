@@ -810,7 +810,14 @@ the grace timer. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
 If mise is killed, or the computer loses power, while a Nix build, program or shell runs, mise
 can't know whether parts of it still run and use the store. Cleanup then stops until you delete
 the file that the error names. Before you do, close every program that mise started from the Nix
-store and let other mise commands finish, or restart the computer. On Linux, Ctrl+C, `SIGTERM`
+store and let other mise commands finish, or restart the computer.
+
+After a restart, mise ignores and removes such a file by itself, but only if it is certain that
+it's still the same computer and that the store is on a local disk (ext4, XFS or APFS). It is
+not certain in most containers, on a network or shared folder, without a valid
+`/etc/machine-id` on Linux, or for a file that an older mise left. Delete the file yourself then.
+
+On Linux, Ctrl+C, `SIGTERM`
 and `SIGHUP` end a build in order, so they leave no such file. A second Ctrl+C exits without
 waiting for that. While such a file is older than a day, mise warns about it at most once a day.
 

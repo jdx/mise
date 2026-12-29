@@ -10,6 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod boot;
 #[cfg(target_os = "linux")]
 pub(super) mod interrupt;
 mod lease;

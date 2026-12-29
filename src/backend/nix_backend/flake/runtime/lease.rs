@@ -29,8 +29,17 @@ pub fn close_system_store() -> Result<()> {
 }
 
 /// Fail with `refusal` if a workload marks `store`. Whether it still runs is not provable
-/// here, so only a person can clear a marker that a killed mise left behind.
-pub(in super::super::super) fn check_no_markers(store: &Path, refusal: &str) -> Result<()> {
+/// here, so only a person can clear a marker that a killed mise left behind,
+/// unless the computer has restarted since. `lock` is the exclusive lock on `store`, if the
+/// caller holds it. Only then are markers from before a restart removed. Without it all count.
+pub(in super::super::super) fn check_no_markers(
+    store: &Path,
+    lock: Option<&File>,
+    refusal: &str,
+) -> Result<()> {
+    if let Some(lock) = lock {
+        remove_ended(store, lock)?;
+    }
     let markers = markers(store)?;
     ensure!(
         markers.is_empty(),
@@ -58,6 +67,49 @@ fn markers(store: &Path) -> io::Result<Vec<PathBuf>> {
     }
     markers.sort();
     Ok(markers)
+}
+
+/// Remove the markers from before a restart of the computer. The caller holds `lock`
+/// exclusively. A command makes its marker under a shared lock, so none can appear meanwhile.
+fn remove_ended(store: &Path, lock: &File) -> Result<()> {
+    let (held, current) = (lock.metadata()?, store.symlink_metadata()?);
+    ensure!(
+        (held.dev(), held.ino()) == (current.dev(), current.ino()),
+        "Nix runtime store changed while it was locked"
+    );
+    let mut removed = false;
+    for path in markers(store)? {
+        match remove_if_ended(&path) {
+            Ok(false) => (),
+            Ok(true) => {
+                debug!("removed {}, as the computer has restarted", path.display());
+                removed = true;
+            }
+            // Then it counts.
+            Err(err) => debug!("can't check {}: {err}", path.display()),
+        }
+    }
+    if removed {
+        gc::sync_dir(store)?;
+    }
+    Ok(())
+}
+
+fn remove_if_ended(path: &Path) -> io::Result<bool> {
+    let marker = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let (held, current) = (marker.metadata()?, path.symlink_metadata()?);
+    let ended = held.is_file()
+        && held.nlink() == 1
+        && held.uid() == nix::unistd::geteuid().as_raw()
+        && (held.dev(), held.ino()) == (current.dev(), current.ino())
+        && super::boot::restarted_since(&marker);
+    if ended {
+        fs::remove_file(path)?;
+    }
+    Ok(ended)
 }
 
 fn quoted(markers: Vec<PathBuf>) -> String {
@@ -102,6 +154,7 @@ pub(in super::super) fn old_markers(
         if directory.try_lock().is_err() {
             return Ok(None);
         }
+        remove_ended(store, &directory)?;
         for marker in markers(store)? {
             if old(&marker)? {
                 found.push(marker);
@@ -150,7 +203,7 @@ fn close(store: &Path) -> Result<()> {
         ),
         Err(fs::TryLockError::Error(err)) => return Err(err.into()),
     }
-    check_no_markers(store, "/nix/store can't be removed")?;
+    check_no_markers(store, Some(&directory), "/nix/store can't be removed")?;
     File::options()
         .write(true)
         .create(true)
@@ -236,6 +289,7 @@ impl Lease {
             .prefix(".mise-running-")
             .rand_bytes(16)
             .tempfile_in(&self.store)?;
+        super::boot::save(pending.as_file());
         pending.as_file().sync_all()?;
         gc::sync_dir(&self.store)?;
         let (file, path) = pending.keep()?;
@@ -423,6 +477,66 @@ mod tests {
         check_open(&store)?;
         // With no store directory, nothing can be using it.
         close(&tmp.path().join("missing"))
+    }
+
+    #[test]
+    fn removes_a_marker_from_before_a_restart_only_under_the_lock() -> Result<()> {
+        use rustix::fs::{XattrFlags, fgetxattr, fsetxattr};
+        const NAME: &str = "user.mise.boot";
+        let root = tempfile::tempdir()?;
+        let runtime = Runtime::open(root.path(), "shell:test")?;
+        let store = runtime.store.clone();
+        let left = || -> Result<(File, PathBuf)> {
+            let running = runtime.lease.before_launch()?;
+            let left = (running.file.try_clone()?, running.path.clone());
+            std::mem::forget(running);
+            Ok(left)
+        };
+        let (current, current_path) = left()?;
+        let (earlier, earlier_path) = left()?;
+        let (old_mise, old_mise_path) = left()?;
+        let mut saved = [0; 256];
+        let Ok(length) = fgetxattr(&earlier, NAME, &mut saved[..]) else {
+            // Not certain here, for example in a container or on tmpfs.
+            return Ok(());
+        };
+        let saved = std::str::from_utf8(&saved[..length])?;
+        let mut fields: Vec<_> = saved.split(' ').collect();
+        fields[1] = "2f0c8d1e-6a51-4d0b-9c3e-0a7be4d15f62";
+        fsetxattr(
+            &earlier,
+            NAME,
+            fields.join(" ").as_bytes(),
+            XattrFlags::REPLACE,
+        )?;
+        rustix::fs::fremovexattr(&old_mise, NAME)?;
+        // A link to one from before the restart isn't one.
+        let link = store.join(".mise-running-link");
+        let outside = root.path().join("outside");
+        fs::copy(&earlier_path, &outside)?;
+        std::os::unix::fs::symlink(&outside, &link)?;
+        drop(runtime);
+
+        let said = check_no_markers(&store, None, "no")
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains(&*earlier_path.to_string_lossy()), "{said}");
+        let lock = File::open(&store)?;
+        lock.try_lock()?;
+        let said = check_no_markers(&store, Some(&lock), "no")
+            .unwrap_err()
+            .to_string();
+        assert!(!earlier_path.exists() && !said.contains(&*earlier_path.to_string_lossy()));
+        for path in [&current_path, &old_mise_path, &link] {
+            assert!(path.symlink_metadata().is_ok());
+            assert!(said.contains(&*path.to_string_lossy()), "{said}");
+            fs::remove_file(path)?;
+        }
+        check_no_markers(&store, Some(&lock), "no")?;
+        // Not the lock of this store.
+        assert!(check_no_markers(root.path(), Some(&lock), "no").is_err());
+        drop(current);
+        Ok(())
     }
 
     #[test]
