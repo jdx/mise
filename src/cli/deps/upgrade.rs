@@ -302,7 +302,7 @@ impl DepsUpgrade {
             automerge: false,
             release_notes: None,
         };
-        crate::cli::upgrade_pr::run(opts, async { Ok(()) })
+        crate::cli::upgrade_pr::run(&opts, async { Ok(()) })
             .await
             .map(drop)
     }
