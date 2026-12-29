@@ -333,12 +333,32 @@ impl Project {
         let doc: DocumentMut = text.parse()?;
         let own = doc.get("project").and_then(Item::as_table_like);
         let own_name = own.and_then(|own| own.get("name")).and_then(Item::as_str);
+        // Another package can require this project, which limits its releases.
+        let version = own
+            .and_then(|own| own.get("version"))
+            .and_then(Item::as_str);
+        let version = version.or_else(|| {
+            let own = own_name.map(normalize)?;
+            let mut packages = lock.package.iter();
+            packages
+                .find(|package| package.name == own)?
+                .version
+                .as_deref()
+        });
+        // Only the build backend knows a dynamic one. The copy has another name
+        // then, and a stand-in is there for the project.
+        let copy_name = match (own_name, version) {
+            (Some(own), Some(_)) => own.to_string(),
+            (Some(own), None) => format!("mise-upgrade-{}", normalize(own)),
+            (None, _) => "mise-upgrade".to_string(),
+        };
+        let own_names = own_name.map(|own| (own, copy_name.as_str()));
         let rewrite = |list: &Array| -> Array {
             let mut rewritten = Array::new();
             for value in list {
                 match value.as_str() {
                     None => rewritten.push(value.clone()),
-                    Some(text) => rewritten.extend(self.relax(text, relaxed, own_name)),
+                    Some(text) => rewritten.extend(self.relax(text, relaxed, own_names)),
                 }
             }
             rewritten
@@ -352,8 +372,8 @@ impl Project {
                 .collect()
         };
         let mut project = Table::new();
-        project["name"] = toml_edit::value(own_name.unwrap_or("mise-upgrade"));
-        project["version"] = toml_edit::value("0");
+        project["name"] = toml_edit::value(copy_name.as_str());
+        project["version"] = toml_edit::value(version.unwrap_or("0"));
         // The lock has the one that suits every member of a workspace.
         let requires = own.and_then(|own| own.get("requires-python"));
         let requires = requires.and_then(Item::as_str);
@@ -365,7 +385,7 @@ impl Project {
         let mut dependencies = dependencies.map(rewrite).unwrap_or_default();
         let mut extras = rewrite_all(own.and_then(|own| own.get("optional-dependencies")));
         // No edit can raise what the build backend gives, so it stays a limit.
-        for (extra, list) in self.dynamic(lock, doc.as_table(), own_name)? {
+        for (extra, list) in self.dynamic(lock, doc.as_table(), own_names)? {
             match extra {
                 None => dependencies.extend(list),
                 Some(extra) => extras[&extra] = toml_edit::value(Array::from_iter(list)),
@@ -455,9 +475,9 @@ impl Project {
             let requirement = text.as_str().and_then(Requirement::parse);
             requirement.is_none_or(|requirement| !self.left_out.contains(&requirement.name))
         });
-        let own = own_name.map(normalize);
+        let copy_name = normalize(&copy_name);
         for name in &self.left_out {
-            if Some(name) != own.as_ref() {
+            if *name != copy_name {
                 overrides.push(format!("{name} @ {}", stand_in(stubs, name)?));
             }
         }
@@ -521,7 +541,7 @@ impl Project {
         &self,
         lock: &Lock,
         manifest: &dyn TableLike,
-        own: Option<&str>,
+        own: Option<(&str, &str)>,
     ) -> Result<BTreeMap<Option<String>, Vec<String>>> {
         let mut found: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (extra, text, requires) in lock.dynamic(manifest) {
@@ -538,15 +558,21 @@ impl Project {
         Ok(found)
     }
 
-    /// `text`, a requirement, as the copy has it, if it does.
-    fn relax(&self, text: &str, relaxed: &BTreeSet<&str>, own: Option<&str>) -> Option<String> {
+    /// `text`, a requirement, as the copy has it, if it does. `own` is the name of
+    /// the project, and the one that it has in the copy.
+    fn relax(
+        &self,
+        text: &str,
+        relaxed: &BTreeSet<&str>,
+        own: Option<(&str, &str)>,
+    ) -> Option<String> {
         let Some(requirement) = Requirement::parse(text) else {
             return Some(text.to_string());
         };
         let name = requirement.name.as_str();
         // An extra can take in another extra of the project.
-        let is_own = own.is_some_and(|own| normalize(own) == name);
-        if !is_own && self.left_out.contains(name) {
+        let own = own.filter(|(own, _)| normalize(own) == name);
+        if own.is_none() && self.left_out.contains(name) {
             return None;
         }
         if requirement.is_url {
@@ -563,11 +589,15 @@ impl Project {
             };
             return is_absolute.then_some(text);
         }
-        if is_own && !requirement.specifier.is_empty() {
-            // The copy has a version of its own.
-            let mut text = text.to_string();
-            text.replace_range(requirement.specifier, ">=0");
-            return Some(text);
+        if let Some((_, copy_name)) = own {
+            let mut text = text.trim_start().to_string();
+            // It always has a release of itself that fits.
+            if let Some(own) = Requirement::parse(&text).filter(|own| !own.specifier.is_empty()) {
+                text.replace_range(own.specifier, ">=0");
+            }
+            let is_name = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+            let rest = text.trim_start_matches(is_name);
+            return Some(format!("{copy_name}{rest}"));
         }
         if !relaxed.contains(name) {
             return Some(text.to_string());
@@ -833,7 +863,7 @@ impl ProjectLock {
             |name| after.versions(name),
         )?;
         if !plan.changes.is_empty() {
-            // The project itself has another version in the copy.
+            // The project itself can have another version in the copy.
             let own = &project.left_out;
             self.limits
                 .check_others(&self.lockfile, &text, &resolved, own)?;
@@ -1124,8 +1154,27 @@ sibling = { path = "../sibling" }
         let own = "[project]\nname = 'My_App'\nversion = '1.2'\n[project.optional-dependencies]\nall = [\"my-app[one]==1.2 ; python_version > '3'\", 'My.App[one]']\none = ['django<5']\n";
         assert_eq!(
             copy(own, "").unwrap()["project"]["optional-dependencies"]["all"],
-            toml::Value::from(vec!["my-app[one]>=0 ; python_version > '3'", "My.App[one]"])
+            toml::Value::from(vec!["My_App[one]>=0 ; python_version > '3'", "My_App[one]"])
         );
+        // What another package requires of it is a limit.
+        assert_eq!(
+            copy(own, "").unwrap()["project"]["version"].as_str(),
+            Some("1.2")
+        );
+        let dynamic = copy(&own.replace("version = '1.2'", "dynamic = ['version']"), "").unwrap();
+        assert_eq!(
+            dynamic["project"]["name"].as_str(),
+            Some("mise-upgrade-my-app")
+        );
+        assert_eq!(
+            dynamic["project"]["optional-dependencies"]["all"],
+            toml::Value::from(vec![
+                "mise-upgrade-my-app[one]>=0 ; python_version > '3'",
+                "mise-upgrade-my-app[one]"
+            ])
+        );
+        let stand_ins = &dynamic["tool"]["uv"]["override-dependencies"];
+        assert!(stand_ins[0].as_str().unwrap().starts_with("my-app @ "));
         // The manifest has what is not dynamic.
         let own = manifest.replace("'dependencies', ", "");
         assert_eq!(list(&copy(&own, requires).unwrap(), "dependencies"), "[]");
