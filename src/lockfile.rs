@@ -4121,9 +4121,8 @@ impl Lockfile {
         let parent = target
             .parent()
             .ok_or_else(|| err!("lockfile path has no parent: {}", display_path(&target)))?;
-        let mut tmp = tempfile::NamedTempFile::with_prefix_in(".mise.lock.", parent)?;
+        let mut tmp = lockfile_tmp(parent, &target)?;
         tmp.as_file_mut().write_all(content.as_bytes())?;
-        apply_lockfile_permissions(&tmp, &target)?;
         tmp.as_file().sync_all()?;
         Ok(Some(PreparedWrite {
             tmp: Some(tmp),
@@ -10574,25 +10573,32 @@ fn handle_lockfile_read_error(err: Report, lockfile_path: &Path) -> Lockfile {
     Lockfile::default()
 }
 
-#[cfg(unix)]
-fn apply_lockfile_permissions(tmp: &tempfile::NamedTempFile, target: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+/// A temporary file in `parent` to replace `target` with. It gets the mode that `target` has, or
+/// if that is new, the one the umask leaves, where `tempfile` alone would let only the owner read
+/// it.
+fn lockfile_tmp(parent: &Path, target: &Path) -> Result<tempfile::NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".mise.lock.");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
 
-    match fs::metadata(target) {
-        Ok(metadata) => {
-            let mode = metadata.permissions().mode();
-            tmp.as_file()
-                .set_permissions(fs::Permissions::from_mode(mode))?;
+        match fs::metadata(target) {
+            Ok(metadata) => {
+                let tmp = builder.tempfile_in(parent)?;
+                // Not when it is created, where the umask would apply.
+                tmp.as_file().set_permissions(metadata.permissions())?;
+                return Ok(tmp);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                builder.permissions(fs::Permissions::from_mode(0o666));
+            }
+            Err(err) => return Err(err.into()),
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn apply_lockfile_permissions(_tmp: &tempfile::NamedTempFile, _target: &Path) -> Result<()> {
-    Ok(())
+    #[cfg(not(unix))]
+    let _ = target;
+    Ok(builder.tempfile_in(parent)?)
 }
 
 fn persist_lockfile_tmp(mut tmp: tempfile::NamedTempFile, target: &Path) -> Result<()> {

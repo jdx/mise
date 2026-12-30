@@ -2322,6 +2322,23 @@ fn test_save_preserves_existing_permissions() {
     assert_eq!(mode, 0o664);
 }
 
+#[cfg(unix)]
+#[test]
+fn test_save_creates_a_file_with_the_mode_of_any_new_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let path = temp_dir.path().join("mise.lock");
+    let other = temp_dir.path().join("other");
+    // Changing the umask would affect other tests, so compare with what it leaves here.
+    std::fs::write(&other, "").unwrap();
+
+    Lockfile::default().save(&path).unwrap();
+
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&path), mode(&other));
+}
+
 #[test]
 fn test_save_preserves_existing_header_url() {
     let temp_dir = tempfile::tempdir().unwrap();
