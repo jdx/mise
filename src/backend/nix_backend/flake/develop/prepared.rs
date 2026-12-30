@@ -456,17 +456,12 @@ impl Prepared {
     }
 
     /// Save the record of `shell`. The caller still holds the slot, so no other
-    /// shell can take it before the record keeps it.
+    /// shell can fill it before the record keeps it. Right before the record is
+    /// replaced, `claim` makes sure that the slot is this shell's, as in
+    /// [slots::claim]. If it isn't, nothing is saved, and this returns false.
     ///
     /// A preparation that took long does not replace a record that was made
     /// meanwhile from the files as they are now, unless it is as current.
-    pub(super) fn save(&self, path: &Path, shell: &Shell) -> Result<()> {
-        self.save_with(path, shell, || Ok(true)).map(drop)
-    }
-
-    /// As [Self::save]. Right before the record is replaced, `claim` gets the slot
-    /// for this shell, see [slots::claim]. If it can't, nothing is saved, and this
-    /// returns false.
     pub(super) fn save_with(
         &self,
         path: &Path,
@@ -511,6 +506,12 @@ impl Prepared {
         }
         temp.persist(path).map_err(|err| err.error)?;
         Ok(true)
+    }
+
+    #[cfg(test)]
+    fn save(&self, path: &Path, shell: &Shell) -> Result<()> {
+        assert!(self.save_with(path, shell, || Ok(true))?);
+        Ok(())
     }
 
     /// The record at `path`, if the shell was prepared from the source root
@@ -1050,10 +1051,10 @@ mod tests {
     /// The slot gets another identity, then the record another derivation.
     #[test]
     fn a_shell_is_found_while_an_edit_takes_over_its_slot() {
-        let tmp = tempfile::tempdir().unwrap();
-        let runtime = tmp.path().canonicalize().unwrap().join("runtime");
+        let (_tmp, dir) = root();
+        let runtime = dir.join("runtime");
         fs::create_dir(&runtime).unwrap();
-        let project = tmp.path().join("p");
+        let project = dir.join("p");
         fs::create_dir(&project).unwrap();
         write(&project.join("flake.nix"), "{ }");
         let shell = shell(&project, false, "");

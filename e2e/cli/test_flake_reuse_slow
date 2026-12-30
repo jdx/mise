@@ -16,7 +16,8 @@ export MISE_EXPERIMENTAL=1
 MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
 MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
 export MISE_NIX_ROOT
-trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+open=""
+trap '{ kill "$open" 2>/dev/null && wait "$open"; } || true; chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
 chmod 700 "$MISE_DATA_DIR"
 mkdir project
 cd project
@@ -146,7 +147,10 @@ stamp=$(ls -lic "$jq")
 mkfifo ../go
 mise x -- sh -c 'touch ../ready; read -r _ <../go; echo "$MODE $(command -v jq) $(echo 1 | jq .)" >../open' &
 open=$!
-for _ in {1..300}; do [[ -e ../ready ]] && break || sleep 0.1; done
+for _ in {1..300}; do
+  [[ -e ../ready ]] && break
+  sleep 0.1
+done
 for mode in two three; do
   mode $mode
   use sh -c 'echo "$MODE" >../mode'
@@ -160,6 +164,7 @@ assert "ls -lic '$jq'" "$stamp"
 # A command from before the edits still has its shell.
 echo go >../go
 wait "$open"
+open=""
 assert "cat ../open" "one $jq 1"
 # Files that changed are not used for the next one.
 chmod u+w "$jq"
