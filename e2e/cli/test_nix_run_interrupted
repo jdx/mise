@@ -229,6 +229,39 @@ else
   rm "$store"/.mise-running-*
 fi
 
+# With `hidepid` mise can't be sure that nothing is left. The program still gets the signal.
+# Only root can mount /proc like that, so mise is only told so.
+if [[ $linux ]] && command -v cc >/dev/null && ldd "$(command -v mise)" 2>/dev/null | grep -q 'libc\.so'; then
+  cc -shared -fPIC -o hidepid.so -x c - -ldl <<'C'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdarg.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+int open64(const char *path, int flags, ...) {
+  int (*real)(const char *, int, ...) = dlsym(RTLD_NEXT, "open64");
+  va_list rest;
+  va_start(rest, flags);
+  int mode = va_arg(rest, int);
+  va_end(rest);
+  if (strcmp(path, "/proc/self/mountinfo")) return real(path, flags, mode);
+  static const char hidden[] = "24 30 0:22 / /proc rw - proc proc rw,hidepid=invisible\n";
+  char text[4096];
+  int from = real(path, flags, mode), file = memfd_create("mountinfo", MFD_CLOEXEC);
+  for (ssize_t size; (size = read(from, text, sizeof text)) > 0;) write(file, text, size);
+  close(from);
+  write(file, hidden, sizeof hidden - 1);
+  lseek(file, 0, SEEK_SET);
+  return file;
+}
+C
+  LD_PRELOAD="$PWD/hidepid.so" stop mise SIGTERM prompt "-15 fast" "got TERM" --sandbox
+  [[ $(processes) == 0 && $(markers) == 1 ]] ||
+    fail "[hidepid] $(markers) markers, $(processes) processes: $(<log)"
+  rm "$store"/.mise-running-*
+fi
+
 # Not even the pipe that mise watches on macOS shows this one.
 if [[ ! $linux ]]; then
   stop mise SIGTERM closed "-15 fast" ""
