@@ -2910,7 +2910,7 @@ fn resolve_below_cached_ancestor(_path: &Path) -> Vec<(PathBuf, PathBuf)> {
 /// them. The literal path still matches a mise directory that itself lives on a
 /// drive mount (e.g. an install root symlinked to `/mnt/c`).
 pub fn canonicalize_path_entry(path: &Path) -> Option<PathBuf> {
-    if in_wsl() && is_windows_drive_mount(path) {
+    if is_windows_drive_mount(path) && in_wsl() {
         return Some(path.to_path_buf());
     }
     canonicalize_cached(path)
@@ -2921,9 +2921,13 @@ pub fn canonicalize_path_entry_or_self(path: &Path) -> PathBuf {
     canonicalize_path_entry(path).unwrap_or_else(|| path.to_path_buf())
 }
 
+/// WSL sets the variables only in shells it opens itself. SSH shells and systemd
+/// services lack them, so the filesystem is checked too.
 fn in_wsl() -> bool {
     static WSL: Lazy<bool> = Lazy::new(|| {
-        std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some()
+        std::env::var_os("WSL_DISTRO_NAME").is_some()
+            || std::env::var_os("WSL_INTEROP").is_some()
+            || (cfg!(target_os = "linux") && crate::platform::is_wsl(Path::new("/")))
     });
     *WSL
 }
