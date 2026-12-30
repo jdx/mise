@@ -1351,7 +1351,8 @@ fn write_backend_meta_locked(ba: &BackendArg, full: String, path: &Path) -> Resu
 /// Records which tool owns the directory `mise link` put a version in, when the
 /// directory does not already say so. Without a record a scan takes the
 /// directory's name for the tool's, so a link of `github:cli/cli` would belong to
-/// a tool called `github-cli-cli`. Check [`other_tool_in_directory`] before linking.
+/// a tool called `github-cli-cli`. Check [`other_tool_in_directory`] first, and link
+/// after: if the record cannot be written, running the link again then still works.
 ///
 /// A record of the same tool is kept, since it describes versions mise installed.
 ///
@@ -1372,6 +1373,7 @@ pub fn record_linked_tool(ba: &BackendArg) -> Result<()> {
 /// The other tool that the directory of `ba` is recorded for, while it has versions
 /// there. Two names can make the same directory name. The consolidated manifest keeps
 /// the entry of a tool that is no longer installed, so a record alone does not count.
+/// An unfinished version does: an install writes its record before its postinstall hook.
 pub fn other_tool_in_directory(ba: &BackendArg) -> Result<Option<String>> {
     let dir_name = crate::backend::tool_directory_name(ba.install_short());
     let Some(owner) = directory_owner(&dir_name) else {
@@ -1380,8 +1382,20 @@ pub fn other_tool_in_directory(ba: &BackendArg) -> Result<Option<String>> {
     if *owner == *state_short(ba.install_short()) {
         return Ok(None);
     }
-    let versions = scan_versions(&dirs::INSTALLS.join(&dir_name), &dir_name)?;
-    Ok((!versions.is_empty()).then_some(owner))
+    let entries = match dirs::INSTALLS.join(&dir_name).read_dir() {
+        std::result::Result::Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with('.')
+            && !runtime_symlinks::is_runtime_link_entry(&entry.path())
+        {
+            return Ok(Some(owner));
+        }
+    }
+    Ok(None)
 }
 
 /// The tool recorded for the directory `dir_name`, looked for in the order a scan
@@ -1786,9 +1800,13 @@ pub fn lock_tool_version(ba: &BackendArg, v: &str) -> Result<fslock::LockFile> {
 ///
 /// Take it after [`lock_tool_version`]: an install holds that lock while its
 /// postinstall hook runs, and the hook can run `mise link` for the same tool.
+///
+/// Kept with the installs, like the locks of identity-layout installations: processes
+/// that share an installs directory can have different cache directories.
 pub fn lock_tool_directory_for_link(ba: &BackendArg) -> Result<fslock::LockFile> {
     let dir_name = crate::backend::tool_directory_name(ba.install_short());
-    LockFile::new(&dirs::INSTALLS.join(dir_name).join(".link"))
+    let locks = dirs::INSTALLS.join(".mise").join("locks");
+    LockFile::at(&locks.join(format!("{dir_name}.link.lock")))
         .with_callback(|lock| debug!("waiting for link lock on {}", display_path(lock)))
         .lock()
 }

@@ -105,7 +105,8 @@ impl Link {
                     file::display_path(self.tool.ba.installs_path())
                 );
             }
-            if !file::is_symlink_to(&target, &path) {
+            let linked = file::is_symlink_to(&target, &path);
+            if !linked {
                 if target.exists() {
                     if self.force {
                         crate::tool_uninstall_hooks::remove_replaced(&target, |path| {
@@ -120,10 +121,12 @@ impl Link {
                     }
                 }
                 file::create_dir_all(target.parent().unwrap())?;
+            }
+            install_state::record_linked_tool(&self.tool.ba)?;
+            if !linked {
                 make_symlink(&path, &target)?;
             }
             backend.record_user_link(&target)?;
-            install_state::record_linked_tool(&self.tool.ba)?;
 
             if path.exists() {
                 install_state::clear_incomplete_marker(&self.tool.ba, &version_pathname)?;

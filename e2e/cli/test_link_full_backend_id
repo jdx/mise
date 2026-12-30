@@ -78,11 +78,12 @@ assert "readlink '$installs/github-acme-foo-bar/2.0.0'" "$PWD/build"
 assert_fail "test -L '$installs/github-acme-foo-bar/3.0.0'"
 assert_contains "cat '$installs/github-acme-foo-bar/.mise.backend.toml'" 'short = "github:acme/foo-bar"'
 
-# Also when both are linked at once: one of them gets the directory.
+# Also when both are linked at once: one of them gets the directory. The processes can have
+# caches of their own.
 for i in {1..10}; do
   mise link "github:race$i/foo-bar@1.0.0" build &
   first=$!
-  mise link "github:race$i-foo/bar@2.0.0" build &
+  MISE_CACHE_DIR="$HOME/other-cache" mise link "github:race$i-foo/bar@2.0.0" build &
   second=$!
   linked=0
   wait "$first" && linked=$((linked + 1))
@@ -90,6 +91,26 @@ for i in {1..10}; do
   assert "echo $linked" "1"
   assert "find '$installs/github-race$i-foo-bar' -type l -name '[12].0.0' | wc -l | xargs" "1"
 done
+
+# An install that is still running its postinstall hook has a record but no finished version.
+busy="$installs/github-acme-busy-tool"
+marker="$MISE_STATE_DIR/incomplete-installs/github-acme-busy-tool/1.0.0"
+mkdir -p "$busy/1.0.0" "$marker"
+touch "$marker/incomplete"
+printf 'short = "github:acme/busy-tool"\nfull = "github:acme/busy-tool"\n' >"$busy/.mise.backend.toml"
+assert_fail_contains "mise link github:acme-busy/tool@2.0.0 build" "belongs to github:acme/busy-tool"
+
+# When the record cannot be written, no link is left to get in the way of the next try.
+stale="$installs/github-acme-stale-tool"
+mkdir -p "$stale"
+printf 'short = "github:acme/stale-tool"\nfull = "github:acme/stale-tool"\n' >"$stale/.mise.backend.toml"
+mv "$installs/.mise-installs.toml" saved.toml
+mkdir "$installs/.mise-installs.toml"
+assert_fail "mise link github:acme-stale/tool@2.0.0 build"
+assert_fail "test -L '$stale/2.0.0'"
+rmdir "$installs/.mise-installs.toml"
+mv saved.toml "$installs/.mise-installs.toml"
+assert_succeed "mise link github:acme-stale/tool@2.0.0 build"
 
 # A name of its own works.
 printf '[tool_alias]\nmy-bar = "github:acme-foo/bar"\n' >mise.toml
