@@ -3841,7 +3841,7 @@ impl GitRepo {
 
     /// The files the index marks assume-unchanged or skip-worktree.
     fn flagged(&self) -> Result<Vec<String>> {
-        let mut list = self.cmd();
+        let mut list = self.tree_cmd();
         list.args(["ls-files", "-v", "-z"]);
         let files = self.read(list, None)?;
         Ok(files
