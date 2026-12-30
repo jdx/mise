@@ -5205,9 +5205,9 @@ committing the workflow.
 With --upgrade-pr, the workflow instead runs `mise upgrade --pr` every Monday
 and on manual dispatch, through jdx/mise-action/upgrade. That opens pull requests for the project's tools, each
 package manager's dependencies, GitHub Actions and Docker images, or for the
-`[upgrade_prs]` groups when mise.toml has some, and --daily-group runs some
-groups on the other days too. --daily-security adds a daily run that only
-updates packages with a known vulnerability. With --task, for a mise.toml without groups,
+`[upgrade_prs]` groups when mise.toml has some. With a `schedule` there, it
+runs every day, and mise updates the groups whose day it is and looks for
+security fixes for the others. With --task, for a mise.toml without groups,
 it keeps one pull request open with the newest versions of the tools
 instead, and of the dependencies with --deps, which the task must pass
 before it is opened or updated.
@@ -5242,16 +5242,6 @@ The repository secret holding the token mise opens pull requests with [default: 
 GitHub starts no workflows for pull requests opened with the workflow's own GITHUB_TOKEN, so CI does not run on them, and that token cannot change workflow files, so GitHub Actions are not updated. A GitHub App token or a fine-grained personal access token with contents, pull requests and workflows write access does both.
 """#
             arg <SECRET>
-        }
-        flag --daily-group help="Also run the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them, on the other days of the week (repeatable)" var=#true requires=--upgrade-pr {
-            arg <GLOB>
-        }
-        flag --daily-security help="Also run every day for packages with a known vulnerability only, which get pull requests of their own" requires=--upgrade-pr {
-            long_help #"""
-Also run every day for packages with a known vulnerability only, which get pull requests of their own
-
-That run is `mise upgrade --pr --pr-security`.
-"""#
         }
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise generate github-action" help="Print a workflow that runs the ci task"
@@ -10753,14 +10743,6 @@ With --pr, only redo open pull requests that have merge conflicts
 
 Update pull requests can change the same files, so merging one can leave another with conflicts. This redoes those from the checkout and leaves every other pull request as it is. It opens none. As in any run, a branch with commits mise did not make is left alone. The workflow `mise generate github-action --upgrade-pr` writes runs this after each push to the default branch.
 """#
-    }
-    flag --pr-security help="With --pr, only update packages that have a known vulnerability" requires=--pr {
-        long_help #"""
-With --pr, only update packages that have a known vulnerability
-
-Each group opens a pull request with the packages that an advisory on OSV.dev affects and a release fixes, on a branch of its own that ends in `--security`, or in `--security--<provider>/<package>` for a breaking update that the group separates. The group's regular pull requests stay as they are, and an update one of them has already is left out. The group's settings apply, and a fix that one of them holds back is reported. Only cargo, npm, uv, bundler, go, composer, nuget and github-actions packages are looked up; for tools, see `--vulnerable`. The workflow `mise generate github-action --upgrade-pr --daily-security` writes runs this every day.
-"""#
-        conflicts "--pr-rebase" "--pr-conflicts"
     }
     flag --pr-base help="Branch the pull request targets [default: the current branch]" requires=--pr {
         arg <BRANCH>

@@ -20,9 +20,9 @@ committing the workflow.
 With --upgrade-pr, the workflow instead runs `mise upgrade --pr` every Monday
 and on manual dispatch, through jdx/mise-action/upgrade. That opens pull requests for the project's tools, each
 package manager's dependencies, GitHub Actions and Docker images, or for the
-`[upgrade_prs]` groups when mise.toml has some, and --daily-group runs some
-groups on the other days too. --daily-security adds a daily run that only
-updates packages with a known vulnerability. With --task, for a mise.toml without groups,
+`[upgrade_prs]` groups when mise.toml has some. With a `schedule` there, it
+runs every day, and mise updates the groups whose day it is and looks for
+security fixes for the others. With --task, for a mise.toml without groups,
 it keeps one pull request open with the newest versions of the tools
 instead, and of the dependencies with --deps, which the task must pass
 before it is opened or updated.
@@ -43,10 +43,6 @@ pull requests, and redoes that pull request from the latest base branch. See
 - **`--token-secret <SECRET>`** — The repository secret holding the token mise opens pull requests with [default: GITHUB_TOKEN]
 
   GitHub starts no workflows for pull requests opened with the workflow's own GITHUB_TOKEN, so CI does not run on them, and that token cannot change workflow files, so GitHub Actions are not updated. A GitHub App token or a fine-grained personal access token with contents, pull requests and workflows write access does both.
-- **`--daily-group <GLOB>`** — Also run the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them, on the other days of the week (repeatable)
-- **`--daily-security`** — Also run every day for packages with a known vulnerability only, which get pull requests of their own
-
-  That run is `mise upgrade --pr --pr-security`.
 - **`-h --help`** — Print help
 
 ## Examples
