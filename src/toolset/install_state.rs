@@ -1380,6 +1380,7 @@ pub fn record_linked_tool(ba: &BackendArg) -> Result<()> {
 /// there. Two names can make the same directory name. The consolidated manifest keeps
 /// the entry of a tool that is no longer installed, so a record alone does not count.
 /// An unfinished version does: an install writes its record before its postinstall hook.
+/// So does a link to an installation whose receipt this user may not read.
 pub fn other_tool_in_directory(ba: &BackendArg) -> Result<Option<String>> {
     let dir_name = crate::backend::tool_directory_name(ba.install_short());
     let Some(owner) = directory_owner(&dir_name) else {
@@ -1388,8 +1389,12 @@ pub fn other_tool_in_directory(ba: &BackendArg) -> Result<Option<String>> {
     if *owner == *state_short(ba.install_short()) {
         return Ok(None);
     }
-    let versions = scan_versions_except(&dirs::INSTALLS.join(&dir_name), |_| false)?;
-    Ok((!versions.is_empty()).then_some(owner))
+    let dir = dirs::INSTALLS.join(&dir_name);
+    let in_use = !scan_versions_except(&dir, |_| false)?.is_empty()
+        || file::ls(&dir)?
+            .iter()
+            .any(|entry| crate::install_layout::resolver::link_target_hidden(entry));
+    Ok(in_use.then_some(owner))
 }
 
 /// The tool recorded for the directory `dir_name`, looked for in the order a scan

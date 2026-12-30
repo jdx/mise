@@ -100,6 +100,19 @@ touch "$marker/incomplete"
 printf 'short = "github:acme/busy-tool"\nfull = "github:acme/busy-tool"\n' >"$busy/.mise.backend.toml"
 assert_fail_contains "mise link github:acme-busy/tool@2.0.0 build" "belongs to github:acme/busy-tool"
 
+# A link into the identity layout without a receipt is stale. When the receipt cannot be
+# read, the installation may be another user's. Root can read everything.
+hidden="$installs/github-acme-hidden-tool"
+mkdir -p "$hidden" "$installs/.mise-receipts"
+printf 'short = "github:acme/hidden-tool"\nfull = "github:acme/hidden-tool"\n' >"$hidden/.mise.backend.toml"
+ln -s ../github-acme-hidden-tool-abcd2345 "$hidden/1.0.0"
+if [[ "$(id -u)" != 0 ]]; then
+  chmod 000 "$installs/.mise-receipts"
+  assert_fail_contains "mise link github:acme-hidden/tool@2.0.0 build" "belongs to github:acme/hidden-tool"
+  chmod 755 "$installs/.mise-receipts"
+fi
+assert_succeed "mise link github:acme-hidden/tool@2.0.0 build"
+
 # When the record cannot be written, nothing changes: no link is left to get in the way of
 # the next try, and --force keeps the version it was going to replace. Files are not versions.
 stale="$installs/github-acme-stale-tool"
