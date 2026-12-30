@@ -41,10 +41,12 @@ damage() {
 # A reinstall finds the damaged object and names the repair.
 object=$(damage)
 assert_fail_contains "mise install --force nix:jq@1.8.2" "mise nix store repair $MISE_DATA_DIR/nix/store/${object#/nix/store/}"
+# The installed copy stays, and still has the damaged file.
+assert "readlink '$slot/.mise-nix'" "$prefix"
 assert_contains "mise nix store repair $object 2>&1" "moved the damaged"
 # A retry, say after an interrupted repair, shows what it recorded.
 assert_contains "mise nix store repair $object 2>&1" "an earlier repair moved"
-assert_succeed "mise install nix:jq@1.8.2"
+assert_succeed "mise install --force nix:jq@1.8.2"
 assert_contains "mise x nix:jq@1.8.2 -- jq --version" "jq-1.8.2"
 # Restored by one reinstall, the store still names what else linked it.
 assert_contains "mise nix store repair $object 2>&1" "an earlier repair of it recorded"

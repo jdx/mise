@@ -3813,7 +3813,7 @@ pub trait Backend: Debug + Send + Sync {
         self.uninstall_version_unlocked(config, tv, pr, false)
             .await?;
         // Not before: if the removal fails, this can be the only copy that works.
-        if previous_install::remove_leftover(&tv.install_path()) {
+        if previous_install::remove_leftover(self, &tv.install_path()) {
             self.cleanup_empty_installs_dir(tv);
         }
         Ok(true)
@@ -4019,6 +4019,23 @@ pub trait Backend: Debug + Send + Sync {
     /// Release private resources on uninstall, replacement or retry.
     /// The slot is locked and marked incomplete.
     fn cleanup_install_resources(&self, _tv: &ToolVersion) -> jdx_err::Result<()> {
+        Ok(())
+    }
+
+    /// Called before a reinstall moves the installation of `tv` to `aside`, beside it. An
+    /// error ends the reinstall with nothing changed. What this returns is dropped once the
+    /// installation is back in place or replaced.
+    fn prepare_set_aside(
+        &self,
+        _tv: &ToolVersion,
+        _aside: &Path,
+    ) -> jdx_err::Result<Option<Box<dyn std::any::Any + Send>>> {
+        Ok(None)
+    }
+
+    /// Release private resources of an installation of `install_path` that was moved to
+    /// `aside`, which is deleted next. The slot is locked.
+    fn cleanup_set_aside(&self, _aside: &Path, _install_path: &Path) -> jdx_err::Result<()> {
         Ok(())
     }
 

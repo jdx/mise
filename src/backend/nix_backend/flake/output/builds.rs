@@ -126,8 +126,13 @@ impl Record {
             }
             installs.any(|(dir, device)| !generation::is_there(Path::new(dir), *device))
         };
-        let mut links = self.links.iter().map(Path::new);
-        links.any(|link| points_into(link, prefix) || away(link))
+        // Twice, as a failed reinstall can move a tool back meanwhile, from a link that was not
+        // looked at yet to one that was. It is not moved away again before this ends, as that
+        // needs the lock of the records first.
+        (0..2).any(|_| {
+            let mut links = self.links.iter().map(Path::new);
+            links.any(|link| points_into(link, prefix) || away(link))
+        })
     }
 }
 
@@ -1374,6 +1379,37 @@ mod tests {
         fs::rename(fixture.data.join("away"), shared.join("disk"))?;
         fs::create_dir(store.join("other-abcdefgh"))?;
         fs::remove_dir_all(link.parent().unwrap())?;
+        assert!(!is_linked());
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_that_a_failed_reinstall_moves_back_meanwhile_keeps_its_build() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let tool = fixture.data.join("installs/sample");
+        let (slot, aside) = (tool.join("1.0"), tool.join(".1.0.mise-previous"));
+        fs::create_dir_all(&aside)?;
+        // An empty folder could be a disk that is away.
+        fs::create_dir(tool.join("2.0"))?;
+        for dir in [&slot, &aside] {
+            keep_in(&prefix, Some(&dir.join(BUILT_LINK)), None)?;
+        }
+        symlink(&prefix, aside.join(BUILT_LINK))?;
+        let records = Records::open(&fixture.root)?;
+        let record = records.read(prefix_id(&prefix).unwrap())?.unwrap();
+        // This is asked after the slot was looked at, and before the folder aside is.
+        let is_linked = || {
+            record.is_linked_with(&prefix, |link| {
+                if link == slot {
+                    let _ = fs::rename(&aside, &slot);
+                }
+                Ok(tool.clone())
+            })
+        };
+        assert!(is_linked());
+        assert!(slot.exists() && !aside.exists());
+        fs::remove_dir_all(&slot)?;
         assert!(!is_linked());
         Ok(())
     }

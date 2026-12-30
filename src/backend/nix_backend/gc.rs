@@ -165,6 +165,8 @@ pub(crate) fn install<'a, R: Read>(
     let root_key = jdix_lib::narinfo_path(root).ok_or_else(|| err!("invalid Nix root"))?;
     let known = Mutex::new(std::mem::take(infos));
     let install = registry.install_concurrent(client, root, DEFAULT_CONCURRENCY, |key| {
+        // `fetch` does so too, but isn't asked for what is known.
+        super::install::check_wanted()?;
         if !key.ends_with(".narinfo") {
             return Ok(Body::Archive(fetch(key)?));
         }

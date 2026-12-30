@@ -591,9 +591,16 @@ impl Backend for NixBackend {
                 for (name, value) in tv.install_env() {
                     env.insert(name, value.into_string().unwrap_or_default());
                 }
-                if let Err(err) = install::install_built(&output, &path, env).await {
-                    // Don't report a failure that is only the end of mise.
-                    mise_util::wind_down::wait_for_exit().await;
+                let is_reinstall = super::previous_install::is_set_aside(&path);
+                let built = install::install_built(&output, &path, env).await;
+                // As below. This also keeps the previous installation if the build is done.
+                let built = built.and_then(|()| Ok(install::check_wanted()?));
+                if let Err(err) = built {
+                    // Don't report a failure that is only the end of mise. But mise only exits once
+                    // a previous installation is back, which returning does.
+                    if !is_reinstall {
+                        mise_util::wind_down::wait_for_exit().await;
+                    }
                     return Err(err);
                 }
                 tv.lock_platforms.insert(platform, lock);
@@ -602,7 +609,11 @@ impl Backend for NixBackend {
             // A detached blocking task would outlive the slot and publication
             // guards if the caller cancelled this future. Keep the write in
             // this poll while allowing Tokio to schedule other tasks.
-            let installed = tokio::task::block_in_place(|| install::install(&output, &path));
+            let installed = tokio::task::block_in_place(|| {
+                install::install(&output, &path)?;
+                // An interrupted reinstall keeps the previous installation, also if it is done.
+                Ok(install::check_wanted()?)
+            });
             if let Err(err) = installed {
                 let root = roots::installation_root(&output, true)
                     .unwrap_or_else(|_| crate::dirs::DATA.to_path_buf());
@@ -633,9 +644,22 @@ impl Backend for NixBackend {
         Ok(())
     }
 
-    /// Cleaning up retires the private copy the slot links to.
-    async fn can_restore_install(&self, _config: &Arc<Config>, _tv: &ToolVersion) -> bool {
-        false
+    /// The private copy stays where it is, and the slot that is moved aside still links to it.
+    #[cfg(nix_store)]
+    fn prepare_set_aside(
+        &self,
+        tv: &ToolVersion,
+        aside: &std::path::Path,
+    ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
+        install::prepare_set_aside(&tv.install_path(), aside)?;
+        // Installing blocks its thread, so mise would exit before the slot is back. SIGTERM
+        // would even end it at once.
+        Ok(Some(Box::new(mise_util::wind_down::replacement())))
+    }
+
+    #[cfg(nix_store)]
+    fn cleanup_set_aside(&self, aside: &std::path::Path, slot: &std::path::Path) -> Result<()> {
+        install::uninstall_aside(aside, slot)
     }
 
     #[cfg(nix_store)]

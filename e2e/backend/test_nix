@@ -326,6 +326,8 @@ printf %s "$(cd "$shared" && pwd -P)" >"$managed/gh/.owner"
 printf '[tools]\njq = "1.8.2"\n' >mise.toml
 assert "mise where jq@1.8.2" "$slot"
 assert_fail_contains "mise install --force jq@1.8.2" "offline"
-assert_directory_not_exists "$managed/ef"
+# The install fails, so the local copy stays, and so does the shared one.
+assert "mise where jq@1.8.2" "$slot"
+assert_directory_exists "$managed/ef"
 assert_directory_exists "$managed/gh"
 assert_succeed "cmp record '$shared/.mise-nix-record'"
