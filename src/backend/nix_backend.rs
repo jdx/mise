@@ -375,9 +375,21 @@ impl Backend for NixBackend {
         // This runs for every platform, so don't also look for another package on each.
         let output = self.fetch(&platform, &tv.version, pinned, false).await;
         #[cfg(nix_store)]
+        let output = output.and_then(|output| {
+            catalog::unfree(&output, build)?;
+            Ok(output)
+        });
+        #[cfg(nix_store)]
         if let Err(error) = &output
-            && let Some(message) =
-                catalog::left_out(error, &self.tool_name(), &platform, &tv.version, pinned).await
+            && let Some(message) = catalog::left_out(
+                error,
+                &self.tool_name(),
+                &platform,
+                &tv.version,
+                pinned,
+                build,
+            )
+            .await
         {
             // Lock the platforms that have this version, instead of none.
             if tv.lock_unsupported_platforms.contains(&platform) {
@@ -454,13 +466,21 @@ impl Backend for NixBackend {
         let locked = tv.lock_platforms.get(&platform);
         ensure!(!_ctx.locked || locked.is_some(), "missing Nix lock entry");
         #[cfg(nix_store)]
-        ensure!(
-            may_build(&tv)? || !catalog::is_build(locked),
-            "mise.lock expects mise to build nix:{0}, but its `build` option is not set. {1}",
-            self.tool_name(),
-            catalog::to_build(&self.tool_name(), &tv.version)
-        );
+        if !may_build(&tv)? && catalog::is_build(locked) {
+            let name = self.tool_name();
+            // The license matters for the decision, but the answer is the same without it.
+            let output = self.fetch(&platform, &tv.version, locked, false).await;
+            let licenses = output.and_then(|output| catalog::unfree(&output, true));
+            let licenses = licenses.unwrap_or_default().into_iter();
+            jdx_err::bail!(
+                "mise.lock expects mise to build nix:{name}, but its `build` option is not set. {}{}",
+                licenses.map(|line| line + ". ").collect::<String>(),
+                catalog::to_build(&name, &tv.version)
+            );
+        }
         let output = self.fetch(&platform, &tv.version, locked, true).await?;
+        #[cfg(nix_store)]
+        let licenses = catalog::unfree(&output, may_build(&tv)?)?;
         #[cfg(nix_store)]
         let output = {
             let output = match locked {
@@ -474,6 +494,10 @@ impl Backend for NixBackend {
             self.choose_build(_ctx, &tv, locked, output).await?
         };
         output.ensure_native()?;
+        #[cfg(nix_store)]
+        for license in licenses {
+            info!("{license}");
+        }
         ensure!(
             !tv.install_path_is_explicit,
             "Nix outputs require a private user install and cannot use --system, --shared or an explicit destination"
