@@ -53,7 +53,11 @@ impl Mode {
 
 /// The fetcher for one resolution. Cached fetches replay offline.
 pub(super) fn locked(cache: &Cache, mode: Mode) -> Fetches<'_> {
-    LockedFetches::new(cache, LockedFetchPolicy::default(), Box::new(sender(mode)))
+    LockedFetches::new(
+        cache,
+        LockedFetchPolicy::default(),
+        Box::new(sender(Transport::new(mode))),
+    )
 }
 
 /// Offline fetches with nothing cached, for tests that evaluate nothing
@@ -67,15 +71,14 @@ pub(super) fn none() -> &'static Fetches<'static> {
     )))
 }
 
-fn sender(mode: Mode) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
-    let mut transport = Transport::new(mode);
+fn sender(mut transport: Transport) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
     move |request| {
-        transport.send(
-            request.url,
-            request.headers,
-            request.body,
-            Answer::default(),
-        )
+        let answer = Answer {
+            // Git goes on at the repository that a redirect leads to.
+            final_url: request.final_url,
+            link: None,
+        };
+        transport.send(request.url, request.headers, request.body, answer)
     }
 }
 
@@ -101,14 +104,10 @@ pub(super) fn unlocked() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>
 pub(super) fn locked_inputs() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
     let mut transport = Transport::new(Mode::new(false, true));
     transport.clients.direct_only = !proxied_inputs();
+    let mut send = sender(transport);
     move |request| {
         refuse_secret(request.url)?;
-        let answer = Answer {
-            // Git goes on at the repository that a redirect leads to.
-            final_url: request.final_url,
-            link: None,
-        };
-        transport.send(request.url, request.headers, request.body, answer)
+        send(request)
     }
 }
 

@@ -72,6 +72,10 @@ echo git >"$repo/value"
 git -C "$repo" add value
 git -C "$repo" -c user.name=e2e -c user.email=e2e@example.org commit -qm data
 gitrev=$(git -C "$repo" rev-parse HEAD)
+# As GitLab does for a URL without `.git`. Only the first request is redirected.
+mkdir -p "$www/codeberg.org/demo/data/info"
+echo "https://codeberg.org/demo/data.git/info/refs?service=git-upload-pack" \
+  >"$www/codeberg.org/demo/data/info/refs.redirect"
 
 cd project || exit
 project=$(pwd -P)
@@ -84,15 +88,23 @@ cat >flake.nix <<NIX
     gitlab = { url = "gitlab:demo/data/$rev"; flake = false; };
     sourcehut = { url = "sourcehut:~demo/data/$rev"; flake = false; };
     github = { url = "github:demo/data/$rev"; flake = false; };
-    git = { url = "git+https://codeberg.org/demo/data.git?rev=$gitrev"; flake = false; };
+    git = { url = "git+https://codeberg.org/demo/data?rev=$gitrev"; flake = false; };
   };
   outputs = { self, hub, tarball, file, gitlab, sourcehut, github, git }:
     let
       read = path: builtins.replaceStrings [ "\n" ] [ "" ] (builtins.readFile path);
+      # The same way for what the code itself fetches.
+      fetched = builtins.fetchTree {
+        type = "git";
+        url = "https://codeberg.org/demo/data";
+        rev = "$gitrev";
+        ref = "HEAD";
+        shallow = true;
+      };
       package = derivation {
         name = builtins.concatStringsSep "-"
           ([ "from" (read file) ] ++ map (input: read "\${input}/value")
-            [ hub tarball gitlab sourcehut github git ]);
+            [ hub tarball gitlab sourcehut github git fetched ]);
         system = "$system";
         builder = "/never-built";
       };
@@ -133,7 +145,7 @@ change() {
   jq "$1" ../good.lock >flake.lock
   forget
 }
-from="from-file-hub-tarball-gitlab-sourcehut-github-git"
+from="from-file-hub-tarball-gitlab-sourcehut-github-git-git"
 
 # Not for an untrusted project.
 forget
@@ -158,7 +170,7 @@ for url in "api.flakehub.com/$hub" "files.example.org/store/hub.tar.gz?signature
   files.example.org/data.tar.gz files.example.org/value \
   "gitlab.com/api/v4/projects/demo%2Fdata/repository/archive.tar.gz?sha=$rev" \
   "git.sr.ht/~demo/data/archive/$rev.tar.gz" "codeload.github.com/demo/data/tar.gz/$rev" \
-  "codeberg.org/demo/data.git/info/refs?service=git-upload-pack"; do
+  "codeberg.org/demo/data/info/refs?service=git-upload-pack"; do
   assert_contains "$requests" "GET https://$url"
 done
 assert_contains "$requests" "POST https://codeberg.org/demo/data.git/git-upload-pack"
