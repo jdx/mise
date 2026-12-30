@@ -102,39 +102,50 @@ struct Untrusted(String);
 /// Refuse `folder`, which is mise's state directory or above it, if another user owns it or can
 /// change it.
 fn check_state(folder: &Path, meta: &fs::Metadata) -> Result<()> {
+    let name = display_path(folder);
+    if meta.is_symlink() {
+        return Err(Untrusted(format!(
+            "{name} is a symlink. Set MISE_STATE_DIR to the real folder"
+        ))
+        .into());
+    }
     if !meta.is_dir() {
-        return Err(Untrusted(format!("{} is not a folder", display_path(folder))).into());
+        return Err(Untrusted(format!("{name} is not a folder")).into());
     }
     if crate::config::config_file::metadata_owned_by_user(meta) {
         return Ok(());
     }
     let user = nix::unistd::geteuid().as_raw();
-    let own = folder != *dirs::HOME && folder.starts_with(*dirs::HOME);
-    Err(Untrusted(not_yours(folder, meta.uid(), user, own)).into())
+    let sudo = std::env::var_os("SUDO_UID").is_some();
+    Err(Untrusted(not_yours(folder, meta.uid(), user, sudo)).into())
 }
 
-/// Why `folder`, which `owner` owns, can't have mise's state for `user`, and what to do. `own`
-/// says that it is below the user's home, so that they may change it.
-fn not_yours(folder: &Path, owner: u32, user: u32, own: bool) -> String {
+/// Why `folder`, which `owner` owns, can't have mise's state for `user`, and what to do. This has
+/// no command that changes the owner: the folder can be one that others need, such as /usr/share.
+fn not_yours(folder: &Path, owner: u32, user: u32, sudo: bool) -> String {
+    const OWN: &str = "Set MISE_STATE_DIR to a folder of your own";
     let name = display_path(folder);
-    let folder = super::flake::quoted(&folder.to_string_lossy());
     if owner == user {
         return format!(
-            "other users can write to {name}, where mise keeps its state. Run \
-             `chmod go-w {folder}`"
+            "other users can write to {name}, which mise needs for its state. Run \
+             `chmod go-w {}`, or set MISE_STATE_DIR to a folder that only you can write to",
+            super::flake::quoted(&folder.to_string_lossy())
         );
     }
-    let belongs = format!("{name}, where mise keeps its state, belongs to another user");
-    if user == 0 {
-        // `sudo` can keep the user's HOME.
-        format!("{belongs}. Run mise without `sudo`, or use `sudo -H` to install for the root user")
-    } else if owner == 0 && own {
-        format!(
-            "{name}, where mise keeps its state, belongs to root, probably since mise ran with \
-             `sudo`. Run `sudo chown -R {user} {folder}`"
-        )
+    let who = |id| match id {
+        0 => "root".to_string(),
+        id => format!("user {id}"),
+    };
+    let belongs = format!(
+        "{name}, which mise needs for its state, belongs to {}, and mise runs as {}",
+        who(owner),
+        who(user)
+    );
+    // `sudo` can keep the user's HOME.
+    if user == 0 && sudo {
+        format!("{belongs}. Run mise without `sudo`, or use `sudo -H` to install for root")
     } else {
-        format!("{belongs}. Set MISE_STATE_DIR to a folder of your own")
+        format!("{belongs}. {OWN}")
     }
 }
 
@@ -163,6 +174,10 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
                 Some(message) => Untrusted(message).into(),
                 None => jdx_err::Report::new(error),
             })?;
+    }
+    let current = state.symlink_metadata()?;
+    if current.is_symlink() {
+        check_state(state, &current)?;
     }
     let guard = File::options()
         .read(true)
@@ -245,16 +260,47 @@ pub(super) struct NoConnection {
     reason: String,
 }
 
+/// The server gave no answer, and what is saved can't be used either. That is a problem of its
+/// own, such as a damaged file, so [explain_no_connection] keeps it.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot get a newer Nix index, and the saved one can't be used ({0})")]
+struct SavedUnusable(String);
+
 /// `error`, or only that a server can't be reached. Do this last: nothing knows the cause then.
+///
+/// This drops the steps that led to the request, so nothing may report another problem only in
+/// those. The first I/O error has to be the request's own: jdix adds what is wrong with a saved
+/// copy to an error in between, or turns the whole into a text.
 pub(super) fn explain_no_connection(error: jdx_err::Report) -> jdx_err::Report {
     let unreached = (error.chain())
-        .filter_map(|cause| cause.downcast_ref::<io::Error>())
-        .find_map(outage::unreached);
+        .find_map(|cause| cause.downcast_ref::<io::Error>())
+        .and_then(outage::unreached);
     let Some((host, reason)) = unreached else {
         return error;
     };
     debug!("{error:#}");
+    if let Some(SavedUnusable(saved)) = error.downcast_ref() {
+        return Failure {
+            message: format!(
+                "can't reach {host} for a newer Nix index: {reason}, and the saved one can't be \
+                 used: {saved}"
+            ),
+            is_unreachable: is_unreachable(&error),
+        }
+        .into();
+    }
     NoConnection { host, reason }.into()
+}
+
+/// `error`, which says that there is no newer index, with why the `saved` one can't be used.
+/// Without one, there is nothing to add.
+fn without_newer(state: &Path, error: jdx_err::Report, saved: &jdx_err::Report) -> jdx_err::Report {
+    let unfetched = matches!(saved.downcast_ref(), Some(ClientError::Unfetched));
+    if unfetched || outage::first_use(state).unwrap_or(false) {
+        debug!("{saved:#}");
+        return error;
+    }
+    error.wrap_err(SavedUnusable(format!("{saved:#}")))
 }
 
 /// An error kept for others who need the same answer. [is_unreachable] still knows it.
@@ -336,10 +382,9 @@ fn refresh(tool: &str, system: &str, request: Request) -> Result<ReadPolicy> {
             Err(error) if request == Request::Locked && no_pointer(&error) => {
                 return match with_cached(tool, system, |_| Ok(())) {
                     Ok(()) => Ok(ReadPolicy::Strict),
-                    Err(saved) => Err(error.wrap_err(format!(
-                        "refreshing hosted Nix index for {tool} on {system}, and the saved one \
-                         can't be used ({saved:#})"
-                    ))),
+                    Err(saved) => Err(without_newer(&dirs::STATE, error, &saved).wrap_err(
+                        format!("refreshing hosted Nix index for {tool} on {system}"),
+                    )),
                 };
             }
             Err(error) => {
