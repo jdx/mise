@@ -333,6 +333,19 @@ pub(super) fn pattern_from_path(path: &Path) -> Option<String> {
     Some(pattern)
 }
 
+/// `path` as a pattern that matches only itself: each glob metacharacter in a class of its own.
+fn escape_glob(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+            escaped.extend(['[', c, ']']);
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
 /// Normalise `pattern` so it is always expressed relative to `match_root`.
 ///
 /// A relative body is resolved against `task_cwd` and an absolute one taken as
@@ -434,8 +447,25 @@ pub(super) fn normalize_parts(
     let Ok(rel) = body_abs.strip_prefix(match_root) else {
         return raw();
     };
-    let Some(rel_str) = pattern_from_path(rel) else {
+    // The directories the entry shares with `task_cwd` are names, not patterns, as they are
+    // to the walk that lists the files (`glob_walk_many`).
+    let cwd = lexical_normalize(task_cwd);
+    let shared = body_abs
+        .components()
+        .zip(cwd.components())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .saturating_sub(match_root.components().count());
+    let literal: PathBuf = rel.components().take(shared).collect();
+    let rest: PathBuf = rel.components().skip(shared).collect();
+    let (Some(literal), Some(rest)) = (pattern_from_path(&literal), pattern_from_path(&rest))
+    else {
         return raw();
+    };
+    let rel_str = match (literal.is_empty(), rest.is_empty()) {
+        (true, _) => rest,
+        (false, true) => escape_glob(&literal),
+        (false, false) => format!("{}/{rest}", escape_glob(&literal)),
     };
     if rel_str.is_empty() {
         return raw();

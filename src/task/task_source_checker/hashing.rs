@@ -398,6 +398,47 @@ mod tests {
     }
 
     #[test]
+    fn glob_syntax_in_the_name_of_the_task_directory_is_literal() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path();
+        let selected = |match_root: &Path, cwd: &Path, sources: &[&str]| -> Result<Vec<PathBuf>> {
+            let sources = sources.iter().map(|s| s.to_string()).collect_vec();
+            let matcher = build_source_matcher(match_root, cwd, &sources);
+            let patterns = source_glob_patterns(&sources);
+            let pruner = DirPruner::for_sources(&matcher, cwd, &sources);
+            get_file_metadatas(cwd, &patterns, &matcher, &pruner)?
+                .iter()
+                .map(|(path, _)| Ok(path.canonicalize()?))
+                .collect()
+        };
+        let sibling = workspace.join("project1");
+        fs::create_dir_all(&sibling)?;
+        fs::write(sibling.join("a.ts"), "")?;
+        let sibling_file = sibling.join("a.ts").canonicalize()?;
+        for name in ["project[1]", "project{1,2}"] {
+            let cwd = workspace.join(name);
+            fs::create_dir_all(&cwd)?;
+            fs::write(cwd.join("a.ts"), "")?;
+            fs::write(cwd.join("b.ts"), "")?;
+            // Its own files are selected and excluded where the workspace is the root.
+            assert_eq!(
+                selected(workspace, &cwd, &["*.ts", "!b.ts"])?,
+                [cwd.join("a.ts").canonicalize()?],
+                "{name}"
+            );
+            // Its exclusions do not reach a sibling that its name would match.
+            for match_root in [workspace, &cwd] {
+                assert_eq!(
+                    selected(match_root, &cwd, &["../project1/*.ts", "!a.ts"])?,
+                    std::slice::from_ref(&sibling_file),
+                    "{name}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn question_marks_and_character_classes_select_files() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("root");
