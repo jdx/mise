@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # `mise nix store status` and the setup and teardown dry runs. Nothing here
-# runs sudo or changes the host, and the config is the test's own.
+# runs sudo or changes the host, and the config is the test's own. In a
+# container of its own, a regular user also gets a real /nix/store at the end.
+# e2e:writable-rootfs
 
 detect_platform
 case "$MISE_PLATFORM" in
@@ -79,3 +81,56 @@ fi
 # The commands that change the host are experimental.
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix store setup --dry-run" "experimental"
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix store teardown --dry-run" "experimental"
+
+# The rest needs a /nix that nobody else uses, and root to make it.
+if [[ ${MISE_E2E_INSIDE_DOCKER:-} != 1 || $MISE_PLATFORM != linux-x64 || -e /nix ]] || ! $root; then
+  exit 0
+fi
+nix_tmp=$(mktemp -d /tmp/ms.XXXXXX)
+trap 'rm -rf "$nix_tmp"' EXIT
+mkdir -m 700 "$nix_tmp/h"
+mkdir "$nix_tmp/project"
+# The static BusyBox that nixpkgs starts from (89 kB) is in the signed cache,
+# so nothing is built and no sandbox is needed.
+cat >"$nix_tmp/project/flake.nix" <<'NIX'
+{
+  outputs = { self }:
+    let
+      busybox = derivation {
+        system = "x86_64-linux";
+        name = "busybox";
+        builder = "/unused";
+        outputHashMode = "recursive";
+        outputHashAlgo = "sha256";
+        outputHash = "1m08r8mq0k8fv7nccf3f7x4116dd4appcs2zm4zmccy10jfw9d22";
+      };
+    in {
+      packages.x86_64-linux.default = busybox;
+      apps.x86_64-linux.default = { type = "app"; program = "${busybox}"; };
+    };
+}
+NIX
+cat >"$nix_tmp/mise" <<EOF
+#!/usr/bin/env bash
+cd "$nix_tmp/project" && exec setpriv --reuid=65534 --regid=65534 --clear-groups env -i \\
+  HOME="$nix_tmp/h" PATH=/usr/bin:/bin MISE_EXPERIMENTAL=1 MISE_YES=1 \\
+  MISE_TRUSTED_CONFIG_PATHS="$nix_tmp" MISE_OFFLINE="\${MISE_OFFLINE:-0}" \\
+  "$(type -P mise)" "\$@"
+EOF
+chmod 755 "$nix_tmp" "$nix_tmp/mise"
+chown -R 65534:65534 "$nix_tmp/h" "$nix_tmp/project"
+user_mise="$nix_tmp/mise"
+
+# Root runs the commands that setup would run through sudo.
+"$user_mise" nix store setup --dry-run | sed -n 's/^ *sudo //p' >"$nix_tmp/steps"
+bash -euo pipefail "$nix_tmp/steps" >/dev/null
+assert_contains "$user_mise nix store setup" "nix.system_store = true is in your global config"
+assert_contains "$user_mise nix store status" "nix.system_store = true"
+
+# Both relocate a copy out of mise's private store and leave /nix/store alone.
+built=$("$user_mise" nix build)
+assert "'$built' sh -c 'echo it ran'" "it ran"
+assert "$user_mise nix build" "$built"
+assert "$user_mise nix run -- sh -c 'echo it ran'" "it ran"
+assert "MISE_OFFLINE=1 $user_mise nix run -- sh -c 'echo it ran'" "it ran"
+assert "ls -A /nix/store" ""

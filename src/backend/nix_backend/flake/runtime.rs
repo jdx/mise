@@ -179,7 +179,17 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
+    /// Over the store that `nix.system_store` selects.
     pub(super) fn open(root: &Path, identity: &str) -> Result<Self> {
+        Self::open_in(root, identity, system_store()?)
+    }
+
+    /// Over mise's private store, whatever `nix.system_store` says.
+    pub(super) fn open_private(root: &Path, identity: &str) -> Result<Self> {
+        Self::open_in(root, identity, false)
+    }
+
+    fn open_in(root: &Path, identity: &str, system: bool) -> Result<Self> {
         let cache = root.join("runtime");
         private_dir(&cache)?;
         let guard = File::options()
@@ -195,7 +205,7 @@ impl Runtime {
         // original paths in the user's own /nix/store instead. Receipts are
         // kept per store: one recorded for the other store would replay
         // objects this one lacks.
-        let (store, key) = if system_store()? {
+        let (store, key) = if system {
             let key = format!("system-store:{identity}");
             (PathBuf::from(jdix_store::system::STORE), key)
         } else {
