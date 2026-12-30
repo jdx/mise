@@ -65,11 +65,16 @@ pub(in crate::cli) struct Status {
     pub had_open: bool,
     /// The CI run that failed.
     pub run: Option<u64>,
+    /// The group's `bump_when`, while it is false.
+    pub bump_when: Option<String>,
 }
 
 impl Status {
     /// Keeps what `before` found and this run did not look at.
     fn keep(&mut self, before: &Status) {
+        if self.unknown {
+            self.bump_when.clone_from(&before.bump_when);
+        }
         let nothing = self.failed || self.unknown;
         let kept = before.waiting.iter().filter(|old| {
             let missed = match &old.provider {
@@ -336,6 +341,14 @@ fn render(
                 body.push_str(&format!("- Also waiting: {more} more\n"));
             }
         }
+        if let Some(condition) = &status.bump_when {
+            // `code` would drop the comparison signs. In a code span they are
+            // text, and the condition stays on this line.
+            let condition = condition.split_whitespace().join(" ").replace('`', "'");
+            body.push_str(&format!(
+                "- Not updated past its requirements until `{condition}`\n"
+            ));
+        }
         if !status.closed.is_empty() {
             body.push_str(&format!(
                 "- Closed, so not opened again until a newer version: {}. Reopen one to take its updates.\n",
@@ -349,6 +362,7 @@ fn render(
             && status.unchecked.is_empty()
             && !status.waits()
             && status.closed.is_empty()
+            && status.bump_when.is_none()
         {
             body.push_str(match status.had_open {
                 true => {
@@ -490,6 +504,33 @@ mod tests {
         });
         assert!(!stale.contains("buf") && !stale.contains("#4"));
         assert_eq!(after(Status::default()), "Up to date.");
+    }
+
+    #[test]
+    fn says_what_a_bump_waits_for() {
+        let groups = names(&["rattler"]);
+        let open = BTreeMap::new();
+        let condition = "semver(rust_version, \">1.97\")";
+        let write = |now: &str, status: Status| {
+            write(now, &groups, &open, [("rattler".into(), status)].into()).unwrap()
+        };
+        let held = write(
+            "",
+            Status {
+                bump_when: Some(condition.into()),
+                ..Default::default()
+            },
+        );
+        let line = format!("- Not updated past its requirements until `{condition}`");
+        assert_eq!(section(&held, "rattler"), line);
+        // A run that said nothing does not lift it, and one that did does.
+        let unknown = Status {
+            unknown: true,
+            ..Default::default()
+        };
+        assert!(section(&write(&held, unknown), "rattler").contains(&line));
+        let lifted = write(&held, Status::default());
+        assert_eq!(section(&lifted, "rattler"), "Up to date.");
     }
 
     #[test]

@@ -592,6 +592,8 @@ These fail with `<operation> is disabled in safe mode (MISE_SAFE=1)`:
   or a project task declares, since nothing limits the memory or time an expression takes. The
   expressions the registry sets for a tool still run, and so do those of a tool
   that only global or system config declares.
+- The [`bump_when`](/dev-tools/update-groups.html#bump-when) of an
+  `[upgrade_prs]` group, for the same reason.
 - asdf plugin scripts, so tools from the `asdf:` backend cannot list or install
   versions.
 - Requests to S3, which are signed with your AWS credentials, so tools from the

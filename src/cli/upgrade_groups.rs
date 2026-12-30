@@ -33,6 +33,8 @@
 //! provider the project has files for. They wait [`RELEASE_AGE`], give each
 //! breaking package update its own pull request, and pin nothing.
 
+mod condition;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -207,6 +209,12 @@ impl Declared {
             }
             if group.verify.is_some() && !own.writes(name, "verify") {
                 self.shared_verify.insert(name.clone());
+            }
+            // The project turned the shared group's bump off, so nothing is left
+            // to wait for.
+            let turned_off = own.writes(name, "bump") || own.writes(name, "pin");
+            if turned_off && !group.bump && !group.pin && !own.writes(name, "bump_when") {
+                group.bump_when = None;
             }
             let filters = FILTERS.iter().filter(|key| !own.writes(name, key));
             let filters = filters.map(|key| key.to_string()).collect_vec();
@@ -1111,6 +1119,9 @@ struct Report {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skills: bool,
     packages: Vec<Package>,
+    /// The `bump_when` that is false, so the group does not bump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bump_waits_for: Option<String>,
     /// The group's settings, with the ones `[upgrade_prs]` sets for every group.
     settings: UpgradePrGroup,
     /// The shared file that `extends` names, if any.
@@ -1168,6 +1179,8 @@ struct Context<'a> {
     security: bool,
     /// What the groups that did found.
     found: RefCell<Vulnerable>,
+    /// The `bump_when` that is false, by group.
+    bump_waits: &'a BTreeMap<String, String>,
 }
 
 /// The packages with an advisory that the groups of a run found, by provider and
@@ -1239,6 +1252,53 @@ impl Context<'_> {
                 .as_ref()
                 .is_none_or(|branches| branches.contains_key(branch))
     }
+}
+
+/// Turns off the bump of each group whose `bump_when` does not hold in `dir`, for
+/// the groups that run there. Returns the conditions that are false and the ones
+/// that say nothing, by group.
+fn apply_conditions<'a>(
+    dir: &Path,
+    groups: impl Iterator<Item = (&'a String, &'a mut UpgradePrGroup)>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut waiting = BTreeMap::new();
+    let mut errors = BTreeMap::new();
+    let mut facts = None;
+    for (name, group) in groups {
+        let Some(condition) = group.bump_when.clone() else {
+            continue;
+        };
+        if !group.bump && !group.pin {
+            errors.insert(
+                name.clone(),
+                format!(
+                    "[upgrade_prs.groups.{name}] bump_when says when to bump, and this group sets neither bump nor pin"
+                ),
+            );
+            continue;
+        }
+        let facts = facts
+            .get_or_insert_with(|| condition::Facts::read(dir).map_err(|err| format!("{err:#}")));
+        let holds = match facts {
+            Ok(facts) => condition::holds(&condition, facts).map_err(|err| format!("{err:#}")),
+            Err(err) => Err(err.clone()),
+        };
+        match holds {
+            Ok(true) => {}
+            Ok(false) => {
+                group.bump = false;
+                group.pin = false;
+                waiting.insert(name.clone(), condition);
+            }
+            Err(err) => {
+                errors.insert(
+                    name.clone(),
+                    format!("[upgrade_prs.groups.{name}] bump_when {condition:?}: {err}"),
+                );
+            }
+        }
+    }
+    (waiting, errors)
 }
 
 /// The actions and reusable workflows that a group taking github-actions
@@ -1512,6 +1572,15 @@ async fn run_groups(
     let cwd = canonical(&std::env::current_dir()?);
     let dir_of =
         |group: &UpgradePrGroup| canonical(&root.join(group.dir.as_deref().unwrap_or(".")));
+    // A group in another directory asks there. Every group here is asked, also
+    // one that does not run now, since a bump decides what it leaves to others.
+    let (bump_waits, bump_errors) = apply_conditions(
+        &cwd,
+        config
+            .groups
+            .iter_mut()
+            .filter(|(_, group)| dir_of(group) == cwd),
+    );
     let here = config
         .groups
         .iter()
@@ -1539,6 +1608,7 @@ async fn run_groups(
             && request.is_none(),
         security,
         found: Default::default(),
+        bump_waits: &bump_waits,
     };
     let (claims, security_claims) = if here
         .iter()
@@ -1584,7 +1654,9 @@ async fn run_groups(
             let able = here
                 .iter()
                 .zip(&claims)
-                .filter(|(_, claims)| claims.error.is_none())
+                .filter(|((name, _), claims)| {
+                    claims.error.is_none() && !bump_errors.contains_key(*name)
+                })
                 .collect_vec();
             ctx.skills_group = able
                 .iter()
@@ -1594,7 +1666,14 @@ async fn run_groups(
         }
         let by_name = |claims: Vec<Claims>| {
             let names = here.iter().map(|(name, _)| name.to_string());
-            names.zip(claims).collect::<BTreeMap<_, _>>()
+            let claims = names.zip(claims).map(|(name, mut claims)| {
+                if let Some(err) = bump_errors.get(&name) {
+                    let errors = [Some(err.clone()), claims.error.take()];
+                    claims.error = Some(errors.into_iter().flatten().join("; "));
+                }
+                (name, claims)
+            });
+            claims.collect::<BTreeMap<_, _>>()
         };
         (by_name(claims), by_name(security_claims))
     } else {
@@ -1613,6 +1692,12 @@ async fn run_groups(
         let result = if dir == cwd {
             if ctx.watch {
                 dashboard::collect_held();
+            }
+            if let Some(condition) = bump_waits.get(name) {
+                info!(
+                    "upgrade group {name} stays within its requirements: bump_when is false: {condition}"
+                );
+                status.bump_when = Some(condition.clone());
             }
             let mut result = Ok(vec![]);
             // The pull requests with conflicts can be of both kinds.
@@ -2013,6 +2098,7 @@ async fn run_group(
                 tools: job.tools,
                 skills: job.skills,
                 packages: job.packages,
+                bump_waits_for: ctx.bump_waits.get(name).cloned(),
                 settings: effective(ctx.config, group),
                 shared: ctx.shared.cloned(),
             })
@@ -2873,6 +2959,9 @@ fn print_report(report: &Report) -> Result<()> {
     }
     if report.tools.is_empty() && !report.skills && report.packages.is_empty() {
         miseprintln!("  nothing to update");
+    }
+    if let Some(condition) = &report.bump_waits_for {
+        miseprintln!("  no bump until {condition}");
     }
     Ok(())
 }

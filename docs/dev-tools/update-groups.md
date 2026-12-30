@@ -258,6 +258,7 @@ contain letters and digits with a single `.`, `_`, or `-` between them.
 | `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                                                                                                                             |
 | `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `poetry`, `uv`, `composer`, `nuget`, `maven`, `gradle`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule`, `nix`, `terraform`, `pip`, or a custom `[deps.<name>.upgrade]` provider           |
 | `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `composer`, `nuget`, `maven`, `gradle`, `go`, `bundler`, `poetry`, `uv`, `docker`, `kubernetes`, `helm`, `github-actions`, `git-submodule`, `terraform`, and `plan` providers |
+| `bump_when`           | A condition that `bump` and `pin` [wait for](#bump-when), such as `'semver(rust_version, ">1.97")'`; while it is false, the group updates only within the configured ranges                                                                                                                                   |
 | `pin`                 | Write the exact resolved version for each tool; implies `bump` for tools                                                                                                                                                                                                                                      |
 | `breaking`            | `"together"` (default) or `"separate"` to open a dedicated pull request for each breaking package update                                                                                                                                                                                                      |
 | `dir`                 | Run the group in this directory, relative to the project of the config declaring `[upgrade_prs]`; its tools are those that directory's config declares                                                                                                                                                        |
@@ -358,6 +359,48 @@ mise reads repository URLs with `cargo metadata --locked --all-features` (which
 downloads any uncached crates). Matching ignores case, a `git+` prefix, a
 `.git` suffix, and a trailing `/`. A crate locked from multiple repositories
 matches only when every one matches. `source_urls` applies only to `cargo`.
+
+#### Bump on a condition {#bump-when}
+
+Some updates have to wait for something else in the project. A release can need
+a newer Rust than the project supports, for example, without its metadata saying
+so. `bump_when` holds back only the bump:
+
+```toml [mise.toml]
+[upgrade_prs.groups.cargo-rattler]
+cargo = ["rattler", "rattler_*"]
+bump = true
+bump_when = 'semver(rust_version, ">1.97")'
+```
+
+While the project's `rust-version` is 1.97, this group stays within the
+requirements in `Cargo.toml`. Once you raise it, the next run proposes the
+releases past them. A dry run, the run's log and the
+[dashboard](/dev-tools/update-automation.html#dependency-dashboard) show the
+condition while it is false.
+
+The condition is an [expr-lang](https://expr-lang.org/docs/language-definition)
+expression that is true or false. Besides the language's own functions, it has:
+
+- `rust_version`: the `rust-version` in the `Cargo.toml` of the group's
+  directory, or the one it inherits from its workspace. It is `nil` without one.
+- `semver(version, range)`: whether a version is in a range, written as
+  [Cargo](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html)
+  writes one. Use it to compare versions: `rust_version > "1.97"` compares text,
+  which puts 1.100 before 1.97.
+
+Things to know:
+
+- A condition that cannot be evaluated, for example because of a misspelled name
+  or a missing `rust-version`, fails its group. The other groups still run.
+- While the condition is false, the group is matched like one without `bump` and
+  `pin`, so it can take tools that a later group would refresh.
+- A pull request that `breaking = "separate"` already opened stays open when the
+  condition turns false. Close it if you do not want it.
+- A [security run](/dev-tools/update-automation.html#security-only) follows the
+  condition too, and warns about a fix that needs the bump.
+- [Safe mode](/security.html#safe-mode) does not evaluate the expression, so the
+  group fails there.
 
 #### Breaking updates
 
