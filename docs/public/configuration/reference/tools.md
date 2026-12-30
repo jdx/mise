@@ -235,6 +235,7 @@ dev tools to use.
 - `tools.<nix:…>` (`(string | table)[] | string | table`, experimental): a tool installed from the Nix binary cache.
 - `tools.<nix:…>.build` (`boolean | string`): build the tool on this machine if the Nix binary cache doesn't have it (default false).
 - `tools.<npm:…>` (`(string | table)[] | string | table`): a tool installed with the npm backend.
+- `tools.<npm:…>.with` (`string | string[]`): registry packages, such as plugins, installed beside the tool so that it can load them; they get no shims (embedded aube only).
 - `tools.<npm:…>.allow_builds` (`boolean | string | string[]`): dependency packages whose build scripts are approved; true approves all.
 - `tools.<npm:…>.trust_policy_excludes` (`string | string[]`): packages or version ranges exempt from aube's trustPolicy no-downgrade check.
 - `tools.<npm:…>.allow_low_downloads` (`boolean | string`): approve the requested package past aube's reputation checks.

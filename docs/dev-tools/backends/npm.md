@@ -47,6 +47,18 @@ a package script instead, so its version and plugins match the project.
 For a scoped package, quote the identifier: `mise use 'npm:@biomejs/biome'`.
 The command it installs is `biome`, not the package name.
 
+### Install plugins with a tool {#plugins}
+
+Some CLIs load plugins from the directory they are installed in. Each `npm:`
+tool has its own, so a plugin added as a second tool is not found. List it in
+the [`with`](#with) option of the tool that loads it:
+
+```toml
+[tools]
+node = "24"
+"npm:textlint" = { version = "16.2.5", with = ["textlint-rule-no-todo@2.0.1"] }
+```
+
 ### Install from Git
 
 To install from a Git repository instead of the registry, use a Git URL or a
@@ -261,7 +273,7 @@ provenance_mirrors = ["https://artifactory.example.com/artifactory/api/npm/npm-r
 ```
 
 Dependencies
-are not checked. Only the
+and [`with`](#with) packages are not checked. Only the
 embedded aube package manager supports this; with any other
 [`npm.package_manager`](/configuration/settings.html#npm.package_manager) the
 install is unchecked. A package manager that `package.json` pins with a
@@ -294,7 +306,8 @@ After checking the package name and publisher, approve it with
 "npm:some-tool" = { version = "latest", allow_low_downloads = true }
 ```
 
-The exemption covers only the package you asked for. mise writes it to the
+The exemption covers only the package you asked for and those in its
+[`with`](#with) option. mise writes it to the
 install's `.config/aube/config.toml` under `allowedUnpopularPackages`; the
 thresholds stay unchanged, dependencies are still checked, and aube's
 malicious-package advisory check still runs. A tool resolved from `mise.lock`
@@ -443,6 +456,7 @@ described under [tool options](/dev-tools/tool-options.html).
 
 | Option                  | Installers                                               | What it does                                                                                                                         |
 | ----------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `with`                  | embedded aube                                            | Installs plugins or other packages beside the tool; see below                                                                        |
 | `allow_builds`          | embedded aube, `aube_cli`, pnpm, Bun, npm 11.16 or later | Approves dependency build scripts; see [build scripts](#build-scripts-and-supply-chain-checks)                                       |
 | `trust_policy_excludes` | embedded aube, `aube_cli`                                | Exempts reviewed packages from the trust policy; see [trust policy](#trust-policy)                                                   |
 | `allow_low_downloads`   | embedded aube, `aube_cli`                                | Approves the requested package for reputation checks; see [low-download and new packages](#low-download-and-new-packages)            |
@@ -453,6 +467,32 @@ described under [tool options](/dev-tools/tool-options.html).
 | `npm_args`              | npm                                                      | Extra arguments for `npm install -g`                                                                                                 |
 | `install_env`           | `aube_cli`, pnpm, Bun, npm                               | Environment variables for the installer; see below                                                                                   |
 | `node`                  | embedded aube                                            | Runs the tool's executables on this mise-managed Node; see below                                                                     |
+
+### `with`
+
+Install more registry packages into the tool's directory, so the tool can load
+them. Each entry is a package name, optionally with a version, range or
+dist-tag:
+
+```toml
+[tools]
+"npm:semantic-release" = { version = "26.0.3", with = ["@semantic-release/git@12.0.0"] }
+```
+
+- `mise.lock` records the packages in the tool's
+  [dependency graph](#dependency-locking), so locked installs replay the same
+  versions. Without a lockfile, an entry that is not an exact version gets the
+  newest match when the tool installs, and stays there until it is reinstalled.
+- Their commands get no shims and are not on `PATH`. The install fails if one has
+  the same name as a command of the tool.
+- Changing the list installs a separate copy of the tool, as changing
+  [`node`](#node) does.
+- An exact version is exempt from the
+  [minimum release age](#minimum-release-age), like the tool's own. Build scripts
+  still need [`allow_builds`](#build-scripts-and-supply-chain-checks).
+- Git and tarball URLs, local paths and aliases are not accepted.
+- Only the embedded aube installer supports this. With another
+  `npm.package_manager`, the option is an error.
 
 ### `aube_args`, `pnpm_args`, `bun_args` and `npm_args`
 

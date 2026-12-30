@@ -349,6 +349,8 @@ pub struct ToolCargoOptions {
 
 #[derive(JsonSchema)]
 pub struct ToolNpmOptions {
+    /// registry packages, such as plugins, installed beside the tool so that it can load them; they get no shims (embedded aube only)
+    pub with: Option<OneOrManyStrings>,
     /// dependency packages whose build scripts are approved; true approves all
     pub allow_builds: Option<BoolOrStrings>,
     /// packages or version ranges exempt from aube's trustPolicy no-downgrade check
