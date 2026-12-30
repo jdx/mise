@@ -44,7 +44,7 @@ mod native;
 #[cfg(all(test, nix_store))]
 pub(super) use native::fallback_error;
 #[cfg(nix_store)]
-pub(super) use native::{explain_not_built, is_build, left_out, to_build};
+pub(super) use native::{explain_not_built, is_build, left_out, not_known, to_build};
 
 enum Record {
     Indexed(Box<InstallRecord>),
@@ -63,6 +63,9 @@ pub(super) struct Output {
     url: Option<String>,
     platform: &'static str,
     identity: String,
+    /// The digest of the output with the man pages, if they are installed too. Always none
+    /// for the hosted catalog, which has no rows for them.
+    man: Option<String>,
     /// The cache did not have it when it was selected, so mise may build it.
     #[cfg(nix_store)]
     build: bool,
@@ -155,6 +158,7 @@ pub(super) fn unevaluated(info: &PlatformInfo) -> Option<PlatformInfo> {
         url: info.url.clone(),
         checksum: info.checksum.clone(),
         nix_record: info.nix_record.clone(),
+        nix_man: info.nix_man.clone(),
         ..Default::default()
     })
 }
@@ -211,6 +215,13 @@ fn check_pin(info: Option<&PlatformInfo>, record_prefix: &str) -> Result<()> {
     ensure!(
         digest(info.checksum.as_deref(), "sha256:"),
         "missing or invalid Nix catalog checksum in mise.lock"
+    );
+    #[cfg(nix_store)]
+    ensure!(
+        record_prefix != native::PREFIX
+            || info.nix_man.is_none()
+            || digest(info.nix_man.as_deref(), record_prefix),
+        "invalid Nix man page record in mise.lock"
     );
     Ok(())
 }
@@ -374,6 +385,10 @@ impl Output {
                 Self::select(name, platform, Some(version), shard)
             })?
         };
+        let output = match locked {
+            Some(info) => output.keep_man(info),
+            None => output,
+        };
         output.check_lock(locked)?;
         Ok(output)
     }
@@ -413,9 +428,74 @@ impl Output {
             record: Record::Indexed(Box::new(record)),
             url: Some(format!("{CACHE}/{key}")),
             platform,
+            man: None,
             #[cfg(nix_store)]
             build: false,
         })
+    }
+
+    /// Install man pages only if `locked` names them. An existing entry never gains them, so
+    /// installs don't change it.
+    #[cfg(nix_store)]
+    pub(super) fn keep_man(mut self, locked: &PlatformInfo) -> Self {
+        self.man = (locked.nix_man.as_ref()).and_then(|_| self.available_man());
+        self
+    }
+
+    /// For a new selection: install the man pages too, unless the cache has no build of them.
+    /// Any other answer of the cache is an error. In offline mode, which asks nobody, install
+    /// them only if they are in the store. `root` is where this output is installed.
+    #[cfg(nix_store)]
+    pub(super) async fn choose_man(mut self, root: Option<&std::path::Path>) -> Result<Self> {
+        self.man = self.available_man();
+        let Some(man) = self.man_output() else {
+            return Ok(self);
+        };
+        let path = man.record().store_path.clone();
+        let metadata = root.map(|root| super::install::metadata(root, &self));
+        let available =
+            tokio::task::spawn_blocking(move || super::install::is_available(&path, metadata))
+                .await?
+                .map_err(|error| {
+                    error.wrap_err(format!(
+                        "cannot find out whether nix:{} has man pages to install",
+                        self.name()
+                    ))
+                })?;
+        if !available {
+            debug!(
+                "nix:{} is installed without man pages: {}",
+                self.name(),
+                if super::install::is_offline() {
+                    "mise is offline and they are not in the store"
+                } else {
+                    "the cache has no build of them"
+                }
+            );
+            self.man = None;
+        }
+        Ok(self)
+    }
+
+    /// The digest of the man pages of this selection, whether or not they are installed. None for
+    /// a build, which has only the output with the programs.
+    #[cfg(nix_store)]
+    fn available_man(&self) -> Option<String> {
+        match &self.record {
+            Record::Indexed(_) => None,
+            Record::Native(_) if self.build => None,
+            Record::Native(tool) => native::man_identity(tool, self.url.as_deref()),
+        }
+    }
+
+    /// The output with the man pages, if they are installed too.
+    #[cfg(nix_store)]
+    pub(super) fn man_output(&self) -> Option<&jdix_lib::nix::nixpkgs::Output> {
+        self.man.as_ref()?;
+        match &self.record {
+            Record::Indexed(_) => None,
+            Record::Native(tool) => tool.man_output(),
+        }
     }
 
     #[cfg(nix_store)]
@@ -449,6 +529,9 @@ impl Output {
             };
             self.identity = format!("{prefix}{}", self.metadata_key());
             self.build = build;
+            if build {
+                self.man = None;
+            }
         }
         self
     }
@@ -535,6 +618,7 @@ impl Output {
                 }
             }),
             nix_record: Some(self.identity.clone()),
+            nix_man: self.man.clone(),
             ..Default::default()
         }
     }
@@ -553,6 +637,16 @@ impl Output {
         ensure!(
             info.and_then(|p| p.nix_record.as_deref()) == Some(self.identity.as_str()),
             "mise.lock Nix record is missing or differs from the verified selection"
+        );
+        // The catalog has no man pages. A later mise may lock them for its rows, so ignore
+        // that there, as earlier versions do.
+        #[cfg(nix_store)]
+        ensure!(
+            matches!(self.record, Record::Indexed(_))
+                || info.and_then(|p| p.nix_man.as_ref()) == self.man.as_ref(),
+            "the man pages in mise.lock differ from the verified selection for nix:{}@{}",
+            self.name(),
+            self.version()
         );
         Ok(())
     }

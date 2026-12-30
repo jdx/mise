@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+
+# `daemons start`, `stop`, `restart`, `logs` and `status` complete the project's
+# daemon and group names, not files.
+
+export MISE_EXPERIMENTAL=1
+
+tab() {
+  mise __complete_word__ --shell "${2:-fish}" --line "$1"
+}
+
+cat >mise.toml <<'TOML'
+[daemons.server]
+run = "sleep 600"
+
+[daemons.web]
+run = "sleep 600"
+
+[daemon_groups]
+full = ["server", "web"]
+TOML
+
+for command in start stop restart logs status; do
+  for shell in bash zsh fish; do
+    names="$(tab "mise daemons $command " "$shell")"
+    assert_contains_text "$names" "server"
+    assert_contains_text "$names" "web"
+    assert_contains_text "$names" "full"
+    assert_not_contains_text "$names" $'\001files'
+  done
+done
+assert_contains_text "$(tab 'mise daemon restart ')" "server"
+assert_contains_text "$(tab 'mise daemons restart ')" $'full\tgroup: server, web'
+
+# a partly typed name, and a second name after the first
+assert "mise __complete_word__ --shell fish --line 'mise daemons restart ser'" "server"
+assert "mise __complete_word__ --shell fish --line 'mise daemons stop web '" $'full\tgroup: server, web\nserver\t'
+
+# --group takes a group, and a pitchfork option's value is not a daemon
+assert "mise __complete_word__ --shell fish --line 'mise daemons restart --group '" $'full\tgroup: server, web'
+assert_not_contains_text "$(tab 'mise daemons logs -n ')" "server"
+assert_not_contains_text "$(tab 'mise daemons restart --group full ')" "full"
+assert_not_contains_text "$(tab 'mise daemons restart --all ')" "server"
+assert_contains_text "$(tab 'mise daemons logs -n 50 ')" "server"
+
+# -C and -E on the line select the config, as they do when the command runs
+mkdir -p other
+printf '[daemons.elsewhere]\nrun = "sleep 600"\n' >other/mise.toml
+printf '[daemons.work-only]\nrun = "sleep 600"\n' >mise.work.toml
+assert_not_contains_text "$(tab 'mise daemons stop ')" "work-only"
+assert_contains_text "$(tab 'mise -E work daemons stop ')" "work-only"
+# the value of a flag of mise's own is not a daemon already typed
+assert_contains_text "$(tab 'mise daemons stop -E work-only ')" "server"
+printf '[daemons.work-only]\nrun = "sleep 600"\n' >mise.work-only.toml
+assert_contains_text "$(tab 'mise daemons stop -E work-only ')" "work-only"
+assert_contains_text "$(tab 'mise -C other daemons stop ')" "elsewhere"
+
+# a daemon imported under another name is offered by that name
+mkdir -p "$HOME/src/platform" "$HOME/src/app"
+printf '[daemons.auth]\nrun = "sleep 600"\n' >"$HOME/src/platform/mise.toml"
+printf '[daemons.login]\nproject = "../platform"\nname = "auth"\n' >"$HOME/src/app/mise.toml"
+assert_contains_text "$(tab "mise -C $HOME/src/app daemons stop ")" "login"
+
+# no names where the command itself would refuse to run
+assert_not_contains "MISE_EXPERIMENTAL=0 mise __complete_word__ --shell fish --line 'mise daemons stop '" "server"
+
+# Completion does not trust a config, not even with `yes` set or on CI.
+mkdir -p "$HOME/untrusted"
+printf '[daemons.secret]\nrun = "{{ exec(command=%s) }}"\n' "'touch $HOME/template-ran'" >"$HOME/untrusted/mise.toml"
+untrusted() {
+  (
+    unset CI GITHUB_ACTIONS GITHUB_ACTION
+    export MISE_TRUSTED_CONFIG_PATHS="" MISE_YES="$1"
+    CI="$2" tab "mise -C $HOME/untrusted daemons start " || exit
+    mise -C "$HOME/untrusted" trust --show
+  )
+}
+for yes in 0 1; do
+  for ci in false true; do
+    answer="$(untrusted "$yes" "$ci")"
+    assert_not_contains_text "$answer" "secret"
+    assert_contains_text "$answer" "untrusted: untrusted"
+  done
+done
+assert_fail "test -e '$HOME/template-ran'"
+
+# Completion does not use the network: a stale floating registry is not refreshed.
+floating() {
+  MISE_REGISTRY_FLOATING=1 MISE_OFFLINE=0 MISE_HTTP_RETRIES=0 \
+    MISE_URL_REPLACEMENTS='{"regex:^https?://.*": "http://127.0.0.1:9/"}' mise "$@" 2>&1
+}
+assert_contains_text "$(floating registry jq)" "failed to refresh floating mise registry"
+registry="$(floating daemons ls --complete)"
+assert_contains_text "$registry" $'daemon\tserver'
+assert_not_contains_text "$registry" "failed to refresh floating mise registry"
+
+# the completer a `usage`-generated script runs
+assert_contains_text "$(mise __complete_word__ --candidates args '--line=mise daemons restart ')" "server"

@@ -3783,6 +3783,7 @@ With no subcommand, lists the project's daemons like `mise daemons ls`.
 See https://mise.jdx.dev/daemons.html
 """#
     flag --json help="Output in JSON format, including ports, URLs, and data directories"
+    flag --complete help="Print the daemon and group names other subcommands accept, for shell completions" hide=#true
     flag "-h --help" help="Print help" action=help builtin=#true
     cmd providers help="[experimental] Manage shared servers from global `[daemon_providers]`" effect=read {
         long_help #"""
@@ -3858,6 +3859,7 @@ Select daemons by name (`api` or a qualified ID such as `shop/api`), by group wi
         example "mise daemons start" help="Start the default group, or every daemon"
         example "mise daemons start api" help="Start api and the daemons it depends on"
         example "mise daemons start --group backend" help="Start a group declared in [daemon_groups]"
+        complete args run="mise __complete_word__ --candidates args --line={{ words | shell_join | shell_quote }}"
     }
     cmd register help="[experimental] Register project daemons for on-demand startup" effect=write {
         long_help #"""
@@ -3879,6 +3881,7 @@ With no names, stops every daemon the project has registered, including daemons 
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[ARGS]…" help="Daemon names (short, such as `api`, or qualified, such as `shop/api`), `--group NAME`, and flags passed to pitchfork" required=#false double_dash=automatic var=#true
         example "mise daemons stop postgres" help="Stop one daemon"
+        complete args run="mise __complete_word__ --candidates args --line={{ words | shell_join | shell_quote }}"
     }
     cmd restart help="[experimental] Restart project daemons" unknown_flags=value {
         long_help #"""
@@ -3889,6 +3892,7 @@ Installs missing tools first and selects daemons as `mise daemons start` does: w
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[ARGS]…" help="Daemon names (short, such as `api`, or qualified, such as `shop/api`), `--group NAME`, and flags passed to pitchfork" required=#false double_dash=automatic var=#true
         example "mise daemons restart api" help="Restart api with its current declaration"
+        complete args run="mise __complete_word__ --candidates args --line={{ words | shell_join | shell_quote }}"
     }
     cmd ls help="[experimental] List project daemons" effect=read {
         alias list
@@ -3898,6 +3902,7 @@ Installs missing tools first and selects daemons as `mise daemons start` does: w
 Shows each daemon's ID, status, and source without starting a supervisor or registering configuration.
 """#
         flag --json help="Output in JSON format, including ports, URLs, and data directories"
+        flag --complete help="Print the daemon and group names other subcommands accept, for shell completions" hide=#true
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise daemons ls --json" help="Include ports, URLs, and data directories"
     }
@@ -3923,6 +3928,7 @@ Requires a running pitchfork supervisor. With no names, shows every daemon the p
         arg "[ARGS]…" help="Daemon names (short, such as `api`, or qualified, such as `shop/api`), `--group NAME`, and flags passed to pitchfork" required=#false double_dash=automatic var=#true
         example "mise daemons logs api -n 50" help="Show the last 50 lines of api's output"
         example "mise daemons logs --since 5min" help="Show the last five minutes of output"
+        complete args run="mise __complete_word__ --candidates args --line={{ words | shell_join | shell_quote }}"
     }
     cmd status help="[experimental] Show the status of project daemons" effect=read unknown_flags=value {
         long_help #"""
@@ -3933,6 +3939,7 @@ Prints pitchfork's status for each selected daemon. With no names, covers every 
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[ARGS]…" help="Daemon names (short, such as `api`, or qualified, such as `shop/api`), `--group NAME`, and flags passed to pitchfork" required=#false double_dash=automatic var=#true
         example "mise daemons status api" help="Show the status of api"
+        complete args run="mise __complete_word__ --candidates args --line={{ words | shell_join | shell_quote }}"
     }
     cmd tui help="[experimental] Open the pitchfork dashboard" unknown_flags=value {
         long_help #"""
@@ -7622,10 +7629,13 @@ Select nix explicitly to update the inputs in flake.lock, without Nix.
 Select terraform explicitly to update .terraform.lock.hcl files here and in
 subdirectories. Add --bump to raise provider and module constraints in *.tf
 files. Neither Terraform nor OpenTofu is run.
+Select pip explicitly to update the versions pinned in requirements files.
+pip finds the releases for files that you write yourself. pip-compile or uv
+write theirs again, and uv does so without pip.
 Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
 Go updates go.mod and go.sum together, with workspace mode disabled.
-Bundler, Cargo, Go and uv run in the mise environment. The npm provider uses embedded
+Bundler, Cargo, Go, Poetry and uv run in the mise environment. The npm provider uses embedded
 aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
 package manager is required. This does not install packages or upgrade tools.
 
@@ -7636,7 +7646,7 @@ make it unreadable by older clients such as npm 6.
             long_help #"""
 Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
 
-Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise. Goes by the dates of Go's module proxy for Go modules, also those that other modules require, and holds back a release that needs a younger one.
+Uses the age policies of uv, Poetry and embedded aube. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise. Goes by the dates of Go's module proxy for Go modules, also those that other modules require, and holds back a release that needs a younger one.
 """#
             arg <MINIMUM_RELEASE_AGE>
         }
@@ -7644,20 +7654,20 @@ Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against 
             long_help #"""
 Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
 
-Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and uv can run the build code of a package that has no wheel, also with --dry-run. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
+Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and Poetry and uv can run the build code of a package that has no wheel, also with --dry-run. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
 """#
         }
-        flag --package help="Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, Gradle, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)" var=#true {
+        flag --package help="Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, Gradle, Poetry, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)" var=#true {
             arg <NAME>
         }
-        flag --exclude-path help="Skip this project-relative file or directory with nuget, maven, gradle, docker, kubernetes, helm or terraform (repeatable)" var=#true {
+        flag --exclude-path help="Skip this project-relative file or directory with nuget, maven, gradle, docker, kubernetes, helm, terraform or pip (repeatable)" var=#true {
             arg <PATH>
         }
         flag --exclude-package help="Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)" var=#true {
             long_help #"""
 Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
 
-A glob for Cargo, npm, Go, Bundler, Composer, NuGet, Maven, Gradle, uv and planners, such as `aws-*`, and an exact name for github-actions, docker, kubernetes, helm, git-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. Custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
+A glob for Cargo, npm, Go, Bundler, Composer, NuGet, Maven, Gradle, Poetry, uv and planners, such as `aws-*`, and an exact name for github-actions, docker, kubernetes, helm, git-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. Custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
 """#
             arg <NAME>
         }
@@ -7680,7 +7690,7 @@ Commit the update to a branch and open a pull request for it on GitHub, GitLab, 
 
 Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, composer.lock, the files nuget, maven, gradle, docker, kubernetes, helm, github-actions and terraform edit, flake.lock, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The package managers and commands it runs do not see the token variables of GitHub or of the service the project is on, except for the git commands of git-submodule itself. GitLab's `CI_JOB_TOKEN` stays, as its package registries need it. The checkout is left as it was.
 
-A later run force-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
+A later run force-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once merging it would change nothing on the base branch, unless the pull request also carries commits the base lacks. A branch with commits mise did not make, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced, and so is a clean merge of the base branch, as GitHub's "Update branch" button makes.
 
 Needs a clean working tree and a token for the service the project is on, as `mise upgrade --pr` does. Experimental.
 """#
@@ -10661,7 +10671,7 @@ Upgrades as usual, then commits what changed in the project's config files and l
 
 On its own, `--pr` covers the whole project without any config: one pull request for the tools, one for each package manager with a lockfile, and one each for GitHub Actions and Docker images. It moves past the configured ranges, and gives each breaking package update a pull request of its own. Releases have to be 7 days old, or as old as `minimum_release_age` says when it is set, except for a `run` provider, and Cargo before 1.97, which cannot wait. `--dry-run` lists the pull requests. Groups in `[upgrade_prs]` in mise.toml take their place.
 
-With tool names, `--bump`, `--deps` or another flag that says what to upgrade, or with `--pr-title`, `--pr-branch` or `--pr-verify`, all upgrades go into one pull request instead, which only works while mise.toml has no `[upgrade_prs]` groups. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
+With tool names, `--bump`, `--deps` or another flag that says what to upgrade, or with `--pr-title`, `--pr-branch` or `--pr-verify`, all upgrades go into one pull request instead, which only works while mise.toml has no `[upgrade_prs]` groups. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once merging it would change nothing on the base branch, unless the pull request also carries commits the base lacks. A branch with commits mise did not make, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced, and so is a clean merge of the base branch, as GitHub's "Update branch" button makes. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
 
 With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `--bump` and the release age come from the groups; see https://mise.jdx.dev/dev-tools/upgrade-prs.html#split-updates-into-groups. A group that fails is reported and the others still run.
 
@@ -10708,7 +10718,7 @@ Update pull requests can change the same files, so merging one can leave another
         long_help #"""
 With --pr, only update packages that have a known vulnerability
 
-Each group opens a pull request with the packages that an advisory on OSV.dev affects and a release fixes, on a branch of its own that ends in `--security`, or in `--security--<provider>/<package>` for a breaking update that the group separates. The group's regular pull requests stay as they are, and an update one of them has already is left out. The group's settings apply, and a fix that one of them holds back is reported. Only cargo, npm, uv, bundler, go and github-actions packages are looked up; for tools, see `--vulnerable`. The workflow `mise generate github-action --upgrade-pr --daily-security` writes runs this every day.
+Each group opens a pull request with the packages that an advisory on OSV.dev affects and a release fixes, on a branch of its own that ends in `--security`, or in `--security--<provider>/<package>` for a breaking update that the group separates. The group's regular pull requests stay as they are, and an update one of them has already is left out. The group's settings apply, and a fix that one of them holds back is reported. Only cargo, npm, uv, bundler, go, composer, nuget and github-actions packages are looked up; for tools, see `--vulnerable`. The workflow `mise generate github-action --upgrade-pr --daily-security` writes runs this every day.
 """#
         conflicts "--pr-rebase" "--pr-conflicts"
     }

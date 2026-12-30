@@ -467,6 +467,7 @@ struct CachedPlatform {
     tree: Option<String>,
     tree_source: Option<ChecksumSource>,
     nix_record: Option<String>,
+    nix_man: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -648,6 +649,7 @@ impl From<&PlatformInfo> for CachedPlatform {
             tree,
             tree_source,
             nix_record,
+            nix_man,
         } = info;
         Self {
             install: install.clone(),
@@ -668,6 +670,7 @@ impl From<&PlatformInfo> for CachedPlatform {
             tree: tree.clone(),
             tree_source: *tree_source,
             nix_record: nix_record.clone(),
+            nix_man: nix_man.clone(),
         }
     }
 }
@@ -693,6 +696,7 @@ impl From<CachedPlatform> for PlatformInfo {
             tree,
             tree_source,
             nix_record,
+            nix_man,
         } = cached;
         Self {
             install,
@@ -717,6 +721,7 @@ impl From<CachedPlatform> for PlatformInfo {
             tree,
             tree_source,
             nix_record,
+            nix_man,
         }
     }
 }
@@ -1778,6 +1783,12 @@ fn merge_platform_info(existing: &PlatformInfo, platform_info: PlatformInfo) -> 
         },
         tree,
         tree_source,
+        nix_man: match &platform_info.nix_record {
+            Some(_) => platform_info.nix_man,
+            None => (preserve_artifact_fields && same_bytes)
+                .then(|| existing.nix_man.clone())
+                .flatten(),
+        },
         nix_record: platform_info.nix_record.or_else(|| {
             (preserve_artifact_fields && same_bytes)
                 .then(|| existing.nix_record.clone())
@@ -1803,6 +1814,7 @@ fn without_unresolved_urls(
         kept = PlatformInfo {
             additional_artifacts: existing.additional_artifacts.clone(),
             nix_record: existing.nix_record.clone(),
+            nix_man: existing.nix_man.clone(),
             url_api: existing.url_api.clone(),
             ..existing.without_artifact_data()
         };
@@ -2245,6 +2257,10 @@ pub struct PlatformInfo {
     /// The checksum pins the narinfo or nixpkgs source, respectively.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nix_record: Option<String>,
+    /// Digest of the output with the man pages that belongs to `nix_record`, if they are
+    /// installed too. An entry without it, such as one from an earlier mise, has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nix_man: Option<String>,
 }
 
 // Re-export CondaPackageInfo from conda backend for lockfile serialization
@@ -2333,6 +2349,7 @@ impl PlatformInfo {
             tree: None,
             tree_source: None,
             nix_record: None,
+            nix_man: None,
         }
     }
 
@@ -2510,6 +2527,14 @@ impl PlatformInfo {
             },
             tree,
             tree_source,
+            // Only from the entry that the record is from.
+            nix_man: match &self.nix_record {
+                Some(_) => self.nix_man.clone(),
+                None => (!artifact_changed
+                    && !checksum_changed(other.checksum.as_deref(), self.checksum.as_deref()))
+                .then(|| other.nix_man.clone())
+                .flatten(),
+            },
             nix_record: self.nix_record.clone().or_else(|| {
                 (!artifact_changed
                     && !checksum_changed(other.checksum.as_deref(), self.checksum.as_deref()))
@@ -2703,6 +2728,11 @@ impl TryFrom<toml::Value> for PlatformInfo {
                     Some(_) => bail!("nix_record must be a string in lockfile"),
                     None => None,
                 };
+                let nix_man = match t.remove("nix_man") {
+                    Some(toml::Value::String(s)) => Some(s),
+                    Some(_) => bail!("nix_man must be a string in lockfile"),
+                    None => None,
+                };
                 let tree = match t.remove("tree") {
                     Some(toml::Value::String(s)) => Some(s),
                     Some(_) => bail!("tree must be a string in lockfile"),
@@ -2737,6 +2767,7 @@ impl TryFrom<toml::Value> for PlatformInfo {
                     additional_artifacts,
                     tree_source: tree.as_ref().and(tree_source),
                     tree,
+                    nix_man: nix_record.as_ref().and(nix_man),
                     nix_record,
                 })
             }
@@ -2819,6 +2850,9 @@ impl From<PlatformInfo> for toml::Value {
         }
         if let Some(record) = platform_info.nix_record {
             table.insert("nix_record".to_string(), record.into());
+            if let Some(man) = platform_info.nix_man {
+                table.insert("nix_man".to_string(), man.into());
+            }
         }
         if let Some(tree) = platform_info.tree {
             table.insert("tree".to_string(), tree.into());
@@ -2849,6 +2883,7 @@ mod tree_digest {
         let url = "https://cache.nixos.org/example.narinfo";
         let info = PlatformInfo {
             nix_record: Some(TREE.into()),
+            nix_man: Some("v1-sha256:4567".into()),
             ..entry(url, "sha256:aa")
         };
         let parsed = PlatformInfo::try_from(toml::Value::from(info.clone())).unwrap();
@@ -2860,8 +2895,19 @@ mod tree_digest {
             entry("https://example.invalid/", "sha256:aa"),
         ] {
             assert_eq!(new.merge_with(&info).nix_record, None);
-            assert_eq!(merge_platform_info(&info, new).nix_record, None);
+            assert_eq!(new.merge_with(&info).nix_man, None);
+            let merged = merge_platform_info(&info, new);
+            assert_eq!((merged.nix_record, merged.nix_man), (None, None));
         }
+        let unchanged = merge_platform_info(&info, entry(url, "sha256:aa"));
+        assert_eq!(unchanged.nix_man, info.nix_man);
+        // A selection without man pages does not take those of the previous entry.
+        let without = PlatformInfo {
+            nix_man: None,
+            ..info.clone()
+        };
+        assert_eq!(without.merge_with(&info), without);
+        assert_eq!(merge_platform_info(&info, without.clone()), without);
         assert_eq!(
             merge_platform_info(&info, entry(url, "sha256:aa"))
                 .nix_record
@@ -7527,6 +7573,7 @@ pub(crate) async fn auto_lock_new_versions(
         // Defer provenance errors until after saving so unaffected tools' entries aren't lost.
         let mut provenance_errors: Vec<String> = Vec::new();
         let mut unwritten = None;
+        let mut not_known = BTreeSet::new();
         let mut update = write::LockfileUpdate::merging(&lockfile);
         while let Some(result) = jset.join_next().await {
             match result {
@@ -7553,6 +7600,10 @@ pub(crate) async fn auto_lock_new_versions(
                                 .then_some(&resolution.5),
                         ) {
                             provenance_errors.push(err);
+                        } else if resolution.7 == LockResolutionStatus::NotKnown
+                            && not_known.insert((short.clone(), version.clone()))
+                        {
+                            warn!("{msg}");
                         } else {
                             debug!("auto-lock: {msg}");
                         }
@@ -7686,6 +7737,8 @@ pub enum LockResolutionStatus {
     Unsupported,
     /// The source could not be asked, see [`crate::errors::Unreachable`].
     Unreachable,
+    /// The answer of the source could not be used, see [`crate::errors::NotKnown`].
+    NotKnown,
 }
 
 /// Tools with no build for a platform the user asked for by name
@@ -7961,10 +8014,12 @@ pub async fn resolve_tool_lock_info(
                 (Err(e.to_string()), options, BTreeMap::new())
             }
             Err(e) => {
-                if e.is::<crate::errors::Unreachable>()
-                    && error_is_fatal == LockResolutionStatus::Optional
-                {
-                    error_is_fatal = LockResolutionStatus::Unreachable;
+                if error_is_fatal == LockResolutionStatus::Optional {
+                    if e.is::<crate::errors::Unreachable>() {
+                        error_is_fatal = LockResolutionStatus::Unreachable;
+                    } else if e.is::<crate::errors::NotKnown>() {
+                        error_is_fatal = LockResolutionStatus::NotKnown;
+                    }
                 }
                 // `:#` keeps the causes: "lock-time provenance verification failed"
                 // alone hides that the download ran out of space (#16968).
@@ -8030,6 +8085,16 @@ pub async fn apply_lock_result(
             &options,
             &platform_key,
         );
+    }
+    // What an earlier run found is no answer for this one, which could not tell.
+    if info.is_err() && status == LockResolutionStatus::NotKnown {
+        let key = lockfile.tool_key(&short).cloned();
+        let tools = key.and_then(|key| lockfile.tools.get_mut(&key));
+        for tool in tools.into_iter().flatten() {
+            if tool.version == version && tool.options == options {
+                tool.unsupported_platforms.remove(&platform_key);
+            }
+        }
     }
     let info = match info {
         Ok(info) => {

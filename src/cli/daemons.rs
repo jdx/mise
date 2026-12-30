@@ -6,8 +6,11 @@ use crate::daemons::{
 };
 use crate::file::display_path;
 use crate::ui::prompt::{self, Confirmation};
+use itertools::Itertools;
 use jdx_err::{Result, bail};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use usage_rs::complete::Candidate;
 
 /// [experimental] Manage project daemons with pitchfork
 ///
@@ -161,7 +164,11 @@ struct Register {}
 struct Args {
     /// Daemon names (short, such as `api`, or qualified, such as `shop/api`),
     /// `--group NAME`, and flags passed to pitchfork
-    #[usage(allow_hyphen_values = true, trailing_var_arg = true)]
+    #[usage(
+        allow_hyphen_values = true,
+        trailing_var_arg = true,
+        complete = complete_selectors
+    )]
     args: Vec<String>,
 }
 
@@ -190,6 +197,10 @@ struct List {
     /// Output in JSON format, including ports, URLs, and data directories
     #[usage(long)]
     json: bool,
+
+    /// Print the daemon and group names other subcommands accept, for shell completions
+    #[usage(long, hide = true)]
+    complete: bool,
 }
 
 /// [experimental] Remove daemon state left by deleted projects
@@ -270,9 +281,31 @@ impl Daemons {
         )
     }
 
+    /// Whether this is the query completion starts, which nobody typed.
+    pub(crate) fn is_completion_query(&self) -> bool {
+        match &self.command {
+            Some(Commands::Ls(list)) => list.complete,
+            None => self.list.complete,
+            _ => false,
+        }
+    }
+
+    /// The action and arguments of a subcommand that selects daemons.
+    fn selecting(&self) -> Option<(&'static str, &[String])> {
+        match self.command.as_ref()? {
+            Commands::Start(args) => Some(("start", &args.args)),
+            Commands::Stop(args) => Some(("stop", &args.args)),
+            Commands::Restart(args) => Some(("restart", &args.args)),
+            Commands::Logs(args) => Some(("logs", &args.args)),
+            Commands::Status(args) => Some(("status", &args.args)),
+            _ => None,
+        }
+    }
+
     pub(crate) async fn run(self) -> Result<()> {
         Settings::get().ensure_experimental(mise_config::experimental::DAEMONS.what)?;
         Settings::ensure_not_safe("managing daemons")?;
+        let complete = self.is_completion_query();
         let (action, args, json) = match self.command {
             Some(Commands::Init(args)) => {
                 // A pitchfork configuration generated before this command took
@@ -311,6 +344,12 @@ impl Daemons {
             .project_root
             .as_deref()
             .ok_or_else(|| jdx_err::err!("mise daemons requires a project configuration"))?;
+        if complete {
+            for line in completion_lines(config.daemons()?, root) {
+                miseprintln!("{line}");
+            }
+            return Ok(());
+        }
         // The dashboard is global to the supervisor, not one invocation per daemon root.
         if action == "tui" {
             if args.first().is_some_and(|arg| !arg.starts_with('-')) {
@@ -797,7 +836,9 @@ impl Daemons {
         // Register and validate every dependency root before pitchfork starts
         // anything, regardless of the order projects appear in the config.
         for (runtime, root, forwarded, selected, ports, _project_lock) in pending {
-            runtime.start(&root, forwarded, &selected, &ports).await?;
+            runtime
+                .start(&root, forwarded, &selected, &ports, false)
+                .await?;
         }
         if matches!(action, "ls" | "urls") {
             if json {
@@ -1070,11 +1111,7 @@ fn proxy_mode(daemon: &daemons::Daemon) -> &str {
 /// becomes the ID it answers to; a group stays bare so `selects` expands it
 /// against the project that declares it, which is also how a group in an
 /// unrelated project keeps its own meaning.
-fn bare_selector(
-    loaded: &daemons::DaemonSet,
-    project_root: &std::path::Path,
-    name: &str,
-) -> Option<Selector> {
+fn bare_selector(loaded: &daemons::DaemonSet, project_root: &Path, name: &str) -> Option<Selector> {
     match loaded.resolve_bare(project_root, name) {
         Some(daemons::BareName::Import(id)) => Some(Selector::Name(id.to_string())),
         Some(daemons::BareName::Group) => Some(Selector::Group(name.to_string())),
@@ -1319,6 +1356,148 @@ fn split_args(action: &str, args: &[String]) -> Result<(Vec<String>, Vec<String>
     Ok((names, groups, flags))
 }
 
+/// What `ls --complete` prints: a tab-separated kind and name per line, and the daemons of a group.
+///
+/// The kind says where the name selects something: `daemon` and `group` as a bare word, and
+/// `--group` only after that flag, because the bare word means something nearer. Only config is
+/// read, not pitchfork's state.
+fn completion_lines(loaded: &daemons::DaemonSet, project_root: &Path) -> Vec<String> {
+    // A group name selects that group in every loaded project that declares it. One can be empty,
+    // when a nested worktree leaves out every daemon of `default`, and then selects nothing.
+    let mut groups: BTreeMap<&str, indexmap::IndexSet<&str>> = BTreeMap::new();
+    for group in loaded.groups.iter().filter(|g| !g.daemons.is_empty()) {
+        groups
+            .entry(group.name.as_str())
+            .or_default()
+            .extend(group.daemons.iter().map(String::as_str));
+    }
+    // The same answer the command gives for a bare word; see `bare_selector`.
+    let names_daemon = |name: &str| match loaded.resolve_bare(project_root, name) {
+        Some(daemons::BareName::Daemon | daemons::BareName::Import(_)) => true,
+        Some(daemons::BareName::Group | daemons::BareName::Unresolved(_)) => false,
+        None => !loaded.groups.iter().any(|group| group.name == name),
+    };
+    let names_group = |name: &str| {
+        matches!(
+            loaded.resolve_bare(project_root, name),
+            Some(daemons::BareName::Group) | None
+        )
+    };
+    let own = loaded
+        .daemons
+        .values()
+        .filter(|daemon| !daemon.imported)
+        .map(|daemon| daemon.name.as_str());
+    // An imported daemon answers to the name this project, or one it inherits from, gave it.
+    let imported = loaded
+        .aliases
+        .keys()
+        .filter(|(root, _)| project_root.starts_with(root))
+        .map(|(_, name)| name.as_str());
+    let names: BTreeSet<&str> = own
+        .chain(imported)
+        .filter(|name| names_daemon(name))
+        .collect();
+    names
+        .into_iter()
+        .map(|name| format!("daemon\t{name}"))
+        .chain(groups.iter().map(|(name, members)| {
+            let kind = if names_group(name) {
+                "group"
+            } else {
+                "--group"
+            };
+            format!("{kind}\t{name}\t{}", members.iter().join(", "))
+        }))
+        .collect()
+}
+
+/// What the word at the cursor of a `start`, `stop`, `restart`, `logs` or `status` line can be,
+/// with the names and `--group` values typed before it.
+#[derive(Debug, PartialEq)]
+struct Completing {
+    /// Whether the word is the value of `--group`, rather than a bare name.
+    group_value: bool,
+    names: Vec<String>,
+    groups: Vec<String>,
+}
+
+/// `None` where no name belongs: the value of a pitchfork option, or a line with `--all`.
+fn completing(action: &str, typed: &[String]) -> Option<Completing> {
+    let (group_value, typed) = match typed.split_last() {
+        // An error means the flag still waits for its value, not that it is one, as in
+        // `--cmd --group`.
+        Some((last, before)) if last == "--group" && split_args(action, typed).is_err() => {
+            (true, before)
+        }
+        _ => (false, typed),
+    };
+    let (names, groups, mut flags) = split_args(action, typed).ok()?;
+    match take_all_flag(action, &names, &groups, &mut flags) {
+        Ok(false) => Some(Completing {
+            group_value,
+            names,
+            groups,
+        }),
+        _ => None,
+    }
+}
+
+/// Complete the daemon and group names `start`, `stop`, `restart`, `logs` and `status` take.
+fn complete_selectors(
+    _partial: &<Args as usage_rs::spec::CommandArgs>::Partial,
+    ctx: &usage_rs::complete::CompleteCtx<'_>,
+) -> Vec<Candidate<'static>> {
+    let Some((cli, mut child)) = super::completion::mise_for_line(ctx) else {
+        return vec![];
+    };
+    // The arguments as parsed, which leaves out mise's own flags and their values.
+    let Some(super::Commands::Daemons(daemons)) = &cli.command else {
+        return vec![];
+    };
+    let Some(completing) = daemons
+        .selecting()
+        .and_then(|(action, typed)| completing(action, typed))
+    else {
+        return vec![];
+    };
+    let output = child
+        .args(["daemons", "ls", "--complete"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            selector_candidates(&String::from_utf8_lossy(&output.stdout), &completing)
+        }
+        _ => vec![],
+    }
+}
+
+/// The candidates among the [`completion_lines`] in `listed`.
+fn selector_candidates(listed: &str, completing: &Completing) -> Vec<Candidate<'static>> {
+    listed
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let (kind, name) = (fields.next()?, fields.next()?);
+            let named = completing.names.iter().any(|word| word == name);
+            let grouped = completing.groups.iter().any(|word| word == name);
+            let wanted = match kind {
+                "daemon" => !completing.group_value && !named,
+                "group" => !named && !grouped,
+                _ => completing.group_value && !grouped,
+            };
+            wanted.then(|| match fields.next() {
+                Some(members) => {
+                    Candidate::described(name.to_string(), format!("group: {members}"))
+                }
+                None => Candidate::new(name.to_string()),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1335,6 +1514,154 @@ mod tests {
                 (path, cf)
             })
             .collect()
+    }
+
+    #[test]
+    fn completion_knows_what_the_cursor_is_on() {
+        let at = |action: &str, line: &str| {
+            let typed: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+            completing(action, &typed)
+        };
+        assert_eq!(at("start", ""), completing_after(false, &[], &[]));
+        assert_eq!(
+            at("stop", "web --group full"),
+            completing_after(false, &["web"], &["full"])
+        );
+        assert_eq!(
+            at("restart", "web --group full --group"),
+            completing_after(true, &["web"], &["full"])
+        );
+        assert_eq!(at("logs", "-n"), None);
+        assert_eq!(
+            at("logs", "-n 50 web"),
+            completing_after(false, &["web"], &[])
+        );
+        assert_eq!(
+            at("start", "--cmd --group"),
+            completing_after(false, &[], &[])
+        );
+        assert_eq!(
+            at("start", "-- --group"),
+            completing_after(false, &["--group"], &[])
+        );
+        // `--all` cannot be combined with names, but an option's value is not the flag.
+        assert_eq!(at("start", "--all"), None);
+        assert_eq!(at("stop", "-a --group"), None);
+        assert_eq!(
+            at("start", "--cmd --all"),
+            completing_after(false, &[], &[])
+        );
+    }
+
+    fn completing_after(group_value: bool, names: &[&str], groups: &[&str]) -> Option<Completing> {
+        let owned = |words: &[&str]| words.iter().map(|word| word.to_string()).collect();
+        Some(Completing {
+            group_value,
+            names: owned(names),
+            groups: owned(groups),
+        })
+    }
+
+    #[test]
+    fn completion_offers_daemons_and_groups() {
+        let set = crate::daemons::glue::load(&files(&[
+            (
+                "/parent/child/mise.toml",
+                "[daemons.web]\nrun = 'child web'\n",
+            ),
+            (
+                "/parent/mise.toml",
+                "[daemons.api]\nrun = 'api'\n[daemon_groups]\nweb = ['api']\nstack = ['api']\n",
+            ),
+        ]))
+        .unwrap();
+        let root = set.daemons["web"].root.clone();
+        let listed = completion_lines(&set, &root).join("\n");
+        assert_eq!(
+            listed,
+            "daemon\tapi\ndaemon\tweb\ngroup\tstack\tapi\n--group\tweb\tapi"
+        );
+        let offered = |group_value, names: &[&str], groups: &[&str]| {
+            selector_candidates(
+                &listed,
+                &completing_after(group_value, names, groups).unwrap(),
+            )
+            .into_iter()
+            .map(|c| (c.value, c.description.map(|d| d.into_owned())))
+            .collect::<Vec<_>>()
+        };
+        let group = Some("group: api".to_string());
+        assert_eq!(
+            offered(false, &["api"], &[]),
+            [("web".into(), None), ("stack".into(), group.clone())]
+        );
+        assert_eq!(
+            offered(true, &["web"], &[]),
+            [
+                ("stack".into(), group.clone()),
+                ("web".into(), group.clone())
+            ]
+        );
+        assert_eq!(offered(true, &[], &["stack"]), [("web".into(), group)]);
+    }
+
+    /// A bare word means the nearest declaration, so completion must not offer it as anything else.
+    #[test]
+    fn completion_follows_the_nearest_declaration() {
+        let mut set = crate::daemons::glue::load(&files(&[
+            (
+                "/parent/child/mise.toml",
+                "[daemons.api]\nrun = 'api'\n[daemon_groups]\nweb = ['api']\n",
+            ),
+            (
+                "/parent/mise.toml",
+                "[daemons.web]\nrun = 'web'\n[daemon_groups]\nauth = ['web']\n",
+            ),
+        ]))
+        .unwrap();
+        let root = set.daemons["api"].root.clone();
+        // The child's group takes the name of the parent's daemon.
+        assert_eq!(
+            completion_lines(&set, &root),
+            ["daemon\tapi", "group\tauth\tweb", "group\tweb\tapi"]
+        );
+        // An import that failed still claims its name, so only `--group` reaches the parent's.
+        set.import_errors
+            .insert((root.clone(), "auth".into()), "missing".into());
+        assert_eq!(
+            completion_lines(&set, &root),
+            ["daemon\tapi", "--group\tauth\tweb", "group\tweb\tapi"]
+        );
+    }
+
+    #[test]
+    fn completion_describes_a_group_declared_in_two_projects() {
+        let set = crate::daemons::glue::load(&files(&[
+            (
+                "/parent/child/mise.toml",
+                "[daemons.web]\nrun = 'web'\n[daemon_groups]\nfull = ['web']\n",
+            ),
+            (
+                "/parent/mise.toml",
+                "[daemons.api]\nrun = 'api'\n[daemon_groups]\nfull = ['api']\n",
+            ),
+        ]))
+        .unwrap();
+        let root = set.daemons["web"].root.clone();
+        let lines = completion_lines(&set, &root);
+        let group = lines.last().unwrap();
+        assert!(group.starts_with("group\tfull\t"), "{group}");
+        assert!(group.contains("api") && group.contains("web"), "{group}");
+
+        // A group left with no daemons selects nothing.
+        let mut emptied = set;
+        for group in &mut emptied.groups {
+            group.daemons.clear();
+        }
+        assert_eq!(
+            completion_lines(&emptied, &root),
+            ["daemon\tapi", "daemon\tweb"]
+        );
     }
 
     /// The selector decision for a bare word, which is where an ancestor's

@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# What pitchfork prints when a wrapper or a task starts daemons does not mix with the output of
+# the command
+export MISE_EXPERIMENTAL=1
+
+mise install pitchfork@2.42.0 --minimum-release-age 0s
+export PITCHFORK_STATE_DIR="$TMPDIR/pf"
+export PITCHFORK_CONFIG_DIR="$TMPDIR/pf-config"
+export PITCHFORK_INTERVAL=100ms
+# With its proxy on, pitchfork prints the URL of each daemon it starts to stdout.
+export PITCHFORK_PROXY_ENABLE=true
+export PITCHFORK_PROXY_HTTPS=false
+export PITCHFORK_PROXY_PORT=47116
+export PITCHFORK_PROXY_DNS=false
+mkdir -p "$PITCHFORK_STATE_DIR" "$PITCHFORK_CONFIG_DIR" ~/bin
+cp "$(mise which pitchfork --tool pitchfork@2.42.0)" ~/bin/pitchfork
+printf '#!/usr/bin/env bash\necho "args:$*"\n' >~/bin/mycli
+chmod +x ~/bin/mycli
+export PATH="$HOME/bin:$PATH"
+trap 'pitchfork supervisor stop >/dev/null 2>&1 || true' EXIT
+
+mkdir project
+cd project || exit 1
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+
+[daemons.api]
+run = "touch ready; exec sleep 600"
+port = 47115
+ready_cmd = "test -e ready"
+
+[wrappers.mycli]
+command = "mycli"
+daemons = "api"
+
+[tasks.hello]
+run = "echo hello"
+daemons = "api"
+TOML
+mise reshim
+eval "$(mise activate bash --shims)"
+
+assert "mycli hi 2>stderr.txt" "args:hi"
+assert_contains "cat stderr.txt" "http://"
+
+mise daemons stop api
+rm ready
+assert "mise run hello 2>stderr.txt" "hello"
+assert_contains "cat stderr.txt" "http://"

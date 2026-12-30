@@ -823,6 +823,18 @@ impl Backend for VfoxBackend {
             .lock_platforms
             .get(&platform_key)
             .and_then(|pi| pi.checksum.clone());
+        // A rolling channel keeps its version and moves its URL, so the plugin may
+        // name another artifact than the pinned one.
+        vfox.locked_url = tv
+            .lock_platforms
+            .get(&platform_key)
+            .and_then(|pi| pi.url.clone())
+            .map(|url| vfox::LockedUrl {
+                url,
+                same_artifact: |locked, url| {
+                    crate::backend::static_helpers::is_lock_url(Some(locked), url)
+                },
+            });
         // In locked mode a platform the lockfile has no URL for may install only
         // if the plugin downloads nothing for it.
         vfox.locked_without_url = ctx.locked
@@ -955,6 +967,18 @@ impl Backend for VfoxBackend {
 
     fn plugin(&self) -> Option<&PluginEnum> {
         Some(&self.plugin_enum)
+    }
+
+    async fn can_restore_install(&self, _config: &Arc<Config>, _tv: &ToolVersion) -> bool {
+        if !self.plugin.is_installed() {
+            return true;
+        }
+        // What an uninstall hook removes is up to the plugin.
+        let (vfox, _log_rx) = self.plugin.vfox();
+        vfox.metadata(&self.pathname).await.is_ok_and(|metadata| {
+            !metadata.hooks.contains("pre_uninstall")
+                && !metadata.hooks.contains("backend_uninstall")
+        })
     }
 
     async fn uninstall_version_impl(

@@ -369,7 +369,11 @@ impl Backend for NixBackend {
                 catalog::left_out(error, &self.tool_name(), &platform, &tv.version, pinned).await
         {
             // Lock the platforms that have this version, instead of none.
-            warn_once!("{message}");
+            if tv.lock_unsupported_platforms.contains(&platform) {
+                debug!("{message}");
+            } else {
+                warn_once!("{message}");
+            }
             return Err(crate::errors::Error::UnsupportedTarget(message).into());
         }
         #[cfg(nix_store)]
@@ -378,7 +382,13 @@ impl Backend for NixBackend {
             false => error,
         };
         #[cfg(nix_store)]
-        let output = output.map_err(unreachable);
+        let output = output.map_err(unreachable).map_err(|error| {
+            if platform == self.get_platform_key() {
+                error
+            } else {
+                catalog::not_known(error, &platform)
+            }
+        });
         let output = output?;
         #[cfg(nix_store)]
         let output = if !build {
@@ -387,6 +397,16 @@ impl Backend for NixBackend {
             output
         } else {
             output.or_build().await.map_err(unreachable)?
+        };
+        #[cfg(nix_store)]
+        let output = match own.filter(|_| pinned.is_some()) {
+            Some(info) => output.keep_man(info),
+            None => {
+                // The store tells what is there in offline mode, for the platform it is for.
+                let root = (output.ensure_native().ok())
+                    .and_then(|()| roots::installation_root(&output, true).ok());
+                (output.choose_man(root.as_deref()).await).map_err(unreachable)?
+            }
         };
         Ok(output.lock())
     }
@@ -421,6 +441,10 @@ impl Backend for NixBackend {
         let output = self.fetch(&platform, &tv.version, locked, true).await?;
         #[cfg(nix_store)]
         let output = {
+            let output = match locked {
+                Some(info) => output.keep_man(info),
+                None => output,
+            };
             // Before choose_build may replace the entry with one for a build.
             if locked.is_some() {
                 output.check_lock(locked)?;
@@ -432,6 +456,22 @@ impl Backend for NixBackend {
             !tv.install_path_is_explicit,
             "Nix outputs require a private user install and cannot use --system, --shared or an explicit destination"
         );
+        #[cfg(nix_store)]
+        let output = if _ctx.dry_run {
+            output
+        } else {
+            roots::prepare_data()?;
+            if output.is_build() {
+                // A build has the root of flake builds, and checks it itself.
+                output
+            } else {
+                let root = roots::installation_root(&output, false)?;
+                match locked {
+                    Some(_) => output,
+                    None => output.choose_man(Some(&root)).await?,
+                }
+            }
+        };
         let mut tv = tv;
         #[cfg(nix_store)]
         if output.is_build() && !catalog::is_build(tv.lock_platforms.get(&platform)) {
@@ -444,14 +484,6 @@ impl Backend for NixBackend {
             // Bind an unlocked selection across the wait for the slot lock.
             // Never manufacture a missing --locked entry.
             tv.lock_platforms.insert(platform, output.lock());
-        }
-        #[cfg(nix_store)]
-        if !_ctx.dry_run {
-            roots::prepare_data()?;
-            // A build has the root of flake builds, and checks it itself.
-            if !output.is_build() {
-                roots::installation_root(&output, false)?;
-            }
         }
         Ok(tv)
     }
@@ -525,6 +557,11 @@ impl Backend for NixBackend {
         }
         certificates::update();
         Ok(())
+    }
+
+    /// Cleaning up retires the private copy the slot links to.
+    async fn can_restore_install(&self, _config: &Arc<Config>, _tv: &ToolVersion) -> bool {
+        false
     }
 
     #[cfg(nix_store)]

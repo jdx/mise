@@ -2,13 +2,15 @@
 
 use crate::cli::exec::{Exec, ExecExtras, exec_program};
 use crate::config::{
-    CommandWrapper, CommandWrapperOptions, Config, Settings, command_wrapper_source,
-    insert_config_file_template_vars, load_command_wrappers,
+    CommandWrapper, CommandWrapperOptions, Config, Settings, WrapperDaemonCondition,
+    WrapperDaemons, command_wrapper_source, insert_config_file_template_vars,
+    load_command_wrappers,
 };
 use crate::file::display_path;
 use crate::request_exit;
 use crate::sandbox::SandboxConfig;
 use crate::shims::*;
+use crate::task::TaskDaemons;
 use crate::toolset::{ResolveOptions, Toolset, ToolsetBuilder};
 use crate::{env, file};
 use itertools::Itertools;
@@ -27,10 +29,28 @@ pub(crate) mod replay;
 
 enum ShimCommand {
     Tool(PathBuf),
-    Wrapper(CommandWrapper),
+    Wrapper(Box<CommandWrapper>, Option<RequiredDaemons>),
     SystemFallback(PathBuf),
     /// What a `PATH` lookup finds behind a wrapper-directory shim this project has no wrapper for.
     PathLookup(PathBuf),
+}
+
+/// The daemons a call of a command wrapper needs, with every template rendered.
+struct RequiredDaemons {
+    wrapper: String,
+    daemons: TaskDaemons,
+}
+
+impl RequiredDaemons {
+    async fn start(self, config: &Arc<Config>) -> Result<()> {
+        // Boxed: this future is large, and most calls have no daemons.
+        Box::pin(crate::daemons::tasks::start_for_wrapper(
+            config,
+            &self.wrapper,
+            self.daemons,
+        ))
+        .await
+    }
 }
 
 pub(crate) async fn handle_shim() -> Result<()> {
@@ -86,7 +106,15 @@ pub(crate) async fn handle_shim() -> Result<()> {
     }
     let (bin, wrapper) = match command {
         ShimCommand::Tool(bin) => (bin, None),
-        ShimCommand::Wrapper(wrapper) => (PathBuf::from(wrapper.command()), Some(wrapper)),
+        ShimCommand::Wrapper(wrapper, daemons) => {
+            // Completing a word must not start anything.
+            if let Some(daemons) = daemons
+                && !is_offline_completion(shim_name, &args)
+            {
+                daemons.start(&config).await?;
+            }
+            (PathBuf::from(wrapper.command()), Some(wrapper))
+        }
         ShimCommand::SystemFallback(bin) => {
             #[cfg(unix)]
             fallback_chain.record(bin_name, &file::canonicalize_or_self(&bin))?;
@@ -363,11 +391,17 @@ pub(crate) async fn apply_native_shim_command_wrapper(
         return Ok(None);
     }
     let install_command = !is_native_shim_completion(command);
-    let Some(wrapper) =
+    let Some((wrapper, daemons)) =
         command_wrapper_for(config, ts, shim_name, &command[1..], install_command).await?
     else {
         return Ok(None);
     };
+    // Completing a word must not start anything.
+    if let Some(daemons) = daemons
+        && install_command
+    {
+        daemons.start(config).await?;
+    }
     trace!("shim[{shim_name}] WRAPPER command: {}", wrapper.command());
     command[0] = wrapper.command().to_string();
     command.splice(1..1, wrapper.args().iter().cloned());
@@ -412,7 +446,8 @@ pub(crate) fn is_native_shim_completion(command: &[String]) -> bool {
 }
 
 /// The command wrapper configured for `shim_name`, with its command installed first when
-/// `install_command` is set and a tool provides it. None while that wrapper's own command is
+/// `install_command` is set and a tool provides it, and the daemons this call needs, which are
+/// left to the caller to start. None while that wrapper's own command is
 /// running, so the command finds the real tool instead of the wrapper again.
 async fn command_wrapper_for(
     config: &mut Arc<Config>,
@@ -420,7 +455,7 @@ async fn command_wrapper_for(
     shim_name: &str,
     call_args: &[String],
     install_command: bool,
-) -> Result<Option<CommandWrapper>> {
+) -> Result<Option<(CommandWrapper, Option<RequiredDaemons>)>> {
     if is_active_command_wrapper(shim_name) {
         return Ok(None);
     }
@@ -446,9 +481,12 @@ async fn command_wrapper_for(
             wrapper.command()
         );
     }
-    // Naming itself is how a wrapper only adds `args` or `env`: the wrapper is skipped while its
-    // command runs, so the name finds the real program. With neither, the entry does nothing.
-    if is_self_command(&command, shim_name) && wrapper.args().is_empty() && wrapper.env().is_empty()
+    // Naming itself is how a wrapper only adds `args`, `env` or `daemons`: the wrapper is skipped while its
+    // command runs, so the name finds the real program. With none, the entry does nothing.
+    if is_self_command(&command, shim_name)
+        && wrapper.args().is_empty()
+        && wrapper.env().is_empty()
+        && wrapper.daemons().is_none()
     {
         bail!("command wrapper for {shim_name} cannot delegate to itself");
     }
@@ -459,17 +497,32 @@ async fn command_wrapper_for(
         .args()
         .iter()
         .chain(wrapper.env().values())
+        .chain(wrapper.daemons().into_iter().flat_map(daemon_templates))
         .any(|value| crate::tera::contains_template_syntax(value));
+    let required = |daemons| {
+        Some(RequiredDaemons {
+            wrapper: name.clone(),
+            daemons: daemons?,
+        })
+    };
     if !templated {
-        return Ok(Some(CommandWrapper::Detailed(CommandWrapperOptions {
-            command,
-            args: wrapper.args().to_vec(),
-            env: wrapper.env().clone(),
-        })));
+        let daemons = wrapper
+            .daemons()
+            .map(|daemons| render_daemons(name, daemons, |value| Ok(value.to_string())))
+            .transpose()?;
+        return Ok(Some((
+            CommandWrapper::Detailed(CommandWrapperOptions {
+                command,
+                args: wrapper.args().to_vec(),
+                env: wrapper.env().clone(),
+                daemons: None,
+            }),
+            required(daemons),
+        )));
     }
     // The toolset context carries the resolved project `[env]`, which `config.tera_ctx` lacks.
     let mut ctx = with_source(ts.tera_ctx(config).await?.clone(), source.as_deref());
-    // What the user typed after the command name, for `args` and `env` only.
+    // What the user typed after the command name, for everything but `command`.
     ctx.insert("argv", call_args);
     let args = wrapper
         .args()
@@ -486,11 +539,79 @@ async fn command_wrapper_for(
             ))
         })
         .collect::<Result<_>>()?;
-    Ok(Some(CommandWrapper::Detailed(CommandWrapperOptions {
-        command,
-        args,
-        env,
-    })))
+    let daemons = wrapper
+        .daemons()
+        .map(|daemons| {
+            render_daemons(name, daemons, |value| {
+                render_template(value, &ctx, &dir, source.as_deref())
+            })
+        })
+        .transpose()?;
+    Ok(Some((
+        CommandWrapper::Detailed(CommandWrapperOptions {
+            command,
+            args,
+            env,
+            daemons: None,
+        }),
+        required(daemons),
+    )))
+}
+
+/// The values of a wrapper's `daemons` that can be templates.
+fn daemon_templates(daemons: &WrapperDaemons) -> Vec<&String> {
+    match daemons {
+        WrapperDaemons::All(_) => vec![],
+        WrapperDaemons::One(name) => vec![name],
+        WrapperDaemons::Many(names) => names.iter().collect(),
+        WrapperDaemons::When(conditions) => conditions
+            .values()
+            .filter_map(|condition| match condition {
+                WrapperDaemonCondition::Always(_) => None,
+                WrapperDaemonCondition::Template(template) => Some(template),
+            })
+            .collect(),
+    }
+}
+
+/// The daemons this call of the wrapper for `wrapper` requires, in the form a task gives them.
+fn render_daemons(
+    wrapper: &str,
+    daemons: &WrapperDaemons,
+    render: impl Fn(&str) -> Result<String>,
+) -> Result<TaskDaemons> {
+    let mut names = vec![];
+    match daemons {
+        WrapperDaemons::All(all) => return Ok(TaskDaemons::All(*all)),
+        WrapperDaemons::One(name) => names.push(render(name)?.as_str().into()),
+        WrapperDaemons::Many(all) => {
+            for name in all {
+                names.push(render(name)?.as_str().into());
+            }
+        }
+        WrapperDaemons::When(conditions) => {
+            for (name, condition) in conditions {
+                let required = match condition {
+                    WrapperDaemonCondition::Always(required) => *required,
+                    WrapperDaemonCondition::Template(template) => {
+                        let rendered = render(template)?;
+                        match rendered.trim() {
+                            "true" => true,
+                            // An `{% if %}` that does not match renders nothing.
+                            "false" | "" => false,
+                            _ => bail!(
+                                "command wrapper for {wrapper}: daemons.{name} must be true or false, got {rendered:?}"
+                            ),
+                        }
+                    }
+                };
+                if required {
+                    names.push(name.as_str().into());
+                }
+            }
+        }
+    }
+    Ok(TaskDaemons::Names(names))
 }
 
 /// The file that declares the wrapper for `name`, and the directory its values render from.
@@ -627,11 +748,11 @@ async fn which_shim(
     if !completion_offline {
         require_lock_entries_for_command(config, &ts, shim_name).await?;
     }
-    if let Some(wrapper) =
+    if let Some((wrapper, daemons)) =
         command_wrapper_for(config, &mut ts, shim_name, &args[1..], !completion_offline).await?
     {
         trace!("shim[{bin_name}] WRAPPER command: {}", wrapper.command());
-        return Ok((ShimCommand::Wrapper(wrapper), ts));
+        return Ok((ShimCommand::Wrapper(Box::new(wrapper), daemons), ts));
     }
     // No wrapper here, so a shim in the wrapper directory is another project's: pass the command
     // on. `mise x -- <name>` never picks such a shim, so this is a lookup on `PATH`.
@@ -980,6 +1101,60 @@ mod fallback_order_tests {
     #[test]
     fn nothing_to_run() {
         assert_eq!(next_program([]), None);
+    }
+}
+
+#[cfg(test)]
+mod daemon_tests {
+    use super::*;
+
+    fn render(daemons: &str) -> Result<TaskDaemons> {
+        #[derive(serde::Deserialize)]
+        struct Wrapper {
+            daemons: WrapperDaemons,
+        }
+        let wrapper: Wrapper = toml::from_str(daemons).unwrap();
+        let mut ctx = tera::Context::new();
+        ctx.insert("argv", &["chat", "hi"]);
+        render_daemons("mycli", &wrapper.daemons, |value| {
+            render_template(value, &ctx, Path::new("/"), None)
+        })
+    }
+
+    fn names(names: &[&str]) -> TaskDaemons {
+        TaskDaemons::Names(names.iter().map(|name| (*name).into()).collect())
+    }
+
+    #[test]
+    fn unconditional_forms_match_a_task() {
+        assert_eq!(render("daemons = true").unwrap(), TaskDaemons::All(true));
+        assert_eq!(render("daemons = 'db'").unwrap(), names(&["db"]));
+        assert_eq!(
+            render("daemons = ['db', '{{ argv[1] }}']").unwrap(),
+            names(&["db", "hi"])
+        );
+    }
+
+    #[test]
+    fn conditions_pick_the_daemons_of_a_call() {
+        let daemons = r#"
+[daemons]
+ollama = "{{ argv[0] == 'chat' }}"
+db = "{{ argv[0] == 'migrate' }}"
+queue = "{% if argv[0] == 'work' %}true{% endif %}"
+cache = true
+search = false
+"#;
+        assert_eq!(render(daemons).unwrap(), names(&["ollama", "cache"]));
+    }
+
+    #[test]
+    fn a_condition_is_true_or_false() {
+        let err = render("daemons = { name = 'api', stop = 'after' }").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "command wrapper for mycli: daemons.name must be true or false, got \"api\""
+        );
     }
 }
 

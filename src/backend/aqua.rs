@@ -794,7 +794,18 @@ impl Backend for AquaBackend {
 
         // Public repos download from the browser URL; private repos return 404/HTML there
         // and must be fetched from the API asset endpoint instead.
-        let download_url = select_github_download_url(pkg.private, &url, url_api.as_deref()).await;
+        let locked_pin = tv
+            .lock_platforms
+            .get(&platform_key)
+            .and_then(PlatformInfo::pin_checksum);
+        let kept_url = match (locked_pin, url_api.as_deref()) {
+            (Some(pin), Some(url_api)) => github::kept_archive_url(&url, url_api, pin).await,
+            _ => None,
+        };
+        let download_url = match kept_url {
+            Some(kept_url) => kept_url,
+            None => select_github_download_url(pkg.private, &url, url_api.as_deref()).await,
+        };
         // verify() still compares a digest mise-versions supplied after the
         // download; it just may not pick a kept file.
         let pin_digest =
@@ -3852,7 +3863,10 @@ impl AquaBackend {
             .get(&self.get_platform_key())
             .and_then(|platform| platform.pin_checksum().cloned())
             .or_else(|| api_digest.map(str::to_string));
-        let headers = crate::http::host_auth_headers(&reqwest::Url::parse(url)?)?;
+        let url = Url::parse(url)?;
+        let headers = crate::http::host_auth_headers(&url)?;
+        // The host alone: the rest of a private URL can carry a token.
+        let host = url.host_str().unwrap_or_default().to_string();
         HTTP.download_file_linked(
             url,
             &tarball_path,
@@ -3860,7 +3874,8 @@ impl AquaBackend {
             pinned.as_deref(),
             Some(ctx.pr.as_ref()),
         )
-        .await?;
+        .await
+        .wrap_err_with(|| format!("could not download from {host}"))?;
         Ok(())
     }
 

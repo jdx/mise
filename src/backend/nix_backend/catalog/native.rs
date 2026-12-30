@@ -53,10 +53,31 @@ pub(super) fn fallback<T>(lookup: &Result<T>) -> bool {
 #[error("{0}")]
 pub(super) struct Refused(String);
 
+/// Like [Refused], the whole message about the requested tool. But mise is what cannot use it,
+/// so this does not mean that nixpkgs lacks it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct Unusable(String);
+
+/// Whether `error` is the answer of nixpkgs that it does not have the tool, or not for this
+/// platform. Anything else only stopped the evaluation, such as a feature of Nix that mise
+/// does not have. Then nothing is known about the tool.
+fn is_absence(error: &jdx_err::Report) -> bool {
+    use jdix_nix_eval::Error::{Abort, AssertionFailed, Missing, MissingAttribute, Throw};
+    if error.is::<Refused>() {
+        return true;
+    }
+    // Such as `throw "unsupported system"`, or no source for the system in a set of them.
+    matches!(error.downcast_ref(), Some(SelectError::Evaluation(cause)) if matches!(
+        cause.root(),
+        Throw(_) | Abort(_) | AssertionFailed | Missing(_) | MissingAttribute(_)
+    ))
+}
+
 /// A lookup in the pinned nixpkgs that followed a miss in the hosted index
 /// failed. Name both steps, unless the answer is about the tool itself.
 pub(in super::super) fn fallback_error(error: jdx_err::Report) -> jdx_err::Report {
-    if error.is::<Refused>() || error.is::<nixpkgs::NoSpace>() {
+    if error.is::<Refused>() || error.is::<Unusable>() || error.is::<nixpkgs::NoSpace>() {
         return error;
     }
     error.wrap_err("no hosted Nix index entry available and pinned nixpkgs selection failed")
@@ -137,16 +158,20 @@ fn explain(attr: &str, error: SelectError, exists: impl FnOnce(&str) -> bool) ->
             refusal.join(" ")
         )
     } else if first.ends_with("exceeds evaluator limits") {
-        format!(
+        return Unusable(format!(
             "nix:{attr} is too large for mise to evaluate from nixpkgs. Use another backend for it"
-        )
+        ))
+        .into();
     } else if missing("type") {
         // Every package has a type. A group of packages has none.
         format!(
             "nix:{attr} is not a package in nixpkgs. Find its name at https://search.nixos.org/packages"
         )
     } else if matches!(error, SelectError::InvalidOutput) {
-        format!("mise cannot install nix:{attr} from nixpkgs. Use another backend for it")
+        return Unusable(format!(
+            "mise cannot install nix:{attr} from nixpkgs. Use another backend for it"
+        ))
+        .into();
     } else {
         return jdx_err::Report::new(error).wrap_err(format!("cannot use nix:{attr}"));
     };
@@ -469,7 +494,9 @@ pub(super) async fn evaluate(
 /// 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. The hosted index can also have a version for
 /// some platforms that the pinned nixpkgs does not have. If no platform has `version`, it is
 /// from another revision instead. While the hosted index can't be reached, it may have
-/// `version`. `pinned` is the lockfile entry whose nixpkgs was used instead of the current one.
+/// `version`. If the evaluation failed, nixpkgs may have `version` there too, so the lockfile
+/// must not say that the platform is unsupported.
+/// `pinned` is the lockfile entry whose nixpkgs was used instead of the current one.
 pub(in super::super) async fn left_out(
     error: &jdx_err::Report,
     name: &str,
@@ -479,8 +506,7 @@ pub(in super::super) async fn left_out(
 ) -> Option<String> {
     // Without evaluation, safe mode has only the hosted index to lock from.
     let not_evaluated = error.is::<nixpkgs::SafeMode>();
-    let about_tool = error.is::<Refused>() || error.is::<SelectError>();
-    if !(about_tool || not_evaluated) || error.is::<hosted::Unavailable>() {
+    if !(is_absence(error) || not_evaluated) || error.is::<hosted::Unavailable>() {
         return None;
     }
     let (platform, _) = target(name, platform).ok()?;
@@ -500,17 +526,32 @@ pub(in super::super) async fn left_out(
     }
     let reason = if not_evaluated {
         "the hosted Nix index does not have it, and safe mode does not evaluate nixpkgs".into()
-    } else if let Ok(provided) = evaluate(name, platform, None, pinned, false).await {
-        format!(
-            "pinned nixpkgs provides nix:{name}@{} there",
-            provided.version()
-        )
     } else {
-        "pinned nixpkgs does not provide it there".into()
+        match evaluate(name, platform, None, pinned, false).await {
+            Ok(provided) => format!(
+                "pinned nixpkgs provides nix:{name}@{} there",
+                provided.version()
+            ),
+            Err(error) if is_absence(&error) => "pinned nixpkgs does not provide it there".into(),
+            Err(_) => return None,
+        }
     };
     Some(format!(
         "nix:{name}@{version} is not available for {platform}: {reason}"
     ))
+}
+
+/// `error` from locking a tool for `platform`, which is not the one mise runs on. If the
+/// evaluation failed, say that this is not about the platform, and how to lock the others.
+pub(in super::super) fn not_known(error: jdx_err::Report, platform: &str) -> jdx_err::Report {
+    let evaluation = error.is::<SelectError>() || error.is::<Unusable>();
+    if !evaluation || is_absence(&error) || error.is::<hosted::Unavailable>() {
+        return error;
+    }
+    error.wrap_err(crate::errors::NotKnown(format!(
+        "mise could not find out whether nixpkgs has it for {platform}. To lock it without \
+         {platform}, leave that out with the tool's `os` option"
+    )))
 }
 
 /// What to say about `error`, from installing `output`: only the reason if the package has no
@@ -636,8 +677,16 @@ fn from_tool(
         identity: format!("{PREFIX}{}", hex::encode(hash)),
         url,
         platform,
+        man: None,
         build: false,
     })
+}
+
+/// The digest of the output with the man pages of `tool`, made as the one of the tool.
+pub(super) fn man_identity(tool: &Tool, url: Option<&str>) -> Option<String> {
+    let record = tool.man_output()?.record();
+    let data = serde_json::to_vec(&(url, record)).expect("a record is plain data");
+    Some(format!("{PREFIX}{}", hex::encode(Sha256::digest(data))))
 }
 
 #[cfg(test)]
@@ -710,6 +759,55 @@ mod tests {
         let again = tools.select(&source, "x86_64-linux", "d")?;
         assert!(!Arc::ptr_eq(&first, &again));
         assert_eq!(first.record(), again.record());
+        Ok(())
+    }
+
+    #[test]
+    fn man_pages_are_only_installed_if_the_lock_names_them() -> Result<()> {
+        let bytes = jdix_store::source::nar_from_files([(
+            "default.nix",
+            br#"{ system, ... }: { d = derivation {
+              inherit system; name = "sample"; builder = "/unused"; outputs = [ "bin" "man" ];
+            } // { version = "1"; meta.outputsToInstall = [ "bin" "man" ]; }; }"#
+                .as_slice(),
+            false,
+        )])?;
+        let source = LargeSource::verify(&bytes, &jdix_store::source::nar_hash(&bytes))?;
+        let tool = Arc::new(select_tool(&source, "x86_64-linux", "d")?);
+        let output = || from_tool(Arc::clone(&tool), "linux-x64", None, None, None);
+        // As an earlier mise locked it.
+        let old = output()?.lock();
+        assert_eq!(old.nix_man, None);
+        let kept = output()?.keep_man(&old);
+        assert!(kept.man_output().is_none());
+        assert_eq!(kept.lock(), old);
+        kept.check_lock(Some(&old))?;
+
+        let mut named = old.clone();
+        named.nix_man = man_identity(&tool, None);
+        assert!(named.nix_man.is_some() && named.nix_man != named.nix_record);
+        let kept = output()?.keep_man(&named);
+        assert_eq!(kept.man_output().unwrap().record().output, "man");
+        assert_eq!(kept.lock(), named);
+        kept.check_lock(Some(&named))?;
+        check_pin(Some(&named), PREFIX)?;
+        // A build has only the output with the programs, whenever it is selected.
+        for built in [
+            output()?.keep_man(&named).with_build(true),
+            output()?.with_build(true).keep_man(&named),
+        ] {
+            assert!(built.man_output().is_none());
+            assert_eq!(built.lock().nix_man, None);
+        }
+        // The receipt of the tool stays, so nothing is installed again.
+        assert_eq!(super::super::receipt(&named)?, super::super::receipt(&old)?);
+
+        let mut wrong = named.clone();
+        wrong.nix_man = Some(format!("{PREFIX}{}", "0".repeat(64)));
+        let kept = output()?.keep_man(&wrong);
+        assert!(kept.check_lock(Some(&wrong)).is_err());
+        wrong.nix_man = Some("other".into());
+        assert!(check_pin(Some(&wrong), PREFIX).is_err());
         Ok(())
     }
 
@@ -1005,6 +1103,11 @@ mod tests {
           unfree = throw "Refusing to evaluate package 'x-1' in /src/x.nix:1 because it has an unfree license\n  a) To temporarily allow unfree packages, set NIXPKGS_ALLOW_UNFREE=1";
           broken = throw "Refusing to evaluate package 'y-1' because it has problems:\n  - broken: This package is broken.\n\n  See also https://example.invalid";
           other = throw "some other failure";
+          asserted = assert system == "aarch64-darwin"; { };
+          sourceless = { aarch64-darwin = { }; }.${system};
+          failed = "1" + 1;
+          large = builtins.genList (n: n) 1000000000;
+          unversioned = derivation { inherit system; name = "x"; builder = "/unused"; };
           nested = { };
           ripgrep = derivation {
             inherit system; name = "ripgrep"; builder = "/unused";
@@ -1059,6 +1162,37 @@ mod tests {
         let other = error("other");
         assert!(!other.is::<Refused>());
         assert!(format!("{other:#}").contains("some other failure"));
+        // Only what nixpkgs says about the package can leave a platform out of the lockfile.
+        for (attr, absent) in [
+            ("ripgerp", true),
+            ("unfree", true),
+            ("broken", true),
+            ("other", true),
+            ("asserted", true),
+            ("sourceless", true),
+            ("failed", false),
+            ("large", false),
+            ("unversioned", false),
+        ] {
+            let error = error(attr);
+            assert_eq!(is_absence(&error), absent, "{error:#}");
+            assert_eq!(is_absence(&fallback_error(error)), absent, "{attr}");
+        }
+        let large = fallback_error(error("large")).to_string();
+        assert!(
+            large.starts_with("nix:large is too large for mise"),
+            "{large}"
+        );
+        // A platform that nixpkgs does not have needs no such advice.
+        for (attr, known) in [("failed", false), ("large", false), ("other", true)] {
+            let error = not_known(error(attr), "macos-arm64");
+            assert_eq!(!error.is::<crate::errors::NotKnown>(), known, "{error}");
+        }
+        let failed = format!("{:#}", error("failed"));
+        assert!(
+            failed.starts_with("cannot use nix:failed: cannot evaluate nixpkgs: "),
+            "{failed}"
+        );
     }
 
     #[tokio::test]
