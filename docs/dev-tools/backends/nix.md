@@ -954,12 +954,14 @@ mise nix store gc --now --dry-run
 mise nix store gc --now
 ```
 
-The first command lists each package with its size. Installed tools can share files with them, so
+The first command lists each package with its size, and old builds without one. If a package is
+damaged, it only counts them. Installed tools can share files with the packages, so
 less can become free. `--now` uses the same locks and checks as the other cleanups: what installed tools, projects
 and flake shells need stays, and it stops with an error while another mise command or a program in a flake shell is
 running. Exit programs that you started from a tool before you uninstalled it, as they
 can stop working. It also removes old local builds without the 7 days, but keeps the last one of each project.
 Every output of `mise nix build` without an `--out-link` goes too, even one that you just built.
+Outputs from mise versions that kept no record of them stay.
 
 If mise is killed, or the computer loses power, while a Nix build, program or shell runs, mise
 can't know whether parts of it still run and use the store. Cleanup then stops until you delete

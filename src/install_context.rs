@@ -9,7 +9,7 @@ use crate::args::BackendArg;
 use crate::ui::progress_report::SingleReport;
 use crate::{
     config::{Config, Settings},
-    toolset::{ResolveOptions, ToolRequest, ToolRequestSet, Toolset},
+    toolset::{ResolveOptions, ToolRequest, ToolRequestSet, ToolVersion, Toolset},
 };
 
 /// The normalized dependency declarations that apply while installing one tool.
@@ -157,11 +157,17 @@ impl InstallDependencyContext {
     async fn resolve(
         config: &Arc<Config>,
         request: &ToolRequest,
+        dependency_override: Option<&ToolVersion>,
         publish_links: bool,
     ) -> Result<Self> {
         let declarations = install_dependency_declarations(request);
         declarations.validate()?;
-        let requests = declarations.matching_requests(config.get_tool_request_set().await?);
+        let mut requests = declarations.matching_requests(config.get_tool_request_set().await?);
+        if let Some(selected) = dependency_override {
+            requests
+                .tools
+                .retain(|ba, _| !backend_args_match(ba, selected.ba()));
+        }
         let mut toolset: Toolset = requests.clone().into();
         let resolve_options = ResolveOptions {
             offline: true,
@@ -177,6 +183,11 @@ impl InstallDependencyContext {
                         dependency, request
                     )
                 })?;
+        }
+        if let Some(selected) = dependency_override {
+            // Resolved already, and not by the request that config has for it.
+            requests.add_version(selected.request.clone(), selected.request.source());
+            toolset.select_only(selected);
         }
         for (backend, dependency) in toolset.list_current_versions() {
             let selected = declarations
@@ -276,6 +287,12 @@ pub struct InstallContext {
     /// mise.lock records, as the `verify_installs` setting does.
     pub verify: bool,
     pub before_date: Option<Timestamp>,
+    /// Do not touch an installed version that could not be put back if the new install
+    /// fails. For a reinstall that the user did not ask for.
+    pub keep_unless_replaced: bool,
+    /// Install with this version of a dependency, also in the tool's hooks, instead of the
+    /// one the config selects.
+    pub dependency_override: Option<ToolVersion>,
     /// One install context belongs to exactly one tool request, so this cache is
     /// intentionally unkeyed. Every caller must use that same request.
     pub dependency_context: OnceCell<InstallDependencyContext>,
@@ -292,7 +309,14 @@ impl InstallContext {
         // Rebuild the context now so the installer and its hooks see the links.
         self.dependency_context.take();
         self.dependency_context
-            .get_or_try_init(|| InstallDependencyContext::resolve(&self.config, request, true))
+            .get_or_try_init(|| {
+                InstallDependencyContext::resolve(
+                    &self.config,
+                    request,
+                    self.dependency_override.as_ref(),
+                    true,
+                )
+            })
             .await?;
         Ok(())
     }
@@ -303,7 +327,14 @@ impl InstallContext {
         request: &ToolRequest,
     ) -> Result<&InstallDependencyContext> {
         self.dependency_context
-            .get_or_try_init(|| InstallDependencyContext::resolve(&self.config, request, false))
+            .get_or_try_init(|| {
+                InstallDependencyContext::resolve(
+                    &self.config,
+                    request,
+                    self.dependency_override.as_ref(),
+                    false,
+                )
+            })
             .await
     }
 }

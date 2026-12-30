@@ -21,7 +21,7 @@ use super::super::planner::{Change, Plan, Planner, Takes, cutoff};
 use super::kubernetes;
 use super::{included, workflow};
 use crate::config::Settings;
-use crate::http::HTTP;
+use crate::http::{HTTP, error_code, is_github_refusal};
 
 /// The images in Dockerfiles, workflows and Compose files.
 pub(in super::super) struct Docker;
@@ -152,7 +152,15 @@ fn eligible(tag: &Tag, deadline: Option<Timestamp>) -> bool {
         && deadline.is_none_or(|cutoff| tag.tag_last_pushed.is_some_and(|date| date <= cutoff))
 }
 
-type Resolution = Option<(String, String)>;
+/// What an image moves to.
+enum Resolution {
+    /// This tag, and the digest it names.
+    Found(String, String),
+    /// Nothing: no release is old enough, or the registry cannot be read.
+    Nothing,
+    /// Nothing, since the registry gave no date to check the release age with.
+    Undated,
+}
 
 async fn hub(
     name: &str,
@@ -169,6 +177,7 @@ async fn hub(
     };
     let base = format!("https://hub.docker.com/v2/repositories/{repo}/tags/");
     let exact: Tag = HTTP.json(format!("{base}{tag}")).await?;
+    let undated = deadline.is_some() && exact.digest.is_some() && exact.tag_last_pushed.is_none();
     // A young tag already pinned to this digest requires no change.
     let unchanged = pinned.is_some() && exact.digest.as_deref() == pinned;
     let mut best = (unchanged || eligible(&exact, deadline)).then_some(exact);
@@ -200,38 +209,63 @@ async fn hub(
             }
         }
     }
-    Ok(best.and_then(|t| Some((t.name, t.digest?))))
+    Ok(match best.and_then(|t| Some((t.name, t.digest?))) {
+        Some((tag, digest)) => Resolution::Found(tag, digest),
+        None if undated => Resolution::Undated,
+        None => Resolution::Nothing,
+    })
 }
 
-async fn published(repo: &str, digest: &str) -> Option<Timestamp> {
+/// When `ghcr.io` received the image with `digest`, which only GitHub's API says.
+async fn ghcr_published(repo: &str, digest: &str) -> Result<Option<Timestamp>> {
     #[derive(Deserialize)]
     struct Version {
         name: String,
         created_at: Timestamp,
     }
-    let (owner, package) = repo.split_once('/')?;
+    let Some((owner, package)) = repo.split_once('/') else {
+        return Ok(None);
+    };
+    let mut failed = None;
     for kind in ["users", "orgs"] {
         let url = format!(
             "https://api.github.com/{kind}/{owner}/packages/container/{}/versions?per_page=100",
             urlencoding::encode(package)
         );
-        let headers = crate::github::get_headers(url.as_str(), "https://api.github.com").ok()?;
+        let headers = crate::github::get_headers(url.as_str(), "https://api.github.com")?;
         for page in 1.. {
-            let Ok(versions) = HTTP
+            let versions = HTTP
                 .json_with_headers::<Vec<Version>, _>(format!("{url}&page={page}"), &headers)
-                .await
-            else {
-                break;
+                .await;
+            let versions = match versions {
+                Ok(versions) => versions,
+                // The owner is a user or an organization, so one of the two can
+                // be a 404 that says nothing about the package.
+                Err(err) => {
+                    if failed
+                        .as_ref()
+                        .is_none_or(|err| error_code(err) == Some(404))
+                    {
+                        failed = Some(err);
+                    }
+                    break;
+                }
             };
             if let Some(version) = versions.iter().find(|v| v.name == digest) {
-                return Some(version.created_at);
+                return Ok(Some(version.created_at));
             }
             if versions.len() < 100 {
-                return None;
+                return Ok(None);
             }
         }
     }
-    None
+    match failed {
+        Some(err) if is_github_refusal(&err) => Err(err.wrap_err(
+            "GitHub only shows it to a classic token with the read:packages scope, or in a workflow with `packages: read`",
+        )),
+        Some(err) => Err(err),
+        None => Ok(None),
+    }
 }
 
 /// A registry other than Docker Hub, opened for one repository.
@@ -365,19 +399,20 @@ impl QuayTags {
     }
 }
 
-async fn quay_published(repo: &str, tag: &str, digest: &str) -> Option<Timestamp> {
+async fn quay_published(repo: &str, tag: &str, digest: &str) -> Result<Option<Timestamp>> {
     let url = format!(
         "https://quay.io/api/v1/repository/{repo}/tag/?onlyActiveTags=true&specificTag={tag}"
     );
-    HTTP.json::<QuayTags, _>(url).await.ok()?.published(digest)
+    Ok(HTTP.json::<QuayTags, _>(url).await?.published(digest))
 }
 
 /// When Docker Hub received the image `tag` names.
-async fn hub_published(repo: &str, tag: &str, digest: &str) -> Option<Timestamp> {
+async fn hub_published(repo: &str, tag: &str, digest: &str) -> Result<Option<Timestamp>> {
     let url = format!("https://hub.docker.com/v2/repositories/{repo}/tags/{tag}");
-    let tag: Tag = HTTP.json(url).await.ok()?;
-    tag.tag_last_pushed
-        .filter(|_| tag.digest.as_deref() == Some(digest))
+    let tag: Tag = HTTP.json(url).await?;
+    Ok(tag
+        .tag_last_pushed
+        .filter(|_| tag.digest.as_deref() == Some(digest)))
 }
 
 /// A repository on a registry other than Docker Hub's own API.
@@ -409,23 +444,26 @@ impl<'a> Hosted<'a> {
     }
 
     /// When the registry received the image with `digest` that `tag` names,
-    /// or None, with a note why nothing moves, if it does not say.
+    /// or None, with a note why nothing moves, if it does not say or cannot
+    /// be asked.
     async fn published(&self, tag: &str, digest: &str) -> Option<Timestamp> {
         let (host, repo) = (self.host, self.repo);
         let date = match known(host) {
-            "ghcr.io" => published(repo, digest).await,
+            "ghcr.io" => ghcr_published(repo, digest).await,
             "quay.io" => quay_published(repo, tag, digest).await,
             host if docker_hub(host) => hub_published(repo, tag, digest).await,
-            _ if google(host) => self.tags.uploaded(digest),
+            _ if google(host) => Ok(self.tags.uploaded(digest)),
             // Any registry could send such a date, but only known ones count.
-            _ => None,
+            _ => Ok(None),
         };
-        if date.is_none() {
-            info!(
+        match date {
+            Ok(Some(date)) => return Some(date),
+            Ok(None) => info!(
                 "{host} does not say when it received {repo}:{tag}, so its release age cannot be checked"
-            );
+            ),
+            Err(err) => warn!("cannot read the release date of {host}/{repo}:{tag}: {err:#}"),
         }
-        date
+        None
     }
 
     /// When the registry received what `tag` names.
@@ -436,8 +474,8 @@ impl<'a> Hosted<'a> {
 }
 
 /// Moves `tag` on a registry other than Docker Hub: to the newest one of its
-/// series with `bump`, or else to what it names now. None when that is too
-/// new, or when the registry does not say how old it is.
+/// series with `bump`, or else to what it names now, unless that is too new or
+/// the registry does not say how old it is.
 async fn oci(
     host: &str,
     repo: &str,
@@ -471,18 +509,22 @@ async fn oci(
         // A young tag already pinned to this digest requires no change.
         let unchanged = name == tag && pinned == Some(digest.as_str());
         let Some(cutoff) = deadline.filter(|_| !unchanged) else {
-            return Ok(Some((name.to_owned(), digest)));
+            return Ok(Resolution::Found(name.to_owned(), digest));
         };
         match registry.published(name, &digest).await {
-            Some(date) if date <= cutoff => return Ok(Some((name.to_owned(), digest))),
+            Some(date) if date <= cutoff => {
+                return Ok(Resolution::Found(name.to_owned(), digest));
+            }
             Some(_) => {}
             // The listing has the dates of the others. Elsewhere a missing one
             // can mean that the lookup failed, which says nothing about them.
-            None if google(host) => debug!("passing over {host}/{repo}:{name}, which has no date"),
-            None => return Ok(None),
+            None if name != tag && google(host) => {
+                debug!("passing over {host}/{repo}:{name}, which has no date");
+            }
+            None => return Ok(Resolution::Undated),
         }
     }
-    Ok(None)
+    Ok(Resolution::Nothing)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -1112,7 +1154,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<Plan> {
                                     .is_some_and(|(host, _)| known(host) != "ghcr.io") =>
                         {
                             warn!("keeping {}: {err:#}", image.text);
-                            None
+                            Resolution::Nothing
                         }
                         resolution => {
                             resolution.wrap_err_with(|| format!("resolving {}", image.text))?
@@ -1121,7 +1163,8 @@ async fn plan(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<Plan> {
                     e.insert(resolution)
                 }
             };
-            let (to, breaking, deferred) = if let Some((tag, digest)) = resolution {
+            let undated = matches!(resolution, Resolution::Undated);
+            let (to, breaking, deferred) = if let Resolution::Found(tag, digest) = resolution {
                 if !digest
                     .strip_prefix("sha256:")
                     .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -1161,6 +1204,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<Plan> {
                 to,
                 breaking,
                 deferred,
+                undated,
                 shown: Some(shown),
                 release: None,
             });

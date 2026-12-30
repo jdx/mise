@@ -3959,6 +3959,8 @@ mod tests {
             locked: false,
             verify: false,
             before_date: None,
+            keep_unless_replaced: false,
+            dependency_override: None,
             dependency_context: OnceCell::new(),
         }
     }

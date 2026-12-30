@@ -949,6 +949,7 @@ impl Project {
                 to: change.to.clone(),
                 breaking: change.breaking,
                 deferred: false,
+                undated: false,
                 shown: None,
                 release: None,
             }));
@@ -1267,6 +1268,7 @@ impl Project {
                 to: format!("=={}", versions.iter().join(", ==")),
                 breaking,
                 deferred: false,
+                undated: false,
                 shown: None,
                 release: None,
             });

@@ -380,6 +380,7 @@ pub(super) fn plan(
             to: to.clone(),
             breaking: registry.breaking(&pin.version, to),
             deferred: matches!(choice, Choice::Wait),
+            undated: false,
             shown: None,
             release,
         });

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::args::{BackendArg, ToolArg};
 use crate::backend::ABackend;
+use crate::backend::gem;
 use crate::backend::pipx::PIPXBackend;
 use crate::config::config_file::ToolDeclaration;
 use crate::config::{Config, Settings, SettingsExt, config_file};
@@ -2279,6 +2280,43 @@ impl Upgrade {
                 .await
                 .wrap_err("failed to rebuild runtime symlinks")?;
 
+            // Before anything is pruned, so that a gem whose reinstall fails keeps the
+            // Ruby it runs on. Boxed: an install is a large future.
+            let upgraded_rubies = outdated
+                .iter()
+                .filter(|o| *o.tool_version.ba() == BackendArg::from("ruby"))
+                .filter_map(|o| {
+                    let new = successful_versions
+                        .iter()
+                        .find(|v| v.ba() == o.tool_version.ba() && v.version == o.latest)?;
+                    Some((o.current.clone()?, new.clone()))
+                })
+                .collect::<Vec<_>>();
+            if !upgraded_rubies.is_empty() {
+                // Versions this upgrade replaced are on their way out.
+                let replaced = to_remove
+                    .iter()
+                    .filter(|(o, _)| {
+                        successful_versions
+                            .iter()
+                            .any(|v| v.ba() == o.tool_version.ba())
+                    })
+                    .map(|(o, old)| {
+                        ToolVersion::new(o.tool_version.request.clone(), old.clone())
+                            .install_path()
+                    })
+                    .collect::<HashSet<_>>();
+                Box::pin(gem::reinstall_after_ruby_upgrade(
+                    config,
+                    &upgraded_rubies,
+                    &replaced,
+                    opts.locked,
+                    opts.resolve_options.use_locked_version,
+                ))
+                .await
+                .unwrap_or_else(|err| warn!("failed to reinstall gem tools: {err:#}"));
+            }
+
             // Get versions needed by tracked configs AFTER upgrade. Preserve lockfile pins
             // from other projects, but ignore stale pre-upgrade locks for configs we just
             // upgraded so their old versions can still be removed.
@@ -2370,6 +2408,18 @@ impl Upgrade {
                     .map(|(o, old)| ToolVersion::new(o.tool_version.request.clone(), old.clone()))
                     .collect::<Vec<_>>();
                 crate::toolset::need_released_env_pythons(&removing, &mut needed)?;
+                if removing
+                    .iter()
+                    .any(|tv| *tv.ba() == BackendArg::from("ruby"))
+                {
+                    let installed = ts
+                        .list_installed_versions(config)
+                        .await?
+                        .into_iter()
+                        .map(|(_, tv)| tv)
+                        .collect::<Vec<_>>();
+                    crate::toolset::need_rubies_of_gems(&installed, &removing, &mut needed)?;
+                }
                 needed
             };
 
@@ -2443,13 +2493,13 @@ impl Upgrade {
                 );
             }
 
-            // Environments go before Pythons, so that one which stays after all
-            // keeps its interpreter.
-            immediate.sort_by_key(|tv| *tv.ba() == BackendArg::from("python"));
+            // Environments and gems go before Pythons and Rubies, so that one which
+            // stays after all keeps its interpreter.
+            immediate.sort_by_key(|tv| crate::toolset::is_env_runtime(tv.ba()));
             let mut runs_on = BTreeMap::new();
             for tv in &immediate {
-                let pythons = crate::toolset::pythons_run_by(tv, &immediate)?;
-                runs_on.insert(tv.install_path(), pythons);
+                let runtimes = crate::toolset::runtimes_run_by(tv, &immediate)?;
+                runs_on.insert(tv.install_path(), runtimes);
             }
             let mut held = HashSet::new();
             immediate.retain(|tv| {
@@ -2476,7 +2526,7 @@ impl Upgrade {
                 for (old_tv, info) in immediate.into_iter().zip(uninstalling) {
                     if held.contains(&old_tv.install_path()) {
                         warn!(
-                            "keeping {}: an environment still runs on it",
+                            "keeping {}: another tool still runs on it",
                             old_tv.style()
                         );
                         continue;
@@ -2508,11 +2558,22 @@ impl Upgrade {
                         uninstalled.push(info);
                     }
                     match result {
-                        Err(e) => warn!(
-                            "Failed to uninstall old version of {}: {}",
-                            crate::toolset::install_state::state_short(&old_tv.ba().short),
-                            e
-                        ),
+                        Err(e) => {
+                            warn!(
+                                "Failed to uninstall old version of {}: {}",
+                                crate::toolset::install_state::state_short(&old_tv.ba().short),
+                                e
+                            );
+                            // It may be half deleted, and then no other command lists it.
+                            if crate::install_leftovers::is_prunable(
+                                old_tv.ba(),
+                                &old_tv.install_path(),
+                            ) {
+                                info!(
+                                    "run `mise prune` to delete what is left of it once nothing uses it"
+                                );
+                            }
+                        }
                     Ok(()) => {
                         if let Err(err) = crate::tool_purgatory::forget_path(&old_tv.install_path())
                         {

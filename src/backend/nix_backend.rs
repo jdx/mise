@@ -51,6 +51,17 @@ const CACHE: &str = "https://cache.nixos.org";
 /// cleanup. It goes with the folder, and then a later cleanup removes the build.
 const BUILT_LINK: &str = ".mise-nix-build";
 
+/// Ask whether the user meant one of `names`, which is not empty.
+#[cfg(nix_store)]
+fn did_you_mean(names: &[String]) -> String {
+    match names {
+        [others @ .., last] if !others.is_empty() => {
+            format!("Did you mean {} or {last}?", others.join(", "))
+        }
+        _ => format!("Did you mean {}?", names.concat()),
+    }
+}
+
 /// Whether the user lets mise build this tool if the cache does not have it.
 #[cfg(nix_store)]
 fn may_build(tv: &ToolVersion) -> Result<bool> {

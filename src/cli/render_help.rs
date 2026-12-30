@@ -126,7 +126,8 @@ fn render_command(command: &usage_rs::spec::CommandMeta<'_>, indent: usize) -> S
     let pad = " ".repeat(indent);
     let mut output = format!(
         "{pad}\"{}\": {{\n{pad}  hide: {},\n",
-        command.cmd.name, command.hide
+        command.cmd.name,
+        command.hide()
     );
     if !command.subcommands.is_empty() {
         output.push_str(&format!("{pad}  subcommands: {{\n"));

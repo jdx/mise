@@ -72,7 +72,29 @@ pub(crate) fn processes_running_from(tvs: &[&ToolVersion]) -> Running {
         .map(|tv| {
             let path = tv.install_path();
             let links_dirs = links_dirs_of(&path, tv.ba().installs_path());
-            Candidate { path, links_dirs }
+            Candidate {
+                path,
+                links_dirs,
+                links_may_be_gone: false,
+            }
+        })
+        .collect::<Vec<_>>();
+    scan(&candidates)
+}
+
+/// [`processes_running_from`] for directories that are no installed version any more:
+/// each with the directories holding the runtime links that may point, or have pointed,
+/// at it.
+pub(crate) fn processes_running_in(dirs: Vec<(PathBuf, Vec<PathBuf>)>) -> Running {
+    if dirs.is_empty() {
+        return Running::default();
+    }
+    let candidates = dirs
+        .into_iter()
+        .map(|(path, links_dirs)| Candidate {
+            path,
+            links_dirs,
+            links_may_be_gone: true,
         })
         .collect::<Vec<_>>();
     scan(&candidates)
@@ -151,6 +173,10 @@ pub(super) struct Candidate {
     /// The directories holding the tool's runtime links, such as `latest` or
     /// `20`, which may point at `path`.
     pub(super) links_dirs: Vec<PathBuf>,
+    /// Whether the links to `path` may have been removed while a process started through
+    /// one still runs, as they are for a partial installation. A path through a link that
+    /// is gone then counts as one into `path`.
+    pub(super) links_may_be_gone: bool,
 }
 
 /// What the platform could read about one process.
@@ -301,6 +327,7 @@ fn runs_from(
             match follow_link(&entry) {
                 // A real version directory, which the check above covered.
                 Followed::NotALink => false,
+                Followed::Missing if !install.candidate.links_may_be_gone => false,
                 Followed::Link { target, changed }
                     if started().is_some_and(|start| changed + START_TIME_SLACK < start) =>
                 {
@@ -310,7 +337,7 @@ fn runs_from(
                 // cannot be followed, so it may have named this version then.
                 // Unless the path is the process's own executable: that
                 // lies in the version the link named, which is not this one.
-                Followed::Link { .. } | Followed::Broken => {
+                Followed::Link { .. } | Followed::Broken | Followed::Missing => {
                     !exe.is_some_and(|exe| version_files.contains(links_dir, &rest, exe))
                 }
             }
@@ -341,6 +368,8 @@ fn split_at_child(path: &Path, dir: &Path) -> Option<(PathBuf, PathBuf)> {
 
 enum Followed {
     NotALink,
+    /// Nothing is there, which may have been a link before.
+    Missing,
     /// The directory the link names now, and when the most recently
     /// changed link along the way was written.
     Link {
@@ -353,6 +382,7 @@ enum Followed {
 fn follow_link(path: &Path) -> Followed {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Followed::Missing,
         _ => return Followed::NotALink,
     }
     let mut current = path.to_path_buf();
@@ -501,6 +531,7 @@ mod tests {
         Candidate {
             path: path.to_path_buf(),
             links_dirs: vec![path.parent().unwrap().to_path_buf()],
+            links_may_be_gone: false,
         }
     }
 
@@ -812,6 +843,7 @@ mod windows_tests {
         Candidate {
             path: path.to_path_buf(),
             links_dirs: vec![path.parent().unwrap().to_path_buf()],
+            links_may_be_gone: false,
         }
     }
 

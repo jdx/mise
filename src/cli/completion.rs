@@ -229,13 +229,11 @@ fn at_typed_completer(request: &usage_rs::complete::CompletionRequest) -> bool {
     };
     match (position.awaiting_value, position.next_arg) {
         (Some(flag), _) => meta
-            .flags
-            .iter()
-            .any(|f| std::ptr::eq(f.flag, flag) && f.complete.is_some()),
+            .flags()
+            .any(|f| f.flag().ptr_eq(flag) && f.complete().is_some()),
         (None, Some(arg)) => meta
-            .args
-            .iter()
-            .any(|a| std::ptr::eq(a.arg, arg) && a.complete.is_some()),
+            .args()
+            .any(|a| a.arg().ptr_eq(arg) && a.complete().is_some()),
         (None, None) => false,
     }
 }

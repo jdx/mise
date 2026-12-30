@@ -125,13 +125,13 @@ aws-sdk-s3 = { version = "1", default-features = false, features = [
 base64 = "0.23"
 bytesize = "2"
 calm_io = "0.1"
-usage_rs = { package = "usage-rs", version = "7.0", features = [
+usage_rs = { package = "usage-rs", version = "8", features = [
   "completions",
   "config",
   "diagnostics",
   "validation",
 ] }
-usage-cli = "7.0"
+usage-cli = "8"
 jdx-err = { version = "0.1", features = ["cli"] }
 color-print = "0.3"
 comfy-table = "8"
@@ -287,7 +287,7 @@ toml_writer = "1"
 url = "2"
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
-usage-lib = { version = "7.0", features = ["docs", "unstable_choices_env"] }
+usage-lib = { version = "8", features = ["docs", "unstable_choices_env"] }
 versions = { version = "8", features = ["serde"] }
 vfox = { path = "crates/vfox", default-features = false }
 aqua-registry = { path = "crates/aqua-registry" }

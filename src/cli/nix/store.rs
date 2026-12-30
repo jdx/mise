@@ -137,8 +137,10 @@ impl Store {
 /// another mise command or a program in a flake shell is running. Programs that
 /// still run from a tool you uninstalled can stop working. It also removes
 /// every output of `mise nix build` without an --out-link, even one that was
-/// just built. A tool or an old local build that you want back is downloaded
-/// or built again. Use --now --dry-run to list the names and sizes first.
+/// just built, but not those of mise versions that kept no record of them. A
+/// tool or an old local build that you want back is downloaded or built again.
+/// Use --now --dry-run first to list packages with their sizes, and builds
+/// without. If a package is damaged, it only counts the packages.
 ///
 /// Also removes and lists build outputs that nothing used for seven days, what
 /// only building a `nix:` tool needed, and the sources and tools that mise kept
@@ -156,7 +158,7 @@ impl Store {
     example("mise nix store gc --dry-run", help = "Count what could be reclaimed"),
     example(
         "mise nix store gc --now --dry-run",
-        help = "List all unused packages with their sizes"
+        help = "List what would go, with the sizes of packages"
     ),
     example(
         "mise nix store gc --now",
