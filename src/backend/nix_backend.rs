@@ -419,6 +419,17 @@ impl Backend for NixBackend {
                 (output.choose_man(root.as_deref()).await).map_err(unreachable)?
             }
         };
+        #[cfg(nix_store)]
+        // Man pages can be missing on another platform and installed on this one, so an entry for
+        // another platform neither warns about them nor says that this one did.
+        let is_new = match output.asks_for_man() {
+            true => platform == self.get_platform_key() && (own.is_none() || pinned.is_none()),
+            false => pinned.is_none(),
+        };
+        #[cfg(nix_store)]
+        if is_new {
+            output.warn_ignored_output(false);
+        }
         Ok(output.lock())
     }
 
@@ -483,6 +494,10 @@ impl Backend for NixBackend {
                 }
             }
         };
+        #[cfg(nix_store)]
+        if locked.is_none() {
+            output.warn_ignored_output(_ctx.dry_run);
+        }
         let mut tv = tv;
         #[cfg(nix_store)]
         if output.is_build() && !catalog::is_build(tv.lock_platforms.get(&platform)) {
