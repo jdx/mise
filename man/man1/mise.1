@@ -10230,11 +10230,12 @@ The store path from the error, as /nix/store/... or in mise's store
 [experimental] Set up a /nix/store of your own, with no relocation
 
 mise keeps Nix objects in its own private store by default and needs no
-root. With a /nix/store that you own, flake commands keep inputs at their
-original paths, so macOS development shells run without copying or
-re\-signing their inputs. Installed `nix:` tools (`mise install nix:<tool>`)
-still use mise's private store. Setup prints each root command, asks, then
-runs it through sudo. Steps that are already done are skipped, so after an
+root. With a /nix/store that you own, `mise nix dev` uses inputs at their
+original paths, on macOS without copying or re\-signing them. Shells from
+`[flake]` or `\-\-flake` still run from a private copy. `mise nix build`,
+`mise nix run` and installed `nix:` tools (`mise install nix:<tool>`) still
+use mise's private store. Setup prints each root command, asks, then runs it
+through sudo. Steps that are already done are skipped, so after an
 interruption, a reboot or a macOS update, run it again to finish. It refuses
 a /nix that belongs to a Nix installation or to someone else.
 
