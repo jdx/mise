@@ -113,6 +113,7 @@ impl Link {
                 make_symlink(&path, &target)?;
             }
             backend.record_user_link(&target)?;
+            install_state::record_linked_tool(&self.tool.ba)?;
 
             if path.exists() {
                 install_state::clear_incomplete_marker(&self.tool.ba, &version_pathname)?;

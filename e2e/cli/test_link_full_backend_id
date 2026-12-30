@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+
+# A tool linked by its full backend ID gets a shim, like one linked by its registry name.
+# Regression test for https://github.com/jdx/mise/issues/17916
+
+shims="$MISE_DATA_DIR/shims"
+installs="$MISE_DATA_DIR/installs"
+
+mkdir -p build
+printf '#!/bin/sh\necho "hello from linked build"\n' >build/linked-gh
+chmod +x build/linked-gh
+
+cat >mise.toml <<'EOF'
+[tools]
+"github:cli/cli" = "mybuild"
+EOF
+
+mise link github:cli/cli@mybuild build
+assert "$shims/linked-gh" "hello from linked build"
+assert "mise ls -i --json | jq -r 'keys[]'" "github:cli/cli"
+
+# The shim outlives a rebuild from scratch, also where no config names the tool.
+assert_succeed "mise reshim --force"
+assert "$shims/linked-gh" "hello from linked build"
+mkdir -p "$HOME/elsewhere"
+(
+  cd "$HOME/elsewhere" || exit 1
+  assert_succeed "mise reshim --force"
+  assert "test -e '$shims/linked-gh'"
+)
+
+# Linking again repairs a link made by a mise that recorded nothing.
+rm "$installs/github-cli-cli/.mise.backend.toml" "$installs/.mise-installs.toml"
+assert_succeed "mise reshim --force"
+assert_fail "test -e '$shims/linked-gh'"
+mise link github:cli/cli@mybuild build
+assert "$shims/linked-gh" "hello from linked build"
+
+# What an install recorded about the tool stays as it was.
+cat >"$installs/github-cli-cli/.mise.backend.toml" <<'EOF'
+short = "github:cli/cli"
+full = "github:cli/cli"
+explicit_backend = true
+
+[opts]
+bin_path = "bin"
+EOF
+cp "$installs/github-cli-cli/.mise.backend.toml" recorded
+mise link github:cli/cli@other build
+assert_succeed "diff recorded '$installs/github-cli-cli/.mise.backend.toml'"
+
+# A tool named like its directory needs no record.
+mise link gh@mybuild build
+assert_fail "test -e '$installs/gh/.mise.backend.toml'"
+
+# Unlinking the last version takes the record and the shim with it.
+rm mise.toml
+mise uninstall github:cli/cli@mybuild github:cli/cli@other gh@mybuild
+assert_fail "test -e '$installs/github-cli-cli'"
+assert_fail "test -e '$shims/linked-gh'"

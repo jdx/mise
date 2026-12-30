@@ -1341,6 +1341,24 @@ pub(crate) fn write_backend_meta_to(ba: &BackendArg, path: &Path) -> Result<()> 
     Ok(())
 }
 
+/// Records which tool owns the directory `mise link` put a version in, when the
+/// directory does not already say so. Without a record a scan takes the
+/// directory's name for the tool's, so a link of `github:cli/cli` would belong to
+/// a tool called `github-cli-cli`.
+///
+/// A record of the same tool is kept, since it describes versions mise installed.
+/// A tool named like its directory gets none: a recorded backend would only stop
+/// the link from being used once the tool moves to another backend.
+pub fn record_linked_tool(ba: &BackendArg) -> Result<()> {
+    let short = state_short(ba.install_short());
+    let dir_name = crate::backend::tool_directory_name(ba.install_short());
+    let owner = recorded_short(&dir_name).unwrap_or(dir_name);
+    if owner == *short {
+        return Ok(());
+    }
+    write_backend_meta(ba)
+}
+
 /// The installs directory named after `short` with its URL credentials spelled
 /// out, when that differs from [`crate::backend::tool_directory_name`].
 fn credential_named_dir(short: &str) -> Option<String> {
