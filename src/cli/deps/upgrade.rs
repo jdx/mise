@@ -396,6 +396,15 @@ impl DepsUpgrade {
             upgrades.extend(planned.unwrap_or_default())?;
         }
         upgrades.check_custom_files()?;
+        // Custom providers plan again when they run. A preview only does that.
+        if !self.dry_run && upgrades.custom.iter().any(|p| p.refresh().is_none()) {
+            let (env, remove) = group::child_env(self.pr).await?;
+            for provider in &upgrades.custom {
+                provider
+                    .planned(&env, &remove)
+                    .wrap_err_with(|| format!("planning {} updates", provider.name()))?;
+            }
+        }
         for name in planner::found_only_by_name(&root) {
             info!("--all leaves {name} out; run `mise deps upgrade {name}` to update it");
         }

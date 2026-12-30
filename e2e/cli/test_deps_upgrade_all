@@ -94,6 +94,22 @@ assert_empty unchanged
 assert_fail_contains "FAIL=1 $all" "planning github-actions updates"
 assert_empty unchanged
 
+# So does a custom provider's plan, though hex comes before it.
+cp mise.toml "$TMPDIR/mise.toml"
+echo old >zed.lock
+cat >>mise.toml <<'TOML'
+[deps.zed.upgrade]
+files = ["zed.lock"]
+plan = "exit 1"
+apply = "true"
+TOML
+assert_fail_contains "$all" "planning zed updates"
+assert "cat mix.lock" "old"
+assert "cat uv.lock" ""
+cp "$TMPDIR/mise.toml" mise.toml
+rm zed.lock
+assert_empty unchanged
+
 # One that cannot enforce a release age is left out rather than updated to a
 # release that can be too young.
 aged=$($all --minimum-release-age 2020-01-01 --dry-run 2>&1)

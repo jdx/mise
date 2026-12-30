@@ -729,13 +729,21 @@ fn locked_gems(lockfile: &str) -> BTreeSet<String> {
 /// The environment a provider's own commands plan in: the project's tools and
 /// [env], without the token that publishes the pull request.
 pub(in crate::cli) async fn planning_env() -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
+    child_env(true).await
+}
+
+/// The project's tools and [env], without the token that publishes the pull
+/// request when the update is for one.
+pub(super) async fn child_env(pr: bool) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
     let config = Config::get().await?;
     let ts = ToolsetBuilder::new().build(&config).await?;
     let (mut env, mut remove) = ts.env_with_path_and_removals(&config).await?;
-    // A project .npmrc can send a token to its registry.
-    for key in publishing_token_vars() {
-        env.remove(&key);
-        remove.insert(key);
+    if pr {
+        // A project .npmrc can send a token to its registry.
+        for key in publishing_token_vars() {
+            env.remove(&key);
+            remove.insert(key);
+        }
     }
     Ok((env, remove))
 }
