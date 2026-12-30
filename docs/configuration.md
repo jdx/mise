@@ -862,7 +862,7 @@ a cached mise that is too old.
 
 When a job needs one exact release, such as in CI, use the
 [localized wrapper](/continuous-integration.html#bootstrapping). It runs a pinned
-mise that shares neither global config nor tools with the mise you installed.
+mise that, by default, ignores your global config and keeps its own tools.
 
 ### `[_]` {#free-form-data}
 

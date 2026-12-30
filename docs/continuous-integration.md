@@ -267,10 +267,16 @@ contributors; it requires `--write`.
 
 This makes `./bin/mise` a setup of its own, so you can run the same command
 locally to reproduce a job without your global tools or config getting in the
-way. System config in `/etc/mise` still applies. The `mise` in your shell does
-not switch to the wrapper's version or see the tools it installed. To ask
-everyone who works on the project for a recent enough mise, set
-[`min_version`](/configuration.html#minimum-mise-version) instead.
+way. The `mise` in your shell does not switch to the wrapper's version or see
+the tools it installed. To ask everyone who works on the project for a recent
+enough mise, set [`min_version`](/configuration.html#minimum-mise-version)
+instead.
+
+The wrapper still uses system config in `/etc/mise`, tools installed
+[system-wide](/directories.html#system-installs-and-shims), and mise variables from your environment.
+Unset `MISE_GLOBAL_CONFIG_FILE` and `MISE_INSTALLS_DIR` before you run it, if you
+set them: the first makes it load that global config, and the second makes it
+share an installs directory with your own mise.
 
 Run the wrapper for both installing and running, so that both use those
 directories. This example assumes a Node.js project with a committed

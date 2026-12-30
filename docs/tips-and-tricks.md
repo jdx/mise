@@ -78,9 +78,9 @@ mise generate task-stubs --mise-bin ./bin/mise
 
 Commit `bin/` and add `.mise/` to `.gitignore`; the localized wrapper keeps
 mise, its tools and its cache there. Run a task with `./bin/test` from the
-project root, or `.\bin\test.cmd` on Windows. The wrapper ignores your global
-config, and the `mise` in your shell does not use the wrapper's tools or
-version. People who work on the project regularly should
+project root, or `.\bin\test.cmd` on Windows. By default, the wrapper ignores
+your global config, and the `mise` in your shell does not use the wrapper's
+tools or version. People who work on the project regularly should
 [install mise](/installing-mise.html) instead. `--windows` also writes
 `bin/mise.cmd`, which checks the downloaded `mise.exe` against a checksum
 recorded when you generated it. Regenerate the wrapper to move to a newer mise.

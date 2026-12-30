@@ -135,7 +135,7 @@ allows.
 
 Teammates who do not have mise yet should [install it](/installing-mise.html).
 For CI, you can commit a wrapper script that downloads a pinned mise release on
-first use and keeps its tools apart from anyone's own mise:
+first use and, by default, keeps its own tools:
 
 ```sh
 mise generate install-script --localize --write
