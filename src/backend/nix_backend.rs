@@ -409,8 +409,14 @@ impl Backend for NixBackend {
             }
         };
         #[cfg(nix_store)]
-        // Man pages can be missing on another platform and installed on this one.
-        if pinned.is_none() && (platform == self.get_platform_key() || !output.asks_for_man()) {
+        // Man pages can be missing on another platform and installed on this one, so an entry for
+        // another platform neither warns about them nor says that this one did.
+        let is_new = match output.asks_for_man() {
+            true => platform == self.get_platform_key() && (own.is_none() || pinned.is_none()),
+            false => pinned.is_none(),
+        };
+        #[cfg(nix_store)]
+        if is_new {
             output.warn_ignored_output(false);
         }
         Ok(output.lock())

@@ -55,7 +55,7 @@ warning='nix:sample.dev names the output `dev`, but mise installs `bin`'
 printf '[tools]\n"nix:sample.dev" = "2.3"\n' >mise.toml
 assert_not_contains "mise ls-remote nix:sample.dev 2>&1" "names the output"
 assert_contains "mise install --dry-run 2>&1" "$warning"
-assert "$lock 2>&1 | grep -c 'names the output'" "1"
+assert "set -o pipefail; $lock 2>&1 | grep -c 'names the output'" "1"
 cp mise.lock first.lock
 assert_not_contains "$lock 2>&1" "names the output"
 assert_not_contains "mise install --locked --dry-run 2>&1" "names the output"
@@ -71,9 +71,16 @@ done
 # Offline, no man pages are found. Only this computer's own platform is worth a warning, since
 # another one says nothing about what is installed here.
 printf '[tools]\n"nix:paged.man" = "2.3"\n' >mise.toml
-own=$MISE_PLATFORM
-if [[ $own == macos-arm64 ]]; then other=linux-x64; else other=macos-arm64; fi
+if [[ $MISE_PLATFORM == macos-arm64 ]]; then
+  own=macos-arm64 other=linux-x64
+else
+  # Whichever C library it has.
+  own=$MISE_PLATFORM,$MISE_PLATFORM-musl other=macos-arm64
+fi
 assert_not_contains "mise lock --platform $other 2>&1" "names the output"
 assert_contains "cat mise.lock" "$other"
+# The entry of the other platform doesn't hide the warning for this one.
+assert "set -o pipefail; mise lock --platform $own 2>&1 | grep -c 'names the output'" "1"
+assert_not_contains "mise lock --platform $own 2>&1" "names the output"
 rm mise.lock
-assert "mise lock --platform $own,$other 2>&1 | grep -c 'names the output'" "1"
+assert "set -o pipefail; mise lock --platform $own,$other 2>&1 | grep -c 'names the output'" "1"
