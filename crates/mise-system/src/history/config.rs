@@ -113,7 +113,7 @@ pub(crate) fn describe_command() -> Result<Option<String>> {
     }
 
     let mut found = None;
-    for path in config_files() {
+    for path in loaded_config_files() {
         let command = match crate::host::describe_command_setting(&path) {
             Ok(command) => command,
             Err(err) => {
@@ -161,9 +161,49 @@ pub fn origin() -> Result<Option<(PathBuf, OriginTomlConfig)>> {
 
 /// The `[history]` tables of the system and global layers, in discovery
 /// order, each with the file that declared it.
+///
+/// Fails when mise ignores one of those files. The rest are not the whole
+/// policy: they can lack exclusions, and a tracking entry that is missing
+/// reads as an instruction to stop tracking its path everywhere.
 pub(crate) fn layers() -> Result<Vec<(PathBuf, HistoryTomlConfig)>> {
+    if let Some(path) = ignored_layer() {
+        jdx_err::bail!(
+            "dotfile history is unavailable because mise ignores {}, which can hold [history] and tracking entries. To use history, take it out of `ignored_config_paths` (MISE_IGNORED_CONFIG_PATHS)",
+            display_path(&path)
+        );
+    }
+    read_layers(config_files())
+}
+
+/// The first system or global configuration file that exists but that mise
+/// ignores, through `ignored_config_paths`. Override files count: they hold no
+/// `[history]` that is read, but their tracking entries enroll files.
+pub(crate) fn ignored_layer() -> Option<PathBuf> {
+    config_files()
+        .chain(crate::host::override_config_files())
+        .find(|path| crate::host::is_ignored_config(path))
+}
+
+/// Whether this run may record history: it is on, and the configuration that
+/// says what to record is loaded whole.
+pub(crate) fn can_record() -> bool {
+    if !mise_settings::Settings::get().history.enabled {
+        debug!("history: disabled by settings");
+        return false;
+    }
+    if let Some(path) = ignored_layer() {
+        debug!(
+            "history: not recording because mise ignores {}",
+            display_path(&path)
+        );
+        return false;
+    }
+    true
+}
+
+fn read_layers(paths: impl Iterator<Item = PathBuf>) -> Result<Vec<(PathBuf, HistoryTomlConfig)>> {
     let mut layers = vec![];
-    for path in config_files() {
+    for path in paths {
         if let Some(history) = read_layer(&path)? {
             layers.push((path, history));
         }
@@ -179,6 +219,12 @@ fn config_files() -> impl Iterator<Item = PathBuf> {
         .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
 }
 
+/// [`config_files`] without the ones mise ignores, for commands to run: one
+/// declared in an ignored file must not.
+fn loaded_config_files() -> impl Iterator<Item = PathBuf> {
+    config_files().filter(|path| !crate::host::is_ignored_config(path))
+}
+
 fn read_layer(path: &Path) -> Result<Option<HistoryTomlConfig>> {
     // Ignoring a malformed later layer could restore obsolete recipients or
     // remove exclusions. Fail closed instead of falling back to another policy.
@@ -188,11 +234,12 @@ fn read_layer(path: &Path) -> Result<Option<HistoryTomlConfig>> {
 }
 
 /// The effective reload map: glob -> command, a later layer overriding an
-/// earlier one for the same glob. Read from the trusted layers only, and
-/// resolved before an operation begins so nothing it writes can change it.
+/// earlier one for the same glob. Read from the trusted layers mise does not
+/// ignore, and resolved before an operation begins so nothing it writes can
+/// change it.
 pub fn reload_commands() -> Result<IndexMap<String, String>> {
     let mut commands = IndexMap::new();
-    for (path, layer) in layers()? {
+    for (path, layer) in read_layers(loaded_config_files())? {
         if !crate::host::is_trusted(&path) {
             if !layer.reload.is_empty() {
                 warn!(

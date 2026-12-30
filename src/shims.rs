@@ -2396,10 +2396,10 @@ pub(crate) fn list_executables_in_dir(dir: &Path) -> Result<HashSet<String>> {
             if is_hidden_shim_name(&name) {
                 return Ok(None);
             }
-            // files and symlinks which are executable
-            if file::is_executable(&bin.path())
-                && (bin.file_type()?.is_file() || bin.file_type()?.is_symlink())
-            {
+            // Executable files and symlinks to them. A symlink to a directory is not a command,
+            // though the directory has the execute bit.
+            let path = bin.path();
+            if path.is_file() && file::is_executable(&path) {
                 Ok(name.into_string().ok())
             } else {
                 Ok(None)
@@ -4907,6 +4907,25 @@ mod tests {
 
         assert!(bins.contains(visible_name));
         assert!(!bins.contains(".librsvg-post-link.exe"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_executables_in_dir_skips_directory_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let bins_dir = root.path().join("bins");
+        let lib = root.path().join("lib");
+        let tool = root.path().join("tool");
+        fs::create_dir(&bins_dir).unwrap();
+        fs::create_dir(&lib).unwrap();
+        fs::write(&tool, "").unwrap();
+        file::make_executable(&tool).unwrap();
+        std::os::unix::fs::symlink(&lib, bins_dir.join("lib")).unwrap();
+        std::os::unix::fs::symlink(&tool, bins_dir.join("tool")).unwrap();
+
+        let bins = list_executables_in_dir(&bins_dir).unwrap();
+
+        assert_eq!(bins, HashSet::from(["tool".to_string()]));
     }
 
     #[test]

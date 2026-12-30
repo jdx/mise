@@ -7533,9 +7533,9 @@ fn unrecoverable_overwrites(config: &Config, plan: &ApplyPlan<'_>) -> Result<Vec
     // and not for an apply that overwrites nothing
     let mut tracked: Option<crate::history::tracked::TrackedSet> = None;
     // history keeps the path: covered by an entry and not left out by an
-    // exclude rule, and history is on
+    // exclude rule, and this run records history
     let mut is_tracked = |path: &Path| -> Result<bool> {
-        if !Settings::get().history.enabled {
+        if !crate::history::config::can_record() {
             return Ok(false);
         }
         if tracked.is_none() {

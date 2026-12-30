@@ -31,6 +31,11 @@ got there), or by an adopted [setup repository](/dotfiles/sync.html). Setting
 `history.enabled` to `false` stops automatic and explicit saves. You can still
 browse history and edit checkpoint descriptions, and existing history is kept.
 
+When [`ignored_config_paths`](/configuration/settings.html#ignored_config_paths)
+covers a global or system config file, bootstrap commands record no history,
+because that file can hold tracking entries and exclusions. History commands
+such as `mise dot save` fail until mise loads the file again.
+
 Parallel jobs that share one `MISE_STATE_DIR`, such as CI jobs, can wait on
 each other's [history lock](/dotfiles/reference.html#history-lock). Give each
 job its own `MISE_STATE_DIR`, or set `MISE_HISTORY_ENABLED=false`, if they

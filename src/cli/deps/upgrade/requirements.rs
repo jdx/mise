@@ -56,6 +56,10 @@ impl Planner for Pip {
         Ok(!Project::read(root, &[])?.names().is_empty())
     }
 
+    fn only_by_name(&self) -> bool {
+        true
+    }
+
     fn locks(&self, root: &Path) -> Result<Vec<PathBuf>> {
         let mut files = included(root, &[])?;
         files.retain(|path| is_requirements(path));

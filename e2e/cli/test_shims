@@ -10,6 +10,16 @@ assert \
   "MISE_TIMINGS=1 dummy 2>&1 >/dev/null | grep -c 'toolset_builder::build::resolve'" \
   "1"
 
+# A directory linked into a tool's bin directory is not a command. Reshim leaves it out
+# and removes a shim that an older mise made for it.
+dummy_install="$(mise where dummy)"
+mkdir "$dummy_install/dummy-lib"
+ln -s ../dummy-lib "$dummy_install/bin/dummy-lib"
+ln -s "$(readlink "$MISE_DATA_DIR/shims/dummy")" "$MISE_DATA_DIR/shims/dummy-lib"
+mise reshim
+assert_fail "test -L '$MISE_DATA_DIR/shims/dummy-lib'"
+assert_succeed "test -L '$MISE_DATA_DIR/shims/dummy'"
+
 mise uninstall -a dummy
 assert_fail "which dummy"
 

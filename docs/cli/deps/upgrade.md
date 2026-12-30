@@ -39,6 +39,8 @@ files. Neither Terraform nor OpenTofu is run.
 Select pip explicitly to update the versions pinned in requirements files.
 pip finds the releases for files that you write yourself. pip-compile or uv
 write theirs again, and uv does so without pip.
+Use --all to run every provider the project has something for, except
+kubernetes and pip, whose files can be copies or examples.
 Configure additional providers with [deps.&lt;name>.upgrade] in mise.toml.
 List providers in upgrade_providers under [deps] to run those, and no others,
 when you name none.
@@ -55,12 +57,19 @@ make it unreadable by older clients such as npm 6.
 - **`[PROVIDER]`** — Update only this provider
 
 ## Flags
+- **`--all`** — Run every provider that has something to update in this project
+
+  Covers the lockfiles found without it, custom providers, and the providers that otherwise have to be named, such as docker, github-actions and terraform. Leaves out kubernetes and pip, which still have to be named, since a project can hold manifests and requirements files that are not its own to update.
+
+  Options apply to the providers that take them: one with nothing to bump updates as it does without --bump. When a minimum release age is set, a provider that cannot enforce it is skipped with a warning. Everything is planned before a file is changed, so an update that cannot be planned leaves the project as it was.
+
+  Runs them all, whatever upgrade_providers under [deps] lists.
 - **`--minimum-release-age <MINIMUM_RELEASE_AGE>`** — Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
 
   Uses the age policies of uv, Poetry and embedded aube. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise. Goes by the dates of Go's module proxy for Go modules, also those that other modules require, and holds back a release that needs a younger one.
 - **`--bump`** — Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
 
-  Requires an explicit provider, or upgrade_providers under [deps], where providers with nothing to bump update as usual. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and Poetry and uv can run the build code of a package that has no wheel, also with --dry-run. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
+  Requires an explicit provider, --all, or upgrade_providers under [deps]. With the last two, providers with nothing to bump update as usual. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and Poetry and uv can run the build code of a package that has no wheel, also with --dry-run. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
 - **`--package <NAME>`** — Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, Gradle, Poetry, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
 - **`--exclude-path <PATH>`** — Skip this project-relative file or directory with nuget, maven, gradle, docker, kubernetes, helm, terraform or pip (repeatable)
 - **`--exclude-package <NAME>`** — Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
@@ -74,12 +83,12 @@ make it unreadable by older clients such as npm 6.
 - **`-n --dry-run`** — Preview changes from planners and print other commands without running them
 - **`--pr`** — Commit the update to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
 
-  Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, composer.lock, the files nuget, maven, gradle, docker, kubernetes, helm, github-actions and terraform edit, flake.lock, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The package managers and commands it runs do not see the token variables of GitHub or of the service the project is on, except for the git commands of git-submodule itself. GitLab's `CI_JOB_TOKEN` stays, as its package registries need it. The checkout is left as it was.
+  Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, composer.lock, the files nuget, maven, gradle, docker, kubernetes, helm, github-actions and terraform edit, flake.lock, or the commits git-submodule records) to the `mise/deps-<provider>` branch, `mise/all-deps` with --all, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The package managers and commands it runs do not see the token variables of GitHub or of the service the project is on, except for the git commands of git-submodule itself. GitLab's `CI_JOB_TOKEN` stays, as its package registries need it. The checkout is left as it was.
 
   A later run force-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once merging it would change nothing on the base branch, unless the pull request also carries commits the base lacks. A branch with commits mise did not make, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced, and so is a clean merge of the base branch, as GitHub's "Update branch" button makes.
 
   Needs a clean working tree and a token for the service the project is on, as `mise upgrade --pr` does. Experimental.
-- **`--pr-branch <BRANCH>`** — Branch to push the update to [default: mise/deps-&lt;provider>, or mise/deps without a provider]
+- **`--pr-branch <BRANCH>`** — Branch to push the update to [default: mise/deps-&lt;provider>, mise/all-deps with --all, or mise/deps]
 
   A custom provider whose name has a slash needs one.
 - **`--pr-base <BRANCH>`** — Branch the pull request targets [default: the current branch]
@@ -105,6 +114,12 @@ Update only uv.lock
 
 ```
 mise deps upgrade uv
+```
+
+Preview updates from every provider the project uses
+
+```
+mise deps upgrade --all --bump --dry-run
 ```
 
 <!-- generated reference navigation -->

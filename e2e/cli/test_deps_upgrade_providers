@@ -206,3 +206,9 @@ assert "mise deps upgrade --dry-run" "echo new >mix.lock"
 printf '[deps]\nupgrade_providers = []\n' >mise.local.toml
 assert_contains "mise deps upgrade 2>&1" "no dependency upgrades"
 assert "cat mix.lock" "old"
+
+# --all runs what the project has something for, whatever the list says.
+output="$(mise deps upgrade --all --dry-run)"
+assert_contains "echo '$output'" "echo new >mix.lock"
+assert_contains "echo '$output'" "cargo update"
+assert_contains "echo '$output'" "postgres postgres:16"
