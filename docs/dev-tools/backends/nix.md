@@ -250,10 +250,9 @@ Set `NIX_SSL_CERT_FILE = false` there to turn this off.
 
 <span id="tools-that-do-not-work"></span>
 
-- Packages with an unfree license, or marked broken or insecure in nixpkgs. See
-  [Unfree packages](#unfree-packages).
-- Packages missing from `cache.nixos.org`, unless you let mise
-  [build them](#build-tools).
+- Packages marked broken or insecure in nixpkgs.
+- [Unfree packages](#unfree-packages) and others missing from `cache.nixos.org`,
+  unless you let mise [build them](#build-tools).
 - Very large expressions that exceed mise's evaluation limits. The error
   reports when a package hits this limit.
 
@@ -309,16 +308,33 @@ builds the same package again.
 
 #### Unfree packages {#unfree-packages}
 
-nixpkgs refuses unfree, broken, and insecure packages unless its configuration
-allows them, and mise keeps that default for `nix:` tools. A setting to allow
-them would rarely help: `cache.nixos.org` does not have most of these packages, and
-[`build = true`](#build-tools) does not allow them either.
+`cache.nixos.org` does not have packages with an unfree license, so mise has to build them
+on your machine. Set [`build = true`](#build-tools) for the tool:
 
-mise also ignores `NIXPKGS_ALLOW_UNFREE` and Nix's own configuration files, so
+```toml
+[tools]
+"nix:claude-code" = { version = "latest", build = true }
+```
+
+Many of these are only downloaded from their maker and unpacked, which is quick. Others, such as
+`nix:terraform`, are compiled. mise never hosts or uploads the result.
+
+When it installs the tool, mise prints the license that nixpkgs gives for it, and for each
+unfree package that it needs. Whether you may use them is up to you: mise does not check that.
+It allows only these packages, each by its name. Without `build = true`, the install fails, and
+the error names the license.
+
+The [hosted catalog](#versions) has no unfree versions. For a tool that is not in it,
+`mise ls-remote` and `mise latest` show an unfree version also without the option. If such a tool
+becomes unfree in a newer version, `mise upgrade` fails without it, and the installed version stays.
+
+Packages that nixpkgs marks as broken or insecure stay refused, and mise has no option for them.
+
+mise ignores `NIXPKGS_ALLOW_UNFREE` and Nix's own configuration files, so
 your environment does not change which packages a project gets.
 
-To use an unfree package from nixpkgs, allow it by name in your project's
-[flake](#flakes). mise builds it locally if the cache does not have it:
+In a [flake](#flakes), allow an unfree package by name instead. mise builds it locally if the
+cache does not have it:
 
 ```nix
 {

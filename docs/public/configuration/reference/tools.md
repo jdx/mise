@@ -249,6 +249,7 @@ dev tools to use.
 - `tools.<pypi:…>.with` (`string | string[]`): additional python requirements installed into the tool environment (requires uv).
 - `tools.<pypi:…>.expose` (`string | string[]`): extra requirements whose executables are exposed (requires uv 0.8.5+).
 - `tools.<pypi:…>.dependency_prereleases` (`string`): uv prerelease policy for dependency resolution (requires uv). Choices: `"disallow"`, `"allow"`, `"if-necessary"`, `"explicit"`.
+- `tools.<pypi:…>.allow_builds` (`boolean | string | string[]`): packages a locked dependency graph may build from source where no wheel fits; true allows all (requires uv and a dependency graph).
 - `tools.<pypi:…>.indexes` (`table[]`): extra uv package indexes: an array of { name, url, explicit } tables (requires uv and a dependency graph).
 - `tools.<pypi:…>.indexes[].name` (`string`): unique index name: ASCII letters, digits, dashes and underscores.
 - `tools.<pypi:…>.indexes[].url` (`string`): index url, without credentials.

@@ -35,6 +35,12 @@ let
     outputHashAlgo = "sha256";
     outputHash = "1m08r8mq0k8fv7nccf3f7x4116dd4appcs2zm4zmccy10jfw9d22";
   };
+  # What nixpkgs does with an unfree package.
+  unfree = pname: license: script:
+    let pkg = sh "${pname}-1" script // { inherit pname; version = "1"; meta = { inherit license; mainProgram = "sample"; }; };
+    in if (config.allowUnfreePredicate or (_: false)) pkg then pkg
+      else throw "Refusing to evaluate package '${pname}-1' because it has an unfree license";
+  driver = unfree "mise-e2e-driver" "mine" "echo from an unfree driver > $out";
   sh = name: script: derivation {
     inherit system name;
     builder = busybox;
@@ -97,6 +103,30 @@ in {
     echo "$line" > $out/share/data
     b tar xf ${./sample.tar} -C $out/bin
   '') // { version = "1"; meta.mainProgram = "sample"; };
+  licensed = unfree "mise-e2e-licensed" [ { fullName = "Example Source License 1.1"; } ] (bb + ''
+    b mkdir -p $out/bin $out/share
+    read line < ${driver}
+    echo "$line" > $out/share/data
+    b tar xf ${./sample.tar} -C $out/bin
+  '');
+  # Free, but on Linux arm64 it needs the unfree driver.
+  mixed = sh "mise-e2e-mixed-1" (bb + ''
+    b mkdir -p $out/bin $out/share
+    echo ${if system == "aarch64-linux" then "${driver}" else "free"} > $out/share/data
+    b tar xf ${./sample.tar} -C $out/bin
+  '') // { version = "1"; meta.mainProgram = "sample"; };
+  # Free in version 1.0 only.
+  relicensed = (if "VERSION" == "1.0" then sh "mise-e2e-relicensed-1.0" else unfree "mise-e2e-relicensed" "New License") (bb + ''
+    b mkdir -p $out/bin $out/share
+    echo relicensed > $out/share/data
+    b tar xf ${./sample.tar} -C $out/bin
+  '') // { version = "VERSION"; meta.mainProgram = "sample"; };
+  insecure = throw "Refusing to evaluate package 'insecure-1' because it is marked as insecure";
+  # Its license is not what is in the way.
+  unfree-insecure = let pkg = { pname = "mise-e2e-both"; meta.license = "mine"; }; in
+    if (config.allowUnfreePredicate or (_: false)) pkg
+    then throw "Refusing to evaluate package 'mise-e2e-both-1' because it is marked as insecure"
+    else throw "Refusing to evaluate package 'mise-e2e-both-1' because it has an unfree license";
   library = sh "mise-e2e-library-1" (bb + "b mkdir -p $out/bin; echo > $out/bin/readme")
     // { version = "1"; };
   endless = sh "mise-e2e-endless-1" "echo it runs; while :; do :; done" // { version = "1"; };

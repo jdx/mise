@@ -44,7 +44,7 @@ mod native;
 #[cfg(all(test, nix_store))]
 pub(super) use native::fallback_error;
 #[cfg(nix_store)]
-pub(super) use native::{explain_not_built, is_build, left_out, not_known, to_build};
+pub(super) use native::{explain_not_built, is_build, left_out, not_known, to_build, unfree};
 
 enum Record {
     Indexed(Box<InstallRecord>),
@@ -69,6 +69,10 @@ pub(super) struct Output {
     /// The cache did not have it when it was selected, so mise may build it.
     #[cfg(nix_store)]
     build: bool,
+    /// The unfree packages that it needs, itself included. The record in the lockfile covers
+    /// them, since its derivation can only be evaluated with the same ones.
+    #[cfg(nix_store)]
+    unfree: Vec<jdix_lib::nix::nixpkgs::Unfree>,
 }
 
 #[derive(Debug, Clone)]
@@ -431,6 +435,8 @@ impl Output {
             man: None,
             #[cfg(nix_store)]
             build: false,
+            #[cfg(nix_store)]
+            unfree: Vec::new(),
         })
     }
 
@@ -550,6 +556,12 @@ impl Output {
         Ok(self.with_build(missing))
     }
 
+    /// The names of the unfree packages that it needs, itself included.
+    #[cfg(nix_store)]
+    pub(super) fn unfree_names(&self) -> Vec<String> {
+        self.unfree.iter().map(|p| p.name.clone()).collect()
+    }
+
     /// The package, if it was selected by evaluating nixpkgs.
     #[cfg(nix_store)]
     pub(super) fn tool(&self) -> Option<&jdix_lib::nix::nixpkgs::Tool> {
@@ -605,6 +617,41 @@ impl Output {
             self.platform
         );
         Ok(())
+    }
+
+    /// Say that the name of a new selection asks for another output than the one that mise
+    /// installs, as `openssl.dev` does.
+    #[cfg(nix_store)]
+    pub(super) fn warn_ignored_output(&self, dry_run: bool) {
+        if let Some(message) = self.ignored_output(dry_run) {
+            warn_once!("{message}");
+        }
+    }
+
+    /// Whether the name asks for the output with the man pages, which mise installs if it can.
+    #[cfg(nix_store)]
+    pub(super) fn asks_for_man(&self) -> bool {
+        let Record::Native(tool) = &self.record else {
+            return false;
+        };
+        (tool.man_output())
+            .is_some_and(|man| tool.ignored_output() == Some(man.record().output.as_str()))
+    }
+
+    #[cfg(nix_store)]
+    fn ignored_output(&self, dry_run: bool) -> Option<String> {
+        let Record::Native(tool) = &self.record else {
+            return None;
+        };
+        // Man pages are installed too if the cache has them, which a dry run doesn't ask.
+        let man = match dry_run {
+            true => self.available_man().is_some(),
+            false => self.man_output().is_some(),
+        };
+        if man && self.asks_for_man() {
+            return None;
+        }
+        native::ignored_output(tool)
     }
 
     pub(super) fn lock(&self) -> PlatformInfo {

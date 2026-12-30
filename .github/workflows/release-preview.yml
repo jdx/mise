@@ -1,0 +1,46 @@
+name: release-preview
+
+# Shadow the current PR-based cadence without building, signing or publishing.
+on:
+  schedule:
+    - cron: "15 0 * * *"
+      timezone: America/Chicago
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: github.repository == 'jdx/mise' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      eligible: ${{ steps.plan.outputs.eligible }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Preview daily release
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          bash scripts/release-preview.sh "$tag" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "Preview run ID: $GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+
+  # Opt in only after the environment and its custom rule have been configured.
+  # A missing or bypassed rule must never grant access to release credentials.
+  confirm-preview:
+    needs: preview
+    if: vars.GUICHET_RELEASE_PREVIEW == 'true' && needs.preview.outputs.eligible == 'true' && github.run_attempt == '1'
+    environment: release-preview
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Record preview
+        run: echo "Preview job ran for $GITHUB_SHA. Nothing was published." >> "$GITHUB_STEP_SUMMARY"

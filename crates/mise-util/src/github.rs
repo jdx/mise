@@ -394,13 +394,9 @@ async fn list_releases_from_api(
         {
             break;
         }
-        url = crate::http::resolve_pagination_url(&url, &next)?;
-        headers = get_headers(&url, api_url)?;
-        let (more, h) = crate::http::HTTP_FETCH
-            .json_headers_with_headers::<Vec<GithubRelease>, _>(&url, &headers)
-            .await?;
+        let more;
+        (url, more, headers) = fetch_next_release_page(api_url, &url, &next).await?;
         releases.extend(more);
-        headers = h;
         pages_fetched += 1;
     }
     releases.retain(|r| !r.draft);
@@ -440,6 +436,59 @@ async fn fetch_first_release_page(
         }
     }
     unreachable!("the smallest page size returns its result")
+}
+
+/// Retry a large release page at the same offset. GitHub can serve the
+/// first pages but time out on a later one with much larger asset lists.
+async fn fetch_next_release_page(
+    api_url: &str,
+    previous: &str,
+    next: &str,
+) -> Result<(String, Vec<GithubRelease>, HeaderMap)> {
+    let mut url = crate::http::resolve_pagination_url(previous, next)?;
+    loop {
+        let headers = get_headers(&url, api_url)?;
+        match crate::http::HTTP_FETCH
+            .json_headers_with_headers::<Vec<GithubRelease>, _>(&url, &headers)
+            .await
+        {
+            Ok((releases, headers)) => return Ok((url, releases, headers)),
+            Err(err) if is_server_error(&err) => {
+                let Some(smaller) = smaller_release_page(&url) else {
+                    return Err(err);
+                };
+                url = smaller;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn smaller_release_page(url: &str) -> Option<String> {
+    let mut url = url::Url::parse(url).ok()?;
+    let (mut page, mut size) = (None, None);
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "page" if page.is_none() => page = Some(value.parse::<u32>().ok()?),
+            "per_page" if size.is_none() => size = Some(value.parse::<u32>().ok()?),
+            // Leave opaque cursors and nonstandard pagination alone.
+            _ => return None,
+        }
+    }
+    // Use only divisors so no release is skipped or repeated. Follow the
+    // returned Link from here on, still counting each successful page.
+    let size = size?;
+    let smaller = match size {
+        100 => 50,
+        50 | 30 => 10,
+        _ => return None,
+    };
+    let offset = page?.checked_sub(1)?.checked_mul(size)?;
+    url.set_query(Some(&format!(
+        "per_page={smaller}&page={}",
+        offset / smaller + 1
+    )));
+    Some(url.into())
 }
 
 /// Whether `err` is, or was caused by, an HTTP 5xx answer.
@@ -769,13 +818,9 @@ async fn list_release_pages_from_api(
         if pages_fetched >= crate::versions_host::GITHUB_RELEASES_MAX_PAGES {
             return Ok((releases, true));
         }
-        url = crate::http::resolve_pagination_url(&url, &next)?;
-        let request_headers = get_headers(&url, api_url)?;
-        let (more, h) = crate::http::HTTP_FETCH
-            .json_headers_with_headers::<Vec<GithubRelease>, _>(&url, &request_headers)
-            .await?;
+        let more;
+        (url, more, headers) = fetch_next_release_page(api_url, &url, &next).await?;
         releases.extend(more);
-        headers = h;
         pages_fetched += 1;
     }
     Ok((releases, false))

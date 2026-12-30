@@ -3610,8 +3610,10 @@ fn run_installer_artifact(
 /// Homebrew stages casks in the caskroom version directory, so casks often
 /// name the executable as `$HOMEBREW_PREFIX/Caskroom/<token>/<version>/<path>`.
 /// mise runs installers from its own stage, so that form is rewritten to the
-/// stage-relative `<path>`. The metadata names Homebrew's caskroom even when
-/// macos-app keeps its state elsewhere.
+/// stage-relative `<path>`. Arguments that name the version directory, such as
+/// an install destination, are pointed at the stage too: later artifacts are
+/// looked up there, and activation replaces the version directory. The metadata
+/// names Homebrew's caskroom even when macos-app keeps its state elsewhere.
 fn expand_installer_artifact(
     cask: &Cask,
     installer: &InstallerArtifact,
@@ -3638,10 +3640,32 @@ fn expand_installer_artifact(
         args: installer
             .args
             .iter()
-            .map(|arg| expand_flight_template(cask, arg, stage, appdir))
+            .map(|arg| {
+                let arg = expand_flight_template(cask, arg, stage, appdir);
+                redirect_staged_path(&arg, &homebrew_staged_path, stage)
+            })
             .collect(),
         sudo: installer.sudo,
     }
+}
+
+/// Replaces `staged_path` in an installer argument with `stage`, including
+/// after `=` in an option such as `--prefix=<path>`. A longer path that merely
+/// contains it, a sibling that shares its prefix (`1.0.0-beta` for `1.0.0`),
+/// and a path that climbs with `..` are kept.
+fn redirect_staged_path(arg: &str, staged_path: &Path, stage: &Path) -> String {
+    let Some((before, after)) = arg.split_once(&*staged_path.to_string_lossy()) else {
+        return arg.to_string();
+    };
+    let climbs = Path::new(after)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir));
+    let starts_path = before.is_empty() || before.ends_with('=');
+    let ends_component = after.is_empty() || after.starts_with('/');
+    if climbs || !starts_path || !ends_component {
+        return arg.to_string();
+    }
+    format!("{before}{}{after}", stage.display())
 }
 
 fn run_installers_before_durabilizing(

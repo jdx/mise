@@ -518,6 +518,7 @@ pub(super) async fn install_built(
     let package = super::flake::Package {
         source,
         record: selected,
+        unfree: output.unfree_names(),
     };
     let built = super::flake::build_tool(package, env)
         .await
