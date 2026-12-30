@@ -3251,6 +3251,14 @@ impl GitRepo {
         cmd
     }
 
+    /// A git command on the working tree, there or in a submodule. It can run filters
+    /// that an update or its verification configured, so it has no publishing token.
+    fn tree_cmd(&self) -> Command {
+        let mut cmd = self.cmd();
+        deps_upgrade::withhold_tokens(&mut cmd);
+        cmd
+    }
+
     fn read(&self, mut cmd: Command, stdin: Option<&str>) -> Result<String> {
         use std::io::Write;
         let shown = shown(&cmd);
@@ -3389,7 +3397,9 @@ impl GitRepo {
         if self.project_deps {
             args.push("--ignore-submodules=none");
         }
-        let out = self.git(&args)?;
+        let mut status = self.tree_cmd();
+        status.args(&args);
+        let out = self.read(status, None)?;
         let mut paths = BTreeMap::new();
         let mut entries = out.split('\0');
         while let Some(entry) = entries.next() {
@@ -3426,7 +3436,7 @@ impl GitRepo {
         let tmp = tempfile::tempdir()?;
         let index = tmp.path().join("index");
         let with_index = |args: &[&str]| {
-            let mut cmd = self.cmd();
+            let mut cmd = self.tree_cmd();
             cmd.env("GIT_INDEX_FILE", &index).args(args);
             cmd
         };
@@ -3852,13 +3862,15 @@ impl GitRepo {
         if !flagged.is_empty() {
             // One call each: given both, git applies only the first.
             for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
-                let mut clear = self.cmd();
+                let mut clear = self.tree_cmd();
                 clear.args(["update-index", flag, "--"]).args(&flagged);
                 self.read(clear, None)?;
             }
         }
         // Drops anything staged; a staged new file becomes untracked.
-        self.git(&["reset", "--quiet"])?;
+        let mut reset = self.tree_cmd();
+        reset.args(["reset", "--quiet"]);
+        self.read(reset, None)?;
         let tracked = self
             .changed_paths()?
             .into_iter()
@@ -3866,7 +3878,7 @@ impl GitRepo {
             .map(|(path, _)| path)
             .collect_vec();
         if !tracked.is_empty() {
-            let mut cmd = self.cmd();
+            let mut cmd = self.tree_cmd();
             cmd.args(["checkout", "HEAD", "--"]).args(&tracked);
             self.read(cmd, None)?;
         }
