@@ -582,7 +582,11 @@ impl Backend for NixBackend {
             // A detached blocking task would outlive the slot and publication
             // guards if the caller cancelled this future. Keep the write in
             // this poll while allowing Tokio to schedule other tasks.
-            let installed = tokio::task::block_in_place(|| install::install(&output, &path));
+            let installed = tokio::task::block_in_place(|| {
+                install::install(&output, &path)?;
+                // An interrupted reinstall keeps the previous installation, also if it is done.
+                Ok(install::check_wanted()?)
+            });
             if let Err(err) = installed {
                 let root = roots::installation_root(&output, true)
                     .unwrap_or_else(|_| crate::dirs::DATA.to_path_buf());
@@ -613,9 +617,23 @@ impl Backend for NixBackend {
         Ok(())
     }
 
-    /// Cleaning up retires the private copy the slot links to.
-    async fn can_restore_install(&self, _config: &Arc<Config>, _tv: &ToolVersion) -> bool {
-        false
+    /// The private copy stays where it is, and the slot that is moved aside still links to it.
+    #[cfg(nix_store)]
+    fn prepare_set_aside(
+        &self,
+        tv: &ToolVersion,
+        aside: &std::path::Path,
+    ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
+        install::prepare_set_aside(&tv.install_path(), aside)?;
+        // A build ends in order by itself, and then waits for mise to exit.
+        let is_build = catalog::is_build(tv.lock_platforms.get(&self.get_platform_key()));
+        // Installing blocks its thread, so mise would exit before the slot is back.
+        Ok((!is_build).then(|| Box::new(mise_util::wind_down::replacement()) as _))
+    }
+
+    #[cfg(nix_store)]
+    fn cleanup_set_aside(&self, aside: &std::path::Path, slot: &std::path::Path) -> Result<()> {
+        install::uninstall_aside(aside, slot)
     }
 
     #[cfg(nix_store)]

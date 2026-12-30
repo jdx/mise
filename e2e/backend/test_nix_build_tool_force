@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# `mise install --force` of a `nix:` tool that mise built keeps the installed one until the new
+# one is there. Its slot only links to the build, so cleanup must know where that link is.
+# shellcheck source=e2e/fixtures/nix_build_tool.sh
+source "$ROOT/e2e/fixtures/nix_build_tool.sh"
+own_store
+aside="$slot/.1.0.mise-previous"
+works() {
+  assert_contains "MISE_AUTO_INSTALL=0 mise x -- sample" "sample 1.0"
+  assert_contains "mise install nix:sample 2>&1" "already installed"
+  [[ -z $(find "$slot" -maxdepth 1 -name '.1.0.*') ]] || fail "something is left aside"
+}
+
+want 1.0
+assert_succeed "mise install"
+built=$(readlink "$slot/1.0/.mise-nix-build")
+assert_succeed "mise install --force"
+works
+[[ $(readlink "$slot/1.0/.mise-nix-build") == "$built" ]] || fail "it was built again"
+
+# As if mise was killed while the installation was aside: the build stays as long as that.
+mv "$slot/1.0" "$aside"
+assert_not_contains "mise ls --installed nix:sample" "1.0"
+assert_succeed "mise nix store gc --now"
+assert_succeed "test -x '$built/r/'*/bin/sample"
+mv "$aside" "$slot/1.0"
+works
+
+# Without the finished build it can't be installed again offline, and every cleanup is due.
+rm -rf "$MISE_DATA_DIR/nix-local-pins"
+find "$records" -type f -exec touch -d "9 days ago" {} +
+assert_contains "MISE_OFFLINE=1 mise install --force 2>&1 || true" "kept the previous installation"
+[[ $(readlink "$slot/1.0/.mise-nix-build") == "$built" ]] || fail "the installation was replaced"
+works
+
+# What a killed mise left aside doesn't keep a build for ever.
+cp -a "$slot/1.0" "$aside"
+assert_succeed "mise uninstall nix:sample@1.0"
+[[ ! -e $aside ]] || fail "the leftover stays"
+assert_succeed "mise nix store gc --now"
+[[ ! -e $built ]] || fail "the build of an uninstalled tool stays"

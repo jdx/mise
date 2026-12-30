@@ -587,6 +587,8 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         if completion.is_some() {
             backend.verify_install(&ctx, &tv).await?;
         }
+        // Of a mise that was killed after it had replaced this version.
+        previous_install::remove_leftover(backend, &tv.install_path());
         ctx.pr.finish_with_icon(
             message.into(),
             crate::ui::progress_report::ProgressIcon::Skipped,
@@ -673,7 +675,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     if will_uninstall {
         // `--force` and rolling reinstalls skipped the check above.
         if !tree_differs && !known_to_differ(backend, &ctx, &tv) {
-            previous = PreviousInstall::set_aside(backend, &ctx.config, &tv).await;
+            previous = PreviousInstall::set_aside(backend, &ctx.config, &tv).await?;
         }
         if ctx.keep_unless_replaced && previous.is_none() {
             bail!("the installed version could not be put back if the new install failed");
@@ -787,7 +789,6 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     if let Some(previous) = previous.take() {
         previous.discard();
     }
-    previous_install::remove_leftover(&install_path);
     // A prune scheduled for an earlier copy at this path does not apply to this
     // one, which can stay installed even when a step below fails.
     if let Err(err) = crate::tool_purgatory::forget_path(&install_path) {
@@ -832,6 +833,9 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         }
         Err(err) => Err(err),
     };
+    // Not before the marker is gone: deleting can take a while, and a mise that is stopped
+    // meanwhile must not leave the new install incomplete with the old one half deleted.
+    previous_install::remove_leftover(backend, &install_path);
     if let Err(err) = finished {
         // A failed postinstall or verification leaves a half-done install: take
         // it back out of the layout so it is not selected, linked, or taken for

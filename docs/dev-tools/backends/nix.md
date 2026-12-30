@@ -91,6 +91,10 @@ mise exec nix:tree -- tree --version
 `nix:` tools always install into your private user store and cannot use
 `--system`, `--shared`, or an explicit install directory.
 
+If `mise install --force nix:<tool>` fails, or you stop it with Ctrl+C, the tool that was installed
+before stays. If you press Ctrl+C twice, mise is killed or the computer loses power meanwhile, the
+tool can be missing until you run `mise install` again, which also removes what was left behind.
+
 ### Versions, the signed catalog, and lockfiles {#versions}
 
 When you resolve a `nix:` tool, mise checks two sources in order:

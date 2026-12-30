@@ -19,6 +19,8 @@ pub const LIMIT: Duration = Duration::from_secs(10);
 static GUARDS: AtomicUsize = AtomicUsize::new(0);
 /// The guards that [`program`] made.
 static PROGRAMS: AtomicUsize = AtomicUsize::new(0);
+/// The guards that [`replacement`] made.
+static REPLACEMENTS: AtomicUsize = AtomicUsize::new(0);
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 /// mise exits once the guards are gone, and [`leave`] was called for that.
 static ENDING: AtomicBool = AtomicBool::new(false);
@@ -30,24 +32,33 @@ static TERMINATED_AT: AtomicI64 = AtomicI64::new(0);
 
 #[must_use]
 pub struct Guard {
-    program: bool,
+    /// Counts the guards of this kind, if it is a special one.
+    kind: Option<&'static AtomicUsize>,
 }
 
 /// Work that must end in order starts now.
 pub fn guard() -> Guard {
-    start(false)
+    start(None)
+}
+
+/// The replacement of something that the user has starts now, and an interrupt has to put that
+/// back. mise waits for this without a limit, as exiting earlier would lose it.
+pub fn replacement() -> Guard {
+    start(Some(&REPLACEMENTS))
 }
 
 /// A program of the user starts now. Whoever makes this passes SIGTERM and SIGHUP on to it.
 pub fn program() -> Guard {
-    start(true)
+    start(Some(&PROGRAMS))
 }
 
-fn start(program: bool) -> Guard {
-    PROGRAMS.fetch_add(program.into(), Ordering::SeqCst);
+fn start(kind: Option<&'static AtomicUsize>) -> Guard {
+    if let Some(kind) = kind {
+        kind.fetch_add(1, Ordering::SeqCst);
+    }
     GUARDS.fetch_add(1, Ordering::SeqCst);
     termination::watch();
-    Guard { program }
+    Guard { kind }
 }
 
 impl Drop for Guard {
@@ -57,7 +68,9 @@ impl Drop for Guard {
             INTERRUPTED.store(true, Ordering::SeqCst);
         }
         GUARDS.fetch_sub(1, Ordering::SeqCst);
-        PROGRAMS.fetch_sub(self.program.into(), Ordering::SeqCst);
+        if let Some(kind) = self.kind {
+            kind.fetch_sub(1, Ordering::SeqCst);
+        }
         termination::unwatch();
         // The caller would now report that its work failed. Let `main` drop what would show
         // that first. If Ctrl-C only stops what a command runs, nothing exits, so go on soon.
@@ -118,6 +131,10 @@ fn awaits_program() -> bool {
 
 /// Before mise exits, wait until no guard is left, up to [`LIMIT`]. Returns whether that is so.
 pub async fn finished() -> bool {
+    finished_within(LIMIT).await
+}
+
+async fn finished_within(limit: Duration) -> bool {
     ENDING.store(true, Ordering::SeqCst);
     let started = std::time::Instant::now();
     let mut told = false;
@@ -133,12 +150,18 @@ pub async fn finished() -> bool {
             tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         }
-        if elapsed >= LIMIT {
+        let replaces = REPLACEMENTS.load(Ordering::SeqCst) != 0;
+        if elapsed >= limit && !replaces {
             return false;
         }
         if !told && elapsed >= Duration::from_millis(500) {
             told = true;
-            info!("stopping a build. Interrupt mise again to exit without waiting for it");
+            let work = if replaces {
+                "putting the installed version back"
+            } else {
+                "stopping a build"
+            };
+            info!("{work}. Interrupt mise again to exit without waiting for it");
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -393,6 +416,27 @@ mod tests {
         assert!(block_on(finished()));
         leave();
         assert!(work.join().unwrap());
+    }
+
+    #[test]
+    fn only_a_replacement_is_waited_for_without_a_limit() {
+        if let Some(output) = alone("only_a_replacement_is_waited_for_without_a_limit") {
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let limit = Duration::from_millis(50);
+        let build = guard();
+        assert!(!block_on(finished_within(limit)));
+        drop(build);
+        let work = replacement();
+        let started = std::time::Instant::now();
+        let work = std::thread::spawn(move || {
+            std::thread::sleep(limit * 4);
+            drop(work);
+        });
+        assert!(block_on(finished_within(limit)));
+        assert!(started.elapsed() >= limit * 4);
+        work.join().unwrap();
     }
 
     // One test, as the state is that of the process.

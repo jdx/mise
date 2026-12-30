@@ -458,7 +458,11 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
                 .wrap_err_with(|| format!("cannot install the man pages of {}", output.name()))?,
         );
     }
-    let replay = |key: &str| gc::replay(&infos, key);
+    let replay = |key: &str| {
+        // An installation without downloads has no other place to stop.
+        check_wanted()?;
+        gc::replay(&infos, key)
+    };
     let report = match pin {
         Pin::Indexed(pin) => pin.install(&client, &store, &payload, replay)?,
         Pin::Native(tool) => tool.install(&client, &store, &payload, replay)?,
@@ -677,6 +681,44 @@ pub(super) fn complete_slot(slot: &Path) -> Result<()> {
     link_siblings(package, slot)
 }
 
+/// Before the installation in `slot` is moved to `aside` in the same folder.
+pub(super) fn prepare_set_aside(slot: &Path, aside: &Path) -> Result<()> {
+    // Later, a wrong override would leave the copy behind.
+    check_uninstall(slot)?;
+    let is_built = slot.join(super::BUILT_LINK).is_symlink();
+    if slot.is_symlink() || !is_built {
+        return Ok(());
+    }
+    // Cleanup would remove the build while the link that it knows is away.
+    let bin = fs::read_link(slot.join("bin"))?;
+    let package = bin.parent().ok_or_else(|| err!("missing Nix package"))?;
+    let slot = slot.canonicalize()?;
+    let name = aside.file_name().ok_or_else(|| err!("missing slot name"))?;
+    let link = slot.with_file_name(name).join(super::BUILT_LINK);
+    super::flake::keep_tool(package, &link, &installs_of(&slot)?)
+}
+
+/// Remove the private copy of an installation of `slot` that was moved to `aside`.
+pub(super) fn uninstall_aside(aside: &Path, slot: &Path) -> Result<()> {
+    // One that is only a link has no copy of its own.
+    if aside.is_symlink() {
+        return Ok(());
+    }
+    let prefix = match fs::read_link(aside.join(".mise-nix")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        prefix => prefix?,
+    };
+    let owner = aside.canonicalize()?;
+    let owner = owner.with_file_name(slot.file_name().ok_or_else(|| err!("missing slot name"))?);
+    // If mise was killed after it removed the copy, the short name can be in use again.
+    let is_reused = fs::read_link(slot.join(".mise-nix")).is_ok_and(|current| current == prefix)
+        || fs::read(prefix.join(".owner")).is_ok_and(|bytes| bytes != owner.as_os_str().as_bytes());
+    if is_reused || prefix.join(".mise-flake-build").try_exists()? {
+        return Ok(());
+    }
+    uninstall_owned(owned_prefix_of(aside, |_| Ok(owner))?)
+}
+
 pub(super) fn check_uninstall(slot: &Path) -> Result<Option<PathBuf>> {
     let Some((path, _guard)) = owned_prefix(slot)? else {
         return Ok(None);
@@ -686,6 +728,14 @@ pub(super) fn check_uninstall(slot: &Path) -> Result<Option<PathBuf>> {
 }
 
 fn owned_prefix(slot: &Path) -> Result<Option<(PathBuf, File)>> {
+    owned_prefix_of(slot, |slot| Ok(slot.canonicalize()?))
+}
+
+/// The copy that `slot` links to, which has to belong to the path from `owner`.
+fn owned_prefix_of(
+    slot: &Path,
+    owner: impl FnOnce(&Path) -> Result<PathBuf>,
+) -> Result<Option<(PathBuf, File)>> {
     let prefix = match fs::read_link(slot.join(".mise-nix")) {
         Ok(path) => path,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -717,20 +767,28 @@ fn owned_prefix(slot: &Path) -> Result<Option<(PathBuf, File)>> {
         // and we cannot claim an unmarked directory.
         return Ok(None);
     }
-    check_prefix(root, &prefix, &slot.canonicalize()?)?;
+    check_prefix(root, &prefix, &owner(slot)?)?;
     Ok(Some((prefix, guard)))
 }
 
 pub(super) fn uninstall(slot: &Path) -> Result<()> {
-    if let Some((prefix, guard)) = owned_prefix(slot)? {
+    let owned = owned_prefix(slot)?;
+    if owned.is_some() {
+        uninstall_owned(owned)?;
+    } else if slot.join(super::BUILT_LINK).is_symlink() {
+        // The link still keeps the build of this tool, as `mise install --force` needs it next.
+        super::flake::clean_local_builds(None);
+    }
+    Ok(())
+}
+
+fn uninstall_owned(owned: Option<(PathBuf, File)>) -> Result<()> {
+    if let Some((prefix, guard)) = owned {
         remove_copy(&prefix, &Default::default())?;
         drop(guard);
         if let Some(root) = prefix.parent() {
             roots::automatic::after_change(root);
         }
-    } else if slot.join(super::BUILT_LINK).is_symlink() {
-        // The link still keeps the build of this tool, as `mise install --force` needs it next.
-        super::flake::clean_local_builds(None);
     }
     Ok(())
 }
@@ -1204,6 +1262,57 @@ pub(super) mod tests {
         remove_copy(&prefix, &client)?;
         assert!(!prefix.exists());
         assert_eq!(removable()?, [true, true]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_installation_set_aside_gives_up_only_its_own_copy() -> Result<()> {
+        let tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let dir = tmp.path().canonicalize()?;
+        let root = dir.join("custom");
+        let (slot, aside) = (dir.join("1.0"), dir.join(".1.0.mise-previous"));
+        let mut env = mise_util::testing::EnvVarGuard::new();
+        env.set("MISE_NIX_ROOT", &root);
+        let copy = |id: &str, owner: &Path| -> Result<PathBuf> {
+            let prefix = root.join(id);
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(prefix.join("r"))?;
+            fs::write(prefix.join(".owner"), owner.as_os_str().as_bytes())?;
+            Ok(prefix)
+        };
+        let link = |slot: &Path, prefix: &Path| -> Result<()> {
+            fs::create_dir(slot)?;
+            Ok(symlink(prefix, slot.join(".mise-nix"))?)
+        };
+        // A reinstall made another copy meanwhile.
+        let (old, new) = (copy("ab", &slot)?, copy("cd", &slot)?);
+        link(&slot, &old)?;
+        prepare_set_aside(&slot, &aside)?;
+        fs::rename(&slot, &aside)?;
+        link(&slot, &new)?;
+        uninstall_aside(&aside, &slot)?;
+        assert!(!old.exists() && new.join("r").exists());
+        // The short name was used again, by the same slot or by another one.
+        for owner in [&slot, &dir.join("other")] {
+            fs::write(new.join(".owner"), owner.as_os_str().as_bytes())?;
+            fs::remove_dir_all(&aside)?;
+            link(&aside, &new)?;
+            uninstall_aside(&aside, &slot)?;
+            assert!(new.join("r").exists());
+        }
+        // Without a copy, or as a link to another installation.
+        fs::remove_dir_all(&aside)?;
+        fs::write(new.join(".owner"), slot.as_os_str().as_bytes())?;
+        symlink(&slot, &aside)?;
+        uninstall_aside(&aside, &slot)?;
+        assert!(new.join("r").exists());
+        // Somebody else's copy stops the reinstall before anything is moved.
+        fs::write(new.join(".owner"), "/other")?;
+        assert!(prepare_set_aside(&slot, &aside).is_err());
         Ok(())
     }
 
