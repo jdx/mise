@@ -1533,7 +1533,7 @@ fn merge_files(
         }
         *now = diffy::merge(&before, now, &after).map_err(|_| {
             err!(
-                "two updates change the same lines of {}; update them separately, in a group each with [upgrade_prs]",
+                "two updates change the same lines of {}; put them in separate groups, or name one provider at a time",
                 path.display()
             )
         })?;
