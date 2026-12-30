@@ -10,6 +10,10 @@
 //! a burst of concurrent shells does not keep its trees. A slot that a prepared
 //! shell's record names (see super::prepared) does not count among those: the
 //! user's shells use it without a lock.
+//!
+//! Many edits, such as of a variable, change a shell but none of its inputs.
+//! The new shell then uses the same slot, and nothing is written there: see
+//! [claim].
 use jdix_nix_build::BuildError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,6 +35,29 @@ const _: () = assert!("/runtime/l/00".len() <= "/.dXXXX/dYYYYYY/s".len());
 const KEEP: usize = 4;
 /// Slots in use at once, by concurrent commands of different shells.
 const MAX: usize = 100;
+
+/// A shell and what it needs in a slot.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Wanted<'a> {
+    /// The shell's derivation.
+    pub(super) identity: &'a str,
+    /// [inputs_digest] of its inputs.
+    pub(super) inputs: &'a str,
+    /// The record that will name the slot, if any.
+    pub(super) record: Option<&'a Path>,
+}
+
+/// Tells shells with other inputs apart, by the store path and contents of each.
+pub(super) fn inputs_digest<'a>(objects: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let mut sha = Sha256::new();
+    for (path, hash) in objects.collect::<BTreeSet<_>>() {
+        for text in [path, hash] {
+            sha.update(text);
+            sha.update([0]);
+        }
+    }
+    hex::encode(sha.finalize())
+}
 
 /// Keeps a slot's inputs in place until dropped and, after [Self::inherit],
 /// until every child that inherited the lock has exited or closed it.
@@ -110,16 +137,16 @@ pub(super) fn note_replaced(runtime: &Path, n: usize, identity: &str) {
     let Some(root) = runtime.parent() else {
         return;
     };
-    if is_filled(root, n, identity) {
-        let id = Slot::new(&root.join(SLOTS), n).id;
-        let touched = File::options()
-            .write(true)
-            .open(id)
-            .and_then(|file| file.set_modified(std::time::SystemTime::now()));
-        if let Err(err) = touched {
-            debug!("could not note that flake shell inputs {n:02} were replaced: {err}");
-        }
+    if is_filled(root, n, identity)
+        && let Err(err) = touch(&Slot::new(&root.join(SLOTS), n).id)
+    {
+        debug!("could not note that flake shell inputs {n:02} were replaced: {err}");
     }
+}
+
+fn touch(path: &Path) -> io::Result<()> {
+    let file = File::options().write(true).open(path)?;
+    file.set_modified(std::time::SystemTime::now())
 }
 
 /// Hold slot `n` as [acquire] left it for `identity`, unless it has other
@@ -149,19 +176,56 @@ fn unsupported(err: &BuildError) -> bool {
     matches!(err, BuildError::Io(err) if err.kind() == io::ErrorKind::Unsupported)
 }
 
+/// Whether the shell `wanted` can use slot `n`, which has the same inputs for
+/// another shell. The slot has one identity, so a record can't name it while
+/// the record of another shell does.
+fn is_shareable(dir: &Path, n: usize, wanted: &Wanted) -> bool {
+    let slot = Slot::new(dir, n);
+    let Some(id) = slot.id() else {
+        return false;
+    };
+    slot.inputs_of(&id).as_deref() == Some(wanted.inputs)
+        && wanted.record.is_none_or(|record| {
+            !super::prepared::is_named_by_another(record, n, |drv| digest(drv) == id)
+        })
+}
+
+/// Make the slot of `hold` that of the shell `wanted`, which [acquire] found
+/// it to have the inputs of. Call it with the records locked, right before the
+/// record that names it is saved. False if another shell's record names it by now.
+///
+/// Nothing in the slot changes, so whoever uses it for the last shell can go on.
+pub(super) fn claim(hold: &Hold, wanted: &Wanted) -> io::Result<bool> {
+    let (dir, id) = (hold.inputs.parent().unwrap(), digest(wanted.identity));
+    let slot = Slot::new(dir, hold.slot());
+    if slot.id().as_deref() == Some(id.as_str()) {
+        return Ok(true);
+    }
+    if !is_shareable(dir, hold.slot(), wanted) {
+        return Ok(false);
+    }
+    // In this order, an interruption leaves a slot whose inputs nobody shares.
+    slot.write_inputs(&id, wanted.inputs)?;
+    write_id(&slot.id, &id)?;
+    Ok(true)
+}
+
 /// Use a slot with these inputs, or fill a free one. `fill` provides them and
 /// returns what the command needs. A populated slot that fails verification is
 /// filled again. Where no slot can be verified, such as in a terminal whose
 /// files macOS labels, each call fills another one.
+///
+/// The slot can be one that another shell with the same inputs filled, which
+/// [claim] then makes this shell's. It is verified the same way.
 pub(super) fn acquire<T>(
     root: &Path,
-    identity: &str,
+    wanted: Wanted,
     mut fill: impl FnMut(&Path, Fill) -> Result<T, BuildError>,
 ) -> jdx_err::Result<(Hold, T)> {
     let dir = root.join(SLOTS);
     super::super::runtime::private_dir(&root.join("runtime"))?;
     super::super::runtime::private_dir(&dir)?;
-    let id = digest(identity);
+    let id = digest(wanted.identity);
     // Another process can take a slot between filling it and sharing it.
     for _ in 0..3 {
         let existing = slots(&dir)?;
@@ -193,6 +257,8 @@ pub(super) fn acquire<T>(
             }
             match fill(&slot.inputs, Fill::Reusable) {
                 Ok(value) => {
+                    // An older mise doesn't note them.
+                    slot.note_inputs(&id, wanted.inputs);
                     trim(&dir, n);
                     return Ok((slot.hold(lock), value));
                 }
@@ -211,6 +277,36 @@ pub(super) fn acquire<T>(
                 Err(err) => return Err(err.into()),
             }
         }
+        for &n in &existing {
+            let slot = Slot::new(&dir, n);
+            if !is_shareable(&dir, n, &wanted) {
+                continue;
+            }
+            let lock = open_lock(&slot.lock)?;
+            // Emptied or filled for another shell in the meantime.
+            if lock.try_lock_shared().is_err()
+                || !is_shareable(&dir, n, &wanted)
+                || !slot.is_populated()
+                || has_old_fhs_start(&slot.inputs)
+            {
+                continue;
+            }
+            match fill(&slot.inputs, Fill::Reusable) {
+                Ok(value) => {
+                    // It counts as filled now, also if no record will name it.
+                    if let Err(err) = touch(&slot.id) {
+                        debug!("could not note the use of flake shell inputs {n:02}: {err}");
+                    }
+                    trim(&dir, n);
+                    return Ok((slot.hold(lock), value));
+                }
+                // Not `stale`: it is the other shell's, which can be open.
+                Err(BuildError::Io(err)) => {
+                    debug!("not sharing flake shell inputs {n:02}: {err}");
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
         let recorded = kept(&dir);
         for n in candidates(&dir, &existing, &recorded, stale, old) {
             let slot = Slot::new(&dir, n);
@@ -225,6 +321,7 @@ pub(super) fn acquire<T>(
             // Remove the identity first and write it last, so an
             // interrupted fill is never taken for these inputs.
             remove_if_present(&slot.id)?;
+            remove_if_present(&slot.same)?;
             reset(&slot.inputs)?;
             let value = match fill(&slot.inputs, Fill::Reusable) {
                 Err(err) if unsupported(&err) => {
@@ -232,7 +329,11 @@ pub(super) fn acquire<T>(
                     reset(&slot.inputs)?;
                     fill(&slot.inputs, Fill::Unverified)?
                 }
-                result => result?,
+                result => {
+                    let value = result?;
+                    slot.note_inputs(&id, wanted.inputs);
+                    value
+                }
             };
             write_id(&slot.id, &id)?;
             // Not atomic: another process may fill the slot in between.
@@ -275,6 +376,10 @@ struct Slot {
     inputs: PathBuf,
     lock: PathBuf,
     id: PathBuf,
+    /// The identity and the [inputs_digest] of the shell that the slot is for.
+    /// An older mise doesn't know this file and leaves it, so it only counts
+    /// with the same identity as in `id`.
+    same: PathBuf,
 }
 
 impl Slot {
@@ -284,7 +389,36 @@ impl Slot {
             inputs: dir.join(&name),
             lock: dir.join(format!("{name}.lock")),
             id: dir.join(format!("{name}.id")),
+            same: dir.join(format!("{name}.inputs")),
         }
+    }
+
+    /// The [inputs_digest] of the shell `id`, if the slot is for it.
+    fn inputs_of(&self, id: &str) -> Option<String> {
+        let text = fs::read_to_string(&self.same).ok()?;
+        let (of, inputs) = text.split_once('\n')?;
+        (of == id).then(|| inputs.to_string())
+    }
+
+    fn write_inputs(&self, id: &str, inputs: &str) -> io::Result<()> {
+        write_id(&self.same, &format!("{id}\n{inputs}"))
+    }
+
+    /// Let other shells with the same inputs use the slot. It works without.
+    fn note_inputs(&self, id: &str, inputs: &str) {
+        if self.inputs_of(id).as_deref() != Some(inputs)
+            && let Err(err) = self.write_inputs(id, inputs)
+        {
+            debug!(
+                "other flake shells won't share {}: {err}",
+                self.inputs.display()
+            );
+        }
+    }
+
+    fn is_populated(&self) -> bool {
+        let entries = self.inputs.read_dir();
+        entries.is_ok_and(|mut entries| entries.next().is_some())
     }
 
     fn id(&self) -> Option<String> {
@@ -389,6 +523,7 @@ fn trim(dir: &Path, ours: usize) {
             continue;
         }
         let emptied = remove_if_present(&slot.id)
+            .and_then(|()| remove_if_present(&slot.same))
             .and_then(|()| reset(&slot.inputs))
             .and_then(|()| fs::remove_dir(&slot.inputs));
         match emptied {
@@ -460,15 +595,229 @@ mod tests {
         }
     }
 
+    fn wanted(name: &str) -> Wanted<'_> {
+        Wanted {
+            identity: name,
+            inputs: name,
+            record: None,
+        }
+    }
+
+    /// The shell `name` with the inputs of `a`, for the record `record`.
+    fn edited<'a>(name: &'a str, record: &'a Path) -> Wanted<'a> {
+        Wanted {
+            identity: name,
+            inputs: "a",
+            record: Some(record),
+        }
+    }
+
+    fn id_of(slot: usize, root: &Path) -> Option<String> {
+        Slot::new(&root.join(SLOTS), slot).id()
+    }
+
+    /// Write a record at `path` that names `slot` for the shell `name`.
+    fn save(path: &Path, slot: usize, name: &str) {
+        let flake = path.with_extension("d");
+        fs::create_dir_all(&flake).unwrap();
+        fs::write(flake.join("flake.nix"), "{ }").unwrap();
+        let record = serde_json::json!({
+            "format": 1, "mise": "0", "drv": name, "attribute": "default", "dir": flake,
+            "root": flake, "slot": slot, "variables": {}, "reads": [], "index": null, "more": false,
+        });
+        fs::write(path, record.to_string()).unwrap();
+    }
+
+    fn records(root: &Path) -> PathBuf {
+        let dir = root.join("runtime/shells");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_edit_that_keeps_the_inputs_writes_no_new_ones() -> jdx_err::Result<()> {
+        let root = root();
+        let root = root.path();
+        let record = records(root).join("ours.json");
+        let (open, inputs) = acquire(root, edited("a", &record), shell("a"))?;
+        let n = open.slot();
+        save(&record, n, "a");
+        let before = inputs.join("closure").metadata()?;
+        for name in ["b", "c"] {
+            // As in a terminal and a command that are still open.
+            let (hold, again) = acquire(root, edited(name, &record), |inputs, how| {
+                assert!(inputs.join("closure").exists() && how == Fill::Reusable);
+                shell("a")(inputs, how)
+            })?;
+            assert_eq!(again, inputs);
+            // The last shell is there until the new one is recorded.
+            assert!(is_filled(root, n, if name == "b" { "a" } else { "b" }));
+            assert!(claim(&hold, &edited(name, &record))?);
+            save(&record, n, name);
+            assert!(is_filled(root, n, name) && kept(&root.join(SLOTS)).contains(&n));
+        }
+        let after = inputs.join("closure").metadata()?;
+        assert_eq!(
+            (before.ino(), before.ctime_nsec()),
+            (after.ino(), after.ctime_nsec())
+        );
+        assert_eq!(slots(&root.join(SLOTS))?.len(), 1);
+        // Back to the first one, and to one that nobody records.
+        assert_eq!(acquire(root, edited("a", &record), shell("a"))?.1, inputs);
+        assert_eq!(
+            acquire(
+                root,
+                Wanted {
+                    record: None,
+                    ..edited("d", &record)
+                },
+                shell("a")
+            )?
+            .1,
+            inputs
+        );
+        // Cleanup spares it for the record, and for the command that is still open.
+        drop(open);
+        for name in ["e", "f", "g", "h", "i", "j"] {
+            acquire(root, wanted(name), shell(name))?;
+        }
+        assert!(is_filled(root, n, "c") && inputs.join("closure").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_command_that_uses_the_inputs_of_another_shell_keeps_them() -> jdx_err::Result<()> {
+        let root = root();
+        let root = root.path();
+        let (first, inputs) = acquire(root, wanted("a"), shell("a"))?;
+        drop(first);
+        let record = records(root).join("ours.json");
+        let (open, again) = acquire(root, edited("b", &record), shell("a"))?;
+        assert_eq!(again, inputs);
+        for name in ["e", "f", "g", "h", "i", "j"] {
+            acquire(root, wanted(name), shell(name))?;
+        }
+        assert!(inputs.join("closure").exists());
+        assert!(lock_all(root).is_err());
+        drop(open);
+        Ok(())
+    }
+
+    #[test]
+    fn a_slot_that_another_record_names_stays_with_its_shell() -> jdx_err::Result<()> {
+        let root = root();
+        let root = root.path();
+        let dir = records(root);
+        let (ours, theirs) = (dir.join("ours.json"), dir.join("theirs.json"));
+        let (hold, inputs) = acquire(root, edited("a", &theirs), shell("a"))?;
+        let n = hold.slot();
+        // Their record is only saved after our shell found the inputs.
+        let (late, again) = acquire(root, edited("b", &ours), shell("a"))?;
+        assert_eq!(again, inputs);
+        save(&theirs, n, "a");
+        assert!(!claim(&late, &edited("b", &ours))?);
+        assert_eq!(id_of(n, root), Some(digest("a")));
+        // Then it gets some of its own.
+        let (own, other) = acquire(root, edited("b", &ours), shell("a"))?;
+        assert_ne!(other, inputs);
+        assert!(claim(&own, &edited("b", &ours))?);
+        assert!(is_filled(root, n, "a") && is_filled(root, own.slot(), "b"));
+        Ok(())
+    }
+
+    /// Neither is it filled again: it is another shell's, which can be open.
+    #[test]
+    fn damaged_inputs_of_another_shell_are_not_used() -> jdx_err::Result<()> {
+        let root = root();
+        let root = root.path();
+        let record = records(root).join("ours.json");
+        let (hold, inputs) = acquire(root, edited("a", &record), shell("a"))?;
+        save(&record, hold.slot(), "a");
+        drop(hold);
+        for (name, damage) in [("b", "changed"), ("d", "")] {
+            fs::write(inputs.join("closure"), damage)?;
+            let (_, other) = acquire(root, edited(name, &record), shell("a"))?;
+            assert_ne!(other, inputs);
+            assert_eq!(fs::read_to_string(other.join("closure"))?, "a");
+            assert_eq!(fs::read_to_string(inputs.join("closure"))?, damage);
+        }
+        // Emptied by hand: it is not filled for the other shell's sake either.
+        fs::remove_file(inputs.join("closure"))?;
+        let (_, other) = acquire(root, edited("c", &record), shell("a"))?;
+        assert_ne!(other, inputs);
+        assert!(!inputs.join("closure").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_interrupted_or_older_mise_leaves_no_inputs_to_share_by_mistake() -> jdx_err::Result<()> {
+        let root = root();
+        let root = root.path();
+        let dir = root.join(SLOTS);
+        let record = records(root).join("ours.json");
+        let (hold, inputs) = acquire(root, wanted("a"), shell("a"))?;
+        let slot = Slot::new(&dir, hold.slot());
+        drop(hold);
+        let shares = || is_shareable(&dir, 0, &edited("b", &record));
+        assert!(shares());
+        // Power is lost while the slot is filled: the files are there, but no identity.
+        let id = slot.id().unwrap();
+        fs::remove_file(&slot.id)?;
+        fs::write(inputs.join("closure"), "par")?;
+        assert!(!shares());
+        assert!(!is_filled(root, 0, "a"));
+        let (hold, again) = acquire(root, edited("b", &record), shell("a"))?;
+        assert_eq!(
+            (&again, fs::read_to_string(again.join("closure"))?),
+            (&inputs, "a".into())
+        );
+        drop(hold);
+        // Or between the two steps of a claim: the shell before still has it.
+        slot.write_inputs(&id, "a")?;
+        assert!(!is_shareable(&dir, 0, &edited("c", &record)));
+        assert!(is_filled(root, 0, "b"));
+        // Its next use notes them again.
+        acquire(root, edited("b", &record), shell("a"))?;
+        assert!(is_shareable(&dir, 0, &edited("c", &record)));
+        // An older mise fills the slot for a shell with other inputs, and leaves the note.
+        fs::write(inputs.join("closure"), "z")?;
+        write_id(&slot.id, &digest("z"))?;
+        assert!(!is_shareable(&dir, 0, &edited("c", &record)));
+        // A cut-off note says nothing.
+        write_id(&slot.id, &id)?;
+        fs::write(&slot.same, &id)?;
+        assert!(!shares());
+        Ok(())
+    }
+
+    #[test]
+    fn a_digest_tells_shells_with_other_inputs_apart() {
+        let of = |objects: &[(&str, &str)]| inputs_digest(objects.iter().copied());
+        let both = of(&[("/nix/store/a", "1"), ("/nix/store/b", "2")]);
+        assert_eq!(both, of(&[("/nix/store/b", "2"), ("/nix/store/a", "1")]));
+        for other in [
+            &[("/nix/store/a", "1")][..],
+            &[("/nix/store/a", "1"), ("/nix/store/b", "3")],
+            &[("/nix/store/a", "1"), ("/nix/store/c", "2")],
+            &[("/nix/store/a", "1/nix/store/b"), ("2", "")],
+        ] {
+            assert_ne!(both, of(other));
+        }
+    }
+
     #[test]
     fn a_shell_reuses_its_slot_and_others_never_replace_one_in_use() -> jdx_err::Result<()> {
         let root = root();
-        let (a, first) = acquire(root.path(), "a", shell("a"))?;
+        let (a, first) = acquire(root.path(), wanted("a"), shell("a"))?;
         drop(a);
-        let (a, again) = acquire(root.path(), "a", shell("a"))?;
+        let (a, again) = acquire(root.path(), wanted("a"), shell("a"))?;
         assert_eq!(first, again);
         // `a` is in use, so `b` gets another slot.
-        let (_b, other) = acquire(root.path(), "b", shell("b"))?;
+        let (_b, other) = acquire(root.path(), wanted("b"), shell("b"))?;
         assert_ne!(other, again);
         assert_eq!(fs::read_to_string(again.join("closure"))?, "a");
         assert_eq!(a.inputs(), again);
@@ -482,7 +831,7 @@ mod tests {
         let mut calls = Vec::new();
         let mut open = || {
             calls.clear();
-            let found = acquire(root.path(), "a", |inputs, how| {
+            let found = acquire(root.path(), wanted("a"), |inputs, how| {
                 let empty = inputs.read_dir()?.next().is_none();
                 calls.push((how, empty));
                 match how {
@@ -516,7 +865,7 @@ mod tests {
         assert_eq!(fifth.inputs(), idle);
         // Any other error still counts.
         drop((first, third, fourth, fifth));
-        let failed = acquire(root.path(), "b", |_, _| -> Result<(), _> {
+        let failed = acquire(root.path(), wanted("b"), |_, _| -> Result<(), _> {
             Err(io::Error::from(io::ErrorKind::PermissionDenied).into())
         });
         assert!(failed.is_err());
@@ -529,10 +878,10 @@ mod tests {
         let root = root();
         let mut used = Vec::new();
         for name in ["a", "b", "c", "d"] {
-            let (_, inputs) = acquire(root.path(), name, shell(name))?;
+            let (_, inputs) = acquire(root.path(), wanted(name), shell(name))?;
             used.push(inputs);
         }
-        let (_, e) = acquire(root.path(), "e", shell("e"))?;
+        let (_, e) = acquire(root.path(), wanted("e"), shell("e"))?;
         assert_eq!(e, used[0]);
         assert_eq!(slots(&root.path().join(SLOTS))?.len(), KEEP);
         Ok(())
@@ -543,7 +892,7 @@ mod tests {
         let root = root();
         let mut used = Vec::new();
         for name in ["a", "b", "c", "d"] {
-            let (hold, inputs) = acquire(root.path(), name, shell(name))?;
+            let (hold, inputs) = acquire(root.path(), wanted(name), shell(name))?;
             used.push((hold.slot(), inputs));
         }
         let runtime = root.path().join("runtime");
@@ -551,7 +900,7 @@ mod tests {
         // Filled for another shell since.
         note_replaced(&runtime, used[1].0, "a");
         for (name, slot) in [("e", 1), ("f", 2), ("g", 3), ("h", 0)] {
-            let (_, inputs) = acquire(root.path(), name, shell(name))?;
+            let (_, inputs) = acquire(root.path(), wanted(name), shell(name))?;
             assert_eq!(inputs, used[slot].1);
         }
         Ok(())
@@ -564,7 +913,7 @@ mod tests {
         // Six shells at once need six slots.
         let holds = ["a", "b", "c", "d", "e", "f"]
             .into_iter()
-            .map(|name| acquire(root.path(), name, shell(name)))
+            .map(|name| acquire(root.path(), wanted(name), shell(name)))
             .collect::<jdx_err::Result<Vec<_>>>()?;
         let filled = |dir: &Path| -> jdx_err::Result<usize> {
             Ok(slots(dir)?
@@ -576,7 +925,7 @@ mod tests {
         let kept_inputs = holds[0].1.clone();
         drop(holds);
         // The next shell keeps what fits: its own slot and three others.
-        let (_a, again) = acquire(root.path(), "a", shell("a"))?;
+        let (_a, again) = acquire(root.path(), wanted("a"), shell("a"))?;
         assert_eq!(again, kept_inputs);
         assert_eq!(filled(&dir)?, KEEP);
         let trees = slots(&dir)?
@@ -592,7 +941,7 @@ mod tests {
         let root = root();
         let dir = root.path().join(SLOTS);
         for name in ["a", "b", "c", "d"] {
-            acquire(root.path(), name, shell(name))?;
+            acquire(root.path(), wanted(name), shell(name))?;
         }
         let existing = slots(&dir)?;
         let recorded = [0, 1].into();
@@ -612,7 +961,7 @@ mod tests {
     #[test]
     fn a_filled_slot_is_held_for_its_own_inputs_only() -> jdx_err::Result<()> {
         let root = root();
-        let (first, inputs) = acquire(root.path(), "a", shell("a"))?;
+        let (first, inputs) = acquire(root.path(), wanted("a"), shell("a"))?;
         let n = first.slot();
         drop(first);
         assert!(hold(root.path(), n, "b").is_none());
@@ -630,7 +979,7 @@ mod tests {
     fn removing_the_root_waits_for_no_slot_in_use() -> jdx_err::Result<()> {
         let root = root();
         assert!(lock_all(root.path())?.is_empty());
-        let (held, inputs) = acquire(root.path(), "a", shell("a"))?;
+        let (held, inputs) = acquire(root.path(), wanted("a"), shell("a"))?;
         let err = lock_all(root.path()).unwrap_err();
         assert!(
             err.to_string().contains(&inputs.display().to_string()),
@@ -640,7 +989,7 @@ mod tests {
         let locks = lock_all(root.path())?;
         assert_eq!(locks.len(), 1);
         // Held for the removal: a command meanwhile gets another slot.
-        let (_other, other) = acquire(root.path(), "a", shell("a"))?;
+        let (_other, other) = acquire(root.path(), wanted("a"), shell("a"))?;
         assert_ne!(other, inputs);
         drop(locks);
         Ok(())
@@ -652,9 +1001,9 @@ mod tests {
         let dir = root.path().join(SLOTS);
         let holds = ["a", "b", "c", "d", "e"]
             .into_iter()
-            .map(|name| acquire(root.path(), name, shell(name)))
+            .map(|name| acquire(root.path(), wanted(name), shell(name)))
             .collect::<jdx_err::Result<Vec<_>>>()?;
-        let (_f, _) = acquire(root.path(), "f", shell("f"))?;
+        let (_f, _) = acquire(root.path(), wanted("f"), shell("f"))?;
         for (_, inputs) in &holds {
             assert!(inputs.join("closure").exists());
         }
@@ -665,10 +1014,10 @@ mod tests {
     #[test]
     fn inputs_that_fail_verification_are_filled_again() -> jdx_err::Result<()> {
         let root = root();
-        let (hold, inputs) = acquire(root.path(), "a", shell("a"))?;
+        let (hold, inputs) = acquire(root.path(), wanted("a"), shell("a"))?;
         drop(hold);
         fs::write(inputs.join("closure"), "changed")?;
-        let (_, again) = acquire(root.path(), "a", shell("a"))?;
+        let (_, again) = acquire(root.path(), wanted("a"), shell("a"))?;
         assert_eq!(again, inputs);
         assert_eq!(fs::read_to_string(again.join("closure"))?, "a");
         Ok(())
@@ -685,7 +1034,7 @@ mod tests {
         let path = root.path().canonicalize()?;
         let mut fills = 0;
         let mut relocate = |adapted: bool| {
-            acquire(&path, "a", |inputs: &Path, _| {
+            acquire(&path, wanted("a"), |inputs: &Path, _| {
                 let start = inputs.join("1-demo-bwrap");
                 if !start.exists() {
                     fills += 1;
@@ -718,12 +1067,12 @@ mod tests {
     #[test]
     fn an_interrupted_fill_is_never_used() -> jdx_err::Result<()> {
         let root = root();
-        let failed = acquire(root.path(), "a", |inputs: &Path, _| {
+        let failed = acquire(root.path(), wanted("a"), |inputs: &Path, _| {
             fs::write(inputs.join("partial"), "")?;
             Err::<(), _>(BuildError::Invalid("stopped".into()))
         });
         assert!(failed.is_err());
-        let (_, inputs) = acquire(root.path(), "a", shell("a"))?;
+        let (_, inputs) = acquire(root.path(), wanted("a"), shell("a"))?;
         assert_eq!(inputs, root.path().join(SLOTS).join("00"));
         assert!(!inputs.join("partial").exists());
         Ok(())

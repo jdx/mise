@@ -461,6 +461,18 @@ impl Prepared {
     /// A preparation that took long does not replace a record that was made
     /// meanwhile from the files as they are now, unless it is as current.
     pub(super) fn save(&self, path: &Path, shell: &Shell) -> Result<()> {
+        self.save_with(path, shell, || Ok(true)).map(drop)
+    }
+
+    /// As [Self::save]. Right before the record is replaced, `claim` gets the slot
+    /// for this shell, see [slots::claim]. If it can't, nothing is saved, and this
+    /// returns false.
+    pub(super) fn save_with(
+        &self,
+        path: &Path,
+        shell: &Shell,
+        claim: impl FnOnce() -> io::Result<bool>,
+    ) -> Result<bool> {
         let dir = path.parent().unwrap();
         super::super::runtime::private_dir(dir)?;
         let _lock = lock(dir)?;
@@ -471,7 +483,7 @@ impl Prepared {
             && !self.is_unchanged(shell)
         {
             debug!("keeping the newer record of {shell}");
-            return Ok(());
+            return Ok(true);
         }
         let mut record = self.clone();
         // A terminal that has said it about this shell need not repeat it.
@@ -486,6 +498,10 @@ impl Prepared {
         serde_json::to_writer(&mut writer, &record)?;
         writer.flush()?;
         drop(writer);
+        if !claim()? {
+            debug!("not recording {shell}: another shell has its slot");
+            return Ok(false);
+        }
         // Open terminals use the last inputs until their next prompt. Before the
         // new record: from then on, nothing else keeps their slot.
         if let Some(last) = last.filter(|last| last.slot != self.slot || last.drv != self.drv)
@@ -494,13 +510,32 @@ impl Prepared {
             super::slots::note_replaced(runtime, last.slot, &last.drv);
         }
         temp.persist(path).map_err(|err| err.error)?;
-        Ok(())
+        Ok(true)
     }
 
     /// The record at `path`, if the shell was prepared from the source root
     /// `shell` has now, which is the one the user trusts.
     pub(super) fn load_for(path: &Path, shell: &Shell) -> Option<Self> {
         Self::load(path).filter(|prepared| prepared.root == shell.root)
+    }
+
+    /// [Self::load_for], with what `find` finds for it. A record and its slot
+    /// change one after the other, so look again once nobody is changing them.
+    pub(super) fn load_with<T>(
+        path: &Path,
+        shell: &Shell,
+        find: impl Fn(&Self) -> Option<T>,
+    ) -> Option<(Self, T)> {
+        let load = || {
+            let prepared = Self::load_for(path, shell)?;
+            let found = find(&prepared)?;
+            Some((prepared, found))
+        };
+        load().or_else(|| {
+            path.symlink_metadata().ok()?;
+            let _lock = lock(path.parent()?).ok()?;
+            load()
+        })
     }
 
     fn load(path: &Path) -> Option<Self> {
@@ -685,6 +720,17 @@ pub(super) fn kept_slots(runtime: &Path) -> BTreeSet<(usize, String)> {
     kept
 }
 
+/// Whether a record besides `ours` names slot `n` for a derivation that `is_its`.
+pub(super) fn is_named_by_another(ours: &Path, n: usize, is_its: impl Fn(&str) -> bool) -> bool {
+    let records = ours.parent().and_then(|dir| dir.read_dir().ok());
+    let records = records.into_iter().flatten().flatten();
+    records
+        .map(|entry| entry.path())
+        .filter(|path| path != ours && path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| Prepared::load(&path))
+        .any(|prepared| prepared.slot == n && is_its(&prepared.drv))
+}
+
 /// The files that decide whether the record at `path` still holds, for
 /// [Watch].
 pub(crate) fn watched_by(path: &Path) -> Vec<PathBuf> {
@@ -758,9 +804,10 @@ fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activa
     note_use(&record);
     // Before the record is read: a change meanwhile shows at the next prompt.
     let watch = Some(Watch::new(Some(record.clone()), vec![]));
-    let prepared = Prepared::load_for(&record, &shell)
-        .filter(|prepared| slots::is_filled(&root, prepared.slot, &prepared.drv));
-    let Some(prepared) = prepared else {
+    let prepared = Prepared::load_with(&record, &shell, |prepared| {
+        slots::is_filled(&root, prepared.slot, &prepared.drv).then_some(())
+    });
+    let Some((prepared, ())) = prepared else {
         return Ok(Activation {
             notices: vec![not_prepared(&shell).into()],
             watch,
@@ -998,6 +1045,47 @@ mod tests {
         write(&dir.join("flake.nix"), "{ outputs = 2; }");
         slow.save(&path, &shell).unwrap();
         assert_eq!(last(), "old.drv");
+    }
+
+    /// The slot gets another identity, then the record another derivation.
+    #[test]
+    fn a_shell_is_found_while_an_edit_takes_over_its_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().canonicalize().unwrap().join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        let project = tmp.path().join("p");
+        fs::create_dir(&project).unwrap();
+        write(&project.join("flake.nix"), "{ }");
+        let shell = shell(&project, false, "");
+        let path = shell.record(runtime.parent().unwrap());
+        let mut prepared = prepared(&project, reads(&[], &[]));
+        prepared.save(&path, &shell).unwrap();
+        prepared.drv = "b.drv".into();
+        let (claimed, reading) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let claim = || {
+                    claimed.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(100));
+                    Ok(true)
+                };
+                assert!(prepared.save_with(&path, &shell, claim).unwrap());
+            });
+            reading.recv().unwrap();
+            let is_b = |found: &Prepared| (found.drv == "b.drv").then_some(());
+            assert!(Prepared::load_with(&path, &shell, is_b).is_some());
+        });
+        // Without the slot there is no new record.
+        prepared.drv = "c.drv".into();
+        assert!(!prepared.save_with(&path, &shell, || Ok(false)).unwrap());
+        let last = Prepared::load_for(&path, &shell).unwrap();
+        assert_eq!(last.drv, "b.drv");
+        // Only another record counts, and only for that slot and derivation.
+        let named = |ours: &Path, n, drv| is_named_by_another(ours, n, |is| is == drv);
+        let other = path.with_file_name("other.json");
+        assert!(named(&other, 3, "b.drv"));
+        assert!(!named(&path, 3, "b.drv"));
+        assert!(!named(&other, 4, "b.drv") && !named(&other, 3, "a.drv"));
     }
 
     /// The same shell gets another slot too: see

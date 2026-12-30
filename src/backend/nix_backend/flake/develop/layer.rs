@@ -108,14 +108,16 @@ pub fn last_layer(
         return Ok(Err(missing()));
     };
     let path = shell.record(root.path());
-    let Some(record) = prepared::Prepared::load_for(&path, &shell) else {
-        return Ok(Err(missing()));
-    };
-    if !record.separate.is_empty() && !separate::can_warn() {
-        return Ok(Err(prepared::not_shown(&shell)));
-    }
-    let Some(hold) = slots::hold(root.path(), record.slot(), &record.drv) else {
-        return Ok(Err(missing()));
+    let found = prepared::Prepared::load_with(&path, &shell, |record| {
+        if !record.separate.is_empty() && !separate::can_warn() {
+            return Some(None);
+        }
+        slots::hold(root.path(), record.slot(), &record.drv).map(Some)
+    });
+    let (record, hold) = match found {
+        Some((record, Some(hold))) => (record, hold),
+        Some((_, None)) => return Ok(Err(prepared::not_shown(&shell))),
+        None => return Ok(Err(missing())),
     };
     prepared::note_use(&path);
     record.note_build(root.path());
@@ -327,10 +329,43 @@ pub async fn prepare_layer(
             if fetched.into_inner() {
                 certificates::update();
             }
-            let (hold, env) = slots::acquire(root.path(), &closure.drv_path, |inputs, fill| {
-                capture(&plan, root.path(), inputs, fill)
-            })
-            .wrap_err("preparing the flake development shell")?;
+            let inputs = plan.inputs();
+            let inputs = inputs.map(|object| (&*object.store_path, &*object.nar_hash));
+            let wanted = slots::Wanted {
+                identity: &closure.drv_path,
+                inputs: &slots::inputs_digest(inputs),
+                record: record.then_some(&*path),
+            };
+            let made_before = record
+                && !repeat
+                && prepared::Prepared::load_for(&path, &shell)
+                    .is_some_and(|last| last.drv == closure.drv_path);
+            let mut tries = 0;
+            let (hold, env) = loop {
+                let (hold, env) = slots::acquire(root.path(), wanted, |inputs, fill| {
+                    capture(&plan, root.path(), inputs, fill)
+                })
+                .wrap_err("preparing the flake development shell")?;
+                if !record {
+                    break (hold, env);
+                }
+                let saved = prepared::Prepared::new(
+                    &shell,
+                    &source(reads.clone())?,
+                    (&closure.drv_path, &closure.attribute, hold.slot()),
+                    &env.variables,
+                    warnings.clone(),
+                )
+                .made_with(conditions.clone(), session.local_build()?)
+                .save_with(&path, &shell, || slots::claim(&hold, &wanted))
+                .wrap_err("recording the flake development shell")?;
+                // Another project's shell can have got the slot meanwhile. The
+                // command can use it, but the record needs one of its own.
+                tries += 1;
+                if saved || tries == 3 {
+                    break (hold, env);
+                }
+            };
             // The command uses only the kept copy of the inputs.
             drop(lease);
             if !env.dropped.is_empty() {
@@ -348,11 +383,7 @@ pub async fn prepare_layer(
                 && !crate::flake::already_shown(&left_out)
             {
                 // A shell that is evaluated for every command gets here each time.
-                let is_known = record
-                    && !repeat
-                    && prepared::Prepared::load_for(&path, &shell)
-                        .is_some_and(|last| last.drv == closure.drv_path);
-                match is_known {
+                match made_before {
                     true => debug!("{}", left_out.text),
                     false => warn!("{}", left_out.text),
                 }
@@ -363,18 +394,6 @@ pub async fn prepare_layer(
                 hold.inputs().display()
             );
             let dir = project.root.join(&project.flake_dir);
-            if record {
-                prepared::Prepared::new(
-                    &shell,
-                    &source(reads)?,
-                    (&closure.drv_path, &closure.attribute, hold.slot()),
-                    &env.variables,
-                    warnings,
-                )
-                .made_with(conditions, session.local_build()?)
-                .save(&path, &shell)
-                .wrap_err("recording the flake development shell")?;
-            }
             let position = prepared::position(&dir, &selected);
             Ok(FlakeLayer {
                 env: Arc::new(FlakeEnv {
