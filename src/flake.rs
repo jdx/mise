@@ -341,14 +341,15 @@ pub async fn prepare_and_record(
     config: &Arc<Config>,
     selection: &Selection,
     prompt_trust: bool,
-    repeat: bool,
+    install: bool,
 ) -> Result<FlakeLayer> {
     use crate::backend::nix_flake;
     let prepare = nix_flake::Prepare {
         hook: false,
         selection: selection.clone(),
         record: true,
-        repeat,
+        reuse: !install,
+        repeat: install,
     };
     nix_flake::prepare_layer(config.clone(), request(selection, prompt_trust), prepare).await
 }

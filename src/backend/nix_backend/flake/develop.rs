@@ -459,6 +459,14 @@ impl Session<'_> {
         .into())
     }
 
+    /// The name of the folder with this shell's local build, if it has one.
+    fn local_build(&self) -> Result<Option<String>> {
+        Ok(match self.local_pinned() {
+            true => Some(hex::encode(self.local_key()?)),
+            false => None,
+        })
+    }
+
     /// The shell that its local builds are of, whatever the sources.
     fn origin(&self) -> Result<super::generation::Origin> {
         super::generation::Origin::new(
@@ -561,7 +569,18 @@ impl Session<'_> {
         )?
         .with_origin(self.origin()?);
         if let Some((receipt, store, builds)) = entry.existing()? {
-            return self.restore_receipt(&receipt, client, (&store, &builds), offline);
+            return self
+                .restore_receipt(&receipt, client, (&store, &builds), offline)
+                .map_err(|err| {
+                    // An input that is missing or wrong is not a fault of the build.
+                    let hint = match err.is::<super::inputs::Unverified>() {
+                        true => String::new(),
+                        false => entry.rebuild_hint(&err),
+                    };
+                    err.wrap_err(format!(
+                        "cannot use the finished local build of this shell{hint}"
+                    ))
+                });
         }
         ensure!(!offline, OFFLINE_LOCAL_MISS);
         ensure!(

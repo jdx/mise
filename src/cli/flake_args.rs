@@ -133,6 +133,7 @@ impl FlakeArgs {
                 hook: self.hook,
                 selection,
                 record: false,
+                reuse: true,
                 repeat: true,
             };
             let layer = nix_flake::prepare_layer(config.clone(), request, prepare).await?;
@@ -211,6 +212,7 @@ pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool>
             }
             return Ok(!prepared);
         }
+        // Everything is checked here, so a prepared shell is not used as it is.
         prepare_and_record(config, &selection, false, true)
             .await
             .wrap_err_with(|| format!("preparing the flake shell {}", selection.reference))?;
