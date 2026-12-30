@@ -24,9 +24,9 @@ pub(crate) use dependencies::{
     dependencies_covered_by_sources, dependency_snapshot, unkeyed_dependency_inputs,
 };
 pub(crate) use glob::{
-    expand_enumeration_patterns, expand_glob_braces, expand_trailing_globstar, glob_has_entries,
-    glob_walk, glob_walk_in, glob_walk_pruned, is_glob_pattern, source_glob_patterns,
-    symlink_walk_error_path,
+    expand_enumeration_patterns, expand_glob_braces, expand_source_braces,
+    expand_trailing_globstar, glob_has_entries, glob_walk, glob_walk_in, glob_walk_pruned,
+    is_glob_pattern, source_glob_patterns, symlink_walk_error_path,
 };
 use hashing::{
     ContentHashCache, WalkErrors, cached_entry_matches, content_hash_cache_path,
@@ -126,6 +126,17 @@ fn declared_source_metadatas(
     let glob_patterns = source_glob_patterns(&task.sources);
     let pruner = DirPruner::for_sources(&matcher, root, &task.sources);
     file_metadatas(root, &glob_patterns, &matcher, &pruner, walk_errors)
+}
+
+/// A digest of the files that `sources` select below `root`: their paths, sizes and
+/// modification times. `None` when they select no file. For patterns outside a task, which
+/// match files as a task's do.
+pub(crate) fn sources_fingerprint(root: &Path, sources: &[String]) -> Result<Option<String>> {
+    let matcher = build_source_matcher(root, root, sources);
+    let pruner = DirPruner::for_sources(&matcher, root, sources);
+    let patterns = source_glob_patterns(sources);
+    let files = file_metadatas(root, &patterns, &matcher, &pruner, WalkErrors::Skip)?;
+    Ok((!files.is_empty()).then(|| file_metadatas_to_hash(&files)))
 }
 
 /// The files a task's `sources` select right now, relative to the task's directory where
