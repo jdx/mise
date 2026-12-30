@@ -1924,18 +1924,9 @@ impl Backend for NPMBackend {
         mut tv: ToolVersion,
     ) -> Result<ToolVersion> {
         let package_manager = self.installer_for_install(ctx, &tv).await.package_manager;
-        // Checked here so that a dry run reports what the install would.
-        let request_options = tv.request.options().literal();
-        let with = self.with_packages(&NpmOptions::new(&request_options))?;
         if ctx.locked {
-            self.ensure_with_is_locked(&with)?;
-        }
-        if !with.is_empty() && package_manager != NpmPackageManager::Aube {
-            jdx_err::bail!(
-                "npm:{} sets with, which needs the embedded aube installer, but it installs with {package_manager}; \
-                 remove the with option or set npm.package_manager to aube",
-                self.display_tool_name()
-            );
+            let request_options = tv.request.options().literal();
+            self.ensure_with_is_locked(&self.with_packages(&NpmOptions::new(&request_options))?)?;
         }
         if package_manager == NpmPackageManager::Aube
             && tv.aube_lock.is_none()
@@ -1986,6 +1977,25 @@ impl Backend for NPMBackend {
         Ok(tv)
     }
 
+    async fn verify_install_feasible(&self, ctx: &InstallContext, tv: &ToolVersion) -> Result<()> {
+        let request_options = tv.request.options().literal();
+        if self
+            .with_packages(&NpmOptions::new(&request_options))?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let package_manager = self.installer_for_install(ctx, tv).await.package_manager;
+        if package_manager != NpmPackageManager::Aube {
+            jdx_err::bail!(
+                "npm:{} sets with, which needs the embedded aube installer, but it installs with {package_manager}; \
+                 remove the with option or set npm.package_manager to aube",
+                self.display_tool_name()
+            );
+        }
+        Ok(())
+    }
+
     async fn is_install_satisfied(
         &self,
         config: &Arc<Config>,
@@ -2023,6 +2033,7 @@ impl Backend for NPMBackend {
         ctx: &InstallContext,
         mut tv: ToolVersion,
     ) -> Result<ToolVersion> {
+        self.verify_install_feasible(ctx, &tv).await?;
         forget_aube_install_health(&tv.install_path());
         let installer = self.installer_for_install(ctx, &tv).await;
         let package_manager = installer.package_manager;
