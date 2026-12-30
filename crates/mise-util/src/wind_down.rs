@@ -201,10 +201,12 @@ mod termination {
     extern "C" fn note(signal: libc::c_int) {
         // The time first, as another thread can get the next signal meanwhile.
         let _ = TERMINATED_AT.compare_exchange(0, now(), Ordering::SeqCst, Ordering::SeqCst);
+        // Before the signal is stored, as `finished` can set it for this very signal after that.
+        let ending = ENDING.load(Ordering::SeqCst);
         let first = TERMINATION.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
         let second = match first {
             // Ctrl-C ends mise already.
-            Ok(_) => ENDING.load(Ordering::SeqCst),
+            Ok(_) => ending,
             Err(_) => {
                 signal != libc::SIGHUP || now() - TERMINATED_AT.load(Ordering::SeqCst) >= ONE_HANGUP
             }
