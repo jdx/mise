@@ -584,6 +584,112 @@ pub fn output(program: &str, args: &[String], envs: &[(String, String)]) -> Resu
     Ok(output)
 }
 
+/// Reads `export` lines on stdin into the environment, then becomes `"$@"`.
+const PRIVATE_ENV_SCRIPT: &str =
+    r#"set -eu; __mise_env=$(cat); eval "$__mise_env"; unset __mise_env; exec "$@" </dev/null"#;
+
+/// One `export NAME='value'` line per variable, for a shell to `eval`. The
+/// names must be valid shell variable names.
+pub fn export_lines(envs: &[(String, String)]) -> String {
+    let mut lines = String::new();
+    for (name, value) in envs {
+        // always single-quoted: an unquoted `{a,b}` would be brace-expanded
+        // by a bash `sh`
+        let quoted = value.replace('\'', r#"'\''"#);
+        lines.push_str(&format!("export {name}='{quoted}'\n"));
+    }
+    lines
+}
+
+/// The arguments for `sh` that run `program args...` under [`PRIVATE_ENV_SCRIPT`].
+fn private_env_args(program: &str, args: &[String]) -> Vec<String> {
+    ["-c", PRIVATE_ENV_SCRIPT, "sh", program]
+        .into_iter()
+        .map(str::to_string)
+        .chain(args.iter().cloned())
+        .collect()
+}
+
+/// Start `program args...` elevated with `envs` handed over on stdin, so their
+/// values are on no command line and in no log or error.
+fn spawn_with_private_env(
+    program: &str,
+    args: &[String],
+    envs: &[(String, String)],
+    capture: bool,
+) -> Result<Output> {
+    ensure_stdin_elevation_available()?;
+    // the command it runs, without the shell that reads the environment
+    log::info!("$ {}", argv(program, args).join(" "));
+    let argv = argv("sh", &private_env_args(program, args));
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]).stdin(Stdio::piped());
+    if capture {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    let mut child = command.spawn()?;
+    // an elevator that refuses exits without reading stdin, so the write can
+    // fail with a broken pipe; wait for it first and report its status
+    let written = child
+        .stdin
+        .take()
+        .expect("piped stdin is available")
+        .write_all(export_lines(envs).as_bytes());
+    let output = child.wait_with_output()?;
+    if output.status.success() {
+        written?;
+    }
+    Ok(output)
+}
+
+/// Like [`run`], for `envs` that hold secrets: `run` puts them on the
+/// elevator's command line, which other users can read.
+pub fn run_with_private_env(
+    program: &str,
+    args: &[String],
+    envs: &[(String, String)],
+) -> Result<()> {
+    if runs_unelevated() {
+        // nothing elevates, so the variables are only in the child's environment
+        return run(program, args, envs);
+    }
+    let _progress_pause = pause_progress_for_child();
+    let output = spawn_with_private_env(program, args, envs, false)?;
+    if !output.status.success() {
+        bail!(
+            "{} failed with {}",
+            argv(program, args).join(" "),
+            output.status
+        );
+    }
+    Ok(())
+}
+
+/// Like [`output`], for `envs` that hold secrets. See [`run_with_private_env`].
+pub fn output_with_private_env(
+    program: &str,
+    args: &[String],
+    envs: &[(String, String)],
+) -> Result<Output> {
+    if runs_unelevated() {
+        return output(program, args, envs);
+    }
+    let elevator = elevator();
+    let interactive = Settings::get().system_packages.sudo && attended() && !prompts_disabled();
+    if interactive && is_sudo(&elevator) && mise_util::file::which(&elevator).is_some() {
+        let _progress_pause = pause_progress_for_child();
+        CmdLineRunner::new(&elevator)
+            .arg("-v")
+            .raw(true)
+            .execute()?;
+    }
+    // doas and run0 prompt on the terminal while the command runs
+    let _progress_pause = (interactive && !is_sudo(&elevator))
+        .then(pause_progress_for_child)
+        .flatten();
+    spawn_with_private_env(program, args, envs, true)
+}
+
 /// Run an elevated command and capture its output, for a read-only check
 /// nobody asked for (such as looking for a leftover first-run sudo grant
 /// inside a root-only `/etc/sudoers.d`).
@@ -958,6 +1064,41 @@ mod tests {
         assert_eq!(
             root_fallback("mise install --system", "sudo"),
             "mise install --system"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_env_reaches_the_command_and_not_its_arguments() {
+        let value = "it's \"$HOME\" {a,b}\nsecond line";
+        let envs = [("MISE_TEST_PRIVATE".to_string(), value.to_string())];
+        let args = private_env_args(
+            "sh",
+            &[
+                "-c".to_string(),
+                r#"printf '%s|%s' "$MISE_TEST_PRIVATE" "$1"; cat"#.to_string(),
+                "sh".to_string(),
+                "an arg".to_string(),
+            ],
+        );
+        assert!(!args.iter().any(|arg| arg.contains("second line")));
+        let mut child = Command::new("sh")
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(export_lines(&envs).as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{value}|an arg")
         );
     }
 

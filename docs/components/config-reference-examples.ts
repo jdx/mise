@@ -1891,6 +1891,12 @@ env = "NPM_TOKEN"
 fnox = "NPM_TOKEN"
 fnox_profile = "prod"
 `,
+  "bootstrap.secrets.<key>.fnox_dir": toml`
+[bootstrap.secrets.SYNCTHING_API_KEY]
+env = "SYNCTHING_API_KEY"
+fnox = "SYNCTHING_API_KEY"
+fnox_dir = "stacks/household"
+`,
   "bootstrap.groups": toml`
 [bootstrap.groups.deploy]
 gid = 1500

@@ -133,8 +133,56 @@ before comparing hashes, and it can only do that with explicit `files`. Without
 `files`, a project that uses them reports an update on every run. `volumes_from`
 references to a service cannot be pinned and also report an update on every run.
 
-Put secret values in an environment file that a [`[bootstrap.files]`](/bootstrap/files.html) template
-writes with mode `0600`, not in `mise.toml`.
+## Pass secrets {#secrets}
+
+List [`[bootstrap.secrets]`](/bootstrap/secrets.html) inputs in `secrets`, and
+mise sets them in the environment when it runs Compose for that project. Compose
+then interpolates them without an environment file on disk:
+
+```toml
+[bootstrap.secrets.syncthing_api_key]
+env = "SYNCTHING_API_KEY"
+fnox = "SYNCTHING_API_KEY"    # optional: fetch it with fnox when it is unset
+fnox_dir = "stacks/household" # where that project's fnox.toml is
+
+[bootstrap.compose.household]
+project_dir = "{{ config_root }}/stacks/household"
+secrets = ["syncthing_api_key"]
+```
+
+```yaml
+# stacks/household/compose.yaml
+services:
+  syncthing:
+    image: syncthing/syncthing
+    environment:
+      STGUIAPIKEY: ${SYNCTHING_API_KEY:?}
+```
+
+`secrets` holds the names of the inputs, and each value goes in the variable that
+the input's `env` names. mise adds only the inputs that a project lists, and does
+not pass them to the container engine commands. A variable that is already in
+mise's own environment still reaches Compose whether or not you list it.
+
+mise reads the values whenever it inspects a project, including for `status`,
+`plan`, and `apply --dry-run`, because they are part of the model that Compose
+compares. Changing a secret therefore shows up as an update. If a value is
+unavailable, those commands report the project as `unknown` or not inspected,
+and applying stops before it changes anything. Add `--prompt-secrets` to be
+asked for missing values.
+
+mise keeps the values out of command lines and its own output. With `sudo = true`
+it runs Compose through `sudo sh`, which reads the values on standard input, so a
+sudoers rule that allows only `docker` is not enough for a project with `secrets`.
+Compose stores a value that you put in a service's `environment`
+in the container's configuration, where anyone who can use the Docker socket can
+read it. To give a container a file instead, use Compose's own
+[`secrets`](https://docs.docker.com/compose/how-tos/use-secrets/) with an
+`environment` source.
+
+Other tools that need the values on disk, or running `docker compose` by hand,
+call for an environment file that a [`[bootstrap.files]`](/bootstrap/files.html)
+template writes with mode `0600`. Never put secret values in `mise.toml`.
 
 ## Use Podman or another engine {#engines-and-privileges}
 
@@ -186,7 +234,7 @@ project directory for a project config, or `MISE_GLOBAL_CONFIG_ROOT` (default
 mise from.
 
 Text values and lists of text are rendered, including entries in `files`,
-`env_files`, `command`, `services`, `profiles`, and `depends_on`. Fields with a
+`env_files`, `secrets`, `command`, `services`, `profiles`, and `depends_on`. Fields with a
 fixed set of values, such as `state`, `pull`, `build`, `recreate`, and
 `down_images`, must be written literally. A value without template syntax is
 used unchanged. `exec()` is not available, because `status`, `plan`,
@@ -259,6 +307,7 @@ run cannot show whether an image starts or passes its health check.
 | `project_name`            | Lowercase letters, digits, `-`, and `_`, starting with a letter or digit                                                       | Chosen by Compose                        |
 | `files`                   | Compose files, passed with `--file`                                                                                            | Compose's own discovery                  |
 | `env_files`               | Interpolation files, passed with `--env-file`                                                                                  | `[]`                                     |
+| `secrets`                 | Names of [`[bootstrap.secrets]`](#secrets) inputs to set in Compose's environment                                              | `[]`                                     |
 | `profiles`                | Profiles, passed with `--profile`                                                                                              | `[]`                                     |
 | `services`                | Services to manage                                                                                                             | Every enabled service                    |
 | `oneshot`                 | Services that may stay exited after code 0; must also be in `services` when it is set                                          | `[]`                                     |
@@ -285,6 +334,8 @@ Some combinations are rejected while mise plans the run:
 - `down_volumes` and `down_images` require `state = "absent"`.
 - `renew_anonymous_volumes` requires `state = "running"`.
 - `wait_timeout` requires `wait = true` and a value above zero.
+- Each `secrets` entry must name a declared input, and two inputs of one project
+  cannot use the same variable.
 - Each `depends_on` entry must name a declared resource, so a misspelling fails
   during planning.
 
