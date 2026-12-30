@@ -50,6 +50,12 @@ assert_succeed "mise bootstrap --yes --only repos,dotfiles"
 assert "cat $HOME/copied" "from-project"
 assert_fail "test -e $HOME/reloaded"
 
+# It leaves declarations that arrived through sync waiting for a bootstrap that
+# loads them.
+echo '{"declarations_changed": true}' >"$MISE_STATE_DIR/history/sync.json"
+assert_succeed "mise bootstrap --yes"
+assert "jq .declarations_changed $MISE_STATE_DIR/history/sync.json" "true"
+
 # A command about history says why it cannot run.
 assert_fail_contains "mise dot save --description partial" "dotfile history is unavailable because mise ignores"
 unset MISE_IGNORED_CONFIG_PATHS
@@ -58,3 +64,6 @@ assert "mise dot history --json -n 0 | jq length" "$count"
 assert_succeed "mise dot save --description second"
 assert_contains "git --git-dir=$MISE_STATE_DIR/history/repo.git ls-tree -r --name-only refs/heads/main" "app/settings"
 assert_not_contains "git --git-dir=$MISE_STATE_DIR/history/repo.git ls-tree -r --name-only refs/heads/main" "private.log"
+
+assert_succeed "mise bootstrap --yes"
+assert "jq .declarations_changed $MISE_STATE_DIR/history/sync.json" "false"
