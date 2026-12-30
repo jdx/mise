@@ -2579,6 +2579,39 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_marker_remembers_every_tool_that_linked_the_installation() {
+        use crate::toolset::install_state;
+        let fx = Fixture::new();
+        let other = Fixture::new();
+        let link = other.tool_dir.join("1.2.3");
+        for tool_dir in [&fx.tool_dir, &other.tool_dir] {
+            file::make_dir_link(&link_value(tool_dir, &fx.install), &tool_dir.join("1.2.3"))
+                .unwrap();
+        }
+        let name = |dir: &Path| dir.file_name().unwrap().to_string_lossy().into_owned();
+        let ba = crate::args::BackendArg::from(name(&fx.tool_dir).as_str());
+        let version = name(&fx.install);
+        let marker = || {
+            install_state::incomplete_markers()
+                .unwrap()
+                .into_iter()
+                .find(|marker| marker.version == version)
+                .unwrap()
+        };
+        let both = [name(&fx.tool_dir), name(&other.tool_dir)].into();
+
+        install_state::mark_incomplete(&ba, &version, &fx.install).unwrap();
+        assert_eq!(marker().path.as_ref(), Some(&fx.install));
+        assert_eq!(marker().linked_by, both);
+
+        // The next attempt to remove it finds that link gone already.
+        file::remove_dir_link(&link).unwrap();
+        install_state::mark_incomplete(&ba, &version, &fx.install).unwrap();
+        assert_eq!(marker().linked_by, both);
+        install_state::clear_incomplete_marker(&ba, &version).unwrap();
+    }
+
+    #[test]
     fn unlinking_an_installation_removes_every_link_to_it_and_only_those() {
         let fx = Fixture::new();
         let other = Fixture::new();

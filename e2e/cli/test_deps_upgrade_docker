@@ -17,6 +17,7 @@ OLD, NEW = "2020-01-01T00:00:00Z", "2999-01-01T00:00:00Z"
 HUB = {
     "library/postgres": {"16": OLD, "17": OLD, "18": NEW, "17-alpine": OLD},
     "library/redis": {"7.2": OLD, "7.4": OLD, "8.0": OLD},
+    "library/undated": {"1": None},
 }
 
 
@@ -65,9 +66,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, {"token": "anonymous"})
         if path == "v2/org/app/tags/list":
             return self.send(200, {"tags": ["latest", "v1", "v2"]})
+        if path == "v2/org/dated/manifests/v1":
+            return self.send(200, {}, Docker_Content_Digest=digest("org/dated:v1"))
         if path in ("v2/org/app/manifests/v1", "v2/org/app/manifests/v2"):
             return self.send(200, {}, Docker_Content_Digest=digest("org/app:" + path[-2:]))
         self.send(404, {})
+
+    # GitHub's API, under the path mise knows a GitHub server by. `org` is no
+    # user, and the token may read the versions of one package only.
+    def github(self, path):
+        if path == "orgs/org/packages/container/dated/versions":
+            return self.send(200, [{"name": digest("org/dated:v1"), "created_at": OLD}])
+        self.send(403 if path.startswith("orgs/") else 404, {"message": "no"})
 
     # The OCI distribution API, on the server's own address. `team/open` lets
     # anyone in with a token, and `team/closed` only the user who logged in.
@@ -98,13 +108,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.hub(path.removeprefix("/hub/"))
         if path.startswith("/ghcr/"):
             return self.ghcr(path.removeprefix("/ghcr/"))
+        if path.startswith("/api/v3/"):
+            return self.github(path.removeprefix("/api/v3/"))
         if path == "/token" or path.startswith("/v2/"):
             return self.oci(path[1:])
         self.send(500, {"message": f"unexpected request {self.path}"})
 
     do_HEAD = do_GET
 PY
-export MISE_URL_REPLACEMENTS="{\"https://hub.docker.com/v2/repositories/\":\"http://127.0.0.1:$HTTP_PORT/hub/\",\"https://ghcr.io/\":\"http://127.0.0.1:$HTTP_PORT/ghcr/\"}"
+export MISE_URL_REPLACEMENTS="{\"https://hub.docker.com/v2/repositories/\":\"http://127.0.0.1:$HTTP_PORT/hub/\",\"https://ghcr.io/\":\"http://127.0.0.1:$HTTP_PORT/ghcr/\",\"https://api.github.com/users/org/\":\"http://127.0.0.1:$HTTP_PORT/api/v3/users/org/\",\"https://api.github.com/orgs/org/\":\"http://127.0.0.1:$HTTP_PORT/api/v3/orgs/org/\"}"
 digest() { printf %s "$1" | sha256sum | cut -c1-64; }
 pg16="sha256:$(digest library/postgres:16)"
 pg17="sha256:$(digest library/postgres:17)"
@@ -207,6 +219,25 @@ rm compose.dev.yaml
 cp compose.orig compose.yaml
 $upgrade --bump --package ghcr.io/org/app
 assert_contains "cat compose.yaml" "image: ghcr.io/org/app:v2@sha256:$(digest org/app:v2)"
+
+# GitHub's API says when it received an image, to a token that may read that.
+# An image it gives no date for does not look like one without an old release.
+cat >compose.yaml <<'YAML'
+services:
+  app: {image: ghcr.io/org/app:v1}
+  dated: {image: ghcr.io/org/dated:v1}
+  undated: {image: undated:1}
+YAML
+aged="$upgrade --minimum-release-age 7d --dry-run"
+assert "$aged --json | jq -c '.[] | [.name, .deferred]'" '["undated",true]
+["ghcr.io/org/dated",false]
+["ghcr.io/org/app",true]'
+assert_contains "$aged 2>&1" "cannot read the release date of ghcr.io/org/app:v1"
+assert_contains "$aged 2>&1" "read:packages"
+assert_contains "$aged 2>&1" "403 Forbidden"
+assert_contains "$aged 2>&1" "keeping ghcr.io/org/app:v1: its release age could not be checked"
+assert_contains "$aged 2>&1" "keeping undated:1: its release age could not be checked"
+assert_not_contains "$aged 2>&1" "no eligible release found"
 
 # Any other registry, through the OCI distribution API. The next page of its
 # tags is read from the registry itself, whatever host the page names.

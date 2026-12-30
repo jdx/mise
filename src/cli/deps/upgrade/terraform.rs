@@ -955,6 +955,7 @@ impl Updates<'_> {
                         to: text.clone(),
                         breaking: from.is_none_or(|from| constraint::is_breaking(from, &target)),
                         deferred: false,
+                        undated: false,
                         shown: None,
                         release: search_page(self.project, Kind::Provider, address, &target),
                     });
@@ -1013,6 +1014,7 @@ impl Updates<'_> {
                             to: version,
                             breaking: false,
                             deferred: true,
+                            undated: false,
                             shown: None,
                             release: None,
                         });
@@ -1039,6 +1041,7 @@ impl Updates<'_> {
                 to: version.to_string(),
                 breaking: constraint::is_breaking(&locked.version, &version),
                 deferred: false,
+                undated: false,
                 shown: None,
                 release,
             });
@@ -1105,6 +1108,7 @@ impl Updates<'_> {
                 to,
                 breaking,
                 deferred,
+                undated: false,
                 shown: None,
                 release,
             });

@@ -187,6 +187,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             to: moved(&id, &to),
             breaking: false,
             deferred: false,
+            undated: false,
             shown: Some((moved(&shown, &from), moved(&shown, &to))),
             release,
         });

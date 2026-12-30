@@ -685,7 +685,7 @@ dependencies = [
  "toml_edit 0.25.22+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
- "usage-rs",
+ "usage-rs 7.8.0",
  "xx 2.7.1",
  "yaml_serde",
 ]
@@ -7405,7 +7405,7 @@ dependencies = [
  "urlencoding",
  "usage-cli",
  "usage-lib",
- "usage-rs",
+ "usage-rs 8.0.0",
  "uuid",
  "versions",
  "vfox",
@@ -10704,7 +10704,7 @@ dependencies = [
  "errno 0.3.15",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -13053,10 +13053,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "058acb40b82c5e3089bcea7c86a2eb5a77f09a4aa26368be98bdfba519c846bd"
 
 [[package]]
-name = "usage-cli"
-version = "7.8.0"
+name = "usage-argv"
+version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0e15217fa5cdeede361e505d1d4348bc0ee0b553057ec98ee7f230a50aa62c1"
+checksum = "733d81d8b4e7788462e664acaa6c48b75c5e60078bcb7ca491291996d41d7200"
+
+[[package]]
+name = "usage-cli"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fc816c46188ca33193d9d003922d48aa8fd55551a106ab37e508a88546a3608"
 dependencies = [
  "env_logger",
  "exec",
@@ -13075,14 +13081,14 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "usage-lib",
- "usage-rs",
+ "usage-rs 8.0.0",
 ]
 
 [[package]]
 name = "usage-config"
-version = "7.8.0"
+version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b34d4ac4b4e0fa72b1fefe2a95245a67261e249e899f8c2f8871d73de36e5fce"
+checksum = "f40a1c7d3ef02e1facdf325e93933bd1fd5ac18531f80cf9a463b7d00d73e6e2"
 
 [[package]]
 name = "usage-derive"
@@ -13096,10 +13102,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "usage-lib"
-version = "7.8.0"
+name = "usage-derive"
+version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82455d0ca5c89a861389f95f193b2339535ae4e6c9f54ba2436666788bb63698"
+checksum = "0999b5f5e45fd85cd3ba0b7552b12c82755f944e7430eadb1ae5fb27ada3ac7b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "usage-lib"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "364bb5787b9f4e39df8d733b8df2c5a3c4ae37eb7ead07805b8deb94a7b2a018"
 dependencies = [
  "indexmap 2.15.0",
  "itertools 0.16.0",
@@ -13113,8 +13130,8 @@ dependencies = [
  "tera 2.4.0",
  "thiserror 2.0.21",
  "unicode-width 0.2.3",
- "usage-argv",
- "usage-validation",
+ "usage-argv 8.0.0",
+ "usage-validation 8.0.0",
  "winnow 1.0.5",
 ]
 
@@ -13124,11 +13141,23 @@ version = "7.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c57cb8bad8c029baac9726fbd6a7704ae8dfd44a95769246189dc176203fcfe6"
 dependencies = [
- "usage-argv",
+ "usage-argv 7.8.0",
+ "usage-derive 7.8.0",
+ "usage-test 7.8.0",
+ "usage-validation 7.8.0",
+]
+
+[[package]]
+name = "usage-rs"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8e57e0911a7cb55e202f21ad1ce4e43a6c417fa4e037dd7d77f97aa622e1014"
+dependencies = [
+ "usage-argv 8.0.0",
  "usage-config",
- "usage-derive",
- "usage-test",
- "usage-validation",
+ "usage-derive 8.0.0",
+ "usage-test 8.0.0",
+ "usage-validation 8.0.0",
 ]
 
 [[package]]
@@ -13137,7 +13166,16 @@ version = "7.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d7737c8dceadac145f180846876823b4739144421ca0e7da698b4c0599bf396"
 dependencies = [
- "usage-argv",
+ "usage-argv 7.8.0",
+]
+
+[[package]]
+name = "usage-test"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "716c25fb56fc0c9d3e23453690a33c831bc52edd86cd8cc2c4bda3400599f516"
+dependencies = [
+ "usage-argv 8.0.0",
 ]
 
 [[package]]
@@ -13145,6 +13183,15 @@ name = "usage-validation"
 version = "7.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "426e5c1c7b24d2c67e31714378e08edf5f5600c87075ce30f9e90cab97270d80"
+dependencies = [
+ "expr-lang",
+]
+
+[[package]]
+name = "usage-validation"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "798c38cb583b72f18e2bffb983b0097b7c21473e6130b93da9a78416591f3f31"
 dependencies = [
  "expr-lang",
 ]
@@ -13275,7 +13322,7 @@ dependencies = [
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "url",
- "usage-rs",
+ "usage-rs 8.0.0",
  "wiremock",
  "xx 3.0.0",
  "xz2",

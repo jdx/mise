@@ -1,0 +1,395 @@
+#!/usr/bin/env bash
+# e2e:non-root
+
+# `mise upgrade` reinstalls `gem:` tools when it moves Ruby to another minor
+# version, and keeps the old Ruby for a gem that cannot be reinstalled.
+# https://github.com/jdx/mise/discussions/17864
+
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+
+# A stand-in for acme/ruby. Its `gem install` writes one executable with the
+# shebang RubyGems would, and fails for gem `picky` on Ruby 3.4 until told otherwise.
+SERVED="$HOME/served"
+make_ruby() {
+  local stage="$HOME/stage/ruby-$1"
+  mkdir -p "$stage/bin" "$SERVED/$1"
+  # For a source with credentials, mise runs `ruby -e <script> -- install <gem>`.
+  cat >"$stage/bin/ruby" <<EOF
+#!/bin/sh
+if [ "\$4" = install ]; then
+  shift 3
+  exec "\$(dirname "\$0")/gem" "\$@"
+fi
+echo "ruby $1"
+EOF
+  cat >"$stage/bin/gem" <<EOF
+#!/usr/bin/env bash
+if [[ \$1 != install ]]; then
+  echo "https://rubygems.org/"
+  exit 0
+fi
+if [[ \$2 == picky && $1 == 3.4.* && ! -e "$HOME/picky-supports-3.4" ]]; then
+  echo "picky requires Ruby version < 3.4" >&2
+  exit 1
+fi
+mkdir -p "\$GEM_HOME/bin"
+printf '#!%s\n' "\$(cd "\$(dirname "\$0")" && pwd -P)/ruby" >"\$GEM_HOME/bin/\$2"
+chmod +x "\$GEM_HOME/bin/\$2"
+EOF
+  chmod +x "$stage/bin/ruby" "$stage/bin/gem"
+  tar -czf "$SERVED/$1/ruby-$1.test_box.tar.gz" -C "$HOME/stage" "ruby-$1"
+}
+release_json() {
+  local url="https://github.com/acme/ruby/releases/download/$1/ruby-$1.test_box.tar.gz"
+  printf '{"tag_name":"%s","draft":false,"prerelease":false,"created_at":"2025-01-01T00:00:00Z","assets":[{"name":"ruby-%s.test_box.tar.gz","browser_download_url":"%s","url":"%s","digest":"sha256:%s"}]}' \
+    "$1" "$1" "$url" "$url" "$(sha256 "$SERVED/$1/ruby-$1.test_box.tar.gz")"
+}
+make_ruby 3.2.9
+make_ruby 3.3.9
+make_ruby 3.4.7
+mkdir -p "$SERVED/tags"
+release_json 3.2.9 >"$SERVED/tags/3.2.9.json"
+release_json 3.3.9 >"$SERVED/tags/3.3.9.json"
+release_json 3.4.7 >"$SERVED/tags/3.4.7.json"
+printf '[%s,%s,%s]' "$(release_json 3.4.7)" "$(release_json 3.3.9)" "$(release_json 3.2.9)" >"$SERVED/releases.json"
+start_http_server --dir "$SERVED"
+
+export MISE_URL_REPLACEMENTS="{\"regex:^https://api\\\\.github\\\\.com/repos/acme/ruby/releases/tags/([^/?]+).*\":\"http://127.0.0.1:$HTTP_PORT/tags/\$1.json\",\"regex:^https://api\\\\.github\\\\.com/repos/acme/ruby/releases(\\\\?.*)?\$\":\"http://127.0.0.1:$HTTP_PORT/releases.json\",\"https://github.com/acme/ruby/releases/download\":\"http://127.0.0.1:$HTTP_PORT\"}"
+export MISE_RUBY_PRECOMPILED_URL=acme/ruby
+export MISE_RUBY_PRECOMPILED_ARCH=test
+export MISE_RUBY_PRECOMPILED_OS=box
+export MISE_RUBY_GITHUB_ATTESTATIONS=false
+export MISE_RUBY_COMPILE=false
+
+write_config() {
+  cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tools]
+ruby = "$1"
+"gem:good" = "1.0.0"
+"gem:picky" = "1.0.0"
+EOF
+}
+installs="$MISE_DATA_DIR/installs"
+shebang_of() {
+  head -n1 "$MISE_DATA_DIR/installs/gem-$1/1.0.0/libexec/bin/$1"
+}
+export -f shebang_of
+
+write_config 3.3.9
+mise install
+assert "shebang_of good" "#!$installs/ruby/3.3/bin/ruby"
+assert "shebang_of picky" "#!$installs/ruby/3.3/bin/ruby"
+
+write_config 3
+# An older mise did not record that a gem has no `source` of its own.
+rm "$installs/gem-good/1.0.0/.mise-gem-source"
+# A version in a shared directory does not make that ambiguous.
+mkdir -p "$HOME/shared/gem-good"
+cp -a "$installs/gem-good/1.0.0" "$HOME/shared/gem-good/2.0.0"
+cp "$installs/gem-good/.mise.backend.toml" "$HOME/shared/gem-good/"
+# Nor does mise replace a shared gem whose Ruby is gone.
+cp -a "$HOME/shared/gem-good" "$HOME/shared/gem-lost"
+mv "$HOME/shared/gem-lost/2.0.0" "$HOME/shared/gem-lost/1.0.0"
+sed -i.bak 's/good/lost/g' "$HOME/shared/gem-lost/.mise.backend.toml"
+ln -sfn "$HOME/no-such-ruby" "$HOME/shared/gem-lost/1.0.0/libexec/bin/ruby"
+export MISE_SHARED_INSTALL_DIRS="$HOME/shared"
+assert_contains "mise ls gem:good" "2.0.0"
+output="$(mise upgrade --prune ruby 2>&1)"
+unset MISE_SHARED_INSTALL_DIRS
+echo "$output"
+assert_contains "mise ls ruby" "3.4.7"
+
+# One gem moved to the new Ruby.
+assert "shebang_of good" "#!$installs/ruby/3.4/bin/ruby"
+assert "readlink '$installs/gem-good/1.0.0/libexec/bin/ruby'" "$installs/ruby/3.4/bin/ruby"
+
+# The other is named in a warning and still has the Ruby it runs on.
+assert_contains_text "$output" "could not reinstall gem:picky@1.0.0 for ruby 3.4.7"
+assert_not_contains_text "$output" "could not reinstall gem:good@1.0.0"
+# mise leaves the shared copy as it is.
+assert_contains_text "$output" "could not reinstall gem:good@2.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "'$HOME/shared/gem-good/2.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+assert_contains_text "$output" "could not reinstall gem:lost@1.0.0 for ruby 3.4.7, and it does not work until it is reinstalled: it is in a shared install directory"
+assert "readlink '$HOME/shared/gem-lost/1.0.0/libexec/bin/ruby'" "$HOME/no-such-ruby"
+assert_directory_not_exists "$installs/gem-lost"
+assert "shebang_of picky" "#!$installs/ruby/3.3/bin/ruby"
+assert "'$installs/gem-picky/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+mise prune --yes
+assert "'$installs/gem-picky/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+
+# Once the gem supports the new Ruby, nothing needs the old one.
+touch "$HOME/picky-supports-3.4"
+mise install --force gem:picky@1.0.0
+assert "shebang_of picky" "#!$installs/ruby/3.4/bin/ruby"
+mise prune --yes
+assert_directory_not_exists "$installs/ruby/3.3.9"
+
+# An upgrade of the global Ruby uses that Ruby for the gems, also when the
+# project it runs in selects another one.
+export MISE_DATA_DIR="$HOME/project-data"
+installs="$MISE_DATA_DIR/installs"
+write_config 3.3.9
+mise install
+mkdir project
+cat >project/mise.toml <<'EOF'
+[tools]
+ruby = "3.3.9"
+EOF
+mise -C project install
+write_config 3
+mise -C project upgrade --global --prune ruby
+assert "shebang_of good" "#!$installs/ruby/3.4/bin/ruby"
+assert "shebang_of picky" "#!$installs/ruby/3.4/bin/ruby"
+assert_directory_exists "$installs/ruby/3.3.9"
+
+# Its pin would keep the old Ruby below.
+rm project/mise.toml
+
+# With several Rubies in the config, a gem and its hook use the one that replaced
+# the gem's own, not the first.
+export MISE_DATA_DIR="$HOME/several-data"
+installs="$MISE_DATA_DIR/installs"
+write_several_config() {
+  cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tools]
+ruby = $1
+"gem:hook" = { version = "1.0.0", postinstall = "ruby > '$HOME/hook-ruby'" }
+EOF
+}
+write_several_config '"3.3.9"'
+mise install
+assert "cat '$HOME/hook-ruby'" "ruby 3.3.9"
+write_several_config '["3.2.9", "3"]'
+mise install
+mise upgrade ruby
+assert "shebang_of hook" "#!$installs/ruby/3.4/bin/ruby"
+assert "cat '$HOME/hook-ruby'" "ruby 3.4.7"
+
+# A gem that came from a `source` the config no longer sets is not looked for in
+# the public registry. One whose postinstall fails is not said to be kept.
+export MISE_DATA_DIR="$HOME/options-data"
+installs="$MISE_DATA_DIR/installs"
+write_options_config() {
+  cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tools]
+ruby = "$1"
+"gem:private" = { version = "1.0.0"$2 }
+"gem:configured" = { version = "1.0.0", source = "https://token@gems.example.com" }
+"gem:moved" = { version = "1.0.0", source = "https://$3.example.com/" }
+"gem:blank" = { version = "1.0.0", source = " " }
+"gem:public" = { version = "1.0.0"$4 }
+"gem:hooked" = { version = "1.0.0", postinstall = "test ! -e '$HOME/fail-hook'" }
+EOF
+}
+write_options_config 3.3.9 ', source = "https://gems.example.com/"' gems ""
+mise install
+write_options_config 3 "" others ', source = "https://gems.example.com/"'
+touch "$HOME/fail-hook"
+output="$(mise upgrade --prune ruby 2>&1)"
+echo "$output"
+assert_contains_text "$output" "could not reinstall gem:private@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "shebang_of private" "#!$installs/ruby/3.3/bin/ruby"
+assert_directory_exists "$installs/ruby/3.3.9"
+assert "shebang_of configured" "#!$installs/ruby/3.4/bin/ruby"
+assert_contains_text "$output" "could not reinstall gem:moved@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "shebang_of moved" "#!$installs/ruby/3.3/bin/ruby"
+assert_contains_text "$output" "could not reinstall gem:public@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "shebang_of public" "#!$installs/ruby/3.3/bin/ruby"
+assert "shebang_of blank" "#!$installs/ruby/3.4/bin/ruby"
+assert_contains_text "$output" "could not reinstall gem:hooked@1.0.0 for ruby 3.4.7, and it does not work until it is reinstalled"
+
+# Where a failed install could not be undone, none is tried: with `always_keep_install`,
+# and when the old install cannot be moved aside.
+export MISE_DATA_DIR="$HOME/keep-data"
+installs="$MISE_DATA_DIR/installs"
+write_config 3.3.9
+mise install
+write_config 3
+output="$(MISE_ALWAYS_KEEP_INSTALL=1 mise upgrade --prune ruby 2>&1)"
+echo "$output"
+assert_contains_text "$output" "could not reinstall gem:good@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "'$installs/gem-good/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+# Root can remove what is in the way.
+if [[ $(id -u) != 0 ]]; then
+  mise uninstall ruby@3.4.7
+  aside="$installs/gem-good/.1.0.0.mise-previous"
+  mkdir -p "$aside/in-the-way"
+  chmod 000 "$aside"
+  output="$(mise upgrade ruby 2>&1)"
+  chmod 755 "$aside"
+  assert_contains_text "$output" "could not reinstall gem:good@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+  assert "'$installs/gem-good/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+
+  # A gem whose Ruby cannot be read is named as well.
+  mise uninstall ruby@3.4.7
+  chmod 000 "$installs/gem-good/1.0.0/libexec"
+  output="$(mise upgrade ruby 2>&1)"
+  chmod 755 "$installs/gem-good/1.0.0/libexec"
+  assert_contains_text "$output" "cannot tell which ruby gem:good@1.0.0 runs on"
+  assert "'$installs/gem-good/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+fi
+
+# Two versions from different registries share one entry in the manifest. Only the one from
+# the configured registry moves.
+export MISE_DATA_DIR="$HOME/versions-data"
+installs="$MISE_DATA_DIR/installs"
+write_version_config() {
+  cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tools]
+ruby = "$1"
+"gem:two" = { version = "$2", source = "https://token@$3.example.com/" }
+"gem:unrecorded" = { version = "1.0.0", source = "https://gems.example.com/" }
+"gem:dropped" = { version = "$2"$4 }
+EOF
+}
+write_version_config 3.3.9 1.0.0 a ', source = "https://a.example.com/"'
+mise install
+write_version_config 3.3.9 2.0.0 b ""
+mise install
+assert "cat '$installs/gem-two/1.0.0/.mise-gem-source'" "https://a.example.com/"
+# As an older mise left them. Of `dropped`, the manifest only has 2.0.0, without a source.
+rm "$installs/gem-unrecorded/1.0.0/.mise-gem-source" "$installs/gem-dropped/1.0.0/.mise-gem-source"
+write_version_config 3 2.0.0 b ""
+output="$(mise upgrade ruby 2>&1)"
+echo "$output"
+assert_contains_text "$output" "could not reinstall gem:two@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "'$installs/gem-two/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+assert "'$installs/gem-two/2.0.0/libexec/bin/ruby'" "ruby 3.4.7"
+assert_contains_text "$output" "could not reinstall gem:unrecorded@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert_contains_text "$output" "could not reinstall gem:dropped@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "'$installs/gem-dropped/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+assert "'$installs/gem-dropped/2.0.0/libexec/bin/ruby'" "ruby 3.4.7"
+
+# Of two installs of one version from different registries, only the configured one moves.
+export MISE_DATA_DIR="$HOME/identity-data"
+installs="$MISE_DATA_DIR/installs"
+write_registry_config() {
+  cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tools]
+ruby = "$1"
+"gem:twice" = { version = "1.0.0", source = "https://$2.example.com/" }
+EOF
+}
+export MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity
+write_registry_config 3.3.9 a
+mise install
+first="$(mise where gem:twice)"
+write_registry_config 3.3.9 b
+mise install
+second="$(mise where gem:twice)"
+assert_not_contains_text "$first" "$second"
+write_registry_config 3 b
+output="$(mise upgrade ruby 2>&1)"
+echo "$output"
+assert_contains_text "$output" "could not reinstall gem:twice@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "'$first/libexec/bin/ruby'" "ruby 3.3.9"
+assert "'$second/libexec/bin/ruby'" "ruby 3.4.7"
+unset MISE_EXPERIMENTAL MISE_INSTALL_LAYOUT
+
+# Pruning the user's versions keeps a Ruby that a system gem runs on.
+export MISE_DATA_DIR="$HOME/system-data"
+export MISE_SYSTEM_DATA_DIR="$HOME/system"
+installs="$MISE_DATA_DIR/installs"
+write_config 3.3.9
+mise install
+mise install --system gem:shared@1.0.0
+system_ruby="$MISE_SYSTEM_DATA_DIR/installs/gem-shared/1.0.0/libexec/bin/ruby"
+assert "'$system_ruby'" "ruby 3.3.9"
+echo '[tools]
+ruby = "3.4.7"' >"$MISE_CONFIG_DIR/config.toml"
+mise install
+mise prune --yes
+assert "'$system_ruby'" "ruby 3.3.9"
+rm -r "$MISE_SYSTEM_DATA_DIR/installs/gem-shared"
+mise prune --yes
+assert_directory_not_exists "$installs/ruby/3.3.9"
+
+# The deferred removal of a Ruby notices a gem that was put on it after it began.
+export MISE_DATA_DIR="$HOME/deferred-data"
+installs="$MISE_DATA_DIR/installs"
+write_ruby_config() {
+  cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tools]
+ruby = "$1"
+
+[hooks]
+preuninstall = "$HOME/late-gem"
+EOF
+}
+cat >"$HOME/late-gem" <<EOF
+#!/bin/sh
+touch "$HOME/late-gem-ran"
+mkdir -p "$installs/gem-late/1.0.0/libexec/bin"
+ln -sf "$installs/ruby/3.3.9/bin/ruby" "$installs/gem-late/1.0.0/libexec/bin/ruby"
+EOF
+chmod +x "$HOME/late-gem"
+expire_receipts() {
+  jq '.entries[].remove_after = 0' "$MISE_STATE_DIR/tool-purgatory.json" >purgatory.json
+  mv purgatory.json "$MISE_STATE_DIR/tool-purgatory.json"
+}
+write_ruby_config 3.3.9
+mise install
+write_ruby_config 3
+mise upgrade ruby
+assert_directory_exists "$installs/ruby/3.3.9"
+expire_receipts
+mise -C . version
+assert_succeed "test -e '$HOME/late-gem-ran'"
+assert_directory_exists "$installs/ruby/3.3.9"
+
+# When it cannot tell, it keeps the Ruby and looks again later, not on every command.
+# Root can read any directory.
+if [[ $(id -u) != 0 ]]; then
+  cat >"$HOME/late-gem" <<EOF
+#!/bin/sh
+rm -r "$installs/gem-late"
+mkdir -p "$installs/locked/1.0.0"
+chmod 000 "$installs/locked"
+EOF
+  expire_receipts
+  output="$(mise -C . version 2>&1)"
+  chmod 755 "$installs/locked"
+  assert_contains_text "$output" "cannot tell whether anything runs on ruby@3.3.9"
+  assert_directory_exists "$installs/ruby/3.3.9"
+  assert "jq '[.entries[] | select(.remove_after == 0)] | length' '$MISE_STATE_DIR/tool-purgatory.json'" "0"
+  rm -r "$installs/locked"
+
+  # The same when the system installs cannot be reached.
+  cat >"$HOME/late-gem" <<EOF
+#!/bin/sh
+mkdir -p "$MISE_SYSTEM_DATA_DIR/installs/gem-late/1.0.0/libexec/bin"
+ln -sf "$installs/ruby/3.3.9/bin/ruby" "$MISE_SYSTEM_DATA_DIR/installs/gem-late/1.0.0/libexec/bin/ruby"
+chmod 000 "$MISE_SYSTEM_DATA_DIR"
+EOF
+  expire_receipts
+  output="$(mise -C . version 2>&1)"
+  chmod 755 "$MISE_SYSTEM_DATA_DIR"
+  assert_contains_text "$output" "cannot tell whether anything runs on ruby@3.3.9"
+  assert_directory_exists "$installs/ruby/3.3.9"
+  rm -r "$MISE_SYSTEM_DATA_DIR/installs/gem-late"
+
+  # And for a gem whose Ruby cannot be read.
+  cat >"$HOME/late-gem" <<EOF
+#!/bin/sh
+mkdir -p "$installs/gem-late/1.0.0/libexec/bin"
+ln -sf "$installs/ruby/3.3.9/bin/ruby" "$installs/gem-late/1.0.0/libexec/bin/ruby"
+chmod 000 "$installs/gem-late/1.0.0/libexec"
+EOF
+  expire_receipts
+  mise -C . version
+  chmod 755 "$installs/gem-late/1.0.0/libexec"
+  assert_directory_exists "$installs/ruby/3.3.9"
+fi
+
+# Without that gem it goes.
+rm -rf "$installs/gem-late"
+printf '#!/bin/sh\n' >"$HOME/late-gem"
+expire_receipts
+mise -C . version
+assert_directory_not_exists "$installs/ruby/3.3.9"
