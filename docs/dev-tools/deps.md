@@ -472,6 +472,42 @@ mise deps upgrade uv         # update only uv.lock
 mise deps upgrade            # update all detected lockfiles
 ```
 
+### Choose the default providers {#upgrade-providers}
+
+Some providers, such as `github-actions`, `docker` and `terraform`, run only when
+you name them. To have a plain `mise deps upgrade` run them, list every provider
+it should use in the project's `mise.toml`:
+
+```toml
+[deps]
+upgrade_providers = ["npm", "uv", "github-actions", "docker"]
+```
+
+```sh
+mise deps upgrade --dry-run         # preview all four
+mise deps upgrade --bump            # also raise requirements and take new majors
+mise deps upgrade --pr              # one pull request with all of them
+mise deps upgrade docker            # only docker, whatever the list has
+```
+
+The list replaces detection: a provider that is not in it does not run, and
+neither does a `[deps.<name>.upgrade]` one. `mise upgrade --deps` uses the
+list too, without `--bump`. When several config files of the project have a list,
+the one with the [highest precedence](/configuration.html) is used whole. A list
+in the global config has no effect.
+
+Each provider works as it does when you name it, so one with no files to update in
+the project can stop the run. mise plans them all before it changes a file. With `--bump`, a
+provider that has nothing to bump, such as `nix`, `pip` or a custom `run` command,
+updates as usual. `--minimum-release-age` stops the run if a listed provider cannot
+enforce it, as `nix` and custom `run` commands cannot. `--package`, `--exclude-package`,
+`--exclude-path`, `--allowed-version`, `--age-exclude` and `--json` need a provider on the
+command line.
+
+mise releases without this setting cannot read a config file that has it. Set
+[`min_version`](/configuration.html#minimum-mise-version) if others use the project. To give providers
+pull requests of their own, use [update groups](/dev-tools/update-groups.html).
+
 ### Go modules
 
 Run `mise deps upgrade go` at the module root to update dependencies of
@@ -1073,7 +1109,7 @@ mise upgrade --bump --deps --pr --pr-verify test
 ### Open a pull request for one provider {#pull-requests}
 
 `mise deps upgrade --pr` opens a pull request for any provider, including the
-ones you have to name, such as `composer`, `nuget`, `maven`, `gradle`, `docker`, `github-actions`, `git-submodule` and
+ones you have to name or [list](#upgrade-providers), such as `composer`, `nuget`, `maven`, `gradle`, `docker`, `github-actions`, `git-submodule` and
 `nix`, and `--bump`, which `mise upgrade --deps` does not run. Each provider gets
 its own branch, `mise/deps-<provider>`, so separate updates can land separately:
 
@@ -1081,7 +1117,7 @@ its own branch, `mise/deps-<provider>`, so separate updates can land separately:
 mise deps upgrade github-actions --minimum-release-age 7d --pr
 mise deps upgrade docker --minimum-release-age 7d --pr
 mise deps upgrade cargo --bump --package serde --pr --pr-branch mise/deps-serde
-mise deps upgrade --pr      # every detected lockfile, on mise/deps
+mise deps upgrade --pr      # every detected lockfile, or upgrade_providers, on mise/deps
 ```
 
 The commit holds only the files that update owns: the lockfile, the files a

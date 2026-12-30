@@ -427,6 +427,30 @@ git reset -q --hard FETCH_HEAD
 assert_contains "mise deps upgrade hex --pr --pr-branch mise/deps-ahead 2>&1" "commits besides mise's"
 assert_not_contains "grep '\"PATCH\"' $API_LOG" '/pulls/4'
 
+# Without a provider, the ones the project lists share one pull request. The
+# same goes for `mise upgrade --deps`, which also keeps its token from arbitre.
+cat >>mise.toml <<'TOML'
+
+[deps]
+upgrade_providers = ["github-actions", "hex"]
+TOML
+echo start >mix.lock
+git commit -qam "list the providers"
+git push -q "$REMOTE" HEAD:main
+mise trust -q
+for listed in "deps upgrade --pr" "upgrade --deps --pr --pr-branch mise/listed"; do
+  assert_contains "mise $listed" "https://github.example/acme/app/pull/"
+done
+for branch in mise/deps mise/listed; do
+  assert "git -C $REMOTE diff --name-only main $branch" ".github/workflows/actions.lock
+.github/workflows/ci.yaml
+mix.lock"
+  assert_contains "git -C $REMOTE log -1 --format=%b $branch" "- owner/test: v1.2 -> v1.3"
+done
+assert "git -C $REMOTE log -1 --format=%s mise/deps" "Update project dependencies"
+assert "cat mix.lock" "start"
+assert_empty "git status --porcelain"
+
 # A group with bump that takes npm whole refreshes the lockfile and raises the
 # requirement in one pull request, which may change the manifest the refresh
 # reads.

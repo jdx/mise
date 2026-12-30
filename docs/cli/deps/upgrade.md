@@ -40,6 +40,8 @@ Select pip explicitly to update the versions pinned in requirements files.
 pip finds the releases for files that you write yourself. pip-compile or uv
 write theirs again, and uv does so without pip.
 Configure additional providers with [deps.&lt;name>.upgrade] in mise.toml.
+List providers in upgrade_providers under [deps] to run those, and no others,
+when you name none.
 Looks for each manifest and lockfile together in the current directory.
 Go updates go.mod and go.sum together, with workspace mode disabled.
 Bundler, Cargo, Go, Poetry and uv run in the mise environment. The npm provider uses embedded
@@ -58,7 +60,7 @@ make it unreadable by older clients such as npm 6.
   Uses the age policies of uv, Poetry and embedded aube. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise. Goes by the dates of Go's module proxy for Go modules, also those that other modules require, and holds back a release that needs a younger one.
 - **`--bump`** — Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
 
-  Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and Poetry and uv can run the build code of a package that has no wheel, also with --dry-run. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
+  Requires an explicit provider, or upgrade_providers under [deps], where providers with nothing to bump update as usual. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and Poetry and uv can run the build code of a package that has no wheel, also with --dry-run. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
 - **`--package <NAME>`** — Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, Gradle, Poetry, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
 - **`--exclude-path <PATH>`** — Skip this project-relative file or directory with nuget, maven, gradle, docker, kubernetes, helm, terraform or pip (repeatable)
 - **`--exclude-package <NAME>`** — Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
@@ -87,7 +89,7 @@ make it unreadable by older clients such as npm 6.
 
 ## Examples
 
-Update all supported lockfiles here
+Update all supported lockfiles here, or what upgrade_providers lists
 
 ```
 mise deps upgrade

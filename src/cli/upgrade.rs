@@ -912,9 +912,16 @@ impl Upgrade {
         }
         let upgrades = if self.deps {
             self.no_global = true;
-            deps_upgrade::discover(None, self.minimum_release_age.as_deref()).await?
+            // Planning runs tools the project picks. Keep them from reading the
+            // token from this process's environment.
+            #[cfg(target_os = "linux")]
+            if self.pr {
+                mise_util::sandbox::hide_environment_from_children()?;
+            }
+            let age = self.minimum_release_age.clone();
+            deps_upgrade::prepare_default(age, self.is_dry_run(), self.pr).await?
         } else {
-            Default::default()
+            None
         };
         if self.pr {
             // Only project config goes into the pull request, and the checkout
@@ -931,7 +938,7 @@ impl Upgrade {
                 scope: Some(self.scope()),
                 defer_lazy: self.defers_missing_lazy(),
                 tools: true,
-                upgrades,
+                upgrades: upgrades.unwrap_or_default(),
                 retire: false,
                 resolved: false,
                 label: None,
@@ -950,10 +957,9 @@ impl Upgrade {
                 .await
                 .map(drop);
         }
-        let deps = self.deps;
         let dry_run = self.is_dry_run();
         Box::pin(self.run_tools()).await?;
-        if deps {
+        if let Some(upgrades) = upgrades {
             deps_upgrade::update(&upgrades, dry_run).await?;
         }
         Ok(())

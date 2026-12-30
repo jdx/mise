@@ -755,6 +755,7 @@ fn options(req: &Request) -> DepsUpgrade {
             false => vec![],
         },
         json: false,
+        listed: false,
         dry_run: req.dry_run,
         // Keeps the token that publishes the pull request from the tools
         // planning runs, such as arbitre.
@@ -1532,7 +1533,7 @@ fn merge_files(
         }
         *now = diffy::merge(&before, now, &after).map_err(|_| {
             err!(
-                "two updates change the same lines of {}; put them in separate groups",
+                "two updates change the same lines of {}; update them separately, in a group each with [upgrade_prs]",
                 path.display()
             )
         })?;

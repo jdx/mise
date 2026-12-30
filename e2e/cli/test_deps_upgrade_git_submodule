@@ -135,6 +135,15 @@ assert_fail_contains "$upgrade --package lib/branch" "commit that or run"
 assert_empty "git diff --cached --name-only"
 git submodule --quiet update lib/branch
 
+# As one of the providers the project lists, it moves the checkout too.
+printf '\n[deps]\nupgrade_providers = ["git-submodule"]\n' >>mise.toml
+mise deps upgrade
+assert "git ls-files --stage lib/branch | cut -d' ' -f2" "$(at branch main)"
+assert "git -C lib/branch rev-parse HEAD" "$(at branch main)"
+git reset -q
+git submodule --quiet update lib/branch
+git checkout -q mise.toml
+
 # `branch` can name a tag, which git submodule cannot follow either.
 git config --file .gitmodules submodule.followed.branch v1
 git -C "$remotes/followed" tag v1

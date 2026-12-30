@@ -295,8 +295,8 @@ pub(super) async fn plan_group(
     Ok((changes, planned))
 }
 
-/// Plans and prints the update. With `--pr` it returns the edits for the
-/// pull request to write; otherwise it writes them, or only previews.
+/// Plans and prints the update. With `--pr`, or as one of several providers, it
+/// returns the edits for the caller to write; otherwise it writes them, or only previews.
 pub(super) async fn run(
     planner: &dyn Planner,
     opts: &DepsUpgrade,
@@ -330,7 +330,7 @@ pub(super) async fn run(
     if opts.dry_run {
         return Ok(None);
     }
-    if opts.pr {
+    if opts.pr || opts.listed {
         return Ok(Some(plan.into_planned(planner.name())));
     }
     bump::check_links(&plan.links)?;
