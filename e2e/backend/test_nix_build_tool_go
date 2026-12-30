@@ -33,7 +33,7 @@ echo "GOPRIVATE=github.com/google/*" >goenv
 refuses "GOENV=$PWD/goenv" "GOPRIVATE says that the Go module $module@"
 
 # The hash of the modules is still checked.
-nixpkgs 0.9 sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+nixpkgs 0.9 sha256-5xyEKZG1fogU7M2y+W6UH5pztscu77ZwIyLdGwMjrdA=
 assert_fail_contains "mise install" "hash mismatch"
 [[ ! -e $slot/bin ]] || fail "it was installed"
 nixpkgs 1.0
