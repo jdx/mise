@@ -621,7 +621,7 @@ jobs:
       contents: read
     # The release PR runs the full suite against the packaged release tarball.
     # Keep that stronger signal instead of also testing the debug artifact.
-    if: ${{ needs.classify-changes.outputs.full-ci == 'true' && (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release/') || github.base_ref != 'main') }}
+    if: ${{ needs.classify-changes.outputs.full-ci == 'true' && (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release/') || github.base_ref != 'main' || github.event.pull_request.head.repo.full_name != github.repository) }}
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache' }}
     needs: [build-ubuntu, classify-changes]
     timeout-minutes: 125
@@ -892,6 +892,7 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
           HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           full_ci="${{ needs.classify-changes.outputs.full-ci }}"
           if [ "${{ needs.build-ubuntu.result }}" != "success" ]; then
@@ -916,7 +917,7 @@ jobs:
               echo "unit-linux failed or was skipped"
               exit 1
             fi
-            if [[ "${{ github.event_name }}" == "pull_request" && "$HEAD_REF" == release/* && "$BASE_REF" == "main" ]]; then
+            if [[ "${{ github.event_name }}" == "pull_request" && "$HEAD_REF" == release/* && "$BASE_REF" == "main" && "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]; then
               if [ "${{ needs.e2e.result }}" != "skipped" ]; then
                 echo "e2e should be handled by the release workflow"
                 exit 1

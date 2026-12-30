@@ -31,7 +31,8 @@ on:
 
 permissions: {}
 
-# A start and the steps of an open release don't wait for each other.
+# One start and one look for the next step at a time. The two don't wait for each
+# other, except for the jobs that change or publish the release branch.
 concurrency:
   group: release-plz-${{ (inputs.step == 'start' || github.event.schedule == '0 0 * * *') && 'start' || 'next' }}
   cancel-in-progress: false
@@ -49,6 +50,11 @@ env:
 jobs:
   start:
     if: github.repository == 'jdx/mise' && ((github.event_name == 'workflow_dispatch' && inputs.step == 'start') || github.event.schedule == '0 0 * * *')
+    # A release must not be replaced while it is being published. Only one start
+    # and one publish can exist at a time, so neither cancels the other's place.
+    concurrency: &branch
+      group: release-plz-branch
+      cancel-in-progress: false
     timeout-minutes: 80
     # Release builds must never restore or save persistent caches.
     runs-on: namespace-profile-endev-linux-amd64
@@ -124,6 +130,7 @@ jobs:
   publish:
     needs: next
     if: needs.next.outputs.step == 'publish'
+    concurrency: *branch
     timeout-minutes: 80
     runs-on: namespace-profile-endev-linux-amd64
     permissions:
