@@ -544,6 +544,28 @@ fn package_bin_names(node_modules: &Path, package: &str) -> Result<Vec<String>> 
     })
 }
 
+/// The files aube writes to `.bin` for the command `bin`, spelled so that two
+/// names for one file on a case-insensitive filesystem are equal.
+fn bin_link_files(bin: &str) -> Vec<String> {
+    let extensions: &[&str] = if cfg!(windows) {
+        &["", ".cmd", ".ps1"]
+    } else {
+        &[""]
+    };
+    extensions
+        .iter()
+        .map(|extension| bin_file_key(&format!("{bin}{extension}")))
+        .collect()
+}
+
+fn bin_file_key(file_name: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        file_name.to_lowercase()
+    } else {
+        file_name.to_string()
+    }
+}
+
 /// Remove the commands of the `with` packages from an embedded-aube install.
 ///
 /// aube links the commands of every root dependency into `node_modules/.bin`,
@@ -558,27 +580,35 @@ fn unlink_with_bins(install_path: &Path, with: &[WithPackage]) -> Result<()> {
     let manifest: Value = serde_json::from_str(&crate::file::read_to_string(
         install_path.join("package.json"),
     )?)?;
-    let mut own_bins = HashSet::new();
-    for name in manifest
+    let own = manifest
         .get("dependencies")
         .and_then(Value::as_object)
         .into_iter()
         .flat_map(|dependencies| dependencies.keys())
         .filter(|name| !with.iter().any(|package| package.name == **name))
-    {
-        own_bins.extend(package_bin_names(&node_modules, name)?);
+        .collect::<Vec<_>>();
+    if own.is_empty() {
+        // The package of a tarball URL, which `with_packages` cannot name yet.
+        jdx_err::bail!("with lists the tool's own package");
+    }
+    let mut own_files = HashSet::new();
+    for name in own {
+        for bin in package_bin_names(&node_modules, name)? {
+            own_files.extend(bin_link_files(&bin));
+        }
     }
     let mut unlink = HashSet::new();
     for package in with {
         for bin in package_bin_names(&node_modules, &package.name)? {
-            if own_bins.contains(&bin) {
+            let files = bin_link_files(&bin);
+            if files.iter().any(|file| own_files.contains(file)) {
                 // Either of the two may have been linked last.
                 jdx_err::bail!(
                     "with: {} installs a {bin:?} command, which the tool has too",
                     package.name
                 );
             }
-            unlink.insert(bin);
+            unlink.extend(files);
         }
     }
     let bin_dir = node_modules.join(".bin");
@@ -587,14 +617,7 @@ fn unlink_with_bins(install_path: &Path, with: &[WithPackage]) -> Result<()> {
     }
     for entry in std::fs::read_dir(&bin_dir)? {
         let entry = entry?;
-        let file_name = entry.file_name().to_string_lossy().into_owned();
-        // On Windows a command is several files: `foo`, `foo.cmd`, `foo.ps1`.
-        let command = [".cmd", ".ps1"]
-            .iter()
-            .filter(|_| cfg!(windows))
-            .find_map(|ext| file_name.strip_suffix(ext))
-            .unwrap_or(&file_name);
-        if unlink.contains(command) || unlink.contains(&file_name) {
+        if unlink.contains(&bin_file_key(&entry.file_name().to_string_lossy())) {
             crate::file::remove_file(entry.path())?;
         }
     }
@@ -2001,7 +2024,11 @@ impl Backend for NPMBackend {
                 self.display_tool_name()
             );
         }
-        if !self.with_packages(&options)?.is_empty() && package_manager != NpmPackageManager::Aube {
+        let with = self.with_packages(&options)?;
+        if ctx.locked {
+            self.ensure_with_is_locked(&with)?;
+        }
+        if !with.is_empty() && package_manager != NpmPackageManager::Aube {
             jdx_err::bail!(
                 "npm:{} sets with, which needs the embedded aube installer, but it installs with {package_manager}; \
                  remove the with option or set npm.package_manager to aube",
@@ -2062,7 +2089,7 @@ impl Backend for NPMBackend {
                     bound_node.as_ref().map(|bound| bound.node.as_path()),
                 )
                 .await?;
-                unlink_with_bins(&install_path, &self.with_packages(&options)?)?;
+                unlink_with_bins(&install_path, &with)?;
                 if let Some(bound) = &bound_node {
                     bound.write(&install_path)?;
                 }
@@ -2674,6 +2701,23 @@ impl NPMBackend {
             jdx_err::bail!("npm:{} lists itself in with", self.display_tool_name());
         }
         Ok(packages)
+    }
+
+    /// Refuse a `with` version that a locked install could resolve differently
+    /// each time. The dependency graph pins them, but a tarball URL has none
+    /// (see `resolve_aube_lock`), which leaves only the versions in the option.
+    fn ensure_with_is_locked(&self, with: &[WithPackage]) -> Result<()> {
+        if is_tarball_spec(&self.tool_name())
+            && let Some(package) = with.iter().find(|package| !package.is_exact())
+        {
+            jdx_err::bail!(
+                "npm:{} is a tarball URL, which has no dependency graph in the lockfile to pin {} from its with option; \
+                 give it an exact version to install in locked mode",
+                self.display_tool_name(),
+                package.spec()
+            );
+        }
+        Ok(())
     }
 
     /// The root dependency specifier: the version, or a git URL with the ref.
@@ -5694,6 +5738,19 @@ packages:
     }
 
     #[test]
+    fn a_locked_tarball_needs_exact_with_versions() {
+        let check = |tool: &str, spec: &str| {
+            create_npm_git_backend(tool).ensure_with_is_locked(&[WithPackage::parse(spec).unwrap()])
+        };
+        let tarball = "https://pkg.pr.new/owner/repo/tool@1";
+        check(tarball, "plugin@1.2.3").unwrap();
+        assert!(check(tarball, "plugin@^1").is_err());
+        assert!(check(tarball, "plugin").is_err());
+        // The dependency graph pins the others.
+        check("tool", "plugin@^1").unwrap();
+    }
+
+    #[test]
     fn with_order_does_not_change_the_lock_entry() {
         let first = with_options(&["b@2", "a@1"]);
         let second = with_options(&["a@1", "b@2"]);
@@ -5810,7 +5867,23 @@ packages:
             "node_modules/other/package.json",
             r#"{"bin":{"tool":"h.js"}}"#,
         );
-        assert!(unlink_with_bins(tmp.path(), &with(&["@scope/plugin", "other"])).is_err());
+        let err = unlink_with_bins(tmp.path(), &with(&["other"])).unwrap_err();
+        assert!(err.to_string().contains("which the tool has too"), "{err}");
+
+        // On Windows `tool.cmd` is also a launcher of the command `tool`.
+        write(
+            "node_modules/other/package.json",
+            r#"{"bin":{"tool.cmd":"h.js"}}"#,
+        );
+        assert_eq!(
+            unlink_with_bins(tmp.path(), &with(&["other"])).is_err(),
+            cfg!(windows)
+        );
+
+        // A tarball tool named by its real package name leaves no tool.
+        write("package.json", r#"{"dependencies":{"tool":"1.0.0"}}"#);
+        let err = unlink_with_bins(tmp.path(), &with(&["tool"])).unwrap_err();
+        assert!(err.to_string().contains("own package"), "{err}");
     }
 
     #[test]

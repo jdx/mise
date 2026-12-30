@@ -483,6 +483,8 @@ dist-tag:
   [dependency graph](#dependency-locking), so locked installs replay the same
   versions. Without a lockfile, an entry that is not an exact version gets the
   newest match when the tool installs, and stays there until it is reinstalled.
+  A [tarball URL](#install-from-a-tarball-url) has no dependency graph, so in
+  locked mode its entries must be exact versions.
 - Their commands get no shims and are not on `PATH`. The install fails if one has
   the same name as a command of the tool.
 - Changing the list installs a separate copy of the tool, as changing
