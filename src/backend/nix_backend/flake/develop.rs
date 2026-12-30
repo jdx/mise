@@ -259,6 +259,8 @@ impl Session<'_> {
         // scratch setup succeeds).
         #[cfg(target_os = "linux")]
         let status = {
+            // Until the marker is gone, so that an interrupted mise also removes it.
+            let _program = runtime::interrupt::program(true)?;
             let running = lease.before_launch()?;
             let result = match (&workspace, self.options.shell_hook) {
                 (Some(source), true) => {
@@ -302,7 +304,9 @@ impl Session<'_> {
                     return Err(err).wrap_err("running the trusted development command");
                 }
             };
-            running.finish()?;
+            if !runtime::program_left(status) {
+                running.finish()?;
+            }
             // Bubblewrap's own status if it can't start.
             if status.code() == Some(1)
                 && let inputs = plan.inputs().map(|object| object.path.as_path())
@@ -590,6 +594,8 @@ impl Session<'_> {
             "could not verify the build sandbox"
         );
         let inputs = super::inputs::for_plan(self.snapshot, self.cache, closure, offline)?;
+        // Until the last statement, so that an interrupted mise also cleans up.
+        let _build = runtime::interrupt::build()?;
         let (mut work, store, builds) = entry.stage()?;
         let recorded = self
             .snapshot

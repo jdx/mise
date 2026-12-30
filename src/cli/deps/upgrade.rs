@@ -1646,6 +1646,15 @@ pub(in crate::cli) fn publishing_token_vars() -> BTreeSet<String> {
     keys
 }
 
+/// Takes the publishing tokens from a git command that needs none. Git runs the
+/// filters and other programs a repository's config names, also one that an update
+/// or its verification changed.
+pub(in crate::cli) fn withhold_tokens(cmd: &mut std::process::Command) {
+    for key in publishing_token_vars() {
+        cmd.env_remove(key);
+    }
+}
+
 pub(in crate::cli) async fn run_updates(
     locks: &[ProjectLock],
     custom: &[custom::Provider],

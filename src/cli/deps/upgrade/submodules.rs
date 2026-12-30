@@ -785,8 +785,14 @@ fn is_repository_root(root: &Path) -> Result<bool> {
     Ok(dunce::canonicalize(top)? == dunce::canonicalize(root)?)
 }
 
-/// A git command in `dir` that runs no hooks.
+/// A git command in `dir` that runs no hooks and has no publishing token.
 pub(super) fn git(dir: &Path) -> Command {
+    let mut cmd = git_with_tokens(dir);
+    super::withhold_tokens(&mut cmd);
+    cmd
+}
+
+fn git_with_tokens(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     crate::git::sanitize_git_command(&mut cmd);
     cmd.arg("-C")
@@ -798,7 +804,7 @@ pub(super) fn git(dir: &Path) -> Command {
 
 /// A git command that may reach a submodule's remote.
 fn remote_git(dir: &Path) -> Command {
-    let mut cmd = git(dir);
+    let mut cmd = git_with_tokens(dir);
     cmd.arg("-c")
         .arg(crate::git::github_credential_config("github.com"))
         .env("GIT_TERMINAL_PROMPT", "0");

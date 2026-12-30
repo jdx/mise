@@ -300,8 +300,8 @@ same way without a new build until the cleanup has removed the old one. If mise 
 during a build or a cleanup, the next cleanup removes what is left in mise's store.
 `mise nix store gc` does all of this too.
 
-On macOS the build itself runs on until it is done, also after Ctrl-C, but mise does not
-use its result. Until then, installing the same tool again fails and says that the builder
+On macOS, a build whose mise was killed with `SIGKILL` runs on until it is done, but mise does
+not use its result. Until then, installing the same tool again fails and says that the builder
 may still run. After that it works, and builds from the start. The working copies in `/tmp`,
 in `/tmp/mise-pkg-build-*` and in a folder with a name of five characters, stay until mise
 builds the same package again.
@@ -985,6 +985,37 @@ running. Exit programs that you started from a tool before you uninstalled it, a
 can stop working. It also removes old local builds without the 7 days, but keeps the last one of each project.
 Every output of `mise nix build` without an `--out-link` goes too, even one that you just built.
 Outputs from mise versions that kept no record of them stay.
+
+If mise is killed, or the computer loses power, while a Nix build, program or shell runs, mise
+can't know whether parts of it still run and use the store. Cleanup then stops until you delete
+the file that the error names. Before you do, close every program that mise started from the Nix
+store and let other mise commands finish, or restart the computer.
+
+After a restart, mise ignores and removes such a file by itself, but only if it is certain that
+it's still the same computer and that the store is on a local disk (ext4, XFS or APFS). It is
+not certain in most containers, on a network or shared folder, without a valid
+`/etc/machine-id` on Linux, or for a file that an older mise left. Delete the file yourself then.
+
+If a file like this is older than a day and no mise command uses the store, mise warns about it
+at most once a day.
+
+On Linux, Ctrl+C, `SIGTERM` and `SIGHUP` end a build in order. mise then removes the file if it can
+confirm that everything has ended. Otherwise the file stays, and you clear it as described above. On
+macOS they end the builder and remove its folders in `/tmp`, but the file always stays, as a process
+that detached itself can't be found there. A second signal exits without waiting for the build.
+
+`mise nix run` passes `SIGTERM` and `SIGHUP` on to the program and waits until it has ended,
+however long that takes. So does `mise nix dev` on Linux. If the program ignores the signal, send
+it again to make mise exit without waiting (`SIGHUP` only after a second). The file then stays.
+Closing the terminal ends both in order as well. If the program leaves something running in the
+background on Linux, mise removes the file once that has ended too.
+
+On macOS, the file always stays after such a signal or a closed terminal, because mise can't be sure
+there that everything the program started has ended. This is the case for `mise nix run`, and for
+`mise nix dev` with your own `/nix/store`. `mise nix run` prints the command that deletes the file,
+and `mise nix store gc` prints it too. After a restart, mise removes the file by itself as described
+above. The copy of the program that `mise nix run` made stays as well, in the folder that it names.
+mise doesn't remove that folder later, so delete it when nothing uses it any more.
 
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
 removed as usual, and a warning names it and says [what to do](#repair). The same happens to

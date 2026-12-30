@@ -68,8 +68,8 @@ impl Output {
 impl Sink for Output {
     fn event(&self, event: &Event) {
         let mut builds = self.lock();
-        // A build that Ctrl-C stopped did not fail, and its log goes.
-        if crate::ui::ctrlc::is_cancelled() && builds.is_failure(event) {
+        // A build that a signal stopped did not fail, and its log goes.
+        if mise_util::wind_down::requested() && builds.is_failure(event) {
             return;
         }
         let lines = builds.event(event, Instant::now());

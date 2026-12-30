@@ -20,6 +20,7 @@ mod project;
 mod revision;
 mod run;
 mod runtime;
+pub(super) use runtime::check_no_markers;
 mod separate;
 mod shallow;
 

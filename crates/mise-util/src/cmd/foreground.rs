@@ -119,8 +119,22 @@ impl RunningPidGuard {
         let mut interrupt_deadline = None;
         let mut deadline = None;
         let mut killed = false;
+        #[cfg(target_os = "macos")]
+        let mut terminated = false;
         let mut delay = Duration::from_millis(1);
         loop {
+            // The child is not reaped, so the number is still its own.
+            #[cfg(target_os = "macos")]
+            if !terminated
+                && let Some(watch) = watch.as_mut()
+                && let Some(signal) = crate::wind_down::termination_signal()
+                    .and_then(|signal| nix::sys::signal::Signal::try_from(signal).ok())
+            {
+                terminated = true;
+                if !watch.group_got(signal) {
+                    let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), signal);
+                }
+            }
             // Dispatch before reaping so the registry can still identify
             // descendants when a terminal interrupt races with leader exit.
             let status = {

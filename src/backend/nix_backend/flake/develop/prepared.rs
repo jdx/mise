@@ -466,7 +466,8 @@ impl Prepared {
     /// [slots::claim]. If it isn't, nothing is saved, and this returns false.
     ///
     /// A preparation that took long does not replace a record that was made
-    /// meanwhile from the files as they are now, unless it is as current.
+    /// meanwhile from the files as they are now, unless it is as current. A record
+    /// that lost its slot, as an edit was interrupted, is replaced in any case.
     pub(super) fn save_with(
         &self,
         path: &Path,
@@ -474,6 +475,7 @@ impl Prepared {
         claim: impl FnOnce() -> io::Result<bool>,
     ) -> Result<bool> {
         let dir = path.parent().unwrap();
+        let root = dir.parent().and_then(Path::parent);
         super::super::runtime::private_dir(dir)?;
         let _lock = lock(dir)?;
         let last = Self::load(path);
@@ -481,6 +483,7 @@ impl Prepared {
             && last.root == shell.root
             && last.is_unchanged(shell)
             && !self.is_unchanged(shell)
+            && root.is_some_and(|root| super::slots::is_filled(root, last.slot, &last.drv))
         {
             debug!("keeping the newer record of {shell}");
             return Ok(true);
@@ -1044,9 +1047,21 @@ mod tests {
         let last = || Prepared::load(&path).unwrap().drv;
         let slow = prepare("{ }", "old.drv");
         let new = prepare("{ outputs = 1; }", "new.drv");
+        fs::create_dir_all(runtime.join("l/03")).unwrap();
+        let give_slot = |drv| {
+            fs::write(runtime.join("l/03.id"), hex::encode(Sha256::digest(drv))).unwrap();
+        };
+        give_slot("new.drv");
         new.save(&path, &shell).unwrap();
         slow.save(&path, &shell).unwrap();
         assert_eq!(last(), "new.drv");
+        // An edit was interrupted after it got the slot.
+        give_slot("other.drv");
+        assert!(!slow.save_with(&path, &shell, || Ok(false)).unwrap());
+        assert_eq!(last(), "new.drv");
+        slow.save(&path, &shell).unwrap();
+        assert_eq!(last(), "old.drv");
+        new.save(&path, &shell).unwrap();
         // With neither current, the last one to finish stays.
         write(&dir.join("flake.nix"), "{ outputs = 2; }");
         slow.save(&path, &shell).unwrap();

@@ -639,6 +639,16 @@ git -C absent checkout -q HEAD~1
 """
 [tasks.moved-head]
 run = "git commit -q --allow-empty -m moved"
+[tasks.plants-filter]
+run = """
+echo "task$GITHUB_TOKEN$MISE_GITHUB_TOKEN" >>"$HOME/filter.log"
+for filter in clean smudge; do
+  git -C here config filter.log.$filter "echo $filter\\$GITHUB_TOKEN\\$MISE_GITHUB_TOKEN >>'$HOME/filter.log'; cat"
+done
+echo '* filter=log' >>"$(git -C here rev-parse --absolute-git-dir)/info/attributes"
+git -C here config core.fsmonitor "echo fsmonitor\\$GITHUB_TOKEN\\$MISE_GITHUB_TOKEN >>'$HOME/filter.log'; false"
+echo edited >here/file
+"""
 [tasks.hidden-edit]
 run = """
 git -C here update-index --assume-unchanged file
@@ -665,6 +675,13 @@ mise trust -q
 assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify old-commit" "the submodule here changed during verification"
 assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify old-commit" "submodules of submodules, which are not checked out: here/late."
 assert "git -C here branch --show-current" "main"
+# Git runs the filters and the fsmonitor that a task configures in a submodule, without a token.
+assert_fail "mise deps upgrade git-submodule --pr --pr-verify plants-filter"
+assert "sort -u $HOME/filter.log" "clean
+fsmonitor
+smudge
+task"
+assert "cat here/file" "one"
 # One that the task checks out has to have the new commit too. It stays
 # registered.
 git submodule --quiet init absent
