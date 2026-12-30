@@ -336,13 +336,16 @@ mod tests {
             assert!(output.status.success(), "{output:?}");
             return;
         }
-        let _work = guard();
+        let work = guard();
         block_on(async {
             let short = Duration::from_millis(20);
             assert!(tokio::time::timeout(short, terminated()).await.is_err());
             // SAFETY: the guard has installed a handler.
             unsafe { libc::raise(libc::SIGTERM) };
             let long = Duration::from_secs(10);
+            tokio::time::timeout(long, terminated()).await.unwrap();
+            // Also if the work has ended by then.
+            drop(work);
             tokio::time::timeout(long, terminated()).await.unwrap();
         });
     }
