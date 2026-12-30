@@ -512,8 +512,15 @@ jobs:
         with:
           persist-credentials: false
           # A pull request checks out its merge commit. The plugin version check
-          # compares that with its first parent, the base branch.
+          # compares that with its first parent to find what the PR changes.
           fetch-depth: 2
+      # A rerun checks out the merge commit of the first run, so the version a
+      # plugin has to exceed is read from the base branch as it is now.
+      - name: Fetch the current base branch
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git fetch --no-tags --depth=1 origin "+refs/heads/$BASE_REF:refs/remotes/origin/current-base"
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -573,10 +580,10 @@ jobs:
           - run: mise run test:crates-standalone
           - run: ./scripts/test-standalone.sh
           - run: ./scripts/test-check-glibc.sh
-          - run: ./scripts/test-check-agent-plugin-versions.sh
+          - run: mise run test:agent-plugin-versions
           - name: Check that changed agent plugins have a new version
             if: github.event_name == 'pull_request'
-            run: ./scripts/check-agent-plugin-versions.sh HEAD^1
+            run: ./scripts/check-agent-plugin-versions.sh HEAD^1 origin/current-base
           - run: bash scripts/test-release-preview.sh
           - run: bash scripts/test-release-dry-run.sh
           - run: mise run test:registry-add-bins

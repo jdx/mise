@@ -27,12 +27,13 @@ git commit -qm base
 base=$(git rev-parse HEAD)
 
 # expect <pass|fail> <description>: commits the edits made since the last call,
-# checks them against the base, then goes back to the base.
+# checks them against the base, then goes back to the base. Set $released to check
+# the version against another commit.
 expect() {
 	local result=pass output
 	git add .
 	git commit -qm change --allow-empty
-	output=$("$check" "$base" 2>&1) || result=fail
+	output=$("$check" "$base" ${released:+"$released"} 2>&1) || result=fail
 	if [[ $result != "$1" ]]; then
 		echo "FAIL: $2: expected $1, got $result" >&2
 		echo "$output" >&2
@@ -76,3 +77,23 @@ expect fail "a lower version"
 
 set_version "$shared/plugin.json" next
 expect fail "a version that is not three numbers"
+
+set_version "$shared/plugin.json" 1.0.00
+expect fail "the same version with a leading zero"
+
+# Another pull request took 1.0.1 after this one's merge commit was made.
+set_version "$shared/plugin.json" 1.0.1
+git commit -qam "other pull request"
+released=$(git rev-parse HEAD)
+git reset -q --hard "$base"
+
+echo change >"$shared/skills/SKILL.md"
+set_version "$shared/plugin.json" 1.0.1
+expect fail "a version the base branch has taken since"
+
+echo change >"$shared/skills/SKILL.md"
+set_version "$shared/plugin.json" 1.0.2
+expect pass "a version above the current base branch"
+
+echo change >other
+expect pass "no plugin change while the base branch moved on"

@@ -2,9 +2,14 @@
 # Fails when a coding agent plugin changed since <base> and its version did not
 # go up. Agents offer an update only for a higher version, so a change without
 # one never reaches the people who installed the plugin.
+#
+# <released> is the commit whose versions have to be exceeded, <base> by default.
+# CI passes the current base branch: a rerun checks out the merge commit of the
+# first run, whose base can be older.
 set -euo pipefail
 
-base=${1:?"usage: check-agent-plugin-versions.sh <base-commit>"}
+base=${1:?"usage: check-agent-plugin-versions.sh <base> [<released>]"}
+released=${2:-$base}
 cd "$(git rev-parse --show-toplevel)"
 
 manifests=(
@@ -12,9 +17,10 @@ manifests=(
 	packaging/claude-code/mise/.claude-plugin/plugin.json
 )
 
-# Prints the version in a manifest, which has to be three plain numbers.
+# Prints the version in a manifest, which has to be three plain numbers. Without
+# leading zeros, two versions are equal only when their text is.
 version_at() {
-	git show "$1:$2" | jq -er '.version | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))'
+	git show "$1:$2" | jq -er '.version | select(test("^(0|[1-9][0-9]*)(\\.(0|[1-9][0-9]*)){2}$"))'
 }
 
 failed=0
@@ -34,10 +40,10 @@ for manifest in "${manifests[@]}"; do
 		continue
 	fi
 	# A plugin that is new in this change has nothing to compare with.
-	if [[ -z $(git ls-tree "$base" -- "$manifest") ]]; then
+	if [[ -z $(git ls-tree "$released" -- "$manifest") ]]; then
 		continue
 	fi
-	old=$(version_at "$base" "$manifest")
+	old=$(version_at "$released" "$manifest")
 
 	if [[ $new == "$old" || $(printf '%s\n' "$old" "$new" | sort -V | tail -n1) != "$new" ]]; then
 		echo "::error file=$manifest::$dir changed, so raise \"version\" in $manifest above $old (it is $new)"

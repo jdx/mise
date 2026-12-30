@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+#MISE description="Test the check that a changed agent plugin has a new version"
+set -euo pipefail
+
+exec ./scripts/test-check-agent-plugin-versions.sh
