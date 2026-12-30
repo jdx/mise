@@ -934,7 +934,7 @@ impl OpenPulls {
         authors: &[String],
         wanted: impl Fn(&str) -> bool,
     ) -> Result<Self> {
-        let (git, repo, base) = remote_repo(base, "--pr-security")?;
+        let (git, repo, base) = remote_repo(base, "--pr")?;
         git.check_push_urls(&*repo)?;
         let mut pulls = vec![];
         let open = repo.open_mise_pulls(&base).await?;

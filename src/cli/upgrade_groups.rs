@@ -15,10 +15,10 @@
 //! `--` in the group name, so these branches are the group's alone. Tools are
 //! never split: which tool version is a breaking one is the backend's business.
 //!
-//! With `--pr-security`, a group takes only packages with an advisory that a
-//! release fixes, on a branch of its own: the group's, followed by `--security`,
-//! and `--security--` and the package for a breaking one. The group's regular run
-//! leaves those alone, and the other way around.
+//! On a day that a group's `schedule` leaves out, it takes only packages with an
+//! advisory that a release fixes, on a branch of its own: the group's, followed by
+//! `--security`, and `--security--` and the package for a breaking one. The group's
+//! regular run leaves those alone, and the other way around.
 //!
 //! A group with `dir` runs in a child mise started in that directory, so it
 //! sees that directory's config, tools and lockfiles as a run there would. The
@@ -44,7 +44,9 @@ use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use jdx_err::{Result, WrapErr, bail, err};
-use mise_config::upgrade_prs::{Breaking, GROUP_NAME_PATTERN, UpgradePrGroup, UpgradePrsConfig};
+use mise_config::upgrade_prs::{
+    Breaking, GROUP_NAME_PATTERN, ScheduleDay, UpgradePrGroup, UpgradePrsConfig,
+};
 use serde::{Deserialize, Serialize};
 
 use super::deps::upgrade as deps_upgrade;
@@ -110,6 +112,10 @@ pub(super) struct Declared {
     /// find newer ones.
     #[serde(default)]
     rebase_boxes: Vec<Comment>,
+    /// Handed down by the run that started this one in a group's `dir`: whether
+    /// the group takes only security fixes. The day can change in between.
+    #[serde(default)]
+    only_security: bool,
     /// Handed down by the run that started this one in a group's `dir`.
     #[serde(skip)]
     inherited: bool,
@@ -137,6 +143,7 @@ impl Declared {
             left_out: Default::default(),
             status_report: None,
             rebase_boxes: vec![],
+            only_security: false,
             inherited: false,
         })
     }
@@ -149,6 +156,11 @@ impl Declared {
     /// Whether grouped runs keep a dependency dashboard.
     pub(super) fn dashboard(&self) -> bool {
         self.config.dashboard
+    }
+
+    /// Whether the table says on which days groups run.
+    pub(super) fn is_scheduled(&self) -> bool {
+        self.config.is_scheduled()
     }
 
     pub(super) fn has_groups(&self) -> bool {
@@ -446,6 +458,7 @@ pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
             config: table,
             status_report: None,
             rebase_boxes: vec![],
+            only_security: false,
             inherited: false,
         })
     });
@@ -491,7 +504,8 @@ pub(super) fn inherited(json: &str) -> Result<Declared> {
 
 /// What the command line asks of a grouped run.
 pub(super) struct Args {
-    /// Globs of the groups to run; every group when empty.
+    /// Globs of the groups to run, on any day; when empty, every group as its
+    /// schedule says.
     pub groups: Vec<String>,
     /// `--pr-rebase`: the pull request to redo. Only the group its branch
     /// belongs to runs, and only that pull request is updated.
@@ -501,8 +515,6 @@ pub(super) struct Args {
     pub rebase_report: Option<PathBuf>,
     /// `--pr-conflicts`: only update the open pull requests with conflicts.
     pub conflicts: bool,
-    /// `--pr-security`: only take packages with an advisory.
-    pub security: bool,
     pub base: Option<String>,
     pub dry_run: bool,
     pub json: bool,
@@ -1136,6 +1148,8 @@ fn effective(config: &UpgradePrsConfig, group: &UpgradePrGroup) -> UpgradePrGrou
     UpgradePrGroup {
         minimum_release_age: age.or_else(|| config.minimum_release_age.clone()),
         commit_message: Some(config.commit_message(group).to_string()),
+        schedule: Some(config.schedule(group).clone()),
+        security: Some(config.security(group)),
         automerge: Some(config.automerge(group)),
         automerge_breaking: Some(config.automerge_breaking(group)),
         ..group.clone()
@@ -1175,8 +1189,10 @@ struct Context<'a> {
     /// Whether to look for what the dashboard lists. A run for some of the
     /// open pull requests leaves the rest of a group out.
     watch: bool,
-    /// Whether to take only packages with an advisory.
+    /// Whether the group that runs now takes only packages with an advisory.
     security: bool,
+    /// The groups that take only those in this run.
+    only_security: &'a BTreeSet<String>,
     /// What the groups that did found.
     found: RefCell<Vulnerable>,
     /// The `bump_when` that is false, by group.
@@ -1234,7 +1250,7 @@ impl Context<'_> {
     /// or both.
     fn kinds(&self, name: &str) -> BTreeSet<bool> {
         let Some(conflicting) = &self.conflicting else {
-            return [self.security].into();
+            return [self.only_security.contains(name)].into();
         };
         let branches = conflicting.keys();
         let ours = branches.filter(|branch| is_branch_of(self.config, name, branch));
@@ -1444,20 +1460,12 @@ async fn run_groups(
         left_out,
         status_report,
         rebase_boxes: _,
+        only_security: inherits_security,
         inherited,
     } = declared
         // A rebase goes by the branch, so it can be for any group.
         .or_built_in(if request.is_some() { &[] } else { &args.groups })
         .await?;
-    let security = args.security
-        || request.is_some_and(|request| {
-            let mut groups = config.groups.keys();
-            groups.any(|name| is_security_branch(&group_branch(&config, name), &request.branch))
-        });
-    if security {
-        // Nothing else has advisories to look up, and listing it could fail.
-        config.groups.values_mut().for_each(only_advisories);
-    }
     let name_pattern = regex::Regex::new(GROUP_NAME_PATTERN)?;
     for name in config.groups.keys() {
         if !name_pattern.is_match(name) {
@@ -1489,6 +1497,24 @@ async fn run_groups(
         },
         None => select(config.groups.keys(), &left_out, &args.groups)?,
     };
+    // A group that takes only security fixes, because a request is for those, the
+    // parent run says so, or its regular updates are not due.
+    let only_security = match request {
+        Some(request) => {
+            let mut groups = config.groups.keys();
+            let is_security = groups
+                .any(|name| is_security_branch(&group_branch(&config, name), &request.branch));
+            is_security.then(|| selected.iter().cloned().collect())
+        }
+        None if inherits_security => Some(selected.iter().cloned().collect()),
+        None if args.conflicts || !args.groups.is_empty() => None,
+        None => Some(leave_for_later(&config, &mut selected, today())),
+    };
+    let only_security: BTreeSet<String> = only_security.unwrap_or_default();
+    if !selected.is_empty() && selected.iter().all(|name| only_security.contains(name)) {
+        // Nothing else has advisories to look up, and listing it could fail.
+        config.groups.values_mut().for_each(only_advisories);
+    }
     let mut conflicting = None;
     if args.conflicts {
         let owner = |branch: &str| {
@@ -1511,7 +1537,7 @@ async fn run_groups(
                 branches.keys().join(", ")
             );
         }
-        // As with --pr-security, when no regular one is among them.
+        // As on a day without regular updates, when no regular one is among them.
         let is_security = |branch: &String| {
             owning_group(&config, branch)
                 .is_ok_and(|name| is_security_branch(&group_branch(&config, &name), branch))
@@ -1601,12 +1627,9 @@ async fn run_groups(
         built_in,
         shared: shared.as_ref(),
         shared_verify: &shared_verify,
-        watch: config.dashboard
-            && !args.dry_run
-            && !args.conflicts
-            && !security
-            && request.is_none(),
-        security,
+        watch: config.dashboard && !args.dry_run && !args.conflicts && request.is_none(),
+        security: false,
+        only_security: &only_security,
         found: Default::default(),
         bump_waits: &bump_waits,
     };
@@ -1689,8 +1712,11 @@ async fn run_groups(
         let mut status = Status::default();
         let mut asked = vec![];
         let dir = dir_of(group);
+        // Fixes alone say nothing about what else waits.
+        let fixes_only = only_security.contains(name);
+        let watch = ctx.watch && !fixes_only;
         let result = if dir == cwd {
-            if ctx.watch {
+            if watch {
                 dashboard::collect_held();
             }
             if let Some(condition) = bump_waits.get(name) {
@@ -1743,17 +1769,21 @@ async fn run_groups(
                     left_out: left_out.clone(),
                     status_report: None,
                     rebase_boxes: request.map_or_else(Vec::new, |request| request.boxes().to_vec()),
+                    only_security: fixes_only,
                     inherited: true,
                 },
                 name,
                 &dir,
                 delegated,
-                ctx.watch.then_some(&mut status),
+                watch.then_some(&mut status),
             )
         };
         status.failed = result.is_err();
-        statuses.insert(name.clone(), status);
-        checks.push((name, asked));
+        // The dashboard keeps what the last regular run found.
+        if !fixes_only {
+            statuses.insert(name.clone(), status);
+            checks.push((name, asked));
+        }
         match result {
             // A dry run shows each group as it is planned, as a group in
             // another directory does.
@@ -1769,8 +1799,9 @@ async fn run_groups(
             }
         }
     }
-    if args.security {
-        let ran = config.groups.len() == selected.len() && !inherited;
+    if !only_security.is_empty() && request.is_none() {
+        // A group that ran its regular updates did not say what it takes.
+        let ran = config.groups.len() == only_security.len() && !inherited;
         ctx.found.borrow().report(ran && failed.is_empty());
     }
     if args.json {
@@ -1822,6 +1853,49 @@ async fn run_groups(
     Ok(())
 }
 
+/// Today, in UTC, as the cron of a workflow counts.
+fn today() -> ScheduleDay {
+    let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC);
+    let day = now.weekday().to_monday_zero_offset();
+    ScheduleDay::WEEK[usize::from(day.unsigned_abs())]
+}
+
+/// The groups in `selected` whose regular updates are not due `today`, which take
+/// only security fixes. Drops the ones that take none.
+fn leave_for_later(
+    config: &UpgradePrsConfig,
+    selected: &mut Vec<String>,
+    today: ScheduleDay,
+) -> BTreeSet<String> {
+    let (mut fixes, mut skipped) = (BTreeSet::new(), vec![]);
+    selected.retain(|name| {
+        let group = &config.groups[name];
+        if config.schedule(group).includes(today) {
+            return true;
+        }
+        let takes_fixes = config.security(group);
+        match takes_fixes {
+            true => _ = fixes.insert(name.clone()),
+            false => skipped.push(name.clone()),
+        }
+        takes_fixes
+    });
+    let today = today.name();
+    if !fixes.is_empty() {
+        info!(
+            "only security fixes, as their schedule leaves out {today}: {}. --group runs a group on any day",
+            fixes.iter().join(", ")
+        );
+    }
+    if !skipped.is_empty() {
+        info!(
+            "not updated, as their schedule leaves out {today}: {}. --group runs a group on any day",
+            skipped.join(", ")
+        );
+    }
+    fixes
+}
+
 /// The groups whose names match any of `patterns`, in the order they are
 /// written; every group without patterns. A pattern can be a comma-separated
 /// list of globs, as `--group a,b` and a workflow input are written. One that
@@ -1847,7 +1921,10 @@ fn select<'a>(
     for pattern in &patterns {
         let glob = Glob::new(pattern).wrap_err_with(|| format!("--group {pattern:?}"))?;
         let one = glob.compile_matcher();
-        if !names.clone().chain(left_out).any(|name| one.is_match(name)) {
+        // Every group there is, also when that is none.
+        let matches =
+            pattern == "*" || names.clone().chain(left_out).any(|name| one.is_match(name));
+        if !matches {
             bail!(
                 "--group {pattern:?} matches no group in [upgrade_prs]; the groups are {}",
                 names.clone().join(", ")
@@ -2887,9 +2964,6 @@ fn run_child(
             if args.conflicts {
                 cmd.arg("--pr-conflicts");
             }
-            if args.security {
-                cmd.arg("--pr-security");
-            }
         }
     }
     if args.dry_run {
@@ -3018,6 +3092,37 @@ mod tests {
                 "{provider}"
             );
         }
+    }
+
+    #[test]
+    fn a_group_that_is_not_due_takes_only_fixes() {
+        let config: UpgradePrsConfig = toml::from_str(
+            r#"
+            schedule = "tuesday"
+            [groups.weekly]
+            cargo = ["a"]
+            [groups.daily]
+            cargo = ["b"]
+            schedule = "daily"
+            [groups.quiet]
+            cargo = ["c"]
+            security = false
+            "#,
+        )
+        .unwrap();
+        let on = |today| {
+            let mut selected = config.groups.keys().cloned().collect_vec();
+            let fixes = leave_for_later(&config, &mut selected, today);
+            (selected.join(" "), fixes.iter().join(" "))
+        };
+        assert_eq!(
+            on(ScheduleDay::Tuesday),
+            ("weekly daily quiet".into(), "".into())
+        );
+        assert_eq!(
+            on(ScheduleDay::Friday),
+            ("weekly daily".into(), "weekly".into())
+        );
     }
 
     #[test]
@@ -3914,6 +4019,9 @@ mod tests {
         assert_eq!(picked, ["cargo-aube", "cargo-usage"]);
         assert_eq!(select(names.iter(), &none, &[]).unwrap().len(), 4);
         assert!(select(names.iter(), &none, &["nope".into()]).is_err());
+        // Every group, also in a project that has none.
+        assert_eq!(select(names.iter(), &none, &["*".into()]).unwrap().len(), 4);
+        assert!(select([].iter(), &none, &["*".into()]).unwrap().is_empty());
         // A group that was left out can be named, and gives nothing.
         let left_out = BTreeSet::from(["nope".to_string()]);
         let picked = select(names.iter(), &left_out, &["nope".into()]).unwrap();

@@ -389,20 +389,6 @@ pub(crate) struct Upgrade {
     #[usage(long, requires = "pr", conflicts = ["pr_rebase"])]
     pr_conflicts: bool,
 
-    /// With --pr, only update packages that have a known vulnerability
-    ///
-    /// Each group opens a pull request with the packages that an advisory on
-    /// OSV.dev affects and a release fixes, on a branch of its own that ends in
-    /// `--security`, or in `--security--<provider>/<package>` for a breaking
-    /// update that the group separates. The group's regular pull requests stay as they are, and an
-    /// update one of them has already is left out. The group's settings apply,
-    /// and a fix that one of them holds back is reported. Only cargo, npm, uv,
-    /// bundler, go, composer, nuget and github-actions packages are looked up; for
-    /// tools, see `--vulnerable`. The workflow `mise generate github-action --upgrade-pr
-    /// --daily-security` writes runs this every day.
-    #[usage(long, requires = "pr", conflicts = ["pr_rebase", "pr_conflicts"])]
-    pr_security: bool,
-
     /// Branch the pull request targets [default: the current branch]
     #[usage(long, requires = "pr", value_name = "BRANCH")]
     pr_base: Option<String>,
@@ -813,7 +799,6 @@ impl Upgrade {
                     rebase: self.pr_rebase.take(),
                     rebase_report: self.pr_rebase_report.take(),
                     conflicts: self.pr_conflicts,
-                    security: self.pr_security,
                     base: self.pr_base.take(),
                     dry_run: self.dry_run,
                     json: self.json,
@@ -853,12 +838,8 @@ impl Upgrade {
             self.check_group_flags()?;
             return Ok(declared);
         }
-        if !self.group.is_empty() || self.json || self.pr_security {
-            let flag = match self.json {
-                true => "--json",
-                false if self.pr_security => "--pr-security",
-                false => "--group",
-            };
+        if !self.group.is_empty() || self.json {
+            let flag = if self.json { "--json" } else { "--group" };
             jdx_err::bail!(
                 "{flag} works on groups, and {} asks for one pull request instead",
                 self.group_flag().unwrap_or("this run")
