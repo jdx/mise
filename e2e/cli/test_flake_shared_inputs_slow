@@ -15,7 +15,8 @@ export MISE_EXPERIMENTAL=1
 MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
 MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
 export MISE_NIX_ROOT
-trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+open=""
+trap '{ kill "$open" 2>/dev/null && wait "$open"; } || true; chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
 chmod 700 "$MISE_DATA_DIR"
 mkdir one
 cd one
@@ -67,7 +68,7 @@ mkfifo ../go
 (cd "$root/one" && exec mise x -- sh -c 'touch ../ready; read -r _ <../go; echo "$(own) $(echo 1 | jq .)" >../open') &
 open=$!
 for _ in {1..300}; do
-  if [[ -e ../ready ]]; then break; fi
+  [[ -e ../ready ]] && break
   sleep 0.1
 done
 all=$(shared)
@@ -77,6 +78,7 @@ assert "cd '$root/one' && mise x -- own" "second"
 assert_succeed "mise nix store gc --now"
 echo go >../go
 wait "$open"
+open=""
 assert "cat ../open" "first 1"
 
 # A changed file is not used for the next shell, and not replaced under this one.

@@ -16,7 +16,7 @@ use crate::toolset::FlakeEnv;
 use jdix_lib::nix::Client;
 use jdix_nix_build::{BuildError, DevShellEnv, DevShellPlan};
 use jdix_relocate::SharedObjects;
-use jdx_err::{Result, WrapErr};
+use jdx_err::{Result, WrapErr, bail};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -81,8 +81,8 @@ pub struct Prepare {
     /// Use the shell as it was last prepared, without checking its packages, if the
     /// evaluation gives the same one.
     pub reuse: bool,
-    /// List the variables that are left out even if the last command that prepared this
-    /// same shell did.
+    /// For an install: list the variables that are left out even if the last command that
+    /// prepared this same shell did, and fail if the shell can't be recorded.
     pub repeat: bool,
 }
 
@@ -110,10 +110,8 @@ pub fn last_layer(
     };
     let path = shell.record(root.path());
     let found = prepared::Prepared::load_with(&path, &shell, |record| {
-        if !record.separate.is_empty() && !separate::can_warn() {
-            return Some(None);
-        }
-        slots::hold(root.path(), record.slot(), &record.drv).map(Some)
+        let hold = slots::hold(root.path(), record.slot(), &record.drv)?;
+        Some((record.separate.is_empty() || separate::can_warn()).then_some(hold))
     });
     let (record, hold) = match found {
         Some((record, Some(hold))) => (record, hold),
@@ -281,8 +279,10 @@ pub async fn prepare_layer(
                 {
                     prepared::note_use(&path);
                 } else if record {
+                    // Another edit can have got the slot meanwhile. Then its record stays.
+                    let is_ours = || Ok(slots::is_filled(root.path(), last.slot(), &last.drv));
                     last.read_again(&shell, &source(reads)?, warnings)
-                        .save(&path, &shell)
+                        .save_with(&path, &shell, is_ours)
                         .wrap_err("recording the flake development shell")?;
                 }
                 let dir = last.dir().to_owned();
@@ -388,6 +388,9 @@ pub async fn prepare_layer(
                 // Another project's shell can have got the slot meanwhile. The
                 // command can use it, but the record needs one of its own.
                 tries += 1;
+                if !saved && tries == 3 && repeat {
+                    bail!("other projects got its inputs meanwhile. Run the command again");
+                }
                 if saved || tries == 3 {
                     break (hold, env);
                 }
