@@ -18,6 +18,10 @@ const ID: usize = 16;
 const NAME_MAX: usize = 255;
 /// The extension of the record of which version relocated a retained build.
 pub(super) const TRANSFORM: &str = "transform";
+/// The extension of the record of which mise made a finished build.
+pub(super) const MAKER: &str = "mise";
+/// How many finished builds [Entry::finished_before] looks at, as each edit makes one.
+const MAX_EARLIER: usize = 8;
 /// The folder below mise's data with the flakes that mise writes to build tools.
 pub(super) const TOOLS: &str = "nix-tools";
 /// Beside the generations of a build: only its result is needed, so [take_inputs] may take the inputs.
@@ -90,6 +94,41 @@ fn try_read_pin(path: &Path) -> Result<Option<(String, [u8; 32])>> {
         "invalid local Nix generation"
     );
     Ok(Some((String::from_utf8(generation.to_vec())?, pin)))
+}
+
+/// Beside the pin of a finished build: which mise made it, and the last sources that it was
+/// used for. Older versions don't write it, and would refuse a pin with anything more in it.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Maker {
+    /// The build. With another one in the pin, this says nothing.
+    id: String,
+    version: String,
+    source: String,
+}
+
+impl Maker {
+    fn read(pin: &Path, id: &str) -> Option<Self> {
+        let file = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(pin.with_extension(MAKER));
+        let mut bytes = Vec::new();
+        file.ok()?.take(4096).read_to_end(&mut bytes).ok()?;
+        let maker: Self = serde_json::from_slice(&bytes).ok()?;
+        (maker.id == id).then_some(maker)
+    }
+
+    fn is_ours(&self) -> bool {
+        self.version == env!("CARGO_PKG_VERSION")
+    }
+
+    fn write(&self, pin: &Path) -> Result<()> {
+        let mut pending = tempfile::NamedTempFile::new_in(pin.parent().unwrap())?;
+        serde_json::to_writer(&mut pending, self)?;
+        pending.as_file().sync_all()?;
+        pending.persist(pin.with_extension(MAKER))?;
+        Ok(())
+    }
 }
 
 /// Note that nothing needs the inputs of the finished build in `generations` any more. The
@@ -270,6 +309,8 @@ pub(super) fn forget_emptied(pin: &Path, generations: &Path) -> Result<bool> {
     // last: if this is interrupted, the next one deletes the rest.
     if read_pin(pin)?.is_some() {
         fs::remove_file(pin)?;
+        // Without the pin it says nothing.
+        let _ = fs::remove_file(pin.with_extension(MAKER));
         gc::sync_dir(pin.parent().unwrap())?;
     }
     for entry in fs::read_dir(generations)? {
@@ -479,6 +520,16 @@ pub(super) struct Entry {
     origin: Option<Origin>,
 }
 
+/// A finished build of the same package or shell, maybe of other derivations.
+pub(super) struct Earlier {
+    /// Authenticated by its pin. It has the hash of every output.
+    pub(super) receipt: LocalBuildReceipt,
+    /// Where the outputs are. They have to be checked against the receipt.
+    pub(super) builds: PathBuf,
+    /// Whether this version of mise made it.
+    pub(super) is_ours: bool,
+}
+
 /// A build prefix kept for reuse by later builds of the same output.
 #[derive(Debug, PartialEq)]
 pub(super) struct RetainedBuild {
@@ -557,6 +608,94 @@ impl Entry {
         self
     }
 
+    /// Whether the finished build can be used for the project's sources `source`, which its
+    /// derivations don't depend on. An edit takes only what this version of mise built, so
+    /// that a new one builds with its own sandbox again. One without a record of that has the
+    /// sources in its key. The build itself still has to be checked.
+    pub(super) fn is_for(&self, source: &str) -> Result<bool> {
+        let Some((id, _)) = read_pin(&self.pin)? else {
+            return Ok(false);
+        };
+        let maker = Maker::read(&self.pin, &id);
+        Ok(maker.is_none_or(|maker| maker.is_ours() || maker.source == source))
+    }
+
+    /// Note that the finished build, which [Self::is_for] these sources, was right for them.
+    /// So a later version of mise can use it until the next edit.
+    pub(super) fn note_source(&self, source: &str) -> Result<()> {
+        let Some((id, _)) = read_pin(&self.pin)? else {
+            return Ok(());
+        };
+        match Maker::read(&self.pin, &id) {
+            Some(maker) if maker.source != source => Maker {
+                source: source.to_owned(),
+                ..maker
+            }
+            .write(&self.pin),
+            _ => Ok(()),
+        }
+    }
+
+    /// The finished builds of the same package or shell in this root, the last used first. The
+    /// caller holds the root, so that no cleanup removes them. One that can't be read is left
+    /// out: then more has to be built.
+    pub(super) fn finished_before(&self) -> Vec<Earlier> {
+        let (Some(origin), Some(local)) = (&self.origin, self.generations.parent()) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for entry in entries(local).into_iter().flatten().flatten() {
+            let dir = entry.path();
+            if !is_key(&entry.file_name()) {
+                continue;
+            }
+            match Origin::read(&dir) {
+                Ok(Some((other, used))) if other.selection == origin.selection => {
+                    found.push((used, dir));
+                }
+                Ok(_) => {}
+                Err(err) => debug!("not reusing a finished build: {err:#}"),
+            }
+        }
+        found.sort_by(|a, b| b.cmp(a));
+        let read = |dir: PathBuf| match self.read_earlier(&dir) {
+            Ok(earlier) => earlier,
+            Err(err) => {
+                debug!(
+                    "not reusing the finished build in {}: {err:#}",
+                    dir.display()
+                );
+                None
+            }
+        };
+        (found.into_iter())
+            .filter_map(|(_, dir)| read(dir))
+            .take(MAX_EARLIER)
+            .collect()
+    }
+
+    fn read_earlier(&self, generations: &Path) -> Result<Option<Earlier>> {
+        roots::private(generations)?;
+        let key = generations.file_name().unwrap_or_default();
+        let pin = self.pin.with_file_name(key);
+        // Of an only result, the builds are gone.
+        let Some((id, digest)) = read_pin(&pin)?.filter(|_| !is_spent(generations)) else {
+            return Ok(None);
+        };
+        if generations.join(EMPTIED).try_exists()? {
+            return Ok(None);
+        }
+        let work = generations.join(&id);
+        let builds = work.join("builds");
+        roots::private(&work)?;
+        roots::private(&builds)?;
+        Ok(Some(Earlier {
+            receipt: LocalBuildReceipt::open(&work.join("receipt"), digest)?,
+            builds,
+            is_ours: Maker::read(&pin, &id).is_some_and(|maker| maker.is_ours()),
+        }))
+    }
+
     /// Note that this build is used now. Without a record it is merely never cleaned up.
     fn note_use(&self) {
         if let Some(origin) = &self.origin
@@ -586,6 +725,18 @@ impl Entry {
     }
 
     pub(super) fn existing(&self) -> Result<Option<(LocalBuildReceipt, PathBuf, PathBuf)>> {
+        self.existing_with(|err| from_scratch(&self.pin, err))
+    }
+
+    /// [Self::existing] for a caller that can build again itself.
+    pub(super) fn existing_or_not(&self) -> Result<Option<(LocalBuildReceipt, PathBuf, PathBuf)>> {
+        self.existing_with(|_| String::new())
+    }
+
+    fn existing_with(
+        &self,
+        hint: impl Fn(&jdx_err::Report) -> String,
+    ) -> Result<Option<(LocalBuildReceipt, PathBuf, PathBuf)>> {
         let Some((id, pin)) = read_pin(&self.pin)? else {
             return Ok(None);
         };
@@ -594,7 +745,7 @@ impl Entry {
         self.note_use();
         let work = self.generations.join(id);
         self.open(&work, pin).map(Some).map_err(|err| {
-            let hint = from_scratch(&self.pin, &err);
+            let hint = hint(&err);
             err.wrap_err(format!(
                 "cannot use the finished local build in {}{hint}",
                 work.display()
@@ -656,16 +807,36 @@ impl Entry {
         Ok((work, store, builds))
     }
 
-    pub(super) fn publish(&self, work: &Path, receipt: &LocalBuildReceipt) -> Result<()> {
+    /// With `replace`, another finished build can have been there.
+    pub(super) fn publish(
+        &self,
+        work: &Path,
+        receipt: &LocalBuildReceipt,
+        replace: bool,
+    ) -> Result<()> {
         self.note_use();
         let pin = receipt.publish(&work.join("receipt"))?;
         gc::sync_dir(&self.generations)?;
         let parent = self.pin.parent().unwrap();
+        let id = work.file_name().unwrap();
+        // First, as it says nothing until the pin names the same build.
+        if let Some(origin) = &self.origin {
+            let maker = Maker {
+                id: id.to_string_lossy().into_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                source: origin.source.clone(),
+            };
+            maker.write(&self.pin)?;
+        }
         let mut pending = tempfile::NamedTempFile::new_in(parent)?;
-        pending.write_all(work.file_name().unwrap().as_encoded_bytes())?;
+        pending.write_all(id.as_encoded_bytes())?;
         pending.write_all(&pin)?;
         pending.as_file().sync_all()?;
-        pending.persist_noclobber(&self.pin)?;
+        if replace {
+            pending.persist(&self.pin)?;
+        } else {
+            pending.persist_noclobber(&self.pin)?;
+        }
         gc::sync_dir(parent)?;
         Ok(())
     }

@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+
+# After an edit, `mise install` prepares the flake shell again. It builds only the packages of
+# the shell whose derivation changed, or whose files are missing or changed.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: a flake shell needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+mkdir project
+cd project
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+# The time in an output shows whether it was built again.
+python3 - <<'PY'
+from pathlib import Path
+flake = Path("flake.nix")
+text = flake.read_text()
+start = "default = pkgs.mkShell {\n"
+assert text.count(start) == 1
+text = text.replace(start, """default = pkgs.mkShell {
+          ONE = pkgs.runCommand "own-one" { } "echo one $(date +%s%N) >$out";
+          TWO = pkgs.runCommand "own-two" { } "echo two $(date +%s%N) >$out";
+        };
+        old = pkgs.mkShell {
+""")
+flake.write_text(text)
+PY
+echo first >notes
+git add .
+cat >mise.toml <<'TOML'
+[flake]
+shell = "default"
+TOML
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+install() { mise install "$@" 2>../log || fail "$(<../log)"; }
+built() { grep -q "building $1 in the sandbox" ../log || fail "$1 not built: $(<../log)"; }
+not_built() { ! grep -q "in the sandbox" ../log || fail "built again: $(<../log)"; }
+values() { mise x -- sh -c 'cat $ONE $TWO'; }
+export -f values
+# The files of a package in all finished builds.
+files() { find "$MISE_NIX_ROOT/runtime/local" -path "*/builds/*-own-$1" -type f; }
+damage() {
+  files "$1" | while read -r file; do
+    chmod u+w "$(dirname "$file")" "$file"
+    sed -i.bak "s/^$1/bad/" "$file"
+    rm -f "$file.bak"
+    chmod u-w "$file"
+  done
+}
+
+install
+built 2
+first=$(values)
+assert_contains "echo '$first'" "one "
+
+# Edits that change no derivation.
+echo second >notes
+install
+not_built
+echo "# a comment" >>flake.nix
+install
+not_built
+assert "values" "$first"
+# They need no space either.
+(($(files one | wc -l) == 1)) || fail "expected one build: $(files one)"
+
+# A changed file and a missing one.
+damage one
+install
+built 1
+assert_contains "cat ../log" "is damaged"
+second=$(values)
+assert_not_contains "echo '$second'" "bad"
+[[ $(sed -n 1p <<<"$second") != $(sed -n 1p <<<"$first") ]] || fail "a changed file was used"
+assert "sed -n 2p <<<'$second'" "$(sed -n 2p <<<"$first")"
+files two | while read -r file; do
+  chmod u+w "$(dirname "$file")"
+  rm -f "$file"
+done
+echo fourth >notes
+install
+built 1
+third=$(values)
+[[ $(sed -n 2p <<<"$third") != $(sed -n 2p <<<"$first") ]] || fail "a missing file was used"
+
+# Another derivation.
+sed -i.bak 's/echo one /echo new /' flake.nix
+rm flake.nix.bak
+install
+built 1
+fourth=$(values)
+assert_contains "echo '$fourth'" "new "
+assert "sed -n 2p <<<'$fourth'" "$(sed -n 2p <<<"$third")"
+
+# Everything on request, also without an edit.
+install
+not_built
+assert "values" "$fourth"
+install --force
+built 2
+forced=$(values)
+for line in 1 2; do
+  [[ $(sed -n ${line}p <<<"$forced") != $(sed -n ${line}p <<<"$fourth") ]] || fail "not built again: $forced"
+done
+echo fifth >notes
+install
+not_built
+assert "values" "$forced"
+
+# Nothing is built where that is turned off, even if an earlier build has it.
+echo sixth >notes
+assert_fail_contains "MISE_NIX_LOCAL_BUILDS=0 mise install" "nix.local_builds"

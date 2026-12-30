@@ -516,7 +516,7 @@ impl Local<'_> {
         let (package, receipt) = realized?;
         let result = select(&entry, package)?;
         let work = work.keep();
-        entry.publish(&work, &receipt)?;
+        entry.publish(&work, &receipt, false)?;
         Ok(result)
     }
 }

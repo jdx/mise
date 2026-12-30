@@ -81,6 +81,8 @@ pub struct Prepare {
     /// Use the shell as it was last prepared, without checking its packages, if the
     /// evaluation gives the same one.
     pub reuse: bool,
+    /// Build the packages again that no cache has. See [DevelopOptions::rebuild].
+    pub rebuild: bool,
     /// For an install: list the variables that are left out even if the last command that
     /// prepared this same shell did, and fail if the shell can't be recorded.
     pub repeat: bool,
@@ -197,6 +199,7 @@ pub async fn prepare_layer(
         selection: selected,
         record,
         reuse,
+        rebuild,
         repeat,
     } = prepare;
     let started = std::time::SystemTime::now();
@@ -314,6 +317,7 @@ pub async fn prepare_layer(
                 cwd: &project.root,
                 options: DevelopOptions {
                     build_local,
+                    rebuild,
                     ..Default::default()
                 },
             };

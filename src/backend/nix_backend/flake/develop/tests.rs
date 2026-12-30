@@ -645,5 +645,234 @@ fn local_shell_downloads_an_approved_go_module_and_replays_offline() -> Result<(
         assert!(format!("{error:?}").contains("offline"), "{error:?}");
     }
     assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // After an edit, the last build is used, if the hash of its module is right.
+    let edited = |text: &str| -> Result<LocalFlake> {
+        fs::write(checkout.join("notes"), text)?;
+        Ok(LocalFlake::snapshot(&checkout, |_| true)?)
+    };
+    let after = |snapshot: &LocalFlake| {
+        let session = Session {
+            snapshot,
+            ..session
+        };
+        session.run(&argv, &client, false, cache)
+    };
+    assert!(after(&edited("one")?)?.success());
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    for module in built(&root, "Lib_v1.2.3") {
+        overwrite(&module.join("go.mod"), "module example.org/Other")?;
+    }
+    assert!(after(&edited("two")?)?.success());
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 2);
+    Ok(())
+}
+
+/// The outputs called `name` of all local builds in `root`.
+fn built(root: &Path, name: &str) -> Vec<std::path::PathBuf> {
+    let end = format!("-{name}");
+    let found: Vec<_> = walkdir::WalkDir::new(root.join("runtime/local"))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.into_path())
+        .filter(|path| {
+            let is_output = |dir: &Path| dir.file_name() == Some("builds".as_ref());
+            path.to_string_lossy().ends_with(&end) && path.ancestors().nth(2).is_some_and(is_output)
+        })
+        .collect();
+    assert!(!found.is_empty(), "no output {name}");
+    found
+}
+
+/// With another length or not, the mode and the times are as before.
+fn overwrite(path: &Path, text: &str) -> Result<()> {
+    let meta = fs::metadata(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    fs::write(path, text)?;
+    fs::File::options()
+        .write(true)
+        .open(path)?
+        .set_modified(meta.modified()?)?;
+    fs::set_permissions(path, meta.permissions())?;
+    Ok(())
+}
+
+// Each run of a builder here makes another output, which shows whether it ran again.
+const OWN_FLAKE: &str = r#"{
+  outputs = { self }:
+    let
+      system = "SYSTEM";
+      boot = derivation { name = "boot"; inherit system; builder = "/never"; };
+      shell = "${boot}/bin/sh";
+      stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+      make = name: text: derivation {
+        inherit name system;
+        builder = shell;
+        LD_LIBRARY_PATH = boot;
+        args = [ "-ec" "read -r id </proc/sys/kernel/random/uuid; echo ${text} $id >$out" ];
+      };
+    in {
+      devShells.SYSTEM.default = derivation {
+        name = "dev"; inherit system stdenv; builder = shell;
+        LD_LIBRARY_PATH = boot;
+        one = make "own-one" "one";
+        two = make "own-two" "two";
+      };
+    };
+}"#;
+
+#[test]
+fn an_edit_builds_only_what_changed_or_is_damaged() -> Result<()> {
+    if let Err(err) = check_sandbox() {
+        eprintln!("skipping development command because Bubblewrap is unavailable: {err}");
+        return Ok(());
+    }
+    let private = || {
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+    };
+    let (tmp, pins) = (private()?, private()?);
+    let root = tmp.path().canonicalize()?;
+    let data = pins.path().canonicalize()?;
+    let checkout = root.join("project");
+    fs::create_dir_all(&checkout)?;
+    let system = super::super::system()?;
+    let flake = OWN_FLAKE.replace("SYSTEM", system);
+    fs::write(checkout.join("flake.nix"), &flake)?;
+    fs::write(
+        checkout.join("flake.lock"),
+        r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+    )?;
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let client = Client::new(&format!(
+        "fixture:{}",
+        BASE64_STANDARD.encode(key.verifying_key().to_bytes())
+    ))?;
+    let input_cache = super::super::cache::Cache::new(root.join("inputs"))?;
+    let fetched =
+        super::super::fetches::locked(&input_cache, super::super::fetches::Mode::new(true, true));
+    // What the shell has in `one` and `two`, with the project as it is now.
+    let enter = |rebuild: bool, offline: bool| -> Result<[String; 2]> {
+        let project = Project::discover(&checkout, true, |_, _| Ok(()))?;
+        let snapshot = LocalFlake::snapshot(&checkout, |_| true)?;
+        let inputs = snapshot.fetch(no_fetch)?;
+        let resolved =
+            snapshot.resolve_installable(&inputs, system, Installable::DevShell(None))?;
+        let closure = &resolved.closure;
+        let env = &closure.derivations[&closure.drv_path].json["env"];
+        let boot = env["LD_LIBRARY_PATH"].as_str().unwrap();
+        let mut files = BTreeMap::new();
+        sign(&mut files, &key, boot, bash(boot)?, boot);
+        let setup = nar_from_files([("setup", b"export READY=yes\n".as_slice(), false)])?;
+        sign(
+            &mut files,
+            &key,
+            env["stdenv"].as_str().unwrap(),
+            setup,
+            boot,
+        );
+        let session = Session {
+            libraries: None,
+            resolved: &resolved,
+            fetched: &fetched,
+            cache: &input_cache,
+            go: None,
+            data: &data,
+            project: &project,
+            snapshot: &snapshot,
+            root: &root,
+            cwd: &checkout,
+            options: DevelopOptions {
+                build_local: true,
+                rebuild,
+                ..Default::default()
+            },
+        };
+        let cache = |k: &str| -> io::Result<&[u8]> {
+            let file = files.get(k).map(Vec::as_slice);
+            file.ok_or_else(|| io::ErrorKind::NotFound.into())
+        };
+        let (plan, _lease, _) = session.plan(&client, offline, cache)?;
+        let read = |name: &str| -> Result<String> {
+            let path = env[name].as_str().unwrap();
+            let object = plan.inputs().find(|object| object.store_path == path);
+            Ok(fs::read_to_string(&object.unwrap().path)?)
+        };
+        Ok([read("one")?, read("two")?])
+    };
+    let edits = std::cell::Cell::new(0);
+    let edit = || {
+        edits.set(edits.get() + 1);
+        fs::write(checkout.join("notes"), edits.get().to_string())
+    };
+
+    let first = enter(false, false)?;
+    assert!(first[0].starts_with("one ") && first[1].starts_with("two "));
+    assert_eq!(enter(false, false)?, first);
+    for offline in [false, true] {
+        edit()?;
+        assert_eq!(enter(false, offline)?, first);
+    }
+    // They all use the same build.
+    assert_eq!(built(&root, "own-one").len(), 1);
+
+    // A changed file with the same size and time, and a missing one. Only that is built.
+    overwrite(&built(&root, "own-one")[0], &first[0].replace("one", "bad"))?;
+    let error = format!("{:?}", enter(false, true).unwrap_err());
+    assert!(
+        error.contains("To build it from scratch, delete "),
+        "{error}"
+    );
+    let second = enter(false, false)?;
+    assert!(second[0].starts_with("one ") && second[0] != first[0]);
+    assert_eq!(second[1], first[1]);
+    assert_eq!(enter(false, true)?, second);
+    for copy in built(&root, "own-two") {
+        fs::remove_file(copy)?;
+    }
+    edit()?;
+    let third = enter(false, false)?;
+    assert!(third[1].starts_with("two ") && third[1] != first[1]);
+    assert_eq!(third[0], second[0]);
+
+    // Another derivation is another build.
+    let changed = flake.replace(r#""own-one" "one""#, r#""own-one" "new""#);
+    assert_ne!(changed, flake);
+    fs::write(checkout.join("flake.nix"), &changed)?;
+    let fourth = enter(false, false)?;
+    assert!(fourth[0].starts_with("new "));
+    assert_eq!(fourth[1], third[1]);
+    // Each has its own.
+    fs::write(checkout.join("flake.nix"), &flake)?;
+    assert_eq!(enter(false, true)?, third);
+    fs::write(checkout.join("flake.nix"), &changed)?;
+
+    // Everything again, only if asked to.
+    let forced = enter(true, false)?;
+    assert!(forced[0] != fourth[0] && forced[1] != fourth[1]);
+    assert_eq!(enter(false, true)?, forced);
+    edit()?;
+    assert_eq!(enter(false, false)?, forced);
+    // It needs what is not there.
+    assert!(enter(true, true).is_err());
+    assert_eq!(enter(false, true)?, forced);
+
+    // What another version of mise built is used until the next edit, as it always was.
+    for entry in fs::read_dir(data.join("nix-local-pins"))? {
+        let path = entry?.path();
+        if path.extension() == Some(super::super::generation::MAKER.as_ref()) {
+            let mut maker: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            maker["version"] = "2026.1.0".into();
+            fs::write(&path, maker.to_string())?;
+        }
+    }
+    assert_eq!(enter(false, false)?, forced);
+    edit()?;
+    assert!(enter(false, true).is_err());
+    let last = enter(false, false)?;
+    assert!(last[0] != forced[0] && last[1] != forced[1]);
+    edit()?;
+    assert_eq!(enter(false, false)?, last);
     Ok(())
 }
