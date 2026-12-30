@@ -696,10 +696,9 @@ async fn test_buffer_body_keeps_what_decoding_the_body_needs() {
 async fn test_body_timeout_bounds_trickling_text_response() {
     let port = spawn_trickling_server().await;
     let url = format!("http://127.0.0.1:{port}/SHA256SUMS");
-    // The server sends a byte every 10ms, so the 100ms idle read timeout never
-    // fires. The body deadline must still end the read, and must not be
-    // retried.
-    let client = Client::new(Duration::from_millis(100), ClientKind::Http).unwrap();
+    // The server never stops sending, so only the body deadline can end the
+    // read, and it must not be retried.
+    let client = trickling_client();
     let headers = HeaderMap::new();
     let err = tokio::time::timeout(
         Duration::from_secs(5),
@@ -756,7 +755,7 @@ async fn test_get_html_body_is_bounded_by_http_download_timeout() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
-    let client = Client::new(Duration::from_millis(100), ClientKind::Http).unwrap();
+    let client = trickling_client();
     let err = tokio::time::timeout(
         Duration::from_secs(5),
         client.get_html(format!("http://127.0.0.1:{port}/simple/")),
@@ -780,10 +779,10 @@ async fn test_buffer_body_is_bounded_by_http_download_timeout() {
         SettingsGuard { _lock: lock }
     };
     // A caller that sends the request itself, as the OCI registry client does,
-    // and reads the body through `buffer_body`. The server sends a byte every
-    // 10ms, so the 100ms idle read timeout never fires.
+    // and reads the body through `buffer_body`. The server never stops sending,
+    // so only the body deadline can end the read.
     let port = spawn_trickling_server().await;
-    let client = Client::new(Duration::from_millis(100), ClientKind::Http).unwrap();
+    let client = trickling_client();
     let resp = client
         .get_async(format!("http://127.0.0.1:{port}/manifest"))
         .await

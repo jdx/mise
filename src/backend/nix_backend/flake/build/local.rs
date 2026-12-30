@@ -496,7 +496,7 @@ impl Local<'_> {
         let vendored = vendor.is_some();
         #[cfg(not(target_os = "linux"))]
         let vendored = false;
-        let realized = match self.go.filter(|go| go.is_public()) {
+        let realize = || match self.go.filter(|go| go.is_public()) {
             Some(go) => go.realize_public(
                 recorded,
                 &builds,
@@ -510,6 +510,7 @@ impl Local<'_> {
                 super::super::runtime::download,
             )),
         };
+        let realized = super::super::build_output::reported(realize);
         if running.finish_if_stopped(&realized)? {
             work.disable_cleanup(false);
         }
