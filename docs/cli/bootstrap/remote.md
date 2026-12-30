@@ -93,6 +93,9 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
 
   **Choices:** `plugins`, `packages`, `accounts`, `files`, `ssh`, `services`, `firewall`, `compose`, `repos`, `dotfiles`, `mise-shell-activate`, `macos-defaults`, `settings`, `macos-launchd-agents`, `macos-launchd-daemons`, `linux-systemd-units`, `user`, `tools`, `task`, `final-hook`
 - **`--source <DIR>`** — Local directory to archive and send to each target
+- **`-F --ssh-config <PATH>`** — OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
+
+  Passed to OpenSSH with `-F`, which also leaves out the system-wide config. Defaults to `[bootstrap.remote] ssh_config`.
 - **`--ssh-option <OPTION>`** — OpenSSH `-o` option; repeat for multiple options
 - **`--sudo-askpass <COMMAND>`** — Shell command, run here, that prints a target's sudo password
 

@@ -2813,6 +2813,14 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
         flag --source help="Local directory to archive and send to each target" {
             arg <DIR>
         }
+        flag "-F --ssh-config" help="OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory" {
+            long_help #"""
+OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
+
+Passed to OpenSSH with `-F`, which also leaves out the system-wide config. Defaults to `[bootstrap.remote] ssh_config`.
+"""#
+            arg <PATH>
+        }
         flag --ssh-option help="OpenSSH `-o` option; repeat for multiple options" var=#true {
             arg <OPTION>
         }
@@ -2902,8 +2910,8 @@ Run one command on inventory hosts over SSH
 Selects hosts from `[bootstrap.remote.hosts]` the same way
 `mise bootstrap remote` does (by name, `--tag`, or `--all`, plus any
 `--host` destination) and connects with the same SSH settings: the host's
-user, port, identity file, and `ssh_options`. Nothing is uploaded and mise is
-not needed on the host.
+user, port, identity file, `ssh_config`, and `ssh_options`. Nothing is uploaded
+and mise is not needed on the host.
 
 Each word after `--` reaches the remote shell quoted, so arguments arrive as
 given; pipes or redirection need an explicit `sh -c '...'`. Stdin is
@@ -2942,6 +2950,14 @@ Output is not prefixed with host names, since a prompt needs the terminal as it 
             }
             flag --port help="SSH port, overriding the inventory and SSH config" {
                 arg <PORT>
+            }
+            flag "-F --ssh-config" help="OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory" {
+                long_help #"""
+OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
+
+Passed to OpenSSH with `-F`, which also leaves out the system-wide config. Defaults to `[bootstrap.remote] ssh_config`.
+"""#
+                arg <PATH>
             }
             flag --ssh-option help="OpenSSH `-o` option; repeat for multiple options" var=#true {
                 arg <OPTION>

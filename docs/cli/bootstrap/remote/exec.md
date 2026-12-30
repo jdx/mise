@@ -13,8 +13,8 @@ Run one command on inventory hosts over SSH
 Selects hosts from `[bootstrap.remote.hosts]` the same way
 `mise bootstrap remote` does (by name, `--tag`, or `--all`, plus any
 `--host` destination) and connects with the same SSH settings: the host's
-user, port, identity file, and `ssh_options`. Nothing is uploaded and mise is
-not needed on the host.
+user, port, identity file, `ssh_config`, and `ssh_options`. Nothing is uploaded
+and mise is not needed on the host.
 
 Each word after `--` reaches the remote shell quoted, so arguments arrive as
 given; pipes or redirection need an explicit `sh -c '...'`. Stdin is
@@ -47,6 +47,9 @@ bootstraps an inventory host named `exec`.
   **Default:** `10`
 - **`-i --identity-file <PATH>`** — SSH identity file, overriding the inventory and SSH config
 - **`--port <PORT>`** — SSH port, overriding the inventory and SSH config
+- **`-F --ssh-config <PATH>`** — OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
+
+  Passed to OpenSSH with `-F`, which also leaves out the system-wide config. Defaults to `[bootstrap.remote] ssh_config`.
 - **`--ssh-option <OPTION>`** — OpenSSH `-o` option; repeat for multiple options
 - **`-h --help`** — Print help
 

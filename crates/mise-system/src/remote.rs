@@ -25,6 +25,8 @@ pub struct RemoteHost {
     pub user: Option<String>,
     pub port: Option<u16>,
     pub identity_file: Option<PathBuf>,
+    /// Passed to OpenSSH with `-F`, in place of the user's and the system's config
+    pub ssh_config: Option<PathBuf>,
     pub source: PathBuf,
     /// `None` leaves environment selection to the host; `Some(vec![])` selects none.
     pub mise_env: Option<Vec<String>>,
@@ -55,6 +57,8 @@ pub struct RemoteOverrides {
     pub copy_link: Vec<PathBuf>,
     pub port: Option<u16>,
     pub identity_file: Option<PathBuf>,
+    /// Passed to OpenSSH with `-F`, in place of the user's and the system's config
+    pub ssh_config: Option<PathBuf>,
     pub exclude: Vec<String>,
     pub ssh_options: Vec<String>,
     pub install_mise: Option<String>,
@@ -116,6 +120,7 @@ pub fn hosts_from_config(
         let remote = bootstrap.remote;
         let base = cf.get_path().parent().unwrap_or_else(|| Path::new("."));
         let default_source = resolve_local_path(base, remote.source.as_deref())?;
+        let default_ssh_config = resolve_local_path(base, remote.ssh_config.as_deref())?;
         let default_mise_env = remote.mise_env;
         let default_install_mise = remote.install_mise.and_then(InstallMiseTomlConfig::path);
         let default_copy_links = remote.copy_links.unwrap_or(false);
@@ -131,6 +136,8 @@ pub fn hosts_from_config(
                 None => default_source.clone().unwrap_or(std::env::current_dir()?),
             };
             let identity_file = resolve_local_path(base, host.identity_file.as_deref())?;
+            let ssh_config = resolve_local_path(base, host.ssh_config.as_deref())?
+                .or_else(|| default_ssh_config.clone());
             let mise_bin = resolve_local_path(base, host.mise_bin.as_deref())?;
             let mut exclude = default_excludes();
             exclude.extend_from_slice(layered_excludes);
@@ -149,6 +156,7 @@ pub fn hosts_from_config(
                 user: host.user,
                 port: host.port,
                 identity_file,
+                ssh_config,
                 source,
                 mise_env: host.mise_env.or_else(|| default_mise_env.clone()),
                 copy_links: host.copy_links.unwrap_or(default_copy_links),
@@ -199,6 +207,21 @@ pub fn excludes_from_config(config: &Config) -> Vec<String> {
         .collect()
 }
 
+/// The SSH config of a destination that no inventory entry describes: the most
+/// local `[bootstrap.remote] ssh_config`.
+pub fn ssh_config_from_config(config: &Config) -> Result<Option<PathBuf>> {
+    for cf in config.config_files().values() {
+        if let Some(ssh_config) = cf
+            .bootstrap_config()
+            .and_then(|bootstrap| bootstrap.remote.ssh_config)
+        {
+            let base = cf.get_path().parent().unwrap_or_else(|| Path::new("."));
+            return resolve_local_path(base, Some(&ssh_config));
+        }
+    }
+    Ok(None)
+}
+
 pub fn ad_hoc_host(
     destination: &str,
     source: PathBuf,
@@ -214,6 +237,7 @@ pub fn ad_hoc_host(
         user,
         port: None,
         identity_file: None,
+        ssh_config: None,
         source,
         mise_env: None,
         copy_links: false,
@@ -255,6 +279,9 @@ impl RemoteHost {
         }
         if let Some(identity_file) = &overrides.identity_file {
             self.identity_file = Some(absolutize(&mise_util::file::replace_path(identity_file))?);
+        }
+        if let Some(ssh_config) = &overrides.ssh_config {
+            self.ssh_config = Some(absolutize(&mise_util::file::replace_path(ssh_config))?);
         }
         self.exclude.extend(overrides.exclude.clone());
         self.exclude = dedupe(std::mem::take(&mut self.exclude));
@@ -343,6 +370,16 @@ impl RemoteHost {
                 "remote host '{}' identity file does not exist: {}",
                 self.name,
                 identity.display()
+            );
+        }
+        if let Some(ssh_config) = &self.ssh_config
+            // not `is_file`: `/dev/null` is how OpenSSH is told to read no config
+            && (!ssh_config.exists() || ssh_config.is_dir())
+        {
+            bail!(
+                "remote host '{}' SSH config file does not exist: {}",
+                self.name,
+                ssh_config.display()
             );
         }
         if let Some(binary) = &self.mise_bin
@@ -1199,10 +1236,8 @@ async fn start_relay(
         .control_path
         .as_ref()
         .ok_or_else(|| err!("relay requires an owned SSH control connection"))?;
-    let status = tokio::process::Command::new(&session.ssh)
-        .kill_on_drop(true)
-        .arg("-S")
-        .arg(control)
+    let status = session
+        .control_command(control)
         .args(["-O", "forward", "-o", "ExitOnForwardFailure=yes", "-R"])
         .arg(format!(
             "{staging}/github.sock:{}",
@@ -1247,10 +1282,8 @@ async fn start_sudo_answers(
         .control_path
         .as_ref()
         .ok_or_else(|| err!("answering sudo requires an owned SSH control connection"))?;
-    let status = tokio::process::Command::new(&session.ssh)
-        .kill_on_drop(true)
-        .arg("-S")
-        .arg(control)
+    let status = session
+        .control_command(control)
         .args(["-O", "forward", "-o", "ExitOnForwardFailure=yes", "-R"])
         .arg(format!("{}:{}", setup.socket, server.socket().display()))
         .arg(session.host.destination())
@@ -3243,6 +3276,17 @@ impl SshSession<'_> {
         Ok(())
     }
 
+    /// `ssh` for a request to the control connection at `control`.
+    fn control_command(&self, control: &Path) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(&self.ssh);
+        command.kill_on_drop(true);
+        if let Some(ssh_config) = &self.host.ssh_config {
+            command.arg("-F").arg(ssh_config);
+        }
+        command.arg("-S").arg(control);
+        command
+    }
+
     pub(crate) fn args(&self, tty: bool, remote_argv: &[&str]) -> Vec<String> {
         self.args_for_command(tty, shell_words::join(remote_argv))
     }
@@ -3287,6 +3331,10 @@ impl SshSession<'_> {
         if let Some(identity) = &self.host.identity_file {
             args.push("-i".to_string());
             args.push(identity.to_string_lossy().to_string());
+        }
+        if let Some(ssh_config) = &self.host.ssh_config {
+            args.push("-F".to_string());
+            args.push(ssh_config.to_string_lossy().to_string());
         }
         for option in &self.host.ssh_options {
             args.extend(["-o".to_string(), option.clone()]);
@@ -3523,11 +3571,8 @@ impl SshSession<'_> {
         let Some(control_path) = &self.control_path else {
             return;
         };
-        let mut command = tokio::process::Command::new(&self.ssh);
+        let mut command = self.control_command(control_path);
         command
-            .kill_on_drop(true)
-            .args(["-S"])
-            .arg(control_path)
             .args(["-O", "exit"])
             .arg(self.host.destination())
             .stdout(Stdio::null())

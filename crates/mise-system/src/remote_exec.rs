@@ -35,6 +35,7 @@ pub struct ExecOptions {
 pub struct SshOverrides {
     pub port: Option<u16>,
     pub identity_file: Option<PathBuf>,
+    pub ssh_config: Option<PathBuf>,
     pub ssh_options: Vec<String>,
 }
 
@@ -48,6 +49,11 @@ pub fn apply_ssh_overrides(host: &mut RemoteHost, overrides: &SshOverrides) -> R
     if let Some(identity_file) = &overrides.identity_file {
         host.identity_file = Some(std::path::absolute(mise_util::file::replace_path(
             identity_file,
+        ))?);
+    }
+    if let Some(ssh_config) = &overrides.ssh_config {
+        host.ssh_config = Some(std::path::absolute(mise_util::file::replace_path(
+            ssh_config,
         ))?);
     }
     for option in &overrides.ssh_options {
@@ -66,6 +72,12 @@ pub fn apply_ssh_overrides(host: &mut RemoteHost, overrides: &SshOverrides) -> R
         && !identity.is_file()
     {
         bail!("identity file does not exist: {}", identity.display());
+    }
+    if let Some(ssh_config) = &host.ssh_config
+        // not `is_file`: `/dev/null` is how OpenSSH is told to read no config
+        && (!ssh_config.exists() || ssh_config.is_dir())
+    {
+        bail!("SSH config file does not exist: {}", ssh_config.display());
     }
     Ok(())
 }
@@ -751,6 +763,9 @@ mod tests {
         assert_eq!(host.port, Some(2222));
         assert_eq!(host.ssh_options, ["ProxyJump=bastion"]);
         host.identity_file = Some(PathBuf::from("/nonexistent/key"));
+        assert!(apply_ssh_overrides(&mut host, &SshOverrides::default()).is_err());
+        host.identity_file = None;
+        host.ssh_config = Some(PathBuf::from("/nonexistent/config"));
         assert!(apply_ssh_overrides(&mut host, &SshOverrides::default()).is_err());
         Ok(())
     }

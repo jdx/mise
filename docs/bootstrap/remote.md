@@ -99,6 +99,7 @@ mise_env = ["linux", "cache"]
 | `user`              | A host                         | SSH user                                                                    |
 | `port`              | A host                         | SSH port                                                                    |
 | `identity_file`     | A host                         | SSH private key                                                             |
+| `ssh_config`        | `[bootstrap.remote]` or a host | OpenSSH config file to use; see [Use your own SSH config file](#ssh-config) |
 | `ssh_options`       | A host                         | OpenSSH `-o` options, such as `ServerAliveInterval=30`                      |
 | `tags`              | A host                         | Labels that `--tag` selects                                                 |
 | `vars`              | `[bootstrap.remote]` or a host | Values for the host's templates; see [Per-host values](#per-host-values)    |
@@ -115,10 +116,10 @@ mise_env = ["linux", "cache"]
 
 These rules decide each host's final settings:
 
-- Relative `source`, `identity_file`, and `mise_bin` paths resolve from the
-  config file that declares them.
-- Top-level `source`, `mise_env`, `install_mise`, `copy_link`, and `copy_links`
-  are defaults for the hosts declared in the same config file. A host's own
+- Relative `source`, `identity_file`, `ssh_config`, and `mise_bin` paths resolve
+  from the config file that declares them.
+- Top-level `source`, `ssh_config`, `mise_env`, `install_mise`, `copy_link`, and
+  `copy_links` are defaults for the hosts declared in the same config file. A host's own
   value replaces the default, except `copy_link`, which adds to it.
   `install_mise = false` opts one host out of a default.
 - Top-level `vars` are defaults for the hosts declared in the same config
@@ -232,8 +233,8 @@ inventory order, then `--host` destinations in command-line order.
 [Several hosts](/bootstrap/remote-fleet.html#several-hosts) describes running them in parallel, stopping
 after failures, and sudo across hosts.
 
-Command-line options apply to every selected host. `--port` and `-i` replace
-the host's inventory value. `--ssh-option` adds to the host's `ssh_options` and
+Command-line options apply to every selected host. `--port`, `-i`, and `-F`
+replace the host's inventory value. `--ssh-option` adds to the host's `ssh_options` and
 is passed after them; OpenSSH uses the first value it gets for an option, so it
 cannot replace an option the inventory already sets.
 
@@ -241,6 +242,7 @@ cannot replace an option the inventory already sets.
 | ------------------------- | --------------------------------------------------------------------------- |
 | `--port <PORT>`           | SSH port                                                                    |
 | `-i`, `--identity-file`   | SSH private key                                                             |
+| `-F`, `--ssh-config`      | OpenSSH config file to read instead of `~/.ssh/config`                      |
 | `--ssh-option <OPTION>`   | One OpenSSH `-o` option, such as `ProxyJump=bastion`; repeat for more       |
 | `--connect-timeout <SEC>` | OpenSSH `ConnectTimeout` for every connection, 10 seconds unless you set it |
 
@@ -249,6 +251,44 @@ mise passes its own `ConnectTimeout` before any of these options, so a
 `--connect-timeout` instead.
 
 mise also reads your normal `~/.ssh/config` and keeps OpenSSH's host-key checks.
+
+### Use your own SSH config file {#ssh-config}
+
+If a project keeps its hosts in an SSH config file of its own, set `ssh_config`
+so mise and plain `ssh -F ssh_config` read the same file. A host then needs only
+its alias, and the user, port, key, and jump host stay in that file:
+
+```ssh-config
+# ssh_config
+Host cache
+  HostName cache.example.com
+  User ubuntu
+  Port 2222
+  IdentityFile ~/.ssh/mise-cache
+```
+
+```toml
+[bootstrap.remote]
+ssh_config = "ssh_config"
+
+[bootstrap.remote.hosts.cache]
+host = "cache"
+tags = ["production"]
+```
+
+mise passes the file to OpenSSH with `-F`, so OpenSSH does not read
+`~/.ssh/config` or the system-wide `/etc/ssh/ssh_config`. To keep your own
+settings too, add `Include ~/.ssh/config` to the file.
+
+A host's own `ssh_config` replaces the top-level one, and `-F` replaces both.
+`--host` destinations, and [`mise run --on`](/tasks/remote-execution.html) with a
+destination that is not in the inventory, use the top-level `ssh_config` of the
+most local config file that sets it, so `mise bootstrap remote --host cache`
+works without an inventory entry.
+
+mise reads `user` and `port` for
+[per-host template values](#per-host-values) from `mise.toml`, not from the SSH
+config file.
 
 ## Roll out to several hosts
 
@@ -454,9 +494,9 @@ See [GitHub relay](/bootstrap/github-relay.html).
 `mise bootstrap remote exec` runs one command on inventory hosts without
 bootstrapping them. It selects hosts and connects the same way as
 `mise bootstrap remote`: by name, `--tag`, `--all`, or `--host`, with each host's
-`user`, `port`, `identity_file`, and `ssh_options`, and the `--port`, `-i`,
-`--ssh-option`, and `--connect-timeout` overrides. Nothing is uploaded, and the
-host does not need mise.
+`user`, `port`, `identity_file`, `ssh_config`, and `ssh_options`, and the
+`--port`, `-i`, `-F`, `--ssh-option`, and `--connect-timeout` overrides. Nothing
+is uploaded, and the host does not need mise.
 
 ```sh
 # one host
