@@ -151,15 +151,21 @@ pub(in super::super) fn old_markers(
         Ok(now.duration_since(modified).is_ok_and(|age| age >= DAY))
     };
     let told = dir.join(TOLD);
-    match old(&told) {
-        Ok(false) => return Ok(None),
-        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
-        _ => (),
+    let is_due = || match old(&told) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(true),
+        is_old => is_old,
+    };
+    if !is_due()? {
+        return Ok(None);
     }
     let mut found = Vec::new();
     let Some(_lock) = try_lock(store)? else {
         return Ok(None);
     };
+    // Another command can have looked right before.
+    if !is_due()? {
+        return Ok(None);
+    }
     for marker in markers(store)? {
         if old(&marker)? && !is_ended(&marker) {
             found.push(marker);
@@ -171,7 +177,7 @@ pub(in super::super) fn old_markers(
         .truncate(false)
         .mode(0o600)
         .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(told)?
+        .open(&told)?
         .set_modified(now)?;
     Ok((!found.is_empty()).then(|| {
         format!(
