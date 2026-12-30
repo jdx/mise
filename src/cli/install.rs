@@ -344,13 +344,17 @@ impl Install {
                     pending |= Box::pin(super::flake_args::install(&config, true)).await?
                         && self.dry_run_code;
                 }
-                self.install_missing_runtimes(config.clone(), task_requests, pending)
+                let idle = self
+                    .install_missing_runtimes(config.clone(), task_requests, pending)
                     .await?;
                 if flake && !self.is_dry_run() {
                     // A postinstall hook can have changed the config, which was
                     // then read again.
-                    let config = Config::get().await.unwrap_or(config);
-                    Box::pin(super::flake_args::install(&config, false)).await?;
+                    let current = Config::get().await.unwrap_or_else(|_| config.clone());
+                    Box::pin(super::flake_args::install(&current, false)).await?;
+                    if idle && self.prepares_flake(&config) {
+                        info!("{ALL_INSTALLED}");
+                    }
                 }
             }
         };
@@ -881,12 +885,21 @@ impl Install {
         Ok(requests)
     }
 
+    /// Whether the flake shell that the config selects is prepared after the tools.
+    fn prepares_flake(&self, config: &Config) -> bool {
+        !self.system
+            && self.shared.is_none()
+            && !self.is_dry_run()
+            && crate::flake::selection(config).is_some()
+    }
+
+    /// Returns whether there was nothing to install.
     async fn install_missing_runtimes(
         &self,
         config: Arc<Config>,
         mut task_requests: Vec<ToolRequest>,
         packages_pending: bool,
-    ) -> jdx_err::Result<()> {
+    ) -> jdx_err::Result<bool> {
         let mut monorepo_union = if self.monorepo {
             Some(config.monorepo_install_union().await?)
         } else {
@@ -1011,7 +1024,10 @@ impl Install {
                 progress.finish(vec![]);
             }
             measure!("run_postinstall_hook", {
-                info!("all tools are installed");
+                // The flake shell can still fail, so [Self::run] says it after that.
+                if !self.prepares_flake(&config) {
+                    info!("{ALL_INSTALLED}");
+                }
                 if !self.is_dry_run() {
                     // No reshim follows, and this may be the first mise sees of the project.
                     Box::pin(crate::shims::ensure_static_shims(&install_config)).await;
@@ -1086,7 +1102,7 @@ impl Install {
             {
                 return Err(exit::request(1));
             }
-            return combine_with_skills(install_error, &skills.failed);
+            return combine_with_skills(install_error, &skills.failed).map(|()| !has_work);
         }
 
         // An `always` postinstall on an existing tool is a successful request,
@@ -1159,6 +1175,7 @@ impl Install {
             combine_install_and_rebuild(install_error, rebuild_result.and(settled)),
             &skills.failed,
         )
+        .map(|()| !has_work)
     }
 
     async fn effective_config(
@@ -1245,6 +1262,8 @@ pub(super) fn combine_install_and_rebuild(install: Result<()>, rebuild: Result<(
         (Ok(()), rebuild) => rebuild,
     }
 }
+
+const ALL_INSTALLED: &str = "all tools are installed";
 
 /// Fail an install that left declared skills unfetched, once everything else
 /// is installed, keeping the reason any tool failed ahead of it.

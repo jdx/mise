@@ -210,6 +210,18 @@ pub fn effective_minimum_release_age_for_tool(
     .and_then(|(_, _, age)| age)
 }
 
+/// Whether `before` is only the built-in default, and not from an option, a setting or a flag.
+/// `minimum_release_age` is the tool's option.
+pub(crate) fn is_default_cutoff(
+    backend_arg: &BackendArg,
+    minimum_release_age: Option<&str>,
+    before: Timestamp,
+) -> bool {
+    CLI_MINIMUM_RELEASE_AGE_CUTOFF.lock().unwrap().is_none()
+        && resolve_before_date_for_tool_with_source(backend_arg, None, minimum_release_age)
+            .is_ok_and(|cutoff| cutoff == Some((before, BeforeDateSource::Default)))
+}
+
 /// The configured `minimum_release_age` value, but only when it is what
 /// produced `before`.
 ///
@@ -457,9 +469,10 @@ fn release_is_eligible_at(created_at: Timestamp, now: Timestamp, age: &Span) -> 
 mod tests {
     use super::{
         BeforeDateSource, DEFAULT_MINIMUM_RELEASE_AGE, effective_minimum_release_age_for_tool,
-        format_hidden_release_details, list_window_for_cutoff, minimum_release_age_label,
-        release_age_list_window, release_is_eligible_at, resolve_before_date,
-        resolve_before_date_for_tool, resolve_before_date_for_tool_with_source,
+        format_hidden_release_details, is_default_cutoff, list_window_for_cutoff,
+        minimum_release_age_label, release_age_list_window, release_is_eligible_at,
+        resolve_before_date, resolve_before_date_for_tool,
+        resolve_before_date_for_tool_with_source,
     };
     use crate::args::BackendArg;
     use crate::config::SettingsExt;
@@ -827,6 +840,30 @@ mod tests {
             minimum_release_age_label(&ba, Some("7d"), flag_cutoff),
             None
         );
+    }
+
+    #[test]
+    fn test_only_the_built_in_default_is_the_default_cutoff() {
+        let _settings = crate::test::SettingsGuard::lock();
+        Settings::reset(None);
+        let ba: BackendArg = "nix:jq".into();
+        let default = resolve_before_date_for_tool(&ba, None, None)
+            .unwrap()
+            .unwrap();
+        assert!(is_default_cutoff(&ba, None, default));
+        // A value that the user set is theirs, also if it is as long as the default.
+        assert!(!is_default_cutoff(
+            &ba,
+            Some(DEFAULT_MINIMUM_RELEASE_AGE),
+            default
+        ));
+        let flag: Timestamp = "2024-01-02T03:04:05Z".parse().unwrap();
+        assert!(!is_default_cutoff(&ba, None, flag));
+        let mut partial = SettingsPartial::empty();
+        partial.minimum_release_age = Some(DEFAULT_MINIMUM_RELEASE_AGE.to_string());
+        Settings::reset(Some(partial));
+        assert!(!is_default_cutoff(&ba, None, default));
+        Settings::reset(None);
     }
 
     #[test]

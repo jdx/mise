@@ -45,6 +45,15 @@ unset CI GITHUB_ACTIONS GITHUB_ACTION
 assert_fail_contains "mise nix lock" "untrusted flake project"
 assert_fail_contains "mise nix lock --check" "untrusted flake project"
 assert_fail_contains "mise nix update" "untrusted flake project"
+# Plain `mise trust` trusts no flake, but names the command that does.
+mkdir ../only
+cp flake.nix ../only
+only="mise -C ../only trust"
+assert_contains "$only 2>&1" 'is not trusted either. Review it, then run `mise trust '
+assert_fail_contains "mise -C ../only nix lock" "untrusted flake project"
+assert_not_contains "MISE_EXPERIMENTAL=0 $only 2>&1" "flake"
+assert_succeed "$only ../only"
+assert_not_contains "$only 2>&1" "flake"
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 assert_fail_contains "MISE_SAFE=1 mise nix lock" "safe mode"
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix lock" "experimental"

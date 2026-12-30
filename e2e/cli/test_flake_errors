@@ -56,6 +56,10 @@ git init -q
 git add .
 assert_fail_contains "mise nix eval" "flake.lock is missing"
 assert_fail_contains "mise nix eval" "mise nix lock $(pwd -P)"
+# That is all there is to say, and no tool is involved.
+assert_not_contains "mise nix eval 2>&1 || true" "lock declaration"
+assert_fail_contains "MISE_FLAKE=. mise install" "flake.lock is missing"
+assert_not_contains "MISE_FLAKE=. mise install 2>&1 || true" "all tools are installed"
 cat >flake.lock <<'JSON'
 {"version":7,"root":"root","nodes":{"root":{"inputs":{"dep":"dep"}},"dep":{"original":{"type":"path","path":"./dep"},"locked":{"type":"path","path":"./dep"},"parent":[]}}}
 JSON

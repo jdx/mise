@@ -642,19 +642,22 @@ fn explain(
         let shell_dir = quoted(&dir.to_string_lossy());
         let write = lock::command(project, &dir);
         let lock_name = display_path(&lock);
-        return error.wrap_err(if !lock.exists() {
-            format!("{lock_name} is missing. Run {write} to create it")
-        } else if !lock_is_used {
-            format!(
+        // Without a lock, the first input that it lacks says nothing more.
+        if !lock.exists() {
+            debug!("{error:#}");
+            return err!("{lock_name} is missing. Run {write} to create it");
+        }
+        if !lock_is_used {
+            debug!("{error:#}");
+            return err!(
                 "{lock_name} is not in the Git index, so the flake cannot use it. Run \
                  `git -C {shell_dir} add -f flake.lock`"
-            )
-        } else {
-            format!(
-                "flake.nix uses an input that {lock_name} does not have. Check that `inputs` \
-                 in flake.nix declares every input that `outputs` takes, then run {write}"
-            )
-        });
+            );
+        }
+        return error.wrap_err(format!(
+            "flake.nix uses an input that {lock_name} does not have. Check that `inputs` \
+             in flake.nix declares every input that `outputs` takes, then run {write}"
+        ));
     }
     if can_raise_limits && text.contains("evaluator limits") {
         return error.wrap_err(format!(
@@ -723,6 +726,13 @@ fn authorize(
         config_file::project_dir_trust_hint(root)
     );
     refuse_trust_across_ignored(root)
+}
+
+/// The root of the flake project around the current directory, if it is not trusted. This reads
+/// only directory entries.
+pub fn untrusted_project() -> Option<PathBuf> {
+    let found = project::Location::find(Path::new("."), false).ok()?;
+    (!config_file::is_trusted(&found.root)).then_some(found.root)
 }
 
 /// Find the local flake that `reference` names, in a project the user trusts,
@@ -873,7 +883,10 @@ fn evaluate_project<T, A>(
         Target::App => Installable::App((!output.is_empty()).then_some(output)),
         Target::DevShell => Installable::DevShell((!output.is_empty()).then_some(output)),
     };
+    // A saved evaluation repeats no warning.
+    let fresh = std::cell::Cell::new(false);
     let resolved = if let Some(grants) = grants {
+        fresh.set(true);
         let offline = Settings::get().offline();
         let inputs = verify_inputs()?;
         let resolved = root.resolve_with_sources_trusted_with_fetches(
@@ -903,6 +916,7 @@ fn evaluate_project<T, A>(
         Selection::Git(resolved.map_err(failed)?)
     } else {
         let evaluate = || {
+            fresh.set(true);
             let inputs = verify_inputs()?;
             #[cfg(target_os = "linux")]
             let traced = root.resolve_with_imports_traced(
@@ -943,8 +957,8 @@ fn evaluate_project<T, A>(
     };
     show_separate();
     let ignored = &resolved.resolved().ignored_nix_config;
-    if !ignored.is_empty() {
-        warn!("Ignored untrusted flake settings {}", ignored.join(", "));
+    if fresh.get() && !ignored.is_empty() {
+        warn!("{}", ignored_settings(ignored));
     }
     finish(
         resolved,
@@ -954,6 +968,39 @@ fn evaluate_project<T, A>(
         (&fetched, &cache),
         approvals,
     )
+}
+
+/// What it means that mise does not use the settings `names` of a flake's `nixConfig`.
+fn ignored_settings(names: &[&str]) -> String {
+    let caches = (names.iter()).any(|name| name.ends_with("substituters"));
+    let effect = if caches {
+        ". Only cache.nixos.org is used, so mise has to build what only the flake's own cache has"
+    } else {
+        ""
+    };
+    format!(
+        "mise ignores the flake's `nixConfig` settings {}{effect}",
+        names.join(", ")
+    )
+}
+
+#[cfg(test)]
+mod ignored_settings_tests {
+    use super::ignored_settings;
+
+    #[test]
+    fn a_cache_that_is_not_used_says_what_that_means() {
+        assert_eq!(
+            ignored_settings(&["extra-substituters", "extra-trusted-public-keys"]),
+            "mise ignores the flake's `nixConfig` settings extra-substituters, \
+             extra-trusted-public-keys. Only cache.nixos.org is used, so mise has to build what \
+             only the flake's own cache has"
+        );
+        assert_eq!(
+            ignored_settings(&["sandbox"]),
+            "mise ignores the flake's `nixConfig` settings sandbox"
+        );
+    }
 }
 
 #[cfg(test)]
