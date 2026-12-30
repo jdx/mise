@@ -487,10 +487,14 @@ fn interrupt_vendoring(when: &str) -> Result<()> {
         if when != "download" {
             scope.spawn(|| {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-                while !runs() && std::time::Instant::now() < deadline {
+                // The build has to end in any case. Without a start, the test fails after it.
+                while std::time::Instant::now() < deadline {
+                    if runs() {
+                        *started.lock().unwrap() = Some(std::time::Instant::now());
+                        break;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                *started.lock().unwrap() = Some(std::time::Instant::now());
                 match when {
                     // As mise's handler for Ctrl+C.
                     "SIGINT" => drop(cancel::mark()),
@@ -532,7 +536,10 @@ fn interrupt_vendoring(when: &str) -> Result<()> {
         panic!("it was not interrupted");
     };
     let error = format!("{error:#}");
-    let started = started.into_inner().unwrap().expect(&error);
+    let started = started
+        .into_inner()
+        .unwrap()
+        .expect("the program did not start");
     assert!(started.elapsed().as_secs() < 5, "{error}");
     assert!(mise_util::wind_down::interrupted(), "{error}");
     assert!(!runs(), "{error}");

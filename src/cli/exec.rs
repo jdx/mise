@@ -286,8 +286,8 @@ impl Exec {
             "--flake and MISE_FLAKE cannot be combined with sandbox restrictions yet"
         );
         if self.sandbox_config().is_active() && !self.flake.no_flake {
-            if crate::flake::selection(&config).is_some() {
-                crate::flake::left_out_of_sandbox("the command");
+            if let Some(selection) = crate::flake::selection(&config) {
+                crate::flake::left_out_of_sandbox("the command", &selection);
             }
             self.flake.no_flake = true;
         }
@@ -311,7 +311,9 @@ impl Exec {
                 super::shim::apply_native_shim_command_wrapper(&mut config, &mut ts, command)
                     .await?
         {
-            return self.run_with_command_wrapper(config, ts, wrapper_env).await;
+            return self
+                .run_with_command_wrapper(config, ts, wrapper_env, layer)
+                .await;
         }
         // A native shim gets what `which_shim` gives a shim that is mise itself: the tool that
         // provides the command. The user typed the tool's name, not `mise exec`, so
@@ -371,6 +373,7 @@ impl Exec {
         self,
         config: Arc<Config>,
         ts: Toolset,
+        layer: Option<FlakeLayer>,
     ) -> jdx_err::Result<()> {
         self.run_with_context(
             config,
@@ -378,7 +381,7 @@ impl Exec {
             ResolveOptions::default(),
             false,
             BTreeMap::new(),
-            None,
+            layer,
         )
         .await
     }
@@ -416,6 +419,7 @@ impl Exec {
         config: Arc<Config>,
         ts: Toolset,
         wrapper_env: BTreeMap<String, String>,
+        layer: Option<FlakeLayer>,
     ) -> jdx_err::Result<()> {
         self.run_with_context(
             config,
@@ -423,7 +427,7 @@ impl Exec {
             ResolveOptions::default(),
             false,
             wrapper_env,
-            None,
+            layer,
         )
         .await
     }
@@ -679,6 +683,10 @@ impl Exec {
                     crate::shims::ACTIVE_WRAPPERS_ENV.into(),
                     active_wrappers.clone(),
                 );
+            }
+            // Or its shims would repeat the messages about the flake shell.
+            if let Ok(shown) = env::var(crate::flake::SHOWN_ENV) {
+                env.insert(crate::flake::SHOWN_ENV.into(), shown);
             }
         }
         // The grants go in after the sandbox filter: under deny-env it copies allow_env names

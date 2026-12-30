@@ -29,7 +29,9 @@ fn builds() -> MutexGuard<'static, Builds> {
 /// A build with builders. Make it before the first one starts, and drop it after what the
 /// build leaves behind is cleaned up: an interrupted mise waits for that.
 #[must_use]
-pub(in super::super) struct Build(#[allow(dead_code)] wind_down::Guard);
+pub(in super::super) struct Build {
+    _guard: wind_down::Guard,
+}
 
 /// It is an error if mise already exits, as it no longer waits for a build then.
 pub(in super::super) fn build() -> Result<Build> {
@@ -42,7 +44,7 @@ pub(in super::super) fn build() -> Result<Build> {
         // Without the thread a signal still ends mise, and the builder goes on.
         builds.watched = std::thread::Builder::new().spawn(watch).is_ok();
     }
-    Ok(Build(guard))
+    Ok(Build { _guard: guard })
 }
 
 impl Drop for Build {

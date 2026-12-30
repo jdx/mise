@@ -7,6 +7,7 @@ use crate::config::{
     load_command_wrappers,
 };
 use crate::file::display_path;
+use crate::flake::FlakeLayer;
 use crate::request_exit;
 use crate::sandbox::SandboxConfig;
 use crate::shims::*;
@@ -91,25 +92,53 @@ pub(crate) async fn handle_shim() -> Result<()> {
     let handed_off = |bin: &Path| fallback_chain.handed_off_to(bin_name, bin);
     #[cfg(not(unix))]
     let handed_off = |_: &Path| false;
-    let (mut command, mut ts) =
-        which_shim(&mut config, &env::MISE_BIN_NAME, &args, &handed_off).await?;
+    let completing =
+        is_offline_completion(command_name_without_exe_suffix(&env::MISE_BIN_NAME), &args);
+    // Completion gets no shell: a message about it would land on the line being typed.
+    let layer = match completing {
+        true => None,
+        false => {
+            let sandboxed = SandboxConfig::from_settings_and_cli(
+                &Settings::get().sandbox,
+                false,
+                SandboxConfig::default(),
+            )
+            .is_active();
+            crate::flake::shim_layer(&config, bin_name, sandboxed).await
+        }
+    };
+    let (mut command, mut ts) = which_shim(
+        &mut config,
+        &env::MISE_BIN_NAME,
+        &args,
+        layer.as_ref(),
+        &handed_off,
+    )
+    .await?;
     // A due `auto_update` upgrades this shim's tool before it runs, so look
     // the binary up again to launch the new version. Never while completing.
     // Nor for a shim that only passes the command on: the binary it runs is not this shim's tool.
     let shim_name = command_name_without_exe_suffix(&env::MISE_BIN_NAME);
     if !matches!(command, ShimCommand::PathLookup(_))
-        && !is_offline_completion(shim_name, &args)
+        && !completing
         && super::tool_update::update_before_launch(&config, &ts, shim_name).await
     {
         config = Config::reset().await?;
-        (command, ts) = which_shim(&mut config, &env::MISE_BIN_NAME, &args, &handed_off).await?;
+        (command, ts) = which_shim(
+            &mut config,
+            &env::MISE_BIN_NAME,
+            &args,
+            layer.as_ref(),
+            &handed_off,
+        )
+        .await?;
     }
     let (bin, wrapper) = match command {
         ShimCommand::Tool(bin) => (bin, None),
         ShimCommand::Wrapper(wrapper, daemons) => {
             // Completing a word must not start anything.
             if let Some(daemons) = daemons
-                && !is_offline_completion(shim_name, &args)
+                && !completing
             {
                 daemons.start(&config).await?;
             }
@@ -164,8 +193,14 @@ pub(crate) async fn handle_shim() -> Result<()> {
             &ts,
             shim_name,
             &wrapper,
-            is_offline_completion(shim_name, &env::ARGS.read().unwrap()),
+            layer.as_ref(),
+            completing,
         );
+        // A terminal that inherited this one's session has not seen the warning.
+        #[cfg(nix_store)]
+        if layer.as_ref().is_some_and(|layer| layer.needs_warning) {
+            replay::disarm("the flake shell needs a warning");
+        }
         exec.run_with_command_wrapper(
             config,
             ts,
@@ -178,10 +213,11 @@ pub(crate) async fn handle_shim() -> Result<()> {
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect(),
             ),
+            layer,
         )
         .await?;
     } else {
-        exec.run_with_toolset(config, ts).await?;
+        exec.run_with_toolset(config, ts, layer).await?;
     }
     Err(request_exit(0))
 }
@@ -258,15 +294,16 @@ pub(crate) async fn require_lock_entries_for_command(
 
 /// Whether a selected but uninstalled tool version may provide `shim_name`: it is named after the
 /// command, the registry lists the command as one of its bins, or another installed version of
-/// the same tool provides it. Lookup errors count as "no" so a leftover wrapper still falls
-/// through.
+/// the same tool provides it. One that the flake shell hides doesn't count. Lookup errors count
+/// as "no" so a leftover wrapper still falls through.
 async fn missing_version_may_provide(
     config: &Arc<Config>,
     ts: &Toolset,
     shim_name: &str,
     bin_name: &str,
 ) -> bool {
-    let missing = ts.list_missing_versions(config).await;
+    let mut missing = ts.list_missing_versions(config).await;
+    missing.retain(ts.not_hidden_by_flake(shim_name));
     if missing.is_empty() {
         return false;
     }
@@ -726,6 +763,7 @@ async fn which_shim(
     config: &mut Arc<Config>,
     bin_name: &str,
     args: &[String],
+    layer: Option<&FlakeLayer>,
     handed_off: &(dyn Fn(&Path) -> bool + Sync),
 ) -> Result<(ShimCommand, Toolset)> {
     let shim_name = command_name_without_exe_suffix(bin_name);
@@ -747,6 +785,9 @@ async fn which_shim(
         .await?;
     if !completion_offline {
         require_lock_entries_for_command(config, &ts, shim_name).await?;
+    }
+    if let Some(layer) = layer {
+        super::flake_args::apply(layer, &mut ts);
     }
     if let Some((wrapper, daemons)) =
         command_wrapper_for(config, &mut ts, shim_name, &args[1..], !completion_offline).await?
@@ -848,6 +889,19 @@ async fn which_shim(
                 return Ok((ShimCommand::Tool(bin), ts));
             }
         }
+    }
+    // No installed tool above the flake shell has the command, and the ones below it don't
+    // count. Look it up on the `PATH` that mise composes, as `mise x` does. For a missing tool
+    // of the project, the shell stands in where a system program would.
+    if ts
+        .flake
+        .as_ref()
+        .is_some_and(|flake| flake.provides(shim_name))
+        && (Settings::get().not_found_system_fallback
+            || !missing_version_may_provide(config, &ts, shim_name, bin_name).await)
+    {
+        trace!("shim[{bin_name}] looked up as mise x does: the flake shell has one");
+        return Ok((ShimCommand::Tool(PathBuf::from(shim_name)), ts));
     }
     // fallback for "system"
     // A wrapper shim left by another project must not turn a plain command into an error.

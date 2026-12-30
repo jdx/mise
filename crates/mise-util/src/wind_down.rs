@@ -4,7 +4,8 @@
 //! While a [`Guard`] lives, the first Ctrl-C, SIGTERM or SIGHUP only sets
 //! [`requested`]. The one who made the guard then ends its work and drops it, and mise
 //! exits as it always does for that signal. It waits for no longer than [`LIMIT`], and a
-//! second signal ends it at once.
+//! second signal ends it at once. A Ctrl-C that only stops what a command runs, as the first
+//! one in `mise run`, doesn't count for that.
 //!
 //! After SIGTERM or SIGHUP it waits longer for a program that the user started, see
 //! [`program`]: the program gets the signal too, and only the user knows how long it needs.
@@ -163,7 +164,7 @@ pub fn exit_if_terminated() {
 }
 
 mod termination {
-    use super::{Ordering, TERMINATED_AT, TERMINATION};
+    use super::{ENDING, Ordering, TERMINATED_AT, TERMINATION};
     use nix::libc;
     use std::sync::Mutex;
     use std::time::Duration;
@@ -181,6 +182,11 @@ mod termination {
     /// when the shell ends. A service manager can send one right after SIGTERM.
     const ONE_HANGUP: i64 = 1000;
 
+    /// The parts of a time have 32 bits on some platforms.
+    fn wide(part: impl Into<i64>) -> i64 {
+        part.into()
+    }
+
     fn now() -> i64 {
         let mut now = libc::timespec {
             tv_sec: 0,
@@ -188,9 +194,7 @@ mod termination {
         };
         // SAFETY: async-signal-safe, and `now` is writable.
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
-        #[allow(clippy::unnecessary_cast)]
-        let (secs, nanos) = (now.tv_sec as i64, now.tv_nsec as i64);
-        secs * 1000 + nanos / 1_000_000
+        wide(now.tv_sec) * 1000 + wide(now.tv_nsec) / 1_000_000
     }
 
     /// Only makes calls that are safe in a signal handler.
@@ -198,11 +202,15 @@ mod termination {
         // The time first, as another thread can get the next signal meanwhile.
         let _ = TERMINATED_AT.compare_exchange(0, now(), Ordering::SeqCst, Ordering::SeqCst);
         let first = TERMINATION.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
-        if first.is_ok() {
-            return;
-        }
-        if signal != libc::SIGHUP || now() - TERMINATED_AT.load(Ordering::SeqCst) >= ONE_HANGUP {
-            // The second one. It is blocked until this returns, and then ends mise.
+        let second = match first {
+            // Ctrl-C ends mise already.
+            Ok(_) => ENDING.load(Ordering::SeqCst),
+            Err(_) => {
+                signal != libc::SIGHUP || now() - TERMINATED_AT.load(Ordering::SeqCst) >= ONE_HANGUP
+            }
+        };
+        if second {
+            // It is blocked until this returns, and then ends mise.
             // SAFETY: all calls are async-signal-safe.
             unsafe {
                 // The signal would do nothing there, see `exit_if_terminated`.
@@ -266,7 +274,8 @@ mod termination {
 
     pub(super) async fn received() {
         loop {
-            STARTED.notified().await;
+            // First, as a future that was dropped can have used up the notification of a guard
+            // that still lives.
             while super::active() {
                 if super::termination_signal().is_some() {
                     return;
@@ -276,6 +285,8 @@ mod termination {
             if super::termination_signal().is_some() {
                 return;
             }
+            // Also returns at once if a guard was made since.
+            STARTED.notified().await;
         }
     }
 }
@@ -297,6 +308,89 @@ mod tests {
             libc::sigaction(signal, std::ptr::null(), &mut action);
             action.sa_sigaction == libc::SIG_DFL
         }
+    }
+
+    /// Run this test in a process of its own, as the state is that of the process. Returns how
+    /// that ended, or `None` in that process.
+    fn alone(name: &str) -> Option<std::process::Output> {
+        const TASK: &str = "MISE_TEST_WIND_DOWN";
+        if std::env::var_os(TASK).is_some() {
+            return None;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--test-threads=1"])
+            .env(TASK, "1")
+            .output();
+        Some(output.unwrap())
+    }
+
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_all().build().unwrap().block_on(future)
+    }
+
+    /// As in `mise run`, where the first Ctrl-C drops the future and the next one is made.
+    #[test]
+    fn a_termination_is_noticed_after_a_dropped_wait() {
+        if let Some(output) = alone("a_termination_is_noticed_after_a_dropped_wait") {
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let work = guard();
+        block_on(async {
+            let short = Duration::from_millis(20);
+            assert!(tokio::time::timeout(short, terminated()).await.is_err());
+            // SAFETY: the guard has installed a handler.
+            unsafe { libc::raise(libc::SIGTERM) };
+            let long = Duration::from_secs(10);
+            tokio::time::timeout(long, terminated()).await.unwrap();
+            // Also if the work has ended by then.
+            drop(work);
+            tokio::time::timeout(long, terminated()).await.unwrap();
+        });
+    }
+
+    /// Only a Ctrl-C that ends mise is the first signal.
+    #[test]
+    fn a_termination_after_an_ending_interrupt_ends_mise_at_once() {
+        use std::os::unix::process::ExitStatusExt;
+        let name = "a_termination_after_an_ending_interrupt_ends_mise_at_once";
+        if let Some(output) = alone(name) {
+            assert_eq!(output.status.signal(), Some(libc::SIGTERM), "{output:?}");
+            return;
+        }
+        let _work = guard();
+        crate::cancel::mark();
+        // SAFETY: the guard has installed a handler.
+        unsafe { libc::raise(libc::SIGTERM) };
+        assert_eq!(termination_signal(), Some(libc::SIGTERM));
+        TERMINATION.store(0, Ordering::SeqCst);
+        block_on(async {
+            let short = Duration::from_millis(20);
+            assert!(tokio::time::timeout(short, finished()).await.is_err());
+        });
+        // SAFETY: as above.
+        unsafe { libc::raise(libc::SIGTERM) };
+    }
+
+    /// The end of the guarded work waits for mise to exit, and mise must not wait for that.
+    #[test]
+    fn mise_exits_while_the_guarded_work_waits() {
+        if let Some(output) = alone("mise_exits_while_the_guarded_work_waits") {
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let work = guard();
+        let work = std::thread::spawn(move || {
+            wait_for(&ENDING, LIMIT);
+            crate::cancel::mark();
+            drop(work);
+            // Not so if it gave up waiting.
+            LEFT.load(Ordering::SeqCst)
+        });
+        assert!(block_on(finished()));
+        leave();
+        assert!(work.join().unwrap());
     }
 
     // One test, as the state is that of the process.

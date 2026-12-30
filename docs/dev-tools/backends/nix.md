@@ -553,8 +553,10 @@ question. Read a flake from somebody else before you run them in its folder.
 
 From then on [`mise activate`](/cli/activate.html) loads the shell when you enter
 the project and unloads it when you leave, and `mise exec`, `mise run`, and
-`mise env` use it without a flag. A `flake.nix` without `[flake]` changes
-nothing.
+`mise env` use it without a flag. [Shims](/dev-tools/shims.html) and
+[command wrappers](/dev-tools/shims.html#command-wrappers) run their command with it
+too, so editors and scripts that use shims get it. A `flake.nix` without
+`[flake]` changes nothing.
 
 | `shell`      | Development shell                                     |
 | ------------ | ----------------------------------------------------- |
@@ -976,15 +978,16 @@ not certain in most containers, on a network or shared folder, without a valid
 If a file like this is older than a day and no mise command uses the store, mise warns about it
 at most once a day.
 
-On Linux, Ctrl+C, `SIGTERM` and `SIGHUP` end a build in order, so they leave no such file. On macOS
-they end the builder and remove its folders in `/tmp`, but the file stays, as a process that
-detached itself can't be found there. A second Ctrl+C exits without waiting for the build.
+On Linux, Ctrl+C, `SIGTERM` and `SIGHUP` end a build in order. mise then removes the file if it can
+confirm that everything has ended. Otherwise the file stays, and you clear it as described above. On
+macOS they end the builder and remove its folders in `/tmp`, but the file always stays, as a process
+that detached itself can't be found there. A second signal exits without waiting for the build.
 
 `mise nix run` passes `SIGTERM` and `SIGHUP` on to the program and waits until it has ended,
 however long that takes. So does `mise nix dev` on Linux. If the program ignores the signal, send
-it again to make mise exit without waiting. The file then stays. Closing the terminal ends both in
-order as well. If the program leaves something running in the background on Linux, mise removes
-the file once that has ended too.
+it again to make mise exit without waiting (`SIGHUP` only after a second). The file then stays.
+Closing the terminal ends both in order as well. If the program leaves something running in the
+background on Linux, mise removes the file once that has ended too.
 
 On macOS, the file always stays after such a signal or a closed terminal, because mise can't be sure
 there that everything the program started has ended. This is the case for `mise nix run`, and for

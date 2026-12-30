@@ -276,10 +276,9 @@ pub fn activation(config: &Config, can_warn: bool) -> Activation {
     let _ = can_warn;
     #[cfg(not(nix_store))]
     Activation {
-        notices: vec![Notice::from(format!(
-            "{FLAKE_ENV}={} needs mise's Nix backend, on Linux or macOS",
-            selection.reference
-        ))],
+        notices: vec![needs_backend(&selection)],
+        // Which the terminal's session needs to tell what it has shown.
+        watch: Some(Watch::new(None, vec![])),
         ..Default::default()
     }
 }
@@ -293,18 +292,98 @@ pub fn can_load_now(can_warn: bool) -> bool {
     can_warn && last.is_some_and(Watch::left_out)
 }
 
+/// That this mise cannot use the shell. Only `MISE_FLAKE` selects one there.
+#[cfg(not(nix_store))]
+fn needs_backend(selection: &Selection) -> Notice {
+    Notice::from(format!(
+        "{FLAKE_ENV}={} needs mise's Nix backend, on Linux or macOS",
+        selection.reference
+    ))
+}
+
 /// Whether the activated shell that started this process already printed
-/// `notice`, so a command in it need not repeat it.
-#[cfg(nix_store)]
+/// `notice`, or a shim that did, so a command in it need not repeat it.
 pub(crate) fn already_shown(notice: &Notice) -> bool {
     crate::hook_env::PREV_SESSION
         .flake
         .as_ref()
         .is_some_and(|watch| watch.notices.contains(&notice.mark))
+        || std::env::var(SHOWN_ENV)
+            .is_ok_and(|shown| shown.split(',').any(|mark| mark == notice.mark))
+}
+
+/// The marks of the notices that the shims around a command printed. A build
+/// can start a compiler's shim a thousand times.
+pub const SHOWN_ENV: &str = "__MISE_FLAKE_SHOWN";
+
+/// Print `notice` unless it was [already_shown].
+fn show(notice: &Notice) {
+    if already_shown(notice) {
+        return;
+    }
+    warn_once!("{}", notice.text);
+    if *crate::env::IS_RUNNING_AS_SHIM {
+        let shown = match std::env::var(SHOWN_ENV) {
+            Ok(shown) => format!("{shown},{}", notice.mark),
+            Err(_) => notice.mark.clone(),
+        };
+        crate::env::set_var(SHOWN_ENV, shown);
+    }
+}
+
+/// The project's flake shell, or the one of `MISE_FLAKE`, for the command that
+/// the shim `name` runs. It is the shell as last prepared, as at the prompt: a
+/// shim evaluates, downloads and builds nothing. What is wrong with it is a
+/// message, and the command runs without it.
+pub async fn shim_layer(config: &Arc<Config>, name: &str, sandboxed: bool) -> Option<FlakeLayer> {
+    let selection = selection(config)?;
+    #[cfg(not(nix_store))]
+    {
+        let _ = (name, sandboxed);
+        show(&needs_backend(&selection));
+        None
+    }
+    #[cfg(nix_store)]
+    last_layer_or_notice(config, &selection, name, sandboxed).await
+}
+
+#[cfg(nix_store)]
+async fn last_layer_or_notice(
+    config: &Arc<Config>,
+    selection: &Selection,
+    name: &str,
+    sandboxed: bool,
+) -> Option<FlakeLayer> {
+    if sandboxed {
+        left_out_of_sandbox(name, selection);
+        return None;
+    }
+    let usable = |layer: &FlakeLayer| -> Result<()> {
+        layer_env(layer).apply(&mut Default::default(), &mut Default::default())?;
+        layer.share_with_children()
+    };
+    let layer = selected_layer(config, selection, false).await;
+    match layer.and_then(|layer| {
+        layer
+            .map(|layer| usable(&layer).map(|()| layer))
+            .transpose()
+    }) {
+        Ok(layer) => layer,
+        Err(err) => {
+            let (reference, why) = (&selection.reference, format!("{err:#}"));
+            show(&Notice::marked(
+                format!("{name} runs without the flake shell {reference}: {why}"),
+                crate::hash::hash_to_str(&(reference, &why)),
+            ));
+            None
+        }
+    }
 }
 
 #[cfg(nix_store)]
 pub use crate::backend::nix_flake::FlakeLayer;
+#[cfg(nix_store)]
+pub use crate::backend::nix_flake::Inputs;
 
 /// No flake layer is available without the Nix backend.
 #[cfg(not(nix_store))]
@@ -313,6 +392,23 @@ pub enum FlakeLayer {}
 #[cfg(not(nix_store))]
 impl FlakeLayer {
     pub fn share_with_children(&self) -> Result<()> {
+        match *self {}
+    }
+
+    #[cfg(unix)]
+    pub fn inputs(&self) -> Inputs {
+        match *self {}
+    }
+}
+
+/// The inputs of a [FlakeLayer].
+#[cfg(all(unix, not(nix_store)))]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum Inputs {}
+
+#[cfg(all(unix, not(nix_store)))]
+impl Inputs {
+    pub fn share_with_children(&self) -> Option<()> {
         match *self {}
     }
 }
@@ -382,9 +478,7 @@ pub async fn selected_layer(
             Ok(_) => unreachable!("one of the two applies"),
             Err(missing) => (None, vec![missing.into()]),
         };
-        for notice in notices.iter().filter(|notice| !already_shown(notice)) {
-            warn_once!("{}", notice.text);
-        }
+        notices.iter().for_each(show);
         Ok(layer)
     }
     #[cfg(not(nix_store))]
@@ -420,10 +514,13 @@ pub fn may_prepare(auto_install: bool) -> bool {
 /// Say that a sandboxed command goes without the project's flake shell, whose
 /// inputs the sandbox does not grant yet. One the user selected for the command
 /// is an error instead.
-pub fn left_out_of_sandbox(what: &str) {
-    warn!(
-        "{what} runs without the project's flake shell: [flake] cannot be combined with sandbox restrictions yet"
-    );
+pub fn left_out_of_sandbox(what: &str, selection: &Selection) {
+    show(&Notice::marked(
+        format!(
+            "{what} runs without the project's flake shell: [flake] cannot be combined with sandbox restrictions yet"
+        ),
+        crate::hash::hash_to_str(&("sandbox", &selection.reference)),
+    ));
 }
 
 /// The layer's environment, for a toolset's [crate::toolset::Toolset::flake].
@@ -544,6 +641,20 @@ mod tests {
             assert_eq!(reference(root, &shell).as_deref(), Some(expected));
         }
         assert_eq!(reference(root, &FlakeShell::Off), None);
+    }
+
+    #[cfg(not(nix_store))]
+    #[test]
+    fn a_shell_without_the_backend_is_reported_once() {
+        let selection = Selection {
+            reference: "/reported/once".into(),
+            project: None,
+        };
+        show(&needs_backend(&selection));
+        show(&needs_backend(&selection));
+        let stderr = crate::output::tests::STDERR.lock().unwrap();
+        let text = "MISE_FLAKE=/reported/once needs mise's Nix backend";
+        assert_eq!(stderr.join("\n").matches(text).count(), 1);
     }
 
     #[test]

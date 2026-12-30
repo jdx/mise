@@ -10,6 +10,9 @@
 //! A program that the user started in a sandbox is not killed: SIGTERM and SIGHUP are passed
 //! on to it, and mise waits until it has ended.
 //!
+//! What is killed or gets a signal only has to be seen. The proof also needs a `/proc` that
+//! shows every process, see [Processes::read_all].
+//!
 //! macOS has neither of the two. A process there can leave its process group and its
 //! parent, and then nothing connects it with the build. So the marker stays there.
 use jdx_err::{Result, ensure};
@@ -23,6 +26,8 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(50);
+/// How long to look for the program in a `/proc` that can hide it.
+const UNSEEN: Duration = Duration::from_secs(2);
 
 static BUILDS: Mutex<Builds> = Mutex::new(Builds {
     count: 0,
@@ -147,16 +152,21 @@ fn watch() {
             continue;
         }
         if program {
-            let Ok(processes) = Processes::read() else {
-                continue;
-            };
+            let asked = *asked.get_or_insert_with(Instant::now);
+            let processes = Processes::read();
             // Ctrl-C can follow a signal that the program ignores.
             if mise_util::cancel::is_cancelled() {
-                if kill {
+                if kill && let Ok(processes) = processes {
                     processes.end_sandboxes();
                 }
             } else if let Some(signal) = wind_down::termination_signal() {
-                processes.tell_programs(signal, &mut told);
+                if let Ok(processes) = processes {
+                    processes.tell_programs(signal, &mut told);
+                }
+                // mise would wait for a program that doesn't know of the signal. The marker stays.
+                if told.is_empty() && asked.elapsed() > UNSEEN && Processes::read_all().is_err() {
+                    wind_down::exit_if_terminated();
+                }
             }
             continue;
         }
@@ -182,7 +192,7 @@ pub(super) fn confirm_gone() -> io::Result<()> {
     // hide in a single reading, by handing over to a child with a lower number.
     let mut clean = 0;
     while clean < 2 {
-        clean = if Processes::read()?.any_descendant() {
+        clean = if Processes::read_all()?.any_descendant() {
             0
         } else {
             clean + 1
@@ -274,13 +284,20 @@ struct Processes {
 }
 
 impl Processes {
+    /// Every process there is, or an error if `/proc` hides some.
+    fn read_all() -> io::Result<Self> {
+        if hides_processes(&fs::read_to_string("/proc/self/mountinfo")?) {
+            return Err(io::Error::other("/proc does not show all processes"));
+        }
+        Self::read()
+    }
+
+    /// The processes that `/proc` shows.
     fn read() -> io::Result<Self> {
         let own = std::process::id() as i32;
-        // Another /proc numbers processes differently, and one with `hidepid` hides some.
-        if fs::read_link("/proc/self")?.as_os_str() != own.to_string().as_str()
-            || hides_processes(&fs::read_to_string("/proc/self/mountinfo")?)
-        {
-            return Err(io::Error::other("/proc does not show all processes"));
+        // Another /proc numbers processes differently.
+        if fs::read_link("/proc/self")?.as_os_str() != own.to_string().as_str() {
+            return Err(io::Error::other("/proc is that of another PID namespace"));
         }
         let mut all = BTreeMap::new();
         for entry in fs::read_dir("/proc")? {

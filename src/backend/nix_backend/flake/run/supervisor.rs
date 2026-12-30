@@ -78,6 +78,51 @@ impl Passed {
     }
 }
 
+/// The signals that wait for the process whose `/proc/…/status` this is, as a set of bits.
+/// Safe between fork and exec, so it doesn't allocate.
+fn pending_of(status: &std::ffi::CStr) -> io::Result<u64> {
+    let mut text = [0; 4096];
+    let mut len = 0;
+    // SAFETY: async-signal-safe calls, on a descriptor and a buffer of this function.
+    unsafe {
+        let file = libc::open(status.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if file < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let pending = loop {
+            // The line with the groups of the user, which comes before these, can be long.
+            if len == text.len() {
+                text.copy_within(len - KEPT.., 0);
+                len = KEPT;
+            }
+            let read = libc::read(file, text[len..].as_mut_ptr().cast(), text.len() - len);
+            if read <= 0 {
+                break None;
+            }
+            len += read as usize;
+            if let Some(pending) = parse_pending(&text[..len]) {
+                break Some(pending);
+            }
+        };
+        libc::close(file);
+        pending.ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))
+    }
+}
+
+/// More than both lines that [parse_pending] needs.
+const KEPT: usize = 256;
+
+/// Those for the only thread and those for the process.
+fn parse_pending(status: &[u8]) -> Option<u64> {
+    let set = |name: &[u8]| {
+        // Only whole lines.
+        let mut lines = status.split_inclusive(|byte| *byte == b'\n');
+        let set = lines.find_map(|line| line.strip_prefix(name)?.strip_suffix(b"\n"))?;
+        u64::from_str_radix(std::str::from_utf8(set.trim_ascii()).ok()?, 16).ok()
+    };
+    Some(set(b"SigPnd:")? | set(b"ShdPnd:")?)
+}
+
 /// The next of the [blocked] signals. With `wait`, there always is one.
 fn next_signal(wait: bool) -> Option<libc::siginfo_t> {
     let now = libc::timespec {
@@ -143,8 +188,22 @@ pub(super) fn supervise(mut args: std::env::ArgsOs) -> io::Result<()> {
     // The app would inherit the blocked signals. One that came before there is an app counts
     // as if it had ended the app.
     block_signals()?;
+    // One can also come right before the fork, and then only this process has it. So the new
+    // process takes it over. What comes after the fork reaches that process itself.
+    let own = std::ffi::CString::new(format!("/proc/{}/status", std::process::id()))?;
     // SAFETY: only async-signal-safe calls.
-    unsafe { command.pre_exec(|| mask_signals(libc::SIG_UNBLOCK)) };
+    unsafe {
+        command.pre_exec(move || {
+            let missed = pending_of(&own)?;
+            mask_signals(libc::SIG_UNBLOCK)?;
+            for signal in PASSED {
+                if missed & (1 << (signal - 1)) != 0 {
+                    libc::raise(signal);
+                }
+            }
+            Ok(())
+        })
+    };
     let mut passed = Passed {
         mise: nix::unistd::getppid().as_raw(),
         seen: Vec::new(),
@@ -169,22 +228,12 @@ pub(super) fn supervise(mut args: std::env::ArgsOs) -> io::Result<()> {
     nix::unistd::dup2_stdout(&null)?;
     nix::unistd::dup2_stderr(&null)?;
     std::env::set_current_dir("/")?;
-    // One that comes right at the start may have missed the app, which can't have asked for
-    // it yet. So it either ends the app, or the app gets it now for the first time.
-    let mut early = true;
     let status = loop {
         if let Some(status) = app.try_wait()? {
             break status;
         }
-        let info = match next_signal(!early) {
-            Some(info) => info,
-            None if early => {
-                early = false;
-                continue;
-            }
-            None => return Err(io::Error::last_os_error()),
-        };
-        if PASSED.contains(&info.si_signo) && (passed.take(&info) || early) {
+        let info = next_signal(true).ok_or_else(io::Error::last_os_error)?;
+        if PASSED.contains(&info.si_signo) && passed.take(&info) {
             // The app was not reaped, so the number is still its own.
             // SAFETY: no memory is involved.
             unsafe { libc::kill(app.id() as libc::pid_t, info.si_signo) };
@@ -253,6 +302,32 @@ impl Workers {
             },
             super::sandbox::kill_foreground_children,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_which_signals_are_pending() {
+        let status =
+            b"Name:\ta\nSigQ:\t1/2\nSigPnd:\t0000000000000001\nShdPnd:\t0000000000004000\n";
+        assert_eq!(parse_pending(status), Some(1 | 1 << (libc::SIGTERM - 1)));
+        assert_eq!(parse_pending(&status[..status.len() - 1]), None);
+        // With many groups.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for groups in [0, 4000, 4090, 70_000] {
+            let status = [b"Groups:\t", &*vec![b'1'; groups], b"\n", status].concat();
+            fs::write(file.path(), status).unwrap();
+            let path = std::ffi::CString::new(file.path().as_os_str().as_bytes()).unwrap();
+            assert_eq!(pending_of(&path).unwrap(), 1 | 1 << (libc::SIGTERM - 1));
+        }
+        assert_eq!(
+            pending_of(c"/proc/self/status").unwrap() & (1 << (libc::SIGKILL - 1)),
+            0
+        );
+        assert!(pending_of(c"/proc/self/missing").is_err());
     }
 }
 

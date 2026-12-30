@@ -80,7 +80,7 @@ impl TaskExecutor {
                 Box::pin(self.build_sandbox_and_output_dirs(task, config, SandboxUse::EnvOnly))
                     .await?;
             if sandbox.is_active() {
-                crate::flake::left_out_of_sandbox(&format!("task {}", task.name));
+                crate::flake::left_out_of_sandbox(&format!("task {}", task.name), &selection);
             } else {
                 toolset.flake = Box::pin(shells.get(config, selection)).await?;
             }

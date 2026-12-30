@@ -1,0 +1,339 @@
+#!/usr/bin/env bash
+
+# A shim and a command wrapper run their command with the shell that `[flake]`
+# selects, as last prepared. They evaluate, download and build nothing, and a
+# shell that cannot be used is a message, not an error. This test writes the
+# record that `mise install` leaves, so it needs no network and no sandbox.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | linux-arm64 | macos-arm64 | macos-x64) ;;
+  *) exit 0 ;;
+esac
+export MISE_EXPERIMENTAL=1
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
+export MISE_NIX_ROOT
+trap 'rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+
+mkdir project outside
+project=$(cd project && pwd -P)
+export project
+messages=$PWD/messages
+cd project
+echo '{ outputs = { self }: throw "evaluated by a shim"; }' >flake.nix
+echo '{ "nodes": { "root": {} }, "root": "root", "version": 7 }' >flake.lock
+
+# The record of a prepared shell with the programs `flake-tool`, `both`, `outer-tool`, `dummy` and `rtx-tiny`.
+prepare() {
+  python3 - "$MISE_NIX_ROOT" "$project" "$(mise version --json | jq -r '.version | split("[ -]"; "")[0]')" <<'PY'
+import hashlib, json, os, sys
+from pathlib import Path
+root, project, version = map(str, sys.argv[1:])
+root = Path(root)
+digest = lambda data: hashlib.sha256(data).hexdigest()
+slots = root / 'runtime/l'
+tools = slots / '00/bin'
+tools.mkdir(parents=True, exist_ok=True)
+for path in [root, root / 'runtime', slots]:
+    path.chmod(0o700)
+for name in ['flake-tool', 'both', 'outer-tool', 'dummy', 'rtx-tiny']:
+    (tools / name).write_text('#!/bin/sh\necho from the shell\n')
+    (tools / name).chmod(0o755)
+drv = '/nix/store/default.drv'
+(slots / '00.id').write_text(digest(drv.encode()))
+reads = [
+    dict(path=path, stamp=None, state={'File': dict(
+        sha256=digest((Path(project) / path).read_bytes()), executable=False)})
+    for path in ['flake.nix', 'flake.lock']
+]
+record = dict(
+    format=1, mise=version, conditions=os.environ.get('CONDITIONS', ''), drv=drv, attribute='devShells.default',
+    dir=project, root=project, slot=0, reads=reads, more=False, index=None,
+    variables=dict(PATH=str(tools), FLAKE_ONLY='flake'))
+if os.environ.get('SEPARATE'):
+    record.update(format=2, separate=[os.environ['SEPARATE']], secret='random')
+shells = root / 'runtime/shells'
+shells.mkdir(mode=0o700, exist_ok=True)
+key = digest(project.encode() + b'\0\0')[:32]
+(shells / f'{key}.json').write_text(json.dumps(record))
+PY
+}
+
+# program DIR NAME: reads the program from stdin.
+program() {
+  mkdir -p "$1/bin"
+  cat >"$1/bin/$2"
+  chmod +x "$1/bin/$2"
+}
+# A tool of the project and one of the global config.
+program ../inner show <<'SH'
+#!/bin/sh
+echo "${FLAKE_ONLY-none} $(command -v flake-tool >/dev/null && flake-tool || echo no program)"
+SH
+echo 'echo from the project' | program ../inner both
+program ../inner nested <<'SH'
+#!/bin/sh
+show
+"$MISE_DATA_DIR/shims/show"
+"$MISE_DATA_DIR/shims/show"
+echo "$PATH" | tr : '\n' | grep -c "^$MISE_NIX_ROOT/runtime/l/00/bin$"
+SH
+# Without a variable of mise's, which a sandbox can clear.
+program ../inner two-shims <<'SH'
+#!/bin/sh
+"$HOME/.local/share/mise/shims/show"
+"$HOME/.local/share/mise/shims/show"
+SH
+# Whether the shell's files are locked, so that no other process replaces them.
+program ../inner held <<'PY'
+#!/usr/bin/env python3
+import fcntl, os, sys
+with open(os.environ['MISE_NIX_ROOT'] + '/runtime/l/00.lock', 'w') as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        print('free', *sys.argv[1:])
+    except BlockingIOError:
+        print('held', *sys.argv[1:])
+PY
+echo 'echo from the global config' | program ../outer outer-tool
+echo 'echo only in the global config' | program ../outer global-only
+mise link node@9.9.9 ../inner
+mise link go@9.9.9 ../outer
+mkdir -p "$MISE_CONFIG_DIR"
+printf '[tools]\ngo = "9.9.9"\n' >>"$MISE_CONFIG_DIR/config.toml"
+cat >mise.toml <<'TOML'
+[flake]
+shell = "default"
+
+[tools]
+node = "9.9.9"
+
+[wrappers.wrapped]
+command = "show"
+
+[wrappers.wrapped-held]
+command = "held"
+
+[wrappers.wrapped-dummy]
+command = "dummy"
+
+[wrappers.wrapped-tiny]
+command = "rtx-tiny"
+TOML
+export MISE_TRUSTED_CONFIG_PATHS="$project"
+mise reshim
+shims=$MISE_DATA_DIR/shims
+wrapped=$MISE_DATA_DIR/command-wrappers/bin/wrapped
+export shims wrapped messages
+
+with="flake from the shell"
+without="none no program"
+# says N TEXT OUTPUT COMMAND...: OUTPUT on stdout, and N messages in all, each with TEXT.
+says() {
+  local count=$1 text=$2 output=$3
+  shift 3
+  local got
+  got=$("$@" 2>"$messages") || fail "[$*] failed: $(cat "$messages")"
+  [[ $got == "$output" ]] || fail "[$*] expected '$output', got '$got': $(cat "$messages")"
+  if [[ $(grep -c . "$messages") != "$count" || $(grep -c "$text" "$messages") != "$count" ]]; then
+    fail "[$*] expected $count messages with '$text', got: $(cat "$messages")"
+  fi
+  ok "[$*] $output"
+}
+silent() { says 0 "" "$@"; }
+
+# Not prepared: the command runs as without the shell.
+for shim in "$shims/show" "$wrapped"; do
+  says 1 "is not prepared" "$without" "$shim"
+done
+MISE_QUIET=1 silent "$without" "$shims/show"
+says 1 "is not prepared" "from the global config" "$shims/outer-tool"
+# One message for a command, however many shims it runs.
+says 1 "is not prepared" "$without
+$without
+$without
+0" bash -c '"$shims/nested" || true'
+
+# `mise x` only uses a shell that was prepared with the same settings, and says what it expects.
+prepare
+if MISE_DEBUG=1 mise x -- true >"$messages" 2>&1; then
+  fail "mise used a shell that was prepared with other settings"
+fi
+CONDITIONS=$(sed -n 's/.*not prepared under the conditions \([0-9a-f]*\).*/\1/p' "$messages")
+[[ -n $CONDITIONS ]] || fail "$(cat "$messages")"
+export CONDITIONS
+prepare
+for shim in "$shims/show" "$wrapped"; do
+  silent "$with" "$shim"
+done
+silent "$with" bash -c 'eval "$(mise activate bash --shims)"; show'
+# The order of `mise x`: the project's tools, the shell, the global config's tools.
+for name in both:"from the project" outer-tool:"from the shell" global-only:"only in the global config"; do
+  silent "${name#*:}" mise x -- "${name%%:*}"
+  silent "${name#*:}" "$shims/${name%%:*}"
+done
+# Applied once.
+silent "$with
+$with
+$with
+1" "$shims/nested"
+# Another project's shim passes the command on, and no project has no shell.
+cd ../outside
+silent "from the global config" "$shims/outer-tool"
+cd "$project"
+
+# In an activated terminal, where the prompt has said what there is to say. A
+# wrapper's directory is on PATH there.
+cat >../activated <<'SH'
+eval "$(mise activate bash)" 2>/dev/null
+eval "$(mise hook-env -s bash 2>/dev/null)"
+"$@"
+SH
+silent "$with" bash ../activated show
+silent "$with" bash ../activated "$shims/show"
+for _ in 1 2; do silent "$with" bash ../activated wrapped; done
+assert "ls $MISE_CACHE_DIR/wrapper-plans | wc -l | tr -d ' '" "1"
+silent "$with
+$with
+$with
+$with" bash ../activated eval 'wrapped; wrapped; "$shims/show"; mise x -- show'
+
+# A wrapper keeps the shell's files in place while it runs, also when mise replays
+# its last run, which the argument added to the remembered one shows.
+rm -r "$MISE_CACHE_DIR/wrapper-plans"
+silent "held" mise x -- held
+cat >../replay <<'SH'
+wrapped-held
+for plan in "$MISE_CACHE_DIR"/wrapper-plans/*.json; do
+  jq -c '.args = ["replayed"]' "$plan" >"$plan.new"
+  mv "$plan.new" "$plan"
+done
+wrapped-held
+SH
+silent "held
+held replayed" bash ../activated source ../replay
+
+# A global tool that isn't installed is not installed for a command of the shell.
+wrappers=$MISE_DATA_DIR/command-wrappers/bin
+installs=$MISE_DATA_DIR/installs
+lazy='dummy = { version = "1.0.0", lazy = true, lazy_bins = ["dummy"] }'
+cp "$MISE_CONFIG_DIR/config.toml" ../global.toml
+cp mise.toml ../project.toml
+echo "$lazy" >>"$MISE_CONFIG_DIR/config.toml"
+mise reshim
+for command in "mise x -- dummy" "$shims/dummy" "$wrappers/wrapped-dummy"; do
+  assert "$command" "from the shell"
+  assert_directory_not_exists "$installs/dummy/1.0.0"
+done
+cp ../global.toml "$MISE_CONFIG_DIR/config.toml"
+echo 'tiny = "1.0.0"' >>"$MISE_CONFIG_DIR/config.toml"
+assert "$wrappers/wrapped-tiny" "from the shell"
+assert_directory_not_exists "$installs/tiny/1.0.0"
+# Nor does `mise x` say that the command has to do without that tool.
+MISE_AUTO_INSTALL=false silent "from the shell" mise x -- rtx-tiny
+cp ../global.toml "$MISE_CONFIG_DIR/config.toml"
+
+# The project's own lazy tool comes before the shell.
+project_tool() {
+  awk -v tool="$1" '{ print } /^node = / { print tool }' ../project.toml >mise.toml
+  mise reshim
+}
+project_tool "$lazy"
+for command in "mise x -- dummy" "$shims/dummy" "$wrappers/wrapped-dummy"; do
+  assert_contains "$command" "This is Dummy 1.0.0"
+  assert_directory_exists "$installs/dummy/1.0.0"
+  mise uninstall dummy@1.0.0
+done
+# Where it may not be installed, the shell still comes before a global tool.
+echo 'echo from the global config' | program ../outer dummy
+project_tool 'dummy = "1.0.0"'
+for command in "mise x -- dummy" "$shims/dummy" "$wrappers/wrapped-dummy"; do
+  assert "MISE_AUTO_INSTALL=false $command" "from the shell"
+done
+assert_fail "MISE_AUTO_INSTALL=false MISE_NOT_FOUND_SYSTEM_FALLBACK=false $shims/dummy"
+rm ../outer/bin/dummy
+cp ../project.toml mise.toml
+mise reshim
+
+# Out of date: the last shell, as at the prompt.
+echo >>flake.lock
+for shim in "$shims/show" "$wrapped"; do
+  says 1 "flake.lock" "$with" "$shim"
+done
+silent "$with" bash ../activated "$shims/show"
+MISE_QUIET=1 silent "$with" "$shims/show"
+prepare
+silent "$with" "$shims/show"
+
+# A separate pin is only used where its warning shows.
+rm -r "$MISE_CACHE_DIR/wrapper-plans"
+SEPARATE="a separate pin" prepare
+for shim in "$shims/show" "$wrapped"; do
+  for _ in 1 2; do says 1 "a separate pin" "$with" "$shim"; done
+  MISE_QUIET=1 silent "$without" "$shim"
+done
+says 1 "a separate pin" "$with
+$with
+$with
+1" "$shims/nested"
+silent "$with
+$with
+$with" bash ../activated eval 'wrapped; wrapped; "$shims/show"'
+# Another terminal that inherited the variables has not shown it, also where the
+# wrapper could be run again from mise's cache.
+cat >../terminal <<'PY'
+#!/usr/bin/env python3
+import subprocess, sys
+sys.exit(subprocess.run(sys.argv[1:], start_new_session=True).returncode)
+PY
+chmod +x ../terminal
+for shim in wrapped '"$shims/show"'; do
+  says 1 "a separate pin" "$with
+$with
+$with" bash ../activated eval "$shim; $shim; ../terminal $shim"
+done
+assert_directory_not_exists "$MISE_CACHE_DIR/wrapper-plans"
+prepare
+
+# A broken record, a broken flake and no trust are no errors.
+record=$(echo "$MISE_NIX_ROOT"/runtime/shells/*.json)
+cp "$record" ../record
+echo broken >"$record"
+says 1 "is not prepared" "$without" "$shims/show"
+cp ../record "$record"
+mv flake.nix ../flake.nix
+says 1 "flake" "$without" "$shims/show"
+mv ../flake.nix flake.nix
+
+# Nor is a sandbox, which does not grant the shell's inputs yet.
+MISE_SANDBOX_DENY_ENV=1 says 1 "sandbox" "$without" "$shims/show"
+# One message for a command, however many shims it runs, also where the sandbox
+# clears the environment.
+printf '\n[settings]\nexperimental = true\nsandbox.deny_env = true\n' >>mise.toml
+mise trust -q
+says 1 "sandbox" "$without
+$without" "$shims/two-shims"
+cp ../project.toml mise.toml
+
+# The same for a shell with a variable that no environment can have.
+jq '.variables["BAD=NAME"] = "1"' ../record >"$record"
+says 1 "runs without the flake shell" "$without
+$without" "$shims/two-shims"
+cp ../record "$record"
+
+# MISE_FLAKE is above every tool.
+cd ../outside
+MISE_FLAKE="$project" silent "from the shell" "$shims/outer-tool"
+cd "$project"
+MISE_FLAKE="$project" silent "from the shell" "$shims/both"
+MISE_FLAKE=false silent "$without" "$shims/show"
+
+# Without trust, which `mise x` recorded above.
+unset MISE_TRUSTED_CONFIG_PATHS
+export MISE_YES=0 MISE_STATE_DIR="$PWD/../untrusted"
+assert_fail_contains "$shims/show" "not trusted"
+MISE_SHIMS_UNTRUSTED_CONFIG=skip MISE_NODE_VERSION=9.9.9 \
+  says 1 "not trusted" "$without" "$shims/show"
+cd ../outside
+MISE_FLAKE="$project" says 1 "untrusted flake project" "from the global config" "$shims/outer-tool"
