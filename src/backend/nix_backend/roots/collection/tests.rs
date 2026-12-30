@@ -643,8 +643,11 @@ fn a_refused_file_system_is_named_with_those_that_work() -> Result<()> {
 #[test]
 fn now_removes_everything_unused_at_once_and_nothing_else() -> Result<()> {
     let f = Fixture::new()?;
-    for letter in "abcdfghijklmnpqrsvwxyz123456789".chars() {
-        f.add(letter, &[])?;
+    for first in ["a", "b"] {
+        for letter in "abcdfghijklmnpqrsvwxyz123456789".chars() {
+            let rest = String::from(letter).repeat(31);
+            f.add_hash(&format!("{first}{rest}"), &[])?;
+        }
     }
     let lease = f.registry.lease(&f.object)?;
     let list = |f: &Fixture| -> Result<Vec<(String, u64)>> {
@@ -661,7 +664,8 @@ fn now_removes_everything_unused_at_once_and_nothing_else() -> Result<()> {
     };
     let all = |f: &Fixture| f.lock()?.managed[0].reclaim_all(&f.client, 1);
     let listed = list(&f)?;
-    assert!(listed.len() > BATCH - 3);
+    // More than one round.
+    assert!(listed.len() > BATCH);
     assert!(
         listed
             .iter()
@@ -684,7 +688,11 @@ fn now_removes_everything_unused_at_once_and_nothing_else() -> Result<()> {
 impl Fixture {
     /// Install a package that refers to `references`, as `letter` repeated.
     fn add(&self, letter: char, references: &[&str]) -> Result<(String, PathBuf)> {
-        let path = format!("/nix/store/{}-extra", String::from(letter).repeat(32));
+        self.add_hash(&String::from(letter).repeat(32), references)
+    }
+
+    fn add_hash(&self, hash: &str, references: &[&str]) -> Result<(String, PathBuf)> {
+        let path = format!("/nix/store/{hash}-extra");
         let (_, logical, info, nar) =
             crate::backend::nix_backend::install::tests::signed_with(&path, references)?;
         // Those referred to are installed already, so only asked for by name.
