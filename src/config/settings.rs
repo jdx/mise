@@ -2419,8 +2419,9 @@ pub(crate) const DEFAULT_NODE_MIRROR_URL: &str = "https://nodejs.org/dist/";
 /// Node build settings that fall back to the environment variables node-build reads.
 pub(crate) trait SettingsNodeExt {
     /// The mirror's base URL. Its path always ends in `/`, so `Url::join` appends to it
-    /// instead of replacing its last segment.
-    fn mirror_url(&self) -> Url;
+    /// instead of replacing its last segment. Fails when the configured mirror is not a full
+    /// URL, naming where it came from but not repeating it: a mirror URL can hold a login.
+    fn mirror_url(&self) -> Result<Url>;
     fn ninja(&self) -> bool;
     fn concurrency(&self) -> Option<usize>;
     fn default_packages_file(&self) -> PathBuf;
@@ -2434,17 +2435,26 @@ pub(crate) trait SettingsNodeExt {
 }
 
 impl SettingsNodeExt for SettingsNode {
-    fn mirror_url(&self) -> Url {
-        let s = self
-            .mirror_url
-            .clone()
-            .or(env::var("NODE_BUILD_MIRROR_URL").ok())
-            .unwrap_or_else(|| DEFAULT_NODE_MIRROR_URL.to_string());
-        let mut url = Url::parse(&s).unwrap();
+    fn mirror_url(&self) -> Result<Url> {
+        let (source, mirror) = if let Some(mirror) = &self.mirror_url {
+            ("node.mirror_url", mirror.clone())
+        } else if let Ok(mirror) = env::var("NODE_BUILD_MIRROR_URL") {
+            ("NODE_BUILD_MIRROR_URL", mirror)
+        } else {
+            ("node.mirror_url", DEFAULT_NODE_MIRROR_URL.to_string())
+        };
+        // `localhost:8080/node` parses, with `localhost` as its scheme, but nothing can be
+        // joined to it.
+        let mut url = Url::parse(&mirror)
+            .ok()
+            .filter(|url| !url.cannot_be_a_base())
+            .ok_or_else(|| {
+                err!("{source} is not a full URL: it must include the scheme, such as https://")
+            })?;
         if let Ok(mut segments) = url.path_segments_mut() {
             segments.pop_if_empty().push("");
         }
-        url
+        Ok(url)
     }
 
     fn ninja(&self) -> bool {
