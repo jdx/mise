@@ -701,22 +701,22 @@ fn get_global_flags(cmd: &usage_rs::Command<'_>) -> (Vec<String>, Vec<String>) {
     let mut flags_with_values = Vec::new();
     let mut boolean_flags = Vec::new();
 
-    for arg in cmd.flags {
-        let takes_value = arg.takes_value;
+    for arg in cmd.flags() {
+        let takes_value = arg.takes_value();
         let is_bool = !takes_value;
 
         if takes_value {
-            if let Some(long) = arg.longs.first() {
+            if let Some(long) = arg.longs().first() {
                 flags_with_values.push(format!("--{}", long));
             }
-            if let Some(short) = arg.shorts.first() {
+            if let Some(short) = arg.shorts().first() {
                 flags_with_values.push(format!("-{}", *short as char));
             }
         } else if is_bool {
-            if let Some(long) = arg.longs.first() {
+            if let Some(long) = arg.longs().first() {
                 boolean_flags.push(format!("--{}", long));
             }
-            if let Some(short) = arg.shorts.first() {
+            if let Some(short) = arg.shorts().first() {
                 boolean_flags.push(format!("-{}", *short as char));
             }
         }
@@ -741,10 +741,9 @@ fn get_all_run_flags(cmd: &usage_rs::Command<'_>) -> (Vec<String>, Vec<String>) 
 }
 
 fn get_value_taking_short_flags(cmd: &usage_rs::Command<'_>) -> Vec<(String, String)> {
-    cmd.flags
-        .iter()
-        .filter(|arg| arg.takes_value)
-        .filter_map(|arg| Some((*arg.shorts.first()? as char, *arg.longs.first()?)))
+    cmd.flags()
+        .filter(|arg| arg.takes_value())
+        .filter_map(|arg| Some((*arg.shorts().first()? as char, arg.longs().first()?)))
         .map(|(short, long)| (format!("-{short}"), format!("--{long}")))
         .collect()
 }
@@ -1116,7 +1115,7 @@ pub(crate) fn init_agent_trust(args: &[String]) {
                 _ => return,
             },
             usage_rs::Event::Flag { flag, .. }
-                if env_command && flag.longs.contains(&"require-trust") => {}
+                if env_command && flag.longs().contains("require-trust") => {}
             _ => continue,
         }
         crate::env::set_var(config_file::REQUIRE_EXPLICIT_TRUST_ENV, "agent");
@@ -1170,7 +1169,7 @@ fn cd_flag(args: &[String]) -> Option<PathBuf> {
             value: Some(value),
             ..
         } = event
-            && flag.longs.contains(&"cd")
+            && flag.longs().contains("cd")
         {
             cd = std::str::from_utf8(value).ok().map(PathBuf::from);
         }
@@ -2960,13 +2959,12 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing command path {}", path.join(" ")))
             });
             let arg = command
-                .flags
-                .iter()
-                .find(|arg| arg.name == *arg_name)
+                .flags()
+                .find(|arg| arg.name() == *arg_name)
                 .unwrap_or_else(|| panic!("missing --{arg_name} on {}", path.join(" ")));
 
             assert!(
-                arg.longs.contains(alias),
+                arg.longs().contains(alias),
                 "missing visible --{alias} alias for --{arg_name} on {}",
                 path.join(" ")
             );
@@ -2984,25 +2982,23 @@ mod tests {
     #[test]
     fn config_target_aliases_do_not_shadow_another_short_flag() {
         fn check(command: &usage_rs::Command<'_>, path: &mut Vec<String>) {
-            for arg in command.flags {
-                for alias in arg.longs.iter().skip(1) {
+            for arg in command.flags() {
+                for alias in arg.longs().skip(1) {
                     // Only this vocabulary — an unrelated alias sharing a letter with some
                     // other flag is ordinary and not what this is about.
-                    if *alias != "file" && *alias != "path" {
+                    if alias != "file" && alias != "path" {
                         continue;
                     }
                     let short = alias.chars().next().unwrap();
-                    if let Some(owner) = command
-                        .flags
-                        .iter()
-                        .find(|other| other.key != arg.key && other.shorts.contains(&(short as u8)))
-                    {
+                    if let Some(owner) = command.flags().find(|other| {
+                        other.key() != arg.key() && other.shorts().contains(&(short as u8))
+                    }) {
                         panic!(
                             "mise {}: --{alias} aliases --{}, but -{short} is --{} — \
                              drop the alias or the collision",
                             path.join(" "),
-                            arg.name,
-                            owner.name
+                            arg.name(),
+                            owner.name()
                         );
                     }
                 }
@@ -3062,18 +3058,16 @@ mod tests {
     fn quiet_owns_the_mise_quiet_environment_binding() {
         let quiet = Cli::spec()
             .root
-            .flags
-            .iter()
-            .find(|flag| flag.flag.name == "quiet")
+            .flags()
+            .find(|flag| flag.flag().name() == "quiet")
             .expect("--quiet");
         let tool = Cli::spec()
             .root
-            .flags
-            .iter()
-            .find(|flag| flag.flag.name == "tool")
+            .flags()
+            .find(|flag| flag.flag().name() == "tool")
             .expect("--tool");
-        assert_eq!(quiet.env, Some("MISE_QUIET"));
-        assert_eq!(tool.env, None);
+        assert_eq!(quiet.env(), Some("MISE_QUIET"));
+        assert_eq!(tool.env(), None);
     }
 
     #[test]
