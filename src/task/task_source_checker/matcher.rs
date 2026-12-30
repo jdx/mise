@@ -16,9 +16,9 @@ use std::sync::Arc;
 pub(crate) struct SourceMatcher {
     inner: Segments,
     /// The same entries anchored at a directory that also holds every entry
-    /// reaching outside `inner`'s root (`../shared/**`). Present only when
-    /// `sources` has a `!@gitignore` entry, so that the entry also applies to
-    /// files found outside the root.
+    /// reaching outside `inner`'s root (`../shared/**`), so that `!` and
+    /// `!@gitignore` entries also apply to files found outside the root.
+    /// `None` when no entry reaches outside it.
     outer: Option<Segments>,
     /// Present when `sources` has a `!@gitignore` entry and the task's
     /// directory is in a git work tree.
@@ -125,19 +125,16 @@ pub(crate) fn build_source_matcher(
     let Some(inner) = build_segments(match_root, task_cwd, sources, true) else {
         return SourceMatcher::empty(match_root);
     };
-    if inner.segments.len() < 2 {
-        return SourceMatcher {
-            inner,
-            outer: None,
-            gitignored: None,
-        };
-    }
     let outer = outer_root(match_root, task_cwd, sources)
         .and_then(|root| build_segments(&root, task_cwd, sources, false));
+    // Only a `!@gitignore` entry starts another segment.
+    let gitignored = (inner.segments.len() > 1)
+        .then(|| GitIgnored::discover_within(task_cwd, match_root).map(Arc::new))
+        .flatten();
     SourceMatcher {
         inner,
         outer,
-        gitignored: GitIgnored::discover_within(task_cwd, match_root).map(Arc::new),
+        gitignored,
     }
 }
 
@@ -444,7 +441,7 @@ pub(super) fn normalize_parts(
 /// Absolute paths that don't fall under the matcher's root are out of
 /// gitignore's domain — no pattern matches them, so the matcher would
 /// silently drop a file the glob legitimately included. Trust the glob in
-/// that case, unless `!@gitignore` decides the path.
+/// that case, unless a `!` entry excludes the path.
 pub(crate) fn is_source(matcher: &SourceMatcher, path: &Path) -> bool {
     let path = lexical_normalize(path);
     if path.is_absolute() && !path.starts_with(matcher.path()) {

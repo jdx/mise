@@ -70,11 +70,11 @@ pub(super) fn file_metadatas(
     let mut expanded_patterns = vec![];
     for pattern in patterns {
         for expanded in expand_enumeration_patterns(pattern)? {
-            expanded_patterns.push(resolve_task_path(root, expanded));
+            expanded_patterns.push(PathBuf::from(expanded));
         }
     }
     // Patterns that start from the same directory share one walk of it.
-    for files in glob_walk_many(&expanded_patterns, false, pruner)? {
+    for files in glob_walk_many(root, &expanded_patterns, false, pruner)? {
         for entry in files {
             let entry = match walk_errors {
                 WalkErrors::Skip => entry.ok(),
@@ -309,6 +309,64 @@ mod tests {
     use crate::task::task_source_checker::{
         build_source_matcher, glob_walk_pruned, source_glob_patterns,
     };
+
+    #[test]
+    fn exclusions_apply_to_files_outside_the_root() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("root");
+        let shared = temp.path().join("shared");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&shared)?;
+        for name in ["command1.ts", "command2.ts"] {
+            fs::write(shared.join(name), "")?;
+        }
+        for include in ["../shared/command?.ts", "../shared/*.ts"] {
+            let selected = |exclude: &str| -> Result<Vec<String>> {
+                let sources = [include.to_string(), exclude.to_string()];
+                let matcher = build_source_matcher(&root, &root, &sources);
+                let patterns = source_glob_patterns(&sources);
+                let pruner = DirPruner::for_sources(&matcher, &root, &sources);
+                Ok(get_file_metadatas(&root, &patterns, &matcher, &pruner)?
+                    .iter()
+                    .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect())
+            };
+            assert_eq!(selected("!../shared/command2.ts")?, ["command1.ts"]);
+            assert!(selected("!../shared/**")?.is_empty());
+            // An entry for the root says nothing about files outside it.
+            assert_eq!(selected("!command2.ts")?, ["command1.ts", "command2.ts"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glob_syntax_in_the_name_of_the_root_is_literal() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project[1]");
+        fs::create_dir_all(root.join("src"))?;
+        // What the root's name would match if it were a pattern.
+        fs::create_dir_all(temp.path().join("project1/src"))?;
+        fs::write(temp.path().join("project1/src/command1.ts"), "")?;
+        let file = root.join("src/command1.ts");
+        fs::write(&file, "")?;
+        let absolute = root.join("src/*.ts").to_string_lossy().into_owned();
+        for source in [
+            "src/command?.ts",
+            "./src/command[12].ts",
+            "src/*.ts",
+            "src/**",
+            &absolute,
+        ] {
+            let sources = [source.to_string()];
+            let matcher = build_source_matcher(&root, &root, &sources);
+            let patterns = source_glob_patterns(&sources);
+            let pruner = DirPruner::for_sources(&matcher, &root, &sources);
+            let files = get_file_metadatas(&root, &patterns, &matcher, &pruner)?;
+            let paths = files.iter().map(|(path, _)| path.clone()).collect_vec();
+            assert_eq!(paths, std::slice::from_ref(&file), "{source}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn question_marks_and_character_classes_select_files() -> Result<()> {

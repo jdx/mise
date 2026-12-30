@@ -4,7 +4,7 @@ use ignore::overrides::{Override, OverrideBuilder};
 use itertools::Itertools;
 use jdx_err::{Result, bail};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use walkdir::{DirEntry, Error as WalkError, WalkDir};
 
 /// Check if a path is a glob pattern
@@ -306,7 +306,7 @@ pub(crate) fn glob_walk_pruned(
     case_insensitive: bool,
     pruner: &DirPruner,
 ) -> Result<GlobWalker> {
-    let (base, glob_pattern, max_depth) = split_walk_pattern(pattern)?;
+    let (base, glob_pattern, max_depth) = split_walk_pattern(Path::new(""), pattern)?;
     build_glob_walker(
         base,
         vec![glob_spec(glob_pattern, max_depth, case_insensitive)?],
@@ -316,15 +316,20 @@ pub(crate) fn glob_walk_pruned(
 
 /// Like [`glob_walk_pruned`] for several patterns at once: patterns that start from the same
 /// base directory share one traversal, so the cost of a walk does not grow with the number
-/// of patterns. Each walker yields the entries any of its patterns selects.
+/// of patterns. Each walker yields the entries any of its patterns selects. A relative
+/// pattern starts from `root`, a directory taken as it is named, even when its name holds
+/// glob metacharacters.
 pub(crate) fn glob_walk_many(
+    root: &Path,
     patterns: &[PathBuf],
     case_insensitive: bool,
     pruner: &DirPruner,
 ) -> Result<Vec<GlobWalker>> {
     let mut by_base: Vec<(PathBuf, Vec<GlobSpec>)> = vec![];
     for pattern in patterns {
-        let (base, glob_pattern, max_depth) = split_walk_pattern(pattern)?;
+        // An absolute pattern below the root, as `{{ config_root }}` makes, names it too.
+        let pattern = pattern.strip_prefix(root).unwrap_or(pattern);
+        let (base, glob_pattern, max_depth) = split_walk_pattern(root, pattern)?;
         let spec = glob_spec(glob_pattern, max_depth, case_insensitive)?;
         match by_base.iter_mut().find(|(b, _)| *b == base) {
             Some((_, specs)) => specs.push(spec),
@@ -338,8 +343,9 @@ pub(crate) fn glob_walk_many(
 }
 
 /// Splits a pattern into the directory to walk, the glob relative to it, and the depth
-/// limit (`None` when the pattern has a `**`).
-fn split_walk_pattern(pattern: &Path) -> Result<(PathBuf, String, Option<usize>)> {
+/// limit (`None` when the pattern has a `**`). A relative pattern is taken from `root`, no
+/// part of which is glob syntax.
+fn split_walk_pattern(root: &Path, pattern: &Path) -> Result<(PathBuf, String, Option<usize>)> {
     fn has_metacharacters(component: &str) -> bool {
         let mut escaped = false;
         for ch in component.chars() {
@@ -354,13 +360,17 @@ fn split_walk_pattern(pattern: &Path) -> Result<(PathBuf, String, Option<usize>)
         false
     }
 
-    let mut base = PathBuf::new();
+    // Pushing the root of an absolute pattern replaces `root`.
+    let mut base = root.to_path_buf();
     let mut glob_pattern = PathBuf::new();
     let mut globbing = false;
     let mut recursive = false;
     let mut pattern_depth = 0;
 
     for component in pattern.components() {
+        if component == Component::CurDir && !base.as_os_str().is_empty() {
+            continue;
+        }
         let text = component.as_os_str().to_string_lossy();
         if !globbing && has_metacharacters(&text) {
             globbing = true;
@@ -782,7 +792,7 @@ mod tests {
             fs::write(path, "")?;
         }
         let patterns = ["**/*.png", "**/*.svg", "p/*/e.rs", "*.rs"].map(|p| root.join(p));
-        let walkers = glob_walk_many(&patterns, false, &DirPruner::none())?;
+        let walkers = glob_walk_many(Path::new(""), &patterns, false, &DirPruner::none())?;
         // `p/*/e.rs` starts from `p`; the other three share the root walk.
         assert_eq!(walkers.len(), 2);
         let mut found = vec![];
@@ -839,7 +849,7 @@ mod tests {
         // `*.rs` stops at depth 1, so `locked` is never read for it either.
         let patterns = ["a*/src/**/*.rs", "b*/tests/**/*.ts", "*.rs"].map(|p| root.join(p));
         let mut seen = vec![];
-        for walker in glob_walk_many(&patterns, false, &DirPruner::none())? {
+        for walker in glob_walk_many(Path::new(""), &patterns, false, &DirPruner::none())? {
             for entry in walker {
                 let entry = entry?;
                 seen.push(
