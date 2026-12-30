@@ -2418,6 +2418,8 @@ pub(crate) const DEFAULT_NODE_MIRROR_URL: &str = "https://nodejs.org/dist/";
 
 /// Node build settings that fall back to the environment variables node-build reads.
 pub(crate) trait SettingsNodeExt {
+    /// The mirror's base URL. Its path always ends in `/`, so `Url::join` appends to it
+    /// instead of replacing its last segment.
     fn mirror_url(&self) -> Url;
     fn ninja(&self) -> bool;
     fn concurrency(&self) -> Option<usize>;
@@ -2438,7 +2440,11 @@ impl SettingsNodeExt for SettingsNode {
             .clone()
             .or(env::var("NODE_BUILD_MIRROR_URL").ok())
             .unwrap_or_else(|| DEFAULT_NODE_MIRROR_URL.to_string());
-        Url::parse(&s).unwrap()
+        let mut url = Url::parse(&s).unwrap();
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments.pop_if_empty().push("");
+        }
+        url
     }
 
     fn ninja(&self) -> bool {
