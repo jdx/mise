@@ -61,6 +61,9 @@ pub struct CompletionOptions {
         "additionalProperties" = {"type": "string", "pattern": "^[^\\u0000]*$"},
     ))]
     pub env: BTreeMap<String, String>,
+    /// files the script depends on besides the executable, as paths or glob patterns relative to the config root: mise runs the command again when one is changed, added or removed (entries starting with `!` are excluded; use `\!` to escape a literal `!` prefix)
+    #[serde(default)]
+    pub sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -120,6 +123,15 @@ impl CompletionDecl {
         match self {
             Self::Detailed(options) => Some(&options.env),
             Self::Command(_) | Self::Off(_) | Self::File(_) | Self::Files(_) => None,
+        }
+    }
+
+    /// The patterns of the files the script depends on besides the executable; empty for
+    /// the forms with no table.
+    pub fn sources(&self) -> &[String] {
+        match self {
+            Self::Detailed(options) => &options.sources,
+            Self::Command(_) | Self::Off(_) | Self::File(_) | Self::Files(_) => &[],
         }
     }
 
@@ -321,6 +333,20 @@ mod tests {
     }
 
     #[test]
+    fn a_table_lists_sources() {
+        let completions = parse(
+            "[completions]\nmycli = { run = \"mycli --completions {shell}\", sources = [\"src/**/*.ts\", \"!src/**/*.test.ts\"] }",
+        )
+        .unwrap();
+        assert_eq!(
+            completions["mycli"].sources(),
+            ["src/**/*.ts", "!src/**/*.test.ts"]
+        );
+        let completions = parse("[completions]\nmycli = { run = \"mycli\" }").unwrap();
+        assert!(completions["mycli"].sources().is_empty());
+    }
+
+    #[test]
     fn file_forms_agree_with_the_schema() {
         let schema = serde_json::to_value(schemars::schema_for!(CompletionDecl)).unwrap();
         let validator = jsonschema::validator_for(&schema).unwrap();
@@ -331,6 +357,9 @@ mod tests {
             (r#"{ file = "foo", run = "foo" }"#, false),
             (r#"{ file = "foo", shells = [] }"#, false),
             (r#"{ file = "foo", env = {} }"#, false),
+            (r#"{ file = "foo", sources = ["src/**"] }"#, false),
+            (r#"{ run = "foo", sources = ["src/**"] }"#, true),
+            (r#"{ run = "foo", sources = "src/**" }"#, false),
             (r#"{ files = {} }"#, false),
             (r#"{ files = { zsh = " " } }"#, false),
             (r#"{ files = { nu = "foo" } }"#, false),

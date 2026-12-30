@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+
+# `sources` in a `[completions]` table lists files the script depends on besides
+# the executable, as a local CLI that imports its modules does. A change to one
+# runs the command again.
+
+export MISE_OFFLINE=1
+export CALL_LOG="$PWD/calls"
+
+mkdir -p cli/bin cli/src/commands
+cat >cli/bin/mycli <<'EOF'
+#!/bin/sh
+echo "mycli $*" >>"$CALL_LOG"
+root="$(dirname "$0")/.."
+echo "complete -W '$(cat "$root"/src/words.ts "$root"/src/commands/*.ts 2>/dev/null | tr '\n' ' ')' mycli"
+EOF
+chmod +x cli/bin/mycli
+echo one >cli/src/words.ts
+echo ignored >cli/src/words.test.ts
+
+cd cli
+cat >mise.toml <<'EOF'
+[tools]
+"github:example/mycli" = "path:."
+
+[completions.mycli]
+run = "mycli completion {shell}"
+sources = ["src/**/*.ts", "!src/**/*.test.ts"]
+EOF
+
+assert "mise completion bash --tool mycli" "complete -W 'one ' mycli"
+assert "mise completion bash --tool mycli" "complete -W 'one ' mycli"
+assert "grep -c . '$CALL_LOG'" "1"
+
+# An edited file runs the command again, once.
+echo changed >src/words.ts
+assert "mise completion bash --tool mycli" "complete -W 'changed ' mycli"
+assert "mise completion bash --tool mycli" "complete -W 'changed ' mycli"
+assert "grep -c . '$CALL_LOG'" "2"
+
+# So does one that is added or removed.
+echo added >src/commands/added.ts
+assert "mise completion bash --tool mycli" "complete -W 'changed added ' mycli"
+assert "grep -c . '$CALL_LOG'" "3"
+rm src/commands/added.ts
+assert "mise completion bash --tool mycli" "complete -W 'changed ' mycli"
+assert "grep -c . '$CALL_LOG'" "4"
+
+# An excluded file does not.
+echo "still ignored" >src/words.test.ts
+assert "mise completion bash --tool mycli" "complete -W 'changed ' mycli"
+assert "grep -c . '$CALL_LOG'" "4"
+
+# Patterns are relative to the config, not to the current directory.
+assert "mise -C src/commands completion bash --tool mycli" "complete -W 'changed ' mycli"
+assert "grep -c . '$CALL_LOG'" "4"
+
+# Edits replace the cached script instead of leaving one behind each time.
+assert "find '$MISE_CACHE_DIR' -name 'mycli.bash.*.completion' | wc -l | tr -d ' '" "1"
+
+# Sources that match nothing are named, and the script is still printed.
+sed -i.bak 's/^sources = .*/sources = ["lib\/**"]/' mise.toml
+assert_contains "mise completion bash --tool mycli 2>&1" "sources match no files"
+assert "mise completion bash --tool mycli" "complete -W 'changed ' mycli"
+
+# Without sources only the executable counts.
+sed -i.bak '/^sources = /d' mise.toml
+assert "mise completion bash --tool mycli" "complete -W 'changed ' mycli"
+echo unseen >src/words.ts
+assert "mise completion bash --tool mycli" "complete -W 'changed ' mycli"

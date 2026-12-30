@@ -128,6 +128,17 @@ fn declared_source_metadatas(
     file_metadatas(root, &glob_patterns, &matcher, &pruner, walk_errors)
 }
 
+/// A digest of the files that `sources` select below `root`: their paths, sizes and
+/// modification times. `None` when they select no file. For patterns outside a task, which
+/// match files as a task's do.
+pub(crate) fn sources_fingerprint(root: &Path, sources: &[String]) -> Result<Option<String>> {
+    let matcher = build_source_matcher(root, root, sources);
+    let pruner = DirPruner::for_sources(&matcher, root, sources);
+    let patterns = source_glob_patterns(sources);
+    let files = file_metadatas(root, &patterns, &matcher, &pruner, WalkErrors::Skip)?;
+    Ok((!files.is_empty()).then(|| file_metadatas_to_hash(&files)))
+}
+
 /// The files a task's `sources` select right now, relative to the task's directory where
 /// they are inside it. Unlike [`task_source_paths`], the files that define the task (its
 /// config files and its script) are not added.

@@ -7769,6 +7769,13 @@
                     "pattern": "^[Pp][Aa][Tt][Hh]$"
                   }
                 }
+              },
+              "sources": {
+                "type": "array",
+                "description": "files the script depends on besides the executable, as paths or glob patterns relative to the config root: mise runs the command again when one is changed, added or removed (entries starting with `!` are excluded; use `\\!` to escape a literal `!` prefix)",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "required": ["run"]
