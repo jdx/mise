@@ -154,8 +154,12 @@ pub struct Host {
     pub is_global_config: fn(&Path) -> bool,
     /// Whether the user has trusted the config file.
     pub is_trusted: fn(&Path) -> bool,
+    /// Whether mise was told not to load the config file, so the loaded configuration lacks it.
+    pub is_ignored_config: fn(&Path) -> bool,
     pub system_config_files: fn() -> IndexSet<PathBuf>,
     pub global_config_files: fn() -> IndexSet<PathBuf>,
+    /// The global files that rank above project config, such as `config.override.toml`.
+    pub override_config_files: fn() -> IndexSet<PathBuf>,
     pub global_shared_config_path: fn() -> PathBuf,
     /// The config files in `dir`, plus the `incoming` ones about to land there.
     pub config_files_with_incoming: fn(&Path, &BTreeSet<PathBuf>) -> IndexSet<PathBuf>,
@@ -219,12 +223,20 @@ pub fn is_trusted(path: &Path) -> bool {
     (host().is_trusted)(path)
 }
 
+pub fn is_ignored_config(path: &Path) -> bool {
+    (host().is_ignored_config)(path)
+}
+
 pub fn system_config_files() -> IndexSet<PathBuf> {
     (host().system_config_files)()
 }
 
 pub fn global_config_files() -> IndexSet<PathBuf> {
     (host().global_config_files)()
+}
+
+pub fn override_config_files() -> IndexSet<PathBuf> {
+    (host().override_config_files)()
 }
 
 pub fn global_shared_config_path() -> PathBuf {

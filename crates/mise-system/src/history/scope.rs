@@ -259,10 +259,15 @@ impl OperationScope {
         if dry_run {
             return Ok(Self::inactive());
         }
-        if !Settings::get().history.enabled
-            && matches!(kind, OperationKind::Capture | OperationKind::Bootstrap)
-        {
-            debug!("history: disabled by settings");
+        // a capture is asked for by name, so one that cannot read the tracking
+        // configuration goes on to say why
+        let records = match kind {
+            OperationKind::Bootstrap => super::config::can_record(),
+            OperationKind::Capture => Settings::get().history.enabled,
+            _ => true,
+        };
+        if !records {
+            debug!("history: this run is not recorded");
             return Ok(Self::inactive());
         }
         let _initializing = INITIALIZING.lock().await;

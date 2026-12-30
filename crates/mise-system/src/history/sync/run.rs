@@ -1482,6 +1482,10 @@ pub(super) fn incoming_repository_tree(
 /// A bootstrap finished: the declarations that arrived through sync are
 /// applied now, so `status` stops asking for one.
 pub fn bootstrap_completed() {
+    // the declarations that arrived can be in the file mise ignores
+    if super::super::config::ignored_layer().is_some() {
+        return;
+    }
     let state_dir: &Path = &super::super::local::root();
     let status = match read_status(state_dir) {
         Ok(status) => status,
