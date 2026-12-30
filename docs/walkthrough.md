@@ -133,8 +133,9 @@ mise tasks ls   # lists the project's tasks
 See [Configuration trust](/security.html#configuration-trust) for what trust
 allows.
 
-For contributors who do not have mise, commit a wrapper script that downloads a
-pinned mise release on first use:
+Teammates who do not have mise yet should [install it](/installing-mise.html).
+For CI, you can commit a wrapper script that downloads a pinned mise release on
+first use and, by default, keeps its own tools:
 
 ```sh
 mise generate install-script --localize --write

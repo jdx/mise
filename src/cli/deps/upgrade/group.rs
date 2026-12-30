@@ -502,6 +502,13 @@ pub(in crate::cli) async fn refreshable_names(
     Ok(Some(planner::names(planner, &opts).await?))
 }
 
+/// Whether a group without `bump` can take some of `provider`'s packages. Only
+/// npm lockfiles are refreshed as a whole; a command of the project's either
+/// plans by name or has no names to take.
+pub(in crate::cli) fn refreshes_some(provider: &str) -> bool {
+    provider != "npm"
+}
+
 /// The names a group with `bump` takes `provider`'s packages by, where they
 /// differ from `package_names`: the packages a `plan` command updates with a
 /// bump. A cargo or npm group with `bump` takes every package, since it also
@@ -770,6 +777,7 @@ fn options(req: &Request) -> DepsUpgrade {
             false => vec![],
         },
         json: false,
+        listed: false,
         dry_run: req.dry_run,
         // Keeps the token that publishes the pull request from the tools
         // planning runs, such as arbitre.

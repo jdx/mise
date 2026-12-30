@@ -633,9 +633,10 @@ api_url = "https://github.example.com/api/v3"
 mise talks to registries and release APIs that change over time, so keep it
 current. When a project needs a newer mise, set
 [`min_version`](/configuration.html#minimum-mise-version) instead of pinning
-one mise version for everyone. Distribution packagers can disable
-`mise self-update` and point users to their package manager; see
-[Packaging mise](/packaging.html).
+one mise version for everyone;
+[Why a minimum and not an exact version](/configuration.html#no-exact-mise-version)
+gives the reasons. Distribution packagers can disable `mise self-update` and
+point users to their package manager; see [Packaging mise](/packaging.html).
 
 ## Uninstalling {#uninstalling}
 

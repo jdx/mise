@@ -66,10 +66,12 @@ defaults, unsetting values and sourcing scripts.
 
 The `use mise` integration let direnv load mise's environment. It is deprecated
 and unsupported; use [`mise activate`](/shell-setup.html) instead.
-`mise direnv` and `mise direnv activate` print a deprecation warning and will be
-removed in mise 2027.10.4. The integration gives
-direnv control of the exported environment, so it does not run hooks, set shell
-aliases or install missing tools.
+It will be removed in mise 2027.10.4, after which an `.envrc` that still has
+`use mise` fails to load mise. Until then, `mise direnv activate` prints a
+deprecation warning, and so does loading such an `.envrc`, at most once a day.
+
+The integration gives direnv control of the exported environment, so it does not
+run hooks, set shell aliases or install missing tools.
 
 To find it in an existing setup, look for `use mise` in `.envrc` files, for the
 `use_mise` function in `~/.config/direnv/lib/use_mise.sh` (written by
