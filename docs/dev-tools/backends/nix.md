@@ -328,7 +328,7 @@ nobody has signed the result. So:
 For tools written in Go, mise downloads the public modules from `proxy.golang.org`, which
 learns their names, and checks them against the hash in nixpkgs. It respects `GOPROXY`,
 `GOPRIVATE` and `GONOPROXY`: a private module or another Go proxy stops the build before
-any name is sent. [Flakes](#local-builds) still need your approval for modules.
+any name is sent. [Flakes](#go-modules) get their modules the same way.
 
 `mise lock` never builds. `nix.local_builds = false` also forbids these builds.
 After the build, mise deletes its compilers and other inputs, unless
@@ -871,11 +871,56 @@ build generated evaluation inputs, or fetch additional external sources:
 - `--allow-shallow-git <PIN>` authorizes a verified shallow Git tree for
   evaluation or local builds.
 - `--public-go-module`, `--public-go-sum`, `--go-vendor`, and `--go-toolchain`
-  authorize reviewed public Go module downloads from `proxy.golang.org` during
-  local builds (never pass private module names).
+  limit a build to a list of [Go modules](#go-modules) that you reviewed.
 
 See [`mise nix build`](/cli/nix/build.html) and
 [`mise nix dev`](/cli/nix/dev.html) for the exact flag syntax.
+
+#### Go modules {#go-modules}
+
+A package written in Go needs the source code of its modules. If the cache does not have
+them, mise downloads them from `proxy.golang.org`, the public Go proxy, when it builds a
+package or a shell of a flake in a project that you trust. It does not ask, but says so:
+
+```text
+getting 85 Go modules from proxy.golang.org, which learns their names. GOPRIVATE keeps names private
+```
+
+- **What is sent:** the name and version of each module, to `proxy.golang.org`. For large
+  modules it redirects mise to its storage at `storage.googleapis.com`, which learns them too.
+  mise sends no login and none of your code, and a flake can't choose another server.
+- **What is checked:** the modules have to match the hash in the flake. If they don't, the
+  build stops. A package without such a hash gets no modules. One module can have up to
+  500 MB, and those of one build 4 GB together.
+
+::: warning
+If your project uses private modules, tell mise their names with `GOPRIVATE`. Otherwise their
+names go to `proxy.golang.org` like all others.
+:::
+
+```toml
+[env]
+GOPRIVATE = "github.com/my-company/*,git.example.com"
+```
+
+If a build needs a module that is private, it stops before mise sends any name. mise can't
+download private modules itself. The build also stops if `GOPROXY` names another proxy first,
+or `off` or `direct`.
+
+mise reads `GOPRIVATE`, `GONOPROXY` and `GOPROXY` from your environment, from the file that
+`go env -w` writes, from your own mise config and from the project's `[env]`. Each of these
+has to allow a module. So a project can keep more names private than you do, but can't turn
+off what you set. Variables that the flake sets for its shell don't count here.
+
+To allow only modules that you reviewed, name each with `--public-go-module` in `mise nix
+build`, `run` or `dev`. Then mise asks for no others, and stops if the build needs one. This
+is for modules that a flake fetches one by one, as gomod2nix does. nixpkgs' `buildGoModule`
+gets all modules of a package at once: leave the option out, or use `--go-vendor`.
+
+`--no-build`, `nix.local_builds = false` and offline mode download no modules, and neither
+does entering a folder with `mise activate`.
+
+#### Replay and offline use {#offline-replay}
 
 Every downloaded cache object, fixed output, and recorded receipt is verified
 fail-closed against its signature and hash. After one successful online run,

@@ -12,7 +12,9 @@ use jdix_nix_build::{
 use jdx_err::{Result, WrapErr, ensure, err};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
+use std::ffi::OsStr;
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub(super) struct Prepared<'a> {
@@ -135,7 +137,7 @@ impl Local<'_> {
             &closure.drv_path,
             name,
             &closure.outputs()[name],
-            self.go.map(go::Approvals::key),
+            go::Approvals::key(self.go),
         ))?);
         Ok(key.into())
     }
@@ -497,10 +499,11 @@ impl Local<'_> {
         let vendored = false;
         let realize = || match self.go.filter(|go| go.is_public()) {
             Some(go) => go.realize_public(
-                recorded,
+                &self.project.join(OsStr::from_bytes(self.flake_dir)),
                 &builds,
                 &mut modules,
                 super::super::runtime::download,
+                |send, choose| recorded.realize_trusted_choosing(send, choose),
             ),
             None => recorded.realize_trusted_with_downloads(go::upstream(
                 self.go.filter(|_| !vendored),

@@ -60,7 +60,7 @@ pub(in crate::backend::nix_backend) async fn build(
 fn build_blocking(package: &Package, go_env: &BTreeMap<String, String>) -> Result<Built> {
     let record = &package.record;
     // The environment of mise.toml first, as when mise runs Go.
-    let go = go::Approvals::public(GoSettings::from_vars(|name| {
+    let go = go::Approvals::for_tool(GoSettings::from_vars(|name| {
         let set = go_env.get(name).map(OsString::from);
         set.or_else(|| std::env::var_os(name))
     })?);

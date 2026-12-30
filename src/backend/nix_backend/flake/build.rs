@@ -196,12 +196,17 @@ pub(super) async fn with_selection<T: Send + 'static>(
     let build_local = options.build_local;
     let grants = std::mem::take(&mut options.allow_shallow_git);
     let grant_count = grants.len();
+    // A build has either Go modules or shallow Git trees.
+    let public = (build_local && grants.is_empty()).then(|| Arc::clone(&config));
     evaluate_with_trees(
         config,
         request,
         target,
         grants,
-        move |root| go::Approvals::for_snapshot(root, options),
+        move |root| {
+            let approvals = go::Approvals::for_snapshot(root, options)?;
+            Ok(approvals.or_else(|| public.map(go::Approvals::for_flake)))
+        },
         move |selection, _, project, flake, (fetched, cache), go| {
             let trees = selection.build_trees(grant_count)?;
             if matches!(target, Target::App) {
@@ -341,8 +346,7 @@ pub(super) fn stage<R: Read>(
         )
     })?;
     let prepared = prepared.expect("local policy checked above");
-    let checked = policy.go.is_some_and(go::Approvals::is_public);
-    let modules = |url: &str| go::download(url, checked);
+    let modules = go::transport(policy.go);
     let built = match purpose {
         output::Purpose::Run(app) => policy
             .realize(prepared, root, client, &dir, offline, (fetch, modules))

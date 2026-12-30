@@ -9,7 +9,7 @@ use super::super::evaluations::Reads;
 use super::super::{
     Request, Selection, Settings, SettingsExt, Target, evaluate_with_trees, separate,
 };
-use super::{DevelopOptions, GoApprovals, Session, prepared, shared, signed_transport, slots};
+use super::{DevelopOptions, Session, prepared, shared, signed_transport, slots};
 use crate::config::Config;
 use crate::flake::Notice;
 use crate::toolset::FlakeEnv;
@@ -123,7 +123,7 @@ pub fn last_layer(
     let notices = record.notices(&shell);
     let needs_warning = !record.separate.is_empty();
     // With `nix.local_builds` turned off, a shell that needed a local build is refused.
-    let conditions = conditions(super::super::system()?, local_builds_enabled(false), None)?;
+    let conditions = conditions(super::super::system()?, local_builds_enabled(false))?;
     let same_conditions = record.is_made_with(&conditions);
     if !same_conditions {
         debug!("flake shell {shell} was not prepared under the conditions {conditions}");
@@ -155,20 +155,16 @@ pub fn last_layer(
 }
 
 /// What the shells that [prepare_layer] makes depend on besides their derivation. A
-/// record with other conditions is not used for them. [GoApprovals] are always the default
-/// here, which approves nothing.
-fn conditions(
-    system: &str,
-    build_local: bool,
-    go: Option<&go::Approvals>,
-) -> serde_json::Result<String> {
+/// record with other conditions is not used for them.
+fn conditions(system: &str, build_local: bool) -> serde_json::Result<String> {
     use sha2::{Digest, Sha256};
     let conditions = (
         env!("CARGO_PKG_VERSION"),
         jdix_relocate::TRANSFORM_VERSION,
         system,
         build_local,
-        go.map(go::Approvals::key),
+        // Earlier versions had approvals of Go modules here.
+        (),
     );
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(
         &conditions,
@@ -201,13 +197,13 @@ pub async fn prepare_layer(
     } = prepare;
     let started = std::time::SystemTime::now();
     let build_local = request.downloads;
-    let approvals = GoApprovals::default();
+    let public = build_local.then(|| Arc::clone(&config));
     evaluate_with_trees(
         config,
         request,
         Target::DevShell,
         Vec::new(),
-        move |root| go::Approvals::for_develop(root, &approvals),
+        move |_| Ok(public.map(go::Approvals::for_flake)),
         move |selection, system, project, snapshot, (fetched, cache), go| {
             let reads = match &selection {
                 Selection::Plain(_, reads) => reads.clone(),
@@ -224,7 +220,7 @@ pub async fn prepare_layer(
                 .split_once('#')
                 .map_or("", |(_, name)| name);
             let shell = prepared::Shell::new(project.location(), project.explicit_path, name);
-            let conditions = conditions(system, build_local, go.as_ref())?;
+            let conditions = conditions(system, build_local)?;
             // The same shell as before, if it can be used without preparing it.
             let last = |root: &Path| {
                 prepared::Prepared::load_for(&shell.record(root), &shell).filter(|last| {
@@ -320,12 +316,11 @@ pub async fn prepare_layer(
             // An installed shell asks the cache for nothing.
             let fetched = AtomicBool::new(false);
             let signed = signed_transport(closure, build_local);
-            let (plan, lease, _) = session
-                .plan(&client, Settings::get().offline(), |key: &str| {
+            let (plan, lease, _) =
+                session.plan(&client, Settings::get().offline(), |key: &str| {
                     fetched.store(true, Ordering::Relaxed);
                     signed(key)
-                })
-                .map_err(|error| go::explain_layer(error, project, name))?;
+                })?;
             // Now, since a retry after a later failure fetches nothing any more.
             if fetched.into_inner() {
                 certificates::update();
