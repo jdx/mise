@@ -635,6 +635,30 @@ fn write_private_env(child: &mut Child, envs: &[(String, String)]) -> std::io::R
         .write_all(export_lines(envs).as_bytes())
 }
 
+/// Let `sudo` ask for a password with the terminal to itself, before a command
+/// whose output is captured. doas and run0 have nothing like `sudo -v`: they
+/// prompt on the terminal while the command runs, so this returns a guard that
+/// keeps the progress display off it.
+fn authenticate_before_capture() -> Result<Option<ProgressPauseGuard>> {
+    let elevator = elevator();
+    if !Settings::get().system_packages.sudo
+        || !attended()
+        || prompts_disabled()
+        || mise_util::file::which(&elevator).is_none()
+    {
+        return Ok(None);
+    }
+    let progress_pause = pause_progress_for_child();
+    if is_sudo(&elevator) {
+        CmdLineRunner::new(&elevator)
+            .arg("-v")
+            .raw(true)
+            .execute()?;
+        return Ok(None);
+    }
+    Ok(progress_pause)
+}
+
 /// Copy the lines of `from` to `to` with registered secrets redacted.
 fn copy_redacted(from: impl std::io::Read, mut to: impl Write) {
     let mut from = std::io::BufReader::new(from);
@@ -658,6 +682,9 @@ pub fn run_with_private_env(
     elevate: bool,
 ) -> Result<()> {
     let elevate = elevate && !runs_unelevated();
+    if elevate {
+        authenticate_before_capture()?;
+    }
     let _progress_pause = pause_progress_for_child();
     let mut command = if elevate {
         private_env_command(program, args)?
@@ -701,19 +728,7 @@ pub fn output_with_private_env(
     if runs_unelevated() {
         return output(program, args, envs);
     }
-    let elevator = elevator();
-    let interactive = Settings::get().system_packages.sudo && attended() && !prompts_disabled();
-    if interactive && is_sudo(&elevator) && mise_util::file::which(&elevator).is_some() {
-        let _progress_pause = pause_progress_for_child();
-        CmdLineRunner::new(&elevator)
-            .arg("-v")
-            .raw(true)
-            .execute()?;
-    }
-    // doas and run0 prompt on the terminal while the command runs
-    let _progress_pause = (interactive && !is_sudo(&elevator))
-        .then(pause_progress_for_child)
-        .flatten();
+    let _progress_pause = authenticate_before_capture()?;
     let mut child = private_env_command(program, args)?
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
