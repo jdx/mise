@@ -1417,6 +1417,12 @@ that uses them does: pass `submodules: true` to `actions/checkout`, and mise
 checks out the new commits before it runs the task. A private submodule also
 needs a token that can read it.
 
+With `--all` or [`upgrade_providers`](#upgrade-providers), submodules move before
+the package managers run, so a lockfile that covers packages in one gets their new
+versions. A single pull request cannot do that: `--pr` stops when a lockfile covers
+packages in a submodule that moves. Update the submodule in a pull request of its
+own first.
+
 ### Nix flakes {#nix-flakes}
 
 Use `mise deps upgrade nix` to move the inputs in `flake.lock` to the newest

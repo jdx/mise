@@ -156,6 +156,41 @@ assert_fail_contains "mise deps upgrade" "is in the submodule lib/branch"
 assert_empty "git -C lib/branch status --porcelain"
 git checkout -q mise.toml
 
+# A lockfile can cover packages in a submodule, so a package manager runs once
+# the submodule has moved. A pull request leaves the checkout alone, and cannot
+# hold both.
+mkdir bin
+cat >bin/cargo <<'SH'
+#!/bin/sh
+case "$1" in
+  locate-project) echo "$PWD/Cargo.toml" ;;
+  update) cp lib/branch/file seen ;;
+esac
+SH
+chmod +x bin/cargo
+printf '[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\ndep = { path = "lib/branch" }\n' >Cargo.toml
+echo 'version = 4' >Cargo.lock
+printf '[package]\nname = "dep"\nversion = "0.1.0"\n' >lib/branch/Cargo.toml
+for providers in upgrade_providers all; do
+  git checkout -q mise.toml
+  printf '_.path = ["{{ config_root }}/bin"]\n' >>mise.toml
+  args=--all
+  if [ $providers = upgrade_providers ]; then
+    args=
+    printf '[deps]\nupgrade_providers = ["cargo", "git-submodule"]\n' >>mise.toml
+  fi
+  assert_fail "grep -qx five lib/branch/file"
+  assert_fail_contains "mise deps upgrade $args --pr" "covers packages in the submodule lib/branch"
+  assert_fail "test -e seen"
+  mise deps upgrade $args
+  assert "cat seen" "five"
+  rm seen
+  git reset -q
+  git submodule --quiet update lib/branch
+done
+git checkout -q mise.toml
+rm -r bin Cargo.toml Cargo.lock lib/branch/Cargo.toml
+
 # `branch` can name a tag, which git submodule cannot follow either.
 git config --file .gitmodules submodule.followed.branch v1
 git -C "$remotes/followed" tag v1

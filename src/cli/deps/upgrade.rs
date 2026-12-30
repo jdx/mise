@@ -409,6 +409,9 @@ impl DepsUpgrade {
             upgrades.extend(planned.unwrap_or_default())?;
         }
         upgrades.check_custom_files()?;
+        if self.pr {
+            upgrades.check_locked_submodules()?;
+        }
         // Custom providers plan again when they run. A preview only does that.
         if !self.dry_run && upgrades.custom.iter().any(|p| p.refresh().is_none()) {
             let (env, remove) = group::child_env(self.pr).await?;
@@ -477,6 +480,9 @@ impl DepsUpgrade {
         }
         if let Some(upgrades) = &mut upgrades {
             upgrades.check_owners()?;
+            if self.pr {
+                upgrades.check_locked_submodules()?;
+            }
             if !self.dry_run && !self.pr {
                 let root = dunce::canonicalize(".")?;
                 for links in upgrades.planned.iter().filter_map(Planned::gitlinks) {
@@ -1382,6 +1388,34 @@ impl Upgrades {
         Ok(())
     }
 
+    /// Refuses to move a submodule for a pull request when a lockfile in the same
+    /// one covers packages in it. The checkout keeps the old commit there, which
+    /// the package manager would lock.
+    fn check_locked_submodules(&self) -> Result<()> {
+        let links = self.planned.iter().filter_map(Planned::gitlinks).flatten();
+        let links = links.map(|(path, _)| path).collect::<Vec<_>>();
+        if links.is_empty() {
+            return Ok(());
+        }
+        let root = dunce::canonicalize(".")?;
+        let planned = self.planned.iter().filter_map(Planned::lock);
+        for lock in self.locks.iter().chain(planned) {
+            for manifest in lock.manifests(&root)? {
+                let manifest = dunce::canonicalize(manifest)?;
+                let inside = |path: &&&PathBuf| manifest.starts_with(root.join(path));
+                if let Some(path) = links.iter().find(inside) {
+                    bail!(
+                        "{} covers packages in the submodule {}, so one pull request cannot update both; run `mise deps upgrade git-submodule --pr` on its own, and the {} provider once that is merged",
+                        lock.lockfile.display(),
+                        path.display(),
+                        lock.provider
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses a custom provider's file that another update reads or writes.
     /// Custom providers write first, and the others would then stop halfway.
     fn check_custom_files(&self) -> Result<()> {
@@ -1559,10 +1593,9 @@ impl Planned {
             PlannedEdit::Files(files, gitlinks) => {
                 bump::check_links(&self.links)?;
                 bump::commit(files)?;
-                match pr {
-                    Some((root, _)) => submodules::stage(root, gitlinks)?,
-                    None if gitlinks.is_empty() => {}
-                    None => submodules::apply(&dunce::canonicalize(".")?, gitlinks)?,
+                // Without a pull request, `run_all` has moved them.
+                if let Some((root, _)) = pr {
+                    submodules::stage(root, gitlinks)?;
                 }
                 Ok(None)
             }
@@ -1851,6 +1884,14 @@ pub(in crate::cli) async fn run_all(
     pr: Option<(&Path, &BTreeSet<PathBuf>)>,
 ) -> Result<Option<(PathBuf, String)>> {
     let mut verified = None;
+    if pr.is_none() {
+        // A lockfile can lock packages in a submodule, so it needs the new commit.
+        let root = dunce::canonicalize(".")?;
+        let links = upgrades.planned.iter().filter_map(Planned::gitlinks);
+        for links in links.filter(|links| !links.is_empty()) {
+            submodules::apply(&root, links)?;
+        }
+    }
     let (after_bump, locks): (Vec<_>, Vec<_>) = (upgrades.locks.iter().cloned())
         .partition(|lock| upgrades.planned.iter().any(|p| p.goes_before(lock)));
     if !locks.is_empty() || !upgrades.custom.is_empty() {
