@@ -357,6 +357,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
 
         let remote = lower.remote;
         or(&mut self.remote.source, remote.source);
+        or(&mut self.remote.ssh_config, remote.ssh_config);
         or(&mut self.remote.mise_env, remote.mise_env);
         or(&mut self.remote.install_mise, remote.install_mise);
         or(&mut self.remote.copy_links, remote.copy_links);

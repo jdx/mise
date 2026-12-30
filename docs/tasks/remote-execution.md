@@ -114,8 +114,10 @@ install_mise = true
 mise run --on build-box test
 ```
 
-An inventory host uses its `user`, `port`, `identity_file` and `ssh_options`.
-mise also reads your `~/.ssh/config` and keeps OpenSSH's host-key checks.
+An inventory host uses its `user`, `port`, `identity_file`, `ssh_config` and
+`ssh_options`. mise also reads your `~/.ssh/config`, or the file
+[`ssh_config`](/bootstrap/remote.html#ssh-config) names instead, and keeps
+OpenSSH's host-key checks.
 
 mise gets onto the host the way it does for
 [`mise bootstrap remote`](/bootstrap/remote-provisioning.html#provisioning-mise-itself): by

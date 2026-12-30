@@ -616,6 +616,7 @@ pub(crate) mod tests {
                 user: Some("admin".to_string()),
                 port: None,
                 identity_file: None,
+                ssh_config: None,
                 source: PathBuf::from("."),
                 mise_env: None,
                 copy_links: false,

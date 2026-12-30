@@ -10132,6 +10132,10 @@
               "type": "string",
               "description": "local project directory sent to inventory hosts"
             },
+            "ssh_config": {
+              "type": "string",
+              "description": "OpenSSH client config file passed with `-F`, read instead of `~/.ssh/config` and the system-wide file"
+            },
             "mise_env": {
               "type": "array",
               "description": "default ordered config environments loaded by remote bootstrap",
@@ -10190,6 +10194,10 @@
                   "identity_file": {
                     "type": "string",
                     "description": "SSH identity file"
+                  },
+                  "ssh_config": {
+                    "type": "string",
+                    "description": "OpenSSH client config file for this host, replacing `[bootstrap.remote] ssh_config`"
                   },
                   "source": {
                     "type": "string",

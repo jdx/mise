@@ -294,6 +294,13 @@ pub(super) struct BootstrapRemote {
     #[usage(long, value_name = "DIR", value_hint = usage_rs::ValueHint::DirPath)]
     source: Option<std::path::PathBuf>,
 
+    /// OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
+    ///
+    /// Passed to OpenSSH with `-F`, which also leaves out the system-wide
+    /// config. Defaults to `ssh_config` of the host, then of `[bootstrap.remote]`.
+    #[usage(long, short = 'F', value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath)]
+    ssh_config: Option<std::path::PathBuf>,
+
     /// OpenSSH `-o` option; repeat for multiple options
     #[usage(long, value_name = "OPTION")]
     ssh_option: Vec<String>,
@@ -361,8 +368,8 @@ enum BootstrapRemoteCommands {
 /// Selects hosts from `[bootstrap.remote.hosts]` the same way
 /// `mise bootstrap remote` does (by name, `--tag`, or `--all`, plus any
 /// `--host` destination) and connects with the same SSH settings: the host's
-/// user, port, identity file, and `ssh_options`. Nothing is uploaded and mise is
-/// not needed on the host.
+/// user, port, identity file, `ssh_config`, and `ssh_options`. Nothing is uploaded
+/// and mise is not needed on the host.
 ///
 /// Each word after `--` reaches the remote shell quoted, so arguments arrive as
 /// given; pipes or redirection need an explicit `sh -c '...'`. Stdin is
@@ -447,6 +454,13 @@ struct BootstrapRemoteExec {
     /// SSH port, overriding the inventory and SSH config
     #[usage(long)]
     port: Option<u16>,
+
+    /// OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
+    ///
+    /// Passed to OpenSSH with `-F`, which also leaves out the system-wide
+    /// config. Defaults to `ssh_config` of the host, then of `[bootstrap.remote]`.
+    #[usage(long, short = 'F', value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath)]
+    ssh_config: Option<std::path::PathBuf>,
 
     /// OpenSSH `-o` option; repeat for multiple options
     #[usage(long, value_name = "OPTION")]
@@ -627,9 +641,11 @@ impl BootstrapRemote {
         };
         let mut selected = select_remote_inventory(&inventory, &self.targets, self.all, &self.tag)?;
         let ad_hoc_source = self.source.clone().unwrap_or(std::env::current_dir()?);
+        let ad_hoc_ssh_config = system::remote::ssh_config_from_config(&config)?;
         for destination in &self.host {
-            let host =
+            let mut host =
                 system::remote::ad_hoc_host(destination, ad_hoc_source.clone(), &config_excludes)?;
+            host.ssh_config.clone_from(&ad_hoc_ssh_config);
             if selected.insert(host.name.clone(), host).is_some() {
                 bail!("remote target '{destination}' was selected more than once");
             }
@@ -681,6 +697,7 @@ impl BootstrapRemote {
             copy_link: self.copy_link,
             port: self.port,
             identity_file: self.identity_file,
+            ssh_config: self.ssh_config,
             exclude: self.exclude,
             ssh_options: self.ssh_option,
             install_mise: self.install_mise,
@@ -1131,6 +1148,7 @@ impl BootstrapRemote {
             remote_mise,
             skip,
             source,
+            ssh_config,
             ssh_option,
             sudo_askpass,
             tag,
@@ -1181,6 +1199,7 @@ impl BootstrapRemote {
             ("--remote-mise", remote_mise.is_some()),
             ("--skip", !skip.is_empty()),
             ("--source", source.is_some()),
+            ("--ssh-config", ssh_config.is_some()),
             ("--ssh-option", !ssh_option.is_empty()),
             ("--sudo-askpass", sudo_askpass.is_some()),
             ("--tag", !tag.is_empty()),
@@ -1222,8 +1241,10 @@ impl BootstrapRemoteExec {
         let inventory = system::remote::hosts_from_config(&config, &[])?;
         let mut selected = select_remote_inventory(&inventory, &self.targets, self.all, &self.tag)?;
         let cwd = std::env::current_dir()?;
+        let ad_hoc_ssh_config = system::remote::ssh_config_from_config(&config)?;
         for destination in &self.host {
-            let host = system::remote::ad_hoc_host(destination, cwd.clone(), &[])?;
+            let mut host = system::remote::ad_hoc_host(destination, cwd.clone(), &[])?;
+            host.ssh_config.clone_from(&ad_hoc_ssh_config);
             if selected.insert(host.name.clone(), host).is_some() {
                 bail!("remote target '{destination}' was selected more than once");
             }
@@ -1242,6 +1263,7 @@ impl BootstrapRemoteExec {
         let overrides = system::remote_exec::SshOverrides {
             port: self.port,
             identity_file: self.identity_file,
+            ssh_config: self.ssh_config,
             ssh_options: self.ssh_option,
         };
         let mut hosts = vec![];
