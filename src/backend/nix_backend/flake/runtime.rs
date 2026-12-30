@@ -116,7 +116,8 @@ pub(super) fn announce(plan: &jdix_nix_build::ClosurePlan) {
         if plan.network_builds().contains(drv) {
             info!("  build {drv} with network access, to download by pinned hash");
         } else {
-            info!("  build {drv}");
+            // Each says so when it starts.
+            debug!("  build {drv}");
         }
     }
 }

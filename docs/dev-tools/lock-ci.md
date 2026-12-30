@@ -151,6 +151,19 @@ A `lockfile_platforms` list in a project config removes unlisted platforms when
 the lockfile is regenerated. One set only in your global or system config does
 not: it adds its platforms to the ones the project lockfile already has.
 
+A new lockfile has no platforms yet, so whoever runs `mise lock` first with a
+global list creates one with only those platforms plus their own. To ignore
+contributors' global lists in a shared project, set an empty list in its config:
+
+```toml
+# mise.toml
+[settings]
+lockfile_platforms = []
+```
+
+A new lockfile then gets the common platforms, and an existing one keeps the
+platforms it has.
+
 ## Lockfiles in CI and Docker {#ci-cd}
 
 Commit `mise.lock` for CI jobs and Docker builds. Besides installing the same
