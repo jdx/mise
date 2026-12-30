@@ -1309,11 +1309,16 @@ pub(crate) fn write_backend_meta(ba: &BackendArg) -> Result<()> {
 
 /// Writes backend metadata to a manifest at a specific install path.
 pub(crate) fn write_backend_meta_to(ba: &BackendArg, path: &Path) -> Result<()> {
+    let _lock = MANIFEST_LOCK.lock().expect("MANIFEST_LOCK lock failed");
+    write_backend_meta_locked(ba, path)
+}
+
+/// [`write_backend_meta_to`] for a caller that holds `MANIFEST_LOCK`.
+fn write_backend_meta_locked(ba: &BackendArg, path: &Path) -> Result<()> {
     let full = state_short(&ba.full_without_opts()).into_owned();
     let explicit = ba.records_explicit_backend();
     let opts_map = persistent_opts(ba);
 
-    let _lock = MANIFEST_LOCK.lock().expect("MANIFEST_LOCK lock failed");
     let mut manifest = read_manifest_from(path);
     let manifest_tool = ManifestTool {
         short: state_short(ba.install_short()).into_owned(),
@@ -1341,22 +1346,44 @@ pub(crate) fn write_backend_meta_to(ba: &BackendArg, path: &Path) -> Result<()> 
     Ok(())
 }
 
-/// Records which tool owns the directory `mise link` put a version in, when the
+/// Records which tool owns the directory `mise link` put `version` in, when the
 /// directory does not already say so. Without a record a scan takes the
 /// directory's name for the tool's, so a link of `github:cli/cli` would belong to
 /// a tool called `github-cli-cli`.
 ///
 /// A record of the same tool is kept, since it describes versions mise installed.
-/// A tool named like its directory gets none: a recorded backend would only stop
-/// the link from being used once the tool moves to another backend.
-pub fn record_linked_tool(ba: &BackendArg) -> Result<()> {
+/// So is one of another tool that still has versions there: two names can make the
+/// same directory name, and those versions would become this tool's.
+///
+/// A tool named like its directory gets no record: a recorded backend would only
+/// stop the link from being used once the tool moves to another backend.
+pub fn record_linked_tool(ba: &BackendArg, version: &str) -> Result<()> {
     let short = state_short(ba.install_short());
     let dir_name = crate::backend::tool_directory_name(ba.install_short());
-    let owner = recorded_short(&dir_name).unwrap_or(dir_name);
-    if owner == *short {
+    let dir = dirs::INSTALLS.join(&dir_name);
+    let path = manifest_path();
+
+    let _lock = MANIFEST_LOCK.lock().expect("MANIFEST_LOCK lock failed");
+    // Read from disk rather than the memo, in the order a scan identifies a directory.
+    let owner = read_tool_manifest_from(&dir.join(".mise.backend.toml"))
+        .or_else(|| read_manifest_from(&path).remove(&dir_name))
+        .map(|tool| tool.short)
+        .or_else(|| read_legacy_backend_meta(&dir_name).map(|(short, ..)| short));
+    if *short == *state_short(owner.as_deref().unwrap_or(&dir_name)) {
         return Ok(());
     }
-    write_backend_meta(ba)
+    // The consolidated manifest keeps the entry of a tool that is no longer
+    // installed, so another tool's record only counts while it has versions.
+    if let Some(owner) = owner
+        && scan_versions(&dir, &dir_name)?.iter().any(|v| v != version)
+    {
+        warn!(
+            "{} belongs to {owner}, so {short}@{version} gets no shims. Link it under a name of its own with [tool_alias]",
+            display_path(&dir)
+        );
+        return Ok(());
+    }
+    write_backend_meta_locked(ba, &path)
 }
 
 /// The installs directory named after `short` with its URL credentials spelled
