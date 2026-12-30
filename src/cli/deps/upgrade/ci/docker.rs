@@ -90,6 +90,10 @@ impl Planner for Kubernetes {
         used(root, Kind::of_kubernetes, |_| true)
     }
 
+    fn only_by_name(&self) -> bool {
+        true
+    }
+
     async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         plan(root, opts, Kind::of_kubernetes).await
     }

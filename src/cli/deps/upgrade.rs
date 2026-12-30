@@ -89,6 +89,8 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// Select pip explicitly to update the versions pinned in requirements files.
 /// pip finds the releases for files that you write yourself. pip-compile or uv
 /// write theirs again, and uv does so without pip.
+/// Use --all to run every provider the project has something for, except
+/// kubernetes and pip, whose files can be copies or examples.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
 /// Go updates go.mod and go.sum together, with workspace mode disabled.
@@ -98,7 +100,7 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 ///
 /// Aube writes npm v3 and pnpm v9 lockfiles. Updating an older lockfile can
 /// make it unreadable by older clients such as npm 6.
-#[derive(Debug, usage_rs::Args)]
+#[derive(Debug, Clone, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
     example("mise deps upgrade", help = "Update all supported lockfiles here"),
@@ -106,11 +108,41 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
         "mise deps upgrade npm",
         help = "Update the JavaScript lockfile with embedded aube"
     ),
-    example("mise deps upgrade uv", help = "Update only uv.lock")
+    example("mise deps upgrade uv", help = "Update only uv.lock"),
+    example(
+        "mise deps upgrade --all --bump --dry-run",
+        help = "Preview updates from every provider the project uses"
+    )
 )]
 pub(super) struct DepsUpgrade {
     /// Update only this provider
     provider: Option<String>,
+
+    /// Run every provider that has something to update in this project
+    ///
+    /// Covers the lockfiles found without it, custom providers, and the
+    /// providers that otherwise have to be named, such as docker,
+    /// github-actions and terraform. Leaves out kubernetes and pip, which
+    /// still have to be named, since a project can hold manifests and
+    /// requirements files that are not its own to update.
+    ///
+    /// Options apply to the providers that take them: one with nothing to
+    /// bump updates as it does without --bump. When a minimum release age is
+    /// set, a provider that cannot enforce it is skipped with a warning.
+    /// Everything is planned before a file is changed, so an update that
+    /// cannot be planned leaves the project as it was.
+    #[usage(
+        long,
+        conflicts = [
+            "provider",
+            "package",
+            "exclude_package",
+            "allowed_version",
+            "age_exclude",
+            "json"
+        ]
+    )]
+    all: bool,
 
     /// Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
     ///
@@ -123,7 +155,7 @@ pub(super) struct DepsUpgrade {
 
     /// Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
     ///
-    /// Requires an explicit provider. Keeps bare Cargo requirements, and any in
+    /// Requires an explicit provider or --all. Keeps bare Cargo requirements, and any in
     /// pyproject.toml and a Gemfile, that already accept the new release. Skips
     /// path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges.
     /// Bundler runs the Gemfile to find the releases, and Poetry and uv can
@@ -194,8 +226,8 @@ pub(super) struct DepsUpgrade {
     /// (lockfiles and the files a custom provider declares, plus the manifests
     /// --bump edits, composer.lock, the files nuget, maven, gradle, docker, kubernetes, helm, github-actions and
     /// terraform edit, flake.lock, or the commits git-submodule records) to
-    /// the `mise/deps-<provider>` branch, or `mise/deps` without a provider
-    /// (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
+    /// the `mise/deps-<provider>` branch, `mise/all-deps` with --all, or
+    /// `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
     /// a pull request against the current branch (`--pr-base`). A change to any
     /// other tracked file stops the pull request, and new files it does not own
     /// are left out. The package managers and commands it runs do not see the
@@ -217,7 +249,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long, conflicts = ["dry_run", "json"])]
     pr: bool,
 
-    /// Branch to push the update to [default: mise/deps-<provider>, or mise/deps without a provider]
+    /// Branch to push the update to [default: mise/deps-<provider>, mise/all-deps with --all, or mise/deps]
     ///
     /// A custom provider whose name has a slash needs one.
     #[usage(long, requires = "pr", value_name = "BRANCH")]
@@ -265,6 +297,7 @@ impl DepsUpgrade {
             title: self.pr_title.take(),
         });
         let provider = self.provider.clone();
+        let all = self.all;
         let dry_run = self.dry_run;
         // `mise deps --dry-run upgrade --pr` sets dry_run after parsing, past
         // the flag conflict, so check again before anything runs.
@@ -281,7 +314,11 @@ impl DepsUpgrade {
             mise_util::sandbox::hide_environment_from_children()?;
         }
         // A preview, or a run that already wrote its edits, has nothing left.
-        let Some(upgrades) = self.prepare().await? else {
+        let prepared = match all {
+            true => Some(self.prepare_all().await?),
+            false => self.prepare().await?,
+        };
+        let Some(upgrades) = prepared else {
             return Ok(());
         };
         let Some(pr) = pr else {
@@ -295,6 +332,8 @@ impl DepsUpgrade {
                 bail!("pass --pr-branch for the {name} provider, whose name has a slash")
             }
             (None, Some(name)) => format!("mise/deps-{name}"),
+            // Not `mise/deps-all`, which a custom provider named `all` has.
+            (None, None) if all => "mise/all-deps".into(),
             (None, None) => "mise/deps".into(),
         };
         let opts = crate::cli::upgrade_pr::PrOptions {
@@ -328,6 +367,48 @@ impl DepsUpgrade {
         crate::cli::upgrade_pr::run(&opts, async { Ok(()) })
             .await
             .map(drop)
+    }
+
+    /// Plans the update of every provider the project has something for, so
+    /// that one that cannot be planned stops the command before any writes.
+    async fn prepare_all(self) -> Result<Upgrades> {
+        planner::ensure_allowed()?;
+        let root = dunce::canonicalize(".")?;
+        let has_cutoff = planner::cutoff(&self)?.is_some();
+        let mut upgrades = Upgrades::default();
+        for found in group::found_for_all(&root).await? {
+            let name = found.provider;
+            if has_cutoff && !found.release_age {
+                warn!(
+                    "skipping {name}, which cannot enforce a minimum release age; to update it anyway, run `mise deps upgrade {name} --minimum-release-age 0s`"
+                );
+                continue;
+            }
+            let mut one = self.clone();
+            one.bump &= found.bump;
+            if !group::excludes_paths(&name) {
+                one.exclude_path.clear();
+            }
+            one.provider = Some(name.clone());
+            let planned = Box::pin(one.prepare())
+                .await
+                .wrap_err_with(|| format!("planning {name} updates"))?;
+            upgrades.extend(planned.unwrap_or_default())?;
+        }
+        upgrades.check_custom_files()?;
+        // Custom providers plan again when they run. A preview only does that.
+        if !self.dry_run && upgrades.custom.iter().any(|p| p.refresh().is_none()) {
+            let (env, remove) = group::child_env(self.pr).await?;
+            for provider in &upgrades.custom {
+                provider
+                    .planned(&env, &remove)
+                    .wrap_err_with(|| format!("planning {} updates", provider.name()))?;
+            }
+        }
+        for name in planner::found_only_by_name(&root) {
+            info!("--all leaves {name} out; run `mise deps upgrade {name}` to update it");
+        }
+        Ok(upgrades)
     }
 
     /// Discovers and plans the update. Returns what is left to run, or
@@ -427,7 +508,7 @@ impl DepsUpgrade {
         }
         if self.bump {
             if !self.provider.as_deref().is_some_and(bumps) {
-                bail!("--bump requires the cargo, npm, go, bundler, uv or poetry provider")
+                bail!("--bump requires --all or the cargo, npm, go, bundler, uv or poetry provider")
             }
             let lock = &mut locks[0];
             let go = lock.provider == "go";
@@ -469,7 +550,8 @@ impl DepsUpgrade {
             for change in &changes {
                 miseprintln!("{change}");
             }
-            if self.dry_run {
+            // --all plans the others too before it is done with a preview.
+            if self.dry_run && !self.all {
                 return Ok(None);
             }
             if changes.is_empty() {
@@ -1155,6 +1237,31 @@ impl Upgrades {
     pub(in crate::cli) fn is_empty(&self) -> bool {
         self.locks.is_empty() && self.custom.is_empty() && self.planned.is_empty()
     }
+
+    /// Refuses a custom provider's file that another update reads or writes.
+    /// Custom providers write first, and the others would then stop halfway.
+    fn check_custom_files(&self) -> Result<()> {
+        let planned = self.planned.iter();
+        let locks = planned.clone().filter_map(Planned::lock);
+        let locks = locks.chain(&self.locks);
+        let mut used: BTreeSet<PathBuf> = locks
+            .flat_map(|lock| [&lock.manifest, &lock.lockfile])
+            .chain(planned.flat_map(|p| p.edited().into_iter().chain(p.inputs())))
+            .filter_map(|path| dunce::canonicalize(path).ok())
+            .collect();
+        for provider in &self.custom {
+            for file in &provider.files {
+                if !used.insert(file.clone()) {
+                    bail!(
+                        "{} and another upgrade provider use {}; run `mise deps upgrade <provider>` for each provider instead of --all",
+                        provider.name(),
+                        file.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One package or reference a planned update moves.
@@ -1308,8 +1415,10 @@ impl Planned {
             PlannedEdit::Files(files, gitlinks) => {
                 bump::check_links(&self.links)?;
                 bump::commit(files)?;
-                if let Some((root, _)) = pr {
-                    submodules::stage(root, gitlinks)?;
+                match pr {
+                    Some((root, _)) => submodules::stage(root, gitlinks)?,
+                    None if gitlinks.is_empty() => {}
+                    None => submodules::apply(&dunce::canonicalize(".")?, gitlinks)?,
                 }
                 Ok(None)
             }

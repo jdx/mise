@@ -940,3 +940,23 @@ human merge -q --no-edit origin/main
 human push -q origin "multi:$branch"
 assert "git -C $REMOTE diff --name-only main $branch" "moved.lock"
 assert_contains "FIRST=1 $multi" "still has updates that are not on main"
+
+# --all puts every provider's update in one pull request, on a branch of its own.
+cat >mise.toml <<'TOML'
+[env]
+_.path = ["./bin"]
+
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = "echo everything >mix.lock"
+TOML
+printf 'jobs:\n  test:\n    steps:\n      - uses: owner/test@v1.2\n' >.github/workflows/ci.yaml
+git rm -q --ignore-unmatch flake.nix flake.lock
+on_main "start over for --all"
+assert_contains "mise deps upgrade --all --pr 2>&1" "https://github.example/acme/app/pull/"
+assert "git -C $REMOTE diff --name-only main mise/all-deps" ".github/workflows/actions.lock
+.github/workflows/ci.yaml
+mix.lock"
+assert "git -C $REMOTE show mise/all-deps:mix.lock" "everything"
+assert "git -C $REMOTE log -1 --format=%s mise/all-deps" "Update project dependencies"
+assert_empty "git status --porcelain"

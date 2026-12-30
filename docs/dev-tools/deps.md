@@ -472,6 +472,34 @@ mise deps upgrade uv         # update only uv.lock
 mise deps upgrade            # update all detected lockfiles
 ```
 
+### Every provider at once {#upgrade-all}
+
+Without a name, `mise deps upgrade` updates the lockfiles in the table and runs your
+custom providers. Others, such as `docker`, `github-actions` and `terraform`, run
+only when named. Use `--all` to run each one that the project has something for:
+
+```sh
+mise deps upgrade --all --bump --dry-run  # preview
+mise deps upgrade --all --bump
+mise deps upgrade --all --minimum-release-age 7d --pr
+```
+
+- `--bump` applies to the providers that take it. The others, such as `nix` and a
+  custom `run` command, update as they do without it.
+- `--exclude-path` applies to the providers that take it, too.
+- With a minimum release age, from the flag or your settings, a provider that
+  cannot enforce one is skipped with a warning.
+- `kubernetes` and `pip` still have to be named, because a project can hold
+  manifests and requirements files that it copied from another or keeps as
+  examples. mise tells you when it finds files for them.
+- mise plans every update before it writes any. If one cannot be planned, it names
+  the provider and changes nothing. A package manager or custom command that fails
+  later, while it updates its files, still leaves the earlier changes in place.
+- With `--pr`, everything goes in one pull request, on the `mise/all-deps` branch.
+
+`--package`, `--exclude-package`, `--allowed-version`, `--age-exclude` and `--json`
+need a provider, so they do not work with `--all`.
+
 ### Go modules
 
 Run `mise deps upgrade go` at the module root to update dependencies of
@@ -1082,6 +1110,7 @@ mise deps upgrade github-actions --minimum-release-age 7d --pr
 mise deps upgrade docker --minimum-release-age 7d --pr
 mise deps upgrade cargo --bump --package serde --pr --pr-branch mise/deps-serde
 mise deps upgrade --pr      # every detected lockfile, on mise/deps
+mise deps upgrade --all --pr  # every provider the project uses, on mise/all-deps
 ```
 
 The commit holds only the files that update owns: the lockfile, the files a

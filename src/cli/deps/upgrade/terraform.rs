@@ -741,6 +741,10 @@ fn lists(names: &[String], name: &str) -> bool {
 async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let project = Project::read(root, &opts.exclude_path)?;
     let names = project.names();
+    // --exclude-path can leave --all nothing here.
+    if names.is_empty() && opts.all {
+        return Ok(Plan::default());
+    }
     if names.is_empty() {
         bail!(
             "terraform found no {LOCK} and no version of a provider or module in {}",
