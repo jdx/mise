@@ -461,6 +461,18 @@ impl Session<'_> {
     /// Names this shell's local build pin. The derivation covers all sources that the build
     /// depends on, so an edit of any others keeps it.
     fn local_key(&self) -> Result<[u8; 32]> {
+        let [key, old] = self.local_keys()?;
+        let pinned = |key| super::generation::Entry::pinned(self.data, key);
+        Ok(match (pinned(key), pinned(old)) {
+            // One that is built again can be for all sources.
+            (Ok(false), Ok(true)) if !self.options.rebuild => old,
+            _ => key,
+        })
+    }
+
+    /// The name of this shell's build, and the one that mise 2026.12.22 and older gave it.
+    /// They made one for each version of the sources.
+    fn local_keys(&self) -> Result<[[u8; 32]; 2]> {
         let closure = &self.resolved.closure;
         let root = self.root.as_os_str().as_encoded_bytes();
         let project = self.project.root.as_os_str().as_encoded_bytes();
@@ -468,16 +480,10 @@ impl Session<'_> {
         // Bind replay to the independent host approvals, as packages do.
         let go = self.go.map(go::Approvals::key);
         let key = digest(&("local-dev-shell-v3", root, project, attribute, drv, &go))?;
-        // mise 2026.12.22 and older made one for each version of the sources.
         let source = self.snapshot.nar_hash();
         let old = "local-dev-shell-v2";
         let old = digest(&(old, root, project, source, attribute, drv, &go))?;
-        let pinned = |key| super::generation::Entry::pinned(self.data, key);
-        Ok(match (pinned(key), pinned(old)) {
-            // One that is built again can be for all sources.
-            (Ok(false), Ok(true)) if !self.options.rebuild => old,
-            _ => key,
-        })
+        Ok([key, old])
     }
 
     /// The name of the folder with this shell's local build, if it has one.
