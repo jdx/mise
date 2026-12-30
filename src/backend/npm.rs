@@ -1924,6 +1924,19 @@ impl Backend for NPMBackend {
         mut tv: ToolVersion,
     ) -> Result<ToolVersion> {
         let package_manager = self.installer_for_install(ctx, &tv).await.package_manager;
+        // Checked here so that a dry run reports what the install would.
+        let request_options = tv.request.options().literal();
+        let with = self.with_packages(&NpmOptions::new(&request_options))?;
+        if ctx.locked {
+            self.ensure_with_is_locked(&with)?;
+        }
+        if !with.is_empty() && package_manager != NpmPackageManager::Aube {
+            jdx_err::bail!(
+                "npm:{} sets with, which needs the embedded aube installer, but it installs with {package_manager}; \
+                 remove the with option or set npm.package_manager to aube",
+                self.display_tool_name()
+            );
+        }
         if package_manager == NpmPackageManager::Aube
             && tv.aube_lock.is_none()
             && let Some(version) = tv
@@ -2054,16 +2067,6 @@ impl Backend for NPMBackend {
             );
         }
         let with = self.with_packages(&options)?;
-        if ctx.locked {
-            self.ensure_with_is_locked(&with)?;
-        }
-        if !with.is_empty() && package_manager != NpmPackageManager::Aube {
-            jdx_err::bail!(
-                "npm:{} sets with, which needs the embedded aube installer, but it installs with {package_manager}; \
-                 remove the with option or set npm.package_manager to aube",
-                self.display_tool_name()
-            );
-        }
         let bound_node = self
             .selected_node_binding(ctx, &tv, &options, package_manager)
             .await?;

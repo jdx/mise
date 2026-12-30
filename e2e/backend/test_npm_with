@@ -89,4 +89,19 @@ assert_fail_contains "MISE_LOCKFILE=1 mise -C locked install --locked" "npm:cows
 
 # Only registry packages are accepted, and only by the embedded installer.
 assert_fail_contains "MISE_NPM_PACKAGE_MANAGER=npm mise install --force" "needs the embedded aube installer"
+assert_fail_contains "MISE_NPM_PACKAGE_MANAGER=npm mise install --force --dry-run" "needs the embedded aube installer"
 assert_fail_contains "mise install 'npm:cowsay[with=github:owner/repo]@1.5.0'" "is not an npm registry package"
+
+# A tarball URL has no dependency graph to pin a range, so locked mode refuses
+# one, in a dry run too.
+mkdir tarball
+cat >tarball/mise.toml <<'EOF2'
+[tools."npm:https://registry.npmjs.org/cowsay/-/cowsay-1.6.0.tgz"]
+version = "latest"
+with = ["semver@^7"]
+EOF2
+export MISE_LOCKFILE=1
+mise -C tarball lock
+tarball="npm:https://registry.npmjs.org/cowsay/-/cowsay-1.6.0.tgz"
+assert_fail_contains "mise -C tarball install --locked --dry-run '$tarball'" "give it an exact version"
+assert_fail_contains "mise -C tarball install --locked '$tarball'" "give it an exact version"
