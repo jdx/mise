@@ -127,8 +127,10 @@ jobs:
     timeout-minutes: 80
     runs-on: namespace-profile-endev-linux-amd64
     permissions:
+      checks: read
       contents: read
       id-token: write
+      pull-requests: read
     env:
       GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN }}
     steps:
@@ -143,9 +145,17 @@ jobs:
       - *rust
       - *build
       - *tools
-      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      # Building took a while. Somebody may have put the release on hold since then.
+      - name: Check that the release may still be published
+        id: again
+        run: scripts/release-next.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - if: steps.again.outputs.step == 'publish' && steps.again.outputs.sha == needs.next.outputs.sha
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: crates-io-auth
-      - run: mise run release-plz publish
+      - if: steps.again.outputs.step == 'publish' && steps.again.outputs.sha == needs.next.outputs.sha
+        run: mise run release-plz publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
 

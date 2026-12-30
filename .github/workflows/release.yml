@@ -108,6 +108,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          # A release pull request must test the commit that gets published, not
+          # its merge with main. Empty for a tag, which is that commit already.
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Install cross
         uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
@@ -157,6 +160,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Install cross
         uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
@@ -200,6 +204,7 @@ jobs:
           p12-password: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12_PASS }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Setup Rust toolchain
         run: rustup toolchain install stable --profile minimal --target ${{matrix.target}}
@@ -411,6 +416,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Install zsh/fish/fd
         run: sudo apt-get update; sudo apt-get install zsh fish fd-find liblzma-dev libbz2-dev
@@ -450,6 +456,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - uses: jdx/workflows/gpg-import@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
         if: startsWith(github.ref, 'refs/tags/v')
@@ -478,6 +485,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - uses: jdx/workflows/gpg-import@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
         if: startsWith(github.ref, 'refs/tags/v')
@@ -563,6 +571,7 @@ jobs:
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
           fetch-depth: 0
       - name: Check for existing release

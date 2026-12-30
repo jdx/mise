@@ -916,7 +916,7 @@ jobs:
               echo "unit-linux failed or was skipped"
               exit 1
             fi
-            if [ "${{ github.event_name }}" == "pull_request" ] && [ "$HEAD_REF" == "release" ] && [ "$BASE_REF" == "main" ]; then
+            if [[ "${{ github.event_name }}" == "pull_request" && "$HEAD_REF" == release/* && "$BASE_REF" == "main" ]]; then
               if [ "${{ needs.e2e.result }}" != "skipped" ]; then
                 echo "e2e should be handled by the release workflow"
                 exit 1

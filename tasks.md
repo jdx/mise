@@ -170,9 +170,15 @@ Run pre-commit hooks
 
 ## `release-plz`
 
-- **Usage:** `release-plz`
+Prepare or publish a release
 
-Release with release-plz
+
+- **Usage:** `release-plz <step>`
+
+### Arguments
+- **`<step>`** — prepare: change the files for the next release. publish: publish the checked out release commit
+
+  **Choices:** `prepare`, `publish`
 
 ## `render`
 
