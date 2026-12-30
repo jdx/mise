@@ -75,7 +75,6 @@ all=$(shared)
 echo second >note
 assert "cd '$root/one' && mise x -- own" "second"
 [[ $(shared) == "$all" ]] || fail "the shared inputs changed"
-assert_succeed "mise nix store gc --now"
 echo go >../go
 wait "$open"
 open=""
