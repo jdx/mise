@@ -335,7 +335,24 @@ mod tests {
             assert!(selected("!../shared/**")?.is_empty());
             // An entry for the root says nothing about files outside it.
             assert_eq!(selected("!command2.ts")?, ["command1.ts", "command2.ts"]);
+            // Nor does one that names a file in a directory above them.
+            for exclude in ["!../command2.ts", "!../*.ts"] {
+                assert_eq!(
+                    selected(exclude)?,
+                    ["command1.ts", "command2.ts"],
+                    "{exclude}"
+                );
+            }
         }
+        fs::write(temp.path().join("gen.ts"), "")?;
+        fs::write(temp.path().join("kept.ts"), "")?;
+        let sources = ["../*.ts".to_string(), "!../gen.ts".to_string()];
+        let matcher = build_source_matcher(&root, &root, &sources);
+        let patterns = source_glob_patterns(&sources);
+        let pruner = DirPruner::for_sources(&matcher, &root, &sources);
+        let files = get_file_metadatas(&root, &patterns, &matcher, &pruner)?;
+        assert_eq!(files.len(), 1);
+        assert!(files[0].0.ends_with("kept.ts"));
         Ok(())
     }
 
@@ -364,6 +381,18 @@ mod tests {
             let files = get_file_metadatas(&root, &patterns, &matcher, &pruner)?;
             let paths = files.iter().map(|(path, _)| path.clone()).collect_vec();
             assert_eq!(paths, std::slice::from_ref(&file), "{source}");
+        }
+        // The same for a task that runs in a subdirectory of the project.
+        let cwd = root.join("sub");
+        fs::create_dir_all(&cwd)?;
+        for source in [absolute.as_str(), "../src/*.ts"] {
+            let sources = [source.to_string()];
+            let matcher = build_source_matcher(&root, &cwd, &sources);
+            let patterns = source_glob_patterns(&sources);
+            let pruner = DirPruner::for_sources(&matcher, &cwd, &sources);
+            let files = get_file_metadatas(&cwd, &patterns, &matcher, &pruner)?;
+            assert_eq!(files.len(), 1, "{source}");
+            assert_eq!(files[0].0.canonicalize()?, file.canonicalize()?, "{source}");
         }
         Ok(())
     }

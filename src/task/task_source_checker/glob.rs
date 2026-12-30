@@ -327,9 +327,19 @@ pub(crate) fn glob_walk_many(
 ) -> Result<Vec<GlobWalker>> {
     let mut by_base: Vec<(PathBuf, Vec<GlobSpec>)> = vec![];
     for pattern in patterns {
-        // An absolute pattern below the root, as `{{ config_root }}` makes, names it too.
-        let pattern = pattern.strip_prefix(root).unwrap_or(pattern);
-        let (base, glob_pattern, max_depth) = split_walk_pattern(root, pattern)?;
+        // An absolute pattern can name the same directories, as `{{ config_root }}` does in a
+        // task that runs in a subdirectory. Those it shares with `root` are literal too.
+        let shared = if pattern.is_absolute() {
+            root.components()
+                .zip(pattern.components())
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a)
+                .collect()
+        } else {
+            root.to_path_buf()
+        };
+        let pattern = pattern.strip_prefix(&shared).unwrap_or(pattern);
+        let (base, glob_pattern, max_depth) = split_walk_pattern(&shared, pattern)?;
         let spec = glob_spec(glob_pattern, max_depth, case_insensitive)?;
         match by_base.iter_mut().find(|(b, _)| *b == base) {
             Some((_, specs)) => specs.push(spec),

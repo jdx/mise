@@ -122,11 +122,11 @@ pub(crate) fn build_source_matcher(
     task_cwd: &Path,
     sources: &[String],
 ) -> SourceMatcher {
-    let Some(inner) = build_segments(match_root, task_cwd, sources, true) else {
+    let Some(inner) = build_segments(match_root, task_cwd, sources, false) else {
         return SourceMatcher::empty(match_root);
     };
     let outer = outer_root(match_root, task_cwd, sources)
-        .and_then(|root| build_segments(&root, task_cwd, sources, false));
+        .and_then(|root| build_segments(&root, task_cwd, sources, true));
     // Only a `!@gitignore` entry starts another segment.
     let gitignored = (inner.segments.len() > 1)
         .then(|| GitIgnored::discover_within(task_cwd, match_root).map(Arc::new))
@@ -138,14 +138,16 @@ pub(crate) fn build_source_matcher(
     }
 }
 
-/// Build the segments of `sources` anchored at `root`. `None`, after a
-/// warning when `warn` is set, if the matcher cannot be built.
+/// Build the segments of `sources` anchored at `root`, which for the `outer`
+/// ones is a directory above the matcher's. `None` if the matcher cannot be
+/// built. Only the inner ones warn, as both are built from the same entries.
 fn build_segments(
     root: &Path,
     task_cwd: &Path,
     sources: &[String],
-    warn: bool,
+    outer: bool,
 ) -> Option<Segments> {
+    let warn = !outer;
     let segment_builder = || {
         let mut builder = GitignoreBuilder::new(root);
         builder.allow_unclosed_class(false);
@@ -180,7 +182,11 @@ fn build_segments(
             let normalized = match prefix {
                 Some(prefix) => {
                     let normalized = normalize_parts(root, task_cwd, prefix, &alternative);
-                    anchor_include(prefix, &alternative, normalized)
+                    if outer {
+                        anchor_outer(prefix, normalized)
+                    } else {
+                        anchor_include(prefix, &alternative, normalized)
+                    }
                 }
                 None => alternative,
             };
@@ -372,6 +378,16 @@ fn anchor_include(prefix: &str, body: &str, normalized: String) -> String {
         format!("/{normalized}")
     } else {
         normalized
+    }
+}
+
+/// Pins an entry of the outer matcher to the directory it names. The task runs
+/// below the outer root, so an entry left without a slash was written as one
+/// that climbs to that root (`!../gen.ts`), not as a name to match at any depth.
+fn anchor_outer(prefix: &str, normalized: String) -> String {
+    match normalized.strip_prefix(prefix) {
+        Some(body) if !body.contains('/') => format!("{prefix}/{body}"),
+        _ => normalized,
     }
 }
 
