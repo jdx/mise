@@ -1151,16 +1151,18 @@ Container Registry: then the command fails.
 
 With a release cutoff, mise asks the registry when it received the image:
 
-| Registry                                              | Date                                                                                                                 |
-| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| Docker Hub                                            | The tag's push time                                                                                                  |
-| `ghcr.io`                                             | The package version's creation time, which can require a token with `read:packages` (`packages: read` in a workflow) |
-| `quay.io`                                             | When the tag was moved to the image, for public repositories                                                         |
-| `registry.k8s.io`, `gcr.io`, `*.gcr.io`, `*.pkg.dev`  | The image's upload time                                                                                              |
-| Others, such as `mcr.microsoft.com`, `public.ecr.aws` | None: the OCI distribution API has no push date, and an image's own build date can be anything                       |
+| Registry                                              | Date                                                                                                                         |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Docker Hub                                            | The tag's push time                                                                                                          |
+| `ghcr.io`                                             | The package version's creation time, which can require a classic token with `read:packages` (`packages: read` in a workflow) |
+| `quay.io`                                             | When the tag was moved to the image, for public repositories                                                                 |
+| `registry.k8s.io`, `gcr.io`, `*.gcr.io`, `*.pkg.dev`  | The image's upload time                                                                                                      |
+| Others, such as `mcr.microsoft.com`, `public.ecr.aws` | None: the OCI distribution API has no push date, and an image's own build date can be anything                               |
 
-If mise cannot verify the date, the preview marks the update as `deferred` and
-keeps the current reference. Use `--age-exclude` to exempt an image, or
+If mise cannot verify the date, the preview marks the update as `deferred`,
+keeps the current reference and says that its release age could not be checked.
+When the lookup itself failed, such as for a token without `read:packages`, a
+warning says why. Use `--age-exclude` to exempt an image, or
 `age_exclude` in an [`[upgrade_prs]` group](/dev-tools/update-groups.html).
 On Docker Hub and Google's registries, `--bump` passes over a newer tag without
 a date and takes the newest one that is old enough.

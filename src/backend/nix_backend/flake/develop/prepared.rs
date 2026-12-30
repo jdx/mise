@@ -11,6 +11,7 @@ use super::super::super::roots::{
     slots::{SLOTS, open_lock},
 };
 use super::super::evaluations::Reads;
+use super::super::generation::Origin;
 use super::super::project::{self, Location, Project};
 use super::super::{authorize, ensure_enabled, lock as flake_lock, parse_reference, separate};
 use super::slots;
@@ -137,6 +138,12 @@ pub(super) struct Prepared {
     /// The shell also depends on whole directories, the Git revision or the
     /// hash of the source, which only an evaluation compares.
     more: bool,
+    /// What else the shell depends on. A mise that did not record it left it empty.
+    #[serde(default)]
+    conditions: String,
+    /// The folder in `runtime/local` with the local build that the shell is from.
+    #[serde(default)]
+    build: Option<String>,
     /// Warnings about inputs that `flake.lock` pins separately. The shell is
     /// used only where the user sees them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -344,6 +351,18 @@ impl Read {
     }
 }
 
+/// The files and folders that a record of `shell` follows.
+fn paths_of(shell: &Shell, reads: &Reads) -> BTreeSet<String> {
+    let mut paths = reads.entries.clone();
+    // Whatever evaluation reported, the flake and its lock decide the shell.
+    if let Ok(flake) = shell.dir.strip_prefix(&shell.root) {
+        for name in ["flake.nix", "flake.lock"] {
+            paths.extend(flake.join(name).to_str().map(str::to_string));
+        }
+    }
+    paths
+}
+
 impl Prepared {
     pub(super) fn new(
         shell: &Shell,
@@ -352,14 +371,9 @@ impl Prepared {
         variables: &BTreeMap<String, String>,
         separate: Vec<String>,
     ) -> Self {
-        let mut entries = source.reads.entries.clone();
-        // Whatever evaluation reported, the flake and its lock decide the shell.
-        if let Ok(flake) = shell.dir.strip_prefix(&shell.root) {
-            for name in ["flake.nix", "flake.lock"] {
-                entries.extend(flake.join(name).to_str().map(str::to_string));
-            }
-        }
-        let entries = entries.into_iter().map(|path| Read::entry(source, path));
+        let entries = paths_of(shell, &source.reads)
+            .into_iter()
+            .map(|path| Read::entry(source, path));
         let listings = source.reads.listings.iter();
         let listings = listings.map(|path| Read::listed(source, path.clone()));
         let reads: Vec<Read> = entries.chain(listings).collect();
@@ -377,6 +391,8 @@ impl Prepared {
             reads,
             // Nor does the record follow the indexes of submodules.
             more: source.reads.more || !source.project.gitlinks.is_empty(),
+            conditions: String::new(),
+            build: None,
             secret: if separate.is_empty() {
                 String::new()
             } else {
@@ -384,6 +400,59 @@ impl Prepared {
             },
             separate,
         }
+    }
+
+    pub(super) fn made_with(mut self, conditions: String, build: Option<String>) -> Self {
+        self.conditions = conditions;
+        self.build = build;
+        self
+    }
+
+    /// Whether this is the shell that an evaluation gave now.
+    pub(super) fn is_of(&self, drv: &str, attribute: &str, conditions: &str) -> bool {
+        self.drv == drv && self.attribute == attribute && self.is_made_with(conditions)
+    }
+
+    pub(super) fn is_made_with(&self, conditions: &str) -> bool {
+        self.conditions == conditions
+    }
+
+    /// Whether the record follows exactly what an evaluation of `shell` read now.
+    pub(super) fn has_reads(&self, shell: &Shell, reads: &Reads) -> bool {
+        let (listings, entries): (Vec<_>, Vec<_>) =
+            (self.reads.iter()).partition(|read| matches!(read.state, State::Listing(_)));
+        let paths = |reads: Vec<&Read>| -> BTreeSet<String> {
+            reads.into_iter().map(|read| read.path.clone()).collect()
+        };
+        reads.more <= self.more
+            && paths_of(shell, reads) == paths(entries)
+            && reads.listings == paths(listings)
+    }
+
+    /// The record of the same shell, evaluated from `source` now. `separate` is from that
+    /// evaluation, too.
+    pub(super) fn read_again(&self, shell: &Shell, source: &Source, separate: Vec<String>) -> Self {
+        let what = (&*self.drv, &*self.attribute, self.slot);
+        Self::new(shell, source, what, &self.variables, separate)
+            .made_with(self.conditions.clone(), self.build.clone())
+    }
+
+    /// Note that the local build of this shell is in use, so that it is not cleaned up.
+    pub(super) fn note_build(&self, root: &Path) {
+        let is_name = |name: &&String| name.bytes().all(|b| b.is_ascii_hexdigit());
+        if let Some(build) = self.build.as_ref().filter(is_name)
+            && let Err(err) = Origin::note_use(&root.join("runtime/local").join(build))
+        {
+            debug!("could not note the use of {build}: {err}");
+        }
+    }
+
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(super) fn variables(&self) -> &BTreeMap<String, String> {
+        &self.variables
     }
 
     /// Save the record of `shell`. The caller still holds the slot, so no other
@@ -705,6 +774,7 @@ fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activa
             ..Default::default()
         });
     }
+    prepared.note_build(&root);
     let mut notices = prepared.notices(&shell);
     notices.extend(left_out(&prepared.attribute, &prepared.variables).map(Notice::from));
     let position = shell.position(selection);
@@ -1141,6 +1211,123 @@ mod tests {
         fs::remove_file(&path).unwrap();
         write(&path, "{ }");
         assert_eq!(mark(), linked);
+    }
+
+    #[test]
+    fn a_record_is_only_reused_for_the_same_shell_and_conditions() {
+        let (_tmp, dir) = root();
+        write(&dir.join("flake.nix"), "{ }");
+        let shell = shell(&dir, true, "");
+        let first = prepared(&dir, reads(&[], &[]));
+        // As a mise saved it that recorded no conditions.
+        let mut old = serde_json::to_value(&first).unwrap();
+        old.as_object_mut().unwrap().remove("conditions");
+        old.as_object_mut().unwrap().remove("build");
+        let old: Prepared = serde_json::from_value(old).unwrap();
+        assert!(!old.is_of("a.drv", "default", "now"));
+
+        let record = first.made_with("now".into(), Some("ab12".into()));
+        assert!(record.is_of("a.drv", "default", "now"));
+        assert!(!record.is_of("b.drv", "default", "now"));
+        assert!(!record.is_of("a.drv", "ci", "now"));
+        assert!(!record.is_of("a.drv", "default", "later"));
+
+        // The next record of it follows what the last evaluation read.
+        write(&dir.join("new.nix"), "1");
+        let project = project(&dir, true);
+        let now = reads(&["new.nix"], &[""]);
+        assert!(record.has_reads(&shell, &reads(&["flake.nix"], &[])));
+        assert!(!record.has_reads(&shell, &now));
+        let again = record.read_again(&shell, &source(&project, now.clone()), vec![]);
+        assert!(again.has_reads(&shell, &now) && again.is_unchanged(&shell));
+        assert!(again.is_of("a.drv", "default", "now"));
+        assert_eq!(again.build, record.build);
+        let more = Reads { more: true, ..now };
+        assert!(!again.has_reads(&shell, &more));
+    }
+
+    /// Without the warnings in the record, later commands and the prompt would use the
+    /// shell silently.
+    #[test]
+    fn a_reused_shell_keeps_its_separate_inputs() {
+        let (_tmp, root) = root();
+        let dir = root.join("p");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(root.join("runtime")).unwrap();
+        write(&dir.join("flake.nix"), "{ }");
+        write(&dir.join("flake.lock"), "{ }");
+        let shell = shell(&dir, true, "");
+        let path = shell.record(&root);
+        let project = project(&dir, true);
+        let pin = vec!["pin".to_string()];
+        let first = Prepared::new(
+            &shell,
+            &source(&project, reads(&[], &[])),
+            ("a.drv", "default", 3),
+            &BTreeMap::new(),
+            pin.clone(),
+        )
+        .made_with("now".into(), None);
+        first.save(&path, &shell).unwrap();
+        write(&dir.join("flake.nix"), "{ } # edited");
+        let read = |separate| {
+            let last = Prepared::load_for(&path, &shell).unwrap();
+            let again = last.read_again(
+                &shell,
+                &source(&project, reads(&["flake.nix"], &[])),
+                separate,
+            );
+            again.save(&path, &shell).unwrap();
+            Prepared::load_for(&path, &shell).unwrap()
+        };
+        let again = read(pin.clone());
+        assert!(again.is_unchanged(&shell) && again.is_of("a.drv", "default", "now"));
+        assert_eq!((again.format, &again.separate), (SEPARATE_FORMAT, &pin));
+        assert_eq!(again.notices(&shell).len(), 1);
+        // The evaluation decides, not the last record.
+        let none = read(vec![]);
+        assert_eq!((none.format, none.separate.len()), (FORMAT, 0));
+        assert_eq!(read(pin.clone()).separate, pin);
+    }
+
+    #[test]
+    fn using_a_shell_counts_as_using_its_local_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("p");
+        let build = tmp.path().join("runtime/local/ab12");
+        for dir in [&project, &build] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        write(&project.join("flake.nix"), "{ }");
+        let record = |build: &str| {
+            prepared(&project, reads(&[], &[])).made_with("now".into(), Some(build.into()))
+        };
+        let origin = Origin::new((&project, b""), "source", "default", "shell").unwrap();
+        origin.write(&build).unwrap();
+        let used = || Origin::read(&build).unwrap().1;
+        let set = |time| {
+            let file = build.read_dir().unwrap().next().unwrap().unwrap().path();
+            let file = fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(time).unwrap();
+            used()
+        };
+        let days = |days: u64| Duration::from_secs(days * 24 * 60 * 60);
+        let old = set(SystemTime::now() - days(8));
+        record("../local/ab12").note_build(tmp.path());
+        assert_eq!(used(), old);
+        record("ab12").note_build(tmp.path());
+        assert!(used() > SystemTime::now() - days(1));
+        // Not at every command, and never back in time.
+        for time in [SystemTime::now() - days(1) / 2, SystemTime::now() + days(3)] {
+            let time = set(time);
+            record("ab12").note_build(tmp.path());
+            assert_eq!(used(), time);
+        }
+        assert_eq!(Origin::read(&build).unwrap().0, origin);
+        // A build that was removed doesn't come back.
+        fs::remove_dir_all(&build).unwrap();
+        record("ab12").note_build(tmp.path());
+        assert!(!build.exists());
     }
 
     #[test]

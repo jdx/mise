@@ -5,6 +5,9 @@ use super::*;
 use crate::errors::Error;
 use crate::lockfile::{GraphRef, NativeGraph, UvLock};
 use jdx_err::WrapErr;
+use mise_util::env::env_key_eq;
+use mise_util::env_value::EnvValue;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 const MIN_UV_VERSION: &str = "0.12.10";
@@ -13,6 +16,18 @@ const PROJECT_NAME: &str = "mise-pypi-tool-environment";
 /// failure, such as an unreachable index, exits with 2.
 const UV_NO_SOLUTION: i32 = 1;
 
+/// The variables that tell uv which interpreter to use. Setting one is a choice mise
+/// leaves to uv when it manages no Python itself.
+const UV_PYTHON_SELECTION_VARS: [&str; 4] = [
+    "UV_PYTHON",
+    "UV_PYTHON_PREFERENCE",
+    "UV_MANAGED_PYTHON",
+    "UV_NO_MANAGED_PYTHON",
+];
+
+/// Prints what makes an environment built with an interpreter differ from another's.
+const PYTHON_IDENTITY: &str = "import sys, sysconfig; print((sys.implementation.name, sys.version_info[:2], sysconfig.get_config_var('SOABI'), sysconfig.get_platform()))";
+
 /// How `uv lock` and the `uv sync` replay are told which interpreter to use.
 #[derive(Clone)]
 enum LockPython {
@@ -20,8 +35,9 @@ enum LockPython {
     Installed(OsString),
     /// A selected version that is not installed; uv fetches it when `download` is set.
     Version { request: OsString, download: bool },
-    /// Nothing mise knows about: uv searches on its own and never downloads.
-    Unspecified,
+    /// Nothing mise knows about: uv searches on its own, and only fetches an interpreter
+    /// when `download` is set.
+    Unspecified { download: bool },
 }
 
 impl LockPython {
@@ -36,7 +52,8 @@ impl LockPython {
                     cmd.arg("--no-python-downloads")
                 }
             }
-            Self::Unspecified => cmd.arg("--no-python-downloads"),
+            Self::Unspecified { download: true } => cmd,
+            Self::Unspecified { download: false } => cmd.arg("--no-python-downloads"),
         }
     }
 }
@@ -451,20 +468,94 @@ impl PIPXBackend {
                     Self::python_installation_identity(&selected)
                 ),
             )
+        } else if self.uv_selects_python(&ctx.config, tv).await? {
+            let python = self.uv_selected_python(ctx, tv).await?;
+            let identity = Self::python_identity(&python).await?;
+            (python, identity)
         } else {
             let python = self.spawnable_dependency(&ctx.config, None, "python").await
                 .ok_or_else(|| err!("Python graph installs require an installed interpreter; add python to your config (`mise use python`) and run `mise install`"))?;
-            let identity = if let Some(identity) =
-                self.configured_python_identity(&ctx.config).await
-            {
-                identity
-            } else {
-                CmdLineRunner::new(&python).args(["-I", "-c", "import sys, sysconfig; print((sys.implementation.name, sys.version_info[:2], sysconfig.get_config_var('SOABI'), sysconfig.get_platform()))"]).read().await?.trim().to_owned()
-            };
+            let identity =
+                if let Some(identity) = self.configured_python_identity(&ctx.config).await {
+                    identity
+                } else {
+                    Self::python_identity(&python).await?
+                };
             (python, identity)
         };
         tv.uv_python = Some((python, identity));
         Ok(())
+    }
+
+    async fn python_identity(python: &Path) -> Result<String> {
+        let output = CmdLineRunner::new(python)
+            .args(["-I", "-c", PYTHON_IDENTITY])
+            .read()
+            .await?;
+        Ok(output.trim().to_owned())
+    }
+
+    /// Whether uv, rather than PATH, picks the interpreter of a graph: mise has no Python
+    /// for the tool, and the environment uv runs with says which one uv should use.
+    async fn uv_selects_python(&self, config: &Arc<Config>, tv: &ToolVersion) -> Result<bool> {
+        let config_env = config.env().await?;
+        let removed = &config.env_results().await?.env_remove;
+        let install_env = tv.install_env();
+        let set = UV_PYTHON_SELECTION_VARS.iter().any(|key| {
+            child_env_value(key, &install_env, &config_env, removed, |key| {
+                std::env::var(key).ok()
+            })
+            .is_some_and(|value| !value.is_empty())
+        });
+        Ok(set && self.configured_python_identity(config).await.is_none())
+    }
+
+    /// The interpreter uv uses for the locked graph of `tv`, which uv may download.
+    ///
+    /// An environment made in a project with the graph's Python range is the one command
+    /// that applies all of uv's settings: `uv python find` ignores `UV_PYTHON` and never
+    /// downloads, and `uv python install` ignores the preference.
+    async fn uv_selected_python(&self, ctx: &InstallContext, tv: &ToolVersion) -> Result<PathBuf> {
+        let lock = tv
+            .uv_lock
+            .as_ref()
+            .ok_or_else(|| err!("missing uv lock"))?
+            .load()?;
+        let uv = self.lock_uv_program(&ctx.config).await?;
+        let temp = tempfile::tempdir()?;
+        crate::file::write(
+            temp.path().join("pyproject.toml"),
+            toml::to_string(&lock.project)?,
+        )?;
+        let venv = temp.path().join(".venv");
+        ctx.pr.set_message("selecting Python with uv".to_owned());
+        let cmd = self
+            .uv_lock_command(&ctx.config, tv, &uv, temp.path())
+            .await?
+            .args(["venv", "--no-config"])
+            .env_remove("UV_NO_PROJECT")
+            .env_remove("UV_VENV_SEED");
+        LockPython::Unspecified {
+            download: !Settings::get().offline(),
+        }
+        .apply(cmd)
+        .arg(&venv)
+        .with_pr(ctx.pr.as_ref())
+        .execute()
+        .wrap_err("uv found no Python for the dependency graph")?;
+        let python = if cfg!(windows) {
+            // The environment holds a launcher here, not a link.
+            CmdLineRunner::new(venv.join("Scripts").join("python.exe"))
+                .args(["-I", "-c", "import sys; print(sys._base_executable)"])
+                .read()
+                .await?
+                .trim()
+                .into()
+        } else {
+            // Not `sys._base_executable`, which is the environment's own python before 3.11.
+            std::fs::read_link(venv.join("bin").join("python"))?
+        };
+        Ok(python)
     }
 
     fn lock_requirement(&self, tv: &ToolVersion) -> Result<String> {
@@ -522,9 +613,13 @@ impl PIPXBackend {
         let index = ToolIndex::new(&Self::registry_url_or_global(own.as_deref())?, priority)?;
         let raw = tv.request.options().literal();
         let config_env = config.env().await?;
+        let removed = &config.env_results().await?.env_remove;
         let install_env = tv.install_env();
-        let cmd = CmdLineRunner::new(uv)
-            .current_dir(project)
+        let mut cmd = CmdLineRunner::new(uv).current_dir(project);
+        for key in removed {
+            cmd = cmd.env_remove(key);
+        }
+        let cmd = cmd
             .envs(&config_env)
             .env_values(install_env.clone())
             .env_remove("UV_PROJECT")
@@ -532,6 +627,13 @@ impl PIPXBackend {
             .env_remove("UV_PROJECT_ENVIRONMENT")
             .env_remove("VIRTUAL_ENV");
         let mut cmd = index.configure_uv(cmd);
+        // uv runs in `project`, not where the user's relative path starts.
+        let python = child_env_value("UV_PYTHON", &install_env, &config_env, removed, |key| {
+            std::env::var(key).ok()
+        });
+        if let Some(path) = python.as_deref().and_then(relative_python_path) {
+            cmd = cmd.env("UV_PYTHON", std::env::current_dir()?.join(path));
+        }
         // An index of the tool's `indexes` option has a name and a URL without a login, so
         // uv takes its credential from variables named for it.
         let indexes = PipxOptions::new(&raw).indexes()?;
@@ -545,9 +647,9 @@ impl PIPXBackend {
             })
             .collect::<Vec<_>>();
         let already_set = |key: &str| {
-            std::env::var_os(key).is_some()
-                || config_env.contains_key(key)
-                || install_env.contains_key(key)
+            (std::env::var_os(key).is_some() && !removed.iter().any(|name| env_key_eq(name, key)))
+                || config_env.keys().any(|name| env_key_eq(name, key))
+                || install_env.keys().any(|name| env_key_eq(name, key))
         };
         for (key, value) in named_index_login_env(&named, already_set) {
             cmd = cmd.env(key, value);
@@ -752,8 +854,8 @@ impl PIPXBackend {
             return Ok((python.clone(), python));
         }
         // Only mise's own Python is handed to `uv lock`, so a Python on PATH or a
-        // `UV_PYTHON` the user set still decides when mise has none. The replay
-        // always uses one, as install does.
+        // `UV_PYTHON` the user set still decides when mise has none. The replay uses the
+        // one install does.
         let configured = match bound {
             Some(path) => Some(path),
             None => match self.dependency_toolset(config).await {
@@ -767,7 +869,7 @@ impl PIPXBackend {
         };
         let installed = |path: Option<PathBuf>| match path {
             Some(path) => LockPython::Installed(path.into()),
-            None => LockPython::Unspecified,
+            None => LockPython::Unspecified { download: false },
         };
         // `replay` may be a Python found on PATH, which is the very thing to avoid here.
         if configured.is_none()
@@ -778,6 +880,12 @@ impl PIPXBackend {
             // requested one for the resolution, as it does for a per-tool selector.
             let python = LockPython::Version {
                 request: request.into(),
+                download: !Settings::get().offline(),
+            };
+            return Ok((python.clone(), python));
+        }
+        if configured.is_none() && self.uv_selects_python(config, tv).await? {
+            let python = LockPython::Unspecified {
                 download: !Settings::get().offline(),
             };
             return Ok((python.clone(), python));
@@ -1278,6 +1386,45 @@ fn has_sha256(artifact: &toml::Value) -> bool {
         .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
+/// What `uv_lock_command` leaves `key` set to: the tool's `install_env`, else the
+/// configuration, else the variable mise itself runs with. `false` in either of the first
+/// two unsets it. Names compare as the platform compares them, and the last of several
+/// spellings of one name wins, as it does for the command.
+fn child_env_value(
+    key: &str,
+    install_env: &IndexMap<String, EnvValue>,
+    config_env: &IndexMap<String, String>,
+    removed: &BTreeSet<String>,
+    inherited: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    if let Some((_, value)) = install_env
+        .iter()
+        .rev()
+        .find(|(name, _)| env_key_eq(name, key))
+    {
+        return value.clone().into_string();
+    }
+    if let Some((_, value)) = config_env
+        .iter()
+        .rev()
+        .find(|(name, _)| env_key_eq(name, key))
+    {
+        return Some(value.clone());
+    }
+    if removed.iter().any(|name| env_key_eq(name, key)) {
+        return None;
+    }
+    inherited(key)
+}
+
+/// A `UV_PYTHON` that is a relative path, as opposed to an absolute one or a request such
+/// as `3.12`, `>=3.11` or `python3`, which have no separator and do not start with a dot.
+fn relative_python_path(request: &str) -> Option<&Path> {
+    let path = Path::new(request);
+    let is_path = request.starts_with('.') || request.contains(std::path::is_separator);
+    (is_path && !path.has_root() && !path.is_absolute()).then_some(path)
+}
+
 /// The package and exact version of a requirement that pins one release across the
 /// whole interpreter range, or `None` when the requirement cannot narrow it.
 fn pinned_requirement(requirement: &str) -> Option<(&str, &str)> {
@@ -1586,6 +1733,81 @@ fn validate_portable_urls(value: &toml::Value) -> Result<()> {
 mod tests {
     use super::*;
     use crate::toolset::ToolSource;
+
+    #[test]
+    fn relative_python_paths_are_told_from_other_requests() {
+        for path in [
+            "./runtime/bin/python",
+            "../python",
+            "venv/bin/python",
+            ".venv",
+        ] {
+            assert_eq!(relative_python_path(path), Some(Path::new(path)));
+        }
+        for request in [
+            "3.12",
+            ">=3.11,<3.14",
+            "python3",
+            "cpython@3.12",
+            "/usr/bin/python3",
+            "",
+        ] {
+            assert_eq!(relative_python_path(request), None, "{request}");
+        }
+    }
+
+    #[test]
+    fn child_env_value_follows_what_uv_is_started_with() {
+        const KEY: &str = "UV_PYTHON_PREFERENCE";
+        let string = |value: &str| EnvValue::from(value.to_string());
+        let install = |name: &str, value| IndexMap::from([(name.to_string(), value)]);
+        let config = |name: &str| IndexMap::from([(name.to_string(), "config".to_string())]);
+        let removed = |name: &str| BTreeSet::from([name.to_string()]);
+        let shell = |_: &str| Some("shell".to_string());
+        let none = IndexMap::new();
+        let unset = IndexMap::new();
+        let kept = BTreeSet::new();
+        let value = |install: &_, config: &_, removed: &_| {
+            child_env_value(KEY, install, config, removed, shell)
+        };
+
+        assert_eq!(value(&none, &unset, &kept).as_deref(), Some("shell"));
+        assert_eq!(value(&none, &unset, &removed(KEY)), None);
+        assert_eq!(value(&none, &config(KEY), &kept).as_deref(), Some("config"));
+        let tool = install(KEY, string("tool"));
+        assert_eq!(
+            value(&tool, &config(KEY), &removed(KEY)).as_deref(),
+            Some("tool")
+        );
+
+        // Windows treats another spelling as the same variable; elsewhere it is another one.
+        let lower = KEY.to_lowercase();
+        let expected = |windows| {
+            if cfg!(windows) {
+                windows
+            } else {
+                Some("shell")
+            }
+        };
+        let tool = install(&lower, string("tool"));
+        assert_eq!(
+            value(&tool, &unset, &kept).as_deref(),
+            expected(Some("tool"))
+        );
+        assert_eq!(
+            value(&none, &config(&lower), &kept).as_deref(),
+            expected(Some("config"))
+        );
+        assert_eq!(
+            value(&none, &unset, &removed(&lower)).as_deref(),
+            expected(None)
+        );
+        let both = IndexMap::from([
+            (lower, EnvValue::Boolean(false)),
+            (KEY.to_string(), string("tool")),
+        ]);
+        assert_eq!(value(&both, &unset, &kept).as_deref(), Some("tool"));
+    }
 
     /// Runs `DISCOVER_SCRIPTS` as if on Windows against a fake distribution
     /// whose entry points are `entry_points` and whose `Scripts` directory holds

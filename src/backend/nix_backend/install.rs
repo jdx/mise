@@ -61,6 +61,49 @@ pub(super) fn has_build(fetch: impl Fn(&str) -> io::Result<Reader>, store_path: 
         .is_some_and(|text| text.lines().any(|line| line == wanted))
 }
 
+/// Whether the user turned the network off. A failed request does not.
+pub(super) fn is_offline() -> bool {
+    Settings::get().offline() && !mise_util::network::is_suspended()
+}
+
+/// Whether the cache has a build of `store_path`, or the narinfos saved in `metadata` do. Only
+/// a 404 from a working cache says no. In offline mode, whether the store beside `metadata` has
+/// it. This only looks, installing verifies.
+pub(super) fn is_available(store_path: &str, metadata: Option<PathBuf>) -> Result<bool> {
+    is_available_from(transport(), is_offline(), store_path, metadata)
+}
+
+fn is_available_from(
+    fetch: impl Fn(&str) -> io::Result<Reader>,
+    offline: bool,
+    store_path: &str,
+    metadata: Option<PathBuf>,
+) -> Result<bool> {
+    let key = jdix_lib::narinfo_path(store_path).ok_or_else(|| err!("invalid Nix path"))?;
+    if let Some(metadata) = metadata
+        && gc::load_infos(&metadata)?.contains_key(&key)
+    {
+        // Cleanup can have removed the package itself. It removes what a package needs last.
+        let name = store_path.trim_start_matches("/nix/store/");
+        return Ok(!offline || metadata.with_file_name("store").join(name).try_exists()?);
+    }
+    if offline {
+        return Ok(false);
+    }
+    match read_text(&fetch, &key) {
+        Ok(text) => {
+            let wanted = format!("StorePath: {store_path}");
+            ensure!(
+                text.lines().any(|line| line == wanted),
+                "the answer for {key} is not from a Nix cache"
+            );
+            Ok(true)
+        }
+        Err(err) if is_miss(&key, &err) && is_cache(&fetch) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Whether the cache surely has no build of `store_path`. An error if that is not known.
 pub(super) fn is_missing(
     fetch: impl Fn(&str) -> io::Result<Reader>,
@@ -327,11 +370,32 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
             }
             err
         })?;
+    let mut installs = vec![install];
+    // The man pages are in another output, so they are a second closure in this copy.
+    if let Some(man) = output.man_output() {
+        let path = &man.record().store_path;
+        installs.push(
+            gc::install(&registry, &client, path, None, &mut infos, &cache)
+                .wrap_err_with(|| format!("cannot install the man pages of {}", output.name()))?,
+        );
+    }
     let replay = |key: &str| gc::replay(&infos, key);
     let report = match pin {
         Pin::Indexed(pin) => pin.install(&client, &store, &payload, replay)?,
         Pin::Native(tool) => tool.install(&client, &store, &payload, replay)?,
     };
+    let pages = output
+        .man_output()
+        .map(|man| -> Result<_> {
+            // As long as `r`, so what fits there fits here.
+            let payload = prefix.join(MAN);
+            fs::DirBuilder::new().mode(0o700).create(&payload)?;
+            let report = man.install(&client, &store, &payload, replay)?;
+            let package = report.objects.first();
+            let package = package.ok_or_else(|| err!("empty Nix closure"))?;
+            Ok(package.path.clone())
+        })
+        .transpose()?;
     gc::save_infos(&metadata, &infos)?;
     let package = report
         .objects
@@ -344,9 +408,12 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
         File::create_new(slot.join(".mise-nix-record"))?.write_all(receipt.as_bytes())?;
         Ok(())
     })?;
-    gc::publish(&registry, &[install], &infos, &prefix, None, || {
+    gc::publish(&registry, &installs, &infos, &prefix, None, || {
         in_slot(slot, || {
             link_siblings(&package.path, slot)?;
+            if let Some(pages) = &pages {
+                link_man(pages, &prefix.join(MAN), slot)?;
+            }
             Ok(symlink(bin, slot.join("bin"))?)
         })
     })?;
@@ -376,24 +443,64 @@ pub(super) async fn install_built(
     let built = super::flake::build_tool(package, env)
         .await
         .wrap_err_with(|| format!("building {name}"))?;
-    let path = built.path.as_path();
-    check_program(path, &record.main_program).wrap_err_with(|| format!("checking {name}"))?;
+    let linked = link_built(output, slot, &built.path, (&name, &record.main_program));
+    // Also after an error: another try needs only the finished build.
+    built.finish();
+    linked
+}
+
+fn link_built(output: &Output, slot: &Path, path: &Path, (name, main): (&str, &str)) -> Result<()> {
+    check_program(path, main).wrap_err_with(|| format!("checking {name}"))?;
     let prefix = path
         .ancestors()
         .nth(2)
         .ok_or_else(|| err!("unexpected Nix build at {}", path.display()))?;
     fs::create_dir_all(slot)?;
-    let link = slot.canonicalize()?.join(super::BUILT_LINK);
+    let slot = &slot.canonicalize()?;
+    let link = slot.join(super::BUILT_LINK);
     // Recorded first: cleanup would remove a build whose link it does not know.
-    super::flake::keep_build(path, Some(&link))?;
+    super::flake::keep_tool(path, &link, &installs_of(slot)?)?;
     symlink(prefix, &link)?;
     File::create_new(slot.join(".mise-nix-record"))?
         .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
     link_siblings(path, slot)?;
     symlink(path.join("bin"), slot.join("bin"))?;
-    gc::sync_dir(slot)?;
-    built.finish();
-    Ok(())
+    gc::sync_dir(slot)
+}
+
+/// The folder with all tools that `slot` is in. It can be on a disk of its own.
+pub(super) fn installs_of(slot: &Path) -> Result<PathBuf> {
+    let known = [*crate::dirs::INSTALLS, *crate::dirs::INSTALL_STORE].map(Path::to_path_buf);
+    let known = known.into_iter().chain(crate::env::shared_install_dirs());
+    one_of(known, slot)
+}
+
+/// The innermost of the folders `known` that `slot` is in, or else the one that contains it.
+pub(super) fn one_of(known: impl Iterator<Item = PathBuf>, slot: &Path) -> Result<PathBuf> {
+    // One whose disk is missing counts too, or a folder around it would seem to be the one.
+    let known = known.map(|dir| target(&std::path::absolute(&dir).unwrap_or(dir), 40));
+    let known = known.filter(|dir| slot != dir && slot.starts_with(dir));
+    let parent = slot.parent().map(Path::to_path_buf);
+    (known.max_by_key(|dir| dir.components().count()))
+        .or(parent)
+        .ok_or_else(|| err!("unexpected installation folder {}", slot.display()))
+}
+
+/// Where `path` leads through at most `links` links to something missing. What is missing itself
+/// stays as written.
+fn target(path: &Path, links: usize) -> PathBuf {
+    if let Ok(path) = path.canonicalize() {
+        return path;
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return path.to_path_buf();
+    };
+    let parent = target(parent, links);
+    let path = parent.join(name);
+    match path.read_link() {
+        Ok(link) if links > 0 => target(&parent.join(link), links - 1),
+        _ => path,
+    }
 }
 
 /// Where an installed signed package has its cache metadata.
@@ -450,6 +557,27 @@ fn link_siblings(package: &Path, slot: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The folder of an installed copy that has the man pages, beside `r` with the tool.
+pub(super) const MAN: &str = "m";
+
+/// Link the man pages of `package` as `man` into the slot, where the `man` program looks for
+/// those of a program in `bin`. They can be in another package of its closure in `payload`.
+/// Keep whatever the slot has.
+fn link_man(package: &Path, payload: &Path, slot: &Path) -> Result<()> {
+    let pages = package.join("share/man");
+    let inside = pages.canonicalize().is_ok_and(|real| {
+        real.is_dir() && payload.canonicalize().is_ok_and(|p| real.starts_with(p))
+    });
+    if !inside {
+        debug!("no man pages in {}", package.display());
+        return Ok(());
+    }
+    match symlink(pages, slot.join("man")) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Complete a slot from a mise that only linked `bin`. Call this under the
@@ -520,6 +648,9 @@ pub(super) fn uninstall(slot: &Path) -> Result<()> {
         if let Some(root) = prefix.parent() {
             roots::automatic::after_change(root);
         }
+    } else if slot.join(super::BUILT_LINK).is_symlink() {
+        // The link still keeps the build of this tool, as `mise install --force` needs it next.
+        super::flake::clean_local_builds(None);
     }
     Ok(())
 }
@@ -569,6 +700,55 @@ fn check_prefix(root: &Path, prefix: &Path, slot: &Path) -> Result<()> {
 pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::OpenOptionsExt;
+
+    #[test]
+    fn a_tool_is_in_the_folder_that_is_missing_without_its_disk() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let dirs = [
+            "installs/sample/1.0",
+            "disk/i/sample-abcdefgh",
+            "opt/sample",
+        ];
+        for dir in dirs {
+            fs::create_dir_all(base.join(dir))?;
+        }
+        symlink(base.join("disk/i"), base.join("store"))?;
+        // The store can also be spelled another way, and need not be there.
+        let known = ["installs", "store", "missing"].map(|dir| base.join(dir));
+        let of = |slot: &str| one_of(known.clone().into_iter(), &base.join(slot));
+        assert_eq!(of(dirs[0])?, base.join("installs"));
+        assert_eq!(of(dirs[1])?, base.join("disk/i"));
+        assert_eq!(of(dirs[2])?, base.join("opt"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_folder_of_tools_is_the_one_of_its_own_tools_only() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        fs::create_dir_all(base.join("installs/sample"))?;
+        // Written directly, and through links to folders that are missing now.
+        symlink(base.join("installs"), base.join("alias"))?;
+        symlink("alias/disk/i", base.join("store"))?;
+        symlink("loop", base.join("loop"))?;
+        let known = ["installs", "installs/shared", "store", "missing", "loop"];
+        let of = |slot: &str| one_of(known.iter().map(|dir| base.join(dir)), &base.join(slot));
+        for (slot, dir) in [
+            ("installs/shared/sample/1.0", "installs/shared"),
+            ("installs/disk/i/sample-abcdefgh", "installs/disk/i"),
+            ("installs/sample/1.0", "installs"),
+            ("installs/shared-tool/1.0", "installs"),
+        ] {
+            assert_eq!(of(slot)?, base.join(dir), "{slot}");
+        }
+        // The settings can be relative. This one is missing here.
+        let here = std::env::current_dir()?.canonicalize()?;
+        let known = [here.clone(), "missing-store".into()];
+        let store = here.join("missing-store");
+        assert_eq!(one_of(known.into_iter(), &store.join("sample"))?, store);
+        Ok(())
+    }
 
     #[test]
     fn only_a_definite_miss_is_a_reason_to_build() {
@@ -746,6 +926,151 @@ pub(super) mod tests {
             assert!(!slot.join("share").is_symlink());
             fs::remove_dir_all(&slot)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn man_pages_are_linked_only_from_their_own_folder_and_to_a_free_name() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let tmp = tmp.path().canonicalize()?;
+        let (payload, slot) = (tmp.join("ab/m"), tmp.join("slot"));
+        // As for gcc: the pages are in another package that this one refers to.
+        let (own, other) = (payload.join("x-wrapper-man"), payload.join("y-tool-man"));
+        fs::create_dir_all(other.join("share/man/man1"))?;
+        fs::create_dir_all(&slot)?;
+        symlink(&other, &own)?;
+        link_man(&own, &payload, &slot)?;
+        link_man(&own, &payload, &slot)?;
+        assert_eq!(fs::read_link(slot.join("man"))?, own.join("share/man"));
+        assert!(slot.join("man/man1").is_dir());
+        fs::remove_file(slot.join("man"))?;
+
+        fs::create_dir(slot.join("man"))?;
+        link_man(&own, &payload, &slot)?;
+        assert!(!slot.join("man").is_symlink());
+        fs::remove_dir(slot.join("man"))?;
+
+        let outside = tmp.join("outside");
+        fs::create_dir_all(outside.join("share/man"))?;
+        let escaping = payload.join("z-man");
+        symlink(&outside, &escaping)?;
+        let empty = payload.join("e-man");
+        fs::create_dir_all(&empty)?;
+        for package in [&escaping, &empty] {
+            link_man(package, &payload, &slot)?;
+            assert!(slot.join("man").symlink_metadata().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_404_of_a_working_cache_means_no_man_pages() -> Result<()> {
+        use reqwest::StatusCode;
+        let path = "/nix/store/00000000000000000000000000000000-example-man";
+        let key = jdix_lib::narinfo_path(path).unwrap();
+        let look = |status: StatusCode, info: &'static str, is_cache: bool| {
+            let fetch = |asked: &str| -> io::Result<Reader> {
+                match asked {
+                    "nix-cache-info" if is_cache => {
+                        Ok(Box::new(io::Cursor::new("StoreDir: /nix/store\n")))
+                    }
+                    _ if asked == key && status == StatusCode::OK => {
+                        Ok(Box::new(io::Cursor::new(info)))
+                    }
+                    _ => Err(io::Error::other(HttpStatus(status))),
+                }
+            };
+            is_available_from(fetch, false, path, None)
+        };
+        let info = "StorePath: /nix/store/00000000000000000000000000000000-example-man\n";
+        assert!(look(StatusCode::OK, info, true)?);
+        assert!(!look(StatusCode::NOT_FOUND, "", true)?);
+        assert!(look(StatusCode::NOT_FOUND, "", false).is_err());
+        assert!(look(StatusCode::OK, "<html>Log in</html>", true).is_err());
+        for status in [403, 410, 429, 500, 503] {
+            assert!(look(StatusCode::from_u16(status)?, "", true).is_err());
+        }
+        // What an earlier installation saved is enough.
+        let dir = tempfile::tempdir()?;
+        let saved = dir.path().join("saved.json");
+        gc::save_infos(&saved, &gc::Infos::from([(key.clone(), info.to_owned())]))?;
+        let failing = |_: &str| -> io::Result<Reader> { Err(io::Error::other("no network")) };
+        let none = Some(dir.path().join("none.json"));
+        let saved = Some(saved);
+        assert!(is_available_from(failing, false, path, saved.clone())?);
+        assert!(is_available_from(failing, false, path, none.clone()).is_err());
+        // In offline mode the package has to be in the store too.
+        assert!(!is_available_from(failing, true, path, None)?);
+        assert!(!is_available_from(failing, true, path, none)?);
+        assert!(!is_available_from(failing, true, path, saved.clone())?);
+        let object = path.trim_start_matches("/nix/store/");
+        fs::create_dir_all(dir.path().join("store").join(object))?;
+        assert!(is_available_from(failing, true, path, saved)?);
+        Ok(())
+    }
+
+    /// Cleanup keeps the man pages as long as the tool, and no longer.
+    #[test]
+    fn a_copy_owns_its_man_pages_until_it_is_removed() -> Result<()> {
+        use jdix_lib::nix::gc::{Entry, Inventory, Registry};
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let parent = temp.path().canonicalize()?;
+        let store = parent.join("store");
+        let registry = gc::registry(&store)?;
+        let paths = [
+            "/nix/store/00000000000000000000000000000000-example",
+            "/nix/store/11111111111111111111111111111111-example-man",
+        ];
+        let mut infos = gc::Infos::new();
+        let (mut installs, mut objects) = (Vec::new(), Vec::new());
+        let client = signed_at(paths[0])?.0;
+        for path in paths {
+            let (_, _, info, nar) = signed_at(path)?;
+            objects.push(client.resolve(path, |_| Ok(info.as_bytes()))?.remove(0));
+            installs.push(gc::install(
+                &registry,
+                &client,
+                path,
+                None,
+                &mut infos,
+                |key| {
+                    Ok(if key.ends_with(".narinfo") {
+                        info.as_bytes()
+                    } else {
+                        nar.as_slice()
+                    })
+                },
+            )?);
+        }
+        let removable = || -> Result<Vec<bool>> {
+            let entries: Vec<_> = (objects.iter())
+                .map(|object| Entry {
+                    object,
+                    unreferenced_since: None,
+                })
+                .collect();
+            let inventory = Inventory {
+                entries: &entries,
+                roots: &[],
+                complete: true,
+            };
+            let plan = Registry::open(&store)?.plan(&inventory, 1, 0)?;
+            Ok(plan.objects.iter().map(|o| o.is_candidate()).collect())
+        };
+        let prefix = parent.join("ab");
+        fs::DirBuilder::new().mode(0o700).create(&prefix)?;
+        fs::write(prefix.join(".owner"), "/slot")?;
+        for payload in ["r", MAN] {
+            fs::create_dir(prefix.join(payload))?;
+        }
+        gc::publish(&registry, &installs, &infos, &prefix, None, || Ok(()))?;
+        drop(installs);
+        assert_eq!(removable()?, [false, false]);
+        remove_copy(&prefix, &client)?;
+        assert!(!prefix.exists());
+        assert_eq!(removable()?, [true, true]);
         Ok(())
     }
 

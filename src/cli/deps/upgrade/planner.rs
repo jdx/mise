@@ -128,6 +128,9 @@ pub(super) struct Change {
     pub breaking: bool,
     /// Whether it stays as it is because no newer release is old enough.
     pub deferred: bool,
+    /// Whether that is because nothing says when the newer release came out.
+    #[serde(skip)]
+    pub undated: bool,
     /// See `PlannedChange::shown`.
     #[serde(skip)]
     pub shown: Option<(String, String)>,
@@ -314,7 +317,11 @@ pub(super) async fn run(
                 true => change.from.clone(),
                 false => format!("{} {}", change.name, change.from),
             };
-            info!("{path}: keeping {kept}: no eligible release found");
+            let why = match change.undated {
+                true => "its release age could not be checked",
+                false => "no eligible release found",
+            };
+            info!("{path}: keeping {kept}: {why}");
             continue;
         }
         let Change { name, from, to, .. } = change;

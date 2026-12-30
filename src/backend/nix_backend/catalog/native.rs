@@ -1,6 +1,6 @@
 //! The source SRI is the artifact checksum. The record also binds the
 //! attribute, system, derivation, output, version and predicted main program.
-use super::super::{admission::admit, hosted, install, nixpkgs};
+use super::super::{admission::admit, did_you_mean, hosted, install, nixpkgs};
 use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, target};
 use crate::backend::version_match::fuzzy_match_versions;
 use crate::ui::resolve_progress;
@@ -8,7 +8,8 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use itertools::Itertools;
 use jdix_lib::nix::InstallError;
 use jdix_lib::nix::nixpkgs::{
-    LargeSource, Record as NixpkgsRecord, SelectError, Tool, select_tool,
+    LargeSource, Record as NixpkgsRecord, SelectError, Suggestion, Suggestions, Tool, select_tool,
+    select_tool_suggesting,
 };
 use jdx_err::{Result, ensure, err};
 use sha2::{Digest, Sha256};
@@ -126,8 +127,13 @@ fn package_for(name: &str) -> Option<&'static str> {
 
 /// Say what is wrong with the tool the user named, where the evaluator only
 /// says what stopped it. `exists` tells whether nixpkgs provides a package, and is only
-/// asked about one to suggest.
-fn explain(attr: &str, error: SelectError, exists: impl FnOnce(&str) -> bool) -> jdx_err::Report {
+/// asked about one that has the program `attr`. `similar` are names like the missing one.
+fn explain(
+    attr: &str,
+    error: SelectError,
+    similar: Option<Suggestion>,
+    exists: impl FnOnce(&str) -> bool,
+) -> jdx_err::Report {
     let reason = error.to_string();
     // The evaluator adds positions inside nixpkgs on later lines.
     let first = reason.lines().next().unwrap_or_default();
@@ -136,13 +142,13 @@ fn explain(attr: &str, error: SelectError, exists: impl FnOnce(&str) -> bool) ->
         format!(
             "nix:{attr} is not a nixpkgs attribute path, such as nix:jq or nix:python3Packages.pip"
         )
-    } else if attr.split('.').any(missing) {
-        match package_for(attr).filter(|package| exists(package)) {
-            Some(package) => format!("nixpkgs has no package {attr}. Use nix:{package} instead"),
-            None => format!(
-                "nixpkgs has no package {attr}. Find its name at https://search.nixos.org/packages"
-            ),
-        }
+    } else if let Some(at) = attr.split('.').position(missing) {
+        let instead = match package_for(attr).filter(|package| exists(package)) {
+            Some(package) => format!("Use nix:{package} instead"),
+            None => similar_tools(attr, at, similar)
+                .unwrap_or_else(|| "Find its name at https://search.nixos.org/packages".into()),
+        };
+        format!("nixpkgs has no package {attr}. {instead}")
     } else if let Some((_, refusal)) = reason.split_once("Refusing to evaluate package ") {
         // What follows is advice on Nix settings, which mise does not read.
         let refusal: Vec<_> = refusal
@@ -176,6 +182,26 @@ fn explain(attr: &str, error: SelectError, exists: impl FnOnce(&str) -> bool) ->
         return jdx_err::Report::new(error).wrap_err(format!("cannot use nix:{attr}"));
     };
     Refused(message).into()
+}
+
+/// Ask whether the user meant one of the names in `similar`, each in the place of the part
+/// `at` of `attr`.
+fn similar_tools(attr: &str, at: usize, similar: Option<Suggestion>) -> Option<String> {
+    let Some(Suggestion::SimilarNames(names)) = similar else {
+        return None;
+    };
+    let mut parts: Vec<_> = attr.split('.').collect();
+    // The error has only the name, so it isn't sure which of two equal parts is missing.
+    if parts.iter().filter(|part| **part == parts[at]).count() > 1 {
+        return None;
+    }
+    let mut tools = Vec::new();
+    // A name with a dot can't be part of a tool's name.
+    for name in names.iter().filter(|name| !name.contains('.')) {
+        parts[at] = name;
+        tools.push(format!("nix:{}", parts.join(".")));
+    }
+    (!tools.is_empty()).then(|| did_you_mean(&tools))
 }
 
 fn locked_source(info: &PlatformInfo) -> Result<nixpkgs::Source> {
@@ -289,7 +315,12 @@ impl Tools {
             let _permit = admit();
             resolve_progress::status("evaluating nixpkgs");
             let select = |attr: &str| select_tool(source, system, attr);
-            select(attr).map_err(|error| explain(attr, error, |other| select(other).is_ok()))
+            let suggestions = Suggestions::default();
+            select_tool_suggesting(source, system, attr, &suggestions).map_err(|error| {
+                let error = SelectError::from(error);
+                let similar = suggestions.find(&error.to_string());
+                explain(attr, error, similar, |other| select(other).is_ok())
+            })
         })
     }
 
@@ -677,8 +708,16 @@ fn from_tool(
         identity: format!("{PREFIX}{}", hex::encode(hash)),
         url,
         platform,
+        man: None,
         build: false,
     })
+}
+
+/// The digest of the output with the man pages of `tool`, made as the one of the tool.
+pub(super) fn man_identity(tool: &Tool, url: Option<&str>) -> Option<String> {
+    let record = tool.man_output()?.record();
+    let data = serde_json::to_vec(&(url, record)).expect("a record is plain data");
+    Some(format!("{PREFIX}{}", hex::encode(Sha256::digest(data))))
 }
 
 #[cfg(test)]
@@ -751,6 +790,55 @@ mod tests {
         let again = tools.select(&source, "x86_64-linux", "d")?;
         assert!(!Arc::ptr_eq(&first, &again));
         assert_eq!(first.record(), again.record());
+        Ok(())
+    }
+
+    #[test]
+    fn man_pages_are_only_installed_if_the_lock_names_them() -> Result<()> {
+        let bytes = jdix_store::source::nar_from_files([(
+            "default.nix",
+            br#"{ system, ... }: { d = derivation {
+              inherit system; name = "sample"; builder = "/unused"; outputs = [ "bin" "man" ];
+            } // { version = "1"; meta.outputsToInstall = [ "bin" "man" ]; }; }"#
+                .as_slice(),
+            false,
+        )])?;
+        let source = LargeSource::verify(&bytes, &jdix_store::source::nar_hash(&bytes))?;
+        let tool = Arc::new(select_tool(&source, "x86_64-linux", "d")?);
+        let output = || from_tool(Arc::clone(&tool), "linux-x64", None, None, None);
+        // As an earlier mise locked it.
+        let old = output()?.lock();
+        assert_eq!(old.nix_man, None);
+        let kept = output()?.keep_man(&old);
+        assert!(kept.man_output().is_none());
+        assert_eq!(kept.lock(), old);
+        kept.check_lock(Some(&old))?;
+
+        let mut named = old.clone();
+        named.nix_man = man_identity(&tool, None);
+        assert!(named.nix_man.is_some() && named.nix_man != named.nix_record);
+        let kept = output()?.keep_man(&named);
+        assert_eq!(kept.man_output().unwrap().record().output, "man");
+        assert_eq!(kept.lock(), named);
+        kept.check_lock(Some(&named))?;
+        check_pin(Some(&named), PREFIX)?;
+        // A build has only the output with the programs, whenever it is selected.
+        for built in [
+            output()?.keep_man(&named).with_build(true),
+            output()?.with_build(true).keep_man(&named),
+        ] {
+            assert!(built.man_output().is_none());
+            assert_eq!(built.lock().nix_man, None);
+        }
+        // The receipt of the tool stays, so nothing is installed again.
+        assert_eq!(super::super::receipt(&named)?, super::super::receipt(&old)?);
+
+        let mut wrong = named.clone();
+        wrong.nix_man = Some(format!("{PREFIX}{}", "0".repeat(64)));
+        let kept = output()?.keep_man(&wrong);
+        assert!(kept.check_lock(Some(&wrong)).is_err());
+        wrong.nix_man = Some("other".into());
+        assert!(check_pin(Some(&wrong), PREFIX).is_err());
         Ok(())
     }
 
@@ -1051,7 +1139,8 @@ mod tests {
           failed = "1" + 1;
           large = builtins.genList (n: n) 1000000000;
           unversioned = derivation { inherit system; name = "x"; builder = "/unused"; };
-          nested = { };
+          nested = { ripgrep = throw "not evaluated"; };
+          again = { agian = throw "not evaluated"; };
           ripgrep = derivation {
             inherit system; name = "ripgrep"; builder = "/unused";
           } // { version = "16.0.0"; meta.mainProgram = "rg"; };
@@ -1062,9 +1151,11 @@ mod tests {
         let source = LargeSource::verify(&nar, &hash).unwrap();
         let error = |attr| {
             let select = |attr: &str| select_tool(&source, "x86_64-linux", attr);
-            explain(attr, select(attr).unwrap_err(), |other| {
-                select(other).is_ok()
-            })
+            let suggestions = Suggestions::default();
+            let error = select_tool_suggesting(&source, "x86_64-linux", attr, &suggestions);
+            let error = SelectError::from(error.unwrap_err());
+            let similar = suggestions.find(&error.to_string());
+            explain(attr, error, similar, |other| select(other).is_ok())
         };
         let program = error("rg");
         assert!(program.is::<Refused>());
@@ -1072,8 +1163,33 @@ mod tests {
             program.to_string(),
             "nixpkgs has no package rg. Use nix:ripgrep instead"
         );
-        // This nixpkgs has no nodejs to suggest.
-        for attr in ["ripgerp", "nested.ripgerp", "nested.rg", "node"] {
+        for (attr, instead) in [
+            ("ripgerp", "nix:ripgrep"),
+            ("nested.ripgerp", "nix:nested.ripgrep"),
+            ("nestd.ripgrep", "nix:nested.ripgrep"),
+        ] {
+            let error = error(attr);
+            assert!(error.is::<Refused>());
+            assert_eq!(
+                error.to_string(),
+                format!("nixpkgs has no package {attr}. Did you mean {instead}?")
+            );
+        }
+        let names = |names: &[&str]| {
+            let names = names.iter().map(|name| (*name).to_owned()).collect();
+            similar_tools("a.b", 1, Some(Suggestion::SimilarNames(names)))
+        };
+        assert_eq!(
+            names(&["x", "y", "z"]).unwrap(),
+            "Did you mean nix:a.x, nix:a.y or nix:a.z?"
+        );
+        // In quotes, a name can have a dot in Nix, but not in mise.
+        assert_eq!(names(&["1.2", "x"]).unwrap(), "Did you mean nix:a.x?");
+        assert_eq!(names(&["1.2"]), None);
+        // The first part exists and the second is missing, but the error only names "again".
+        assert!(!error("again.again").to_string().contains("Did you mean"));
+        // This nixpkgs has no nodejs to suggest, and nothing like the others.
+        for attr in ["absent", "nested.rg", "node"] {
             assert_eq!(
                 error(attr).to_string(),
                 format!(
@@ -1119,6 +1235,9 @@ mod tests {
         ] {
             let error = error(attr);
             assert_eq!(is_absence(&error), absent, "{error:#}");
+            // Another name is only for one that nixpkgs lacks.
+            let suggests = format!("{error:#}").contains("Did you mean");
+            assert_eq!(suggests, attr == "ripgerp", "{error:#}");
             assert_eq!(is_absence(&fallback_error(error)), absent, "{attr}");
         }
         let large = fallback_error(error("large")).to_string();

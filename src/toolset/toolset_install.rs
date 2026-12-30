@@ -1108,6 +1108,8 @@ impl Toolset {
                     && tr.tool_config_locked(config, resolve_options.use_locked_version)),
             verify: opts.verify,
             before_date,
+            keep_unless_replaced: false,
+            dependency_override: None,
             dependency_context: OnceCell::new(),
         };
 

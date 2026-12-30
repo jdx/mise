@@ -100,7 +100,7 @@ in {
   library = sh "mise-e2e-library-1" (bb + "b mkdir -p $out/bin; echo > $out/bin/readme")
     // { version = "1"; };
   endless = sh "mise-e2e-endless-1" "echo it runs; while :; do :; done" // { version = "1"; };
-  broken = sh "mise-e2e-broken-1" "echo it does not compile; exit 3" // { version = "1"; };
+  broken = sh "mise-e2e-broken-1" "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29; do echo line $i; done; echo '@nix { \\\"action\\\": \\\"setPhase\\\" }'; echo it does not compile; exit 3" // { version = "1"; };
 }""".replace("VERSION", sys.argv[2]).replace("MODULES", sys.argv[3])
 # This BusyBox has no chmod, but its tar unpacks a program with its mode.
 program = f"""#!/nix/store/p9wzypb84a60ymqnhqza17ws0dvlyprg-busybox sh
@@ -165,4 +165,26 @@ PY
 # Ask for the tool $1 with the options $2 in version $3.
 tool() {
   printf '[tools]\n"nix:%s" = { version = "%s"%s }\n' "$1" "${3:-latest}" "${2:-}" >mise.toml
+}
+
+# mise deletes builds only in its own store, so use one. It is in a home directory with a
+# short path. $local_builds has the builds, $records what is known of them, and $slot the
+# versions of sample.
+own_store() {
+  home="$nix_tmp/h"
+  unset MISE_NIX_ROOT
+  export HOME="$home" MISE_DATA_DIR="$home/data"
+  mkdir -m 700 "$home" "$MISE_DATA_DIR"
+  local_builds="$home/.mpkg/runtime/local"
+  # shellcheck disable=SC2034 # The tests use both.
+  records="$home/.mpkg/runtime/builds" slot="$MISE_DATA_DIR/installs/nix-sample"
+}
+# Count everything that only builds need, in all generations.
+inputs() {
+  find "$local_builds" -path '*/store/*' -o -path '*/builds/*' | wc -l
+}
+# Ask for version $1 of sample, built here.
+want() {
+  nixpkgs "$1"
+  tool sample ", build = true" "$1"
 }

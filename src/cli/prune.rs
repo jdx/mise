@@ -10,7 +10,7 @@ use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::runtime_symlinks;
 use crate::tool_uninstall_hooks;
 use crate::toolset::{
-    NeededVersions, PrunableTools, PruneScope, RunningProcess, ToolVersion, keep_pythons_of_kept,
+    NeededVersions, PrunableTools, PruneScope, RunningProcess, ToolVersion, keep_runtimes_of_kept,
     needed_key, prunable_tools_with_sources,
 };
 use crate::ui::install_progress::removal_progress;
@@ -213,7 +213,7 @@ pub(super) async fn prune_scoped(
         }
         asked
     });
-    keep_pythons_of_kept(&left_out, &mut to_delete)?;
+    keep_runtimes_of_kept(&left_out, &mut to_delete)?;
     keep_unremovable(&mut to_delete);
     // These only matter for what this call could have removed.
     let asked = |tv: &ToolVersion| tools.contains(&tv.ba()) || selected.contains(&needed_key(tv));
@@ -342,11 +342,10 @@ async fn delete(
         }
     }
 
-    keep_pythons_of_kept(&declined, &mut confirmed)?;
-    // Environments go before the Pythons they run on, so a removal that fails
-    // part way does not leave one without its interpreter.
-    let python = BackendArg::from("python");
-    confirmed.sort_by_key(|(_, tv)| *tv.ba() == python);
+    keep_runtimes_of_kept(&declined, &mut confirmed)?;
+    // Environments and gems go before the Pythons and Rubies they run on, so a
+    // removal that fails part way does not leave one without its interpreter.
+    confirmed.sort_by_key(|(_, tv)| crate::toolset::is_env_runtime(tv.ba()));
 
     for (backend, tv) in &confirmed {
         backend.check_install_resources(tv)?;
