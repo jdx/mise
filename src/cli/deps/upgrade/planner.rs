@@ -327,7 +327,8 @@ pub(super) async fn run(
         let Change { name, from, to, .. } = change;
         miseprintln!("{path}: {name} {from} -> {to}");
     }
-    if opts.dry_run {
+    // A preview of several providers also checks that they fit together.
+    if opts.dry_run && !opts.listed {
         return Ok(None);
     }
     if opts.pr || opts.listed {

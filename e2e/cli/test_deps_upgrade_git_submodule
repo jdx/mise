@@ -142,6 +142,11 @@ assert "git ls-files --stage lib/branch | cut -d' ' -f2" "$(at branch main)"
 assert "git -C lib/branch rev-parse HEAD" "$(at branch main)"
 git reset -q
 git submodule --quiet update lib/branch
+# Another provider cannot update a file in a submodule that moves.
+git checkout -q mise.toml
+printf '\n[deps]\nupgrade_providers = ["own", "git-submodule"]\n[deps.own.upgrade]\nfiles = ["lib/branch/file"]\nrun = "echo mine >lib/branch/file"\n' >>mise.toml
+assert_fail_contains "mise deps upgrade" "is in the submodule lib/branch"
+assert_empty "git -C lib/branch status --porcelain"
 git checkout -q mise.toml
 
 # `branch` can name a tag, which git submodule cannot follow either.

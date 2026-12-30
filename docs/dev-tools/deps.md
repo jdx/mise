@@ -497,7 +497,8 @@ the one with the [highest precedence](/configuration.html) is used whole. A list
 in the global config has no effect.
 
 Each provider works as it does when you name it, so one with no files to update in
-the project can stop the run. mise plans them all before it changes a file. With `--bump`, a
+the project can stop the run. mise plans them all before it changes a file. A package manager or custom `run`
+command has no plan: if it fails, updates that ran before it stay. With `--bump`, a
 provider that has nothing to bump, such as `nix`, `pip` or a custom `run` command,
 updates as usual. `--minimum-release-age` stops the run if a listed provider cannot
 enforce it, as `nix` and custom `run` commands cannot. `--package`, `--exclude-package`,

@@ -356,7 +356,8 @@ impl DepsUpgrade {
     }
 
     /// Plans the update of each provider in `names`, as if the command named it,
-    /// and puts them together. Nothing is written until all of them are planned.
+    /// and puts them together. Nothing is written until all of them are planned. A
+    /// package manager or `run` command has no plan, and can still fail later.
     async fn prepare_listed(self, names: Vec<String>) -> Result<Option<Upgrades>> {
         // These are about the packages or the output of one provider.
         let flags = [
@@ -391,10 +392,14 @@ impl DepsUpgrade {
         if names.is_empty() {
             return Ok(Some(Upgrades::default()));
         }
-        if let Some(upgrades) = &upgrades {
+        if let Some(upgrades) = &mut upgrades {
             upgrades.check_owners()?;
+            if self.dry_run {
+                // Their changes have been printed.
+                upgrades.planned.clear();
+            }
         }
-        Ok(upgrades)
+        Ok(upgrades.filter(|upgrades| !self.dry_run || !upgrades.is_empty()))
     }
 
     /// `prepare` for the provider the command names, or for the detected ones.
@@ -479,6 +484,20 @@ impl DepsUpgrade {
                     breaking: None,
                     limits,
                 };
+                // It plans again when it applies. A plan that fails has to do so
+                // here, before the other providers in the list write anything.
+                if self.listed && !self.dry_run {
+                    let config = Config::get().await?;
+                    let ts = ToolsetBuilder::new().build(&config).await?;
+                    let (mut env, mut remove) = ts.env_with_path_and_removals(&config).await?;
+                    if self.pr {
+                        for key in publishing_token_vars() {
+                            env.remove(&key);
+                            remove.insert(key);
+                        }
+                    }
+                    provider.planned(&env, &remove)?;
+                }
             }
             return Ok(Some(upgrades));
         }
@@ -542,7 +561,8 @@ impl DepsUpgrade {
             for change in &changes {
                 miseprintln!("{change}");
             }
-            if self.dry_run {
+            // A preview of several providers also checks that they fit together.
+            if self.dry_run && !self.listed {
                 return Ok(None);
             }
             if changes.is_empty() {
@@ -1266,6 +1286,18 @@ impl Upgrades {
             written.extend(writes);
             read.extend(reads);
         }
+        // The checkout of a submodule that moves can change any file in it.
+        for path in self.planned.iter().filter_map(Planned::gitlinks).flatten() {
+            let dir = dunce::canonicalize(".")?.join(path.0);
+            let inside = |file: &&PathBuf| file.starts_with(&dir);
+            if let Some(file) = written.iter().chain(&read).find(inside) {
+                bail!(
+                    "{} is in the submodule {}, which another upgrade provider moves",
+                    file.display(),
+                    path.0.display()
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -1655,6 +1687,13 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
     };
     upgrades.check_owners()?;
     Ok(upgrades)
+}
+
+/// Whether the project lists the providers that run when the command names none.
+pub(in crate::cli) async fn has_listed() -> Result<bool> {
+    planner::ensure_allowed()?;
+    let config = Config::get().await?;
+    Ok(custom::listed(&config, &dunce::canonicalize(".")?)?.is_some())
 }
 
 /// What `mise deps upgrade` without a provider updates, for `mise upgrade --deps`:

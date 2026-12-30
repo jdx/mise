@@ -298,6 +298,7 @@ export const values: Record<string, string> = {
   "monorepo.projects.<key>.depends_remove": '["packages/legacy"]',
 
   // ---------------------------------------------------------------- project services
+  "deps.upgrade_providers": '["npm", "github-actions", "docker"]',
   "deps.yarn.upgrade.files": '["package.json", "yarn.lock"]',
   "deps.yarn.upgrade.plugin": '"mix-updates"',
   "deps.yarn.upgrade.plan": '"python3 $MISE_DEPS_ROOT/scripts/yarn.py plan"',

@@ -124,6 +124,25 @@ assert_contains "cat .github/workflows/ci.yaml" "# v1.3"
 assert "cat mix.lock" "new"
 assert_empty "cat $CARGO_LOG"
 
+# It plans them with the tools it has just installed.
+reset
+config 'upgrade_providers = ["planned"]'
+echo old >planned.lock
+cat >>mise.toml <<'TOML'
+
+[tools]
+dummy = "2.0.0"
+
+[deps.planned.upgrade]
+files = ["planned.lock"]
+plan = """command -v dummy >/dev/null || exit 1; grep -q new planned.lock && echo '[]' || echo '[{"path":"planned.lock","name":"a","from":"old","to":"new"}]'"""
+apply = "echo new >planned.lock"
+TOML
+assert_fail_contains "mise deps upgrade" "planned, from upgrade_providers"
+mise upgrade --deps
+assert "cat planned.lock" "new"
+config 'upgrade_providers = ["github-actions", "docker", "hex"]'
+
 # A provider on the command line is used instead of the list.
 reset
 mise deps upgrade docker
@@ -139,6 +158,28 @@ assert_fail_contains "FAIL=1 mise deps upgrade" "github-actions, from upgrade_pr
 assert "cat mix.lock" "old"
 assert "cat .github/workflows/ci.yaml" "$(cat ci.orig)"
 
+# That includes a provider of the project's own with a plan command.
+config 'upgrade_providers = ["hex", "planned"]'
+echo old >planned.lock
+cat >plan <<'SH'
+if [ -n "${FAIL:-}" ]; then exit 1; fi
+if grep -q new planned.lock; then echo "[]"; exit; fi
+echo '[{"path":"planned.lock","name":"a","from":"old","to":"new"}]'
+SH
+cat >>mise.toml <<'TOML'
+
+[deps.planned.upgrade]
+files = ["planned.lock"]
+plan = 'sh "$MISE_DEPS_ROOT/plan"'
+apply = "echo new >planned.lock"
+TOML
+assert_fail_contains "FAIL=1 mise deps upgrade" "planned, from upgrade_providers"
+assert "cat mix.lock" "old"
+mise deps upgrade
+assert "cat mix.lock planned.lock" "new
+new"
+reset
+
 # One that has nothing to update here, or that mise does not know, is an error.
 config 'upgrade_providers = ["hex", "uv"]'
 assert_fail_contains "mise deps upgrade" "uv, from upgrade_providers"
@@ -151,6 +192,7 @@ config 'upgrade_providers = ["hex", "docker"]'
 sed 's|"mix.lock"|"mix.lock", ".github/workflows/ci.yaml"|' mise.toml >mise.toml.new
 mv mise.toml.new mise.toml
 assert_fail_contains "mise deps upgrade" "multiple upgrade providers use"
+assert_fail_contains "mise deps upgrade --dry-run" "multiple upgrade providers use"
 assert "cat mix.lock" "old"
 assert_fail_contains "mise deps upgrade --package postgres" "--package requires a provider"
 assert_fail_contains "mise deps upgrade --dry-run --json" "--json requires a provider"

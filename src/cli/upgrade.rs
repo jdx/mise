@@ -910,16 +910,19 @@ impl Upgrade {
                 return Ok(());
             }
         }
-        let upgrades = if self.deps {
-            self.no_global = true;
+        self.no_global |= self.deps;
+        let age = self.minimum_release_age.clone();
+        // Planning the listed providers runs the project's tools, which this
+        // upgrade can install. A pull request needs its files known before.
+        let plans_after = self.deps && !self.pr && deps_upgrade::has_listed().await?;
+        let upgrades = if self.deps && !plans_after {
             // Planning runs tools the project picks. Keep them from reading the
             // token from this process's environment.
             #[cfg(target_os = "linux")]
             if self.pr {
                 mise_util::sandbox::hide_environment_from_children()?;
             }
-            let age = self.minimum_release_age.clone();
-            deps_upgrade::prepare_default(age, self.is_dry_run(), self.pr).await?
+            deps_upgrade::prepare_default(age.clone(), self.is_dry_run(), self.pr).await?
         } else {
             None
         };
@@ -959,6 +962,12 @@ impl Upgrade {
         }
         let dry_run = self.is_dry_run();
         Box::pin(self.run_tools()).await?;
+        let upgrades = if plans_after {
+            Config::reset().await?;
+            deps_upgrade::prepare_default(age, dry_run, false).await?
+        } else {
+            upgrades
+        };
         if let Some(upgrades) = upgrades {
             deps_upgrade::update(&upgrades, dry_run).await?;
         }
