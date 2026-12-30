@@ -332,7 +332,7 @@ jdix-index = { version = "1", optional = true }
 jdix-nix-build = { version = "1.11", optional = true, default-features = false }
 jdix-nix-eval = { version = "1.10", optional = true }
 jdix-relocate = { version = "1.9", optional = true }
-jdix-store = { version = "1.5", optional = true }
+jdix-store = { version = "1.10", optional = true }
 rustix = { version = "1", features = ["fs", "process", "termios"] }
 tokio-util = { version = "0.7", features = ["io-util"] }
 

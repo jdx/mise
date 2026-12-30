@@ -21,7 +21,7 @@ mkdir -p "$registry/links-v1" "$registry/quarantine-v1" "$registry/local-v1"
 printf '%s' "$MISE_DATA_DIR" >"$root/.mise-data"
 touch "$root/.mise-gc-v1"
 
-if [[ $(mise nix store gc --dry-run 2>&1) == *"on another file system"* ]]; then
+if [[ $(mise nix store gc --dry-run 2>&1) == *"can't clean up the Nix store in"* ]]; then
   echo "skipping: mise doesn't clean up a store on this file system"
   exit 0
 fi

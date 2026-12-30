@@ -1,7 +1,7 @@
 //! Automatic cleanup of what local builds keep in `runtime/local`: the sources, tools and
 //! outputs of each one, often hundreds of megabytes. Every edit of a project makes another.
 //!
-//! A finished build goes if nothing used it for [GRACE], and
+//! A finished build goes if nothing used it for [super::GRACE], and
 //!
 //! - a build of the same package or shell from other sources was used later, or
 //! - the folder of the project is gone, or
@@ -12,7 +12,7 @@
 //! a time in the future, from a clock that was wrong.
 use super::super::super::generation::{self, Origin};
 use super::{
-    Errors, GRACE, MARKER, Pass, REMOVING, Records, TRANSFORM, delete, is_missing, older,
+    Errors, MARKER, Pass, REMOVING, Records, TRANSFORM, delete, is_missing, is_not_found, older,
     prefix_id, unused,
 };
 use crate::backend::nix_backend::{gc, roots};
@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// A directory in `runtime/local`, for one version of the sources.
 struct Selection {
@@ -162,19 +162,28 @@ impl Selection {
 
     /// Finished builds in here that nothing refers to and that were not touched lately, as a
     /// removal leaves that was killed. [generation::remove_unfinished] removes the others.
-    fn leftovers(&self, now: SystemTime) -> Result<Vec<PathBuf>> {
+    fn leftovers(&self, now: SystemTime, grace: Duration) -> Result<Vec<PathBuf>> {
+        // Before the lock, another cleanup can take any of them away meanwhile.
+        let is_left = |entry: &fs::DirEntry| -> Result<bool> {
+            Ok(entry.file_type()?.is_dir()
+                && entry.path().join("receipt").is_file()
+                && older(&entry.path(), now, grace)?)
+        };
+        let entries = match fs::read_dir(&self.dir) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries?,
+        };
         let mut found = Vec::new();
-        for entry in fs::read_dir(&self.dir)? {
+        for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
             let is_build = name.to_str().is_some_and(generation::is_id);
-            if is_build
-                && self.pinned.as_deref() != name.to_str()
-                && entry.file_type()?.is_dir()
-                && entry.path().join("receipt").is_file()
-                && older(&entry.path(), now, GRACE)?
-            {
-                found.push(entry.path());
+            if is_build && self.pinned.as_deref() != name.to_str() {
+                match is_left(&entry) {
+                    Ok(true) => found.push(entry.path()),
+                    Err(err) if !is_not_found(&err) => return Err(err),
+                    _ => (),
+                }
             }
         }
         Ok(found)
@@ -237,7 +246,7 @@ fn selections(
 fn due<'a>(
     selections: &'a Selections,
     data: &Path,
-    now: SystemTime,
+    (now, grace): (SystemTime, Duration),
     using: Option<&str>,
     errors: &mut Errors,
 ) -> Vec<Due<'a>> {
@@ -256,7 +265,7 @@ fn due<'a>(
     }
     let reason = |(origin, used): &(Origin, SystemTime)| {
         if using == Some(origin.source.as_str())
-            || !now.duration_since(*used).is_ok_and(|age| age >= GRACE)
+            || !now.duration_since(*used).is_ok_and(|age| age >= grace)
         {
             return None;
         }
@@ -279,13 +288,13 @@ fn due<'a>(
             continue;
         }
         // A build that is just starting holds the root.
-        if used.is_some_and(|(_, used)| now.duration_since(*used).is_ok_and(|age| age >= GRACE))
+        if used.is_some_and(|(_, used)| now.duration_since(*used).is_ok_and(|age| age >= grace))
             && selection.is_bare()
         {
             due.push((selection, Reason::Unpinned, vec![selection.dir.clone()]));
             continue;
         }
-        let trees = errors.note(&selection.dir, selection.leftovers(now));
+        let trees = errors.note(&selection.dir, selection.leftovers(now, grace));
         if let Some(trees) = trees.filter(|trees| !trees.is_empty()) {
             due.push((selection, Reason::Unpinned, trees));
         }
@@ -369,11 +378,11 @@ fn unneeded<'a>(
     (root, data): (&Path, &Path),
     records: Option<&Records>,
     selections: &'a Selections,
-    now: SystemTime,
+    (now, grace): (SystemTime, Duration),
     using: Option<&str>,
     errors: &mut Errors,
 ) -> Result<Vec<Due<'a>>> {
-    let mut due = due(selections, data, now, using, errors);
+    let mut due = due(selections, data, (now, grace), using, errors);
     if due.is_empty() {
         return Ok(due);
     }
@@ -417,6 +426,7 @@ pub(super) fn collect(
     pass: Pass,
 ) -> Result<usize> {
     let dry_run = pass.is_dry_run();
+    let time = (now, pass.grace());
     // Without the root, as there is nothing to do nearly every time.
     if interrupted(&root.join("runtime/builds"))?.is_empty() {
         let records = Records::existing(root)?;
@@ -427,7 +437,7 @@ pub(super) fn collect(
             place,
             records.as_ref(),
             &selections,
-            now,
+            time,
             using,
             &mut errors,
         )?
@@ -452,7 +462,9 @@ pub(super) fn collect(
     // A dry run left the outputs that a real one has removed by now.
     let outputs = match &records {
         // [super::collect] has reported those that can't be read.
-        Some(records) if dry_run => unused(root, records, now, &mut Errors::default())?.0,
+        Some(records) if dry_run => {
+            unused(root, records, now, pass.grace(), &mut Errors::default())?.0
+        }
         _ => Vec::new(),
     };
     let outputs = outputs.into_iter().map(|(id, _)| id).collect();
@@ -464,7 +476,7 @@ pub(super) fn collect(
         place,
         records.as_ref(),
         &selections,
-        now,
+        time,
         using,
         &mut errors,
     )? {

@@ -164,3 +164,14 @@ if [[ $EUID != 0 ]]; then
   [[ $good != *"Nix objects"* || $out == *"Nix objects"* ]] || fail "no store cleanup: $out"
   [[ $(inputs) == 0 ]] || fail "the inputs of another tool are still there"
 fi
+
+# With --now, the build of a tool goes as soon as it is uninstalled, and that of an installed one stays.
+want 9.0
+assert_succeed "mise install"
+assert_succeed "mise uninstall nix:sample@9.0"
+assert_not_contains "echo '$(gc)'" "sample-9.0, as"
+assert_contains "echo '$(gc --now --dry-run)'" "mise-e2e-sample-9.0, as no --out-link or installed tool needs it"
+assert_contains "echo '$(outputs)'" "9.0"
+gc --now >/dev/null
+assert_not_contains "echo '$(outputs)'" "9.0"
+assert_contains "$slot/4.0/bin/sample" "sample 4.0"
