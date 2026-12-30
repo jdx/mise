@@ -119,10 +119,22 @@ assert_succeed "cmp own.lock mise.lock"
 } >mise.lock
 assert_succeed "mise lock --check"
 cp mise.lock both.lock
-left_out "mise install"
+kept_both() {
+  assert_contains "cat mise.lock" "platforms.$other\"]"
+  assert "grep '^nix_record' mise.lock | sort" "$(grep '^nix_record' both.lock | sort)"
+}
+assert_succeed "mise install >out 2>&1"
+assert_not_contains "cat out" "mise could not find out"
+kept_both
+# An upgrade evaluates it again, also if it is for another tool.
+cp mise.toml sample.toml
+assert_succeed "mise use dummy@1"
+sed 's/^dummy = .*/dummy = "latest"/' mise.toml >new.toml
+mv new.toml mise.toml
+left_out "mise upgrade dummy"
 assert_contains "cat out" "kept the lockfile entry of nix:sample@1.0 for $other unchecked"
-assert_contains "cat mise.lock" "platforms.$other\"]"
-assert "grep '^nix_record' mise.lock | sort" "$(grep '^nix_record' both.lock | sort)"
+kept_both
+mv sample.toml mise.toml
 
 # One that mise cannot use goes, even if the lockfile keeps what it has since a tool stub is
 # not checked out.

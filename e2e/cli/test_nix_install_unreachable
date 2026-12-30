@@ -16,6 +16,7 @@ unset NO_PROXY no_proxy MISE_NIX_INDEX
 
 # The revision that mise pinned first, which it keeps accepting.
 url="https://github.com/NixOS/nixpkgs/archive/dd3cfcafd3168dacca0c76edcb40f60247041ade.tar.gz"
+cached="https://cache.nixos.org/00000000000000000000000000000000.narinfo"
 checksum="sha256:4fc29407bd284cb0fd7e37823f4c92da03550f81625533daae7154b59cb8da82"
 record() {
   printf 'nixpkgs-v1-sha256:%064d' "$1"
@@ -24,11 +25,12 @@ entry() {
   printf '\n[tools."nix:made-up"."platforms.%s"]\n' "$1"
   printf 'checksum = "%s"\nurl = "%s"\nnix_record = "%s"\n' "$checksum" "$url" "$(record "$2")"
 }
+# The entry of the last of the others is from the hosted index, the rest are from nixpkgs.
 lock() {
   printf 'lockfile_version = 5\n\n[[tools."nix:made-up"]]\nversion = "1.2"\nbackend = "nix:made-up"\n'
   printf 'specifiers = ["latest"]\nunsupported_platforms = ["windows-x64"]\n'
   entry "${others[0]}" 1
-  entry "${1:-${others[1]}}" 2
+  entry "${others[1]}" 2 | sed "s|$url|$cached|; s/nixpkgs-v1-/v1-/"
   entry "$MISE_PLATFORM" 3
 }
 printf '[tools]\n"nix:made-up" = "latest"\n' >mise.toml
@@ -38,7 +40,8 @@ mkdir -p "$slot/bin" "$slot/.mise-nix"
 printf '%s\n%s' "$(record 3)" "$checksum" >"$slot/.mise-nix-record"
 
 lock >mise.lock
-assert_contains "mise install 2>&1" "kept lockfile entries without checking them, as their source can't be reached: nix:made-up@1.2 ("
+# The index can have a new record, so mise tries to look that up. nixpkgs isn't evaluated again.
+assert_contains "mise install 2>&1" "kept lockfile entries without checking them, as their source can't be reached: nix:made-up@1.2 (${others[1]})"
 for platform in "${others[@]}" "$MISE_PLATFORM"; do
   assert_contains "grep -A3 'platforms.$platform\"' mise.lock" "$checksum"
 done
@@ -47,9 +50,9 @@ cp mise.lock kept.lock
 
 # Nor is another address in a kept entry asked. That would fail here.
 python3 - <<'PY'
-other = 'additional_artifacts = [{ url = "https://example.com/other" }]\nnix_record = '
+other = 'additional_artifacts = [{ url = "https://example.com/other" }]\nnix_record = "v1-'
 text = open("kept.lock").read()
-open("mise.lock", "w").write(text.replace("nix_record = ", other, 1))
+open("mise.lock", "w").write(text.replace('nix_record = "v1-', other, 1))
 PY
 assert_contains "cat mise.lock" "https://example.com/other"
 assert_contains "mise install 2>&1" "kept lockfile entries without checking them"

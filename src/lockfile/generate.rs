@@ -1238,6 +1238,10 @@ pub struct Retained<'a> {
     /// Output that is not redrawn then has one line in total, not one per target. What
     /// can't be checked without a network is a warning (see [`Unchecked`]).
     pub after_install: bool,
+    /// Resolve every entry again, also after an install, as `mise upgrade` does. Otherwise an
+    /// install keeps the entries that would only come out the same
+    /// ([`kept_lock_info`](crate::backend::Backend::kept_lock_info)).
+    pub recheck: bool,
     /// Where to say which platforms the lockfile lacks, since their lookup after an install
     /// did not tell whether they have the version
     pub not_known: Option<&'a NotKnown>,
@@ -1262,6 +1266,7 @@ impl Retained<'static> {
             lockfile_version: None,
             config: None,
             after_install: false,
+            recheck: false,
             not_known: None,
             refresh_rolling: false,
         }
@@ -1276,6 +1281,7 @@ impl Retained<'static> {
             lockfile_version: None,
             config: None,
             after_install: false,
+            recheck: false,
             not_known: None,
             refresh_rolling: false,
         }
@@ -1816,13 +1822,23 @@ pub async fn generate(
             ));
             continue;
         }
-        // The other backends reused their entry above.
-        if ba.backend_type() == BackendType::Nix
-            && actual.is_none()
-            && retained.after_install
-            && Settings::get().offline()
-            && let Some(info) = Unchecked::keep(&tv, &platform.to_key(), previous_info.as_ref())
-        {
+        // The other backends reused their entry above. An install that did not touch this tool
+        // does not evaluate it again, which takes a good part of a second for each platform.
+        let kept = previous_info
+            .as_ref()
+            .filter(|_| {
+                ba.backend_type() == BackendType::Nix && actual.is_none() && retained.after_install
+            })
+            .and_then(|info| {
+                let platform = platform.to_key();
+                let unchanged = || tv.backend().ok()?.kept_lock_info(&tv, &platform, info);
+                (!retained.recheck).then(unchanged).flatten().or_else(|| {
+                    (Settings::get().offline())
+                        .then(|| Unchecked::keep(&tv, &platform, Some(info)))
+                        .flatten()
+                })
+            });
+        if let Some(info) = kept {
             resolved.push((
                 ordinal,
                 tv.request.clone(),
@@ -3995,6 +4011,7 @@ mod tests {
                 lockfile_version: None,
                 config: None,
                 after_install: false,
+                recheck: false,
                 not_known: None,
                 refresh_rolling: false,
             },
@@ -5705,6 +5722,7 @@ mod tests {
                     lockfile_version: None,
                     config: None,
                     after_install: false,
+                    recheck: false,
                     not_known: None,
                     refresh_rolling: false,
                 },
