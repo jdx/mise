@@ -6703,6 +6703,17 @@ A first observation starts seven days of grace. Each run
 removes up to 32 objects per store. Use --dry-run to count unowned
 objects before grace and batch limits, without advancing the timer.
 
+With --now, it removes everything that nothing uses at this moment, without
+the seven days and the limit. It checks the same as without: installed tools,
+packages of projects and flake shells keep what they need, and it stops if
+another mise command or a program in a flake shell is running. Programs that
+still run from a tool you uninstalled can stop working. It also removes
+every output of `mise nix build` without an --out-link, even one that was
+just built, but not those of mise versions that kept no record of them. A
+tool or an old local build that you want back is downloaded or built again.
+Use --now --dry-run first to list packages with their sizes, and builds
+without. If a package is damaged, it only counts the packages.
+
 Also removes and lists build outputs that nothing used for seven days, what
 only building a `nix:` tool needed, and the sources and tools that mise kept
 of old local flake builds. Those are old if nothing used them for seven
@@ -6715,8 +6726,11 @@ after `mise nix build`, it likewise removes unused build outputs and old
 local builds. Set MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
 """#
             flag "-n --dry-run" help="Count unowned objects without removing anything or advancing the timer"
+            flag --now help="Remove everything unused now, without waiting for 7 days"
             flag "-h --help" help="Print help" action=help builtin=#true
             example "mise nix store gc --dry-run" help="Count what could be reclaimed"
+            example "mise nix store gc --now --dry-run" help="List what would go, with the sizes of packages"
+            example "mise nix store gc --now" help="Remove them without waiting for 7 days"
         }
         cmd repair help="[experimental] Set aside a damaged Nix store object" effect=destructive {
             long_help #"""

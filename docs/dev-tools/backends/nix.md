@@ -935,10 +935,11 @@ mise 2026.12.21 or older made stay until a newer mise uses them again.
 So the first cleanup after you remove a tool usually frees nothing. It only notes which
 objects are unused, and a cleanup at least 7 days later removes them.
 
-Cleanup of store objects needs a store on ext4, XFS or APFS. On another file system, such as
-Btrfs, ZFS or the overlay of a container, `mise nix store gc` stops with an error, and the
+Cleanup of store objects needs a store on ext4, XFS, Btrfs, ZFS, F2FS, tmpfs or APFS. On another file
+system, such as NFS or the overlay of a container, `mise nix store gc` stops with an error, and the
 automatic cleanup only removes old build outputs and local builds. Tools install and run there as usual, but
-unused packages stay on disk.
+unused packages stay on disk. In a container, put mise's data directory
+and `~/.mpkg` on a volume.
 
 [`mise nix store gc`](/cli/nix/store/gc.html) runs store cleanup on demand with
 the same 7-day grace period, removing up to 32 objects per store per run. It also removes and
@@ -946,6 +947,23 @@ lists everything else that the automatic cleanup would remove over time: unused 
 old local builds and the inputs of [built tools](#build-tools).
 `--dry-run` only counts the objects and lists the builds, without deleting anything or advancing
 the grace timer. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
+
+If you need the space now, `--now` removes everything that nothing uses at this moment, without
+the 7 days and the limit:
+
+```sh
+mise nix store gc --now --dry-run
+mise nix store gc --now
+```
+
+The first command lists each package with its size, and old builds without one. If a package is
+damaged, it only counts them. Installed tools can share files with the packages, so
+less can become free. `--now` uses the same locks and checks as the other cleanups: what installed tools, projects
+and flake shells need stays, and it stops with an error while another mise command or a program in a flake shell is
+running. Exit programs that you started from a tool before you uninstalled it, as they
+can stop working. It also removes old local builds without the 7 days, but keeps the last one of each project.
+Every output of `mise nix build` without an `--out-link` goes too, even one that you just built.
+Outputs from mise versions that kept no record of them stay.
 
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
 removed as usual, and a warning names it and says [what to do](#repair). The same happens to
@@ -1012,7 +1030,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | Path too long / `prefix cannot fit`           | Set `MISE_NIX_ROOT` to a short private directory you own outside `/nix` and mise's directories (for example `/mise`).                                   |
 | Tool cannot find files in its own `share`     | Installs from mise 2026.12.20 and earlier link only `bin`. Run `mise install nix:<tool>` once to add the other folders. It doesn't reinstall.           |
 | `other users can write to` a folder           | A Nix store needs parent folders that only you or root can change. Run the `chmod` from the message, or use a folder elsewhere.                         |
-| Cleanup removes nothing                       | Unused store objects stay for 7 days, and their cleanup needs ext4, XFS or APFS. See [Remove tools and reclaim space](#cleanup).                        |
+| Cleanup removes nothing                       | Unused store objects stay for 7 days, and their cleanup doesn't work on every file system. See [Remove tools and reclaim space](#cleanup).              |
 | Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 4 GiB of memory).                                                    |
 | Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.                  |
 | Store `is not owned by` this installation     | `rm -rf` on mise's data leaves read-only packages. The message has a command to remove them. `mise implode` deletes all data properly.                  |

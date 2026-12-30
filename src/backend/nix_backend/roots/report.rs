@@ -128,8 +128,7 @@ fn inspect(path: PathBuf, problem: Option<jdx_err::Report>, uncollected: bool) -
         file_system: file_system(place),
         free_bytes: volume.map(|v| v.f_bavail.saturating_mul(v.f_frsize)),
         tools: tools(&path),
-        cleanup: !uncollected
-            && nix::sys::statfs::statfs(place).map_or(true, |volume| can_clean_up(&volume)),
+        cleanup: !uncollected && can_clean_up(place).unwrap_or(true),
         uncollected,
         path,
     }

@@ -91,8 +91,9 @@ pub(super) fn enroll_fresh(data: &Path, root: &Path) -> Result<()> {
     gc::sync_dir(root)
 }
 
-// Moving a store, restoring from a copy or renumbering a device can
-// conservatively disable automatic cleanup. Manual inspection stays available.
+// Moving a store or restoring it from a copy can conservatively disable
+// automatic cleanup. Manual inspection stays available. The device numbers
+// are only for older versions of mise, which compare them: see [same_inodes].
 fn identity(data: &Path, root: &Path, file: &File) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for meta in [
@@ -108,6 +109,16 @@ fn identity(data: &Path, root: &Path, file: &File) -> Result<Vec<u8>> {
         bytes.extend(meta.ino().to_le_bytes());
     }
     Ok(bytes)
+}
+
+/// Whether two results of [identity] name the same store. Btrfs, ZFS and
+/// others get a new device number each time they are mounted, so the saved
+/// one says nothing. A copy of a store has other inode numbers.
+fn same_inodes(saved: &[u8], now: &[u8]) -> bool {
+    let inodes = |bytes: &[u8]| -> Vec<Vec<u8>> {
+        (bytes.chunks(16)).map(|pair| pair[8..].to_vec()).collect()
+    };
+    saved.len() == now.len() && now.len().is_multiple_of(16) && inodes(saved) == inodes(now)
 }
 
 pub(in crate::backend::nix_backend) fn after_change(root: &Path) {
@@ -200,7 +211,7 @@ pub(super) fn run(
     (&mut file)
         .take(expected.len() as u64 + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes == expected, "Nix store identity changed");
+    ensure!(same_inodes(&bytes, &expected), "Nix store identity changed");
     // Receipt validation normally takes shared locks. Acquire them without
     // waiting first, then release before reclaim takes its exclusive lock.
     drop(exclusive(&root.join("store"))?);
@@ -219,7 +230,8 @@ pub(super) fn run(
     if Instant::now() >= deadline {
         return nothing();
     }
-    let found = locked.reclaim_batch(client, now.duration_since(UNIX_EPOCH)?.as_secs(), BATCH)?;
+    let time = now.duration_since(UNIX_EPOCH)?.as_secs();
+    let found = locked.reclaim_batch(client, time, super::GRACE, BATCH)?;
     // At most once a day, as this runs no more often.
     locked.warn_kept(client, &found);
     Ok(found)
