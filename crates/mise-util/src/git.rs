@@ -1651,7 +1651,7 @@ const POINTER_FILE_LIMIT: u64 = 16 * 1024;
 /// not control, where the name may be a pipe or a link to a device, so anything
 /// other than a regular file of pointer size is skipped instead of read whole. So is one that
 /// must not be looked at (see [`set_off_limits`]).
-fn read_pointer_file(path: &Path) -> Option<String> {
+pub fn read_pointer_file(path: &Path) -> Option<String> {
     use std::io::Read;
     if off_limits(path) {
         return None;
