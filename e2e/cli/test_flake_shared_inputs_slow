@@ -65,18 +65,20 @@ added=$(comm -13 <(echo "$before") <(shared))
 
 # So does an edit to the project's own files, and an open shell keeps the old ones.
 mkfifo ../go
-(cd "$root/one" && exec mise x -- sh -c 'touch ../ready; read -r _ <../go; echo "$(own) $(echo 1 | jq .)" >../open') &
+(cd "$root/one" && exec mise x -- sh -c 'touch ../ready; read -r _ <../go; echo "$(own) $(echo 1 | jq .)" >../open' 2>../open.log) &
 open=$!
 for _ in {1..300}; do
   [[ -e ../ready ]] && break
   sleep 0.1
 done
+[[ -e ../ready ]] || fail "the open shell didn't start: $(<../open.log)"
 all=$(shared)
 echo second >note
 assert "cd '$root/one' && mise x -- own" "second"
 [[ $(shared) == "$all" ]] || fail "the shared inputs changed"
-echo go >../go
-wait "$open"
+# Also as a reader, so that this doesn't wait for a shell that ended.
+echo go 1<>../go
+wait "$open" || fail "the open shell failed: $(<../open.log)"
 open=""
 assert "cat ../open" "first 1"
 
@@ -88,6 +90,22 @@ assert "cd '$root/two' && mise install && mise x -- hello" "Hello, world!"
 [[ $(path two hello) == "$runtime"/l/* ]] || fail "hello is $(path two hello)"
 assert "cat '$hello'" "damaged"
 [[ $(path one jq) == "$jq" ]] || fail "jq is $(path one jq)"
+
+# A shell whose setup fails doesn't get a copy of its own, which would fail as well.
+private() { find "$runtime"/l/*/ -maxdepth 2 -name '*-jq-*' | sort; }
+before=$(private)
+cp -R "$root/one" "$root/broken"
+(
+  cd "$root/broken"
+  perl -0pi -e 's|pkgs.zlib |pkgs.zlib (pkgs.writeTextDir "nix-support/setup-hook" "echo broken; exit 81") |' flake.nix
+  if MISE_DEBUG=1 mise x -- true 2>"$root/log"; then
+    fail "a shell whose setup fails works"
+  fi
+)
+assert_contains "cat ../log" "setup failed (exit status: 81)"
+assert_not_contains "cat ../log" "not sharing the inputs"
+[[ $(private) == "$before" ]] || fail "it has a copy of its own"
+rm -r "$root/broken"
 
 # What only the shells of `two` used is removed with the last of them.
 rm -r "$root/two"

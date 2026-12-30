@@ -654,10 +654,11 @@ updated, and with `--hook`. A flake that fetches sources which `flake.lock` does
 have is evaluated by every command that compares the source.
 
 If a program of the shell stopped working, for example after a disk error, run
-`mise install`. It finds files that changed and gives the shell new copies. The changed
-ones stay until no other shell uses them. If the damage is in
-a package that mise built itself, it stops and says which file to delete so that
-the package is built again.
+`mise install`. It finds files that changed and gives the shell new copies. Changed
+files that shells share stay until no shell uses them. Those of a shell's own copy
+can be replaced right away, also under an open terminal. If the damage is in a package
+that mise built itself, it stops and says which file to delete so that the package is
+built again.
 
 An edit that doesn't change the shell, such as one in a README, doesn't prepare
 it again. The shell is the same if the evaluation gives the same derivation, so

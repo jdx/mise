@@ -14,7 +14,7 @@ use crate::config::Config;
 use crate::flake::Notice;
 use crate::toolset::FlakeEnv;
 use jdix_lib::nix::Client;
-use jdix_nix_build::{BuildError, DevShellEnv, DevShellPlan, SandboxError};
+use jdix_nix_build::{BuildError, DevShellEnv, DevShellPlan};
 use jdix_relocate::SharedObjects;
 use jdx_err::{Result, WrapErr, bail};
 use std::ffi::OsStr;
@@ -450,11 +450,11 @@ pub async fn prepare_layer(
 /// shares them. That one has fewer mounts, and looks at no shared file. Not if setup ran:
 /// it would fail again.
 fn can_avoid(err: &jdx_err::Report) -> bool {
-    match err.downcast_ref::<BuildError>() {
-        Some(BuildError::Io(_) | BuildError::Invalid(_) | BuildError::Unsupported(_)) => true,
-        Some(BuildError::Sandbox(err)) => !matches!(err, SandboxError::Command(_)),
-        _ => false,
-    }
+    err.downcast_ref::<BuildError>().is_some_and(|err| {
+        use BuildError::{Invalid, Io, Sandbox, Unsupported};
+        !err.may_have_started_setup()
+            && matches!(err, Io(_) | Invalid(_) | Unsupported(_) | Sandbox(_))
+    })
 }
 
 /// Whether later commands can verify the inputs decides how they are kept. Shared ones they
@@ -529,6 +529,7 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jdix_nix_build::SandboxError;
     use std::io;
 
     #[test]
@@ -542,8 +543,9 @@ mod tests {
         assert!(avoid(SandboxError::Launch(launch()).into()));
         // Here setup ran, or can still run.
         assert!(!avoid(SandboxError::Command(launch()).into()));
-        let failed = std::process::Command::new("false").status().unwrap();
-        assert!(!avoid(BuildError::Failed(failed)));
+        // As jdix reports a setup that fails. test_flake_shared_inputs_slow has a real one.
+        let failed = "development shell setup failed (exit status: 81): ";
+        assert!(!avoid(BuildError::Invalid(failed.into())));
         assert!(!can_avoid(&jdx_err::Report::msg("another")));
     }
 }
