@@ -227,6 +227,9 @@ done
 if [[ $linux ]]; then
   stop group SIGTERM own "-15 fast" "got TERM"
   nothing_left "TERM to the group, without the program"
+  # Both signals wait for the supervisor.
+  stop late SIGTERM own "-15 fast" "got TERM"
+  nothing_left "TERM to the group, without the program, late"
 fi
 
 # What the program leaves in the background goes on, and the marker stays until it ends.

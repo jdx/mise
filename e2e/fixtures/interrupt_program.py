@@ -3,7 +3,8 @@
   interrupt_program.py HOW SIGNAL -- ARGUMENTS OF mise nix
 
 HOW is `mise` (the signal goes to mise alone), `group` (to its process group), `twice` (to
-mise alone, and again after two seconds) or `terminal` (an interactive Bash starts mise, and
+mise alone, and again after two seconds), `late` (to its process group, but the supervisor
+only runs again when mise has asked it to pass the signal on) or `terminal` (an interactive Bash starts mise, and
 its terminal is closed; the signal is ignored). Prints the status of mise, how long it took
 and what the program wrote after READY goes to the file `log`.
 """
@@ -68,8 +69,17 @@ else:
         if mise.poll() is not None:
             sys.exit("mise ended early: " + open(log).read())
         time.sleep(0.01)
+    if how == "late":
+        found = subprocess.run(["pgrep", "-P", str(mise.pid), "-f", "^.mise-flake-supervisor"],
+                               capture_output=True, text=True, check=True)
+        supervisor = int(found.stdout)
+        os.kill(supervisor, signal.SIGSTOP)
     started = time.monotonic()
-    (os.killpg if how == "group" else os.kill)(mise.pid, number)
+    (os.killpg if how in ("group", "late") else os.kill)(mise.pid, number)
+    if how == "late":
+        time.sleep(1)
+        started = time.monotonic()
+        os.kill(supervisor, signal.SIGCONT)
     if how == "twice":
         time.sleep(2)
         if mise.poll() is not None:

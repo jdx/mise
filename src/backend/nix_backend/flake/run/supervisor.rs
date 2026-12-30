@@ -21,12 +21,19 @@ pub(super) const DONE: u8 = 1;
 /// The signals that mise passes on to the app.
 const PASSED: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGHUP];
 
+/// The signal with which mise asks for one of [PASSED], which is its value. The kernel merges
+/// two that wait only if they are the same, so this one doesn't get lost beside one of the
+/// group. It comes after that one.
+fn request() -> libc::c_int {
+    libc::SIGRTMIN()
+}
+
 fn blocked() -> libc::sigset_t {
     // SAFETY: async-signal-safe calls on a set that sigemptyset initializes.
     unsafe {
         let mut set = std::mem::zeroed();
         libc::sigemptyset(&mut set);
-        for signal in PASSED.into_iter().chain([libc::SIGCHLD]) {
+        for signal in PASSED.into_iter().chain([libc::SIGCHLD, request()]) {
             libc::sigaddset(&mut set, signal);
         }
         set
@@ -51,10 +58,10 @@ fn mask_signals(how: libc::c_int) -> io::Result<()> {
 /// `child` must not have been reaped.
 pub(super) fn pass(child: u32, signal: libc::c_int) {
     let value = libc::sigval {
-        sival_ptr: std::ptr::null_mut(),
+        sival_ptr: signal as usize as *mut _,
     };
     // SAFETY: no memory is involved.
-    if unsafe { libc::sigqueue(child as libc::pid_t, signal, value) } != 0 {
+    if unsafe { libc::sigqueue(child as libc::pid_t, request(), value) } != 0 {
         warn!(
             "could not pass a signal on to the program: {}",
             io::Error::last_os_error()
@@ -62,23 +69,36 @@ pub(super) fn pass(child: u32, signal: libc::c_int) {
     }
 }
 
-/// Which signals the app has got. mise asks with sigqueue, nobody else does.
+/// Which signals the app has got.
 struct Passed {
     mise: libc::pid_t,
     seen: Vec<libc::c_int>,
 }
 
 impl Passed {
-    /// Whether the app still needs the signal `info`. If mise didn't ask, the signal went to
+    /// The signal that mise asks for with `info`, if that is a [request].
+    fn asked(&self, info: &libc::siginfo_t) -> Option<libc::c_int> {
+        // SAFETY: the kernel fills in the sender and the value for this code.
+        let (sender, value) = match info.si_code {
+            libc::SI_QUEUE => unsafe { (info.si_pid(), info.si_value().sival_ptr as usize) },
+            _ => return None,
+        };
+        let signal = PASSED.into_iter().find(|one| *one as usize == value)?;
+        (info.si_signo == request() && sender == self.mise).then_some(signal)
+    }
+
+    /// The signal that the app still needs after `info`. If mise didn't ask, the signal went to
     /// the whole group, and so to an app that is `in_group`.
-    fn take(&mut self, info: &libc::siginfo_t, in_group: bool) -> bool {
-        // SAFETY: the kernel fills in the sender for this code.
-        let asked = info.si_code == libc::SI_QUEUE && unsafe { info.si_pid() } == self.mise;
-        let new = !self.seen.contains(&info.si_signo);
-        if asked || in_group {
+    fn take(&mut self, info: &libc::siginfo_t, in_group: bool) -> Option<libc::c_int> {
+        if let Some(signal) = self.asked(info) {
+            let new = !self.seen.contains(&signal);
+            self.seen.push(signal);
+            return new.then_some(signal);
+        }
+        if in_group {
             self.seen.push(info.si_signo);
         }
-        asked && new
+        None
     }
 }
 
@@ -213,8 +233,9 @@ pub(super) fn supervise(mut args: std::env::ArgsOs) -> io::Result<()> {
         seen: Vec::new(),
     };
     while let Some(info) = next_signal(false) {
-        if PASSED.contains(&info.si_signo) {
-            report.write_all(&info.si_signo.to_ne_bytes())?;
+        let group = PASSED.into_iter().find(|signal| *signal == info.si_signo);
+        if let Some(signal) = group.or_else(|| passed.asked(&info)) {
+            report.write_all(&signal.to_ne_bytes())?;
             return report.write_all(&[DONE]);
         }
     }
@@ -241,9 +262,9 @@ pub(super) fn supervise(mut args: std::env::ArgsOs) -> io::Result<()> {
         let pid = app.id() as libc::pid_t;
         // SAFETY: no memory is involved.
         let in_group = unsafe { libc::getpgid(pid) == libc::getpgrp() };
-        if PASSED.contains(&info.si_signo) && passed.take(&info, in_group) {
+        if let Some(signal) = passed.take(&info, in_group) {
             // SAFETY: no memory is involved.
-            unsafe { libc::kill(pid, info.si_signo) };
+            unsafe { libc::kill(pid, signal) };
         }
     };
     report.write_all(&status.into_raw().to_ne_bytes())?;
