@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+
+# A project picks the file names of its task includes and, in `.miserc.toml`, of its
+# config, so it can name one that a job wrote a secret into. Its author may see the
+# output of safe mode, which must not quote such a file.
+
+mkdir -p .cargo
+printf '[registry]\ntoken = "s3cr3t"\n' >.cargo/credentials.toml
+echo 'token = s3cr3t' >broken.toml
+echo 'tools = "s3cr3t"' >type.toml
+echo 'settings = "s3cr3t"' >settings.toml
+
+check() {
+  for command in ls "tasks ls --all" "lock --dry-run" config settings doctor; do
+    assert_not_contains "MISE_SAFE=1 MISE_TRACE=1 mise $command 2>&1 || true" "s3cr3t"
+  done
+}
+
+echo "=== task includes ==="
+for file in .cargo/credentials.toml broken.toml; do
+  echo "task_config.includes = [\"$file\"]" >mise.toml
+  assert_contains "mise tasks ls --all 2>&1 || true" "s3cr3t" # control
+  check
+  assert_contains "MISE_SAFE=1 mise tasks ls --all 2>&1 || true" "details hidden in safe mode"
+done
+rm mise.toml
+
+echo "=== config file names ==="
+for file in broken.toml type.toml settings.toml; do
+  echo "override_config_filenames = [\"$file\"]" >.miserc.toml
+  assert_contains "mise ls 2>&1 || true" "s3cr3t" # control
+  check
+  assert_contains "MISE_SAFE=1 mise ls 2>&1 || true" "details hidden in safe mode"
+done
+rm .miserc.toml
+
+echo "=== a file mise finds under its own name is still quoted ==="
+echo 'tools = oops' >mise.toml
+assert_contains "MISE_SAFE=1 mise ls 2>&1 || true" "oops"

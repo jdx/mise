@@ -1,3 +1,4 @@
+use crate::config::{Settings, SettingsExt, miserc};
 use crate::dirs;
 use crate::file;
 use crate::ui::style::display_path_escaped;
@@ -97,9 +98,7 @@ pub(crate) fn may_quote(path: &Path) -> bool {
 /// deepest directory the file shares with `root`. A file that shares none with
 /// it is not quoted.
 pub(crate) fn may_quote_below(path: &Path, root: &Path) -> bool {
-    if file::path_stays_within(path, *dirs::CONFIG)
-        || file::path_stays_within(path, *dirs::SYSTEM_CONFIG)
-    {
+    if is_in_user_config_dir(path) {
         return true;
     }
     let Some(root) = root.ancestors().find(|dir| path.starts_with(dir)) else {
@@ -258,12 +257,16 @@ impl<'a> Positions<'a> {
 
 /// For callers that report a `toml::de::Error` as is. Its `Display` quotes the
 /// failing line and its message can quote a value, so only the position is kept
-/// unless [`may_quote`] allows `path` to be quoted.
+/// unless [`may_quote`] allows `path` to be quoted. Not for `.miserc.toml` itself, see
+/// [`is_chosen_in_safe_mode`].
 pub(crate) fn hide_linked_source(
     err: toml::de::Error,
     source: &str,
     path: &Path,
 ) -> jdx_err::Report {
+    if is_chosen_in_safe_mode(path) {
+        return hidden_in_safe_mode(&err, source);
+    }
     hide_linked_source_below(err, source, path, path.parent().unwrap_or(path))
 }
 
@@ -282,6 +285,76 @@ pub(crate) fn hide_linked_source_below(
     // (`invalid type: string "…"`).
     jdx_err::err!("TOML parse error at line {line}, column {column}: {LINKED_DETAILS_HIDDEN}")
 }
+
+/// [`hide_linked_source_below`] for a TOML task file. A project's `task_config.includes`
+/// can name any file, so safe mode quotes none outside the user's own config.
+pub(crate) fn task_file_error(
+    err: toml::de::Error,
+    source: &str,
+    path: &Path,
+    root: &Path,
+) -> jdx_err::Report {
+    if Settings::safe_mode() && !is_in_user_config_dir(path) {
+        return hidden_in_safe_mode(&err, source);
+    }
+    hide_linked_source_below(err, source, path, root)
+}
+
+/// For an error about the `[settings]` of a parsed config file, whose message can quote
+/// a value.
+pub(crate) fn hide_settings_value(err: toml::de::Error, path: &Path) -> jdx_err::Report {
+    match is_chosen_in_safe_mode(path) {
+        true => hidden_in_safe_mode(&err, ""),
+        false => err.into(),
+    }
+}
+
+/// Where `err` is in `source`, without what the parser says about it. An error about an
+/// already parsed value has no place.
+fn hidden_in_safe_mode(err: &toml::de::Error, source: &str) -> jdx_err::Report {
+    let Some(span) = err.span() else {
+        return jdx_err::err!("TOML error: {SAFE_MODE_DETAILS_HIDDEN}");
+    };
+    let (line, column) = position(source, span.start);
+    jdx_err::err!("TOML parse error at line {line}, column {column}: {SAFE_MODE_DETAILS_HIDDEN}")
+}
+
+/// Whether safe mode reads `path` as config because `.miserc.toml` names it. A project's
+/// can name any file, so its text is not quoted. This loads `.miserc.toml`, so nothing
+/// that reads that file may call it.
+fn is_chosen_in_safe_mode(path: &Path) -> bool {
+    Settings::safe_mode()
+        && !is_in_user_config_dir(path)
+        && miserc::get_override_config_filenames()
+            .is_some_and(|names| names.iter().any(|name| path.ends_with(name)))
+}
+
+/// [`toml_parse_error`] for a config file other than `.miserc.toml`, see
+/// [`is_chosen_in_safe_mode`].
+pub(crate) fn config_parse_error(
+    err: &toml::de::Error,
+    source: &str,
+    path: &Path,
+) -> jdx_err::Report {
+    if !is_chosen_in_safe_mode(path) {
+        return toml_parse_error(err, source, path);
+    }
+    let (line, column) = position(source, err.span().map_or(0, |r| r.start));
+    jdx_err::err!(
+        "Invalid TOML in config file {}:{line}:{column}: {SAFE_MODE_DETAILS_HIDDEN}",
+        display_path_escaped(path)
+    )
+}
+
+fn is_in_user_config_dir(path: &Path) -> bool {
+    file::path_stays_within(path, *dirs::CONFIG)
+        || file::path_stays_within(path, *dirs::SYSTEM_CONFIG)
+}
+
+/// What a parse error says in safe mode about a file that the project chose. It may be
+/// one a job wrote a secret into, and the project's author may see this output.
+const SAFE_MODE_DETAILS_HIDDEN: &str =
+    "details hidden in safe mode; run mise without it to see them";
 
 /// What a parse error about a linked file says in place of the parser's
 /// message, which can quote the file's text.

@@ -864,9 +864,7 @@ fn included_task_definitions(
                     file::read_config_to_string(&path).and_then(|raw| {
                         Ok(toml::from_str::<Tasks>(&raw)
                             .map_err(|err| {
-                                config_file::diagnostic::hide_linked_source_below(
-                                    err, &raw, &path, dir,
-                                )
+                                config_file::diagnostic::task_file_error(err, &raw, &path, dir)
                             })?
                             .0
                             .into_iter()

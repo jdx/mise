@@ -268,7 +268,15 @@ impl SafeInclude {
                     Err(err) => return Err(err),
                 };
                 charge(allowance, &body, parent)?;
-                check_fragment(&body, parent, reference)?;
+                // Not the parser's message: it quotes the file, which may hold a secret the
+                // job wrote into the checkout, and the project's author may see this output.
+                if check_fragment(&body, parent, reference).is_err() {
+                    bail!(
+                        "invalid config include {reference} of {}; run mise without safe mode to \
+                         see why",
+                        file::display_path(parent)
+                    );
+                }
                 Ok(Some((path, body)))
             }
             Self::GitHub(source) => {

@@ -17,7 +17,7 @@ use crate::file::display_path;
 use crate::tera::{BASE_CONTEXT, contains_template_syntax};
 use crate::{env, file};
 
-use super::super::diagnostic::toml_parse_error;
+use super::super::diagnostic::config_parse_error;
 use super::super::{tool_key_requires_trust, tool_version_requires_trust};
 use super::template::toml_document_has_template;
 use super::{MiseToml, declared_tool_names};
@@ -330,13 +330,14 @@ impl MiseToml {
             trust_check(path)?;
         }
         trace!("parsing: {}", display_path(path));
-        let des = toml::Deserializer::parse(body).map_err(|e| toml_parse_error(&e, body, path))?;
+        let des =
+            toml::Deserializer::parse(body).map_err(|e| config_parse_error(&e, body, path))?;
         let de_res = serde_ignored::deserialize(des, |p| on_unknown(&p));
         let mut rf: MiseToml = match de_res {
             Ok(rf) => rf,
             Err(err) => {
                 Self::enforce_min_version_fallback(body)?;
-                return Err(toml_parse_error(&err, body, path));
+                return Err(config_parse_error(&err, body, path));
             }
         };
         if let Some(upgrade_prs) = rf.upgrade_prs.as_mut()
