@@ -96,6 +96,11 @@ before stays, except with [`always_keep_install`](/configuration/settings.html#a
 If you press Ctrl+C twice, mise is killed or the computer loses power meanwhile, the tool can be
 missing until you run `mise install` again, which also removes what was left behind.
 
+If you stop the first install of a tool with Ctrl+C, mise removes what there is of it and exits. After
+a second Ctrl+C, a kill or a power loss, an unfinished copy can stay. It never counts as
+installed and doesn't stop the [cleanup](#cleanup), which names it. `mise install` completes the tool, and
+`mise uninstall` removes what is left.
+
 ### Versions, the signed catalog, and lockfiles {#versions}
 
 When you resolve a `nix:` tool, mise checks two sources in order:
@@ -1058,6 +1063,9 @@ there that everything the program started has ended. This is the case for `mise 
 and `mise nix store gc` prints it too. After a restart, mise removes the file by itself as described
 above. The copy of the program that `mise nix run` made stays as well, in the folder that it names.
 mise doesn't remove that folder later, so delete it when nothing uses it any more.
+
+If the receipt of an installed tool is missing in mise's store, the cleanup keeps the tool and every
+package that it may need, removes the rest, and warns with the command that repairs it.
 
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
 removed as usual, and a warning names it and says [what to do](#repair). The same happens to

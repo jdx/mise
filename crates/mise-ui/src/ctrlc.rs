@@ -49,7 +49,9 @@ pub async fn exit_signal() -> i32 {
 /// Let builds end in order, unless Ctrl-C is pressed (again).
 async fn finish_guarded_work() {
     tokio::select! {
-        done = wind_down::finished() => if !done {
+        done = wind_down::finished() => if !done && wind_down::only_installations() {
+            log::warn!("an installation did not stop in time. The next one of the same tool removes what is left of it");
+        } else if !done {
             log::warn!("a build did not stop in time, so it may still be running");
         },
         _ = tokio::signal::ctrl_c() => {}

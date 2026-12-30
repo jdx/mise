@@ -1,12 +1,12 @@
 //! Inspect only the managed prefix namespace under the exclusive parent
 //! lock. Do not follow ownership markers into slots, projects or symlinks.
 use super::super::super::gc;
-use super::{present, private};
+use super::{Registry, present, private, unregistered};
 use jdix_lib::nix::{Client, Object};
-use jdx_err::{Result, ensure, err};
+use jdx_err::{Result, WrapErr, ensure, err};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn marker_file(path: &Path) -> Result<std::fs::Metadata> {
@@ -28,15 +28,40 @@ fn marker(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether the directory `path` has the entry `name` and no other.
+fn is_alone(path: &Path, name: &str) -> Result<bool> {
+    let mut entries = path.read_dir()?;
+    let first = entries.next().transpose()?;
+    Ok(first.is_some_and(|entry| entry.file_name() == name) && entries.next().is_none())
+}
+
 pub(super) fn id(name: &str, len: usize) -> bool {
     name.len() == len && name.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// What the private copies in a store say.
+#[derive(Default)]
+pub(super) struct Receipts {
+    /// What they use.
+    pub(super) objects: Vec<Object>,
+    /// The installation folders whose install was interrupted. Nothing uses their copies.
+    pub(super) unfinished: Vec<PathBuf>,
+    /// Copies without a receipt that may be in use.
+    pub(super) unclear: Vec<unregistered::Unclear>,
+}
+
+/// Whether `path` is a file that a killed mise was about to rename.
+fn is_staged(name: &str) -> bool {
+    name.strip_prefix(".tmp").is_some_and(|s| id(s, 6))
+}
+
 pub(super) fn scan(
     parent: &Path,
+    registry: &Registry,
     client: &Client,
     deadline: Option<Instant>,
-) -> Result<Vec<Object>> {
+) -> Result<Receipts> {
+    let mut found = Receipts::default();
     let mut prefixes = BTreeMap::new();
     let mut groups = BTreeMap::new();
     for entry in parent.read_dir()? {
@@ -65,6 +90,10 @@ pub(super) fn scan(
                     groups.insert(root, paths).is_none(),
                     "conflicting Nix groups"
                 );
+                continue;
+            }
+            _ if is_staged(name) && entry.file_type()?.is_file() => {
+                marker_file(&path)?;
                 continue;
             }
             _ if entry.file_type()?.is_file()
@@ -100,13 +129,38 @@ pub(super) fn scan(
                 );
                 continue;
             }
-            marker(&path.join(".owner"))?;
+            let owner = path.join(".owner");
+            // Nothing else is there yet, or an uninstall has removed all of it. After a power
+            // loss, this file can be empty then.
+            if is_alone(&path, ".owner")? {
+                marker_file(&owner)?;
+                continue;
+            }
+            marker(&owner)?;
         } else {
             marker(&path.join(".mise-package"))?;
         }
-        let receipt = gc::Retirement::load(&path, client)?
-            .ok_or_else(|| err!("missing Nix GC receipt at {}", path.display()))?;
-        prefixes.insert(path, receipt.objects().collect::<Vec<_>>());
+        let whose = || {
+            let slot = unregistered::slot(&path).ok().filter(|_| tool);
+            let tool = slot.map_or("a package group".into(), |slot| unregistered::tool(&slot));
+            format!("{tool} at {}", path.display())
+        };
+        let receipt = gc::Retirement::load(&path, client)
+            .wrap_err_with(|| format!("cannot use the Nix GC receipt of {}", whose()))?;
+        if let Some(receipt) = receipt {
+            prefixes.insert(path, receipt.objects().collect::<Vec<_>>());
+            continue;
+        }
+        ensure!(tool, "missing Nix GC receipt of {}", whose());
+        let slot = unregistered::slot(&path)?;
+        let Some(unclear) = unregistered::check(&path, &slot) else {
+            found.unfinished.push(slot);
+            continue;
+        };
+        let objects = unregistered::objects(&path, registry)
+            .wrap_err_with(|| format!("missing Nix GC receipt of {}", whose()))?;
+        found.objects.extend(objects);
+        found.unclear.push(unclear);
     }
     for (root, paths) in groups {
         let objects = prefixes
@@ -123,5 +177,6 @@ pub(super) fn scan(
     }
     // Repaired groups can leave an older prefix with independent readers.
     // Never retire it or omit its owners just because the group now moved.
-    Ok(prefixes.into_values().flatten().collect())
+    found.objects.extend(prefixes.into_values().flatten());
+    Ok(found)
 }

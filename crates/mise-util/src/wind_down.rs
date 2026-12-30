@@ -21,6 +21,8 @@ static GUARDS: AtomicUsize = AtomicUsize::new(0);
 static PROGRAMS: AtomicUsize = AtomicUsize::new(0);
 /// The guards that [`replacement`] made.
 static REPLACEMENTS: AtomicUsize = AtomicUsize::new(0);
+/// The guards that [`installation`] made.
+static INSTALLATIONS: AtomicUsize = AtomicUsize::new(0);
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 /// mise exits once the guards are gone, and [`leave`] was called for that.
 static ENDING: AtomicBool = AtomicBool::new(false);
@@ -45,6 +47,11 @@ pub fn guard() -> Guard {
 /// back. mise waits for this without a limit, as exiting earlier would lose it.
 pub fn replacement() -> Guard {
     start(Some(&REPLACEMENTS))
+}
+
+/// Something new is installed now, and an interrupt has to remove what there is of it.
+pub fn installation() -> Guard {
+    start(Some(&INSTALLATIONS))
 }
 
 /// A program of the user starts now. Whoever makes this passes SIGTERM and SIGHUP on to it.
@@ -129,6 +136,11 @@ fn awaits_program() -> bool {
     PROGRAMS.load(Ordering::SeqCst) != 0 && termination_signal().is_some()
 }
 
+/// Whether nothing but new installations still has to end in order.
+pub fn only_installations() -> bool {
+    GUARDS.load(Ordering::SeqCst) == INSTALLATIONS.load(Ordering::SeqCst)
+}
+
 /// Before mise exits, wait until no guard is left, up to [`LIMIT`]. Returns whether that is so.
 pub async fn finished() -> bool {
     finished_within(LIMIT).await
@@ -158,6 +170,8 @@ async fn finished_within(limit: Duration) -> bool {
             told = true;
             let work = if replaces {
                 "putting the installed version back"
+            } else if only_installations() {
+                "removing the unfinished installation"
             } else {
                 "stopping a build"
             };
@@ -437,6 +451,11 @@ mod tests {
         assert!(block_on(finished_within(limit)));
         assert!(started.elapsed() >= limit * 4);
         work.join().unwrap();
+        let install = installation();
+        assert!(only_installations() && !block_on(finished_within(limit)));
+        let build = guard();
+        assert!(!only_installations());
+        drop((build, install));
     }
 
     // One test, as the state is that of the process.

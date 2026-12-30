@@ -12,9 +12,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::runtime::Handle;
+use tokio::runtime::Runtime;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
 type Reader = Box<dyn Read>;
@@ -139,10 +139,27 @@ pub(super) fn send(request: reqwest::RequestBuilder) -> io::Result<Reader> {
     read(respond(request)?)
 }
 
-/// Send `request` and wait for the response head, from a blocking context
-/// within the Tokio runtime.
+/// Where all downloads of this backend run. Threads that may block wait for them, and mise can't
+/// stop such a thread. When Ctrl+C ends mise's own runtime, a download that used it would panic
+/// at its next timer. This one never ends before the process.
+static DOWNLOADS: LazyLock<io::Result<Runtime>> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_name("nix-download")
+        .enable_all()
+        .build()
+});
+
+fn downloads() -> io::Result<&'static Runtime> {
+    (DOWNLOADS.as_ref())
+        .map_err(|err| io::Error::new(err.kind(), format!("cannot start downloads: {err}")))
+}
+
+/// Send `request` and wait for the response head, on a thread that may block.
 pub(super) fn respond(request: reqwest::RequestBuilder) -> io::Result<reqwest::Response> {
-    wait(request.header("Accept-Encoding", "identity").send())?.map_err(io::Error::other)
+    // `send` starts a timer at once, so only call it within [DOWNLOADS].
+    wait(async { request.header("Accept-Encoding", "identity").send().await })?
+        .map_err(io::Error::other)
 }
 
 /// The body of a 200 response, streamed.
@@ -150,14 +167,16 @@ pub(super) fn read(response: reqwest::Response) -> io::Result<Reader> {
     if response.status() != reqwest::StatusCode::OK {
         return Err(io::Error::other(HttpStatus(response.status())));
     }
-    Ok(Box::new(body(response)))
+    Ok(Box::new(body(response)?))
 }
 
 /// The body of `response`, also of a server that no longer sends anything. See [check_wanted].
-pub(super) fn body(response: reqwest::Response) -> impl Read + Send {
-    SyncIoBridge::new(StreamReader::new(until_unwanted(
-        response.bytes_stream().map_err(io::Error::other),
-    )))
+pub(super) fn body(response: reqwest::Response) -> io::Result<impl Read + Send> {
+    let stream = until_unwanted(response.bytes_stream().map_err(io::Error::other));
+    Ok(SyncIoBridge::new_with_handle(
+        StreamReader::new(stream),
+        downloads()?.handle().clone(),
+    ))
 }
 
 /// `stream`, or an error after a part of it once [check_wanted] fails.
@@ -198,9 +217,10 @@ fn interrupted() -> io::Error {
     io::Error::other("interrupted")
 }
 
-/// Wait for a part of a download, but not once [check_wanted] fails.
+/// Wait for a part of a download, but not once [check_wanted] fails. `download` has to make its
+/// request only when it is polled.
 pub(super) fn wait<T>(download: impl Future<Output = T>) -> io::Result<T> {
-    Handle::current().block_on(async {
+    downloads()?.block_on(async {
         tokio::select! {
             done = download => Ok(done),
             () = unwanted() => Err(interrupted()),
@@ -335,19 +355,15 @@ impl<R: Read> Read for Wanted<R> {
 }
 
 /// Fixed-origin binary cache transport for synchronous mise-pkg callbacks.
-/// Any thread that may block can fetch, including mise-pkg's own workers,
-/// which know no runtime.
+/// Any thread that may block can fetch, including mise-pkg's own workers.
 struct NixCache {
     client: reqwest::Client,
-    runtime: Handle,
 }
 
 impl NixCache {
     fn fetch(&self, origin: &str, key: &str) -> io::Result<Reader> {
         let permit = REQUESTS.acquire();
         check_wanted()?;
-        // The body keeps its own handle, so only the request needs this.
-        let _runtime = self.runtime.enter();
         Ok(Box::new(Limited {
             body: download(&self.client, origin, key)?,
             _permit: permit,
@@ -355,8 +371,7 @@ impl NixCache {
     }
 }
 
-/// The binary cache, connected on the first request. Create this within the
-/// Tokio runtime: that request may come from a thread outside it.
+/// The binary cache, connected on the first request.
 pub(crate) fn transport() -> impl Fn(&str) -> io::Result<Reader> + Sync {
     transport_from(CACHE)
 }
@@ -375,14 +390,11 @@ fn transport_with(
     origin: &str,
     client: fn() -> Result<reqwest::Client>,
 ) -> impl Fn(&str) -> io::Result<Reader> + Sync {
-    let runtime = Handle::try_current();
     let cache = OnceLock::new();
     move |key| {
         let cache = cache.get_or_init(|| {
-            let runtime = runtime.as_ref().map_err(|e| e.to_string())?;
-            let runtime = runtime.clone();
             client()
-                .map(|client| NixCache { client, runtime })
+                .map(|client| NixCache { client })
                 .map_err(|e| format!("{e:#}"))
         });
         cache
@@ -1165,6 +1177,39 @@ pub(super) mod tests {
             .read_to_string(&mut read)
             .unwrap();
         assert_eq!(read, "whole");
+    }
+
+    /// A second Ctrl+C, or a slow end, stops mise's runtime while a thread still downloads.
+    #[test]
+    fn a_download_does_not_panic_when_the_runtime_ends() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let client = client().unwrap();
+        for has_head in [false, true] {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let (result, ended) = std::sync::mpsc::channel();
+            let request = client.get(&url);
+            runtime.spawn_blocking(move || {
+                let read = send(request).and_then(|mut body| body.read_to_end(&mut Vec::new()));
+                result.send(read.map_err(|err| format!("{err:?}")))
+            });
+            let (mut connection, _) = server.accept().unwrap();
+            assert!(connection.read(&mut [0; 4096]).unwrap() > 0);
+            if has_head {
+                let head = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart";
+                connection.write_all(head).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            runtime.shutdown_background();
+            // It waits as before, until the server ends it. A panic would drop the sender.
+            let waited = ended.recv_timeout(Duration::from_millis(300));
+            assert_eq!(waited, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            drop(connection);
+            assert!(matches!(
+                ended.recv_timeout(Duration::from_secs(20)),
+                Ok(Err(_))
+            ));
+        }
     }
 
     #[test]

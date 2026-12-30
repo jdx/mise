@@ -572,7 +572,7 @@ impl Http {
                 response.status()
             )));
         }
-        Ok(install::body(response))
+        install::body(response)
     }
 
     fn send(&self, url: reqwest::Url) -> io::Result<reqwest::Response> {
@@ -601,7 +601,8 @@ impl Http {
         })
         .map_err(io::Error::other)?;
         let host = url.host_str().unwrap_or_default().to_owned();
-        install::wait(client.get(url).header("Accept-Encoding", "identity").send())?
+        let request = client.get(url).header("Accept-Encoding", "identity");
+        install::wait(async { request.send().await })?
             .map_err(|error| unreachable_host(&host, route.as_ref(), error))
     }
 }
@@ -1090,13 +1091,7 @@ mod tests {
 
     const MODULE: &str = "https://proxy.golang.org/example.org/secret/@v/v1.0.0.zip";
 
-    /// As in a build, which runs on a thread that may block.
     fn get_module(http: &Http) -> io::Result<Vec<u8>> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()?;
-        let _entered = runtime.enter();
         let mut body = Vec::new();
         http.get(MODULE)?.read_to_end(&mut body)?;
         Ok(body)

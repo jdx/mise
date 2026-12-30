@@ -606,15 +606,26 @@ impl Backend for NixBackend {
                 tv.lock_platforms.insert(platform, lock);
                 return Ok(tv);
             }
+            // Ctrl+C, SIGTERM and SIGHUP wait until this has stopped and removed what it made.
+            let guard = mise_util::wind_down::installation();
             // A detached blocking task would outlive the slot and publication
             // guards if the caller cancelled this future. Keep the write in
             // this poll while allowing Tokio to schedule other tasks.
             let installed = tokio::task::block_in_place(|| {
+                install::check_wanted()?;
                 install::install(&output, &path)?;
                 // An interrupted reinstall keeps the previous installation, also if it is done.
                 Ok(install::check_wanted()?)
             });
             if let Err(err) = installed {
+                // With a previous installation, the caller puts that back instead.
+                if install::check_wanted().is_err() && !super::previous_install::is_set_aside(&path)
+                {
+                    self.cleanup_install_dirs_on_error(&tv);
+                    drop(guard);
+                    // As above, this is no failure to report.
+                    mise_util::wind_down::wait_for_exit().await;
+                }
                 let root = roots::installation_root(&output, true)
                     .unwrap_or_else(|_| crate::dirs::DATA.to_path_buf());
                 let err = nixpkgs::explain_full_disk(err, &root);
