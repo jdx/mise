@@ -86,6 +86,11 @@ const LANGUAGE_STARTUP: &[&str] = &[
     // second.
     "PYTHONPYCACHEPREFIX",
     "PYTHONPLATLIBDIR",
+    // Python's `sysconfig` runs a module of the first, and takes the second for the source it
+    // was built from. nixpkgs only sets `_PYTHON_SYSCONFIGDATA_NAME`, which is looked up as
+    // any other module.
+    "_PYTHON_SYSCONFIGDATA_PATH",
+    "_PYTHON_PROJECT_BASE",
     // On macOS, the virtual environment that Python starts in.
     "PYTHONEXECUTABLE",
     "__PYVENV_LAUNCHER__",
@@ -818,6 +823,7 @@ mod tests {
             "PYTHONHASHSEED",
             "DETERMINISTIC_BUILD",
             "CC",
+            "_PYTHON_SYSCONFIGDATA_NAME",
         ];
         for name in ordinary {
             layer.variables.insert(name.into(), "1".into());
