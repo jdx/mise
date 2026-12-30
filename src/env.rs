@@ -162,7 +162,7 @@ pub(crate) fn platform_env_names() -> Vec<String> {
         &crate::platform::OS,
         &crate::platform::ARCH,
         distro,
-        linux && is_wsl(Path::new("/")),
+        linux && crate::platform::is_wsl(Path::new("/")),
     )
 }
 
@@ -209,28 +209,6 @@ fn distro_family(release: &crate::platform::LinuxOsRelease) -> Option<&'static s
         };
         DISTRO_FAMILIES.into_iter().find(|family| *family == id)
     })
-}
-
-/// Whether the filesystem at `root` is a WSL distribution. The kernel release
-/// alone is not enough: containers on Docker Desktop share the WSL kernel.
-fn is_wsl(root: &Path) -> bool {
-    let exists = |path: &str| root.join(path).exists();
-    // WSL creates this at runtime, so no image carries it. It outranks the
-    // container markers, which a distribution imported from one may keep.
-    if exists("run/WSL") {
-        return true;
-    }
-    // A privileged container can mount the kernel-wide binfmt_misc entries,
-    // and an image can carry wsl.conf.
-    if exists(".dockerenv") || exists("run/.containerenv") {
-        return false;
-    }
-    exists("proc/sys/fs/binfmt_misc/WSLInterop")
-        || exists("proc/sys/fs/binfmt_misc/WSLInterop-late")
-        // A distribution with interop turned off says so in wsl.conf.
-        || (exists("etc/wsl.conf")
-            && std::fs::read_to_string(root.join("proc/sys/kernel/osrelease"))
-                .is_ok_and(|release| release.to_ascii_lowercase().contains("microsoft")))
 }
 
 /// Platform environments active for config file discovery and lockfile selection.
@@ -865,39 +843,6 @@ mod tests {
         // names outside the list never become environments
         assert_eq!(family("ID=nixos"), None);
         assert_eq!(family("ID=production\nID_LIKE=\"local ci ../x\""), None);
-    }
-
-    #[test]
-    fn test_is_wsl() {
-        let root = |files: &[(&str, &str)]| {
-            let dir = tempfile::tempdir().unwrap();
-            for (path, content) in files {
-                let path = dir.path().join(path);
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(path, content).unwrap();
-            }
-            is_wsl(dir.path())
-        };
-        let kernel = (
-            "proc/sys/kernel/osrelease",
-            "6.6.87.2-microsoft-standard-WSL2",
-        );
-        assert!(!root(&[]));
-        assert!(root(&[("run/WSL/1_interop", "")]));
-        assert!(root(&[("proc/sys/fs/binfmt_misc/WSLInterop", "")]));
-        assert!(root(&[("proc/sys/fs/binfmt_misc/WSLInterop-late", "")]));
-        assert!(root(&[kernel, ("etc/wsl.conf", "")]));
-        // a container on a WSL kernel
-        assert!(!root(&[kernel]));
-        assert!(!root(&[("etc/wsl.conf", "")]));
-        // containers that see the binfmt entry or carry wsl.conf
-        for marker in [".dockerenv", "run/.containerenv"] {
-            let marker = (marker, "");
-            assert!(!root(&[marker, ("proc/sys/fs/binfmt_misc/WSLInterop", "")]));
-            assert!(!root(&[marker, kernel, ("etc/wsl.conf", "")]));
-            // a distribution imported from a container image
-            assert!(root(&[marker, ("run/WSL/1_interop", "")]));
-        }
     }
 
     #[cfg(unix)]
