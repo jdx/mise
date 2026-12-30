@@ -492,10 +492,12 @@ mise deps upgrade docker            # only docker, whatever the list has
 
 The list replaces detection: a provider that is not in it does not run, and
 neither does a `[deps.<name>.upgrade]` one. `mise upgrade --deps` uses the
-list too, without `--bump`. It installs the project's tools before it plans these
-updates; with `--dry-run` or `--pr`, install the tools a provider needs first. When several config files of the project have a list,
-the one with the [highest precedence](/configuration.html) is used whole. A list
-in the global config has no effect.
+list too, without `--bump`. It upgrades the project's tools before it plans these
+updates, so the tool upgrades stay if planning fails, with any change `--bump`
+made to `mise.toml`. With `--dry-run` or `--pr`, install the tools a provider needs
+first. When several config files of the project have a list, the one with the
+[highest precedence](/configuration.html) is used whole. A list in the global
+config has no effect.
 
 Each provider works as it does when you name it, so one with no files to update in
 the project can stop the run. mise plans them all before it changes a file. A package manager or custom `run`
