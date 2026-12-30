@@ -177,6 +177,14 @@ pub fn keep_build(path: &Path, link: Option<&Path>) -> Result<()> {
     }
 }
 
+/// [keep_build] for a tool with this link in `installs`, the folder of all installed tools.
+pub(in super::super) fn keep_tool(path: &Path, link: &Path, installs: &Path) -> Result<()> {
+    match path.ancestors().nth(2) {
+        Some(prefix) => output::builds::keep_in(prefix, Some(link), Some(installs)),
+        None => Ok(()),
+    }
+}
+
 pub(super) async fn with_selection<T: Send + 'static>(
     config: Arc<Config>,
     request: super::Request,
