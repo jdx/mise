@@ -29,6 +29,18 @@ def alive(pid):
         return False
 
 
+def wait_for(pid, name, is_right):
+    """Until this line of /proc/PID/status is right."""
+    deadline = time.monotonic() + 30
+    while True:
+        lines = dict(line.split(":", 1) for line in open(f"/proc/{pid}/status"))
+        if is_right(lines[name].strip()):
+            return
+        if time.monotonic() > deadline:
+            sys.exit(f"{name} of the supervisor is {lines[name].strip()}")
+        time.sleep(0.01)
+
+
 if how == "terminal":
     shell, terminal = pty.fork()
     if shell == 0:
@@ -74,10 +86,13 @@ else:
                                capture_output=True, text=True, check=True)
         supervisor = int(found.stdout)
         os.kill(supervisor, signal.SIGSTOP)
+        wait_for(supervisor, "State", lambda state: state.startswith("T"))
     started = time.monotonic()
     (os.killpg if how in ("group", "late") else os.kill)(mise.pid, number)
     if how == "late":
-        time.sleep(1)
+        # The group's signal, and mise's request, which is a real-time signal.
+        both = lambda waiting: int(waiting, 16) >> number - 1 & 1 and int(waiting, 16) >> 31
+        wait_for(supervisor, "ShdPnd", both)
         started = time.monotonic()
         os.kill(supervisor, signal.SIGCONT)
     if how == "twice":

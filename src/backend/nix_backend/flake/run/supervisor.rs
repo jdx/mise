@@ -21,11 +21,16 @@ pub(super) const DONE: u8 = 1;
 /// The signals that mise passes on to the app.
 const PASSED: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGHUP];
 
-/// The signal with which mise asks for one of [PASSED], which is its value. The kernel merges
-/// two that wait only if they are the same, so this one doesn't get lost beside one of the
-/// group. It comes after that one.
-fn request() -> libc::c_int {
-    libc::SIGRTMIN()
+/// The signal with which mise asks for `signal`, one of [PASSED]. The kernel merges two that
+/// wait only if they are the same, so this one doesn't get lost beside one of the group. It
+/// comes after that one.
+fn request(signal: libc::c_int) -> libc::c_int {
+    libc::SIGRTMIN() + libc::c_int::from(signal == libc::SIGHUP)
+}
+
+/// As in a set of [pending_of].
+fn bit(signal: libc::c_int) -> u64 {
+    1 << (signal - 1)
 }
 
 fn blocked() -> libc::sigset_t {
@@ -33,8 +38,10 @@ fn blocked() -> libc::sigset_t {
     unsafe {
         let mut set = std::mem::zeroed();
         libc::sigemptyset(&mut set);
-        for signal in PASSED.into_iter().chain([libc::SIGCHLD, request()]) {
+        libc::sigaddset(&mut set, libc::SIGCHLD);
+        for signal in PASSED {
             libc::sigaddset(&mut set, signal);
+            libc::sigaddset(&mut set, request(signal));
         }
         set
     }
@@ -58,10 +65,10 @@ fn mask_signals(how: libc::c_int) -> io::Result<()> {
 /// `child` must not have been reaped.
 pub(super) fn pass(child: u32, signal: libc::c_int) {
     let value = libc::sigval {
-        sival_ptr: signal as usize as *mut _,
+        sival_ptr: std::ptr::null_mut(),
     };
     // SAFETY: no memory is involved.
-    if unsafe { libc::sigqueue(child as libc::pid_t, request(), value) } != 0 {
+    if unsafe { libc::sigqueue(child as libc::pid_t, request(signal), value) } != 0 {
         warn!(
             "could not pass a signal on to the program: {}",
             io::Error::last_os_error()
@@ -78,13 +85,10 @@ struct Passed {
 impl Passed {
     /// The signal that mise asks for with `info`, if that is a [request].
     fn asked(&self, info: &libc::siginfo_t) -> Option<libc::c_int> {
-        // SAFETY: the kernel fills in the sender and the value for this code.
-        let (sender, value) = match info.si_code {
-            libc::SI_QUEUE => unsafe { (info.si_pid(), info.si_value().sival_ptr as usize) },
-            _ => return None,
-        };
-        let signal = PASSED.into_iter().find(|one| *one as usize == value)?;
-        (info.si_signo == request() && sender == self.mise).then_some(signal)
+        // SAFETY: the kernel fills in the sender for this code.
+        let by_mise = info.si_code == libc::SI_QUEUE && unsafe { info.si_pid() } == self.mise;
+        let mut signals = PASSED.into_iter();
+        signals.find(|signal| by_mise && request(*signal) == info.si_signo)
     }
 
     /// The signal that the app still needs after `info`. If mise didn't ask, the signal went to
@@ -221,7 +225,7 @@ pub(super) fn supervise(mut args: std::env::ArgsOs) -> io::Result<()> {
             let missed = pending_of(&own)?;
             mask_signals(libc::SIG_UNBLOCK)?;
             for signal in PASSED {
-                if missed & (1 << (signal - 1)) != 0 {
+                if missed & (bit(signal) | bit(request(signal))) != 0 {
                     libc::raise(signal);
                 }
             }
