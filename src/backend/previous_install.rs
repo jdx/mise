@@ -157,7 +157,7 @@ impl Drop for PreviousInstall {
             return;
         }
         // The install has released this lock. Cleanup of the Nix store takes it too, and must not
-        // look while the installation is in neither place.
+        // look while the installation is in neither place. That of builds looks twice instead.
         let backend = self.backend.as_ref();
         let _publication = backend.and_then(|backend| backend.lock_install_publication().ok());
         let restored = self.restore();
@@ -193,6 +193,12 @@ const FAILED: &str = "mise-failed";
 fn hidden_path(install_path: &Path, suffix: &str) -> Option<PathBuf> {
     let name = install_path.file_name()?.to_str()?;
     Some(install_path.with_file_name(format!(".{name}.{suffix}")))
+}
+
+/// Whether the installation at `install_path` waits for its replacement.
+#[cfg(nix_store)]
+pub(super) fn is_set_aside(install_path: &Path) -> bool {
+    hidden_path(install_path, PREVIOUS).is_some_and(|aside| aside.symlink_metadata().is_ok())
 }
 
 /// Deletes what a reinstall has replaced, or a killed mise left aside, for `install_path`,

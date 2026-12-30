@@ -92,8 +92,9 @@ mise exec nix:tree -- tree --version
 `--system`, `--shared`, or an explicit install directory.
 
 If `mise install --force nix:<tool>` fails, or you stop it with Ctrl+C, the tool that was installed
-before stays. If you press Ctrl+C twice, mise is killed or the computer loses power meanwhile, the
-tool can be missing until you run `mise install` again, which also removes what was left behind.
+before stays, except with [`always_keep_install`](/configuration/settings.html#always_keep_install).
+If you press Ctrl+C twice, mise is killed or the computer loses power meanwhile, the tool can be
+missing until you run `mise install` again, which also removes what was left behind.
 
 ### Versions, the signed catalog, and lockfiles {#versions}
 

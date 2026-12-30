@@ -571,9 +571,16 @@ impl Backend for NixBackend {
                 for (name, value) in tv.install_env() {
                     env.insert(name, value.into_string().unwrap_or_default());
                 }
-                if let Err(err) = install::install_built(&output, &path, env).await {
-                    // Don't report a failure that is only the end of mise.
-                    mise_util::wind_down::wait_for_exit().await;
+                let is_reinstall = super::previous_install::is_set_aside(&path);
+                let built = install::install_built(&output, &path, env).await;
+                // As below. This also keeps the previous installation if the build is done.
+                let built = built.and_then(|()| Ok(install::check_wanted()?));
+                if let Err(err) = built {
+                    // Don't report a failure that is only the end of mise. But mise only exits once
+                    // a previous installation is back, which returning does.
+                    if !is_reinstall {
+                        mise_util::wind_down::wait_for_exit().await;
+                    }
                     return Err(err);
                 }
                 tv.lock_platforms.insert(platform, lock);
@@ -625,10 +632,9 @@ impl Backend for NixBackend {
         aside: &std::path::Path,
     ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
         install::prepare_set_aside(&tv.install_path(), aside)?;
-        // A build ends in order by itself, and then waits for mise to exit.
-        let is_build = catalog::is_build(tv.lock_platforms.get(&self.get_platform_key()));
-        // Installing blocks its thread, so mise would exit before the slot is back.
-        Ok((!is_build).then(|| Box::new(mise_util::wind_down::replacement()) as _))
+        // Installing blocks its thread, so mise would exit before the slot is back. SIGTERM
+        // would even end it at once.
+        Ok(Some(Box::new(mise_util::wind_down::replacement())))
     }
 
     #[cfg(nix_store)]
