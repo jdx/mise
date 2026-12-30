@@ -264,6 +264,7 @@ export const values: Record<string, string> = {
   "wrappers.<command>.daemons.<name>": "\"{{ argv[0] == 'chat' }}\"",
   "completions.<key>.run": '"kubectl completion {shell}"',
   "completions.<key>.shells": '["bash", "zsh", "fish"]',
+  "completions.<key>.sources": '["src/**/*.ts", "package.json"]',
   "completions.<key>.env": '{ _APM_COMPLETE = "{shell}_source" }',
   "completions.<key>.env.<NAME>": '"{shell}_source"',
   "plugins.<name>": '"https://github.com/my-org/asdf-my-tool"',
@@ -299,6 +300,7 @@ export const values: Record<string, string> = {
   "monorepo.projects.<key>.depends_remove": '["packages/legacy"]',
 
   // ---------------------------------------------------------------- project services
+  "deps.upgrade_providers": '["npm", "github-actions", "docker"]',
   "deps.yarn.upgrade.files": '["package.json", "yarn.lock"]',
   "deps.yarn.upgrade.plugin": '"mix-updates"',
   "deps.yarn.upgrade.plan": '"python3 $MISE_DEPS_ROOT/scripts/yarn.py plan"',

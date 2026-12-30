@@ -4,7 +4,7 @@ use ignore::overrides::{Override, OverrideBuilder};
 use itertools::Itertools;
 use jdx_err::{Result, bail};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use walkdir::{DirEntry, Error as WalkError, WalkDir};
 
 /// Check if a path is a glob pattern
@@ -221,6 +221,43 @@ pub(crate) fn expand_glob_braces(pattern: &str) -> Result<Vec<String>> {
     Ok(expanded)
 }
 
+/// Splits off the leading directories an absolute `pattern` shares with `task_cwd`, which are
+/// names even where they hold glob syntax: `{{ config_root }}` writes them into a pattern.
+/// The first part is empty for a relative pattern, and the second keeps the separator. Any
+/// separator the platform has matches any other, so a Windows path may be written with `/`.
+pub(super) fn split_literal_dirs<'a>(task_cwd: &Path, pattern: &'a str) -> (&'a str, &'a str) {
+    task_cwd
+        .ancestors()
+        .filter(|dir| dir.is_absolute() && dir.file_name().is_some())
+        .find_map(|dir| {
+            let mut rest = pattern.chars();
+            let same = |a: char, b: char| {
+                a == b || (std::path::is_separator(a) && std::path::is_separator(b))
+            };
+            if !dir
+                .to_str()?
+                .chars()
+                .all(|c| rest.next().is_some_and(|r| same(c, r)))
+            {
+                return None;
+            }
+            let rest = rest.as_str();
+            rest.starts_with(std::path::is_separator)
+                .then(|| pattern.split_at(pattern.len() - rest.len()))
+        })
+        .unwrap_or(("", pattern))
+}
+
+/// [`expand_glob_braces`] for an entry of a task that runs in `task_cwd`, keeping braces in
+/// the names of the directories the entry shares with it.
+pub(crate) fn expand_source_braces(task_cwd: &Path, pattern: &str) -> Result<Vec<String>> {
+    let (dirs, rest) = split_literal_dirs(task_cwd, pattern);
+    Ok(expand_glob_braces(rest)?
+        .into_iter()
+        .map(|alternative| format!("{dirs}{alternative}"))
+        .collect())
+}
+
 /// Expands a trailing `**` to `**/*` so enumeration reaches files.
 ///
 /// The `glob` crate matches a trailing `**` against directories only, while the
@@ -306,7 +343,7 @@ pub(crate) fn glob_walk_pruned(
     case_insensitive: bool,
     pruner: &DirPruner,
 ) -> Result<GlobWalker> {
-    let (base, glob_pattern, max_depth) = split_walk_pattern(pattern)?;
+    let (base, glob_pattern, max_depth) = split_walk_pattern(Path::new(""), pattern)?;
     build_glob_walker(
         base,
         vec![glob_spec(glob_pattern, max_depth, case_insensitive)?],
@@ -316,15 +353,30 @@ pub(crate) fn glob_walk_pruned(
 
 /// Like [`glob_walk_pruned`] for several patterns at once: patterns that start from the same
 /// base directory share one traversal, so the cost of a walk does not grow with the number
-/// of patterns. Each walker yields the entries any of its patterns selects.
+/// of patterns. Each walker yields the entries any of its patterns selects. A relative
+/// pattern starts from `root`, a directory taken as it is named, even when its name holds
+/// glob metacharacters.
 pub(crate) fn glob_walk_many(
+    root: &Path,
     patterns: &[PathBuf],
     case_insensitive: bool,
     pruner: &DirPruner,
 ) -> Result<Vec<GlobWalker>> {
     let mut by_base: Vec<(PathBuf, Vec<GlobSpec>)> = vec![];
     for pattern in patterns {
-        let (base, glob_pattern, max_depth) = split_walk_pattern(pattern)?;
+        // An absolute pattern can name the same directories, as `{{ config_root }}` does in a
+        // task that runs in a subdirectory. Those it shares with `root` are literal too.
+        let shared = if pattern.is_absolute() {
+            root.components()
+                .zip(pattern.components())
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a)
+                .collect()
+        } else {
+            root.to_path_buf()
+        };
+        let pattern = pattern.strip_prefix(&shared).unwrap_or(pattern);
+        let (base, glob_pattern, max_depth) = split_walk_pattern(&shared, pattern)?;
         let spec = glob_spec(glob_pattern, max_depth, case_insensitive)?;
         match by_base.iter_mut().find(|(b, _)| *b == base) {
             Some((_, specs)) => specs.push(spec),
@@ -338,8 +390,9 @@ pub(crate) fn glob_walk_many(
 }
 
 /// Splits a pattern into the directory to walk, the glob relative to it, and the depth
-/// limit (`None` when the pattern has a `**`).
-fn split_walk_pattern(pattern: &Path) -> Result<(PathBuf, String, Option<usize>)> {
+/// limit (`None` when the pattern has a `**`). A relative pattern is taken from `root`, no
+/// part of which is glob syntax.
+fn split_walk_pattern(root: &Path, pattern: &Path) -> Result<(PathBuf, String, Option<usize>)> {
     fn has_metacharacters(component: &str) -> bool {
         let mut escaped = false;
         for ch in component.chars() {
@@ -354,15 +407,20 @@ fn split_walk_pattern(pattern: &Path) -> Result<(PathBuf, String, Option<usize>)
         false
     }
 
-    let mut base = PathBuf::new();
+    // Pushing the root of an absolute pattern replaces `root`.
+    let mut base = root.to_path_buf();
     let mut glob_pattern = PathBuf::new();
     let mut globbing = false;
     let mut recursive = false;
     let mut pattern_depth = 0;
 
     for component in pattern.components() {
+        if component == Component::CurDir && !base.as_os_str().is_empty() {
+            continue;
+        }
         let text = component.as_os_str().to_string_lossy();
-        if !globbing && has_metacharacters(&text) {
+        // The `?` of a verbatim Windows prefix (`\\?\C:`) is no glob syntax.
+        if !globbing && matches!(component, Component::Normal(_)) && has_metacharacters(&text) {
             globbing = true;
         }
         if globbing {
@@ -764,6 +822,36 @@ mod tests {
     }
 
     /// Patterns from one base share a walk, and each keeps its own depth and prefix rules.
+    /// A task's `dir` can be a verbatim path, which its sources and outputs are joined to.
+    #[test]
+    #[cfg(windows)]
+    fn glob_walk_starts_below_a_verbatim_prefix() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        assert!(root.to_string_lossy().starts_with(r"\\?\"), "{root:?}");
+        fs::create_dir_all(root.join("dist"))?;
+        let file = root.join("dist").join("a.js");
+        fs::write(&file, "")?;
+        fs::write(root.join("dist").join("a.txt"), "")?;
+        for pattern in ["dist/*.js", "**/*.js", "dist/a.js"] {
+            let pattern = root.join(pattern);
+            let mut walkers = glob_walk_many(
+                Path::new("elsewhere"),
+                std::slice::from_ref(&pattern),
+                false,
+                &DirPruner::none(),
+            )?;
+            walkers.push(glob_walk(&pattern, false)?);
+            for walker in walkers {
+                let found: Vec<PathBuf> = walker
+                    .map(|entry| entry.map(|entry| entry.into_path()))
+                    .collect::<std::result::Result<_, _>>()?;
+                assert_eq!(found, std::slice::from_ref(&file), "{pattern:?}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn glob_walk_many_shares_one_walk_per_base() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -782,7 +870,7 @@ mod tests {
             fs::write(path, "")?;
         }
         let patterns = ["**/*.png", "**/*.svg", "p/*/e.rs", "*.rs"].map(|p| root.join(p));
-        let walkers = glob_walk_many(&patterns, false, &DirPruner::none())?;
+        let walkers = glob_walk_many(Path::new(""), &patterns, false, &DirPruner::none())?;
         // `p/*/e.rs` starts from `p`; the other three share the root walk.
         assert_eq!(walkers.len(), 2);
         let mut found = vec![];
@@ -839,7 +927,7 @@ mod tests {
         // `*.rs` stops at depth 1, so `locked` is never read for it either.
         let patterns = ["a*/src/**/*.rs", "b*/tests/**/*.ts", "*.rs"].map(|p| root.join(p));
         let mut seen = vec![];
-        for walker in glob_walk_many(&patterns, false, &DirPruner::none())? {
+        for walker in glob_walk_many(Path::new(""), &patterns, false, &DirPruner::none())? {
             for entry in walker {
                 let entry = entry?;
                 seen.push(

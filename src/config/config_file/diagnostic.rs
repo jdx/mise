@@ -155,6 +155,9 @@ fn reached_through_link(path: &Path, root: &Path) -> bool {
 /// file's text into tool names and versions, which mise prints in warnings,
 /// `mise ls` and install errors, and puts into download URLs.
 ///
+/// The target may leave out the leading dot, as `.node-version` linked to
+/// `config/node-version` does: that name still says it is a version file.
+///
 /// The user's own files are exempt: global config such as `~/.tool-versions`,
 /// and any version file directly in the home directory, which a dotfiles
 /// manager may well link to a file of another name. Unlike [`may_quote`], this
@@ -166,8 +169,13 @@ pub(crate) fn links_to_another_name(path: &Path) -> bool {
     {
         return false;
     }
-    let target = path.canonicalize().ok();
-    target.as_deref().and_then(Path::file_name) != path.file_name()
+    let (Some(name), Ok(target)) = (path.file_name(), path.canonicalize()) else {
+        return true;
+    };
+    let undotted_name = name.to_str().and_then(|name| name.strip_prefix('.'));
+    !target.file_name().is_some_and(|target| {
+        target == name || undotted_name.is_some_and(|undotted| target == undotted)
+    })
 }
 
 /// Whether `path` links to a file beside it that `is_version_file` accepts, such
@@ -194,7 +202,7 @@ pub(crate) fn warn_linked_version_file(path: &Path, is_version_file: impl Fn(&Pa
         return;
     }
     warn_once!(
-        "not reading {}: it is a symlink to a file of another name, and mise reads a linked version file only when the target has the same name",
+        "not reading {}: it is a symlink to a file of another name, and mise reads a linked version file only when the target has the same name, with or without the leading dot",
         display_path_escaped(path)
     );
 }
@@ -746,6 +754,29 @@ mod tests {
         assert!(links_to_another_name(&project.join("ok")));
         assert!(!links_to_another_name(&project.join("sub/.tool-versions")));
         assert!(!links_to_another_name(&project.join(".node-version")));
+    }
+
+    /// `.node-version` may link to `config/node-version`: only the leading dot
+    /// may differ, and only the target may lack it.
+    #[test]
+    fn a_version_file_may_link_to_its_name_without_the_dot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().canonicalize().unwrap();
+        let config = project.join("config");
+        std::fs::create_dir(&config).unwrap();
+        for name in ["node-version", "node-version.bak", ".versions"] {
+            std::fs::write(config.join(name), "22\n").unwrap();
+        }
+        symlink("config/node-version", project.join(".node-version")).unwrap();
+        symlink("config/node-version", project.join(".nvmrc")).unwrap();
+        symlink("config/node-version.bak", project.join(".ruby-version")).unwrap();
+        symlink("config/.versions", project.join("versions")).unwrap();
+        symlink("config/missing", project.join(".python-version")).unwrap();
+
+        assert!(!links_to_another_name(&project.join(".node-version")));
+        for name in [".nvmrc", ".ruby-version", "versions", ".python-version"] {
+            assert!(links_to_another_name(&project.join(name)), "{name}");
+        }
     }
 
     #[test]

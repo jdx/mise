@@ -7769,6 +7769,13 @@
                     "pattern": "^[Pp][Aa][Tt][Hh]$"
                   }
                 }
+              },
+              "sources": {
+                "type": "array",
+                "description": "files the script depends on besides the executable, as paths or glob patterns relative to the config root: mise runs the command again when one is changed, added or removed (entries starting with `!` are excluded; use `\\!` to escape a literal `!` prefix)",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "required": ["run"]
@@ -7987,6 +7994,13 @@
         "disable": {
           "type": "array",
           "description": "Disable specific deps providers",
+          "items": {
+            "type": "string"
+          }
+        },
+        "upgrade_providers": {
+          "type": "array",
+          "description": "Providers `mise deps upgrade` runs when it names none, such as \"npm\" or \"github-actions\", instead of the detected ones",
           "items": {
             "type": "string"
           }

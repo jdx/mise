@@ -24,6 +24,9 @@ it on first use, just as it can in an activated interactive shell.
 
 ## Development
 
+Raise `version` in `plugin.json` with every change to a file here other than this README.
+CI fails a pull request that forgets. The number is the plugin's own and does not follow mise's.
+
 From the repository root, run `mise run test:agent-plugins`. The tests check the three marketplace paths, both
 OpenCode adapters and the environment lookup shared with Pi. Test the package
 itself with `codex plugin marketplace add .`, `copilot plugin marketplace add .`
