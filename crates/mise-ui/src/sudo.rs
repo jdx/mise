@@ -7,8 +7,8 @@
 //! suspends the progress display while it owns the terminal, and can be
 //! disabled entirely with `system_packages.sudo = false`.
 
-use std::io::Write;
-use std::process::{Command, Output, Stdio};
+use std::io::{BufRead, Write};
+use std::process::{Child, Command, Output, Stdio};
 
 use jdx_err::bail;
 
@@ -584,9 +584,9 @@ pub fn output(program: &str, args: &[String], envs: &[(String, String)]) -> Resu
     Ok(output)
 }
 
-/// Reads `export` lines on stdin into the environment, then becomes `"$@"`.
-const PRIVATE_ENV_SCRIPT: &str =
-    r#"set -eu; __mise_env=$(cat); eval "$__mise_env"; unset __mise_env; exec "$@" </dev/null"#;
+/// Reads `export` lines on stdin into the environment, then becomes `"$@"`. The
+/// lines are never in a variable, whose name could be one that they export.
+const PRIVATE_ENV_SCRIPT: &str = r#"set -eu; eval "$(cat)"; exec "$@" </dev/null"#;
 
 /// One `export NAME='value'` line per variable, for a shell to `eval`. The
 /// names must be valid shell variable names.
@@ -610,58 +610,85 @@ fn private_env_args(program: &str, args: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Start `program args...` elevated with `envs` handed over on stdin, so their
-/// values are on no command line and in no log or error.
-fn spawn_with_private_env(
-    program: &str,
-    args: &[String],
-    envs: &[(String, String)],
-    capture: bool,
-) -> Result<Output> {
-    ensure_stdin_elevation_available()?;
+/// The command that runs `program args...` elevated and reads its environment
+/// from stdin (see [`write_private_env`]), so the values are on no command line
+/// and in no log or error.
+fn private_env_command(program: &str, args: &[String]) -> Result<Command> {
+    const HINT: &str = "Re-run this mise command as root. The command gets secrets \
+        from mise, so it cannot be run by itself.";
+    check_elevation(&elevator(), HINT, HINT, true)?;
     // the command it runs, without the shell that reads the environment
     log::info!("$ {}", argv(program, args).join(" "));
     let argv = argv("sh", &private_env_args(program, args));
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]).stdin(Stdio::piped());
-    if capture {
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    }
-    let mut child = command.spawn()?;
-    // an elevator that refuses exits without reading stdin, so the write can
-    // fail with a broken pipe; wait for it first and report its status
-    let written = child
+    Ok(command)
+}
+
+/// An elevator that refuses exits without reading stdin, so this can fail with
+/// a broken pipe: wait for the child first and report its status.
+fn write_private_env(child: &mut Child, envs: &[(String, String)]) -> std::io::Result<()> {
+    child
         .stdin
         .take()
         .expect("piped stdin is available")
-        .write_all(export_lines(envs).as_bytes());
-    let output = child.wait_with_output()?;
-    if output.status.success() {
-        written?;
-    }
-    Ok(output)
+        .write_all(export_lines(envs).as_bytes())
 }
 
-/// Like [`run`], for `envs` that hold secrets: `run` puts them on the
-/// elevator's command line, which other users can read.
+/// Copy the lines of `from` to `to` with registered secrets redacted.
+fn copy_redacted(from: impl std::io::Read, mut to: impl Write) {
+    let mut from = std::io::BufReader::new(from);
+    let mut line = vec![];
+    while from.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+        let text = mise_util::redactions::redact_output_by_line(&String::from_utf8_lossy(&line));
+        // keep reading when nothing takes the output, so the child can go on
+        let _ = to.write_all(text.as_bytes()).and_then(|()| to.flush());
+        line.clear();
+    }
+}
+
+/// Run `program args...`, elevated if `elevate` is set, with `envs` that hold
+/// secrets, which must be registered for redaction. Unlike [`run`], this keeps
+/// them off the elevator's command line, which other users can read, and
+/// redacts them in what the command prints.
 pub fn run_with_private_env(
     program: &str,
     args: &[String],
     envs: &[(String, String)],
+    elevate: bool,
 ) -> Result<()> {
-    if runs_unelevated() {
-        // nothing elevates, so the variables are only in the child's environment
-        return run(program, args, envs);
-    }
+    let elevate = elevate && !runs_unelevated();
     let _progress_pause = pause_progress_for_child();
-    let output = spawn_with_private_env(program, args, envs, false)?;
-    if !output.status.success() {
-        bail!(
-            "{} failed with {}",
-            argv(program, args).join(" "),
-            output.status
-        );
+    let mut command = if elevate {
+        private_env_command(program, args)?
+    } else {
+        log::info!("$ {program} {}", shell_words::join(args));
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .envs(envs.iter().map(|(key, value)| (key, value)));
+        command
+    };
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().expect("piped stdout is available");
+    let stderr = child.stderr.take().expect("piped stderr is available");
+    let written = std::thread::scope(|scope| {
+        scope.spawn(|| copy_redacted(stdout, std::io::stdout()));
+        scope.spawn(|| copy_redacted(stderr, std::io::stderr()));
+        if elevate {
+            write_private_env(&mut child, envs)
+        } else {
+            Ok(())
+        }
+    });
+    let status = child.wait()?;
+    if !status.success() {
+        bail!("{program} {} failed with {status}", shell_words::join(args));
     }
+    written?;
     Ok(())
 }
 
@@ -687,7 +714,16 @@ pub fn output_with_private_env(
     let _progress_pause = (interactive && !is_sudo(&elevator))
         .then(pause_progress_for_child)
         .flatten();
-    spawn_with_private_env(program, args, envs, true)
+    let mut child = private_env_command(program, args)?
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let written = write_private_env(&mut child, envs);
+    let output = child.wait_with_output()?;
+    if output.status.success() {
+        written?;
+    }
+    Ok(output)
 }
 
 /// Run an elevated command and capture its output, for a read-only check
@@ -1071,12 +1107,15 @@ mod tests {
     #[test]
     fn private_env_reaches_the_command_and_not_its_arguments() {
         let value = "it's \"$HOME\" {a,b}\nsecond line";
-        let envs = [("MISE_TEST_PRIVATE".to_string(), value.to_string())];
+        let envs = [
+            ("MISE_TEST_PRIVATE".to_string(), value.to_string()),
+            ("__mise_env".to_string(), "kept".to_string()),
+        ];
         let args = private_env_args(
             "sh",
             &[
                 "-c".to_string(),
-                r#"printf '%s|%s' "$MISE_TEST_PRIVATE" "$1"; cat"#.to_string(),
+                r#"printf '%s|%s|%s' "$MISE_TEST_PRIVATE" "$__mise_env" "$1"; cat"#.to_string(),
                 "sh".to_string(),
                 "an arg".to_string(),
             ],
@@ -1098,7 +1137,7 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
-            format!("{value}|an arg")
+            format!("{value}|kept|an arg")
         );
     }
 

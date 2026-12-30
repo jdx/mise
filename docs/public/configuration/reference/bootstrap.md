@@ -822,6 +822,17 @@ oneshot = ["migrate"]
 pull = "always"
 ```
 
+### `bootstrap.compose.<key>.secrets`
+
+```toml
+[bootstrap.secrets]
+database_password = "DATABASE_PASSWORD"
+
+[bootstrap.compose.app]
+project_dir = "/srv/app"
+secrets = ["database_password"]
+```
+
 ### `bootstrap.plugins`
 
 ```toml

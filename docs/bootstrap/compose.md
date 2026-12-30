@@ -171,7 +171,8 @@ unavailable, those commands report the project as `unknown` or not inspected,
 and applying stops before it changes anything. Add `--prompt-secrets` to be
 asked for missing values.
 
-mise keeps the values out of command lines and its own output. With `sudo = true`
+mise keeps the values out of command lines, and redacts them in its own output and
+in what Compose prints when mise applies the project. With `sudo = true`
 it runs Compose through `sudo sh`, which reads the values on standard input, so a
 sudoers rule that allows only `docker` is not enough for a project with `secrets`.
 Compose stores a value that you put in a service's `environment`

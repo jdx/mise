@@ -1763,6 +1763,14 @@ profiles = ["prod"]
 oneshot = ["migrate"]
 pull = "always"
 `,
+  "bootstrap.compose.<key>.secrets": toml`
+[bootstrap.secrets]
+database_password = "DATABASE_PASSWORD"
+
+[bootstrap.compose.app]
+project_dir = "/srv/app"
+secrets = ["database_password"]
+`,
   "bootstrap.repeat": toml`
 [bootstrap.repeat.runners]
 for_each = "{{ bootstrap.host.vars.runners | default(value=1) }}"

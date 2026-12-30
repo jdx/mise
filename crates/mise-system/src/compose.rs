@@ -565,7 +565,8 @@ impl ComposeRequest {
         if dependency_changed && self.state == ComposeState::Running {
             match plan.action {
                 ResourceAction::Noop => plan.action = ResourceAction::Update,
-                ResourceAction::Unknown => {
+                // the dependency does not provide a missing secret
+                ResourceAction::Unknown if self.secrets.unavailable.is_none() => {
                     plan.current = format!("{}; pending bootstrap dependency change", plan.current);
                     plan.action = ResourceAction::Create;
                 }
@@ -803,15 +804,16 @@ impl ComposeRequest {
         args: &[String],
         secrets: &[(String, String)],
     ) -> Result<()> {
-        if self.sudo && !secrets.is_empty() {
-            crate::sudo::run_with_private_env(program, args, &with_compose_env(secrets))
+        if !secrets.is_empty() {
+            let env = with_compose_env(secrets);
+            crate::sudo::run_with_private_env(program, args, &env, self.sudo)
         } else if self.sudo {
             crate::sudo::run(program, args, &compose_env())
         } else {
             info!("$ {} {}", program, shell_words::join(args));
             let status = Command::new(program)
                 .args(args)
-                .envs(with_compose_env(secrets))
+                .envs(compose_env())
                 .status()?;
             if !status.success() {
                 bail!("compose command failed with {status}");
@@ -1689,6 +1691,16 @@ mod tests {
                 .unwrap_err()
                 .contains("both set in API_KEY")
         );
+    }
+
+    #[test]
+    fn a_dependency_change_does_not_provide_a_missing_secret() {
+        let mut request = request(ComposeState::Running);
+        request.inspection = Some(ComposeInspection::Unavailable("no compose file".into()));
+        let action = |request: &ComposeRequest| request.plan_with_dependency_change(true).action;
+        assert_eq!(action(&request), ResourceAction::Create);
+        request.secrets.unavailable = Some("api_key (API_KEY)".to_string());
+        assert_eq!(action(&request), ResourceAction::Unknown);
     }
 
     #[test]
