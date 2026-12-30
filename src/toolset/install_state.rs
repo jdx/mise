@@ -1390,10 +1390,16 @@ pub fn other_tool_in_directory(ba: &BackendArg) -> Result<Option<String>> {
         return Ok(None);
     }
     let dir = dirs::INSTALLS.join(&dir_name);
+    let is_hidden_install = |entry: &PathBuf| {
+        use crate::install_layout::resolver;
+        // The receipt of a link to a file cannot be looked up either, so only ask
+        // about links into the identity layout.
+        resolver::is_dir_link(entry)
+            && resolver::is_compat_link_shape(entry)
+            && resolver::link_target_hidden(entry)
+    };
     let in_use = !scan_versions_except(&dir, |_| false)?.is_empty()
-        || file::ls(&dir)?
-            .iter()
-            .any(|entry| crate::install_layout::resolver::link_target_hidden(entry));
+        || file::ls(&dir)?.iter().any(is_hidden_install);
     Ok(in_use.then_some(owner))
 }
 

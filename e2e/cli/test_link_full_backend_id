@@ -114,11 +114,13 @@ fi
 assert_succeed "mise link github:acme-hidden/tool@2.0.0 build"
 
 # When the record cannot be written, nothing changes: no link is left to get in the way of
-# the next try, and --force keeps the version it was going to replace. Files are not versions.
+# the next try, and --force keeps the version it was going to replace. Files and links to files
+# are not versions.
 stale="$installs/github-acme-stale-tool"
 mkdir -p "$stale"
 printf 'short = "github:acme/stale-tool"\nfull = "github:acme/stale-tool"\n' >"$stale/.mise.backend.toml"
-touch "$stale/latest"
+echo "../elsewhere" >"$stale/latest"
+ln -s "$PWD/build/linked-gh" "$stale/file"
 mkdir -p "$installs/github-acme-forced/1.0.0"
 touch "$installs/github-acme-forced/1.0.0/sentinel"
 mv "$installs/.mise-installs.toml" saved.toml
