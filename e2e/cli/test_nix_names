@@ -24,7 +24,7 @@ let
     builder = "/unused";
   } // { version = "1.0.0"; meta.mainProgram = name; };
   refuse = name: reason: throw "Refusing to evaluate package '${name}' in STORE because it ${reason}";
-in {
+in rec {
   helm = mk "helm";
   kubernetes-helm = mk "helm";
   mysql84 = mk "mysql";
@@ -32,6 +32,8 @@ in {
   rust.packages = throw "not evaluated";
   rustc = mk "rustc";
   cargo = mk "cargo";
+  claude-code = mk "claude";
+  wrapper = mk "wrapper" // { inherit (mas) type; };
   mas = refuse "mas-1.0.0" ''is not available on the requested hostPlatform:
   hostPlatform.system = "SYSTEM"
   package.meta.platforms = [
@@ -54,10 +56,12 @@ PY
 export MISE_NIXPKGS_NAR_HASH
 
 assert_fail_contains "mise use nix:mysql" "nixpkgs has no package mysql. Use nix:mysql84 instead"
+assert_fail_contains "mise use nix:claude" "nixpkgs has no package claude. Use nix:claude-code instead"
 assert_fail_contains "mise use nix:7zip" "nixpkgs has no package 7zip. Use nix:_7zz instead"
 assert_fail_contains "mise use nix:rust" "nix:rust is not a package in nixpkgs. Use nix:rustc and nix:cargo instead"
 
 assert_fail_contains "mise use nix:mas" "nix:mas is only for $only"
+assert_fail_contains "mise use nix:wrapper" "cannot use nix:wrapper: mas-1.0.0 is only for $only"
 assert_fail_contains "mise use nix:old" "package 'old-1.0.0' because it is marked as insecure"
 for tool in mas old; do
   assert_not_contains "mise use nix:$tool 2>&1 || true" "/nix/store"

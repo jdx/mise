@@ -106,6 +106,7 @@ fn package_for(name: &str) -> Option<&'static str> {
         "az" => "azure-cli",
         "btm" => "bottom",
         "chrome" => "google-chrome",
+        "claude" => "claude-code",
         "code" | "visual-studio-code" => "vscode",
         "difft" => "difftastic",
         "dot" => "graphviz",
@@ -177,8 +178,8 @@ fn explain(
             })
             .collect();
         let refusal = refusal.join(" ");
-        if let Some(only) = only_for(&refusal) {
-            return Refused(format!("nix:{attr} is only for {only}")).into();
+        if let Some(message) = other_system(attr, &refusal) {
+            return Refused(message).into();
         }
         // Where the package is in nixpkgs is of no use, as the path is not on this machine.
         let refusal = match refusal.split_once(" in /nix/store/") {
@@ -214,25 +215,46 @@ fn explain(
 
 const FIND_NAME: &str = "Find its name at https://search.nixos.org/packages";
 
-/// The only operating system that a package is for, if nixpkgs refuses it for that reason.
-fn only_for(refusal: &str) -> Option<&'static str> {
-    let (_, reason) = refusal.split_once("not available on the requested hostPlatform")?;
+/// What to say if nixpkgs refuses a package because it is for other systems. `refusal` starts with
+/// the package, which can also be one that `attr` needs.
+fn other_system(attr: &str, refusal: &str) -> Option<String> {
+    let (name, reason) = refusal.split_once("not available on the requested hostPlatform")?;
+    let name = name.trim_start_matches('\'').split('\'').next()?;
     let (_, platforms) = reason.split_once("package.meta.platforms = [")?;
     let (platforms, _) = platforms.split_once(']')?;
-    let platforms: Vec<_> = platforms.split_whitespace().collect();
     // In quotes, as "aarch64-darwin".
-    let all = |kernel: &str| {
-        platforms
-            .iter()
-            .all(|p| p.trim_matches('"').ends_with(kernel))
-    };
+    let platforms: Vec<_> = platforms
+        .split_whitespace()
+        .map(|platform| platform.trim_matches('"'))
+        .collect();
     let own = reason.split_whitespace().nth(3)?.trim_matches('"');
-    match platforms.is_empty() {
-        true => None,
-        false if all("-darwin") && !own.ends_with("-darwin") => Some("macOS"),
-        false if all("-linux") && !own.ends_with("-linux") => Some("Linux"),
-        false => None,
-    }
+    let only = |kernel: &str| {
+        let all = platforms.iter().all(|platform| platform.ends_with(kernel));
+        !platforms.is_empty() && all && !own.ends_with(kernel)
+    };
+    let where_ = if only("-darwin") {
+        "only for macOS"
+    } else if only("-linux") {
+        "only for Linux"
+    } else {
+        match own {
+            "x86_64-linux" => "not available for Linux on x64",
+            "aarch64-linux" => "not available for Linux on arm64",
+            "aarch64-darwin" => "not available for macOS",
+            _ => return None,
+        }
+    };
+    let tool = attr.rsplit('.').next().unwrap_or(attr);
+    let is_tool = (name.strip_prefix(tool))
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()));
+    let hint = unlikely(attr).map_or_else(String::new, |hint| format!(". {hint}"));
+    Some(if is_tool {
+        format!("nix:{attr} is {where_}{hint}")
+    } else {
+        // nixpkgs doesn't say whether that is the tool itself or something it needs.
+        format!("cannot use nix:{attr}: {name} is {where_}{hint}")
+    })
 }
 
 /// Ask whether the user meant one of the names in `similar`, each in the place of the part
@@ -1550,31 +1572,80 @@ mod tests {
     }
 
     #[test]
-    fn only_another_system_is_named_for_a_package() {
-        let refusal = |own: &str, platforms: &str| {
+    fn a_package_for_other_systems_names_them() {
+        let refusal = |name: &str, own: &str, platforms: &str| {
             format!(
-                "'x-1' because it is not available on the requested hostPlatform: \
-                 hostPlatform.system = \"{own}\" package.meta.platforms = [ {platforms} ] \
-                 package.meta.badPlatforms = [ ]"
+                "'{name}' in /nix/store/x/p.nix:1 because it is not available on the requested \
+                 hostPlatform: hostPlatform.system = \"{own}\" package.meta.platforms = \
+                 [ {platforms} ] package.meta.badPlatforms = [ ]"
             )
         };
         let mac = r#""x86_64-darwin" "aarch64-darwin""#;
         let linux = r#""x86_64-linux" "aarch64-linux""#;
-        for (own, platforms, only) in [
-            ("x86_64-linux", mac, Some("macOS")),
-            ("aarch64-darwin", linux, Some("Linux")),
-            // It is for this system, but not for this processor, or marked as bad here.
-            ("aarch64-linux", r#""x86_64-linux""#, None),
-            ("x86_64-linux", r#""aarch64-darwin" "aarch64-linux""#, None),
-            ("x86_64-linux", "", None),
+        let both = format!("{mac} {linux}");
+        for (attr, name, own, platforms, said) in [
+            (
+                "mas",
+                "mas-7",
+                "x86_64-linux",
+                mac,
+                "nix:mas is only for macOS",
+            ),
+            (
+                "a.mas",
+                "mas-7",
+                "x86_64-linux",
+                mac,
+                "nix:a.mas is only for macOS",
+            ),
+            (
+                "k",
+                "k-1",
+                "aarch64-darwin",
+                linux,
+                "nix:k is only for Linux",
+            ),
+            // Marked as bad there, or another processor.
+            (
+                "vlc",
+                "vlc-3",
+                "aarch64-darwin",
+                &both,
+                "nix:vlc is not available for macOS",
+            ),
+            (
+                "x",
+                "x-1",
+                "aarch64-linux",
+                r#""x86_64-linux""#,
+                "nix:x is not available for Linux on arm64",
+            ),
+            // Not known to be the tool itself.
+            (
+                "wrapper",
+                "dep-9",
+                "x86_64-linux",
+                mac,
+                "cannot use nix:wrapper: dep-9 is only for macOS",
+            ),
+            (
+                "x",
+                "x-tools-1",
+                "x86_64-linux",
+                mac,
+                "cannot use nix:x: x-tools-1 is only for macOS",
+            ),
         ] {
-            assert_eq!(
-                only_for(&refusal(own, platforms)),
-                only,
-                "{own}: {platforms}"
-            );
+            let message = other_system(attr, &refusal(name, own, platforms));
+            assert_eq!(message.as_deref(), Some(said));
         }
-        assert_eq!(only_for("'x-1' because it is marked as insecure"), None);
+        let helm = other_system("helm", &refusal("helm-0.9.0", "aarch64-darwin", linux)).unwrap();
+        assert!(helm.starts_with("nix:helm is only for Linux. "));
+        assert!(helm.ends_with("nix:kubernetes-helm"), "{helm}");
+        assert_eq!(
+            other_system("x", "'x-1' because it is marked as insecure"),
+            None
+        );
     }
 
     #[test]
@@ -1677,7 +1748,10 @@ mod tests {
         );
         let mac = error("mac");
         assert!(mac.is::<Refused>());
-        assert_eq!(mac.to_string(), "nix:mac is only for macOS");
+        assert_eq!(
+            mac.to_string(),
+            "cannot use nix:mac: mas-7.0.0 is only for macOS"
+        );
         let insecure = error("insecure").to_string();
         assert!(
             insecure.ends_with("nixpkgs says: package 'z-1' because it is marked as insecure"),
