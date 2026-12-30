@@ -897,6 +897,7 @@ jobs:
     outputs:
       release-id: ${{ steps.resolve.outputs.release-id }}
       tag: ${{ steps.resolve.outputs.tag }}
+      commit: ${{ steps.resolve.outputs.commit }}
     steps:
       - id: resolve
         env:
@@ -918,8 +919,13 @@ jobs:
             echo "::error::Release $TAG is already published with a packslip"
             exit 1
           fi
+          # This run can start from any branch. The packslip has to name the
+          # commit of the release, not the one of that branch.
+          COMMIT="$(gh api "repos/${{ github.repository }}/commits/$TAG" --jq .sha)"
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
           echo "release-id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
           echo "Finishing release $TAG (id=$RELEASE_ID draft=$DRAFT has_packslip=$HAS_PACKSLIP)"
 
   finish-draft-attest:
@@ -1016,6 +1022,7 @@ jobs:
           artifacts: release-assets/mise-*
           bin: mise
           tag: ${{ needs.finish-draft-resolve.outputs.tag }}
+          commit: ${{ needs.finish-draft-resolve.outputs.commit }}
           resources: |
             man@linux=archive:mise/man/man1/mise.1
             man@darwin=archive:mise/man/man1/mise.1
