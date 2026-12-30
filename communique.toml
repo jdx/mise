@@ -20,7 +20,15 @@ context = "mise prepares project dev environments by managing tools, environment
 emoji = false
 
 [release]
-version_command = "mise run release-plz prepare"
+# This runs in the commit that the release is made from. The script of an older
+# commit doesn't know `prepare` and would do a whole release of its own.
+version_command = '''
+if ! grep -q COMMUNIQUE_VERSION_FILE xtasks/release-plz; then
+  echo "this commit is from before release branches. Wait until a newer one has passed test-ci" >&2
+  exit 1
+fi
+mise run release-plz prepare
+'''
 title = "chore: release {version}"
 labels = ["release"]
 # The other required checks don't run on main.

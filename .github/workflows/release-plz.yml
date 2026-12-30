@@ -127,7 +127,6 @@ jobs:
     timeout-minutes: 80
     runs-on: namespace-profile-endev-linux-amd64
     permissions:
-      checks: read
       contents: read
       id-token: write
       pull-requests: read
@@ -146,15 +145,25 @@ jobs:
       - *build
       - *tools
       # Building took a while. Somebody may have put the release on hold since then.
+      # This doesn't use a script, because the release commit can be older than it.
       - name: Check that the release may still be published
         id: again
-        run: scripts/release-next.sh
+        run: |
+          pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "release/$VERSION" --state open \
+            --json headRefOid,isCrossRepository,isDraft)"
+          if jq -e --arg sha "$SHA" 'any(.[]; (.isCrossRepository | not) and (.isDraft | not) and .headRefOid == $sha)' <<<"$pr"; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::release/$VERSION was put on hold, closed or changed, so nothing is published"
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
-      - if: steps.again.outputs.step == 'publish' && steps.again.outputs.sha == needs.next.outputs.sha
+          SHA: ${{ needs.next.outputs.sha }}
+          VERSION: ${{ needs.next.outputs.version }}
+      - if: steps.again.outputs.publish == 'true'
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: crates-io-auth
-      - if: steps.again.outputs.step == 'publish' && steps.again.outputs.sha == needs.next.outputs.sha
+      - if: steps.again.outputs.publish == 'true'
         run: mise run release-plz publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
