@@ -1,15 +1,40 @@
 name: release-plz
 
+# Makes a release in three steps, each on its own:
+#   start    a new branch release/<version> with one commit and a pull request
+#   publish  crates.io and the tag, when the checks of that commit have passed;
+#            the tag then starts release.yml
+#   finish   merge the published commit back into main
+# Merges to main don't disturb a release that has started.
+#
+# crates.io trusts this file by its name. Don't rename it, and don't publish on
+# workflow_run: crates.io refuses that event.
 on:
-  workflow_dispatch:
-  push:
-    branches:
-      - main
   schedule:
     - cron: "0 0 * * *"
+      timezone: America/Chicago
+    # Look for the next step of an open release.
+    - cron: "7,27,47 * * * *"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      step:
+        description: "Start a release, or look for the next step of an open one"
+        type: choice
+        options: [start, next]
+        default: start
+      replace:
+        description: "start: replace an open release that is not published"
+        type: boolean
+        default: false
 
+permissions: {}
+
+# A start and the steps of an open release don't wait for each other.
 concurrency:
-  group: release-plz
+  group: release-plz-${{ (inputs.step == 'start' || github.event.schedule == '0 0 * * *') && 'start' || 'next' }}
+  cancel-in-progress: false
 
 env:
   MBX_DISABLE: "1"
@@ -20,41 +45,51 @@ env:
   # The all-features debug build gets SIGKILLed (out of memory) on this runner.
   # These builds only run tasks and are never debugged, so skip debuginfo.
   CARGO_PROFILE_DEV_DEBUG: 0
-  GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
 
 jobs:
-  release-plz:
-    if: github.repository == 'jdx/mise'
+  start:
+    if: github.repository == 'jdx/mise' && ((github.event_name == 'workflow_dispatch' && inputs.step == 'start') || github.event.schedule == '0 0 * * *')
     timeout-minutes: 80
     # Release builds must never restore or save persistent caches.
     runs-on: namespace-profile-endev-linux-amd64
     permissions:
-      pull-requests: write
-      contents: write
-      id-token: write
+      contents: read
+    env:
+      GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: main
           fetch-depth: 0
-          token: ${{ secrets.MISE_GH_TOKEN }}
-      - uses: jdx/workflows/gpg-import@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
+          persist-credentials: false
+      - &gpg
+        uses: jdx/workflows/gpg-import@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
           git_user_signingkey: true
           git_commit_gpgsign: true
           git_tag_gpgsign: true
-      - run: mkdir -p "$HOME/bin" && echo "$HOME/bin" >> "$GITHUB_PATH"
-      - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
-      - run: cargo build --all-features --ignore-rust-version && cp target/debug/mise "$HOME"/bin
-      - uses: $/.github/actions/mise-tools
+      - &bin
+        run: mkdir -p "$HOME/bin" && echo "$HOME/bin" >> "$GITHUB_PATH"
+      - &rust
+        run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
+      - &build
+        run: cargo build --all-features --ignore-rust-version && cp target/debug/mise "$HOME"/bin
+      - &tools
+        uses: $/.github/actions/mise-tools
         with:
           cache: false
-      - run: mise x -- aube install
-      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-        id: crates-io-auth
-      - run: mise run release-plz
+      - name: Start the release
+        run: |
+          git config user.name mise-en-dev
+          git config user.email release@mise.jdx.dev
+          args=()
+          if [[ "$REPLACE" == true ]]; then args+=(--replace); fi
+          mise x -- communique release start "${args[@]}"
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+          REPLACE: ${{ inputs.replace }}
+          # Someone who starts a release by hand wants one, even without a fix or a feature.
+          RELEASE_ANYWAY: ${{ github.event_name == 'workflow_dispatch' }}
           # render tasks rebuild mise after bumping its version. Allow that nested
           # build to use dependencies whose rust-version metadata exceeds our MSRV.
           MISE_CARGO_BUILD_COMMAND: cargo build
@@ -62,3 +97,80 @@ jobs:
           # The full-feature build above already covers compilation. Avoid HK's
           # redundant cargo-check, which enforces dependency rust-version metadata.
           HK_SKIP_STEPS: cargo-check
+
+  next:
+    if: github.repository == 'jdx/mise' && (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.step == 'next') || (github.event_name == 'schedule' && github.event.schedule != '0 0 * * *'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # start release.yml again
+      checks: read
+      contents: read
+      pull-requests: read
+    outputs:
+      step: ${{ steps.next.outputs.step }}
+      version: ${{ steps.next.outputs.version }}
+      sha: ${{ steps.next.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: false
+      - id: next
+        run: scripts/release-next.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  publish:
+    needs: next
+    if: needs.next.outputs.step == 'publish'
+    timeout-minutes: 80
+    runs-on: namespace-profile-endev-linux-amd64
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN }}
+    steps:
+      # The commit that was checked, not whatever the branch holds by now.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.next.outputs.sha }}
+          fetch-depth: 0
+          token: ${{ secrets.MISE_GH_TOKEN }}
+      - *gpg
+      - *bin
+      - *rust
+      - *build
+      - *tools
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: crates-io-auth
+      - run: mise run release-plz publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+
+  finish:
+    needs: next
+    if: needs.next.outputs.step == 'finish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          min_version: 2026.12.15
+          install_args: communique
+          cache: false
+          github_token: ${{ github.token }}
+      # With this token the merge starts the workflows on main. With the built-in
+      # one it would not, and the next release needs their result.
+      - run: communique release finish "$VERSION"
+        env:
+          VERSION: ${{ needs.next.outputs.version }}
+          GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN }}

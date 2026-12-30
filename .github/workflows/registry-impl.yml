@@ -77,7 +77,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: build
-          save-if: ${{ inputs.trusted && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') }}
+          save-if: ${{ inputs.trusted && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) }}
       - run: cargo build --all-features --ignore-rust-version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -356,12 +356,12 @@ jobs:
             exit "$test_tool_status"
           fi
       - name: Handle retry failures
-        if: steps.retry.outputs.failed_tools != '' && github.head_ref != 'release' && github.ref != 'refs/heads/release'
+        if: steps.retry.outputs.failed_tools != '' && !startsWith(github.head_ref, 'release/') && !startsWith(github.ref, 'refs/heads/release/')
         run: |
           echo "Tools still failing after retry: ${{ steps.retry.outputs.failed_tools }}"
           exit 1
       - name: Check grace period for release branch failures
-        if: steps.retry.outputs.failed_tools != '' && (github.head_ref == 'release' || github.ref == 'refs/heads/release')
+        if: steps.retry.outputs.failed_tools != '' && (startsWith(github.head_ref, 'release/') || startsWith(github.ref, 'refs/heads/release/'))
         env:
           GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
         run: mise run test-tool-retry --check-only --grace-period ${{ steps.retry.outputs.failed_tools }}

@@ -5,8 +5,7 @@ on:
     tags: ["v[0-9]*"]
   pull_request:
     # Report required checks for stacked PRs targeting any base branch.
-    # auto_merge_enabled arms the dry run on the release PR; see the gate job.
-    types: [opened, synchronize, reopened, auto_merge_enabled]
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
       force:
@@ -24,8 +23,8 @@ permissions:
 
 concurrency:
   group: release-${{ inputs.finish_draft_tag || github.ref_name }}
-  # A dry run for a superseded release PR head can never satisfy auto-merge,
-  # so stop it as soon as the next one starts. Tag runs are never cancelled.
+  # A dry run for a superseded release commit is worthless, so stop it as soon
+  # as the next one starts. Tag runs are never cancelled.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -36,13 +35,9 @@ env:
 jobs:
   gate:
     # Decides what this run does. Tag pushes and manual dispatches always
-    # build and publish. Pull requests only matter when they come from the
-    # `release` branch of this repository targeting `main`. Even then, tarballs are only
-    # built once auto-merge has been enabled on the release PR: every merge to
-    # main force-pushes `release`, and building eight PGO tarballs for each of
-    # those was the bulk of the Namespace bill. The `release` job below still
-    # runs for an unarmed release PR so that the required check fails instead
-    # of being skipped (GitHub treats a skipped required check as passed).
+    # build and publish. Pull requests only matter when they come from a
+    # `release/<version>` branch of this repository targeting `main`. Later
+    # merges to main don't change that branch, so its tarballs are built once.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -54,8 +49,7 @@ jobs:
     steps:
       - id: gate
         env:
-          RELEASE_RUN: ${{ github.event_name != 'pull_request' || (github.base_ref == 'main' && github.head_ref == 'release' && github.event.pull_request.head.repo.full_name == github.repository) }}
-          ARMED: ${{ github.event_name != 'pull_request' || github.event.pull_request.auto_merge != null }}
+          RELEASE_RUN: ${{ github.event_name != 'pull_request' || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository) }}
           FINISH_DRAFT_TAG: ${{ inputs.finish_draft_tag }}
         run: |
           if [[ -n "$FINISH_DRAFT_TAG" ]]; then
@@ -73,14 +67,10 @@ jobs:
             echo "finish-draft tag=$FINISH_DRAFT_TAG (skipping build/release)"
             exit 0
           fi
-          build=false
-          if [ "$RELEASE_RUN" = true ] && [ "$ARMED" = true ]; then
-            build=true
-          fi
           echo "release-run=$RELEASE_RUN" >> "$GITHUB_OUTPUT"
-          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "build=$RELEASE_RUN" >> "$GITHUB_OUTPUT"
           echo "finish-draft=false" >> "$GITHUB_OUTPUT"
-          echo "release-run=$RELEASE_RUN armed=$ARMED build=$build"
+          echo "release-run=$RELEASE_RUN"
   build-tarball-linux:
     needs: [gate]
     if: needs.gate.outputs.build == 'true'
@@ -408,8 +398,7 @@ jobs:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     needs: [gate, build-tarball-linux]
-    # The auto-merge-enabled release PR already tests this exact release
-    # candidate. Do not repeat the full suite when its tag is published.
+    # The release PR already tested this exact commit. Do not repeat the full suite when its tag is published.
     if: needs.gate.outputs.build == 'true' && !startsWith(github.ref, 'refs/tags/v')
     name: e2e-linux-${{matrix.tranche}}
     runs-on: ubuntu-latest
@@ -531,14 +520,15 @@ jobs:
       - build-windows
       - sign-windows
     # Run even when a build failed: this is the required `release` check on
-    # main, and a skipped required check counts as passed. The steps below
-    # turn an unarmed release PR or a failed build into an explicit failure.
-    if: ${{ !cancelled() && needs.gate.outputs.release-run == 'true' }}
+    # main, and a skipped required check counts as passed. So it only skips when
+    # the gate said that this is not a release. When the gate itself failed it
+    # said nothing, and the first step fails.
+    if: ${{ !cancelled() && needs.gate.outputs.release-run != 'false' }}
     steps:
-      - name: Require auto-merge on the release PR
-        if: needs.gate.outputs.build != 'true'
+      - name: Require an answer from the gate
+        if: needs.gate.result != 'success'
         run: |
-          echo "::error title=Release dry run not armed::Enable auto-merge on this pull request to build and test the release tarballs. The PR merges once that dry run passes."
+          echo "::error title=The gate job failed::It could not tell whether this is a release. Run the failed jobs again."
           exit 1
       - name: Verify all build targets succeeded
         run: |

@@ -766,10 +766,22 @@ Linux in parallel tranches, and checks Clippy, dependencies, and the minimum
 Rust version. A change under `registry/` also runs
 `mise test-tool` for the entries it adds or changes.
 
-mise versions are CalVer (`YYYY.M.PATCH`) and releases are automated. The
-release-plz workflow opens a release PR on every push to `main` and once a day,
-and publishes the release when that PR merges. Do not run
-`mise run release-plz` locally.
+mise versions are CalVer (`YYYY.M.PATCH`) and releases are automated. Once a day
+the release-plz workflow takes the newest commit on `main` that has passed its
+tests, and makes the branch `release/<version>` from it with one release commit
+and a pull request. Merges to `main` don't change that branch. When its checks
+have passed, the workflow publishes that commit and merges it back into `main`
+with a merge commit.
+
+To hold a release, turn its pull request into a draft before it is published.
+Don't merge a release pull request by hand. Do not run `mise run release-plz`
+locally.
+
+If a published release conflicts with `main`, the workflow names the files.
+Merge `main` into the release branch, resolve them, and push. Don't rebase:
+the tagged commit has to stay in the history. To release sooner, or to replace a
+release that failed before it was published, run the release-plz workflow by
+hand.
 
 ## Packaging and self-update instructions {#packaging-and-self-update-instructions}
 

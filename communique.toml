@@ -18,3 +18,10 @@ context = "mise prepares project dev environments by managing tools, environment
 
 [defaults]
 emoji = false
+
+[release]
+version_command = "mise run release-plz prepare"
+title = "chore: release {version}"
+labels = ["release"]
+# The other required checks don't run on main.
+checks = ["test-ci"]

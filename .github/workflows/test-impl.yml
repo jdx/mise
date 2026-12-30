@@ -313,7 +313,7 @@ jobs:
         with:
           shared-key: build-windows
           # Pushes to main rarely overflow to hosted runners, so windows-cache.yml saves this too.
-          save-if: ${{ inputs.trusted && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || startsWith(github.ref, 'refs/tags/v'))) || (inputs.windows-hosted && github.ref == 'refs/heads/main')) }}
+          save-if: ${{ inputs.trusted && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v'))) || (inputs.windows-hosted && github.ref == 'refs/heads/main')) }}
       - shell: pwsh
         run: |
           ${{ needs.classify-changes.outputs.windows-self-hosted == 'true' && 'mbx' || 'cargo' }} build --no-default-features --features rustls-native-roots,vfox/vendored-lua,self_update --all-targets
@@ -515,7 +515,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: lint
-          save-if: ${{ inputs.trusted && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || startsWith(github.ref, 'refs/tags/v')) }}
+          save-if: ${{ inputs.trusted && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v')) }}
       - parallel:
           - uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
             with:
@@ -571,6 +571,7 @@ jobs:
           - run: ./scripts/test-standalone.sh
           - run: ./scripts/test-check-glibc.sh
           - run: bash scripts/test-release-preview.sh
+          - run: bash scripts/test-release-next.sh
           - run: bash scripts/test-release-dry-run.sh
           - run: mise run test:registry-add-bins
           # Online checks (action refs, known-vulnerable actions, impostor commits)
@@ -620,7 +621,7 @@ jobs:
       contents: read
     # The release PR runs the full suite against the packaged release tarball.
     # Keep that stronger signal instead of also testing the debug artifact.
-    if: ${{ needs.classify-changes.outputs.full-ci == 'true' && (github.event_name != 'pull_request' || github.head_ref != 'release' || github.base_ref != 'main') }}
+    if: ${{ needs.classify-changes.outputs.full-ci == 'true' && (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release/') || github.base_ref != 'main') }}
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache' }}
     needs: [build-ubuntu, classify-changes]
     timeout-minutes: 125
@@ -657,7 +658,7 @@ jobs:
               E2E_MAX_ATTEMPTS: 2
               E2E_RETRY_WAIT_SECONDS: 30
               MISE_E2E_DOCKER: "1"
-              TEST_ALL: ${{(github.head_ref == 'release' || github.ref == 'refs/heads/release') && '1' || '0'}}
+              TEST_ALL: ${{(startsWith(github.head_ref, 'release/') || startsWith(github.ref, 'refs/heads/release/')) && '1' || '0'}}
               TEST_TRANCHE_COUNT: 8
               TRANCHE_A: 0
               TRANCHE_B: 4
@@ -673,7 +674,7 @@ jobs:
               E2E_MAX_ATTEMPTS: 2
               E2E_RETRY_WAIT_SECONDS: 30
               MISE_E2E_DOCKER: "1"
-              TEST_ALL: ${{(github.head_ref == 'release' || github.ref == 'refs/heads/release') && '1' || '0'}}
+              TEST_ALL: ${{(startsWith(github.head_ref, 'release/') || startsWith(github.ref, 'refs/heads/release/')) && '1' || '0'}}
               TEST_TRANCHE_COUNT: 8
               TRANCHE_A: 1
               TRANCHE_B: 5
@@ -685,7 +686,7 @@ jobs:
               E2E_MAX_ATTEMPTS: 2
               E2E_RETRY_WAIT_SECONDS: 30
               MISE_E2E_DOCKER: "1"
-              TEST_ALL: ${{(github.head_ref == 'release' || github.ref == 'refs/heads/release') && '1' || '0'}}
+              TEST_ALL: ${{(startsWith(github.head_ref, 'release/') || startsWith(github.ref, 'refs/heads/release/')) && '1' || '0'}}
               TEST_TRANCHE_COUNT: 8
               TRANCHE_A: 2
               TRANCHE_B: 6
@@ -697,7 +698,7 @@ jobs:
               E2E_MAX_ATTEMPTS: 2
               E2E_RETRY_WAIT_SECONDS: 30
               MISE_E2E_DOCKER: "1"
-              TEST_ALL: ${{(github.head_ref == 'release' || github.ref == 'refs/heads/release') && '1' || '0'}}
+              TEST_ALL: ${{(startsWith(github.head_ref, 'release/') || startsWith(github.ref, 'refs/heads/release/')) && '1' || '0'}}
               TEST_TRANCHE_COUNT: 8
               TRANCHE_A: 3
               TRANCHE_B: 7
@@ -771,7 +772,7 @@ jobs:
         with:
           shared-key: windows-unit
           # Pushes to main rarely overflow to hosted runners, so windows-cache.yml saves this too.
-          save-if: ${{ inputs.trusted && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || startsWith(github.ref, 'refs/tags/v'))) || (inputs.windows-hosted && github.ref == 'refs/heads/main')) }}
+          save-if: ${{ inputs.trusted && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v'))) || (inputs.windows-hosted && github.ref == 'refs/heads/main')) }}
       - name: cargo test
         uses: jdx/workflows/retry@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
         with:
@@ -805,7 +806,7 @@ jobs:
         with:
           shared-key: windows-lint
           # Pushes to main rarely overflow to hosted runners, so windows-cache.yml saves this too.
-          save-if: ${{ inputs.trusted && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || startsWith(github.ref, 'refs/tags/v'))) || (inputs.windows-hosted && github.ref == 'refs/heads/main')) }}
+          save-if: ${{ inputs.trusted && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v'))) || (inputs.windows-hosted && github.ref == 'refs/heads/main')) }}
       - run: rustup component add clippy
       # Retried once like windows-unit: the self-hosted runner has failed this step
       # about once in 120 runs with a transient "directory name is invalid" (os error 267).
