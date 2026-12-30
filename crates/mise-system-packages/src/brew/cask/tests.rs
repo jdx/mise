@@ -1977,6 +1977,72 @@ fn installer_script_expands_homebrew_placeholders() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn installer_script_args_install_into_the_stage() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let prefix = tmp.path().join("prefix");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    let stage = tmp.path().join("stage");
+    let caskroom = tmp.path().join("caskroom");
+    file::create_dir_all(&stage)?;
+    file::create_dir_all(&caskroom)?;
+    file::write(
+        stage.join("install.sh"),
+        "#!/bin/sh\nmkdir -p \"$2/bin\"\necho tool > \"$2/bin/tool\"\n",
+    )?;
+    let cask = test_cask("example", "1.0.0");
+    let installer = InstallerArtifact {
+        executable: "install.sh".to_string(),
+        args: vec![
+            "-i".to_string(),
+            "$HOMEBREW_PREFIX/Caskroom/example/1.0.0/example".to_string(),
+        ],
+        sudo: false,
+    };
+
+    let expanded = expand_installer_artifact(&cask, &installer, &stage, tmp.path());
+    run_installer_artifact(&stage, &expanded, &BTreeSet::new())?;
+
+    let binary = BinaryArtifact {
+        source: "example/bin/tool".to_string(),
+        target: None,
+    };
+    assert_eq!(
+        find_binary_source(&stage, &caskroom, &cask, &binary)?,
+        stage.join("example/bin/tool")
+    );
+    assert!(!prefix.join("Caskroom").exists());
+    Ok(())
+}
+
+#[test]
+fn redirects_only_the_staged_path_in_installer_args() {
+    let staged_path = Path::new("/brew/Caskroom/example/1.0.0");
+    let stage = Path::new("/stage");
+    for (arg, expected) in [
+        ("/brew/Caskroom/example/1.0.0", "/stage"),
+        ("/brew/Caskroom/example/1.0.0/dir", "/stage/dir"),
+        (
+            "--prefix=/brew/Caskroom/example/1.0.0/a",
+            "--prefix=/stage/a",
+        ),
+        (
+            "/brew/Caskroom/example/1.0.0-beta",
+            "/brew/Caskroom/example/1.0.0-beta",
+        ),
+        (
+            "/brew/Caskroom/example/1.0.0/../base",
+            "/brew/Caskroom/example/1.0.0/../base",
+        ),
+        ("/brew/Caskroom/example/base", "/brew/Caskroom/example/base"),
+        ("-q", "-q"),
+    ] {
+        assert_eq!(redirect_staged_path(arg, staged_path, stage), expected);
+    }
+}
+
 #[test]
 fn structured_copy_restores_external_target_without_status_tracking() -> Result<()> {
     let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
