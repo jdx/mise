@@ -28,7 +28,7 @@ members = [
 
 [package]
 name = "mise"
-version = "2026.12.21"
+version = "2026.12.22"
 edition = "2024"
 description = "Dev tools, env vars, and tasks in one CLI"
 authors = ["Jeff Dickey (@jdx)"]
@@ -156,10 +156,10 @@ mise-tls = { path = "crates/mise-tls", version = "0.1", default-features = false
 mise-settings = { path = "crates/mise-settings", version = "2026" }
 mise-daemons = { path = "crates/mise-daemons", version = "0.1" }
 mise-lsp = { path = "crates/mise-lsp", version = "0.1" }
-jdix-lib = { version = "1.11", default-features = false }
-jdix-conda = "1"
-jdix-core = "1.8.1"
-jdix-env = "1"
+jdix-lib = { version = "1.12", default-features = false }
+jdix-conda = "1.12"
+jdix-core = "1.12"
+jdix-env = "1.12"
 mise-oci = { path = "crates/mise-oci", version = "0.1" }
 mise-system = { path = "crates/mise-system", version = "0.1" }
 mise-config = { path = "crates/mise-config", version = "0.1" }
@@ -328,11 +328,11 @@ zipsign-api = { version = "0.3", optional = true }
 mimalloc = { version = "0.1", features = ["no_thp"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-jdix-index = { version = "1", optional = true }
-jdix-nix-build = { version = "1.11", optional = true, default-features = false }
-jdix-nix-eval = { version = "1.10", optional = true }
-jdix-relocate = { version = "1.9", optional = true }
-jdix-store = { version = "1.10", optional = true }
+jdix-index = { version = "1.12", optional = true }
+jdix-nix-build = { version = "1.12", optional = true, default-features = false }
+jdix-nix-eval = { version = "1.12", optional = true }
+jdix-relocate = { version = "1.12", optional = true }
+jdix-store = { version = "1.12", optional = true }
 rustix = { version = "1", features = ["fs", "process", "termios"] }
 tokio-util = { version = "0.7", features = ["io-util"] }
 
@@ -488,15 +488,3 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 
 [profile.dev]
 debug = 1
-
-# Until jdix 1.12.0 is released
-[patch.crates-io]
-jdix-lib = { git = "https://github.com/jdx/jdix", rev = "0b37876f523a4230d8f4671ea6635f63f50a9a09" }
-jdix-conda = { git = "https://github.com/jdx/jdix", rev = "0b37876f523a4230d8f4671ea6635f63f50a9a09" }
-jdix-core = { git = "https://github.com/jdx/jdix", rev = "0b37876f523a4230d8f4671ea6635f63f50a9a09" }
-jdix-env = { git = "https://github.com/jdx/jdix", rev = "0b37876f523a4230d8f4671ea6635f63f50a9a09" }
-jdix-index = { git = "https://github.com/jdx/jdix", rev = "0b37876f523a4230d8f4671ea6635f63f50a9a09" }
-jdix-nix-build = { git = "https://github.com/jdx/jdix", rev = "0b37876f523a4230d8f4671ea6635f63f50a9a09" }
-jdix-nix-eval = { git = "https://github.com/jdx/jdix", rev = "0b37876f523a4230d8f4671ea6635f63f50a9a09" }
-jdix-relocate = { git = "https://github.com/jdx/jdix", rev = "0b37876f523a4230d8f4671ea6635f63f50a9a09" }
-jdix-store = { git = "https://github.com/jdx/jdix", rev = "0b37876f523a4230d8f4671ea6635f63f50a9a09" }

@@ -44,6 +44,7 @@ machine-global bootstrapping (system packages, repos, macOS defaults, launchd ag
 - `bootstrap.config_roots` (`string[]`, deprecated): deprecated and will be removed in mise 2027.3.3; move each selected root into a conf.d folder instead (https://mise.jdx.dev/configuration.html#conf-d-folders).
 - `bootstrap.remote` (`table`): OpenSSH targets used by `mise bootstrap remote`.
 - `bootstrap.remote.source` (`string`): local project directory sent to inventory hosts.
+- `bootstrap.remote.ssh_config` (`string`): OpenSSH client config file passed with `-F`, read instead of `~/.ssh/config` and the system-wide file.
 - `bootstrap.remote.mise_env` (`string[]`): default ordered config environments loaded by remote bootstrap.
 - `bootstrap.remote.install_mise` (`boolean | string`): install the provisioned mise on inventory hosts instead of only staging it.
 - `bootstrap.remote.copy_links` (`boolean`): dereference every symbolic link in the source archive.
@@ -57,6 +58,7 @@ own `vars` replace them key by key.
 - `bootstrap.remote.hosts.<key>.user` (`string`): SSH user.
 - `bootstrap.remote.hosts.<key>.port` (`integer`): SSH port.
 - `bootstrap.remote.hosts.<key>.identity_file` (`string`): SSH identity file.
+- `bootstrap.remote.hosts.<key>.ssh_config` (`string`): OpenSSH client config file for this host, replacing `[bootstrap.remote] ssh_config`.
 - `bootstrap.remote.hosts.<key>.source` (`string`): host-specific local project directory to send.
 - `bootstrap.remote.hosts.<key>.mise_env` (`string[]`): ordered config environments loaded by remote bootstrap.
 - `bootstrap.remote.hosts.<key>.copy_links` (`boolean`): dereference every symbolic link in this host's source archive.
