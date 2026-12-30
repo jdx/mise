@@ -1182,14 +1182,20 @@ pub fn project_dir_trust_hint(dir: &Path) -> String {
     if Settings::get().paranoid.config() {
         return format!("trust a mise config file in {shown} with `mise trust <file>`");
     }
-    // A name that no shell reads anything into. Another one is quoted for the user's shell.
-    if (shown.chars()).all(|c| c.is_alphanumeric() || "/\\:._-~+@%,".contains(c)) {
+    // Another name is quoted for the user's shell.
+    if is_plain_in_shells(&shown, cfg!(windows)) {
         return format!("run `mise trust {shown}`");
     }
     match typed_consent::shell_path_argument(dir) {
         Some(quoted) => format!("run `mise trust {quoted}`"),
         None => "run `mise trust .` in that folder".into(),
     }
+}
+
+/// Whether no shell reads anything into `path`. A backslash is only a separator on Windows.
+fn is_plain_in_shells(path: &str, windows: bool) -> bool {
+    (path.chars())
+        .all(|c| c.is_alphanumeric() || "/:._-~+@%,".contains(c) || (windows && c == '\\'))
 }
 
 static IMPLICITLY_TRUST_ACTIVE_CONFIG: AtomicBool = AtomicBool::new(false);
@@ -4060,6 +4066,20 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn only_windows_has_paths_with_plain_backslashes() {
+        for (path, unix, windows) in [
+            ("~/p/bat-1.0", true, true),
+            (r"C:\p\bat", false, true),
+            (r"~/c\d", false, true),
+            ("~/a b", false, false),
+            ("~/a$b", false, false),
+        ] {
+            assert_eq!(is_plain_in_shells(path, false), unix, "{path}");
+            assert_eq!(is_plain_in_shells(path, true), windows, "{path}");
+        }
+    }
 
     #[test]
     fn only_tool_requests_that_take_effect_count_toward_the_bound() {

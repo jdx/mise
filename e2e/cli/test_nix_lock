@@ -63,6 +63,12 @@ command=$(MISE_SHELL=bash mise -C "../a b" trust 2>&1 | sed -n 's/.*then run `\(
 [[ $command == *"a b'" ]] || fail "unexpected command: $command"
 assert_succeed "$command"
 assert_not_contains "mise -C '../a b' trust 2>&1" "flake"
+# The shell would drop this backslash without quotes.
+mkdir '../c\d'
+cp flake.nix '../c\d'
+command=$(MISE_SHELL=bash mise -C '../c\d' trust 2>&1 | sed -n 's/.*then run `\(.*\)`$/\1/p')
+assert_succeed "$command"
+assert_not_contains "mise -C '../c\d' trust 2>&1" "flake"
 assert_succeed "$only ../only"
 assert_not_contains "$only 2>&1" "flake"
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
