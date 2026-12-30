@@ -3071,7 +3071,9 @@ impl PackslipBackend {
     {
         // A task-local does not reach the new thread: carry the safe-mode
         // tool scope of the caller over, so the requests keep its credentials.
-        let fut = mise_util::untrusted_hosts::inherit_trusted_scope(fut);
+        // Boxed, as each move of a large future costs its size again on the
+        // 2 MiB stack of the thread in a debug build, which overflowed.
+        let fut = mise_util::untrusted_hosts::inherit_trusted_scope(Box::pin(fut));
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -3771,6 +3773,23 @@ fn install_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_future_leaves_the_helper_thread_its_stack() {
+        const FUTURE: usize = 128 * 1024;
+        let left = PackslipBackend::on_runtime(async {
+            let state = [0u8; FUTURE];
+            tokio::task::yield_now().await;
+            std::hint::black_box(&state);
+            Ok(stacker::remaining_stack())
+        })
+        .unwrap();
+        // Of the 2 MiB that a thread has, not even one copy of the future is used.
+        assert!(
+            left.is_none_or(|left| left > 2 * 1024 * 1024 - FUTURE),
+            "{left:?} bytes left"
+        );
+    }
 
     #[test]
     fn ends_at_exact_ignores_a_leading_v() {
