@@ -485,6 +485,7 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
             Ok(package.path.clone())
         })
         .transpose()?;
+    record_transform(&prefix, report.transform_version)?;
     gc::save_infos(&metadata, &infos)?;
     let package = report
         .objects
@@ -761,6 +762,23 @@ fn link_siblings(package: &Path, slot: &Path) -> Result<()> {
 
 /// The folder of an installed copy that has the man pages, beside `r` with the tool.
 pub(super) const MAN: &str = "m";
+
+/// In an installed copy: the version of jdix's relocation rules that made it. Not in the GC
+/// record, as older versions of mise refuse one with a field that they don't know.
+const TRANSFORM: &str = ".mise-transform";
+
+fn record_transform(prefix: &Path, version: u32) -> Result<()> {
+    Ok(fs::write(prefix.join(TRANSFORM), format!("{version}\n"))?)
+}
+
+/// The [jdix_relocate::TRANSFORM_VERSION] that made the copy in `prefix`. `None` if that is
+/// unknown, as for one from a mise that didn't record it.
+#[cfg_attr(not(test), expect(dead_code, reason = "nothing asks for it yet"))]
+fn transform_version(prefix: &Path) -> Option<u32> {
+    let text = fs::read_to_string(prefix.join(TRANSFORM)).ok()?;
+    // Without the end of the line, the file was cut short, and maybe within the number.
+    text.strip_suffix('\n')?.parse().ok()
+}
 
 /// Link the man pages of `package` as `man` into the slot, where the `man` program looks for
 /// those of a program in `bin`. They can be in another package of its closure in `payload`.
@@ -1367,6 +1385,29 @@ pub(super) mod tests {
         let object = path.trim_start_matches("/nix/store/");
         fs::create_dir_all(dir.path().join("store").join(object))?;
         assert!(is_available_from(failing, true, path, saved)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_copy_says_which_transform_version_made_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let prefix = dir.path().join("ab");
+        fs::DirBuilder::new().mode(0o700).create(&prefix)?;
+        fs::write(prefix.join(".owner"), "/slot")?;
+        // From a mise that didn't record it.
+        assert_eq!(transform_version(&prefix), None);
+        record_transform(&prefix, jdix_relocate::TRANSFORM_VERSION)?;
+        assert_eq!(
+            transform_version(&prefix),
+            Some(jdix_relocate::TRANSFORM_VERSION)
+        );
+        // Cut short by a crash.
+        for text in ["", "2"] {
+            fs::write(prefix.join(TRANSFORM), text)?;
+            assert_eq!(transform_version(&prefix), None, "{text:?}");
+        }
+        remove_copy(&prefix, &Default::default())?;
+        assert!(!prefix.exists());
         Ok(())
     }
 

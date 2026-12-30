@@ -30,6 +30,8 @@ TOML
 mise install --locked
 assert_contains "mise x -- jq --version" "jq-1.8.2"
 assert "find '$MISE_NIX_ROOT' -maxdepth 1 -type d -name '??' | wc -l" "1"
+# The copy says which version of the relocation rules made it.
+assert_matches "cat '$(mise where nix:jq@1.8.2)/.mise-nix/.mise-transform'" "^[1-9][0-9]*$"
 # A detached version slot can survive the store it points to.
 slot=$(mise where nix:jq@1.8.2)
 mv "$slot/bin" "$slot/old-bin"
