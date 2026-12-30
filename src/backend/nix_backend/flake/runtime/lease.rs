@@ -135,39 +135,34 @@ fn quoted(markers: Vec<PathBuf>) -> String {
 /// How old a marker is before [old_markers] tells about it, and how often it does.
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// In the runtime directory. Its time says when [old_markers] last looked.
+/// In the directory that is said for the stores. Its time says when [old_markers] last looked.
 const TOLD: &str = ".last-marker-check";
 
-/// What to tell the user if the automatic cleanup of `runtime` can do nothing since more than
-/// a day, as markers in one of the `stores` stop it. At most once a day. `None` while a
-/// command uses the store, as its marker is one of them.
+/// What to tell the user if the automatic cleanup can do nothing since more than a day, as
+/// markers in `store` stop it. At most once a day, for which it leaves a file in `dir`. `None`
+/// while a command uses the store, as its marker is one of them.
 pub(in super::super) fn old_markers(
-    runtime: &Path,
-    stores: &[&Path],
+    dir: &Path,
+    store: &Path,
     now: SystemTime,
 ) -> Result<Option<String>> {
     let old = |path: &Path| -> io::Result<bool> {
         let modified = path.symlink_metadata()?.modified()?;
         Ok(now.duration_since(modified).is_ok_and(|age| age >= DAY))
     };
-    let told = runtime.join(TOLD);
+    let told = dir.join(TOLD);
     match old(&told) {
         Ok(false) => return Ok(None),
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
         _ => (),
     }
     let mut found = Vec::new();
-    for store in stores {
-        let Some(_lock) = try_lock(store)? else {
-            if store.is_dir() {
-                return Ok(None);
-            }
-            continue;
-        };
-        for marker in markers(store)? {
-            if old(&marker)? && !is_ended(&marker) {
-                found.push(marker);
-            }
+    let Some(_lock) = try_lock(store)? else {
+        return Ok(None);
+    };
+    for marker in markers(store)? {
+        if old(&marker)? && !is_ended(&marker) {
+            found.push(marker);
         }
     }
     File::options()
@@ -579,7 +574,7 @@ mod tests {
         let marker = running.path.clone();
         let look = |days: u32| {
             let now = SystemTime::now() + DAY * days;
-            old_markers(&root.path().join("runtime"), &[&store], now)
+            old_markers(&root.path().join("runtime"), &store, now)
         };
         // Its command still runs.
         assert!(look(2)?.is_none());
