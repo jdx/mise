@@ -32,7 +32,8 @@ const TOKEN_URL: &str = "https://github.com/settings/personal-access-tokens/new?
 /// package manager's dependencies, GitHub Actions and Docker images, or for the
 /// `[upgrade_prs]` groups when mise.toml has some. With a `schedule` there, it
 /// runs every day, and mise updates the groups whose day it is and looks for
-/// security fixes for the others. With --task, for a mise.toml without groups,
+/// security fixes for the others, except those with `security = false`. With --task,
+/// which ignores `schedule` and runs every week, for a mise.toml without groups,
 /// it keeps one pull request open with the newest versions of the tools
 /// instead, and of the dependencies with --deps, which the task must pass
 /// before it is opened or updated.

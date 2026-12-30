@@ -315,13 +315,15 @@ export -f plan
 sed -i "s/^schedule = .*/schedule = \"$later\"/; s/^uv = .*/&\nschedule = $due/" mise.toml
 assert "plan" "mise/upgrade-gems--security rack,sinatra
 mise/upgrade-python *"
-assert_contains "cat ../out" "only security fixes, as their schedule leaves out $(day 0): gems, tools"
+assert_contains "cat ../out" "only security fixes, as their schedule leaves out"
+assert_contains "cat ../out" "day: gems, tools. --group runs"
 assert "mise upgrade --pr --dry-run --json 2>/dev/null | jq -c '.[] | [.settings.schedule, .settings.security]'" "[\"$later\",true]
 [$(echo "$due" | tr -d ' '),true]"
 # A group can leave the fixes too, and --group does not wait for the day.
 sed -i 's/^bundler = .*/&\nsecurity = false/' mise.toml
 assert "plan" "mise/upgrade-python *"
-assert_contains "cat ../out" "not updated, as their schedule leaves out $(day 0): gems"
+assert_contains "cat ../out" "not updated, as their schedule leaves out"
+assert_contains "cat ../out" "day: gems. --group runs"
 assert_contains "plan --group gems" "mise/upgrade-gems "
 mv ../mise.toml.old mise.toml
 sed -i 's/^schedule = .*/schedule = "weekly"/' mise.toml
