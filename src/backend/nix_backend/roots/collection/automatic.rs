@@ -275,10 +275,10 @@ pub(super) fn within_budget(root: &Path, deadline: Instant) -> Result<bool> {
             continue;
         }
         // Tool discovery and collection read the owner and GC record
-        // next to r, never the relocated payload. Group prefixes, on the
+        // next to r and m, never the relocated payload. Group prefixes, on the
         // other hand, have a verified content digest. Count those in full.
         if entry.depth() == 2
-            && entry.file_name() == "r"
+            && (entry.file_name() == "r" || entry.file_name() == super::super::super::install::MAN)
             && entry.file_type().is_dir()
             && entry
                 .path()
