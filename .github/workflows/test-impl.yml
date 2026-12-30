@@ -570,6 +570,7 @@ jobs:
           - run: mise run test:crates-standalone
           - run: ./scripts/test-standalone.sh
           - run: ./scripts/test-check-glibc.sh
+          - run: bash scripts/test-release-preview.sh
           - run: bash scripts/test-release-dry-run.sh
           - run: mise run test:registry-add-bins
           # Online checks (action refs, known-vulnerable actions, impostor commits)

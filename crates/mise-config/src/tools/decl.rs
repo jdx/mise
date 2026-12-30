@@ -382,6 +382,8 @@ pub struct ToolPypiOptions {
     /// uv prerelease policy for dependency resolution (requires uv)
     #[schemars(extend("enum" = ["disallow", "allow", "if-necessary", "explicit"]))]
     pub dependency_prereleases: Option<String>,
+    /// packages a locked dependency graph may build from source where no wheel fits; true allows all (requires uv and a dependency graph)
+    pub allow_builds: Option<BoolOrStrings>,
     /// extra uv package indexes: an array of { name, url, explicit } tables (requires uv and a dependency graph)
     pub indexes: Option<Vec<PypiIndex>>,
     /// pin packages to a named entry of indexes: a table of package = { index = "name" } (requires uv and a dependency graph)

@@ -36,7 +36,7 @@ use regex::Regex;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -139,6 +139,67 @@ fn uv_index_of(tv: &ToolVersion, configured: Option<&String>) -> Option<String> 
     }
 }
 
+/// The packages `allow_builds` lets a locked dependency graph build from source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AllowBuilds {
+    None,
+    All,
+    /// Normalized package names.
+    Packages(BTreeSet<String>),
+}
+
+impl AllowBuilds {
+    /// Whether `package`, a normalized name, may be built.
+    fn allows(&self, package: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Packages(packages) => packages.contains(package),
+        }
+    }
+
+    /// Build flags for `uv lock`, which cannot be told what the graph will hold.
+    ///
+    /// `--no-binary-package` is the only exception uv makes to `--no-build`. It
+    /// demands a source distribution of the package, but the lock still records
+    /// the wheels of a release that has both.
+    fn lock_args(&self) -> Vec<String> {
+        match self {
+            Self::None => vec!["--no-build".into()],
+            Self::All => vec![],
+            Self::Packages(packages) => std::iter::once("--no-build".into())
+                .chain(
+                    packages
+                        .iter()
+                        .flat_map(|name| ["--no-binary-package".into(), name.clone()]),
+                )
+                .collect(),
+        }
+    }
+
+    /// Build flags for `uv sync` of a graph holding `packages`.
+    ///
+    /// Forbidding every other package by name, instead of allowing these with
+    /// `--no-binary-package`, keeps uv on a wheel wherever one fits the platform.
+    fn sync_args<'a>(&self, packages: impl Iterator<Item = &'a str>) -> Vec<String> {
+        match self {
+            Self::None => vec!["--no-build".into()],
+            Self::All => vec![],
+            Self::Packages(allowed) => {
+                let (allowed, forbidden): (Vec<_>, Vec<_>) =
+                    packages.partition(|name| allowed.contains(*name));
+                if allowed.is_empty() {
+                    return vec!["--no-build".into()];
+                }
+                forbidden
+                    .into_iter()
+                    .flat_map(|name| ["--no-build-package".into(), name.to_string()])
+                    .collect()
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PipxOptions<'a> {
     values: BackendOptions<'a>,
@@ -212,6 +273,47 @@ impl<'a> PipxOptions<'a> {
             .next()
             .unwrap_or_default();
         (!name.is_empty()).then_some(name)
+    }
+
+    fn allow_builds(&self) -> Result<AllowBuilds> {
+        match self.values.raw().opts.get("allow_builds") {
+            Some(toml::Value::Boolean(true)) => return Ok(AllowBuilds::All),
+            Some(toml::Value::Boolean(false)) => return Ok(AllowBuilds::None),
+            // The lockfile and inline options hold the boolean as text.
+            Some(toml::Value::String(value)) if value.eq_ignore_ascii_case("true") => {
+                return Ok(AllowBuilds::All);
+            }
+            Some(toml::Value::String(value))
+                if value.is_empty() || value.eq_ignore_ascii_case("false") =>
+            {
+                return Ok(AllowBuilds::None);
+            }
+            Some(toml::Value::String(_) | toml::Value::Array(_)) | None => {}
+            Some(_) => bail!("allow_builds must be true, false, a string, or an array of strings"),
+        }
+        let packages = self
+            .string_list("allow_builds")?
+            .iter()
+            .map(|package| {
+                let package = package.trim();
+                // uv gets the name as an argument, so it must not read as a flag.
+                let name_edge = |c: char| c.is_ascii_alphanumeric();
+                if Self::requirement_package_name(package) != Some(package)
+                    || !package.starts_with(name_edge)
+                    || !package.ends_with(name_edge)
+                {
+                    bail!(
+                        "allow_builds takes package names without versions or extras, got {package:?}"
+                    );
+                }
+                Ok(normalize_package_name(package))
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+        Ok(if packages.is_empty() {
+            AllowBuilds::None
+        } else {
+            AllowBuilds::Packages(packages)
+        })
     }
 
     fn dependency_prereleases(&self) -> Result<Option<&'a str>> {
@@ -428,6 +530,7 @@ impl<'a> PipxOptions<'a> {
         self.with()?;
         self.exposed_package_names()?;
         self.dependency_prereleases()?;
+        self.allow_builds()?;
         self.indexes()?;
         self.sources()?;
         self.registry_index_priority()?;
@@ -518,6 +621,18 @@ impl<'a> PipxOptions<'a> {
                 result.insert(key.to_string(), serde_json::to_string(&values)?);
             }
         }
+        match self.allow_builds()? {
+            AllowBuilds::None => {}
+            AllowBuilds::All => {
+                result.insert("allow_builds".to_string(), "true".to_string());
+            }
+            AllowBuilds::Packages(packages) => {
+                result.insert(
+                    "allow_builds".to_string(),
+                    serde_json::to_string(&packages)?,
+                );
+            }
+        }
         for key in ["indexes", "sources"] {
             if let Some(value) = self.structured(key)? {
                 result.insert(key.to_string(), serde_json::to_string(&value)?);
@@ -526,7 +641,7 @@ impl<'a> PipxOptions<'a> {
         for key in install_time_option_keys() {
             if matches!(
                 key.as_str(),
-                "extras" | "with" | "expose" | "indexes" | "sources"
+                "extras" | "with" | "expose" | "allow_builds" | "indexes" | "sources"
             ) {
                 continue;
             }
@@ -1557,6 +1672,7 @@ pub(crate) fn install_time_option_keys() -> Vec<String> {
         "with".into(),
         "expose".into(),
         "dependency_prereleases".into(),
+        "allow_builds".into(),
         "indexes".into(),
         "sources".into(),
         "package_name".into(),
@@ -4160,6 +4276,77 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
         assert_eq!(locked.get("with").unwrap(), r#"["pip","plugin>=1,<2"]"#);
         assert_eq!(locked.get("expose").unwrap(), r#"["plugin>=1"]"#);
         assert_eq!(locked.get("dependency_prereleases").unwrap(), "allow");
+    }
+
+    fn allow_builds_options(value: toml::Value) -> ToolVersionOptions {
+        let mut opts = ToolVersionOptions::default();
+        opts.opts.insert("allow_builds".to_string(), value);
+        opts
+    }
+
+    #[test]
+    fn allow_builds_is_recorded_the_same_however_it_is_written() {
+        let locked = |value: toml::Value| {
+            let opts = allow_builds_options(value);
+            let locked = PipxOptions::new(&opts).lockfile_options().unwrap();
+            // What the lockfile holds reads back as the same option.
+            if let Some(value) = locked.get("allow_builds") {
+                let recorded = allow_builds_options(value.clone().into());
+                assert_eq!(
+                    PipxOptions::new(&recorded).allow_builds().unwrap(),
+                    PipxOptions::new(&opts).allow_builds().unwrap()
+                );
+            }
+            locked.get("allow_builds").cloned()
+        };
+        assert_eq!(
+            locked(vec!["Ruamel_Yaml.clib", "regex", "regex"].into()).unwrap(),
+            r#"["regex","ruamel-yaml-clib"]"#
+        );
+        assert_eq!(locked("regex".into()).unwrap(), r#"["regex"]"#);
+        for all in [true.into(), "true".into()] {
+            assert_eq!(locked(all).unwrap(), "true");
+        }
+        for none in [false.into(), "false".into(), toml::Value::Array(vec![])] {
+            assert_eq!(locked(none), None);
+        }
+        for invalid in [
+            1.into(),
+            "regex==1.0".into(),
+            "regex[extra]".into(),
+            vec!["--no-binary"].into(),
+            toml::Value::Array(vec![1.into()]),
+        ] {
+            let opts = allow_builds_options(invalid);
+            assert!(PipxOptions::new(&opts).validate_semantic().is_err());
+        }
+    }
+
+    #[test]
+    fn allow_builds_forbids_every_package_it_does_not_name() {
+        let graph = ["click", "regex"];
+        let args = |value: toml::Value| {
+            let opts = allow_builds_options(value);
+            let allowed = PipxOptions::new(&opts).allow_builds().unwrap();
+            (
+                allowed.lock_args().join(" "),
+                allowed.sync_args(graph.into_iter()).join(" "),
+            )
+        };
+        assert_eq!(
+            args(false.into()),
+            ("--no-build".into(), "--no-build".into())
+        );
+        assert_eq!(args(true.into()), (String::new(), String::new()));
+        assert_eq!(
+            args("Regex".into()),
+            (
+                "--no-build --no-binary-package regex".into(),
+                "--no-build-package click".into()
+            )
+        );
+        // A name the graph does not hold allows nothing.
+        assert_eq!(args("other".into()).1, "--no-build");
     }
 
     #[test]

@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# `allow_builds` lets a locked graph build the packages it names, and no others,
+# where no wheel fits. `mise-native-dep` has a wheel for another platform and a
+# source distribution; `mise-source-cli` has only a source distribution.
+mise install uv@0.12.10 python@3.12.11
+python3 "$ROOT/e2e/fixtures/pypi/server.py" "$PWD/index" &
+server_pid=$!
+trap 'kill "$server_pid"' EXIT
+for _ in {1..100}; do
+  [[ -s index/port ]] && break
+  sleep 0.1
+done
+port=$(cat index/port)
+
+# write_config <tool> <options after the version>
+write_config() {
+  cat >mise.toml <<EOF_CONFIG
+[tools]
+uv = "0.12.10"
+python = "3.12.11"
+"pypi:$1" = { version = "1.0.0"$2 }
+[settings]
+lockfile = true
+minimum_release_age = "0"
+pypi.registry_url = "http://127.0.0.1:$port/simple/{}/"
+EOF_CONFIG
+  mise trust
+}
+reset_lock() {
+  rm -rf mise.lock .mise
+}
+
+# Without the option, or with another package named, there is no graph.
+for options in '' ', allow_builds = ["mise-lock-dep"]'; do
+  reset_lock
+  write_config mise-native-cli "$options"
+  # shellcheck disable=SC2016
+  assert_contains "mise lock 2>&1" 'without building distributions that `allow_builds` does not name'
+  assert_fail "test -d .mise/locks/pypi-mise-native-cli"
+done
+
+# Naming it locks the source distribution beside the wheel, and a locked install
+# builds it. The name need not be spelled as the graph spells it.
+reset_lock
+write_config mise-native-cli ', allow_builds = ["Mise_Native.Dep"]'
+mise lock
+sidecar=$(find .mise/locks/pypi-mise-native-cli -name uv.lock)
+assert_contains "cat $sidecar" "mise_native_dep-1.0.0.tar.gz"
+assert_contains "cat $sidecar" "mise_native_dep-1.0.0-cp310-cp310-win32.whl"
+assert_contains "cat mise.lock" "mise-native-dep"
+mise install --locked
+assert "mise x -- native-cli" "native"
+site_packages=$(dirname "$(find "$(mise where pypi:mise-native-cli)/" -name mise_native_dep.py)")
+assert_contains "cat $site_packages/mise_native_dep.py" "source-built"
+
+# The release-age cutoff holds for what the build needs, which no graph records,
+# although the tool is pinned to an exact version. The index gives no upload times.
+sed -i.bak 's/^minimum_release_age = .*/minimum_release_age = "7d"/' mise.toml
+assert_fail "UV_CACHE_DIR=$PWD/cutoff-cache mise install --locked --force pypi:mise-native-cli" "gives no upload time for"
+
+# The approval comes from the config: the lockfile alone does not carry it.
+write_config mise-native-cli ''
+assert_fail "mise install --locked --force pypi:mise-native-cli" "is not in the lockfile"
+
+# A hash that does not match the source distribution stops the install.
+write_config mise-native-cli ', allow_builds = ["Mise_Native.Dep"]'
+sed -i.bak '/mise_native_dep-1.0.0.tar.gz/s/sha256:[0-9a-f]\{8\}/sha256:00000000/' "$sidecar"
+rm "$sidecar.bak"
+mise lock
+assert_fail "UV_CACHE_DIR=$PWD/empty-cache mise install --locked --force pypi:mise-native-cli" "Hash mismatch"
+
+# Safe mode does not run a build to read metadata while locking.
+reset_lock
+write_config mise-source-cli ', allow_builds = ["mise-source-cli"]'
+UV_CACHE_DIR="$PWD/safe-cache" MISE_SAFE=1 mise lock
+assert_fail "test -d .mise/locks/pypi-mise-source-cli"
+
+# A tool that publishes no wheel at all can be locked, by name or with `true`.
+for allowed in '["mise-source-cli"]' true; do
+  reset_lock
+  write_config mise-source-cli ", allow_builds = $allowed"
+  mise lock
+  assert_succeed "test -d .mise/locks/pypi-mise-source-cli"
+  mise install --locked --force pypi:mise-source-cli
+  assert_contains "mise where pypi:mise-source-cli" "~uv~"
+  assert "mise x -- source-cli" "source-built"
+done
+
+# A failure that is not about wheels, which uv reports with status 2, does not
+# lead to a second attempt that allows builds.
+mkdir bin
+cat >bin/uv <<'EOF_UV'
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "uv 0.12.10"
+  exit 0
+fi
+echo "$*" >>"$UV_CALLS"
+exit "$UV_STATUS"
+EOF_UV
+chmod +x bin/uv
+export PATH="$PWD/bin:$PATH" UV_CALLS="$PWD/uv-calls"
+sed -i.bak '/^uv = /d' mise.toml
+for status in 2 1; do
+  reset_lock
+  rm -f "$UV_CALLS"
+  UV_STATUS=$status mise lock
+  if [[ $status == 2 ]]; then
+    assert "grep -c '^lock' $UV_CALLS" "1"
+    assert_contains "cat $UV_CALLS" "--no-build"
+  else
+    assert "grep -c '^lock' $UV_CALLS" "2"
+  fi
+done
