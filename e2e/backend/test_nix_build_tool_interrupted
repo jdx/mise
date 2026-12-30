@@ -73,8 +73,9 @@ interrupt() {
   [[ $(<log) != *Error* && $(<log) != *ailed* ]] || fail "[$*] showed an error: $(<log)"
 }
 
-# While it gets Go modules, from a server that says nothing, and once it has them.
-tool gotool ", build = true"
+# While it gets Go modules, from a server that says nothing, and once it has them. The build must
+# not be done before mise gets the signal, as the next one would then have nothing to do.
+tool gotool-endless ", build = true"
 python3 - <<'PY' &
 import os, socket
 server = socket.create_server(("127.0.0.1", 0))
