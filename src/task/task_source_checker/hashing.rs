@@ -55,9 +55,16 @@ pub(super) fn file_metadatas(
         return Ok(vec![]);
     }
     // A directory name that `^` expansion escaped, such as `lib[[]1[]]`, is no literal path.
-    let (patterns, paths): (Vec<&String>, Vec<&String>) = patterns_or_paths
+    let (mut patterns, paths): (Vec<&String>, Vec<&String>) = patterns_or_paths
         .iter()
         .partition(|p| is_glob_pattern(p) || has_escaped_bracket(p));
+    // `?` and `[` are glob syntax to the matcher but can also be part of a file's name, so an
+    // entry with no other glob syntax is looked up both ways.
+    patterns.extend(
+        paths
+            .iter()
+            .filter(|path| path.contains(['?', '[']) && globset::Glob::new(path).is_ok()),
+    );
 
     let mut metadatas = BTreeMap::new();
     let mut expanded_patterns = vec![];
@@ -302,6 +309,36 @@ mod tests {
     use crate::task::task_source_checker::{
         build_source_matcher, glob_walk_pruned, source_glob_patterns,
     };
+
+    #[test]
+    fn question_marks_and_character_classes_select_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root)?;
+        for name in ["command1.ts", "command2.ts", "command3.ts", "other.ts"] {
+            fs::write(root.join(name), "")?;
+        }
+        fs::write(temp.path().join("[id].ts"), "")?;
+        let selected = |source: &str| -> Result<Vec<String>> {
+            let sources = [source.to_string()];
+            let matcher = build_source_matcher(&root, &root, &sources);
+            let patterns = source_glob_patterns(&sources);
+            let pruner = DirPruner::for_sources(&matcher, &root, &sources);
+            Ok(get_file_metadatas(&root, &patterns, &matcher, &pruner)?
+                .iter()
+                .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect())
+        };
+        let all = ["command1.ts", "command2.ts", "command3.ts"];
+        assert_eq!(selected("command*.ts")?, all);
+        assert_eq!(selected("command?.ts")?, all);
+        assert_eq!(selected("command[12].ts")?, all[..2]);
+        // A file outside the root is still found by its literal name, and an unclosed class
+        // is no pattern.
+        assert_eq!(selected("../[id].ts")?, ["[id].ts"]);
+        assert!(selected("command[1.ts")?.is_empty());
+        Ok(())
+    }
 
     /// A directory that is both out of reach of every pattern and excluded must be skipped
     /// once; skipping it twice would also drop the siblings sorted after it.

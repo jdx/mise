@@ -375,7 +375,7 @@ async fn read_script(
 }
 
 /// mise has no completion script to give for the active version of a tool, and asking
-/// again gives the same: the tool ran and printed none, or the command line that is to
+/// again gives the same: the tool ran and printed none, with no `sources` that could change, or the command line that is to
 /// print one is not one mise runs. A timeout or a config that does not load is not this.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -496,12 +496,23 @@ async fn generate(
     // of it.
     let mut env = tools_on_path(config).await;
     env.extend(declared_env.clone());
-    let script = print(tv, &path, &argv, &env).await.wrap_err_with(|| {
-        format!(
-            "`{}`, the completion of {command} in {source}, printed no script",
-            argv.join(" ")
-        )
-    })?;
+    let script = print(tv, &path, &argv, &env)
+        .await
+        .map_err(|err| {
+            // Asking again can help here: the next edit of a source may fix the command, so
+            // the shell's loader has to stay ([`NO_SCRIPT_STATUS`]).
+            if inputs.is_some() && is_no_script(&err) {
+                jdx_err::err!("{err:#}")
+            } else {
+                err
+            }
+        })
+        .wrap_err_with(|| {
+            format!(
+                "`{}`, the completion of {command} in {source}, printed no script",
+                argv.join(" ")
+            )
+        })?;
     // The registry's command line is the one the latest release takes. An older version
     // may not know it, and some print something else and exit 0, which must not be
     // cached or read by the shell as a completion script.

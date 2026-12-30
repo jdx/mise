@@ -12,6 +12,7 @@ cat >cli/bin/mycli <<'EOF'
 #!/bin/sh
 echo "mycli $*" >>"$CALL_LOG"
 root="$(dirname "$0")/.."
+! grep -q 'syntax error' "$root"/src/words.ts || exit 1
 echo "complete -W '$(cat "$root"/src/words.ts "$root"/src/commands/*.ts 2>/dev/null | tr '\n' ' ')' mycli"
 EOF
 chmod +x cli/bin/mycli
@@ -58,6 +59,20 @@ assert "grep -c . '$CALL_LOG'" "4"
 # Edits replace the cached script instead of leaving one behind each time.
 assert "find '$MISE_CACHE_DIR' -name 'mycli.bash.*.completion' | wc -l | tr -d ' '" "1"
 
+# A command that fails while a source is broken may work after the next edit, so
+# it does not exit with 3, which would retire the shell's loader.
+echo 'syntax error' >src/words.ts
+assert_fail "mise completion bash --tool mycli" "printed no script"
+assert "mise completion bash --tool mycli >/dev/null 2>&1 || echo \$?" "1"
+echo fixed >src/words.ts
+assert "mise completion bash --tool mycli" "complete -W 'fixed ' mycli"
+
+# `?` and character classes are patterns too.
+sed -i.bak 's/^sources = .*/sources = ["src\/word[rs].ts"]/' mise.toml
+assert "mise completion bash --tool mycli" "complete -W 'fixed ' mycli"
+echo changed >src/words.ts
+assert "mise completion bash --tool mycli" "complete -W 'changed ' mycli"
+
 # Sources that match nothing are named, and the script is still printed.
 sed -i.bak 's/^sources = .*/sources = ["lib\/**"]/' mise.toml
 assert_contains "mise completion bash --tool mycli 2>&1" "sources match no files"
@@ -68,3 +83,8 @@ sed -i.bak '/^sources = /d' mise.toml
 assert "mise completion bash --tool mycli" "complete -W 'changed ' mycli"
 echo unseen >src/words.ts
 assert "mise completion bash --tool mycli" "complete -W 'changed ' mycli"
+
+# Nor can a command that fails work later, so mise says it has no script.
+sed -i.bak 's/completion {shell}/completions {shell}/' mise.toml
+echo 'syntax error' >src/words.ts
+assert "mise completion bash --tool mycli >/dev/null 2>&1 || echo \$?" "3"
