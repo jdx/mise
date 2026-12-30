@@ -361,6 +361,8 @@ groups or use the built-in ones:
 - **Waiting for a build** lists tools whose newer release has no build for a
   platform that `mise.lock` has. The group leaves those tools at their locked
   version and updates the others.
+- **Not updated past its requirements** shows the group's
+  [`bump_when`](/dev-tools/update-groups.html#bump-when) while it is false.
 - **Closed** lists [pull requests someone closed](/dev-tools/upgrade-prs.html#closed-pull-requests)
   whose updates are still the newest ones.
 - **Failed** links to the workflow run, or on GitLab to the job. The error itself
@@ -425,7 +427,9 @@ Key flags in single-PR mode:
   uv dependency manifests), root gemspecs, and project Bundler, Cargo, and uv
   config files (including Cargo config includes). Local Cargo patches outside
   tracked inputs, directory sources, and local registries are not supported in
-  PR mode; unset `UV_CONFIG_FILE` so uv reads project config.
+  PR mode; unset `UV_CONFIG_FILE` so uv reads project config. A project that sets
+  [`upgrade_providers`](/dev-tools/deps.html#upgrade-providers) runs those providers
+  instead.
 - `--pr-branch`, `--pr-base`, and `--pr-title` set the head branch (default
   `mise/upgrade`), target branch (default current branch), and pull request
   title.

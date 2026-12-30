@@ -433,6 +433,12 @@ fn load_plugins() -> MutexResult<InstallStatePlugins> {
 /// `tool_dir_name` keys the incomplete markers. Install writes them under the
 /// tool's short name, which a manifest can map to a differently named dir.
 fn scan_versions(dir: &Path, tool_dir_name: &str) -> Result<Vec<String>> {
+    scan_versions_except(dir, |key| is_incomplete_in(tool_dir_name, key))
+}
+
+/// [`scan_versions`] without the versions that `is_excluded` names by the key of their
+/// incomplete marker.
+fn scan_versions_except(dir: &Path, is_excluded: impl Fn(&str) -> bool) -> Result<Vec<String>> {
     let entries = match dir.read_dir() {
         std::result::Result::Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -468,7 +474,7 @@ fn scan_versions(dir: &Path, tool_dir_name: &str) -> Result<Vec<String>> {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| name.clone());
-                if !is_incomplete_in(tool_dir_name, &key) {
+                if !is_excluded(&key) {
                     versions.push(name);
                 }
                 continue;
@@ -489,7 +495,7 @@ fn scan_versions(dir: &Path, tool_dir_name: &str) -> Result<Vec<String>> {
         } else if !file_type.is_dir() {
             continue;
         }
-        if is_incomplete_in(tool_dir_name, &name) {
+        if is_excluded(&name) {
             continue;
         }
         versions.push(name);
@@ -1310,10 +1316,17 @@ pub(crate) fn write_backend_meta(ba: &BackendArg) -> Result<()> {
 /// Writes backend metadata to a manifest at a specific install path.
 pub(crate) fn write_backend_meta_to(ba: &BackendArg, path: &Path) -> Result<()> {
     let full = state_short(&ba.full_without_opts()).into_owned();
+    let _lock = MANIFEST_LOCK.lock().expect("MANIFEST_LOCK lock failed");
+    write_backend_meta_locked(ba, full, path)
+}
+
+/// [`write_backend_meta_to`] for a caller that holds `MANIFEST_LOCK`. It resolves
+/// `full` before taking the lock: that can wait for a scan of the installed tools,
+/// and a scan that migrates an entry waits for the lock.
+fn write_backend_meta_locked(ba: &BackendArg, full: String, path: &Path) -> Result<()> {
     let explicit = ba.records_explicit_backend();
     let opts_map = persistent_opts(ba);
 
-    let _lock = MANIFEST_LOCK.lock().expect("MANIFEST_LOCK lock failed");
     let mut manifest = read_manifest_from(path);
     let manifest_tool = ManifestTool {
         short: state_short(ba.install_short()).into_owned(),
@@ -1339,6 +1352,65 @@ pub(crate) fn write_backend_meta_to(ba: &BackendArg, path: &Path) -> Result<()> 
         }
     }
     Ok(())
+}
+
+/// Records which tool owns the directory `mise link` put a version in, when the
+/// directory does not already say so. Without a record a scan takes the
+/// directory's name for the tool's, so a link of `github:cli/cli` would belong to
+/// a tool called `github-cli-cli`. Check [`other_tool_in_directory`] first, and
+/// replace or link a version after: if the record cannot be written, nothing has changed.
+///
+/// A record of the same tool is kept, since it describes versions mise installed.
+///
+/// A tool named like its directory gets no record: a recorded backend would only
+/// stop the link from being used once the tool moves to another backend.
+pub fn record_linked_tool(ba: &BackendArg) -> Result<()> {
+    let short = state_short(ba.install_short());
+    let dir_name = crate::backend::tool_directory_name(ba.install_short());
+    let full = state_short(&ba.full_without_opts()).into_owned();
+
+    let _lock = MANIFEST_LOCK.lock().expect("MANIFEST_LOCK lock failed");
+    if *short == *directory_owner(&dir_name).as_deref().unwrap_or(&dir_name) {
+        return Ok(());
+    }
+    write_backend_meta_locked(ba, full, &manifest_path())
+}
+
+/// The other tool that the directory of `ba` is recorded for, while it has versions
+/// there. Two names can make the same directory name. The consolidated manifest keeps
+/// the entry of a tool that is no longer installed, so a record alone does not count.
+/// An unfinished version does: an install writes its record before its postinstall hook.
+/// So does a link to an installation whose receipt this user may not read.
+pub fn other_tool_in_directory(ba: &BackendArg) -> Result<Option<String>> {
+    let dir_name = crate::backend::tool_directory_name(ba.install_short());
+    let Some(owner) = directory_owner(&dir_name) else {
+        return Ok(None);
+    };
+    if *owner == *state_short(ba.install_short()) {
+        return Ok(None);
+    }
+    let dir = dirs::INSTALLS.join(&dir_name);
+    let is_hidden_install = |entry: &PathBuf| {
+        use crate::install_layout::resolver;
+        // The receipt of a link to a file cannot be looked up either, so only ask
+        // about links into the identity layout.
+        resolver::is_dir_link(entry)
+            && resolver::is_compat_link_shape(entry)
+            && resolver::link_target_hidden(entry)
+    };
+    let in_use = !scan_versions_except(&dir, |_| false)?.is_empty()
+        || file::ls(&dir)?.iter().any(is_hidden_install);
+    Ok(in_use.then_some(owner))
+}
+
+/// The tool recorded for the directory `dir_name`, looked for in the order a scan
+/// does. Read from disk rather than the memo.
+fn directory_owner(dir_name: &str) -> Option<String> {
+    let owner = read_tool_manifest_from(&dirs::INSTALLS.join(dir_name).join(".mise.backend.toml"))
+        .or_else(|| read_manifest_from(&manifest_path()).remove(dir_name))
+        .map(|tool| tool.short)
+        .or_else(|| read_legacy_backend_meta(dir_name).map(|(short, ..)| short))?;
+    Some(state_short(&owner).into_owned())
 }
 
 /// The installs directory named after `short` with its URL credentials spelled
@@ -1726,6 +1798,22 @@ pub(crate) fn try_lock_install_path(install_path: &Path) -> Result<Option<fslock
 /// file under the lockfiles cache.
 pub fn lock_tool_version(ba: &BackendArg, v: &str) -> Result<fslock::LockFile> {
     lock_tool_version_with_notice(ba, v, &|_| {})
+}
+
+/// Makes `mise link` runs into the directory of `ba` take turns, whatever versions
+/// they link, so that two tools with the same directory name cannot both find it free.
+///
+/// Take it after [`lock_tool_version`]: an install holds that lock while its
+/// postinstall hook runs, and the hook can run `mise link` for the same tool.
+///
+/// Kept with the installs, like the locks of identity-layout installations: processes
+/// that share an installs directory can have different cache directories.
+pub fn lock_tool_directory_for_link(ba: &BackendArg) -> Result<fslock::LockFile> {
+    let dir_name = crate::backend::tool_directory_name(ba.install_short());
+    let locks = dirs::INSTALLS.join(".mise").join("locks");
+    LockFile::at(&locks.join(format!("{dir_name}.link.lock")))
+        .with_callback(|lock| debug!("waiting for link lock on {}", display_path(lock)))
+        .lock()
 }
 
 /// Proof that a process belongs to the tool-level postinstall hook an install

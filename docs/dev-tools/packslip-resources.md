@@ -207,6 +207,32 @@ running `env`. A variable in `env` replaces one of the same name in the
 environment mise runs the command in. `PATH` is the exception: mise sets it for
 the command, so `env` cannot.
 
+mise caches the printed script and runs the command again when the tool's
+executable changes. When the script also depends on other files, such as the
+TypeScript modules a local CLI imports, list them in `sources`:
+
+```toml
+[settings]
+experimental = true
+
+[tools]
+"github:example/mycli" = "path:."
+
+[completions]
+mycli = { run = "mycli --completions {shell}", sources = ["src/**/*.ts", "package.json"] }
+```
+
+The next time you press Tab after one of these files is changed, added, or
+removed, mise runs the command again. Entries are paths or glob patterns, matched
+as in a task's [`sources`](/tasks/incremental-builds.html#sources), and an entry that
+starts with `!` excludes files. They are relative to the
+[config root](/configuration.html#config-root), not to the directory you are in. mise
+checks the files each time it completes the command, so keep the patterns
+narrow. `sources` works only with `run`, because mise reads a `file` each time.
+
+mise versions without `sources` reject a config that uses it, so upgrade every
+client that reads a shared mise.toml first.
+
 `false` turns a command's completions off, whether a parent config declares
 them or a packslip release ships them:
 

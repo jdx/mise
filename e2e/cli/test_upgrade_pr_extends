@@ -577,3 +577,34 @@ project_with <<<"[upgrade_prs]
 extends = \"${github/groups/broken}?ref=$sha\""
 assert_fail_contains "MISE_SAFE=1 mise upgrade --pr --dry-run 2>&1" "not a valid shared file"
 assert_not_contains "MISE_SAFE=1 mise upgrade --pr --dry-run 2>&1 || true" "s3cr3t"
+
+echo "=== bump_when asks in the group's own directory, and goes with a bump turned off ==="
+share held.toml <<'TOML'
+[upgrade_prs.groups.sub]
+dir = "sub"
+tools = ["*"]
+bump = true
+bump_when = 'semver(rust_version, ">1.97")'
+TOML
+held="${url%groups.toml}held.toml"
+project_with <<TOML
+[upgrade_prs]
+extends = "$held"
+TOML
+printf '[package]\nname = "root"\nrust-version = "1.100"\n' >Cargo.toml
+printf '[package]\nname = "sub"\nrust-version = "1.97"\n' >sub/Cargo.toml
+bump() {
+  mise upgrade --pr --dry-run --json 2>/dev/null | jq -c '.[] | [.group, .settings.bump, .bump_waits_for]'
+}
+export -f bump
+assert "bump" '["sub",false,"semver(rust_version, \">1.97\")"]'
+sed -i 's/1\.97/1.98/' sub/Cargo.toml
+assert "bump" '["sub",true,null]'
+project_with <<TOML
+[upgrade_prs]
+extends = "$held"
+
+[upgrade_prs.groups.sub]
+bump = false
+TOML
+assert "bump" '["sub",false,null]'

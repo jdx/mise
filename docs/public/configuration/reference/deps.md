@@ -8,6 +8,7 @@ Type: `table`, experimental
 configure deps providers.
 
 - `deps.disable` (`string[]`): Disable specific deps providers.
+- `deps.upgrade_providers` (`string[]`): Providers `mise deps upgrade` runs when it names none, such as "npm" or "github-actions", instead of the detected ones.
 - `deps.npm` (`table`): Prepare provider configuration.
 - `deps.npm.auto` (`boolean`): Auto-run before `mise x` and `mise run`. Default: `false`.
 - `deps.npm.run` (`string`): Command to run when stale.
