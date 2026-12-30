@@ -41,6 +41,12 @@ case $1 in
   slow) trap 'echo got TERM; work; echo done; exit 0' TERM ;;
   deaf) trap 'echo got TERM' TERM ;;
   end) exit 0 ;;
+  own) exec "{sys.executable}" -c 'import os, signal
+os.setsid()
+for name in "TERM", "HUP":
+    signal.signal(getattr(signal, "SIG" + name), lambda *_, name=name: (print("got", name, flush=True), os._exit(0)))
+print("READY", flush=True)
+while True: signal.pause()' "$0" ;;
   background) (trap '' TERM HUP; while :; do :; done) & ;;
   closed)
     # As Python does it for each process that it starts. Later this one needs its files.
@@ -216,6 +222,12 @@ for sandbox in "" ${linux:+--sandbox}; do
     rm "$store"/.mise-running-*
   fi
 done
+
+# This program is in a session of its own, so it only gets the signal from mise.
+if [[ $linux ]]; then
+  stop group SIGTERM own "-15 fast" "got TERM"
+  nothing_left "TERM to the group, without the program"
+fi
 
 # What the program leaves in the background goes on, and the marker stays until it ends.
 stop mise SIGTERM background "-15 fast" ""

@@ -325,8 +325,9 @@ pub(in super::super::super) fn clean(using: Option<&str>) {
         Ok(found) => found,
         Err(err) => return debug!("Skipping cleanup of Nix builds: {err:#}"),
     };
-    for root in roots {
-        tell_old_markers(&root, now);
+    // They share the system store, so only one of them tells about that.
+    for (index, root) in roots.into_iter().enumerate() {
+        tell_old_markers(&root, now, index == 0);
         let mut errors = match remove_unfinished(&root, false) {
             Ok((_, errors)) => errors,
             Err(err) => vec![err],
@@ -365,12 +366,13 @@ fn remove_ended_markers(root: &Path, pass: Pass) -> Result<()> {
 }
 
 /// Tell the user if something stops the automatic cleanup that only they can remove.
-fn tell_old_markers(root: &Path, now: SystemTime) {
+fn tell_old_markers(root: &Path, now: SystemTime, system: bool) {
     let runtime = root.join("runtime");
     if let Err(err) = remove_ended_markers(root, Pass::Automatic) {
         debug!("Can't remove markers in {}: {err:#}", runtime.display());
     }
-    let stores = marked_stores(root);
+    let mut stores = marked_stores(root);
+    stores.retain(|store| system || store != Path::new(jdix_store::system::STORE));
     let stores: Vec<_> = stores.iter().map(PathBuf::as_path).collect();
     match super::super::runtime::old_markers(&runtime, &stores, now) {
         Ok(Some(message)) => warn!("{message}"),
