@@ -542,8 +542,10 @@ fn names(root: &Path, exclude_path: &[PathBuf]) -> Result<BTreeSet<String>> {
 #[derive(Debug, PartialEq)]
 enum Choice<'a> {
     Keep,
-    /// A newer release cannot be dated, or none is old enough yet.
+    /// No newer release is old enough yet, or none can be read.
     Defer,
+    /// A newer release cannot be dated.
+    Undated,
     /// Move to this release, with this requirement.
     Move(&'a Release, String),
 }
@@ -629,7 +631,7 @@ async fn choose<'a>(
                     young.push(release);
                     continue;
                 }
-                None => return Ok(Choice::Defer),
+                None => return Ok(Choice::Undated),
             }
         }
         let allowed = Requirement::parse(&dep.version).is_some_and(|r| r.allows(&release.version));
@@ -717,12 +719,14 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                 to: dep.version.clone(),
                 breaking: false,
                 deferred: true,
+                undated: false,
                 shown: None,
                 release: None,
             };
             match choice {
                 Choice::Keep => continue,
                 Choice::Defer => {}
+                Choice::Undated => change.undated = true,
                 Choice::Move(release, requirement) => {
                     let old = current.as_deref().and_then(version);
                     let old = old.or_else(|| base(&dep.version));

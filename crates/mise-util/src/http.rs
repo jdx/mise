@@ -431,6 +431,30 @@ impl std::fmt::Display for GithubRateLimited {
 
 impl std::error::Error for GithubRateLimited {}
 
+/// A GitHub 401, or a 403 that is not a rate limit: what the request asked for
+/// needs a token, or one that may do more. It carries the whole message, which
+/// has no `reqwest::Error` to read the status from.
+#[derive(Debug)]
+struct GithubRefused(String);
+
+impl std::fmt::Display for GithubRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GithubRefused {}
+
+/// Whether GitHub refused a request for want of a token, or of a permission the
+/// token does not have. Not for a rate limit, nor for what a mirror answered,
+/// unless its URL is one of GitHub's API (`/api/v3/`): that passes on what GitHub
+/// says.
+pub fn is_github_refusal(err: &Report) -> bool {
+    // GitHub does not always send the headers that tell a secondary limit.
+    err.downcast_ref::<GithubRefused>()
+        .is_some_and(|refused| !refused.0.contains("secondary rate limit"))
+}
+
 /// A response whose status is outside HTTP's 100–599 range.
 ///
 /// reqwest's `error_for_status` only flags 4xx and 5xx, so a status such as
@@ -3849,7 +3873,10 @@ fn github_unauthorized_report(
     } else {
         String::new()
     };
-    err!("{status_error}\ngithub auth: {auth}\ngithub response: {body}{hint}")
+    GithubRefused(format!(
+        "{status_error}\ngithub auth: {auth}\ngithub response: {body}{hint}"
+    ))
+    .into()
 }
 
 fn github_forbidden_report(
@@ -3869,7 +3896,7 @@ fn github_forbidden_report(
     if rate_limited {
         return GithubRateLimited(message).into();
     }
-    err!("{message}")
+    GithubRefused(message).into()
 }
 
 /// Whether a GitHub 403 is a rate limit rather than a refusal.
@@ -3961,6 +3988,13 @@ pub fn error_code(e: &Report) -> Option<u16> {
         .and_then(reqwest::Error::status)
     {
         return Some(status.as_u16());
+    }
+    // GitHub's 401 and 403 are never one, though the message has the URL, and an
+    // owner or a repository can have 404 in its name.
+    if e.downcast_ref::<GithubRefused>().is_some()
+        || e.downcast_ref::<GithubRateLimited>().is_some()
+    {
+        return None;
     }
     if e.to_string().contains("404") {
         // TODO: not this when I can figure out how to use eyre properly

@@ -204,6 +204,7 @@ fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
         to: after[3].to_owned(),
         breaking,
         deferred: false,
+        undated: false,
         shown: Some((shown(&before), shown(&after))),
         release,
     })
