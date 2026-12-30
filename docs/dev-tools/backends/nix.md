@@ -291,13 +291,15 @@ learns their names, and checks them against the hash in nixpkgs. It respects `GO
 any name is sent. [Flakes](#local-builds) still need your approval for modules.
 
 `mise lock` never builds. `nix.local_builds = false` also forbids these builds.
-When the tool works, mise deletes the compilers and other inputs of the build, unless
+After the build, mise deletes its compilers and other inputs, unless
 `MISE_NIX_AUTO_GC=0` or `MISE_NIX_ROOT` is set. A finished build stays for at least 7 days
-after you last built or installed it, also if you uninstall the tool. After that, once no
-tool uses it, the automatic [cleanup](#cleanup) removes it; `mise nix store gc` does not. If
-mise is killed during a build, the next cleanup, the next build that starts, or
-`mise nix store gc` removes the files that the build has in mise's store. If it is killed
-later, while it deletes the inputs, only the automatic cleanup removes the rest.
+after you last built or installed it. After that, once no installed tool uses it, the
+[cleanup](#cleanup) removes it. If the whole folder of installed tools is missing, as with
+`MISE_INSTALLS_DIR` on a disk that is not mounted, the builds of its tools stay. If a
+finished build has no program to run, the install fails, and installing it again fails the
+same way without a new build until the cleanup has removed the old one. If mise is killed
+during a build or a cleanup, the next cleanup removes what is left in mise's store.
+`mise nix store gc` does all of this too.
 
 On macOS the build itself runs on until it is done, also after Ctrl-C, but mise does not
 use its result. Until then, installing the same tool again fails and says that the builder
@@ -500,6 +502,32 @@ these limits in mind when locking with mise:
   GitLab input can be locked, while `mise nix build` evaluates GitHub inputs
   and NixOS release archives).
 
+#### Separate pins below a dependency {#separate-pins}
+
+A dependency can say in its `flake.nix` that an input of its own dependency
+follows another one, for example `inputs.overlay.inputs.nixpkgs.follows =
+"nixpkgs"`. After an override with Nix or `jdix`, `flake.lock` can pin a separate
+nixpkgs there instead. Like Nix, mise uses the pin and warns:
+
+```text
+mise WARN  input 'dep/overlay/nixpkgs' of '~/src/app' is locked to 'github:NixOS/nixpkgs/<rev>', but the flake.nix of 'dep' has it follow 'dep/nixpkgs'. Run `mise nix update dep --flake /home/me/src/app` to update 'dep' and lock its inputs as declared
+```
+
+The `overlay` in this example may then use another nixpkgs than the author of
+`dep` intended. Every command that evaluates the flake or uses its shell warns
+once. In a terminal with `mise activate`, the prompt warns when it loads a
+[`[flake]`](#project-flake) shell, and commands that reuse this shell don't
+repeat it. A new terminal, another shell, or a changed `flake.lock` warns again.
+
+Without the warning, mise does not use the pin: with `--quiet` or
+`log_level = "error"`, commands refuse the lock and
+[`mise activate`](#project-flake) leaves the shell out until a prompt can warn.
+If your own `flake.nix` has the `follows`, a lock that differs from it is always
+an error.
+
+mise does not save an evaluation with such a pin, so commands evaluate the flake
+again each time, except for a [`[flake]`](#project-flake) shell that has not changed.
+
 ### Use a flake dev shell in a project {#project-flake}
 
 Name the flake's development shell in the project's `mise.toml`:
@@ -554,8 +582,9 @@ is off or because they run through a shim, behave like the prompt.
 **Code never runs on entry.** mise does nothing with the flake before you trust
 the project. The flake's `shellHook` does not run, and variables and functions
 that make programs load code, such as `BASH_ENV`, `PAGER`, and `LD_PRELOAD`, are
-left out and listed in a warning. To run the hook, ask for it for one command
-with [`mise exec --flake --hook`](#flake-layer).
+left out. mise lists them when it prepares the shell and when you enter the
+project. To run the hook, ask for it for one command with
+[`mise exec --flake --hook`](#flake-layer).
 
 `MISE_FLAKE` selects a shell for a whole terminal, whatever project you are in.
 It takes the same reference as `--flake` and, like it, goes
@@ -578,14 +607,40 @@ mise shell --unset --flake  # back to what the project selects
   used it for 30 days. If you prepare more shells than mise has room for, the
   ones that were prepared earlier can need another `mise install`.
 - Some flakes read or list a whole directory, such as `src = ./.`, or read their
-  own Git revision. Commands check those again on every run, and the prompt can
-  miss changes there. It also does not notice files you add to or remove from
-  the Git index.
+  own Git revision. Commands compare the whole source for those on every run, and
+  evaluate the flake again if it changed. The prompt can miss changes there. It
+  also does not notice files you add to or remove from the Git index.
 - A task with `sources` does not run again just because the shell changed, as
   with a tool that `mise.lock` updates. Add `flake.nix` and `flake.lock` to its
   `sources` if its outputs depend on the shell.
 - Commands and tasks with [sandbox](/sandboxing.html) restrictions run without
   the shell, with a warning.
+
+**What is checked when.** mise verifies every package of the shell when it
+downloads or builds it, and all of them again on each `mise install`. Other
+commands don't check the package files:
+
+| Command                             | Evaluates the flake          | Checks the package files               |
+| ----------------------------------- | ---------------------------- | -------------------------------------- |
+| Prompt of `mise activate`           | Never                        | Never                                  |
+| `mise exec`, `mise run`, `mise env` | If something it read changed | Only if they have to prepare the shell |
+| `mise install`                      | If something it read changed | Always                                 |
+
+Commands have to prepare the shell if it is another one than before, if
+[`nix.local_builds`](/dev-tools/backends/nix.html#nix.local_builds) changed or mise was
+updated, and with `--hook`. A flake that fetches sources which `flake.lock` doesn't
+have is evaluated by every command that compares the source.
+
+If a program of the shell stopped working, for example after a disk error, run
+`mise install`. It finds files that changed and replaces them. If the damage is in
+a package that mise built itself, it stops and says which file to delete so that
+the package is built again.
+
+An edit that doesn't change the shell, such as one in a README, doesn't prepare
+it again. The shell is the same if the evaluation gives the same derivation, so
+this also covers everything that the shell takes from the project. `mise install`
+after such an edit does prepare it again, and also builds the packages again that
+are not in the cache.
 
 ### Add a flake dev shell to one command {#flake-layer}
 
@@ -710,8 +765,12 @@ Like Nix, `mise nix build`, `mise nix run`, `mise nix dev`, and `--flake`
 download every available object from `cache.nixos.org`, fetch uncached fixed
 outputs (such as source tarballs) over HTTPS and verify their pinned hashes,
 and build remaining derivations locally in a sandbox with no network,
-credentials, or home directory (Bubblewrap on Linux, Seatbelt on macOS). mise
-lists what it plans to download and build before starting.
+credentials, or home directory (Bubblewrap on Linux, Seatbelt on macOS). Before
+starting, mise lists what it plans to download and says how many packages it
+builds. It then names each build as it starts. A build that runs for long shows
+the last line of its output from time to time. If a build fails, mise shows the
+last lines and where the whole log is. To see all output, use `--verbose`. mise
+only gets the first 64 KiB of a line, and says so where the rest is missing.
 
 There is one exception to the missing network: dependencies that mise cannot
 download itself, such as npm packages, are downloaded by their own builder and
@@ -881,7 +940,8 @@ unused packages stay on disk.
 
 [`mise nix store gc`](/cli/nix/store/gc.html) runs store cleanup on demand with
 the same 7-day grace period, removing up to 32 objects per store per run. It also removes and
-lists all old local builds that the automatic cleanup would remove over time.
+lists everything else that the automatic cleanup would remove over time: unused build outputs,
+old local builds and the inputs of [built tools](#build-tools).
 `--dry-run` only counts the objects and lists the builds, without deleting anything or advancing
 the grace timer. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
 

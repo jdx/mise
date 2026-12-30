@@ -12,7 +12,8 @@ export MISE_NIX_ROOT
 # shellcheck source=e2e/fixtures/nixpkgs.sh
 source "$ROOT/e2e/fixtures/nixpkgs.sh"
 
-# `split` has another version on Linux arm64, and `absent` does not evaluate there.
+# `split` has another version on Linux arm64, nixpkgs has no `absent` for it, and an evaluation
+# of `failed` stops with an error there.
 MISE_NIXPKGS_NAR="$PWD/arm64.nar"
 MISE_NIXPKGS_NAR_HASH="$(python3 - "$MISE_NIXPKGS_NAR" <<'PY'
 import base64, hashlib, sys
@@ -30,6 +31,7 @@ in {
   sample = mk "sample" "2.3";
   split = mk "split" (if arm then "1.1" else "1.0");
   absent = if arm then throw "unsupported system" else mk "absent" "3.0";
+  failed = mk "failed" (if arm then "4" + 0 else "4.0");
 }"""
 nar = bytearray()
 for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
@@ -75,6 +77,24 @@ if [[ $MISE_PLATFORM == linux-arm64* ]]; then
   assert_fail_contains "mise lock $platforms" "failed to resolve nix:absent@3.0"
 else
   assert_contains "mise lock $platforms 2>&1" "nix:absent@3.0 is not available for linux-arm64: pinned nixpkgs does not provide it there"
+  assert "grep -c '^nix_record = ' mise.lock" "2"
+fi
+
+# An evaluation that fails says nothing about Linux arm64, so mise does not lock it as unsupported.
+request failed 4.0
+reason="cannot use nix:failed: cannot evaluate nixpkgs: "
+if [[ $MISE_PLATFORM != linux-arm64* ]]; then
+  reason="leave that out with the tool's \`os\` option: $reason"
+fi
+assert_fail_contains "mise lock $platforms" "$reason"
+assert_fail "test -e mise.lock"
+if [[ $MISE_PLATFORM != linux-arm64* ]]; then
+  assert_contains "MISE_LOCKFILE_MODE=merge mise lock $platforms 2>&1" "$reason"
+  assert "grep -c '^nix_record = ' mise.lock" "2"
+  assert_fail "grep -E 'unsupported_platforms|linux-arm64' mise.lock"
+  printf '[tools]\n"nix:failed" = { version = "4.0", os = ["linux/x64", "macos"] }\n' >mise.toml
+  rm mise.lock
+  assert_succeed "mise lock $platforms"
   assert "grep -c '^nix_record = ' mise.lock" "2"
 fi
 

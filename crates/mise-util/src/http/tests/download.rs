@@ -577,9 +577,9 @@ async fn test_download_total_timeout_bounds_trickling_response() {
     let url = format!("http://127.0.0.1:{port}/artifact.tar.gz");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("artifact.tar.gz");
-    // The server sends a byte every 10ms, so the 100ms idle read timeout
-    // never fires. The separate total budget must still end the download.
-    let client = Client::new(Duration::from_millis(100), ClientKind::Http).unwrap();
+    // The server never stops sending, so only the total budget can end the
+    // download.
+    let client = trickling_client();
     let started_at = Instant::now();
     let result = tokio::time::timeout(
         Duration::from_secs(5),
@@ -601,13 +601,19 @@ async fn test_download_total_timeout_bounds_trickling_response() {
     let message = err.to_string();
 
     assert!(started_at.elapsed() < Duration::from_secs(5));
-    assert!(message.contains("HTTP download timed out after 500.0ms"));
-    assert!(message.contains(&url));
-    assert!(message.contains("attempt 1"));
-    assert!(message.contains("bytes received"));
-    assert!(!message.contains("attempt 1, 0 bytes received"));
-    assert!(message.contains("http_download_timeout"));
-    assert!(message.contains("MISE_HTTP_DOWNLOAD_TIMEOUT"));
+    assert!(
+        message.contains("HTTP download timed out after 500.0ms"),
+        "{message}"
+    );
+    assert!(message.contains(&url), "{message}");
+    assert!(message.contains("attempt 1"), "{message}");
+    assert!(message.contains("bytes received"), "{message}");
+    assert!(
+        !message.contains("attempt 1, 0 bytes received"),
+        "{message}"
+    );
+    assert!(message.contains("http_download_timeout"), "{message}");
+    assert!(message.contains("MISE_HTTP_DOWNLOAD_TIMEOUT"), "{message}");
     assert!(is_unavailable(&err));
     assert!(!is_transient(&err));
     assert!(!path.exists());

@@ -104,7 +104,7 @@ fn uses_input(lock: &str, closure: &FlakeClosure) -> Result<bool> {
 /// Not having the inputs of a build, whether they are missing or wrong.
 #[derive(Debug, thiserror::Error)]
 #[error("verifying locked flake inputs for a local build")]
-struct Unverified;
+pub(super) struct Unverified;
 
 /// Whether `err` is about an input that isn't what the lock says, so that a new
 /// build would need it, too.

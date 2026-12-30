@@ -126,14 +126,16 @@ impl HookEnv {
             // Activation forces its first run, which skips should_exit_early, but that
             // run is still the shell's entry into the current directory.
             hook_env::schedule_dir_change_hooks();
-        } else if hook_env::should_exit_early(slow_path_watch_files, self.reason) {
+        } else if hook_env::should_exit_early(slow_path_watch_files, self.reason)
+            && !crate::flake::can_load_now(!self.quiet)
+        {
             trace!("should_exit_early true");
             return Ok(());
         }
         time!("should_exit_early false");
         // Only what an earlier command prepared: a prompt evaluates, downloads
         // and builds nothing, and a broken flake is a message.
-        let mut flake = crate::flake::activation(&config);
+        let mut flake = crate::flake::activation(&config, !self.quiet);
         ts.flake = flake.env.take();
         time!("flake shell");
         let old_patches = hook_env::clear_old_env_patches(&*shell);
@@ -286,7 +288,11 @@ impl HookEnv {
         .await?;
         let flake_notices = match flake.watch.as_mut() {
             Some(watch) => watch.show(&flake.notices, PREV_SESSION.flake.as_ref()),
-            None => flake.notices.iter().map(String::as_str).collect(),
+            None => flake
+                .notices
+                .iter()
+                .map(|notice| notice.text.as_str())
+                .collect(),
         };
         session.env_only = self.env_only;
         session.flake = flake.watch;
@@ -348,6 +354,8 @@ impl HookEnv {
                     Some(hook_env::replay::NOT_CACHEABLE)
                 } else if !daemon_commands.is_empty() {
                     Some("it starts daemons")
+                } else if flake.needs_warning {
+                    Some("the flake shell needs a warning")
                 } else {
                     None
                 };

@@ -34,4 +34,3 @@ jobs:
     secrets:
       FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
       MISE_GH_TOKEN: ${{ secrets.MISE_GH_TOKEN }}
-      MISE_VERSIONS_API_SECRET: ${{ secrets.MISE_VERSIONS_API_SECRET }}

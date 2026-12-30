@@ -91,7 +91,7 @@ semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "3"
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
-sevenz-rust2 = "0.28"
+sevenz-rust2 = "0.29"
 sha1 = "0.11"
 sha2 = "0.11"
 shell-escape = "0.1"
@@ -124,7 +124,7 @@ urlencoding = "2"
 versions = { version = "8", features = ["serde"] }
 walkdir = "3"
 which = "8"
-xx = { version = "2", default-features = false, features = ["glob"] }
+xx = { version = "3", default-features = false, features = ["glob"] }
 xz2 = "0.1"
 yaml-edit = "0.3"
 zip = { version = "9", default-features = false, features = ["deflate"] }

@@ -4,23 +4,24 @@
 //! A finished build goes if nothing used it for [GRACE], and
 //!
 //! - a build of the same package or shell from other sources was used later, or
-//! - the folder of the project is gone.
+//! - the folder of the project is gone, or
+//! - it was for a `nix:` tool, and no installed one links to it.
 //!
-//! So the last one stays as long as its project, for offline use and to relocate its output
+//! So of a flake the last one stays as long as its project, for offline use and to relocate its output
 //! again. One without a record, from a mise that made none, stays too, and so does one with
 //! a time in the future, from a clock that was wrong.
 use super::super::super::generation::{self, Origin};
-use super::{GRACE, REMOVING, Records, TRANSFORM, older, open_dir, points_into, prefix_id};
+use super::{
+    Errors, GRACE, MARKER, Pass, REMOVING, Records, TRANSFORM, delete, is_missing, older,
+    prefix_id, unused,
+};
 use crate::backend::nix_backend::{gc, roots};
-use jdx_err::{Result, ensure};
+use jdx_err::{Result, WrapErr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-
-/// Builds removed per automatic pass. One can run after each new build, so it keeps up.
-const BATCH: usize = 8;
 
 /// A directory in `runtime/local`, for one version of the sources.
 struct Selection {
@@ -30,19 +31,42 @@ struct Selection {
     pinned: Option<String>,
     /// What it was built from, and when it was last used.
     used: Option<(Origin, SystemTime)>,
+    /// Whether the build that the pin names is there.
+    is_finished: bool,
+    /// See [generation::is_only_result].
+    is_only_result: bool,
 }
 
 impl Selection {
-    /// `None` if it can't be told what is in it. It stays then.
-    fn read(dir: PathBuf, pins: &Path, now: SystemTime) -> Option<Self> {
-        let key = dir.file_name()?.to_str()?;
-        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
+    /// `None` if `dir` is not one, or has gone since. An error if anything that decides what can
+    /// go can't be read. Then this one has to stay, and it can't be told what it replaced.
+    fn read(dir: PathBuf, pins: &Path, now: SystemTime) -> Result<Option<Self>> {
+        let key = dir.file_name().and_then(|name| name.to_str());
+        let is_key = |key: &&str| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit());
+        let Some(key) = key.filter(is_key) else {
+            return Ok(None);
+        };
+        if is_missing(&dir) {
+            return Ok(None);
         }
-        roots::private(&dir).ok()?;
+        roots::private(&dir)?;
         let pin = pins.join(key);
-        let pinned = generation::pinned_generation(&pin).ok()?;
-        let used = Origin::read(&dir).map(|(origin, used)| {
+        let pinned = generation::pinned_generation(&pin)?;
+        let is_finished = match &pinned {
+            Some(id) => {
+                let receipt = dir.join(id).join("receipt");
+                match receipt.metadata() {
+                    Ok(meta) => meta.is_file(),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(err) => {
+                        return Err(err).wrap_err_with(|| format!("reading {}", receipt.display()));
+                    }
+                }
+            }
+            None => false,
+        };
+        let is_only_result = generation::is_only_result(&dir)?;
+        let used = Origin::read(&dir)?.map(|(origin, used)| {
             // mise 2026.12.21 and older don't record a use, but every version reads the
             // receipt. Many file systems note that about once a day, some never do.
             let read = (pinned.as_ref())
@@ -51,12 +75,25 @@ impl Selection {
                 .filter(|read| *read <= now);
             (origin, read.map_or(used, |read| read.max(used)))
         });
-        Some(Self {
+        Ok(Some(Self {
             dir,
             pin,
             pinned,
             used,
-        })
+            is_finished,
+            is_only_result,
+        }))
+    }
+
+    /// Whether only the record of what it was built from is left, as of a removal that was
+    /// interrupted.
+    fn is_bare(&self) -> bool {
+        let is_missing = is_missing(&self.pin.with_extension("build"));
+        is_missing
+            && self.pinned.is_none()
+            && fs::read_dir(&self.dir).is_ok_and(|mut entries| {
+                entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == Origin::FILE))
+            })
     }
 
     fn describe(&self, reason: &Reason) -> String {
@@ -67,13 +104,12 @@ impl Selection {
             (Reason::Gone, Some((origin, _))) => {
                 format!("a build of {origin}, as that folder is gone")
             }
+            (Reason::Tool, Some((origin, _))) => {
+                let output = origin.output.as_deref().unwrap_or("a tool");
+                format!("the build of {output}, as no installed tool uses it")
+            }
             _ => format!("what an interrupted cleanup left in {}", self.dir.display()),
         }
-    }
-
-    fn is_finished(&self) -> bool {
-        let id = self.pinned.as_ref();
-        id.is_some_and(|id| self.dir.join(id).join("receipt").is_file())
     }
 
     /// Whether the output of this build is one that a mise made which recorded no links.
@@ -97,6 +133,15 @@ impl Selection {
         !records.is_some_and(|records| matches!(records.read(id), Ok(Some(_))))
     }
 
+    /// Whether this goes together with one of `outputs`, as it is all that is left of it.
+    fn goes_with(&self, outputs: &BTreeSet<String>) -> bool {
+        self.is_only_result
+            && fs::read(self.pin.with_extension("build")).is_ok_and(|bytes| {
+                let mut ids = outputs.iter();
+                ids.any(|id| bytes.starts_with(id.as_bytes()))
+            })
+    }
+
     /// Remove what refers to this build. The next one of these sources starts anew.
     fn forget(&self) -> Result<()> {
         let build = self.pin.with_extension("build");
@@ -107,7 +152,7 @@ impl Selection {
                 _ => {}
             }
         }
-        // Without its pin, only the note that its inputs are gone is left to remove.
+        // If this is interrupted later, the next build here must not count as one without inputs.
         generation::forget_emptied(&self.pin, &self.dir)?;
         match self.pin.parent() {
             Some(pins) if pins.is_dir() => gc::sync_dir(pins),
@@ -136,48 +181,70 @@ impl Selection {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Pass {
-    /// Does a little, says nothing, and nothing at all while something uses the root.
-    Automatic,
-    /// Does everything and lists it.
-    OnDemand { dry_run: bool },
-}
-
 enum Reason {
     Replaced,
     Gone,
+    /// The caller has to check that nothing links to it.
+    Tool,
     Unpinned,
 }
 
 /// Why `selection` can go, and what of it.
 type Due<'a> = (&'a Selection, Reason, Vec<PathBuf>);
 
-fn selections(root: &Path, data: &Path, now: SystemTime) -> Result<Vec<Selection>> {
+struct Selections {
+    list: Vec<Selection>,
+    /// Whether all of them could be listed and read. Another one could be the one that was used
+    /// last, so without it nothing counts as replaced.
+    complete: bool,
+}
+
+/// One that can't be listed or read adds to `errors`.
+fn selections(
+    root: &Path,
+    data: &Path,
+    now: SystemTime,
+    errors: &mut Errors,
+) -> Result<Selections> {
     let pins = data.join("nix-local-pins");
-    let mut selections = Vec::new();
+    let mut selections = Selections {
+        list: Vec::new(),
+        complete: true,
+    };
     let local = root.join("runtime/local");
     if !local.is_dir() {
         return Ok(selections);
     }
     // Not through a link, which could lead to files of the user.
     roots::private(&local)?;
-    for entry in fs::read_dir(local)? {
-        selections.extend(Selection::read(entry?.path(), &pins, now));
+    for entry in generation::entries(&local)? {
+        let selection = errors
+            .note(&local, entry.map_err(Into::into))
+            .and_then(|entry| {
+                let dir = entry.path();
+                errors.note(&dir, Selection::read(dir.clone(), &pins, now))
+            });
+        match selection {
+            Some(selection) => selections.list.extend(selection),
+            None => selections.complete = false,
+        }
     }
     Ok(selections)
 }
 
-/// What can go, as far as the files show that belong to the builds.
+/// What can go, as far as the files show that belong to the builds. One that can't be read
+/// stays, and adds to `errors`.
 fn due<'a>(
-    selections: &'a [Selection],
+    selections: &'a Selections,
+    data: &Path,
     now: SystemTime,
     using: Option<&str>,
-) -> Result<Vec<Due<'a>>> {
+    errors: &mut Errors,
+) -> Vec<Due<'a>> {
     // Of each package or shell, the finished build that was used last.
     let mut last: BTreeMap<&str, &(Origin, SystemTime)> = BTreeMap::new();
-    for used in (selections.iter())
-        .filter(|selection| selection.is_finished())
+    for used in (selections.list.iter())
+        .filter(|selection| selection.is_finished)
         .filter_map(|selection| selection.used.as_ref())
         // With a time in the future it can't be told which one was last.
         .filter(|used| used.1 <= now)
@@ -194,49 +261,86 @@ fn due<'a>(
             return None;
         }
         let newest = last.get(origin.selection.as_str());
-        if newest.is_some_and(|(newer, later)| newer.source != origin.source && later > used) {
+        let is_replaced =
+            newest.is_some_and(|(newer, later)| newer.source != origin.source && later > used);
+        if selections.complete && is_replaced {
             return Some(Reason::Replaced);
+        }
+        if origin.is_tool(data) {
+            return Some(Reason::Tool);
         }
         origin.is_gone().then_some(Reason::Gone)
     };
     let mut due = Vec::new();
-    for selection in selections {
+    for selection in &selections.list {
         let used = selection.used.as_ref();
-        if let Some(reason) = used.filter(|_| selection.is_finished()).and_then(reason) {
+        if let Some(reason) = used.filter(|_| selection.is_finished).and_then(reason) {
             due.push((selection, reason, vec![selection.dir.clone()]));
             continue;
         }
-        let trees = selection.leftovers(now)?;
-        if !trees.is_empty() {
+        // A build that is just starting holds the root.
+        if used.is_some_and(|(_, used)| now.duration_since(*used).is_ok_and(|age| age >= GRACE))
+            && selection.is_bare()
+        {
+            due.push((selection, Reason::Unpinned, vec![selection.dir.clone()]));
+            continue;
+        }
+        let trees = errors.note(&selection.dir, selection.leftovers(now));
+        if let Some(trees) = trees.filter(|trees| !trees.is_empty()) {
             due.push((selection, Reason::Unpinned, trees));
         }
     }
-    Ok(due)
-}
-
-fn is_missing(path: &Path) -> bool {
-    (path.symlink_metadata()).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    due
 }
 
 /// The outputs that an `--out-link` still leads to, by the store path they were copied from.
-/// There can be several copies of one, as another version of mise relocates it again.
-fn linked(root: &Path, records: &Records) -> Result<BTreeSet<String>> {
-    let mut linked = BTreeSet::new();
-    for entry in fs::read_dir(&records.dir)? {
-        let path = entry?.path();
-        if let Some(id) = prefix_id(&path)
-            && let Some(record) = records.read(id)?
-            && !is_missing(&root.join(id))
-            && (record.links.iter()).any(|link| points_into(Path::new(link), &root.join(id)))
-        {
-            linked.insert(record.logical);
+/// There can be several copies of one, as another version of mise relocates it again. One whose
+/// record can't be read may have a link, and adds to `errors`. `None` if it can't be told what
+/// that one was copied from.
+fn linked(root: &Path, records: &Records, errors: &mut Errors) -> Result<Option<BTreeSet<String>>> {
+    let (mut linked, mut known) = (BTreeSet::new(), true);
+    for entry in generation::entries(&records.dir)? {
+        let Some(entry) = errors.note(&records.dir, entry.map_err(Into::into)) else {
+            known = false;
+            continue;
+        };
+        let path = entry.path();
+        let Some(id) = prefix_id(&path) else {
+            continue;
+        };
+        let prefix = root.join(id);
+        if is_missing(&prefix) {
+            continue;
+        }
+        match errors.note(&path, records.read(id)) {
+            Some(Some(record)) if record.is_linked(&prefix) => {
+                linked.insert(record.logical);
+            }
+            Some(_) => {}
+            // The output itself says what it is.
+            None => {
+                let logical = fs::read_to_string(prefix.join(MARKER)).wrap_err_with(|| {
+                    format!(
+                        "can't tell which build this output is from, so all finished builds \
+                         stay. Make it and {} readable again. If that isn't possible, delete \
+                         both once nothing uses the output. What links to it then has to be \
+                         built again",
+                        path.display()
+                    )
+                });
+                match errors.note(&prefix, logical) {
+                    Some(logical) => drop(linked.insert(logical)),
+                    None => known = false,
+                }
+            }
         }
     }
-    Ok(linked)
+    Ok(known.then_some(linked))
 }
 
 /// The builds that the outputs of an `--out-link` can be relocated from again. Of several with
-/// the same output, as after a change that it doesn't depend on, the last is enough.
+/// the same output, as after a change that it doesn't depend on, the last is enough. One that
+/// still has its inputs comes before a tool's, which has only its result.
 fn needed<'a>(
     linked: &BTreeSet<String>,
     selections: &'a [Selection],
@@ -248,26 +352,55 @@ fn needed<'a>(
             && let Some(output) = &origin.output
             && linked.contains(output)
             && *used <= now
-            && selection.is_finished()
+            && selection.is_finished
         {
             // The folder decides between two of the same time.
-            let build = (*used, &*selection.dir);
+            let complete = !selection.is_only_result;
+            let build = (complete, *used, &*selection.dir);
             let last = last.entry(output).or_insert(build);
             *last = build.max(*last);
         }
     }
-    last.into_values().map(|(_, dir)| dir).collect()
+    last.into_values().map(|(.., dir)| dir).collect()
+}
+
+/// What can go: that is [due], and no link needs it.
+fn unneeded<'a>(
+    (root, data): (&Path, &Path),
+    records: Option<&Records>,
+    selections: &'a Selections,
+    now: SystemTime,
+    using: Option<&str>,
+    errors: &mut Errors,
+) -> Result<Vec<Due<'a>>> {
+    let mut due = due(selections, data, now, using, errors);
+    if due.is_empty() {
+        return Ok(due);
+    }
+    let linked = match records {
+        Some(records) => linked(root, records, errors)?,
+        None => Some(BTreeSet::new()),
+    };
+    // Without it, every finished build may be needed.
+    let needed = linked.map(|linked| needed(&linked, &selections.list, now));
+    due.retain(|(selection, reason, _)| {
+        matches!(reason, Reason::Unpinned)
+            || needed.as_ref().is_some_and(|needed| {
+                !selection.may_be_linked(root, records) && !needed.contains(&*selection.dir)
+            })
+    });
+    Ok(due)
 }
 
 /// What an interrupted removal left in the folder `records`.
-fn interrupted(records: &Path) -> Result<Vec<PathBuf>> {
-    let entries = match fs::read_dir(records) {
+pub(super) fn interrupted(records: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match generation::entries(records) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         other => other?,
     };
     let mut found = Vec::new();
-    for entry in entries {
-        let entry = entry?;
+    // [unused] lists this too, and reports what can't be listed.
+    for entry in entries.flatten() {
         if (entry.file_name().as_encoded_bytes()).starts_with(REMOVING.as_bytes()) {
             found.push(entry.path());
         }
@@ -283,93 +416,98 @@ pub(super) fn collect(
     using: Option<&str>,
     pass: Pass,
 ) -> Result<usize> {
-    let dry_run = pass == (Pass::OnDemand { dry_run: true });
-    // Without a lock, as there is nothing to do nearly every time.
-    if interrupted(&root.join("runtime/builds"))?.is_empty()
-        && due(&selections(root, data, now)?, now, using)?.is_empty()
-    {
+    let dry_run = pass.is_dry_run();
+    // Without the root, as there is nothing to do nearly every time.
+    if interrupted(&root.join("runtime/builds"))?.is_empty() {
+        let records = Records::existing(root)?;
+        let mut errors = Errors::default();
+        let selections = selections(root, data, now, &mut errors)?;
+        let place = (root, data);
+        if unneeded(
+            place,
+            records.as_ref(),
+            &selections,
+            now,
+            using,
+            &mut errors,
+        )?
+        .is_empty()
+        {
+            return errors.result(0);
+        }
+    }
+    let Some(guard) = pass.lock(root, data)? else {
         return Ok(0);
-    }
-    // Whoever builds, or uses a build here, holds the root shared until done.
-    let guard = open_dir(root)?;
-    if guard.try_lock().is_err() {
-        ensure!(
-            pass == Pass::Automatic,
-            "another mise command uses them. Try again when it is done"
-        );
-        return Ok(0);
-    }
-    roots::check_locked_directory(&guard, root)?;
-    ensure!(roots::owned_by_mise(root, data), "unowned Nix root");
-    if pass != Pass::Automatic {
-        // For its error, which is about cleanup.
-        drop(roots::lock_runtime(root)?);
-    }
+    };
     // A command can outlive a mise that was killed. Then its marker is still there.
     let workloads = roots::lock_workloads(root)?;
     let records = match dry_run {
         true => Records::existing(root)?,
         false => Some(Records::open(root)?),
     };
-    let linked = match &records {
-        Some(records) => linked(root, records)?,
-        None => BTreeSet::new(),
-    };
 
     let mut doomed = interrupted(&root.join("runtime/builds"))?;
-    if pass == Pass::Automatic {
-        doomed.truncate(BATCH);
-    }
+    // Those could be ones that can't be deleted, so they don't count.
+    let batch = doomed.len().saturating_add(pass.batch());
+    // A dry run left the outputs that a real one has removed by now.
+    let outputs = match &records {
+        // [super::collect] has reported those that can't be read.
+        Some(records) if dry_run => unused(root, records, now, &mut Errors::default())?.0,
+        _ => Vec::new(),
+    };
+    let outputs = outputs.into_iter().map(|(id, _)| id).collect();
     let mut removed = 0;
-    let selections = selections(root, data, now)?;
-    let needed = needed(&linked, &selections, now);
-    for (selection, reason, trees) in due(&selections, now, using)? {
-        if pass == Pass::Automatic && doomed.len() >= BATCH {
+    let mut errors = Errors::default();
+    let selections = selections(root, data, now, &mut errors)?;
+    let place = (root, data);
+    for (selection, reason, trees) in unneeded(
+        place,
+        records.as_ref(),
+        &selections,
+        now,
+        using,
+        &mut errors,
+    )? {
+        if doomed.len() >= batch {
             break;
         }
         let finished = !matches!(reason, Reason::Unpinned);
-        if finished
-            && (selection.may_be_linked(root, records.as_ref()) || needed.contains(&*selection.dir))
-        {
+        if dry_run && finished && selection.goes_with(&outputs) {
             continue;
         }
-        removed += 1;
-        if pass != Pass::Automatic {
-            let done = if dry_run { "[dryrun]" } else { "removing" };
-            info!("{} {done} {}", root.display(), selection.describe(&reason));
-            if dry_run {
-                continue;
+        pass.log(root, selection.describe(&reason));
+        if dry_run {
+            removed += 1;
+            continue;
+        }
+        let remove = || -> Result<()> {
+            if finished {
+                selection.forget()?;
             }
-        }
-        if finished {
-            selection.forget()?;
-        }
-        for tree in trees {
-            // The rest of several unfinished ones is for a later pass.
-            if pass == Pass::Automatic && doomed.len() >= BATCH {
-                break;
+            for tree in trees {
+                // The rest of several unfinished ones is for a later pass.
+                if doomed.len() >= batch {
+                    break;
+                }
+                // Any version of mise deletes what has this name.
+                let meta = tree.symlink_metadata()?;
+                let name = format!("{REMOVING}local-{}-{}", meta.dev(), meta.ino());
+                let removing = root.join("runtime/builds").join(name);
+                fs::rename(&tree, &removing)?;
+                doomed.push(removing);
             }
-            // Any version of mise deletes what has this name.
-            let meta = tree.symlink_metadata()?;
-            let name = format!("{REMOVING}local-{}-{}", meta.dev(), meta.ino());
-            let removing = root.join("runtime/builds").join(name);
-            fs::rename(&tree, &removing)?;
-            doomed.push(removing);
-        }
+            Ok(())
+        };
+        removed += usize::from(errors.note(&selection.dir, remove()).is_some());
     }
     if dry_run {
-        return Ok(removed);
+        return errors.result(removed);
     }
     gc::sync_dir(&root.join("runtime/local"))?;
     // As for outputs: no build can reach them any more, so builds can run meanwhile.
     drop((records, workloads));
-    guard.unlock()?;
-    if guard.try_lock_shared().is_ok() {
-        for path in doomed {
-            crate::file::remove_all(&path)?;
-        }
-    }
-    Ok(removed)
+    delete(&guard, doomed, pass.batch(), &mut errors)?;
+    errors.result(removed)
 }
 
 #[cfg(test)]

@@ -42,7 +42,7 @@ assert_fail_contains "MISE_NIX_LOCAL_BUILDS=0 mise install" "nix.local_builds = 
 
 # Without --locked it is, and mise says what it does.
 out=$(mise install 2>&1) || fail "$out"
-assert_contains "echo '$out'" "building"
+assert_contains "echo '$out'" "building mise-e2e-sample-1.0"
 assert_contains "echo '$out'" "mise.lock now says to build it"
 assert "mise x -- sample" "sample 1.0
 from the package"
@@ -90,8 +90,21 @@ nixpkgs 2.0
 assert_succeed "mise upgrade"
 assert_contains "mise x -- sample" "sample 2.0"
 
-# A failed build, and a package without a program, leave nothing.
+# A failed build shows the end of its log, and where all of it is.
 rm mise.lock
+tool broken ", build = true"
+if out=$(mise install 2>&1); then fail "a broken package was installed"; fi
+assert_contains "echo '$out'" "building mise-e2e-broken-1 failed. The last 25 lines of its log:"
+assert_contains "echo '$out'" "it does not compile"
+assert_not_contains "echo '$out'" "line 5"
+assert_not_contains "echo '$out'" "@nix"
+log=$(find "$MISE_CACHE_DIR/nix-build-logs" -name 'mise-e2e-broken-1-*.log')
+assert_contains "echo '$out'" "The whole log is in "
+assert_contains "cat '$log'" "line 1"
+assert_contains "mise install --verbose 2>&1 || true" "mise-e2e-broken-1> line 1"
+
+# A failed build, and a package without a program, leave nothing.
+rm -f mise.lock
 for name in broken library; do
   tool $name ", build = true"
   assert_fail "mise install"

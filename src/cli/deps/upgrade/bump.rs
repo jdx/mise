@@ -341,6 +341,7 @@ impl ProjectLock {
     pub(super) fn requirement_names(&self) -> Result<BTreeSet<String>> {
         match self.provider {
             "uv" => return self.uv_requirement_names(),
+            "poetry" => return self.poetry_requirement_names(),
             "bundler" => return self.gem_requirement_names(),
             _ => {}
         }
@@ -461,6 +462,7 @@ impl ProjectLock {
     ) -> Result<Plan> {
         match self.provider {
             "uv" => return self.plan_uv(selected, env, removed).await,
+            "poetry" => return self.plan_poetry(selected, env, removed),
             "bundler" => return self.plan_gems(selected, env, removed).await,
             _ => {}
         }
@@ -626,6 +628,11 @@ impl Plan {
         &self.files
     }
 
+    /// The same, for a plan that edits files by itself.
+    pub(super) fn into_files(self) -> BTreeMap<PathBuf, (String, String)> {
+        self.files
+    }
+
     pub(super) fn planned_changes(&self) -> Vec<super::PlannedChange> {
         self.changes
             .iter()
@@ -649,9 +656,10 @@ impl Plan {
         pr: Option<(&Path, &BTreeSet<PathBuf>)>,
     ) -> Result<Option<(PathBuf, String)>> {
         lock.check_files()?;
-        // Bundler's lockfile is written last, and only over the one it read. uv
-        // writes its own only when it is done.
-        let isolated = lock.verifies_cargo() || matches!(lock.provider, "bundler" | "uv");
+        // Bundler's lockfile is written last, and only over the one it read. uv and
+        // Poetry write theirs only when they are done.
+        let isolated =
+            lock.verifies_cargo() || matches!(lock.provider, "bundler" | "uv" | "poetry");
         let original = if isolated {
             None
         } else {
