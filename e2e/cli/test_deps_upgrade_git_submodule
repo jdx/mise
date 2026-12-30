@@ -152,7 +152,11 @@ git submodule --quiet update lib/branch
 # Another provider cannot update a file in a submodule that moves.
 git checkout -q mise.toml
 printf '\n[deps]\nupgrade_providers = ["own", "git-submodule"]\n[deps.own.upgrade]\nfiles = ["lib/branch/file"]\nrun = "echo mine >lib/branch/file"\n' >>mise.toml
-assert_fail_contains "mise deps upgrade" "is in the submodule lib/branch"
+for args in "" --all; do
+  assert_fail_contains "mise deps upgrade $args" "is in the submodule lib/branch"
+  assert_fail_contains "mise deps upgrade $args --dry-run" "is in the submodule lib/branch"
+done
+assert_empty "git diff --cached --name-only"
 assert_empty "git -C lib/branch status --porcelain"
 git checkout -q mise.toml
 

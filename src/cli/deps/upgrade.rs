@@ -409,6 +409,7 @@ impl DepsUpgrade {
             upgrades.extend(planned.unwrap_or_default())?;
         }
         upgrades.check_custom_files()?;
+        upgrades.check_submodule_files()?;
         if self.pr {
             upgrades.check_locked_submodules()?;
         }
@@ -1373,15 +1374,32 @@ impl Upgrades {
             written.extend(writes);
             read.extend(reads);
         }
-        // The checkout of a submodule that moves can change any file in it.
-        for path in self.planned.iter().filter_map(Planned::gitlinks).flatten() {
-            let dir = dunce::canonicalize(".")?.join(path.0);
-            let inside = |file: &&PathBuf| file.starts_with(&dir);
-            if let Some(file) = written.iter().chain(&read).find(inside) {
+        self.check_submodule_files()
+    }
+
+    /// Refuses an update that uses a file in a submodule that another one moves,
+    /// since its new commit can change any file in it.
+    fn check_submodule_files(&self) -> Result<()> {
+        let links = self.planned.iter().filter_map(Planned::gitlinks).flatten();
+        let links = links.map(|(path, _)| path).collect::<Vec<_>>();
+        if links.is_empty() {
+            return Ok(());
+        }
+        let root = dunce::canonicalize(".")?;
+        let locks = self.planned.iter().filter_map(Planned::lock);
+        let locks = locks.chain(&self.locks);
+        let files = locks
+            .flat_map(|lock| lock.outputs().chain([&lock.manifest]))
+            .chain(self.custom.iter().flat_map(|provider| &provider.files))
+            .chain(self.planned.iter().flat_map(Planned::edited))
+            .chain(self.planned.iter().flat_map(Planned::inputs));
+        for file in files {
+            let file = dunce::canonicalize(file)?;
+            if let Some(path) = links.iter().find(|path| file.starts_with(root.join(path))) {
                 bail!(
                     "{} is in the submodule {}, which another upgrade provider moves",
                     file.display(),
-                    path.0.display()
+                    path.display()
                 );
             }
         }
