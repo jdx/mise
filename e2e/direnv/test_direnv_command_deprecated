@@ -5,9 +5,23 @@ assert_contains "mise direnv 2>&1" "deprecated [cli.direnv]"
 assert_contains "mise direnv activate 2>&1" "deprecated [cli.direnv]"
 assert_contains "mise direnv activate 2>/dev/null" "use_mise()"
 
-# The internal commands the generated `use_mise` hook runs on every direnv
-# reload stay quiet. `exec` needs direnv itself, so its exit status is ignored;
-# the warning would print before it reaches direnv.
+# direnv runs the internal commands on every load of an .envrc with `use mise`.
+# They warn as well, at most once a day between them.
+warned="$MISE_STATE_DIR/direnv-deprecation-warned"
+assert_contains "mise direnv envrc 2>&1 >/dev/null" "deprecated [cli.direnv]"
 assert_not_contains "mise direnv envrc 2>&1" "deprecated [cli.direnv]"
+# `exec` needs direnv itself, so its exit status is ignored; the warning prints
+# before it reaches direnv.
 exec_output="$(mise direnv exec 2>&1 || true)"
 assert_not_contains_text "$exec_output" "deprecated [cli.direnv]"
+
+touch -t 202001010000 "$warned"
+exec_output="$(mise direnv exec 2>&1 >/dev/null || true)"
+assert_contains_text "$exec_output" "deprecated [cli.direnv]"
+assert_contains_text "$exec_output" "removed in mise 2027.10.4"
+exec_output="$(mise direnv exec 2>&1 || true)"
+assert_not_contains_text "$exec_output" "deprecated [cli.direnv]"
+
+# The warning stays out of what the commands print for direnv to read.
+touch -t 202001010000 "$warned"
+assert_not_contains "mise direnv envrc 2>/dev/null" "deprecated [cli.direnv]"
