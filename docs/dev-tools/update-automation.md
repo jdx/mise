@@ -427,7 +427,9 @@ Key flags in single-PR mode:
   uv dependency manifests), root gemspecs, and project Bundler, Cargo, and uv
   config files (including Cargo config includes). Local Cargo patches outside
   tracked inputs, directory sources, and local registries are not supported in
-  PR mode; unset `UV_CONFIG_FILE` so uv reads project config.
+  PR mode; unset `UV_CONFIG_FILE` so uv reads project config. A project that sets
+  [`upgrade_providers`](/dev-tools/deps.html#upgrade-providers) runs those providers
+  instead.
 - `--pr-branch`, `--pr-base`, and `--pr-title` set the head branch (default
   `mise/upgrade`), target branch (default current branch), and pull request
   title.

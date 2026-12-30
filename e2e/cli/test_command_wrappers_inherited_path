@@ -106,7 +106,7 @@ EOF
 cat >"$fake_bin/dummy" <<'EOF'
 #!/usr/bin/env bash
 if [[ ${1:-} == --env ]]; then
-	env | grep -v '^__MISE_SHIM_FALLBACK_CHAIN=' | sort
+	env | grep -v '^__MISE_SHIM_FALLBACK_' | sort
 else
 	echo inherited-dummy
 fi

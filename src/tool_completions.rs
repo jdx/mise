@@ -19,9 +19,11 @@ use jdx_err::{Result, WrapErr, bail};
 use mise_config::completions::CompletionDecl;
 
 use crate::backend::Backend;
+use crate::config::config_file::config_root::config_root;
 use crate::config::{Config, Settings};
 use crate::file::{self, display_path};
 use crate::registry::{CompletionSource, RegistryCompletion};
+use crate::task::task_source_checker::sources_fingerprint;
 use crate::toolset::{ToolVersion, Toolset};
 
 /// What a config file says about completing one command.
@@ -243,6 +245,7 @@ pub(crate) async fn script(
         env: resolve_env(declared.decl.env().into_iter().flatten(), shell),
         source: &source,
         registry: false,
+        inputs: Inputs::new(&declared),
     };
     generate(config, backend, tv, command, shell, &line, lookup)
         .await
@@ -294,6 +297,7 @@ pub(crate) async fn registry_script(
         env: resolve_env(completion.env.iter().copied(), shell),
         source: "mise's registry",
         registry: true,
+        inputs: None,
     };
     generate(config, backend, tv, command, shell, &line, lookup)
         .await
@@ -371,7 +375,7 @@ async fn read_script(
 }
 
 /// mise has no completion script to give for the active version of a tool, and asking
-/// again gives the same: the tool ran and printed none, or the command line that is to
+/// again gives the same: the tool ran and printed none, with no `sources` that could change, or the command line that is to
 /// print one is not one mise runs. A timeout or a config that does not load is not this.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -399,13 +403,47 @@ struct CommandLine<'a> {
     /// Whether it is the registry's, which has to print what `mise test-tool` holds it
     /// to; a config's may print anything a shell can read.
     registry: bool,
+    /// The files the script depends on besides the executable, where the config lists any.
+    inputs: Option<Inputs>,
+}
+
+/// The `sources` of a completion: the files its script depends on besides the executable.
+#[derive(Hash)]
+struct Inputs {
+    /// The directory the patterns are relative to, the root of the config that lists them.
+    root: PathBuf,
+    patterns: Vec<String>,
+}
+
+impl Inputs {
+    fn new(declared: &Declared) -> Option<Self> {
+        let patterns = declared.decl.sources();
+        (!patterns.is_empty()).then(|| Self {
+            root: config_root(&declared.source),
+            patterns: patterns.to_vec(),
+        })
+    }
+
+    /// Changes when one of the files is edited, added or removed.
+    fn fingerprint(&self) -> Result<String> {
+        let fingerprint = sources_fingerprint(&self.root, &self.patterns)?;
+        Ok(fingerprint.unwrap_or_else(|| {
+            warn!(
+                "the completion's sources match no files in {}: {}",
+                display_path(&self.root),
+                self.patterns.join(", ")
+            );
+            "none".to_string()
+        }))
+    }
 }
 
 /// Runs `line`, the completion of `command`, and returns the script it prints for `shell`.
 ///
 /// This happens when a shell completes `command`, which is when the user was about to run
 /// the tool anyway. The output is cached with the tool version, so the tool runs once per
-/// version, shell and command line rather than at every tab.
+/// version, shell and command line rather than at every tab, and again only when a file in
+/// the declaration's `sources` changes.
 async fn generate(
     config: &Arc<Config>,
     backend: &Arc<dyn Backend>,
@@ -420,6 +458,7 @@ async fn generate(
         env: declared_env,
         source,
         registry,
+        inputs,
     } = line;
     let argv = argv(run, shell)
         .wrap_err_with(|| format!("the completion of {command} in {source} is not a command"))?;
@@ -427,27 +466,53 @@ async fn generate(
     if lookup == Lookup::Check {
         return Ok(String::new());
     }
-    let cache = cache_path(tv, command, shell, &argv, declared_env, &path);
+    let cache = cache_path(
+        tv,
+        command,
+        shell,
+        &argv,
+        declared_env,
+        &path,
+        inputs.as_ref(),
+    );
     let _generating = crate::packslip::lock_generation(&cache).await;
+    // Taken before the tool runs: a file edited while it does makes the script stale.
+    let fingerprint = inputs
+        .as_ref()
+        .map(Inputs::fingerprint)
+        .transpose()
+        .wrap_err_with(|| format!("cannot read the sources of {command} in {source}"))?;
     // An empty entry is what an interrupted generation leaves behind, not a completion.
     // Nor is one a config's command line cached that the registry would not have taken:
     // the two share the entry when they are the same command line.
     if let Ok(cached) = file::read_to_string(&cache)
+        && let Some(cached) = cached_script(&cached, fingerprint.as_deref())
         && !cached.trim().is_empty()
-        && (!*registry || looks_like_script(shell, &cached))
+        && (!*registry || looks_like_script(shell, cached))
     {
-        return Ok(cached);
+        return Ok(cached.to_string());
     }
     // Config refuses a declared PATH, so these add to what mise sets and replace nothing
     // of it.
     let mut env = tools_on_path(config).await;
     env.extend(declared_env.clone());
-    let script = print(tv, &path, &argv, &env).await.wrap_err_with(|| {
-        format!(
-            "`{}`, the completion of {command} in {source}, printed no script",
-            argv.join(" ")
-        )
-    })?;
+    let script = print(tv, &path, &argv, &env)
+        .await
+        .map_err(|err| {
+            // Asking again can help here: the next edit of a source may fix the command, so
+            // the shell's loader has to stay ([`NO_SCRIPT_STATUS`]).
+            if inputs.is_some() && is_no_script(&err) {
+                jdx_err::err!("{err:#}")
+            } else {
+                err
+            }
+        })
+        .wrap_err_with(|| {
+            format!(
+                "`{}`, the completion of {command} in {source}, printed no script",
+                argv.join(" ")
+            )
+        })?;
     // The registry's command line is the one the latest release takes. An older version
     // may not know it, and some print something else and exit 0, which must not be
     // cached or read by the shell as a completion script.
@@ -462,9 +527,22 @@ async fn generate(
     if let Some(dir) = cache.parent()
         && file::create_dir_all(dir).is_ok()
     {
-        let _ = file::write_atomic(&cache, &script);
+        let _ = match &fingerprint {
+            Some(fingerprint) => file::write_atomic(&cache, format!("{fingerprint}\n{script}")),
+            None => file::write_atomic(&cache, &script),
+        };
     }
     Ok(script)
+}
+
+/// The script in the cache entry `cached`. With `sources` the first line of the entry is the
+/// fingerprint of the files the script was generated from, so that an edit replaces the
+/// entry instead of leaving one behind each time; `None` when it is not `fingerprint`.
+fn cached_script<'a>(cached: &'a str, fingerprint: Option<&str>) -> Option<&'a str> {
+    match fingerprint {
+        Some(fingerprint) => cached.strip_prefix(fingerprint)?.strip_prefix('\n'),
+        None => Some(cached),
+    }
 }
 
 /// The executable `argv` starts with. Only one of the tool that provides the command, by
@@ -683,7 +761,9 @@ fn resolve_env<K: AsRef<str>, V: AsRef<str>>(
 /// Where the script `argv` printed is kept: in the cache of the tool version, which an
 /// install of that version clears. The name carries the command line, the environment it
 /// declares, and the executable's size and modification time, so a changed declaration, or
-/// a tool that was rebuilt or updated itself in place, is asked again.
+/// a tool that was rebuilt or updated itself in place, is asked again. It carries the
+/// patterns of `inputs` too, but not the state of the files, which is in the entry
+/// ([`cached_script`]).
 fn cache_path(
     tv: &ToolVersion,
     command: &str,
@@ -691,14 +771,17 @@ fn cache_path(
     argv: &[String],
     env: &BTreeMap<String, String>,
     executable: &Path,
+    inputs: Option<&Inputs>,
 ) -> PathBuf {
     let stamp = executable
         .metadata()
         .ok()
         .map(|meta| (meta.len(), meta.modified().ok()));
-    // Without declared variables the key is the one mise used before they existed, so
-    // the scripts it cached are still found.
-    let key = if env.is_empty() {
+    // Without declared variables or sources the key is the one mise used before they
+    // existed, so the scripts it cached are still found.
+    let key = if let Some(inputs) = inputs {
+        crate::hash::hash_to_str(&(argv, env, executable, stamp, inputs))
+    } else if env.is_empty() {
         crate::hash::hash_to_str(&(argv, executable, stamp))
     } else {
         crate::hash::hash_to_str(&(argv, env, executable, stamp))
@@ -729,6 +812,18 @@ mod tests {
         );
         assert!(argv("  ", "zsh").is_err());
         assert!(argv("tool 'unclosed", "zsh").is_err());
+    }
+
+    #[test]
+    fn a_cached_script_is_read_only_for_the_sources_it_was_generated_from() {
+        assert_eq!(
+            cached_script("abc\nscript\n", Some("abc")),
+            Some("script\n")
+        );
+        assert_eq!(cached_script("abc\nscript\n", Some("ab")), None);
+        assert_eq!(cached_script("abc\nscript\n", Some("def")), None);
+        assert_eq!(cached_script("", Some("abc")), None);
+        assert_eq!(cached_script("script\n", None), Some("script\n"));
     }
 
     #[test]

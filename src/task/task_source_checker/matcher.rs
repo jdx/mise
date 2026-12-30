@@ -1,4 +1,7 @@
-use super::glob::{expand_glob_braces, keep_trailing_space, source_glob_patterns};
+use super::glob::{
+    expand_glob_braces, expand_source_braces, keep_trailing_space, source_glob_patterns,
+    split_literal_dirs,
+};
 use crate::task::task_source_gitignore::{GitIgnored, is_gitignore_entry};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::overrides::{Override, OverrideBuilder};
@@ -16,9 +19,9 @@ use std::sync::Arc;
 pub(crate) struct SourceMatcher {
     inner: Segments,
     /// The same entries anchored at a directory that also holds every entry
-    /// reaching outside `inner`'s root (`../shared/**`). Present only when
-    /// `sources` has a `!@gitignore` entry, so that the entry also applies to
-    /// files found outside the root.
+    /// reaching outside `inner`'s root (`../shared/**`), so that `!` and
+    /// `!@gitignore` entries also apply to files found outside the root.
+    /// `None` when no entry reaches outside it.
     outer: Option<Segments>,
     /// Present when `sources` has a `!@gitignore` entry and the task's
     /// directory is in a git work tree.
@@ -122,33 +125,32 @@ pub(crate) fn build_source_matcher(
     task_cwd: &Path,
     sources: &[String],
 ) -> SourceMatcher {
-    let Some(inner) = build_segments(match_root, task_cwd, sources, true) else {
+    let Some(inner) = build_segments(match_root, task_cwd, sources, false) else {
         return SourceMatcher::empty(match_root);
     };
-    if inner.segments.len() < 2 {
-        return SourceMatcher {
-            inner,
-            outer: None,
-            gitignored: None,
-        };
-    }
     let outer = outer_root(match_root, task_cwd, sources)
-        .and_then(|root| build_segments(&root, task_cwd, sources, false));
+        .and_then(|root| build_segments(&root, task_cwd, sources, true));
+    // Only a `!@gitignore` entry starts another segment.
+    let gitignored = (inner.segments.len() > 1)
+        .then(|| GitIgnored::discover_within(task_cwd, match_root).map(Arc::new))
+        .flatten();
     SourceMatcher {
         inner,
         outer,
-        gitignored: GitIgnored::discover_within(task_cwd, match_root).map(Arc::new),
+        gitignored,
     }
 }
 
-/// Build the segments of `sources` anchored at `root`. `None`, after a
-/// warning when `warn` is set, if the matcher cannot be built.
+/// Build the segments of `sources` anchored at `root`, which for the `outer`
+/// ones is a directory above the matcher's. `None` if the matcher cannot be
+/// built. Only the inner ones warn, as both are built from the same entries.
 fn build_segments(
     root: &Path,
     task_cwd: &Path,
     sources: &[String],
-    warn: bool,
+    outer: bool,
 ) -> Option<Segments> {
+    let warn = !outer;
     let segment_builder = || {
         let mut builder = GitignoreBuilder::new(root);
         builder.allow_unclosed_class(false);
@@ -167,7 +169,7 @@ fn build_segments(
         // expanding: `{!important,other}.txt` includes a file named
         // `!important.txt`. An escaped `\!` entry stays literal as written.
         let (prefix, body) = split_negation(s);
-        let expanded = match expand_glob_braces(body) {
+        let expanded = match expand_source_braces(task_cwd, body) {
             Ok(expanded) => expanded,
             Err(e) => {
                 // Source matcher construction is infallible to callers. An
@@ -183,7 +185,11 @@ fn build_segments(
             let normalized = match prefix {
                 Some(prefix) => {
                     let normalized = normalize_parts(root, task_cwd, prefix, &alternative);
-                    anchor_include(prefix, &alternative, normalized)
+                    if outer {
+                        anchor_outer(prefix, normalized)
+                    } else {
+                        anchor_include(prefix, &alternative, normalized)
+                    }
                 }
                 None => alternative,
             };
@@ -222,12 +228,11 @@ fn outer_root(match_root: &Path, task_cwd: &Path, sources: &[String]) -> Option<
         }
         let body = s.strip_prefix('!').unwrap_or(s);
         // Each brace alternative can reach a different directory.
-        let Ok(alternatives) = expand_glob_braces(body) else {
+        let Ok(alternatives) = expand_source_braces(task_cwd, body) else {
             continue;
         };
         for alternative in alternatives {
-            let alternative = Path::new(&alternative);
-            if parent_dir_pops_glob(alternative) {
+            if parent_dir_pops_glob(task_cwd, &alternative) {
                 continue;
             }
             let base = lexical_normalize(&task_cwd.join(alternative))
@@ -291,10 +296,12 @@ pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
 ///
 /// `**/../x` has no well-defined expansion — the `..` would have to apply to
 /// whatever each match of `**` resolved to — so callers leave such a pattern
-/// exactly as written rather than inventing a meaning for it.
-pub(crate) fn parent_dir_pops_glob(pattern: &Path) -> bool {
+/// exactly as written rather than inventing a meaning for it. The directories
+/// an absolute pattern shares with `task_cwd` are names, whatever they hold.
+pub(crate) fn parent_dir_pops_glob(task_cwd: &Path, pattern: &str) -> bool {
+    let (_, pattern) = split_literal_dirs(task_cwd, pattern);
     let mut stack: Vec<bool> = Vec::new();
-    for component in pattern.components() {
+    for component in Path::new(pattern).components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir if stack.pop() == Some(true) => {
@@ -328,6 +335,19 @@ pub(super) fn pattern_from_path(path: &Path) -> Option<String> {
         pattern.push_str(part);
     }
     Some(pattern)
+}
+
+/// `path` as a pattern that matches only itself: each glob metacharacter in a class of its own.
+fn escape_glob(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+            escaped.extend(['[', c, ']']);
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
 }
 
 /// Normalise `pattern` so it is always expressed relative to `match_root`.
@@ -378,6 +398,16 @@ fn anchor_include(prefix: &str, body: &str, normalized: String) -> String {
     }
 }
 
+/// Pins an entry of the outer matcher to the directory it names. The task runs
+/// below the outer root, so an entry left without a slash was written as one
+/// that climbs to that root (`!../gen.ts`), not as a name to match at any depth.
+fn anchor_outer(prefix: &str, normalized: String) -> String {
+    match normalized.strip_prefix(prefix) {
+        Some(body) if !body.contains('/') => format!("{prefix}/{body}"),
+        _ => normalized,
+    }
+}
+
 /// Whether an include written as `body` names one place, not a name to match at
 /// any depth: it has a directory part. The `./` that [`expand_upstream_sources`]
 /// puts before a leading `!` or `#` does not count.
@@ -409,7 +439,7 @@ pub(super) fn normalize_parts(
     // Inspect the pattern as written: `task_cwd` may legitimately contain a
     // glob metacharacter as a literal directory name, and folding it in would
     // make an ordinary `../` entry look like a `..` popping a glob.
-    if parent_dir_pops_glob(body_path) {
+    if parent_dir_pops_glob(task_cwd, body) {
         return raw();
     }
     let body_abs = if body_path.is_absolute() {
@@ -421,8 +451,25 @@ pub(super) fn normalize_parts(
     let Ok(rel) = body_abs.strip_prefix(match_root) else {
         return raw();
     };
-    let Some(rel_str) = pattern_from_path(rel) else {
+    // The directories the entry shares with `task_cwd` are names, not patterns, as they are
+    // to the walk that lists the files (`glob_walk_many`).
+    let cwd = lexical_normalize(task_cwd);
+    let shared = body_abs
+        .components()
+        .zip(cwd.components())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .saturating_sub(match_root.components().count());
+    let literal: PathBuf = rel.components().take(shared).collect();
+    let rest: PathBuf = rel.components().skip(shared).collect();
+    let (Some(literal), Some(rest)) = (pattern_from_path(&literal), pattern_from_path(&rest))
+    else {
         return raw();
+    };
+    let rel_str = match (literal.is_empty(), rest.is_empty()) {
+        (true, _) => rest,
+        (false, true) => escape_glob(&literal),
+        (false, false) => format!("{}/{rest}", escape_glob(&literal)),
     };
     if rel_str.is_empty() {
         return raw();
@@ -444,7 +491,7 @@ pub(super) fn normalize_parts(
 /// Absolute paths that don't fall under the matcher's root are out of
 /// gitignore's domain — no pattern matches them, so the matcher would
 /// silently drop a file the glob legitimately included. Trust the glob in
-/// that case, unless `!@gitignore` decides the path.
+/// that case, unless a `!` entry excludes the path.
 pub(crate) fn is_source(matcher: &SourceMatcher, path: &Path) -> bool {
     let path = lexical_normalize(path);
     if path.is_absolute() && !path.starts_with(matcher.path()) {

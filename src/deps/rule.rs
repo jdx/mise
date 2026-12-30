@@ -304,6 +304,9 @@ pub struct DepsConfig {
     /// List of provider IDs to disable at runtime
     #[serde(default)]
     pub disable: Vec<String>,
+    /// The providers `mise deps upgrade` runs when it names none
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upgrade_providers: Option<Vec<String>>,
     /// All provider configurations (both built-in and custom)
     #[serde(flatten)]
     pub providers: BTreeMap<String, DepsProviderConfig>,
@@ -315,6 +318,7 @@ impl DepsConfig {
     pub(crate) fn from_decl(decl: DepsDecl) -> Self {
         Self {
             disable: decl.disable,
+            upgrade_providers: decl.upgrade_providers,
             providers: decl
                 .providers
                 .into_iter()

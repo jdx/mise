@@ -910,11 +910,21 @@ impl Upgrade {
                 return Ok(());
             }
         }
-        let upgrades = if self.deps {
-            self.no_global = true;
-            deps_upgrade::discover(None, self.minimum_release_age.as_deref()).await?
+        self.no_global |= self.deps;
+        let age = self.minimum_release_age.clone();
+        // Planning the listed providers runs the project's tools, which this
+        // upgrade can install. A pull request needs its files known before.
+        let plans_after = self.deps && !self.pr && deps_upgrade::has_listed().await?;
+        let upgrades = if self.deps && !plans_after {
+            // Planning runs tools the project picks. Keep them from reading the
+            // token from this process's environment.
+            #[cfg(target_os = "linux")]
+            if self.pr {
+                mise_util::sandbox::hide_environment_from_children()?;
+            }
+            deps_upgrade::prepare_default(age.clone(), self.is_dry_run(), self.pr).await?
         } else {
-            Default::default()
+            None
         };
         if self.pr {
             // Only project config goes into the pull request, and the checkout
@@ -931,7 +941,7 @@ impl Upgrade {
                 scope: Some(self.scope()),
                 defer_lazy: self.defers_missing_lazy(),
                 tools: true,
-                upgrades,
+                upgrades: upgrades.unwrap_or_default(),
                 retire: false,
                 resolved: false,
                 label: None,
@@ -950,13 +960,28 @@ impl Upgrade {
                 .await
                 .map(drop);
         }
-        let deps = self.deps;
         let dry_run = self.is_dry_run();
         Box::pin(self.run_tools()).await?;
-        if deps {
-            deps_upgrade::update(&upgrades, dry_run).await?;
+        if !plans_after {
+            return match upgrades {
+                Some(upgrades) => deps_upgrade::update(&upgrades, dry_run).await,
+                None => Ok(()),
+            };
         }
-        Ok(())
+        Config::reset().await?;
+        let updated = async {
+            match deps_upgrade::prepare_default(age, dry_run, false).await? {
+                Some(upgrades) => deps_upgrade::update(&upgrades, dry_run).await,
+                None => Ok(()),
+            }
+        };
+        let updated = Box::pin(updated).await;
+        if dry_run && updated.is_err() {
+            warn!(
+                "cannot preview the dependency updates. A dry run installs no tools, so if one is missing, run `mise install` first"
+            );
+        }
+        updated
     }
 
     pub(super) async fn run_tools(mut self) -> Result<()> {

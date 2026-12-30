@@ -125,6 +125,9 @@ pub struct DepsDecl {
     /// Disable specific deps providers
     #[serde(default)]
     pub disable: Vec<String>,
+    /// Providers `mise deps upgrade` runs when it names none, such as "npm" or "github-actions", instead of the detected ones
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_providers: Option<Vec<String>>,
     /// All provider configurations (both built-in and custom)
     #[serde(flatten)]
     #[schemars(skip)]
