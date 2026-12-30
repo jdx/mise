@@ -6563,6 +6563,20 @@
     "tool_npm_options": {
       "type": "object",
       "properties": {
+        "with": {
+          "description": "registry packages, such as plugins, installed beside the tool so that it can load them; they get no shims (embedded aube only)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
         "allow_builds": {
           "description": "dependency packages whose build scripts are approved; true approves all",
           "oneOf": [
