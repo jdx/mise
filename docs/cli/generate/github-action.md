@@ -66,7 +66,7 @@ Save a workflow that runs the lint task as .github/workflows/lint.yml
 mise generate github-action --task lint --name lint --write
 ```
 
-Save a weekly workflow that opens upgrade pull requests as .github/workflows/mise-upgrade.yml
+Save a scheduled workflow that opens upgrade pull requests as .github/workflows/mise-upgrade.yml
 
 ```
 mise generate github-action --upgrade-pr --write

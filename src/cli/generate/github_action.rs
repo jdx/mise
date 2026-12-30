@@ -57,7 +57,7 @@ const TOKEN_URL: &str = "https://github.com/settings/personal-access-tokens/new?
     ),
     example(
         "mise generate github-action --upgrade-pr --write",
-        help = "Save a weekly workflow that opens upgrade pull requests as .github/workflows/mise-upgrade.yml"
+        help = "Save a scheduled workflow that opens upgrade pull requests as .github/workflows/mise-upgrade.yml"
     )
 )]
 pub(super) struct GithubAction {

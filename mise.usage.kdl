@@ -5248,7 +5248,7 @@ GitHub starts no workflows for pull requests opened with the workflow's own GITH
         example "mise generate github-action" help="Print a workflow that runs the ci task"
         example "mise generate github-action --write" help="Save it as .github/workflows/ci.yml"
         example "mise generate github-action --task lint --name lint --write" help="Save a workflow that runs the lint task as .github/workflows/lint.yml"
-        example "mise generate github-action --upgrade-pr --write" help="Save a weekly workflow that opens upgrade pull requests as .github/workflows/mise-upgrade.yml"
+        example "mise generate github-action --upgrade-pr --write" help="Save a scheduled workflow that opens upgrade pull requests as .github/workflows/mise-upgrade.yml"
     }
     cmd install-script help="Generate a script that downloads and runs a pinned mise" effect=write {
         long_help #"""
