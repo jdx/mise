@@ -91,7 +91,8 @@ log = open("log", "wb")
 def defaults():
     for one in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(one, signal.SIG_DFL)
-mise = subprocess.Popen(["mise", "nix", *command.split()], stdout=log, stderr=log,
+# --verbose shows what the builders print.
+mise = subprocess.Popen(["mise", "--verbose", "nix", *command.split()], stdout=log, stderr=log,
                         start_new_session=True, preexec_fn=defaults)
 def reached():
     if after == "marked":

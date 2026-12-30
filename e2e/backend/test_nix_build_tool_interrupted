@@ -24,6 +24,9 @@ while not reached():
     if mise.poll() is not None or time.monotonic() > deadline:
         sys.exit("mise did not get there: " + open("log").read())
     time.sleep(0.01)
+if text.startswith("building"):
+    # The builder is about to start.
+    time.sleep(0.3)
 (os.killpg if target == "group" else os.kill)(mise.pid, getattr(signal, name))
 start = time.monotonic()
 print(mise.wait(20))
@@ -32,7 +35,7 @@ if time.monotonic() - start > 5:
 PY
 interrupt() {
   local status left
-  status=$(python3 interrupt.py "$1" "$2" "$3" "${5-it runs}") || fail "[$*] failed: $status"
+  status=$(python3 interrupt.py "$1" "$2" "$3" "${5-building mise-e2e-endless-1}") || fail "[$*] failed: $status"
   [[ $status == "$4" ]] || fail "[$*] ended with $status: $(<log)"
   left=$(find "$runtime/store" -maxdepth 1 -name '.mise-running-*')
   [[ -z $left ]] || fail "[$*] left $left: $(<log)"
