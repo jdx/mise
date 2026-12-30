@@ -1463,6 +1463,8 @@ struct NeedsScan<'a> {
     workspace_graphs: crate::config::WorkspaceGraphCache,
     /// Many projects lock the same versions, and each lookup reads the install catalogs.
     installs_matching: HashMap<(String, String), InstallsMatching>,
+    /// Every receipt in the install store, read once a config declares a plugin.
+    recorded_installs: Option<Vec<crate::install_layout::resolver::RecordedInstall>>,
     use_locked_version: bool,
     offline: bool,
     exclude_locked_config_paths: &'a HashSet<PathBuf>,
@@ -1503,6 +1505,7 @@ impl<'a> NeedsScan<'a> {
             projects: crate::config::TrackedProjects::new(files),
             workspace_graphs: crate::config::WorkspaceGraphCache::new(),
             installs_matching: HashMap::new(),
+            recorded_installs: None,
             use_locked_version,
             offline,
             exclude_locked_config_paths,
@@ -1547,7 +1550,7 @@ impl<'a> NeedsScan<'a> {
         let mut problem = cf
             .unknown_field()
             .map(|field| ReadProblem::UnknownField(field.to_string()));
-        keep_declared_plugin_installs(cf, path, &mut needed);
+        keep_declared_plugin_installs(cf, path, &mut self.recorded_installs, &mut needed);
         let use_locked_version =
             self.use_locked_version && !self.exclude_locked_config_paths.contains(path);
         let opts = ResolveOptions {
@@ -2180,11 +2183,13 @@ impl UnlistedInstall {
     /// cases a config that still uses it could not be seen to.
     fn is_abandoned(&self) -> bool {
         let settings = Settings::get();
-        tool_enabled_for_backend(
-            settings.enable_tools().as_ref(),
-            &settings.disable_tools(),
-            &self.requested,
-        ) && !backend::is_disabled_backend_type(&self.backend.get_type())
+        let enable_tools = settings.enable_tools();
+        let disable_tools = settings.disable_tools();
+        // A config or stub can name the backend the installation came from as well.
+        [&self.requested, self.tv.ba()]
+            .into_iter()
+            .all(|ba| tool_enabled_for_backend(enable_tools.as_ref(), &disable_tools, ba))
+            && !backend::is_disabled_backend_type(&self.backend.get_type())
             && self.requested.backend().is_ok()
     }
 }
@@ -2205,11 +2210,16 @@ fn unlisted_installs(listed: &[TVTuple]) -> Vec<UnlistedInstall> {
         })
         .filter_map(|install| {
             // Named by its backend, so that nothing the tool resolves to now is meant.
-            let ba = BackendArg::new(install.backend.clone(), Some(install.backend));
+            let ba = BackendArg::new(install.backend.clone(), Some(install.backend.clone()));
             let requested = install
                 .requested_as
                 .map_or_else(|| ba.clone(), BackendArg::from);
-            let backend = backend::arg_to_backend(ba.clone())?;
+            // A plugin is found by the name the tool was requested as, and removing the
+            // installation runs the plugin's uninstall hook.
+            let backend = backend::arg_to_backend(BackendArg::new(
+                requested.short.clone(),
+                Some(install.backend),
+            ))?;
             let request = ToolRequest::new(Arc::new(ba), &install.name, ToolSource::Unknown)
                 .inspect_err(|err| warn!("Error listing {}: {err:#}", display_path(&install.dir)))
                 .ok()?;
@@ -2231,8 +2241,10 @@ fn unlisted_installs(listed: &[TVTuple]) -> Vec<UnlistedInstall> {
 fn keep_declared_plugin_installs(
     cf: &Arc<dyn crate::config::config_file::ConfigFile>,
     source: &Path,
+    recorded: &mut Option<Vec<crate::install_layout::resolver::RecordedInstall>>,
     needed: &mut NeededVersions,
 ) {
+    use crate::backend::backend_type::BackendType;
     use crate::install_layout::resolver;
     // A source that does not render here leaves the names unknown.
     let declared = match cf.plugins() {
@@ -2240,20 +2252,22 @@ fn keep_declared_plugin_installs(
         Ok(plugins) => Some(plugins),
         Err(_) => None,
     };
-    for install in resolver::recorded_installs() {
-        let Some(short) = install.requested_as else {
-            continue;
+    for install in recorded.get_or_insert_with(resolver::recorded_installs) {
+        // `asdf:jq` and `vfox:jq` come from the plugin `jq`, `one:tool` from the plugin `one`.
+        let plugin = match install.backend.split_once(':') {
+            Some(("asdf" | "vfox", name)) => name,
+            Some((name, _)) if BackendType::guess(&install.backend) == BackendType::Unknown => name,
+            _ => continue,
         };
-        let from_plugin =
-            install.backend.starts_with("asdf:") || install.backend.starts_with("vfox:");
+        let short = install.requested_as.as_deref().unwrap_or(&install.backend);
         let is_declared = declared.as_ref().is_none_or(|plugins| {
-            plugins
-                .keys()
-                .any(|key| crate::plugins::PluginType::plugin_entry_name(key) == short)
+            plugins.keys().any(|key| {
+                let name = crate::plugins::PluginType::plugin_entry_name(key);
+                name == plugin || name == short
+            })
         });
         // One that its tool still lists is kept or pruned by version, like any other.
-        if from_plugin
-            && is_declared
+        if is_declared
             && !resolver::installs_from(&BackendArg::from(short), &install.backend)
             && let Some(dir) = resolver::dir_name_of(&install.dir)
         {

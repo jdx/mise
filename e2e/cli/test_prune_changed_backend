@@ -57,7 +57,7 @@ assert_not_contains "mise prune dummy --dry-run 2>&1" "$(basename "$old")"
 assert "mise ls --prunable --json | jq -r '.[][].install_path'" "$old"
 
 echo "=== settings that exclude or hide the tool keep it ==="
-for setting in MISE_PRUNE_EXCLUDE=mytool MISE_PRUNE_EXCLUDE=one:tool MISE_DISABLE_TOOLS=mytool MISE_DISABLE_BACKENDS=one; do
+for setting in MISE_PRUNE_EXCLUDE=mytool MISE_PRUNE_EXCLUDE=one:tool MISE_DISABLE_TOOLS=mytool MISE_DISABLE_TOOLS=one:tool MISE_DISABLE_BACKENDS=one; do
   assert_not_contains "env $setting mise prune --dry-run 2>&1" "$(basename "$old")"
 done
 
@@ -77,6 +77,15 @@ assert "mise trust locked/mise.toml"
 assert "mise -C locked ls"
 assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
 rm -r locked
+
+echo "=== so does a project that only declares the plugin it came from ==="
+mkdir declares
+printf '[plugins]\n"vfox-backend:one" = "https://example.com/one"\n' >declares/mise.toml
+assert "mise trust declares/mise.toml"
+assert "mise -C declares ls"
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+rm -r declares
+assert_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
 
 echo "=== prune removes it and leaves the current one ==="
 assert "mise prune --yes"
@@ -103,3 +112,19 @@ assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
 rm -r declares
 assert "mise prune --yes"
 assert_fail "test -e '$old'"
+
+echo "=== the uninstall hook of a plugin that is still there runs ==="
+cp -RL "$plugins/dummy" "$plugins/jq"
+cat >"$plugins/jq/bin/uninstall" <<'SH'
+#!/usr/bin/env bash
+echo "$ASDF_INSTALL_VERSION" >"$HOME/uninstalled"
+rm -rf "$ASDF_INSTALL_PATH"
+SH
+chmod +x "$plugins/jq/bin/uninstall"
+assert "mise install jq@1.1.0"
+old="$(mise where jq@1.1.0)"
+printf '[tool_alias]\njq = "two:tool"\n' >"$global"
+rm "$installs/jq/1.1.0"
+assert "mise prune --yes"
+assert_fail "test -e '$old'"
+assert "cat '$HOME/uninstalled'" "1.1.0"
