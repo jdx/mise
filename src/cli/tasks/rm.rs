@@ -140,7 +140,9 @@ impl TasksRm {
         destination: Option<&std::path::Path>,
     ) -> Result<Report> {
         let before = file::read_to_string(destination.unwrap_or(path))?;
-        let mut doc: toml_edit::DocumentMut = before.parse()?;
+        let mut doc: toml_edit::DocumentMut = before
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|err| crate::config::config_file::diagnostic::hide_in_safe_mode(err, path))?;
         let tasks = write::tasks_table(&mut doc, path, false)?.unwrap();
         tasks.remove(task);
         if tasks.is_empty() {

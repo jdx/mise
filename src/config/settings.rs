@@ -1560,9 +1560,9 @@ impl SettingsExt for Settings {
             }
         }
         let deprecated = deprecated_settings_in_toml_config(&raw);
-        let settings_file: SettingsFile = raw.try_into().map_err(|err| {
-            crate::config::config_file::diagnostic::hide_settings_value(err, path)
-        })?;
+        let settings_file: SettingsFile = raw
+            .try_into()
+            .map_err(|err| crate::config::config_file::diagnostic::hide_in_safe_mode(err, path))?;
         queue_deprecated_settings(deprecated);
         let mut settings = normalize_hidden_config_aliases(settings_file.settings);
         if settings.tera_v1.is_none() {

@@ -300,50 +300,32 @@ pub(crate) fn task_file_error(
     hide_linked_source_below(err, source, path, root)
 }
 
-/// For an error about the `[settings]` of a parsed config file, whose message can quote
-/// a value.
-pub(crate) fn hide_settings_value(err: toml::de::Error, path: &Path) -> jdx_err::Report {
-    match is_chosen_in_safe_mode(path) {
-        true => hidden_in_safe_mode(&err, ""),
-        false => err.into(),
+/// `err`, which a parser of the config file at `path` gave, or in safe mode for a file that
+/// a project's `.miserc.toml` names, only that it did.
+pub fn hide_in_safe_mode(err: impl Into<jdx_err::Report>, path: &Path) -> jdx_err::Report {
+    if !is_chosen_in_safe_mode(path) {
+        return err.into();
     }
+    jdx_err::err!(
+        "Invalid TOML in config file {}: {SAFE_MODE_DETAILS_HIDDEN}",
+        display_path_escaped(path)
+    )
 }
 
-/// Where `err` is in `source`, without what the parser says about it. An error about an
-/// already parsed value has no place.
-fn hidden_in_safe_mode(err: &toml::de::Error, source: &str) -> jdx_err::Report {
-    let Some(span) = err.span() else {
-        return jdx_err::err!("TOML error: {SAFE_MODE_DETAILS_HIDDEN}");
-    };
-    let (line, column) = position(source, span.start);
+/// Where `err` is in `source`, without what the parser says about it.
+pub(crate) fn hidden_in_safe_mode(err: &toml::de::Error, source: &str) -> jdx_err::Report {
+    let (line, column) = position(source, err.span().map_or(0, |r| r.start));
     jdx_err::err!("TOML parse error at line {line}, column {column}: {SAFE_MODE_DETAILS_HIDDEN}")
 }
 
 /// Whether safe mode reads `path` as config because `.miserc.toml` names it. A project's
 /// can name any file, so its text is not quoted. This loads `.miserc.toml`, so nothing
 /// that reads that file may call it.
-fn is_chosen_in_safe_mode(path: &Path) -> bool {
+pub(crate) fn is_chosen_in_safe_mode(path: &Path) -> bool {
     Settings::safe_mode()
         && !is_in_user_config_dir(path)
         && miserc::get_override_config_filenames()
             .is_some_and(|names| names.iter().any(|name| path.ends_with(name)))
-}
-
-/// [`toml_parse_error`] for a config file other than `.miserc.toml`, see
-/// [`is_chosen_in_safe_mode`].
-pub(crate) fn config_parse_error(
-    err: &toml::de::Error,
-    source: &str,
-    path: &Path,
-) -> jdx_err::Report {
-    if !is_chosen_in_safe_mode(path) {
-        return toml_parse_error(err, source, path);
-    }
-    let (line, column) = position(source, err.span().map_or(0, |r| r.start));
-    jdx_err::err!(
-        "Invalid TOML in config file {}:{line}:{column}: {SAFE_MODE_DETAILS_HIDDEN}",
-        display_path_escaped(path)
-    )
 }
 
 fn is_in_user_config_dir(path: &Path) -> bool {

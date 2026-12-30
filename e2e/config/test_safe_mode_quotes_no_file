@@ -9,6 +9,10 @@ printf '[registry]\ntoken = "s3cr3t"\n' >.cargo/credentials.toml
 echo 'token = s3cr3t' >broken.toml
 echo 'tools = "s3cr3t"' >type.toml
 echo 'settings = "s3cr3t"' >settings.toml
+# what mise warns about before it finds that the rest is wrong
+printf 's3cr3t = 1\ntools = "bad"\n' >key.toml
+printf '[bootstrap.settings.macos]\ndock = "s3cr3t"\n' >macos.toml
+printf 'min_version = { soft = "9999.0.0-s3cr3t" }\ntools = "bad"\n' >version.toml
 
 check() {
   for command in ls "tasks ls --all" "lock --dry-run" config settings doctor; do
@@ -26,11 +30,21 @@ done
 rm mise.toml
 
 echo "=== config file names ==="
-for file in broken.toml type.toml settings.toml; do
+for file in broken.toml type.toml settings.toml key.toml macos.toml version.toml; do
   echo "override_config_filenames = [\"$file\"]" >.miserc.toml
   assert_contains "mise ls 2>&1 || true" "s3cr3t" # control
   check
   assert_contains "MISE_SAFE=1 mise ls 2>&1 || true" "details hidden in safe mode"
+done
+
+echo "=== commands that read the file themselves ==="
+echo 'override_config_filenames = ["broken.toml"]' >.miserc.toml
+for command in "config get tools.x" "config explain tools.x" "config set tools.x 1" \
+  "config unset tools.x" "settings set --local jobs 3" "settings unset --local jobs" \
+  "tasks add x -- echo" fmt; do
+  assert_fail_contains "mise $command 2>&1" "s3cr3t" # control
+  assert_fail_contains "MISE_SAFE=1 mise $command 2>&1" "details hidden in safe mode"
+  assert_not_contains "MISE_SAFE=1 mise $command 2>&1 || true" "s3cr3t"
 done
 rm .miserc.toml
 

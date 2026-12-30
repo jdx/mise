@@ -12,12 +12,14 @@ use crate::config::config_file::{
     ConfigFile, config_trust_root, is_config_ignored_via_setting, is_persisted_ignored, trust_check,
 };
 use crate::config::env_directive::EnvDirective;
-use crate::config::{AliasMap, Settings};
+use crate::config::{AliasMap, Settings, SettingsExt, is_global_config};
 use crate::file::display_path;
 use crate::tera::{BASE_CONTEXT, contains_template_syntax};
 use crate::{env, file};
 
-use super::super::diagnostic::config_parse_error;
+use super::super::diagnostic::{
+    hidden_in_safe_mode, hide_in_safe_mode, is_chosen_in_safe_mode, toml_parse_error,
+};
 use super::super::{tool_key_requires_trust, tool_version_requires_trust};
 use super::template::toml_document_has_template;
 use super::{MiseToml, declared_tool_names};
@@ -138,6 +140,9 @@ impl MiseToml {
                 }
             }
         }
+        if source.is_none() && Settings::safe_mode() && !is_global_config(including) {
+            Self::check_unquoted(body, including)?;
+        }
         let fragment = Self::parse_body(body, including, source, false)?;
         if let Some(spec) = &fragment.min_version {
             crate::config::Config::enforce_min_version_spec(spec)?;
@@ -230,6 +235,23 @@ impl MiseToml {
         Self::parse_body(body, path, Some(path), true)
     }
 
+    /// Whether `body` can be decoded, saying nothing of what it holds. For a file that safe
+    /// mode does not quote, before [`Self::parse_body`], which warns about unknown keys and
+    /// `min_version` also when it fails.
+    fn check_unquoted(body: &str, path: &Path) -> jdx_err::Result<()> {
+        let mut parsed: Self = toml::from_str(body).map_err(|err| {
+            hidden_in_safe_mode(&err, body).wrap_err(format!(
+                "Invalid TOML in config file {}",
+                display_path(path)
+            ))
+        })?;
+        match parsed.bootstrap.as_mut().map(|b| b.move_macos_settings()) {
+            Some(moved) => Self::reject_unreadable_macos_settings(&moved, path)
+                .map_err(|err| hide_in_safe_mode(err, path)),
+            None => Ok(()),
+        }
+    }
+
     /// `path` is the config the body belongs to, and `source` the file it was read from, which
     /// differs for an include. Without a `source`, unknown keys are not reported.
     fn parse_body(
@@ -247,6 +269,9 @@ impl MiseToml {
                 &mut |moved| Self::reject_unreadable_macos_settings(&moved, path),
             );
         };
+        if is_chosen_in_safe_mode(path) {
+            Self::check_unquoted(body, path)?;
+        }
         let unknown = super::super::unknown_key::UnknownKeys::new(source, Some(body));
         let mut unknown_field = None;
         let mut rf = Self::parse_body_reporting(
@@ -330,14 +355,13 @@ impl MiseToml {
             trust_check(path)?;
         }
         trace!("parsing: {}", display_path(path));
-        let des =
-            toml::Deserializer::parse(body).map_err(|e| config_parse_error(&e, body, path))?;
+        let des = toml::Deserializer::parse(body).map_err(|e| toml_parse_error(&e, body, path))?;
         let de_res = serde_ignored::deserialize(des, |p| on_unknown(&p));
         let mut rf: MiseToml = match de_res {
             Ok(rf) => rf,
             Err(err) => {
                 Self::enforce_min_version_fallback(body)?;
-                return Err(config_parse_error(&err, body, path));
+                return Err(toml_parse_error(&err, body, path));
             }
         };
         if let Some(upgrade_prs) = rf.upgrade_prs.as_mut()

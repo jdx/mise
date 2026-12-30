@@ -79,7 +79,9 @@ pub(crate) fn unset(key: &str, local: bool, override_file: bool) -> Result<()> {
 fn remove_from_file(mut key: &str, path: &std::path::Path) -> Result<Option<String>> {
     key = super::canonical_setting(key);
     let raw = file::read_to_string(path)?;
-    let mut config: DocumentMut = raw.parse()?;
+    let mut config: DocumentMut = raw
+        .parse::<DocumentMut>()
+        .map_err(|err| crate::config::config_file::diagnostic::hide_in_safe_mode(err, path))?;
     if let Some(settings) = config["settings"].as_table_like_mut() {
         let removed_legacy = super::remove_legacy_pypi_setting(settings, key);
         if removed_legacy && let Some((parent, leaf)) = key.split_once('.') {
@@ -89,7 +91,9 @@ fn remove_from_file(mut key: &str, path: &std::path::Path) -> Result<Option<Stri
             {
                 preferred.remove(leaf);
             }
-            let _: SettingsFile = toml::from_str(&config.to_string())?;
+            let _: SettingsFile = toml::from_str(&config.to_string()).map_err(|err| {
+                crate::config::config_file::diagnostic::hide_in_safe_mode(err, path)
+            })?;
             return Ok(Some(config.to_string()));
         }
 
@@ -112,7 +116,9 @@ fn remove_from_file(mut key: &str, path: &std::path::Path) -> Result<Option<Stri
             if !removed {
                 return Ok(None);
             }
-            let _: SettingsFile = toml::from_str(&config.to_string())?;
+            let _: SettingsFile = toml::from_str(&config.to_string()).map_err(|err| {
+                crate::config::config_file::diagnostic::hide_in_safe_mode(err, path)
+            })?;
             return Ok(Some(config.to_string()));
         }
 
@@ -132,7 +138,8 @@ fn remove_from_file(mut key: &str, path: &std::path::Path) -> Result<Option<Stri
             return Ok(None);
         }
         // validate
-        let _: SettingsFile = toml::from_str(&config.to_string())?;
+        let _: SettingsFile = toml::from_str(&config.to_string())
+            .map_err(|err| crate::config::config_file::diagnostic::hide_in_safe_mode(err, path))?;
 
         return Ok(Some(config.to_string()));
     }

@@ -82,9 +82,9 @@ impl Fmt {
                 continue;
             }
             let source = file::read_to_string(&p)?;
-            let toml = source.clone();
-            let toml = sort(toml)?;
-            let toml = format(toml)?;
+            let toml = sort(source.clone()).and_then(format).map_err(|err| {
+                crate::config::config_file::diagnostic::hide_in_safe_mode(err, &p)
+            })?;
             if self.check {
                 if source != toml {
                     errors.push(p.display().to_string());
