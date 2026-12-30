@@ -312,8 +312,8 @@ your machine if `cache.nixos.org` does not have it:
 mise still asks the cache first, and only builds if the cache has no such package. If it
 cannot reach the cache, the install fails instead. The build uses the recipe from mise's
 nixpkgs version and runs in the same sandbox as a [local flake build](#local-builds).
-It can take from minutes to hours and several gigabytes of disk space, because compilers
-and other build inputs are downloaded too.
+A package that is only unpacked takes seconds. Compiling one can take hours and several
+gigabytes of disk space, because compilers and other build inputs are downloaded too.
 
 The entry in `mise.lock` says that the package is built (`nixpkgs-build-v1-sha256:`), and
 nobody has signed the result. So:
@@ -328,7 +328,8 @@ nobody has signed the result. So:
 For tools written in Go, mise downloads the public modules from `proxy.golang.org`, which
 learns their names, and checks them against the hash in nixpkgs. It respects `GOPROXY`,
 `GOPRIVATE` and `GONOPROXY`: a private module or another Go proxy stops the build before
-any name is sent. [Flakes](#local-builds) still need your approval for modules.
+any name is sent. [Flakes](#local-builds) still need your approval for modules, and a flake's
+shell can't use a package that [needs them](#unfree-packages).
 
 `mise lock` never builds. `nix.local_builds = false` also forbids these builds.
 After the build, mise deletes its compilers and other inputs, unless
@@ -387,13 +388,22 @@ cache does not have it:
       pkgs = import nixpkgs {
         inherit system;
         config.allowUnfreePredicate = pkg:
-          builtins.elem (nixpkgs.lib.getName pkg) [ "terraform" ];
+          builtins.elem (nixpkgs.lib.getName pkg) [ "claude-code" ];
       };
     in {
-      default = pkgs.mkShell { packages = [ pkgs.terraform ]; };
+      default = pkgs.mkShell { packages = [ pkgs.claude-code ]; };
     });
   };
 }
+```
+
+This doesn't work yet for a package that needs Go modules from outside a cache, such as
+`terraform`: `[flake]`, `--flake` and `mise nix dev` can't download them for a shell. Leave it
+out of the shell and use a [tool with `build = true`](#build-tools) instead, which can:
+
+```toml
+[tools]
+"nix:terraform" = { version = "latest", build = true }
 ```
 
 nixpkgs dropped Intel Macs in 26.11. On one, use the `nixpkgs-26.05-darwin`
