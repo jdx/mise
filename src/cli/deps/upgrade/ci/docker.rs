@@ -170,11 +170,26 @@ fn numbers(text: &str) -> Option<Vec<u64>> {
 /// Whether what follows a version names a variant of the image. A number can be
 /// the rest of a date, as in `2026-01-15`, and a pre-release is a version of its
 /// own: `1.2.0-rc.1` does not lead to `2.0.0-rc.1`. `dev` is a variant, since
-/// some publishers call the images with a shell and a package manager that.
+/// some publishers call the images with a shell and a package manager that, but
+/// with a number, as in `dev.1`, it is a pre-release.
 fn is_variant(suffix: &str) -> bool {
+    let is_digit = |c: char| c.is_ascii_digit();
+    let parts = suffix.split(['-', '.', '_']).collect::<Vec<_>>();
+    let numbered_dev = parts.iter().enumerate().any(|(i, part)| {
+        let number = match part.get(..3) {
+            Some(dev) if dev.eq_ignore_ascii_case("dev") => &part[3..],
+            _ => return false,
+        };
+        let number = match number {
+            "" => parts.get(i + 1).copied().unwrap_or_default(),
+            number => number,
+        };
+        !number.is_empty() && number.chars().all(is_digit)
+    });
     suffix.starts_with(|c: char| c.is_ascii_alphabetic())
-        && !suffix.split(['-', '.', '_']).any(|part| {
-            let word = part.trim_end_matches(|c: char| c.is_ascii_digit());
+        && !numbered_dev
+        && !parts.iter().any(|part| {
+            let word = part.trim_end_matches(is_digit);
             matches!(
                 word.to_ascii_lowercase().as_str(),
                 "a" | "alpha"
@@ -688,12 +703,6 @@ impl Reference {
 
     async fn resolve(&self, bump: bool, cutoff: Option<Timestamp>) -> Result<Resolution> {
         let tag = self.tag.as_deref().unwrap_or("latest");
-        if bump && unordered(tag) {
-            info!(
-                "keeping the tag of {}:{tag}: --bump moves versions such as 1.27 or 1.27-alpine, and no pre-releases",
-                self.name
-            );
-        }
         if let Some((host, repo)) = self.registry() {
             oci(host, repo, tag, self.digest.as_deref(), bump, cutoff).await
         } else {
@@ -1247,6 +1256,7 @@ pub(in super::super) fn unavailable(err: &jdx_err::Report) -> bool {
 async fn plan(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<Plan> {
     let mut plan = Plan::default();
     let mut cache = BTreeMap::<Reference, Resolution>::new();
+    let mut kept = BTreeSet::new();
     let cutoff = cutoff(opts)?;
     let files = image_files(root, &opts.exclude_path, kind)?;
     let compose = compose_files(root, &files)?;
@@ -1264,8 +1274,19 @@ async fn plan(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<Plan> {
             let keep_tag = opts.keep_tags || image.split.is_some();
             if (!opts.package.is_empty() && !r.matches(&opts.package))
                 || r.matches(&opts.exclude_package)
-                || (keep_tag && !r.moves())
             {
+                continue;
+            }
+            if opts.bump
+                && let Some(tag) = r.tag.as_deref().filter(|tag| unordered(tag))
+                && kept.insert((r.name.clone(), tag.to_owned()))
+            {
+                info!(
+                    "keeping the tag of {}:{tag}: --bump moves versions such as 1.27 or 1.27-alpine, and no pre-releases",
+                    r.name
+                );
+            }
+            if keep_tag && !r.moves() {
                 continue;
             }
             let deadline = cutoff.filter(|_| !r.matches(&opts.age_exclude));
@@ -1671,11 +1692,14 @@ mod tests {
         // As long as a date.
         assert!(app("3.13-bookworm", "3.14-bookworm"));
         assert!(app("3.13-dev", "3.14-dev"));
+        assert!(app("3.13-dev-alpine3", "3.14-dev-alpine3"));
         assert!(!newer("library/ubuntu", "24.04-slim", "25.04-slim"));
         for (current, candidate) in [
             ("1.2.0-rc.1", "2.0.0-rc.1"),
             ("19-beta1", "20-beta1"),
             ("3.16-rc-alpine", "3.17-rc-alpine"),
+            ("1.2.0-dev.1", "1.3.0-dev.1"),
+            ("1.2.0-dev1", "1.3.0-dev1"),
             ("2026-01-15", "2027-01-15"),
         ] {
             assert!(!app(current, candidate), "{current}");

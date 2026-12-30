@@ -232,6 +232,11 @@ cp compose.orig compose.yaml
 plan="mise upgrade --pr --dry-run --json --group docker | jq -r '.[] | .branch + \" \" + (.packages | map(.name + \" \" + .to) | join(\", \"))'"
 assert "$plan" "mise/upgrade-docker--docker/redis redis redis:8.0
 mise/upgrade-docker--docker/postgres postgres postgres:17"
+# It does not pin an image whose tag it cannot move, but says that it stays.
+echo '  candidate: {image: team/actual:27.0.0-rc.1}' >>compose.yaml
+assert_contains "mise upgrade --pr --dry-run --group docker 2>&1" "keeping the tag of team/actual:27.0.0-rc.1"
+assert_not_contains "$plan" "team/actual"
+cp compose.orig compose.yaml
 
 # What an override file builds is not pulled for the file it overrides either.
 echo 'services: {db: {build: ./db}}' >compose.override.yaml
