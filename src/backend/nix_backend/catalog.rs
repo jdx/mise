@@ -610,12 +610,26 @@ impl Output {
     /// Say that the name of a new selection asks for another output than the one that mise
     /// installs, as `openssl.dev` does.
     #[cfg(nix_store)]
-    pub(super) fn warn_ignored_output(&self) {
-        if let Record::Native(tool) = &self.record
-            && let Some(message) = native::ignored_output(tool)
-        {
+    pub(super) fn warn_ignored_output(&self, dry_run: bool) {
+        if let Some(message) = self.ignored_output(dry_run) {
             warn_once!("{message}");
         }
+    }
+
+    #[cfg(nix_store)]
+    fn ignored_output(&self, dry_run: bool) -> Option<String> {
+        let Record::Native(tool) = &self.record else {
+            return None;
+        };
+        // Man pages are installed too if the cache has them, which a dry run doesn't ask.
+        let man = match dry_run && self.available_man().is_some() {
+            true => tool.man_output(),
+            false => self.man_output(),
+        };
+        if man.is_some_and(|man| tool.ignored_output() == Some(man.record().output.as_str())) {
+            return None;
+        }
+        native::ignored_output(tool)
     }
 
     pub(super) fn lock(&self) -> PlatformInfo {

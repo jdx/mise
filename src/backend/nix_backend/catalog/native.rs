@@ -802,6 +802,40 @@ mod tests {
     }
 
     #[test]
+    fn man_pages_that_are_installed_are_not_an_ignored_output() -> Result<()> {
+        let bytes = jdix_store::source::nar_from_files([(
+            "default.nix",
+            br#"{ system, ... }: let
+              d = derivation {
+                inherit system; name = "sample"; builder = "/unused";
+                outputs = [ "bin" "man" "dev" ];
+              };
+              named = output: output // {
+                version = "1"; meta.outputsToInstall = [ "bin" "man" ];
+              };
+            in { sample = named d // { man = named d.man; dev = named d.dev; }; }"#
+                .as_slice(),
+            false,
+        )])?;
+        let source = LargeSource::verify(&bytes, &jdix_store::source::nar_hash(&bytes))?;
+        for (attr, warns) in [("sample.man", false), ("sample.dev", true)] {
+            let tool = Arc::new(select_tool(&source, "x86_64-linux", attr)?);
+            let output = || from_tool(Arc::clone(&tool), "linux-x64", None, None, None);
+            // With the man pages, and in a dry run, which can't tell.
+            let mut with_man = output()?.lock();
+            with_man.nix_man = man_identity(&tool, None);
+            let with_man = output()?.keep_man(&with_man);
+            assert!(with_man.man_output().is_some());
+            assert_eq!(with_man.ignored_output(false).is_some(), warns);
+            assert_eq!(output()?.ignored_output(true).is_some(), warns);
+            // The cache has none, or mise builds the tool.
+            assert!(output()?.ignored_output(false).is_some());
+            assert!(output()?.with_build(true).ignored_output(true).is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn man_pages_are_only_installed_if_the_lock_names_them() -> Result<()> {
         let bytes = jdix_store::source::nar_from_files([(
             "default.nix",

@@ -410,7 +410,7 @@ impl Backend for NixBackend {
         };
         #[cfg(nix_store)]
         if pinned.is_none() {
-            output.warn_ignored_output();
+            output.warn_ignored_output(false);
         }
         Ok(output.lock())
     }
@@ -478,7 +478,7 @@ impl Backend for NixBackend {
         };
         #[cfg(nix_store)]
         if locked.is_none() {
-            output.warn_ignored_output();
+            output.warn_ignored_output(_ctx.dry_run);
         }
         let mut tv = tv;
         #[cfg(nix_store)]
