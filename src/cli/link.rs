@@ -95,21 +95,31 @@ impl Link {
         }
         {
             let _state_lock = install_state::lock_tool_version(&self.tool.ba, &version_pathname)?;
-            if !file::is_symlink_to(&target, &path) {
-                if target.exists() {
-                    if self.force {
-                        crate::tool_uninstall_hooks::remove_replaced(&target, |path| {
-                            remove_all(path)
-                        })?;
-                    } else {
-                        return Err(err!(
-                            "Tool version {} already exists, use {} to overwrite",
-                            self.tool.style(),
-                            style("--force").yellow().for_stderr()
-                        ));
-                    }
-                }
-                file::create_dir_all(target.parent().unwrap())?;
+            let _link_lock = install_state::lock_tool_directory_for_link(&self.tool.ba)?;
+            // A directory stands for one tool, so a link made in another tool's would
+            // not be found as an installed version of this one.
+            if let Some(owner) = install_state::other_tool_in_directory(&self.tool.ba)? {
+                bail!(
+                    "cannot link {}: its install directory {} belongs to {owner}. Link it under a name of its own with [tool_alias]",
+                    self.tool.style(),
+                    file::display_path(self.tool.ba.installs_path())
+                );
+            }
+            let linked = file::is_symlink_to(&target, &path);
+            let exists = !linked && target.exists();
+            if exists && !self.force {
+                return Err(err!(
+                    "Tool version {} already exists, use {} to overwrite",
+                    self.tool.style(),
+                    style("--force").yellow().for_stderr()
+                ));
+            }
+            file::create_dir_all(target.parent().unwrap())?;
+            install_state::record_linked_tool(&self.tool.ba)?;
+            if exists {
+                crate::tool_uninstall_hooks::remove_replaced(&target, |path| remove_all(path))?;
+            }
+            if !linked {
                 make_symlink(&path, &target)?;
             }
             backend.record_user_link(&target)?;

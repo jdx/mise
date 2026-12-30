@@ -892,6 +892,12 @@ fn path_text(path: &Path) -> Result<&str> {
         .ok_or_else(|| err!("{} is not valid UTF-8", path.display()))
 }
 
+/// Refuses submodules that have another commit checked out than the one recorded,
+/// as `apply` does, for a check before anything else is written.
+pub(super) fn check_unmoved(root: &Path, links: &Gitlinks) -> Result<()> {
+    Checkouts::read(root, links)?.check_unmoved()
+}
+
 /// Applies `links` to the checkout at `root` for a person to commit.
 pub(super) fn apply(root: &Path, links: &Gitlinks) -> Result<()> {
     let checkouts = Checkouts::read(root, links)?;

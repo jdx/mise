@@ -159,6 +159,9 @@ pub struct UpgradePrGroup {
     /// upgrade past the configured ranges and write the new versions, as `mise upgrade --bump` and `mise deps upgrade --bump` do
     #[serde(default)]
     pub bump: bool,
+    /// an expr-lang condition that bump and pin wait for, such as `semver(rust_version, ">1.97")`: while it is false, the group updates only within the configured ranges. It sees `rust_version`, the rust-version of the Cargo.toml in the group's directory, and `semver(version, range)` compares a version with a range as Cargo writes one
+    #[schemars(example = "semver(rust_version, \">1.97\")")]
+    pub bump_when: Option<String>,
     /// write the exact version each tool resolves to, as `mise upgrade --bump --pin` does; implies bump for tools
     #[serde(default)]
     pub pin: bool,
