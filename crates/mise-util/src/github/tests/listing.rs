@@ -941,3 +941,86 @@ async fn test_complete_release_versions_say_when_the_page_budget_cut_them_short(
         }
     }
 }
+
+#[test]
+fn smaller_release_pages_preserve_offsets_and_stop_at_ten() {
+    let page = |q: &str| format!("https://api.github.com/repositories/42/releases?{q}");
+    let smaller = |q: &str| smaller_release_page(&page(q));
+    assert_eq!(
+        smaller("page=3&per_page=100"),
+        Some(page("per_page=50&page=5"))
+    );
+    assert_eq!(
+        smaller("per_page=50&page=5"),
+        Some(page("per_page=10&page=21"))
+    );
+    assert_eq!(
+        smaller("per_page=30&page=4"),
+        Some(page("per_page=10&page=10"))
+    );
+    for query in [
+        "per_page=10&page=21",
+        "page=0&per_page=100",
+        "page=4294967295&per_page=100",
+        "page=2&per_page=100&after=abc",
+        "page=2&page=3&per_page=100",
+        "page=2",
+    ] {
+        assert_eq!(smaller(query), None);
+    }
+}
+
+#[tokio::test]
+async fn release_listing_recovers_from_a_504_on_page_three() {
+    let mut server = mockito::Server::new_async().await;
+    let base = server.url();
+    let path = "/repositories/42/releases";
+    let mut mocks = vec![];
+    for (query, tag, next) in [
+        (
+            "/repos/o/r/releases?per_page=100",
+            "one",
+            "per_page=100&page=2",
+        ),
+        (
+            "/repositories/42/releases?per_page=100&page=2",
+            "two",
+            "per_page=100&page=3",
+        ),
+        (
+            "/repositories/42/releases?per_page=50&page=5",
+            "three",
+            "per_page=50&page=6",
+        ),
+        ("/repositories/42/releases?per_page=50&page=6", "four", ""),
+    ] {
+        let mut mock = server
+            .mock("GET", query)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::to_string(&[make_release(tag)]).unwrap())
+            .expect(1);
+        if !next.is_empty() {
+            mock = mock.with_header("link", &format!("<{base}{path}?{next}>; rel=\"next\""));
+        }
+        mocks.push(mock.create_async().await);
+    }
+    let timeout = server
+        .mock("GET", "/repositories/42/releases?per_page=100&page=3")
+        .with_status(504)
+        .expect_at_least(1)
+        .create_async()
+        .await;
+    let (releases, truncated) = list_release_pages_from_api(&base, "o/r").await.unwrap();
+    assert!(!truncated);
+    assert_eq!(
+        releases
+            .iter()
+            .map(|r| r.tag_name.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two", "three", "four"]
+    );
+    timeout.assert_async().await;
+    for mock in mocks {
+        mock.assert_async().await;
+    }
+}
