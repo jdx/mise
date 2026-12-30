@@ -100,7 +100,7 @@ in {
   library = sh "mise-e2e-library-1" (bb + "b mkdir -p $out/bin; echo > $out/bin/readme")
     // { version = "1"; };
   endless = sh "mise-e2e-endless-1" "echo it runs; while :; do :; done" // { version = "1"; };
-  broken = sh "mise-e2e-broken-1" "echo it does not compile; exit 3" // { version = "1"; };
+  broken = sh "mise-e2e-broken-1" "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29; do echo line $i; done; echo '@nix { \\\"action\\\": \\\"setPhase\\\" }'; echo it does not compile; exit 3" // { version = "1"; };
 }""".replace("VERSION", sys.argv[2]).replace("MODULES", sys.argv[3])
 # This BusyBox has no chmod, but its tar unpacks a program with its mode.
 program = f"""#!/nix/store/p9wzypb84a60ymqnhqza17ws0dvlyprg-busybox sh

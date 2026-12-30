@@ -584,12 +584,14 @@ impl Session<'_> {
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         work.disable_cleanup(true);
-        let realized = recorded.realize_dev_shell_trusted_with_downloads(
-            closure,
-            // Only reviewed public modules reach the Go proxy. Every
-            // other fixed output is downloaded by its pinned hash.
-            go::upstream(self.go, &builds, go::get, runtime::download),
-        );
+        let realized = super::build_output::reported(|| {
+            recorded.realize_dev_shell_trusted_with_downloads(
+                closure,
+                // Only reviewed public modules reach the Go proxy. Every
+                // other fixed output is downloaded by its pinned hash.
+                go::upstream(self.go, &builds, go::get, runtime::download),
+            )
+        });
         if running.finish_if_stopped(&realized)? {
             work.disable_cleanup(false);
         }
