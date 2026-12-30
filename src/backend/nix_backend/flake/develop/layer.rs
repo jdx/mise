@@ -14,7 +14,7 @@ use crate::config::Config;
 use crate::flake::Notice;
 use crate::toolset::FlakeEnv;
 use jdix_lib::nix::Client;
-use jdix_nix_build::{BuildError, DevShellEnv, DevShellPlan};
+use jdix_nix_build::{BuildError, DevShellEnv, DevShellPlan, SandboxError};
 use jdix_relocate::SharedObjects;
 use jdx_err::{Result, WrapErr, bail};
 use std::ffi::OsStr;
@@ -337,7 +337,7 @@ pub async fn prepare_layer(
                 .inspect_err(|err| debug!("not sharing the inputs of the flake shell: {err}"))
                 .ok();
             let shared_identity = slots::shared_identity(&closure.drv_path);
-            let shared_digest = format!("{digest} shared");
+            let shared_digest = slots::shared_digest(&digest);
             let mut wanted = slots::Wanted {
                 identity: &closure.drv_path,
                 inputs: &digest,
@@ -364,7 +364,7 @@ pub async fn prepare_layer(
                 });
                 let (hold, env) = match acquired {
                     // Such as a shared file that changed.
-                    Err(err) if wanted.shared && is_io(&err) => {
+                    Err(err) if wanted.shared && can_avoid(&err) => {
                         debug!("not sharing the inputs of the flake shell: {err}");
                         (wanted.identity, wanted.inputs) = (&closure.drv_path, &digest);
                         wanted.shared = false;
@@ -446,9 +446,15 @@ pub async fn prepare_layer(
     .await
 }
 
-fn is_io(err: &jdx_err::Report) -> bool {
-    let build = err.downcast_ref::<BuildError>();
-    build.is_some_and(|err| matches!(err, BuildError::Io(_)))
+/// Whether a shell with its own copy of all inputs could do without this error of one that
+/// shares them. That one has fewer mounts, and looks at no shared file. Not if setup ran:
+/// it would fail again.
+fn can_avoid(err: &jdx_err::Report) -> bool {
+    match err.downcast_ref::<BuildError>() {
+        Some(BuildError::Io(_) | BuildError::Invalid(_) | BuildError::Unsupported(_)) => true,
+        Some(BuildError::Sandbox(err)) => !matches!(err, SandboxError::Command(_)),
+        _ => false,
+    }
 }
 
 /// Whether later commands can verify the inputs decides how they are kept. Shared ones they
@@ -518,4 +524,26 @@ fn capture(
         );
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn a_private_copy_replaces_shared_inputs_that_do_not_work_here() {
+        let avoid = |err: BuildError| can_avoid(&err.into());
+        // Such as too many inputs for one mount each, and a file that changed.
+        assert!(avoid(io::Error::from(io::ErrorKind::Unsupported).into()));
+        assert!(avoid(io::Error::other("changed").into()));
+        assert!(avoid(BuildError::Invalid("not in its place".into())));
+        let launch = || io::Error::from(io::ErrorKind::ArgumentListTooLong);
+        assert!(avoid(SandboxError::Launch(launch()).into()));
+        // Here setup ran, or can still run.
+        assert!(!avoid(SandboxError::Command(launch()).into()));
+        let failed = std::process::Command::new("false").status().unwrap();
+        assert!(!avoid(BuildError::Failed(failed)));
+        assert!(!can_avoid(&jdx_err::Report::msg("another")));
+    }
 }

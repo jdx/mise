@@ -18,6 +18,7 @@
 //! Most of a shell's inputs are not in the slot itself but in a directory for all
 //! projects, and the slot has a list of them: see [super::shared].
 use jdix_nix_build::BuildError;
+use jdix_relocate::TRANSFORM_VERSION;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -57,8 +58,16 @@ pub(super) struct Wanted<'a> {
 /// derivation in its record. An older mise verifies slots with the derivation alone as
 /// their identity, and would fill this one again. But it keeps a slot that a record names,
 /// whatever the derivation in there is called.
+///
+/// The names of the shared inputs change with [TRANSFORM_VERSION]. A slot for the last
+/// version is then idle, and leaves with its list and the inputs that only it names.
 pub(super) fn shared_identity(drv: &str) -> String {
-    format!("{drv} shared")
+    format!("{drv} shared {TRANSFORM_VERSION}")
+}
+
+/// The [Wanted::inputs] of a slot that lists shared inputs, from their [inputs_digest].
+pub(super) fn shared_digest(digest: &str) -> String {
+    format!("{digest} shared {TRANSFORM_VERSION}")
 }
 
 /// Tells shells with other inputs apart, by the store path and contents of each.
@@ -1173,6 +1182,24 @@ mod tests {
             kept(&root.path().join(SLOTS)),
             BTreeSet::from([hold.slot()])
         );
+        // One with the last transform version has other shared inputs.
+        let last = format!("{drv} shared {}", TRANSFORM_VERSION - 1);
+        assert_ne!(identity, last);
+        let last_digest = shared_digest("d").replace(
+            &TRANSFORM_VERSION.to_string(),
+            &(TRANSFORM_VERSION - 1).to_string(),
+        );
+        let before = Wanted {
+            inputs: &last_digest,
+            ..sharing(&last)
+        };
+        let (before, _) = acquire(root.path(), before, shell("a")).unwrap();
+        assert_ne!(before.slot(), hold.slot());
+        let now = Wanted {
+            inputs: &shared_digest("d"),
+            ..sharing(&identity)
+        };
+        assert!(!is_shareable(&root.path().join(SLOTS), before.slot(), &now));
         // An older mise looks for the derivation alone, and fills another one.
         let (old, _) = acquire(root.path(), wanted(drv), shell("a")).unwrap();
         assert_ne!(old.slot(), hold.slot());

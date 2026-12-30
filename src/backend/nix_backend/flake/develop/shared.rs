@@ -32,6 +32,7 @@ const REMOVED: &str = "i-old-";
 /// In a slot.
 const LIST: &str = "shared";
 const OWN: &str = "r";
+const STAGE: &str = "new-";
 // As for a slot itself (see super::slots).
 const _: () = assert!("/runtime/l/00/r".len() <= "/.dXXXX/dYYYYYY/s".len());
 
@@ -64,20 +65,18 @@ pub(super) fn provide(root: &Path, shared: &SharedObjects, slot: &Path) -> io::R
 fn add(root: &Path, shared: &SharedObjects, slot: &Path) -> io::Result<()> {
     let dir = root.join(DIR);
     let state = dir.join(STATE);
-    let missing = {
+    let (missing, left) = {
         let _lock = lock(root)?;
         write_list(slot, shared)?;
-        missing(shared, &dir)?
+        (missing(shared, &dir)?, left_stages(slot)?)
     };
+    for (path, _lock) in left {
+        discard(&path);
+    }
     if missing.is_empty() {
         return Ok(());
     }
-    // In the slot, so that it leaves with it if this process is stopped.
-    let stage = tempfile::Builder::new()
-        .prefix("new-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(slot)?
-        .keep();
+    let (stage, _in_use) = stage(root, slot)?;
     let added = (|| {
         shared.relocate(&missing, &stage)?;
         let _lock = lock(root)?;
@@ -103,10 +102,49 @@ fn add(root: &Path, shared: &SharedObjects, slot: &Path) -> io::Result<()> {
             None => Ok(()),
         }
     })();
-    if let Err(err) = remove_tree(&stage) {
+    discard(&stage);
+    added
+}
+
+/// A directory for new inputs, in the slot, so that it leaves with it if this process is
+/// stopped. It is locked while it is in use, and nobody sees it without the lock.
+fn stage(root: &Path, slot: &Path) -> io::Result<(PathBuf, File)> {
+    let _lock = lock(root)?;
+    let stage = tempfile::Builder::new()
+        .prefix(STAGE)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(slot)?;
+    let in_use = File::open(stage.path())?;
+    in_use.lock()?;
+    Ok((stage.keep(), in_use))
+}
+
+/// Each [stage] in the slot whose process was stopped, locked. Others can be adding inputs
+/// to the slot right now. The caller holds the lock of the shared directory.
+fn left_stages(slot: &Path) -> io::Result<Vec<(PathBuf, File)>> {
+    let mut left = Vec::new();
+    for entry in slot.read_dir()? {
+        let entry = entry?;
+        let is_stage = (entry.file_name().to_str()).is_some_and(|name| name.starts_with(STAGE));
+        if !is_stage || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        // Its process can remove it meanwhile.
+        if let Ok(dir) = File::open(entry.path())
+            && dir.try_lock().is_ok()
+        {
+            left.push((entry.path(), dir));
+        }
+    }
+    Ok(left)
+}
+
+fn discard(stage: &Path) {
+    if let Err(err) = remove_tree(stage)
+        && err.kind() != io::ErrorKind::NotFound
+    {
         debug!("could not remove {}: {err}", stage.display());
     }
-    added
 }
 
 /// The store paths of those that aren't there. An error if one that is there is not
@@ -368,7 +406,14 @@ mod tests {
         // While writing them.
         fs::create_dir(slot.join("new-x")).unwrap();
         fs::write(slot.join("new-x/part"), "").unwrap();
+        // Another process is still writing this one.
+        let (stage, in_use) = stage(root.path(), &slot).unwrap();
         provide(root.path(), &shared, &slot).unwrap();
+        assert!(!slot.join("new-x").exists() && stage.is_dir());
+        // Also when nothing is missing.
+        drop(in_use);
+        provide(root.path(), &shared, &slot).unwrap();
+        assert!(!stage.exists());
         // After moving one, without its fingerprint, and before the other.
         remove_tree(&place(&shared, TOOL)).unwrap();
         let state = root.path().join(DIR).join(STATE);
