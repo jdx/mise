@@ -2740,8 +2740,8 @@ its own private store and needs no root. With this on, once
 keeps Nix inputs at their original paths in a `/nix/store` that you own. On
 macOS it runs there without copying or re-signing them. Shells from `[flake]`
 or `--flake` download into that store too, but still run from a relocated copy.
-`mise nix build`, `mise nix run` and installed `nix:` tools
-(`mise install nix:<tool>`) still use mise's private store.
+`mise nix build`, `mise nix run` (without `--sandbox`) and installed `nix:`
+tools (`mise install nix:<tool>`) still use mise's private store.
 
 `mise nix store setup` sets this after the store is set up, and
 `mise nix store teardown` unsets it before removing the store. If it is on but

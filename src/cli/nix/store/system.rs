@@ -12,9 +12,10 @@ const REOPEN: &str = "  then: reopen /nix/store, which an unfinished teardown cl
 /// root. With a /nix/store that you own, `mise nix dev` uses inputs at their
 /// original paths, on macOS without copying or re-signing them. Shells from
 /// `[flake]` or `--flake` still run from a private copy. `mise nix build`,
-/// `mise nix run` and installed `nix:` tools (`mise install nix:<tool>`) still
-/// use mise's private store. Setup prints each root command, asks, then runs it
-/// through sudo. Steps that are already done are skipped, so after an
+/// `mise nix run` (without `--sandbox`) and installed `nix:` tools
+/// (`mise install nix:<tool>`) still use mise's private store. Setup prints
+/// each root command, asks, then runs it through sudo. Steps that are already
+/// done are skipped, so after an
 /// interruption, a reboot or a macOS update, run it again to finish. It refuses
 /// a /nix that belongs to a Nix installation or to someone else.
 ///
