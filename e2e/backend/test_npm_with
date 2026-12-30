@@ -51,6 +51,22 @@ other_dir="$(mise -C plain where npm:cowsay)"
 assert "mise x -- node resolve.js '$other_dir' semver" "7.6.2"
 assert "mise x -- node resolve.js '$install_dir' semver" "7.6.3"
 
+# Adding the option to a tool that is already installed without it installs the
+# copy that has the packages.
+mkdir added
+cat >added/mise.toml <<'EOF2'
+[tools]
+"npm:cowsay" = "1.5.0"
+EOF2
+mise -C added install
+cat >added/mise.toml <<'EOF2'
+[tools]
+"npm:cowsay" = { version = "1.5.0", with = ["semver@7.6.3"] }
+EOF2
+mise -C added install
+added_dir="$(mise -C added where npm:cowsay)"
+assert "mise x -- node resolve.js '$added_dir' semver" "7.6.3"
+
 # mise.lock records the packages, and a locked install replays them.
 mkdir locked
 cat >locked/mise.toml <<'EOF2'

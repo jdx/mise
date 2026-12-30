@@ -1095,7 +1095,7 @@ impl ToolVersion {
 
     /// Whether this is an `npm:` request whose `node` option binds its executables, or
     /// whose `with` option installs other packages beside the tool.
-    fn has_npm_variant_option(&self) -> bool {
+    pub(crate) fn has_npm_variant_option(&self) -> bool {
         self.ba().backend_type() == crate::backend::backend_type::BackendType::Npm
             // An installed directory's name already carries its identity.
             && self.aube_install_path_version().is_none()

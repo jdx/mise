@@ -530,18 +530,47 @@ pub(crate) fn holds_with_packages(install_path: &Path) -> bool {
         })
 }
 
-/// The command names a package in `node_modules` declares.
+/// The commands aube links for a root dependency in `node_modules`: its own, and
+/// those of the packages bundled in its tarball.
 fn package_bin_names(node_modules: &Path, package: &str) -> Result<Vec<String>> {
-    let manifest: Value = serde_json::from_str(&crate::file::read_to_string(
-        node_modules.join(package).join("package.json"),
-    )?)?;
-    Ok(match manifest.get("bin") {
-        Some(Value::String(_)) => {
-            vec![package.rsplit('/').next().unwrap_or(package).to_string()]
+    fn declared(manifest: &Value, package: &str) -> Vec<String> {
+        match manifest.get("bin") {
+            Some(Value::String(_)) => {
+                vec![package.rsplit('/').next().unwrap_or(package).to_string()]
+            }
+            Some(Value::Object(bins)) => bins.keys().cloned().collect(),
+            _ => vec![],
         }
-        Some(Value::Object(bins)) => bins.keys().cloned().collect(),
+    }
+    let dir = node_modules.join(package);
+    let manifest: Value =
+        serde_json::from_str(&crate::file::read_to_string(dir.join("package.json"))?)?;
+    let mut bins = declared(&manifest, package);
+    // npm accepts both spellings, and `true` for every dependency.
+    let bundled: Vec<&str> = match manifest
+        .get("bundledDependencies")
+        .or_else(|| manifest.get("bundleDependencies"))
+    {
+        Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect(),
+        Some(Value::Bool(true)) => manifest
+            .get("dependencies")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|dependencies| dependencies.keys().map(String::as_str))
+            .collect(),
         _ => vec![],
-    })
+    };
+    for name in bundled {
+        // Like aube, skip one whose manifest is missing or unreadable.
+        let path = dir.join("node_modules").join(name).join("package.json");
+        if let Some(manifest) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|contents| serde_json::from_str::<Value>(&contents).ok())
+        {
+            bins.extend(declared(&manifest, name));
+        }
+    }
+    Ok(bins)
 }
 
 /// The files aube writes to `.bin` for the command `bin`, spelled so that two
@@ -5829,14 +5858,18 @@ packages:
         write("node_modules/tool/package.json", r#"{"bin":"cli.js"}"#);
         write(
             "node_modules/@scope/plugin/package.json",
-            r#"{"bin":"cli.js"}"#,
+            r#"{"bin":"cli.js","bundleDependencies":["bundled"]}"#,
+        );
+        write(
+            "node_modules/@scope/plugin/node_modules/bundled/package.json",
+            r#"{"bin":{"bundled-bin":"b.js"}}"#,
         );
         // A command name never leads outside `.bin`.
         write(
             "node_modules/other/package.json",
             r#"{"bin":{"helper":"h.js","../tool/package.json":"x.js"}}"#,
         );
-        for bin in ["tool", "plugin", "helper"] {
+        for bin in ["tool", "plugin", "helper", "bundled-bin"] {
             write(&format!("node_modules/.bin/{bin}"), "");
             if cfg!(windows) {
                 write(&format!("node_modules/.bin/{bin}.cmd"), "");

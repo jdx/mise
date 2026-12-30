@@ -1875,6 +1875,11 @@ pub trait Backend: Debug + Send + Sync {
                 if crate::install_layout::resolver::governs(tv) {
                     return check_path(&tv.install_path(), check_symlink);
                 }
+                // An npm tool with a `node` or `with` option is its own copy of the
+                // version, which the plain one does not stand for.
+                if tv.has_npm_variant_option() {
+                    return check_path(&tv.install_path(), check_symlink);
+                }
                 // A Version request names its directory after the version as written,
                 // so it is known to differ from the resolved version without the disk.
                 if let ToolRequest::Version { version, .. } = &tv.request
