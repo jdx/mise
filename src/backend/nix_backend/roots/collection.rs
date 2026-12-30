@@ -16,7 +16,7 @@ use jdix_lib::nix::{
 use jdx_err::{Result, WrapErr, ensure, err};
 #[cfg(target_os = "linux")]
 use nix::sys::statfs::FsType;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -440,7 +440,7 @@ fn check_volume(path: &Path, parent: &File) -> Result<()> {
     let volume = nix::sys::statfs::fstatfs(parent)?;
     #[cfg(target_os = "linux")]
     let (supported, name) = {
-        let mounts = fs::read("/proc/self/mountinfo")?;
+        let mounts = std::fs::read("/proc/self/mountinfo")?;
         let visible = crate::linux_mounts::visible(&mounts);
         ensure!(
             !visible.is_empty() && visible.iter().all(|m| !m.mount_point.starts_with(path)),
@@ -494,19 +494,10 @@ pub(in crate::backend::nix_backend) fn lock_runtime(root: &Path) -> Result<Optio
     }
     private(&path)?;
     let guard = exclusive(&path)?;
-    for entry in fs::read_dir(&path)? {
-        let marker = entry?.path();
-        // Liveness is not provable here, so only a person can clear a
-        // marker that an interrupted launcher left behind.
-        ensure!(
-            !marker
-                .file_name()
-                .is_some_and(|name| name.as_encoded_bytes().starts_with(b".mise-running-")),
-            "unfinished Nix workload, skipping cleanup. Once every program mise ran \
-             from the Nix store has exited, whichever mise command started it and \
-             including anything those programs started, remove {} and retry",
-            marker.display()
-        );
-    }
+    super::super::flake::check_no_markers(
+        &path,
+        Some(&guard),
+        "the Nix store can't be cleaned up",
+    )?;
     Ok(Some(guard))
 }

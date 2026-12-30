@@ -2,7 +2,7 @@ use super::catalog::Pin;
 use super::roots::{self, ID_LEN, private, validate_root};
 use super::{CACHE, Output, gc};
 use crate::config::{Settings, SettingsExt};
-use futures_util::TryStreamExt;
+use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use jdx_err::{Result, WrapErr, ensure, err};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::fs::{self, File};
@@ -142,9 +142,7 @@ pub(super) fn send(request: reqwest::RequestBuilder) -> io::Result<Reader> {
 /// Send `request` and wait for the response head, from a blocking context
 /// within the Tokio runtime.
 pub(super) fn respond(request: reqwest::RequestBuilder) -> io::Result<reqwest::Response> {
-    tokio::runtime::Handle::current()
-        .block_on(request.header("Accept-Encoding", "identity").send())
-        .map_err(io::Error::other)
+    wait(request.header("Accept-Encoding", "identity").send())?.map_err(io::Error::other)
 }
 
 /// The body of a 200 response, streamed.
@@ -152,8 +150,68 @@ pub(super) fn read(response: reqwest::Response) -> io::Result<Reader> {
     if response.status() != reqwest::StatusCode::OK {
         return Err(io::Error::other(HttpStatus(response.status())));
     }
-    let stream = response.bytes_stream().map_err(io::Error::other);
-    Ok(Box::new(SyncIoBridge::new(StreamReader::new(stream))))
+    Ok(Box::new(body(response)))
+}
+
+/// The body of `response`, also of a server that no longer sends anything. See [check_wanted].
+pub(super) fn body(response: reqwest::Response) -> impl Read + Send {
+    SyncIoBridge::new(StreamReader::new(until_unwanted(
+        response.bytes_stream().map_err(io::Error::other),
+    )))
+}
+
+/// `stream`, or an error after a part of it once [check_wanted] fails.
+fn until_unwanted<T>(
+    stream: impl Stream<Item = io::Result<T>> + Send + 'static,
+) -> std::pin::Pin<Box<dyn Stream<Item = io::Result<T>> + Send>>
+where
+    T: Send + 'static,
+{
+    cut_off(stream, unwanted())
+}
+
+/// `stream` until `stop`, which then always ends it with an error rather than an end, so that
+/// nothing takes the part for the whole.
+fn cut_off<T>(
+    stream: impl Stream<Item = io::Result<T>> + Send + 'static,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> std::pin::Pin<Box<dyn Stream<Item = io::Result<T>> + Send>>
+where
+    T: Send + 'static,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Not [check_wanted] again: the last build can have ended since, and it would say yes.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop = {
+        let stopped = stopped.clone();
+        async move {
+            stop.await;
+            stopped.store(true, Ordering::SeqCst);
+        }
+    };
+    let interrupted = stream::once(async move { stopped.load(Ordering::SeqCst) })
+        .filter_map(|stopped| std::future::ready(stopped.then(|| Err(interrupted()))));
+    Box::pin(stream.take_until(Box::pin(stop)).chain(interrupted))
+}
+
+fn interrupted() -> io::Error {
+    io::Error::other("interrupted")
+}
+
+/// Wait for a part of a download, but not once [check_wanted] fails.
+pub(super) fn wait<T>(download: impl Future<Output = T>) -> io::Result<T> {
+    Handle::current().block_on(async {
+        tokio::select! {
+            done = download => Ok(done),
+            () = unwanted() => Err(interrupted()),
+        }
+    })
+}
+
+async fn unwanted() {
+    while check_wanted().is_ok() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 pub(super) fn client_builder() -> reqwest::ClientBuilder {
@@ -252,7 +310,27 @@ struct Limited<R> {
 
 impl<R: Read> Read for Limited<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        check_wanted()?;
         self.body.read(buf)
+    }
+}
+
+/// Fail once a signal ends a build, so that the build doesn't go on with its downloads.
+pub(super) fn check_wanted() -> io::Result<()> {
+    use mise_util::wind_down;
+    if wind_down::active() && wind_down::requested() {
+        return Err(interrupted());
+    }
+    Ok(())
+}
+
+/// A download that [check_wanted] ends.
+pub(super) struct Wanted<R>(pub(super) R);
+
+impl<R: Read> Read for Wanted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        check_wanted()?;
+        self.0.read(buf)
     }
 }
 
@@ -267,6 +345,7 @@ struct NixCache {
 impl NixCache {
     fn fetch(&self, origin: &str, key: &str) -> io::Result<Reader> {
         let permit = REQUESTS.acquire();
+        check_wanted()?;
         // The body keeps its own handle, so only the request needs this.
         let _runtime = self.runtime.enter();
         Ok(Box::new(Limited {
@@ -787,6 +866,59 @@ pub(super) mod tests {
         let error = super::super::nixpkgs::explain_full_disk(error, Path::new("/store"));
         let message = "no space left in /installs/jq/1. Free some space and try again";
         assert_eq!(format!("{error:#}"), message);
+    }
+
+    /// Ctrl+C can come while a server sends nothing. In a process of its own, as it stops
+    /// all downloads.
+    #[test]
+    fn a_silent_download_ends_with_the_build() {
+        const TASK: &str = "MISE_TEST_SILENT_DOWNLOAD";
+        if std::env::var_os(TASK).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["a_silent_download_ends_with_the_build", "--test-threads=1"])
+                .env(TASK, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let part = || stream::iter([Ok(&b"part"[..])]).chain(stream::pending());
+        let guard = mise_util::wind_down::guard();
+        std::thread::scope(|scope| {
+            let head = scope.spawn(|| {
+                let _entered = runtime.enter();
+                wait(std::future::pending::<()>())
+            });
+            let mut body = SyncIoBridge::new(StreamReader::new(until_unwanted(part())));
+            let mut read = [0; 4];
+            body.read_exact(&mut read).unwrap();
+            assert_eq!(&read, b"part");
+            mise_util::cancel::mark();
+            assert_eq!(body.read(&mut read).unwrap_err().to_string(), "interrupted");
+            assert_eq!(head.join().unwrap().unwrap_err().to_string(), "interrupted");
+        });
+        // The last build ends right after the download was stopped.
+        let stop = async move {
+            unwanted().await;
+            drop(guard);
+        };
+        let mut body = SyncIoBridge::new(StreamReader::new(cut_off(part(), stop)));
+        let err = body.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(err.to_string(), "interrupted");
+        assert!(check_wanted().is_ok());
+        // Without a stop, the whole body ends as usual.
+        let whole = stream::iter([Ok(&b"whole"[..])]);
+        let mut read = String::new();
+        SyncIoBridge::new(StreamReader::new(until_unwanted(whole)))
+            .read_to_string(&mut read)
+            .unwrap();
+        assert_eq!(read, "whole");
     }
 
     #[test]

@@ -59,6 +59,8 @@ impl Workers {
                 if libc::syscall(libc::SYS_prctl, libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == -1 {
                     return Err(io::Error::last_os_error());
                 }
+                #[cfg(target_os = "linux")]
+                super::supervisor::block_signals()?;
                 if libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, 0) == -1 {
                     return Err(io::Error::last_os_error());
                 }

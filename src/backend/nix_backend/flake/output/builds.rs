@@ -325,6 +325,14 @@ pub(in super::super::super) fn clean(using: Option<&str>) {
         Ok(found) => found,
         Err(err) => return debug!("Skipping cleanup of Nix builds: {err:#}"),
     };
+    for root in &roots {
+        if let Err(err) = remove_ended_markers(root, Pass::Automatic) {
+            debug!("Can't remove markers for {}: {err:#}", root.display());
+        }
+    }
+    for message in old_markers(&data, &roots, system_store(), now) {
+        warn!("{message}");
+    }
     for root in roots {
         let mut errors = match remove_unfinished(&root, false) {
             Ok((_, errors)) => errors,
@@ -338,6 +346,52 @@ pub(in super::super::super) fn clean(using: Option<&str>) {
             );
         }
     }
+}
+
+/// Where a command that uses `root` leaves its marker.
+fn marked_stores(root: &Path) -> Vec<PathBuf> {
+    let mut stores = vec![root.join("runtime/store")];
+    stores.extend(system_store().map(Path::to_path_buf));
+    stores
+}
+
+/// The user's own `/nix/store`, which all roots share.
+fn system_store() -> Option<&'static Path> {
+    let status = jdix_store::system::status();
+    matches!(status, jdix_store::system::Status::Healthy)
+        .then_some(Path::new(jdix_store::system::STORE))
+}
+
+/// Remove the markers from before a restart of the computer, which stop nothing any more.
+fn remove_ended_markers(root: &Path, pass: Pass) -> Result<()> {
+    for store in marked_stores(root) {
+        for path in super::super::runtime::remove_ended(&store, pass.is_dry_run())? {
+            let path = path.display();
+            pass.log(root, format!("{path}, which is from before a restart"));
+        }
+    }
+    Ok(())
+}
+
+/// What to tell the user if something stops the automatic cleanup that only they can remove.
+/// For the store `system`, the data directory says when that was, as `roots` can change.
+fn old_markers(
+    data: &Path,
+    roots: &[PathBuf],
+    system: Option<&Path>,
+    now: SystemTime,
+) -> Vec<String> {
+    let of_root = |root: &PathBuf| (root.join("runtime"), root.join("runtime/store"));
+    let mut stores: Vec<_> = roots.iter().map(of_root).collect();
+    if !roots.is_empty() {
+        stores.extend(system.map(|store| (data.into(), store.into())));
+    }
+    let look = |(dir, store): (PathBuf, PathBuf)| {
+        super::super::runtime::old_markers(&dir, &store, now)
+            .inspect_err(|err| debug!("Can't look for markers in {}: {err:#}", store.display()))
+            .ok()?
+    };
+    stores.into_iter().filter_map(look).collect()
 }
 
 /// All cleanups of `root` but [remove_unfinished]. If one of them fails, the others still run.
@@ -382,6 +436,9 @@ pub(in super::super::super) fn collect_local_builds(dry_run: bool, now: bool) ->
     let done = if dry_run { "[dryrun]" } else { "removed" };
     // First, as this works while other builds run, which stop the rest.
     for root in &roots {
+        if let Err(err) = remove_ended_markers(root, Pass::OnDemand { dry_run, now }) {
+            errors.push(failed(root, err));
+        }
         match remove_unfinished(root, dry_run) {
             Ok((count, errs)) => {
                 if count > 0 {
@@ -833,6 +890,37 @@ mod tests {
     }
 
     const LATER: Duration = Duration::from_secs(8 * 24 * 60 * 60);
+
+    #[test]
+    fn tells_once_a_day_about_a_store_that_roots_share() -> Result<()> {
+        const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+        let fixture = Fixture::new()?;
+        let base = fixture.data.parent().unwrap();
+        let roots = [fixture.root.clone(), base.join("later")];
+        let system = base.join("system");
+        for dir in [&roots[0], &roots[1]] {
+            fs::create_dir_all(dir.join("runtime/store"))?;
+        }
+        fs::create_dir(&system)?;
+        let marker = ".mise-running-0123456789abcdef";
+        fs::write(system.join(marker), "")?;
+        let look = |roots: &[PathBuf], days: u32| {
+            let now = SystemTime::now() + DAY * days;
+            old_markers(&fixture.data, roots, Some(&system), now)
+        };
+        assert_eq!(look(&[], 2).len(), 0);
+        let said = look(&roots[..1], 2);
+        assert!(said.len() == 1 && said[0].contains(marker), "{said:?}");
+        // Another root comes first now, or is the only one.
+        let turned = [roots[1].clone(), roots[0].clone()];
+        assert_eq!(look(&turned, 2).len(), 0);
+        assert_eq!(look(&turned[..1], 2).len(), 0);
+        assert_eq!(look(&turned, 3).len(), 1);
+        // A root tells about its own.
+        fs::write(roots[1].join("runtime/store").join(marker), "")?;
+        assert_eq!(look(&turned, 5).len(), 2);
+        Ok(())
+    }
 
     #[test]
     fn removes_only_outputs_unused_past_the_grace_period() -> Result<()> {

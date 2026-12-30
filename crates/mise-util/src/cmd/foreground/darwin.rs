@@ -3,7 +3,7 @@
 //! Watching the app itself via NOTE_SIGNAL cannot identify the signal.
 
 use super::RunningPidGuard;
-use nix::sys::signal::{SIGINT, SigSet};
+use nix::sys::signal::{SIGINT, SigSet, Signal};
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -40,6 +40,24 @@ impl ForegroundWatch {
         grace: Duration,
     ) -> io::Result<(ExitStatus, Option<Instant>)> {
         RunningPidGuard::wait_registered(child, grace, None, Some(self))
+    }
+
+    /// Whether `signal`, which ends the observer, reached the whole group and so the app.
+    pub(super) fn group_got(&mut self, signal: Signal) -> bool {
+        let Some(child) = self.0.as_mut() else {
+            // Better twice than never.
+            return false;
+        };
+        let end = Instant::now() + Duration::from_millis(30);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.signal() == Some(signal as i32),
+                Ok(None) if Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                _ => return false,
+            }
+        }
     }
 
     pub(super) fn group_interrupted(&mut self, deadline: Instant) -> Option<bool> {

@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Ctrl+C during the build of a `nix:` tool leaves nothing that stops the cleanup, also with
+# several builds at once.
+# shellcheck source=e2e/fixtures/nix_build_tool.sh
+source "$ROOT/e2e/fixtures/nix_build_tool.sh"
+own_store
+runtime="$home/.mpkg/runtime"
+nixpkgs 1.0
+cat >interrupt.py <<'PY'
+import os, signal, subprocess, sys, time
+name, target, count, text = sys.argv[1:]
+log = open("log", "wb")
+def defaults():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+mise = subprocess.Popen(["mise", "install"], stdout=log, stderr=log,
+                        start_new_session=True, preexec_fn=defaults)
+deadline = time.monotonic() + 60
+def reached():
+    if text == "asked":
+        return os.path.exists("asked")
+    said = open("log").read()
+    return said.count("in the sandbox") >= int(count) and text in said
+while not reached():
+    if mise.poll() is not None or time.monotonic() > deadline:
+        sys.exit("mise did not get there: " + open("log").read())
+    time.sleep(0.01)
+def descendants():
+    "What mise started, by its number and start time: its name."
+    all, found, parents = {}, {}, {mise.pid}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            head, rest = open(f"/proc/{pid}/stat").read().rsplit(") ", 1)
+        except OSError:
+            continue
+        rest = rest.split()
+        if rest[0] not in "ZX":
+            all[int(pid)] = (int(rest[1]), rest[19], head.split(" (", 1)[1])
+    while parents:
+        parents = {pid for pid, (parent, _, _) in all.items() if parent in parents}
+        found.update({(pid, all[pid][1]): all[pid][2] for pid in parents})
+    return found
+if text.startswith("building"):
+    # The builder is about to start.
+    while "bwrap" not in descendants().values():
+        if mise.poll() is not None or time.monotonic() > deadline:
+            sys.exit("no builder started: " + open("log").read())
+        time.sleep(0.01)
+    time.sleep(0.3)
+before = descendants()
+(os.killpg if target == "group" else os.kill)(mise.pid, getattr(signal, name))
+start = time.monotonic()
+print(mise.wait(20))
+if time.monotonic() - start > 5:
+    sys.exit("mise took too long to end")
+for (pid, started), name in before.items():
+    try:
+        stat = open(f"/proc/{pid}/stat").read().rsplit(") ", 1)[1].split()
+    except OSError:
+        continue
+    if stat[19] == started and stat[0] not in "ZX":
+        sys.exit(f"{name} still runs")
+PY
+interrupt() {
+  local status left
+  status=$(python3 interrupt.py "$1" "$2" "$3" "${5-building mise-e2e-endless-1}") || fail "[$*] failed: $status"
+  [[ $status == "$4" ]] || fail "[$*] ended with $status: $(<log)"
+  left=$(find "$runtime/store" -maxdepth 1 -name '.mise-running-*')
+  [[ -z $left ]] || fail "[$*] left $left: $(<log)"
+  left=$(find "$runtime/local" -mindepth 2 -maxdepth 2 -type d | while read -r dir; do
+    [[ -e $dir/receipt ]] || echo "$dir"
+  done)
+  [[ -z $left ]] || fail "[$*] left $left: $(<log)"
+  [[ $(<log) != *Error* && $(<log) != *ailed* ]] || fail "[$*] showed an error: $(<log)"
+}
+
+# While it gets Go modules, from a server that says nothing, and once it has them.
+tool gotool ", build = true"
+python3 - <<'PY' &
+import os, socket
+server = socket.create_server(("127.0.0.1", 0))
+with open("port.new", "w") as port:
+    port.write(str(server.getsockname()[1]))
+os.rename("port.new", "port")
+connections = []
+while True:
+    connections.append(server.accept())
+    open("asked", "w").close()
+PY
+silent=$!
+trap 'kill $silent; chmod -R u+w "$nix_tmp" && rm -rf "$nix_tmp"' EXIT
+wait_for_file port "the silent server" 20 "$silent"
+unset http_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
+unset GOPROXY GOPRIVATE GONOPROXY GOENV
+for signal in "SIGINT group 0 130" "SIGINT mise 0 130" "SIGTERM mise 0 -15"; do
+  rm -f asked
+  # shellcheck disable=SC2086
+  no_proxy=nixos.org,github.com https_proxy="http://127.0.0.1:$(<port)" interrupt $signal asked
+  # shellcheck disable=SC2086
+  interrupt ${signal/ 0 / 1 } ""
+done
+
+tool endless ", build = true"
+interrupt SIGINT group 1 130
+interrupt SIGINT mise 1 130
+interrupt SIGTERM mise 1 -15
+printf '"nix:%s" = { build = true }\n' sample >>mise.toml
+sed -i 's/{ build = true }/{ version = "latest", build = true }/' mise.toml
+interrupt SIGINT group 2 130
+interrupt SIGTERM mise 1 -15
+assert_succeed "mise nix store gc"

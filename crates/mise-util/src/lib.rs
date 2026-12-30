@@ -103,6 +103,8 @@ pub mod untrusted_hosts;
 pub mod user_agent;
 pub mod versions_host;
 pub mod wildcard;
+#[cfg(unix)]
+pub mod wind_down;
 pub mod windows_console;
 #[cfg(windows)]
 pub mod windows_job;

@@ -408,7 +408,7 @@ impl NixStoreRemoval {
             Ok(_) => {
                 let guard = open_directory(&store)?;
                 try_lock_exclusive(&guard, &store)?;
-                Self::check_no_running_markers(root, &store)?;
+                Self::check_no_running_markers(root, &store, Some(&guard))?;
                 Some(guard)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
@@ -419,7 +419,7 @@ impl NixStoreRemoval {
         // Scan it without locking `/nix/store`.
         if let Some(system) = system_store {
             match system.symlink_metadata() {
-                Ok(meta) if meta.is_dir() => Self::check_no_running_markers(root, system)?,
+                Ok(meta) if meta.is_dir() => Self::check_no_running_markers(root, system, None)?,
                 Ok(_) => {}
                 Err(err)
                     if err.kind() == std::io::ErrorKind::NotFound
@@ -433,18 +433,28 @@ impl NixStoreRemoval {
         Ok(guard)
     }
 
-    fn check_no_running_markers(root: &Path, store: &Path) -> Result<()> {
+    #[cfg(nix_store)]
+    fn check_no_running_markers(root: &Path, store: &Path, lock: Option<&File>) -> Result<()> {
+        super::super::flake::check_no_markers(
+            store,
+            lock,
+            &format!("{} can't be removed", root.display()),
+        )
+    }
+
+    /// Without the `nix` feature, a marker from before a restart counts too.
+    #[cfg(not(nix_store))]
+    fn check_no_running_markers(root: &Path, store: &Path, _lock: Option<&File>) -> Result<()> {
         for entry in fs::read_dir(store)? {
-            let marker = entry?.path();
+            let entry = entry?;
             ensure!(
-                !marker
-                    .file_name()
-                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b".mise-running-")),
-                "unfinished Nix workload, refusing to remove {}. Once every program mise ran \
-                 from the Nix store has exited, whichever mise command started it and \
-                 including anything those programs started, remove {} and retry",
+                !(entry.file_name().as_encoded_bytes()).starts_with(b".mise-running-"),
+                "{} can't be removed: mise was stopped while a Nix build, program or shell ran, \
+                 and parts of it may still be running. Close every program that mise started \
+                 from the Nix store, and let other mise commands finish. Then delete {} and try \
+                 again",
                 root.display(),
-                marker.display()
+                entry.path().display()
             );
         }
         Ok(())
