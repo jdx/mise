@@ -73,13 +73,7 @@ pub fn apply_ssh_overrides(host: &mut RemoteHost, overrides: &SshOverrides) -> R
     {
         bail!("identity file does not exist: {}", identity.display());
     }
-    if let Some(ssh_config) = &host.ssh_config
-        // not `is_file`: `/dev/null` is how OpenSSH is told to read no config
-        && (!ssh_config.exists() || ssh_config.is_dir())
-    {
-        bail!("SSH config file does not exist: {}", ssh_config.display());
-    }
-    Ok(())
+    host.validate_ssh_config()
 }
 
 /// How a command ended on one host.

@@ -95,7 +95,7 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
 - **`--source <DIR>`** — Local directory to archive and send to each target
 - **`-F --ssh-config <PATH>`** — OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
 
-  Passed to OpenSSH with `-F`, which also leaves out the system-wide config. Defaults to `[bootstrap.remote] ssh_config`.
+  Passed to OpenSSH with `-F`, which also leaves out the system-wide config. Defaults to `ssh_config` of the host, then of `[bootstrap.remote]`.
 - **`--ssh-option <OPTION>`** — OpenSSH `-o` option; repeat for multiple options
 - **`--sudo-askpass <COMMAND>`** — Shell command, run here, that prints a target's sudo password
 

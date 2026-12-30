@@ -297,7 +297,7 @@ pub(super) struct BootstrapRemote {
     /// OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
     ///
     /// Passed to OpenSSH with `-F`, which also leaves out the system-wide
-    /// config. Defaults to `[bootstrap.remote] ssh_config`.
+    /// config. Defaults to `ssh_config` of the host, then of `[bootstrap.remote]`.
     #[usage(long, short = 'F', value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath)]
     ssh_config: Option<std::path::PathBuf>,
 
@@ -458,7 +458,7 @@ struct BootstrapRemoteExec {
     /// OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
     ///
     /// Passed to OpenSSH with `-F`, which also leaves out the system-wide
-    /// config. Defaults to `[bootstrap.remote] ssh_config`.
+    /// config. Defaults to `ssh_config` of the host, then of `[bootstrap.remote]`.
     #[usage(long, short = 'F', value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath)]
     ssh_config: Option<std::path::PathBuf>,
 

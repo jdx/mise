@@ -3905,7 +3905,7 @@ Local directory to archive and send to each target
 \fB\-F, \-\-ssh\-config\fR \fI<PATH>\fR
 OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
 
-Passed to OpenSSH with `\-F`, which also leaves out the system\-wide config. Defaults to `[bootstrap.remote] ssh_config`.
+Passed to OpenSSH with `\-F`, which also leaves out the system\-wide config. Defaults to `ssh_config` of the host, then of `[bootstrap.remote]`.
 .TP
 \fB\-\-ssh\-option\fR \fI<OPTION>\fR
 OpenSSH `\-o` option; repeat for multiple options
@@ -4149,7 +4149,7 @@ SSH port, overriding the inventory and SSH config
 \fB\-F, \-\-ssh\-config\fR \fI<PATH>\fR
 OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
 
-Passed to OpenSSH with `\-F`, which also leaves out the system\-wide config. Defaults to `[bootstrap.remote] ssh_config`.
+Passed to OpenSSH with `\-F`, which also leaves out the system\-wide config. Defaults to `ssh_config` of the host, then of `[bootstrap.remote]`.
 .TP
 \fB\-\-ssh\-option\fR \fI<OPTION>\fR
 OpenSSH `\-o` option; repeat for multiple options

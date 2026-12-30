@@ -49,7 +49,7 @@ bootstraps an inventory host named `exec`.
 - **`--port <PORT>`** — SSH port, overriding the inventory and SSH config
 - **`-F --ssh-config <PATH>`** — OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
 
-  Passed to OpenSSH with `-F`, which also leaves out the system-wide config. Defaults to `[bootstrap.remote] ssh_config`.
+  Passed to OpenSSH with `-F`, which also leaves out the system-wide config. Defaults to `ssh_config` of the host, then of `[bootstrap.remote]`.
 - **`--ssh-option <OPTION>`** — OpenSSH `-o` option; repeat for multiple options
 - **`-h --help`** — Print help
 

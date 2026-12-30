@@ -2817,7 +2817,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
             long_help #"""
 OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
 
-Passed to OpenSSH with `-F`, which also leaves out the system-wide config. Defaults to `[bootstrap.remote] ssh_config`.
+Passed to OpenSSH with `-F`, which also leaves out the system-wide config. Defaults to `ssh_config` of the host, then of `[bootstrap.remote]`.
 """#
             arg <PATH>
         }
@@ -2955,7 +2955,7 @@ Output is not prefixed with host names, since a prompt needs the terminal as it 
                 long_help #"""
 OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
 
-Passed to OpenSSH with `-F`, which also leaves out the system-wide config. Defaults to `[bootstrap.remote] ssh_config`.
+Passed to OpenSSH with `-F`, which also leaves out the system-wide config. Defaults to `ssh_config` of the host, then of `[bootstrap.remote]`.
 """#
                 arg <PATH>
             }

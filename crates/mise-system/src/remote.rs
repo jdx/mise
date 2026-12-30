@@ -337,6 +337,24 @@ impl RemoteHost {
         }
     }
 
+    pub(crate) fn validate_ssh_config(&self) -> Result<()> {
+        let Some(ssh_config) = &self.ssh_config else {
+            return Ok(());
+        };
+        // not `is_file`: `/dev/null` is how OpenSSH is told to read no config
+        if !ssh_config.exists() || ssh_config.is_dir() {
+            bail!("SSH config file does not exist: {}", ssh_config.display());
+        }
+        // the `ssh` arguments are strings, so ssh would be given another name
+        if ssh_config.to_str().is_none() {
+            bail!(
+                "SSH config file path is not valid UTF-8: {}",
+                ssh_config.display()
+            );
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
         self.validate_with_source(true)
     }
@@ -372,16 +390,8 @@ impl RemoteHost {
                 identity.display()
             );
         }
-        if let Some(ssh_config) = &self.ssh_config
-            // not `is_file`: `/dev/null` is how OpenSSH is told to read no config
-            && (!ssh_config.exists() || ssh_config.is_dir())
-        {
-            bail!(
-                "remote host '{}' SSH config file does not exist: {}",
-                self.name,
-                ssh_config.display()
-            );
-        }
+        self.validate_ssh_config()
+            .wrap_err_with(|| format!("remote host '{}' has an invalid ssh_config", self.name))?;
         if let Some(binary) = &self.mise_bin
             && !binary.is_file()
         {
@@ -524,6 +534,10 @@ pub async fn status(
         local_mise_version: MISE_VERSION.clone(),
         ..Default::default()
     };
+    if let Err(error) = host.validate_ssh_config() {
+        report.error = Some(format!("{error:#}"));
+        return Ok(report);
+    }
     let (Some(ssh), Some(tar)) = (
         mise_util::file::which_spawnable("ssh"),
         mise_util::file::which_spawnable("tar"),
@@ -4311,6 +4325,28 @@ mod tests {
         assert_eq!(host.host, "example.com");
         assert_eq!(host.destination(), "ubuntu@example.com");
         assert!(ad_hoc_host("-oProxyCommand=bad", std::env::current_dir().unwrap(), &[]).is_err());
+    }
+
+    #[test]
+    fn ssh_config_must_be_a_readable_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut host = ad_hoc_host("devbox", temp.path().into(), &[]).unwrap();
+        let config = temp.path().join("config");
+        host.ssh_config = Some(config.clone());
+        assert!(host.validate().is_err());
+        fs::write(&config, "").unwrap();
+        host.validate().unwrap();
+        host.ssh_config = Some(temp.path().into());
+        assert!(host.validate().is_err());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let config = temp.path().join(std::ffi::OsStr::from_bytes(b"conf\xff"));
+            fs::write(&config, "").unwrap();
+            host.ssh_config = Some(config);
+            let error = format!("{:#}", host.validate().unwrap_err());
+            assert!(error.contains("not valid UTF-8"), "{error}");
+        }
     }
 
     #[test]
