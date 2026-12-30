@@ -40,6 +40,7 @@ impl Setup {
             if system::status().is_healthy() {
                 if !self.dry_run {
                     crate::backend::nix_flake::reopen_system_store()?;
+                    forget_lost_receipts();
                 } else if crate::backend::nix_flake::system_store_closed()? {
                     // A dry run never lifts the fence an unfinished
                     // teardown left.
@@ -75,6 +76,7 @@ impl Setup {
             bail!("{status}. {SETTING} is unchanged");
         }
         crate::backend::nix_flake::reopen_system_store()?;
+        forget_lost_receipts();
         if enable {
             crate::cli::settings::set(SETTING, "true", false, false, false)?;
         }
@@ -96,6 +98,13 @@ pub(super) struct Teardown {
     /// Print the plan without changing anything
     #[usage(long)]
     pub(super) dry_run: bool,
+}
+
+/// The store works without this, so setup goes on if it fails.
+fn forget_lost_receipts() {
+    if let Err(err) = crate::backend::nix_flake::forget_lost_receipts() {
+        warn!("could not remove the receipts of an earlier /nix/store: {err:#}");
+    }
 }
 
 impl Teardown {

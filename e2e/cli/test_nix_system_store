@@ -134,3 +134,15 @@ assert "$user_mise nix build" "$built"
 assert "$user_mise nix run -- sh -c 'echo it ran'" "it ran"
 assert "MISE_OFFLINE=1 $user_mise nix run -- sh -c 'echo it ran'" "it ran"
 assert "ls -A /nix/store" ""
+
+# Setup of an empty store forgets the receipts of an earlier one, and no others.
+receipts="$(dirname "$(dirname "$(dirname "$built")")")/runtime"
+count() { find "$receipts" -maxdepth 1 -name '*.json' | wc -l; }
+before=$(count)
+drv=/nix/store/00000000000000000000000000000000-shell.drv
+lost="$receipts/$(printf %s "system-store:shell:$drv" | sha256sum | cut -d' ' -f1).json"
+printf '{"drv_path":"%s","narinfos":{}}' "$drv" >"$lost"
+chown 65534:65534 "$lost"
+assert_contains "$user_mise nix store setup" "is set up for this user"
+assert_fail "test -e '$lost'"
+[[ $(count) == "$before" && $before -ge 1 ]] || fail "setup removed other receipts"
