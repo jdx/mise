@@ -2,6 +2,7 @@
 //! truth. Only verified external inputs go into the shared cache.
 mod asked;
 mod build;
+mod build_output;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod builder_fixture;
 mod cache;
@@ -23,6 +24,7 @@ mod separate;
 mod shallow;
 
 pub use super::certificates::update as update_certificates;
+pub(super) use build::keep_tool;
 pub(super) use build::tool::{Package, build as build_tool};
 pub use build::{
     BuildOptions, build, clean_builds, keep_build, link_location, local_builds_enabled,

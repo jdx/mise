@@ -78,6 +78,22 @@ assert "cat '$root/store/$damaged'" "DATA"
 assert_contains "mise nix store repair '$root/store/$damaged' 2>&1" "moved the damaged"
 assert_not_contains "mise nix store gc 2>&1" "$damaged"
 
+# A local build that can't be read is an error, but the store is cleaned all the same.
+if [[ $EUID != 0 ]]; then
+  unused=$(package 3 data)
+  assert_contains "mise nix store gc 2>&1" "removed 0 Nix objects"
+  pass_a_week
+  build="$root/runtime/local/$(printf 'a%.0s' {1..64})"
+  mkdir -p "$build"
+  chmod 300 "$build"
+  assert_fail "mise nix store gc >out 2>&1"
+  chmod 700 "$build"
+  assert_contains "cat out" "removed 1 Nix objects"
+  assert_contains "cat out" "$build"
+  assert_fail "test -e '$root/store/$unused'"
+  assert_succeed "mise nix store gc"
+fi
+
 # A registry that can't be read still stops everything.
 unused=$(package 2 data)
 assert_contains "mise nix store gc 2>&1" "removed 0 Nix objects"

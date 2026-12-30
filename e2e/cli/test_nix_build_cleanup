@@ -78,7 +78,7 @@ rm -r bin
 
 build() {
   printf '%s' "$1" >source
-  built=$(mise nix build)
+  built=$(mise nix build 2>"$nix_tmp/build.log") || fail "$(<"$nix_tmp/build.log")"
   assert "cat '$built'" "$1"
 }
 # Which sources there are builds of, by the output in each.
@@ -97,6 +97,9 @@ days_later() {
 
 cp -R . "$nix_tmp/saved"
 build one
+# It says what it builds, and shows the output of a build only if that fails or with --verbose.
+assert_contains "cat $nix_tmp/build.log" "building mise-e2e-cleanup"
+assert_not_contains "cat $nix_tmp/build.log" "it runs"
 sleep 1
 build two
 days_later 6
@@ -110,7 +113,7 @@ assert "builds" "one three two"
 # Not while another build runs.
 seq "$turns" | xargs >"wait"
 printf slow >source
-mise nix build >"$nix_tmp/slow.log" 2>&1 &
+mise nix build --verbose >"$nix_tmp/slow.log" 2>&1 &
 slow=$!
 for _ in {1..300}; do
   grep -q "it runs" "$nix_tmp/slow.log" && break

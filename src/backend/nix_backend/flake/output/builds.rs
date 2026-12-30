@@ -4,10 +4,11 @@
 //! outputs built before this record existed, whose links mise never saw, stay.
 use super::super::generation::{self, TRANSFORM};
 use super::retained::MARKER;
-use crate::backend::nix_backend::{gc, roots};
-use jdx_err::{Result, WrapErr, ensure};
+use crate::backend::nix_backend::install::installs_of;
+use crate::backend::nix_backend::{BUILT_LINK, gc, roots};
+use jdx_err::{Result, WrapErr, ensure, err};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
@@ -26,6 +27,59 @@ const MAX_HOPS: usize = 40;
 const STAMP: &str = ".last-gc";
 const REMOVING: &str = ".removing-";
 
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    /// Does a little, says nothing, and nothing at all while something uses the root.
+    Automatic,
+    /// Does everything and lists it.
+    OnDemand { dry_run: bool },
+}
+
+impl Pass {
+    fn is_dry_run(self) -> bool {
+        self == Pass::OnDemand { dry_run: true }
+    }
+
+    /// Lock `root` for a cleanup. Every build, and every program that `mise nix run` starts,
+    /// holds it shared until it is done, so nothing is being written or reused meanwhile.
+    /// `None` if that is so now, and a later pass can do it.
+    fn lock(self, root: &Path, data: &Path) -> Result<Option<File>> {
+        let guard = open_dir(root)?;
+        if guard.try_lock().is_err() {
+            ensure!(
+                self == Pass::Automatic,
+                "another mise command uses them. Try again when it is done"
+            );
+            return Ok(None);
+        }
+        roots::check_locked_directory(&guard, root)?;
+        // The path may by now be another installation's root, whose pins are not
+        // in `data`.
+        ensure!(roots::owned_by_mise(root, data), "unowned Nix root");
+        if self != Pass::Automatic {
+            // For its error, which is about cleanup.
+            drop(roots::lock_runtime(root)?);
+        }
+        Ok(Some(guard))
+    }
+
+    /// How many trees it deletes at most.
+    fn batch(self) -> usize {
+        match self {
+            Pass::Automatic => BATCH,
+            Pass::OnDemand { .. } => usize::MAX,
+        }
+    }
+
+    /// Say what is removed from `root`, if someone asked for this pass.
+    fn log(self, root: &Path, what: impl std::fmt::Display) {
+        if let Pass::OnDemand { dry_run } = self {
+            let done = if dry_run { "[dryrun]" } else { "removing" };
+            info!("{} {done} {what}", root.display());
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Record {
     logical: String,
@@ -34,6 +88,56 @@ struct Record {
     ino: u64,
     /// `--out-link` paths. The output stays while any still points into it.
     links: Vec<OsString>,
+    /// The folders of installed tools that some of the links are in, with their disks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    installs: Vec<(OsString, Option<u64>)>,
+}
+
+impl Record {
+    /// Whether a link still leads to `prefix`, or may do so once its disk is back.
+    fn is_linked(&self, prefix: &Path) -> bool {
+        self.is_linked_with(prefix, installs_of)
+    }
+
+    /// As [Self::is_linked]. `installs_of` finds the folder of installed tools that one is in.
+    fn is_linked_with(
+        &self,
+        prefix: &Path,
+        installs_of: impl Fn(&Path) -> Result<PathBuf>,
+    ) -> bool {
+        let away = |link: &Path| {
+            let of = |(dir, _): &&(OsString, _)| link.starts_with(dir);
+            let mut installs = self.installs.iter().filter(of).peekable();
+            // A tool whose folder was not recorded, or another one was.
+            if installs.peek().is_none() && link.ends_with(BUILT_LINK) {
+                let dir = link.parent().map(&installs_of);
+                return !dir
+                    .is_some_and(|dir| dir.is_ok_and(|dir| generation::is_there(&dir, None)));
+            }
+            installs.any(|(dir, device)| !generation::is_there(Path::new(dir), *device))
+        };
+        let mut links = self.links.iter().map(Path::new);
+        links.any(|link| points_into(link, prefix) || away(link))
+    }
+}
+
+/// What failed for single builds or outputs, which must not keep the others.
+#[derive(Default)]
+struct Errors(Vec<String>);
+
+impl Errors {
+    /// The value of `result`, or `None` after noting its error, which is about `path`.
+    fn note<T>(&mut self, path: &Path, result: Result<T>) -> Option<T> {
+        result
+            .map_err(|err| self.0.push(format!("{}: {err:#}", path.display())))
+            .ok()
+    }
+
+    /// `value`, if nothing failed.
+    fn result<T>(self, value: T) -> Result<T> {
+        ensure!(self.0.is_empty(), "{}", self.0.join("\n"));
+        Ok(value)
+    }
 }
 
 /// The record directory, locked against other writers of records.
@@ -61,9 +165,22 @@ impl Records {
         }
     }
 
+    /// `None` if there is no record. A damaged one is an error.
     fn read(&self, id: &str) -> Result<Option<Record>> {
+        let record = self.parse(id)?.transpose();
+        record.wrap_err_with(|| {
+            let root = self.dir.ancestors().nth(2).unwrap_or(&self.dir);
+            format!(
+                "the record of an output is damaged, so the output stays. Once nothing uses {}, \
+                 delete it and this file",
+                root.join(id).display()
+            )
+        })
+    }
+
+    fn parse(&self, id: &str) -> Result<Option<serde_json::Result<Record>>> {
         match fs::read(self.dir.join(id)) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes))),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
@@ -106,6 +223,7 @@ pub(super) fn enroll(prefix: &Path, logical: &str) -> Result<()> {
             dev: meta.dev(),
             ino: meta.ino(),
             links: Vec::new(),
+            installs: Vec::new(),
         },
     )
 }
@@ -113,6 +231,16 @@ pub(super) fn enroll(prefix: &Path, logical: &str) -> Result<()> {
 /// Note that a build reused `prefix`, and that `link` is about to point into
 /// it. A prefix without a record is left without one.
 pub(in super::super) fn keep(prefix: &Path, link: Option<&Path>) -> Result<()> {
+    keep_in(prefix, link, None)
+}
+
+/// [keep] for an installed tool. If the folder `installs` with all of them is missing, that
+/// doesn't mean that this one was uninstalled.
+pub(in super::super) fn keep_in(
+    prefix: &Path,
+    link: Option<&Path>,
+    installs: Option<&Path>,
+) -> Result<()> {
     let (Some(root), Some(id)) = (prefix.parent(), prefix_id(prefix)) else {
         return Ok(());
     };
@@ -123,7 +251,8 @@ pub(in super::super) fn keep(prefix: &Path, link: Option<&Path>) -> Result<()> {
         "{} was removed; build it again",
         prefix.display()
     );
-    let Some(mut record) = records.read(id)? else {
+    // Without one that says something, the output is never removed, so it needs no link.
+    let Some(Ok(mut record)) = records.parse(id)? else {
         return Ok(());
     };
     if let Some(link) = link {
@@ -133,6 +262,11 @@ pub(in super::super) fn keep(prefix: &Path, link: Option<&Path>) -> Result<()> {
         if !record.links.contains(&link) {
             record.links.push(link);
         }
+    }
+    if let Some(installs) = installs {
+        let device = installs.metadata()?.dev();
+        record.installs.retain(|(dir, _)| dir != installs);
+        record.installs.push((installs.into(), Some(device)));
     }
     records.write(id, &record)
 }
@@ -182,16 +316,12 @@ pub(in super::super::super) fn clean(using: Option<&str>) {
         Err(err) => return debug!("Skipping cleanup of Nix builds: {err:#}"),
     };
     for root in roots {
-        let pass = generations::Pass::Automatic;
-        // If one of them fails, the others still run.
-        let removed = [
-            remove_unfinished(&root, false).map(drop),
-            remove_inputs(&root, &data),
-            (collect(&root, &data, now))
-                .and_then(|_| generations::collect((&root, &data), now, using, pass))
-                .map(drop),
-        ];
-        for err in removed.into_iter().filter_map(Result::err) {
+        let mut errors = match remove_unfinished(&root, false) {
+            Ok((_, errors)) => errors,
+            Err(err) => vec![err],
+        };
+        errors.extend(remove_finished(&root, &data, now, using, Pass::Automatic).1);
+        for err in errors {
             debug!(
                 "Skipping cleanup of Nix builds at {}: {err:#}",
                 root.display()
@@ -200,29 +330,72 @@ pub(in super::super::super) fn clean(using: Option<&str>) {
     }
 }
 
-/// Remove, or with `dry_run` list, all local builds that nobody needs any more. Returns
-/// whether there is a root with local builds.
+/// All cleanups of `root` but [remove_unfinished]. If one of them fails, the others still run.
+/// Returns how many local builds went, and the errors.
+fn remove_finished(
+    root: &Path,
+    data: &Path,
+    now: SystemTime,
+    using: Option<&str>,
+    pass: Pass,
+) -> (usize, Vec<jdx_err::Report>) {
+    let inputs = remove_inputs(root, data, pass);
+    let outputs = collect(root, data, now, pass);
+    let builds = generations::collect((root, data), now, using, pass);
+    let count = *builds.as_ref().unwrap_or(&0);
+    let errors = [inputs, outputs, builds].into_iter();
+    (count, errors.filter_map(Result::err).collect())
+}
+
+/// `Ok` without errors, otherwise one with all of them, as warnings are not shown with --quiet.
+/// Those that say the same, as if a program uses the root, count once.
+fn all_done(mut errors: Vec<jdx_err::Report>) -> Result<()> {
+    if errors.len() < 2 {
+        return errors.pop().map_or(Ok(()), Err);
+    }
+    let unique: BTreeSet<_> = errors.iter().map(|err| format!("{err:#}")).collect();
+    Err(err!("{}", Vec::from_iter(unique).join("\n")))
+}
+
+/// Do on demand all that [clean] would do over time, or with `dry_run` only list it. Returns
+/// whether there is a root with builds. An error comes after everything else was done.
 pub(in super::super::super) fn collect_local_builds(dry_run: bool) -> Result<bool> {
     let (data, roots) = roots::with_builds()?;
+    let mut errors = Vec::new();
+    let failed = |root: &Path, err: jdx_err::Report| {
+        err.wrap_err(format!(
+            "cannot clean up local Nix builds at {}",
+            root.display()
+        ))
+    };
     let done = if dry_run { "[dryrun]" } else { "removed" };
     // First, as this works while other builds run, which stop the rest.
     for root in &roots {
-        let count = remove_unfinished(root, dry_run)?;
-        if count > 0 {
-            info!("{} {done} unfinished builds: {count}", root.display());
+        match remove_unfinished(root, dry_run) {
+            Ok((count, errs)) => {
+                if count > 0 {
+                    info!("{} {done} unfinished builds: {count}", root.display());
+                }
+                errors.extend(errs.into_iter().map(|err| failed(root, err)));
+            }
+            Err(err) => errors.push(failed(root, err)),
         }
     }
     let mut found = false;
-    for root in roots
-        .iter()
-        .filter(|root| root.join("runtime/local").is_dir())
-    {
+    for root in &roots {
+        let has = |name| root.join("runtime").join(name).is_dir();
+        if !has("local") && !has("builds") {
+            continue;
+        }
         found = true;
-        let pass = generations::Pass::OnDemand { dry_run };
-        let count = generations::collect((root, &data), SystemTime::now(), None, pass)
-            .wrap_err_with(|| format!("cannot clean up local Nix builds at {}", root.display()))?;
-        info!("{} {done} {count} old local builds", root.display());
+        let pass = Pass::OnDemand { dry_run };
+        let (count, errs) = remove_finished(root, &data, SystemTime::now(), None, pass);
+        if errs.is_empty() || count > 0 {
+            info!("{} {done} {count} old local builds", root.display());
+        }
+        errors.extend(errs.into_iter().map(|err| failed(root, err)));
     }
+    all_done(errors)?;
     Ok(found)
 }
 
@@ -233,62 +406,77 @@ fn older(path: &Path, now: SystemTime, age: Duration) -> Result<bool> {
 }
 
 /// Remove what killed builds left in `root`, which [roots::with_builds] checked.
-fn remove_unfinished(root: &Path, dry_run: bool) -> Result<usize> {
+fn remove_unfinished(root: &Path, dry_run: bool) -> Result<(usize, Vec<jdx_err::Report>)> {
     let local = root.join("runtime/local");
     if !local.is_dir() {
-        return Ok(0);
+        return Ok(Default::default());
     }
     // Not through a link, which could lead to files of the user.
     roots::private(&local)?;
     generation::remove_unfinished(&local, dry_run)
 }
 
-/// Remove the inputs of builds whose tool works. If something else uses the root now, a
-/// later pass does it.
-fn remove_inputs(root: &Path, data: &Path) -> Result<()> {
+/// Remove the inputs of builds whose tool works. Returns of how many.
+fn remove_inputs(root: &Path, data: &Path, pass: Pass) -> Result<usize> {
     let local = root.join("runtime/local");
     let spent = || -> io::Result<Vec<PathBuf>> {
-        let entries = fs::read_dir(&local)?.map(|entry| Ok(entry?.path()));
-        let mut dirs = entries.collect::<io::Result<Vec<_>>>()?;
+        // [generations::collect] lists this too, and reports what can't be listed.
+        let entries = generation::entries(&local)?.flatten();
+        let mut dirs = entries.map(|entry| entry.path()).collect::<Vec<_>>();
         dirs.retain(|dir| generation::is_spent(dir));
         Ok(dirs)
     };
     match spent() {
-        Ok(dirs) if dirs.is_empty() => return Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(dirs) if dirs.is_empty() => return Ok(0),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
         other => other?,
     };
-    // As in [collect]: every build and every program that `mise nix run` starts holds this.
-    let guard = open_dir(root)?;
-    if guard.try_lock().is_err() {
-        return Ok(());
+    let Some(guard) = pass.lock(root, data)? else {
+        return Ok(0);
+    };
+    let dirs = spent()?;
+    for dir in &dirs {
+        let origin = generation::Origin::read(dir).ok().flatten();
+        let built = origin.and_then(|(origin, _)| origin.output);
+        let built = built.unwrap_or_else(|| dir.display().to_string());
+        pass.log(root, format!("what only the build of {built} needed"));
     }
-    roots::check_locked_directory(&guard, root)?;
-    ensure!(roots::owned_by_mise(root, data), "unowned Nix root");
+    if pass.is_dry_run() {
+        return Ok(dirs.len());
+    }
     let records = Records::open(root)?;
     let mut doomed = Vec::new();
-    for dir in spent()? {
-        doomed.extend(generation::take_inputs(
-            data,
-            &dir,
-            (&records.dir, REMOVING),
-        )?);
+    let mut errors = Errors::default();
+    for dir in &dirs {
+        let taken = generation::take_inputs(data, dir, (&records.dir, REMOVING));
+        doomed.extend(errors.note(dir, taken).unwrap_or_default());
     }
     drop(records);
-    delete(&guard, doomed)
+    delete(&guard, doomed, usize::MAX, &mut errors)?;
+    errors.result(dirs.len())
 }
 
 /// Delete trees that no build can reach any more. That is slow and needs neither lock. The
 /// root stays held shared, which lets builds run but not the root be removed. A later pass
-/// takes over if not.
-fn delete(guard: &File, doomed: Vec<PathBuf>) -> Result<()> {
+/// takes over if not, and what is more than `limit`. Those that fail don't count, or they would
+/// keep the others forever.
+fn delete(guard: &File, doomed: Vec<PathBuf>, limit: usize, errors: &mut Errors) -> Result<()> {
     guard.unlock()?;
     if guard.try_lock_shared().is_ok() {
-        for path in doomed {
-            crate::file::remove_all(&path)?;
-        }
+        let mut trees = doomed.iter();
+        let removed = trees
+            .by_ref()
+            .filter_map(|path| errors.note(path, remove_tree(path)));
+        removed.take(limit).for_each(drop);
     }
     Ok(())
+}
+
+fn remove_tree(path: &Path) -> Result<()> {
+    // Nothing that a test can make stops the real removal.
+    #[cfg(test)]
+    ensure!(!path.join("undeletable").exists(), "undeletable");
+    crate::file::remove_all(path)
 }
 
 /// Whether [collect] did not run for [INTERVAL].
@@ -309,74 +497,129 @@ fn is_due(root: &Path, now: SystemTime) -> Result<bool> {
     }
 }
 
-fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize> {
-    if !is_due(root, now)? {
+/// Remove outputs that nothing used for [GRACE], and what an interrupted removal left.
+/// Returns how many outputs.
+fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usize> {
+    let is_due = || match pass {
+        Pass::Automatic => is_due(root, now),
+        Pass::OnDemand { .. } => Ok(match Records::existing(root)? {
+            Some(records) => {
+                let mut errors = Errors::default();
+                let (outputs, stale) = unused(root, &records, now, &mut errors)?;
+                !generations::interrupted(&records.dir)?.is_empty()
+                    || !outputs.is_empty()
+                    || (!pass.is_dry_run() && !stale.is_empty())
+                    // The pass reports them.
+                    || !errors.0.is_empty()
+            }
+            None => false,
+        }),
+    };
+    if !is_due()? {
         return Ok(0);
     }
-    // Every build holds the root shared until it is done, so nothing is
-    // being written or reused while this runs.
-    let guard = open_dir(root)?;
-    if guard.try_lock().is_err() {
+    let Some(guard) = pass.lock(root, data)? else {
         return Ok(0);
-    }
-    roots::check_locked_directory(&guard, root)?;
-    // The path may by now be another installation's root, whose pins are not
-    // in `data`.
-    ensure!(roots::owned_by_mise(root, data), "unowned Nix root");
-    let records = Records::open(root)?;
+    };
     // Another one may have done it since.
-    if !is_due(root, now)? {
+    if !is_due()? {
         return Ok(0);
     }
-    let stamp = records.dir.join(STAMP);
-    File::create(&stamp)?.set_modified(now)?;
-
-    let mut doomed = Vec::new();
+    let records = Records::open(root)?;
+    let mut doomed = generations::interrupted(&records.dir)?;
+    let mut errors = Errors::default();
+    let (outputs, stale) = unused(root, &records, now, &mut errors)?;
+    if pass == Pass::Automatic {
+        File::create(records.dir.join(STAMP))?.set_modified(now)?;
+    }
+    if !doomed.is_empty() {
+        let count = doomed.len();
+        pass.log(
+            root,
+            format!("folders that an interrupted cleanup left: {count}"),
+        );
+    }
+    if !pass.is_dry_run() {
+        for path in stale {
+            errors.note(&path, fs::remove_file(&path).map_err(Into::into));
+        }
+    }
     let mut removed = 0;
-    for entry in fs::read_dir(&records.dir)? {
-        let path = entry?.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+    for (id, record) in &outputs {
+        // Without those that can't be removed, or they would keep the others forever.
+        if removed >= pass.batch() {
+            break;
+        }
+        let what = format!("{}, as nothing used it for 7 days", record.logical);
+        pass.log(root, what);
+        let prefix = root.join(id);
+        let mut remove = || -> Result<()> {
+            forget(root, data, id, &record.logical)?;
+            // Ids get reused, so the inode keeps leftovers from colliding.
+            let removing = records.dir.join(format!("{REMOVING}{id}-{}", record.ino));
+            fs::rename(&prefix, &removing)?;
+            doomed.push(removing);
+            Ok(fs::remove_file(records.dir.join(id))?)
+        };
+        if pass.is_dry_run() || errors.note(&prefix, remove()).is_some() {
+            removed += 1;
+        }
+    }
+    if !pass.is_dry_run() {
+        drop(records);
+        delete(&guard, doomed, pass.batch(), &mut errors)?;
+    }
+    errors.result(removed)
+}
+
+/// An output and its id.
+type Output = (String, Record);
+
+/// The outputs that nothing used for [GRACE], and the records of those that are gone. One that
+/// can't be read stays, and adds to `errors`.
+fn unused(
+    root: &Path,
+    records: &Records,
+    now: SystemTime,
+    errors: &mut Errors,
+) -> Result<(Vec<Output>, Vec<PathBuf>)> {
+    let (mut outputs, mut stale) = (Vec::new(), Vec::new());
+    for entry in generation::entries(&records.dir)? {
+        let Some(entry) = errors.note(&records.dir, entry.map_err(Into::into)) else {
             continue;
         };
-        // Left behind by an interrupted removal.
-        if name.starts_with(REMOVING) {
-            if doomed.len() < BATCH {
-                doomed.push(path);
-            }
-            continue;
-        }
+        let path = entry.path();
         let Some(id) = prefix_id(&path) else {
             continue;
         };
-        if doomed.len() >= BATCH || !older(&path, now, GRACE)? {
-            continue;
-        }
-        let Some(record) = records.read(id)? else {
-            continue;
-        };
         let prefix = root.join(id);
-        if !same_build(&prefix, &record)? {
-            fs::remove_file(&path)?;
-            continue;
+        // The record, or `None` in it if that says nothing about what is there now.
+        let read = || -> Result<Option<Option<Record>>> {
+            if !older(&path, now, GRACE)? {
+                return Ok(None);
+            }
+            if is_missing(&prefix) {
+                return Ok(Some(None));
+            }
+            let Some(record) = records.read(id)? else {
+                return Ok(None);
+            };
+            let same = same_build(&prefix, &record)?;
+            Ok(Some(same.then_some(record)))
+        };
+        match errors.note(&path, read()).flatten() {
+            Some(None) => stale.push(path),
+            Some(Some(record)) if !record.is_linked(&prefix) => {
+                outputs.push((id.to_owned(), record));
+            }
+            _ => {}
         }
-        if record
-            .links
-            .iter()
-            .any(|link| points_into(Path::new(link), &prefix))
-        {
-            continue;
-        }
-        forget(root, data, id, &record.logical)?;
-        // Ids get reused, so the inode keeps leftovers from colliding.
-        let removing = records.dir.join(format!("{REMOVING}{id}-{}", record.ino));
-        fs::rename(&prefix, &removing)?;
-        fs::remove_file(&path)?;
-        doomed.push(removing);
-        removed += 1;
     }
-    drop(records);
-    delete(&guard, doomed)?;
-    Ok(removed)
+    Ok((outputs, stale))
+}
+
+fn is_missing(path: &Path) -> bool {
+    (path.symlink_metadata()).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
 }
 
 fn same_build(prefix: &Path, record: &Record) -> Result<bool> {
@@ -388,7 +631,12 @@ fn same_build(prefix: &Path, record: &Record) -> Result<bool> {
     if !meta.is_dir() || (meta.dev(), meta.ino()) != (record.dev, record.ino) {
         return Ok(false);
     }
-    Ok(fs::read(prefix.join(MARKER)).is_ok_and(|bytes| bytes == record.logical.as_bytes()))
+    match fs::read(prefix.join(MARKER)) {
+        Ok(bytes) => Ok(bytes == record.logical.as_bytes()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        // The record goes if it is about another one, and with it the links it knows.
+        Err(err) => Err(err).wrap_err_with(|| format!("reading {}", prefix.join(MARKER).display())),
+    }
 }
 
 /// Whether following `link` passes through `prefix`, which covers relative and
@@ -461,7 +709,9 @@ fn forget(root: &Path, data: &Path, id: &str, logical: &str) -> Result<()> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err.into()),
         };
-        let mut receipt: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let receipt = serde_json::from_slice(&bytes);
+        let mut receipt: serde_json::Value =
+            receipt.wrap_err_with(|| format!("invalid {}", path.display()))?;
         let Some(fields) = receipt.as_object_mut() else {
             continue;
         };
@@ -497,12 +747,18 @@ fn forget(root: &Path, data: &Path, id: &str, logical: &str) -> Result<()> {
         let meta = path.symlink_metadata()?;
         ensure!(meta.is_file(), "invalid local Nix build prefix pin");
         if fs::read(&path)?.starts_with(id.as_bytes()) {
+            // This was all that was left of it. First, as the next pass finds the rest by `path`
+            // if this is interrupted.
+            let local = runtime.join("local").join(key);
+            let emptied = generation::forget_emptied(&path.with_extension(""), &local)?;
             fs::remove_file(&path)?;
             // Without the pin it says nothing.
             let _ = fs::remove_file(path.with_extension(TRANSFORM));
-            // This was all that was left of it.
-            generation::forget_emptied(&path.with_extension(""), &runtime.join("local").join(key))?;
             gc::sync_dir(&pins)?;
+            if emptied {
+                // Only the record of what it was built from.
+                crate::file::remove_all(&local)?;
+            }
         }
     }
     Ok(())
@@ -513,6 +769,7 @@ mod tests {
     use super::super::Prefix;
     use super::super::runtime::{Runtime, receipt_file};
     use super::*;
+    use crate::backend::nix_backend::install::one_of;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     const LOGICAL: &str = "/nix/store/11111111111111111111111111111111-pkg";
@@ -541,14 +798,24 @@ mod tests {
         }
 
         fn build(&self) -> Result<PathBuf> {
+            self.build_of(LOGICAL)
+        }
+
+        fn build_of(&self, logical: &str) -> Result<PathBuf> {
             let cache = Runtime::open(&self.root, "output:test")?;
             let mut prefix = Prefix::new(&self.root, &cache.lease)?;
-            prefix.retain(LOGICAL)?;
+            prefix.retain(logical)?;
             Ok(prefix.path.clone())
         }
 
+        fn record(&self, prefix: &Path) -> PathBuf {
+            let records = self.root.join("runtime/builds");
+            records.join(prefix_id(prefix).unwrap())
+        }
+
         fn collect_after(&self, age: Duration) -> Result<usize> {
-            collect(&self.root, &self.data, SystemTime::now() + age)
+            let now = SystemTime::now() + age;
+            collect(&self.root, &self.data, now, Pass::Automatic)
         }
     }
 
@@ -576,6 +843,39 @@ mod tests {
         assert!(prefix.exists());
         fs::remove_file(&link)?;
         assert_eq!(fixture.collect_after(LATER * 2)?, 1);
+        assert!(!prefix.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_whose_installs_folder_is_away_keeps_its_output() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let installs = fixture.data.join("disk/installs");
+        let tool = installs.join("nix-sample/1.0");
+        fs::create_dir_all(&tool)?;
+        let link = tool.join(".mise-nix-build");
+        keep_in(&prefix, Some(&link), Some(&installs))?;
+        symlink(&prefix, &link)?;
+        // The disk is not mounted, and then its mount point is empty. The test can't mount
+        // one, so change the number of the recorded disk.
+        let away = fixture.data.join("away");
+        fs::rename(&installs, &away)?;
+        assert_eq!(fixture.collect_after(LATER)?, 0);
+        let path = fixture.root.join("runtime/builds");
+        let path = path.join(prefix_id(&prefix).unwrap());
+        let mut record: Record = serde_json::from_slice(&fs::read(&path)?)?;
+        record.installs[0].1 = record.installs[0].1.map(|device| device + 1);
+        fs::write(&path, serde_json::to_vec(&record)?)?;
+        fs::create_dir(&installs)?;
+        assert_eq!(fixture.collect_after(LATER * 2)?, 0);
+        assert!(prefix.exists());
+        // It is back, without this tool.
+        fs::remove_dir(&installs)?;
+        fs::rename(&away, &installs)?;
+        assert_eq!(fixture.collect_after(LATER * 3)?, 0);
+        fs::remove_dir_all(&tool)?;
+        assert_eq!(fixture.collect_after(LATER * 4)?, 1);
         assert!(!prefix.exists());
         Ok(())
     }
@@ -778,6 +1078,265 @@ mod tests {
         assert!(pins.join("key").exists());
         // Another root's build, whose prefix happens to have the same id.
         assert!(pins.join("elsewhere.build").exists());
+        Ok(())
+    }
+
+    /// All that is in `root`, with the times that say when it was used.
+    fn list(root: &Path) -> Vec<(PathBuf, SystemTime)> {
+        let entries = walkdir::WalkDir::new(root).sort_by_file_name().into_iter();
+        let entry = |entry: walkdir::DirEntry| {
+            let modified = entry.metadata().unwrap().modified().unwrap();
+            (entry.into_path(), modified)
+        };
+        entries.map(|found| entry(found.unwrap())).collect()
+    }
+
+    #[test]
+    fn on_demand_removes_all_unused_outputs_and_a_dry_run_nothing() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let run = |now, dry_run| {
+            let pass = Pass::OnDemand { dry_run };
+            collect(&fixture.root, &fixture.data, now, pass)
+        };
+        let now = SystemTime::now();
+        // Nothing to do creates nothing.
+        assert_eq!(run(now, false)?, 0);
+        assert!(!fixture.root.join("runtime").exists());
+        let outputs = (0..=BATCH).map(|_| fixture.build());
+        let outputs = outputs.collect::<Result<Vec<_>>>()?;
+        // The automatic one ran today.
+        assert_eq!(fixture.collect_after(Duration::ZERO)?, 0);
+        assert_eq!(run(now, false)?, 0);
+        let before = list(&fixture.root);
+        assert_eq!(run(now + LATER, true)?, BATCH + 1);
+        assert_eq!(list(&fixture.root), before);
+        // Something uses them. Whoever asked has to know.
+        let held = hold(&fixture.root)?;
+        assert!(run(now + LATER, false).is_err());
+        drop(held);
+        assert_eq!(run(now + LATER, false)?, BATCH + 1);
+        assert!(!outputs.iter().any(|output| output.exists()));
+        Ok(())
+    }
+
+    /// Clean up with one output in `bad` that fails, several others and an interrupted removal.
+    fn only_the_bad_one_stays(fixture: &Fixture, bad: &Path, name: &Path) -> Result<()> {
+        let left = fixture.root.join("runtime/builds/.removing-a-store");
+        for pass in [Pass::OnDemand { dry_run: false }, Pass::Automatic] {
+            let good = (0..3).map(|_| fixture.build());
+            let good = good.collect::<Result<Vec<_>>>()?;
+            fs::create_dir(&left)?;
+            let now = SystemTime::now() + LATER;
+            let err = collect(&fixture.root, &fixture.data, now, pass).unwrap_err();
+            assert!(err.to_string().contains(name.to_str().unwrap()), "{err}");
+            assert!(!good.iter().any(|output| output.exists()));
+            assert!(!left.exists() && bad.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_record_does_not_keep_the_other_outputs() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let bad = fixture.build()?;
+        let record = fixture.record(&bad);
+        fs::remove_file(&record)?;
+        fs::create_dir(&record)?;
+        only_the_bad_one_stays(&fixture, &bad, &record)?;
+        // Also if there is nothing else to do.
+        let pass = Pass::OnDemand { dry_run: true };
+        assert!(
+            collect(
+                &fixture.root,
+                &fixture.data,
+                SystemTime::now() + LATER,
+                pass
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_output_that_cannot_be_forgotten_does_not_keep_the_others() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let logical = LOGICAL.replace('1', "2");
+        let bad = fixture.build_of(&logical)?;
+        let receipt = receipt_file(&fixture.root.join("runtime"), &format!("output:{logical}"));
+        fs::write(&receipt, "damaged")?;
+        only_the_bad_one_stays(&fixture, &bad, &receipt)
+    }
+
+    #[test]
+    fn outputs_that_fail_do_not_fill_the_batch() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let logical = LOGICAL.replace('1', "2");
+        let receipt = receipt_file(&fixture.root.join("runtime"), &format!("output:{logical}"));
+        let bad = (0..BATCH * 4).map(|_| fixture.build_of(&logical));
+        let bad = bad.collect::<Result<Vec<_>>>()?;
+        fs::write(&receipt, "damaged")?;
+        let good = fixture.build()?;
+        assert!(fixture.collect_after(LATER).is_err());
+        assert!(!good.exists());
+        assert!(bad.iter().all(|output| output.exists()));
+        Ok(())
+    }
+
+    #[test]
+    fn leftovers_that_cannot_be_deleted_do_not_fill_the_batch() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let good = fixture.build()?;
+        let records = fixture.root.join("runtime/builds");
+        for n in 0..BATCH {
+            let bad = records.join(format!("{REMOVING}{n}"));
+            fs::create_dir_all(bad.join("undeletable"))?;
+        }
+        assert!(fixture.collect_after(LATER).is_err());
+        assert!(!good.exists());
+        let left = fs::read_dir(&records)?.map(|entry| Ok(entry?.file_name()));
+        let left = left.collect::<io::Result<Vec<_>>>()?;
+        let is_leftover = |name: &&OsString| name.to_string_lossy().starts_with(REMOVING);
+        assert_eq!(left.iter().filter(is_leftover).count(), BATCH, "{left:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_store_inside_a_shared_folder_keeps_its_outputs() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let shared = fixture.data.join("shared");
+        let store = shared.join("disk/i");
+        let link = store.join("sample-abcdefgh").join(BUILT_LINK);
+        fs::create_dir_all(link.parent().unwrap())?;
+        fs::create_dir_all(shared.join("other"))?;
+        // As the first versions with built tools recorded it.
+        keep_in(&prefix, Some(&link), None)?;
+        symlink(&prefix, &link)?;
+        let records = Records::open(&fixture.root)?;
+        let record = records.read(prefix_id(&prefix).unwrap())?.unwrap();
+        assert!(record.installs.is_empty());
+        let is_linked = || {
+            record.is_linked_with(&prefix, |slot| {
+                one_of([shared.clone(), store.clone()].into_iter(), slot)
+            })
+        };
+        assert!(is_linked());
+        fs::rename(shared.join("disk"), fixture.data.join("away"))?;
+        assert!(is_linked());
+        // It is back, but without this tool.
+        fs::rename(fixture.data.join("away"), shared.join("disk"))?;
+        fs::create_dir(store.join("other-abcdefgh"))?;
+        fs::remove_dir_all(link.parent().unwrap())?;
+        assert!(!is_linked());
+        Ok(())
+    }
+
+    #[test]
+    fn what_cannot_be_read_or_listed_does_not_keep_the_other_outputs() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let damaged = fixture.build()?;
+        let good = fixture.build()?;
+        let records = fixture.root.join("runtime/builds");
+        let record = records.join(prefix_id(&damaged).unwrap());
+        fs::write(&record, "{")?;
+        fs::write(records.join("unlistable"), "")?;
+        // A new use of it goes on as before.
+        keep(&damaged, None)?;
+        let err = fixture.collect_after(LATER).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("{}: the record", record.display())),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!("{}: unlistable", records.display())),
+            "{err}"
+        );
+        assert!(damaged.exists() && !good.exists());
+        // Following the message helps, also if it's only half done.
+        fs::remove_dir_all(&damaged)?;
+        fs::remove_file(records.join("unlistable"))?;
+        assert_eq!(fixture.collect_after(LATER * 2)?, 0);
+        assert!(!record.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_outside_its_recorded_installs_folder_keeps_its_output() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let (installs, store) = (fixture.data.join("installs"), fixture.data.join("disk/i"));
+        let tool = store.join("nix-sample-abcdefgh");
+        fs::create_dir_all(installs.join("nix-sample"))?;
+        fs::create_dir_all(&tool)?;
+        let link = tool.join(BUILT_LINK);
+        keep_in(&prefix, Some(&link), Some(&installs))?;
+        symlink(&prefix, &link)?;
+        // Its disk is not mounted, or only its empty mount point is there.
+        let away = fixture.data.join("away");
+        fs::rename(&store, &away)?;
+        assert_eq!(fixture.collect_after(LATER)?, 0);
+        fs::create_dir(&store)?;
+        assert_eq!(fixture.collect_after(LATER * 2)?, 0);
+        assert!(prefix.exists());
+        // It is back, with another tool but without this one.
+        fs::remove_dir(&store)?;
+        fs::rename(&away, &store)?;
+        fs::create_dir(store.join("nix-other-abcdefgh"))?;
+        assert_eq!(fixture.collect_after(LATER * 3)?, 0);
+        fs::remove_dir_all(&tool)?;
+        assert_eq!(fixture.collect_after(LATER * 4)?, 1);
+        assert!(!prefix.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn all_errors_are_in_the_one_that_is_returned() {
+        let err = |text: &str| err!("{text}").wrap_err("cannot clean up");
+        let errors = vec![err("first"), err("second"), err("first")];
+        let text = all_done(errors).unwrap_err().to_string();
+        assert_eq!(text, "cannot clean up: first\ncannot clean up: second");
+    }
+
+    #[test]
+    fn an_output_whose_mark_cannot_be_read_keeps_its_record() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let output = fixture.build()?;
+        let (mark, record) = (output.join(MARKER), fixture.record(&output));
+        fs::remove_file(&mark)?;
+        // Reading a folder fails, also for root.
+        fs::create_dir(&mark)?;
+        let err = fixture.collect_after(LATER).unwrap_err().to_string();
+        assert!(err.contains(mark.to_str().unwrap()), "{err}");
+        assert!(output.exists() && record.exists());
+        fs::remove_dir(&mark)?;
+        assert_eq!(fixture.collect_after(LATER * 2)?, 0);
+        assert!(output.exists() && !record.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn on_demand_finishes_an_interrupted_removal() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let output = fixture.build()?;
+        let left = fixture.root.join("runtime/builds/.removing-a-store");
+        fs::create_dir(&left)?;
+        let run = |dry_run| {
+            let pass = Pass::OnDemand { dry_run };
+            collect(&fixture.root, &fixture.data, SystemTime::now(), pass)
+        };
+        assert_eq!(run(true)?, 0);
+        assert!(left.exists());
+        assert_eq!(run(false)?, 0);
+        assert!(!left.exists() && output.exists());
+        // Only the record of an output that is gone.
+        let record = fixture.root.join("runtime/builds");
+        let record = record.join(prefix_id(&output).unwrap());
+        fs::remove_dir_all(&output)?;
+        File::open(&record)?.set_modified(SystemTime::now() - GRACE * 2)?;
+        assert_eq!(run(true)?, 0);
+        assert!(record.exists());
+        assert_eq!(run(false)?, 0);
+        assert!(!record.exists());
         Ok(())
     }
 }

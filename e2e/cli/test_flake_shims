@@ -48,7 +48,7 @@ reads = [
     for path in ['flake.nix', 'flake.lock']
 ]
 record = dict(
-    format=1, mise=version, drv=drv, attribute='devShells.default',
+    format=1, mise=version, conditions=os.environ.get('CONDITIONS', ''), drv=drv, attribute='devShells.default',
     dir=project, root=project, slot=0, reads=reads, more=False, index=None,
     variables=dict(PATH=str(tools), FLAKE_ONLY='flake'))
 if os.environ.get('SEPARATE'):
@@ -155,6 +155,14 @@ $without
 $without
 0" bash -c '"$shims/nested" || true'
 
+# `mise x` only uses a shell that was prepared with the same settings, and says what it expects.
+prepare
+if MISE_DEBUG=1 mise x -- true >"$messages" 2>&1; then
+  fail "mise used a shell that was prepared with other settings"
+fi
+CONDITIONS=$(sed -n 's/.*not prepared under the conditions \([0-9a-f]*\).*/\1/p' "$messages")
+[[ -n $CONDITIONS ]] || fail "$(cat "$messages")"
+export CONDITIONS
 prepare
 for shim in "$shims/show" "$wrapped"; do
   silent "$with" "$shim"

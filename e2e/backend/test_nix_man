@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# nixpkgs often keeps man pages in an output of their own. A new lockfile entry names it if the
+# cache has it, and an entry without it stays as it is.
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != linux-arm64 && $MISE_PLATFORM != macos-arm64 ]]; then
+  exit 0
+fi
+require_cmd python3
+require_cmd openssl
+export MISE_EXPERIMENTAL=1 MISE_NIX_INDEX=nixpkgs MISE_HTTP_RETRIES=0 MISE_LOCKFILE=1
+export MISE_LOCKFILE_MODE=generate
+# The sandbox name is part of the path, which must be short on macOS.
+MISE_NIX_ROOT=$(dirname "$HOME")/n
+export MISE_NIX_ROOT
+export MISE_NIXPKGS_NAR="$PWD/source.nar"
+MISE_NIXPKGS_NAR_HASH="$(
+  python3 - "$MISE_NIXPKGS_NAR" <<'PY'
+import base64, hashlib, sys
+from pathlib import Path
+
+module = """{ system, ... }: {
+  sample = derivation {
+    name = "sample";
+    inherit system;
+    builder = "/unused";
+    outputs = [ "bin" "man" ];
+  } // { version = "2.3"; meta = { mainProgram = "sample"; outputsToInstall = [ "bin" "man" ]; }; };
+}"""
+nar = bytearray()
+for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
+              "default.nix", "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
+    data = token.encode()
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+Path(sys.argv[1]).write_bytes(nar)
+print("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+)"
+export MISE_NIXPKGS_NAR_HASH
+
+mkdir -p proxy/files
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout proxy/ca.key -out proxy/ca.pem \
+  -subj "/CN=mise e2e" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -keyout proxy/key -out proxy/csr -subj "/CN=cache" 2>/dev/null
+openssl x509 -req -in proxy/csr -CA proxy/ca.pem -CAkey proxy/ca.key -CAcreateserial -days 2 \
+  -extfile <(printf "%s\n" "subjectAltName=DNS:cache.nixos.org" "extendedKeyUsage=serverAuth") -out proxy/cert 2>/dev/null
+echo 404 >proxy/status
+python3 "$TEST_ROOT/fixtures/nix_cache_proxy.py" proxy/cert proxy/key proxy &
+proxy=$!
+trap 'kill $proxy' EXIT
+wait_for_file proxy/port "the proxy" 20 "$proxy"
+unset NO_PROXY no_proxy https_proxy ALL_PROXY all_proxy
+MISE_EXTRA_CA_CERTS="$PWD/proxy/ca.pem"
+HTTPS_PROXY="http://127.0.0.1:$(cat proxy/port)"
+export MISE_EXTRA_CA_CERTS HTTPS_PROXY
+
+printf '[tools]\n"nix:sample" = "2.3"\n' >mise.toml
+lock="mise lock --platform $MISE_PLATFORM"
+unknown="cannot find out whether nix:sample has man pages to install"
+
+# Only a 404 of a working cache means that there are none. A server that has nothing is no cache.
+assert_fail_contains "$lock" "$unknown"
+printf 'StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n' >proxy/files/nix-cache-info
+for status in 403 500 503; do
+  echo "$status" >proxy/status
+  assert_fail_contains "$lock" "$unknown"
+done
+echo 404 >proxy/status
+assert_fail_contains "HTTPS_PROXY=http://127.0.0.1:1 $lock" "$unknown"
+assert_fail "test -e mise.lock"
+# Offline mode asks nobody. It takes the tool as it did before there were man pages.
+assert_contains "MISE_OFFLINE=1 mise --debug lock --platform $MISE_PLATFORM 2>&1" "nix:sample is installed without man pages: mise is offline"
+assert_contains "cat mise.lock" "nix_record = "
+assert_not_contains "cat mise.lock" "nix_man"
+rm mise.lock
+
+: >proxy/requests
+assert_contains "mise --debug lock --platform $MISE_PLATFORM 2>&1" "nix:sample is installed without man pages"
+assert_contains "cat mise.lock" "nix_record = "
+assert_not_contains "cat mise.lock" "nix_man"
+cp mise.lock without.lock
+pages=$(sed -n 's#^GET /\([a-z0-9]*\)\.narinfo .*#\1#p' proxy/requests | head -1)
+[[ $pages =~ ^[a-z0-9]{32}$ ]] || fail "no request for a narinfo"
+echo "StorePath: /nix/store/$pages-sample-man" >"proxy/files/$pages.narinfo"
+
+# The entry stays as it is, also without a network.
+assert_succeed "$lock"
+assert_succeed "MISE_OFFLINE=1 $lock"
+assert "cat mise.lock" "$(cat without.lock)"
+
+# A new entry has them.
+rm mise.lock
+assert_succeed "$lock"
+assert "grep -c '^nix_man = \"nixpkgs-v1-sha256:' mise.lock" "1"
+assert "grep -v '^nix_man' mise.lock" "$(cat without.lock)"
+cp mise.lock with.lock
+assert_succeed "mise lock --check"
+# Once the entry names them, they stay, whatever the cache says.
+rm "proxy/files/$pages.narinfo"
+assert_succeed "$lock"
+assert "cat mise.lock" "$(cat with.lock)"
+
+# A lockfile cannot name other man pages.
+sed "s/^\(nix_man = .*sha256:\).*/\1$(printf %064d 0)\"/" with.lock >mise.lock
+assert_fail_contains "mise install --locked" "the man pages in mise.lock differ"
