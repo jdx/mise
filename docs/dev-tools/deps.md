@@ -495,7 +495,7 @@ mise deps upgrade --all --minimum-release-age 7d --pr
 - mise plans every update before it writes any. If one cannot be planned, it names
   the provider and changes nothing. A package manager or custom command that fails
   later, while it updates its files, still leaves the earlier changes in place.
-- With `--pr`, everything goes in one pull request, on the `mise/deps-all` branch.
+- With `--pr`, everything goes in one pull request, on the `mise/all-deps` branch.
 
 `--package`, `--exclude-package`, `--allowed-version`, `--age-exclude` and `--json`
 need a provider, so they do not work with `--all`.
@@ -1110,7 +1110,7 @@ mise deps upgrade github-actions --minimum-release-age 7d --pr
 mise deps upgrade docker --minimum-release-age 7d --pr
 mise deps upgrade cargo --bump --package serde --pr --pr-branch mise/deps-serde
 mise deps upgrade --pr      # every detected lockfile, on mise/deps
-mise deps upgrade --all --pr  # every provider the project uses, on mise/deps-all
+mise deps upgrade --all --pr  # every provider the project uses, on mise/all-deps
 ```
 
 The commit holds only the files that update owns: the lockfile, the files a

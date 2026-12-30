@@ -226,7 +226,7 @@ pub(super) struct DepsUpgrade {
     /// (lockfiles and the files a custom provider declares, plus the manifests
     /// --bump edits, composer.lock, the files nuget, maven, gradle, docker, kubernetes, helm, github-actions and
     /// terraform edit, flake.lock, or the commits git-submodule records) to
-    /// the `mise/deps-<provider>` branch, `mise/deps-all` with --all, or
+    /// the `mise/deps-<provider>` branch, `mise/all-deps` with --all, or
     /// `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
     /// a pull request against the current branch (`--pr-base`). A change to any
     /// other tracked file stops the pull request, and new files it does not own
@@ -249,7 +249,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long, conflicts = ["dry_run", "json"])]
     pr: bool,
 
-    /// Branch to push the update to [default: mise/deps-<provider>, mise/deps-all with --all, or mise/deps]
+    /// Branch to push the update to [default: mise/deps-<provider>, mise/all-deps with --all, or mise/deps]
     ///
     /// A custom provider whose name has a slash needs one.
     #[usage(long, requires = "pr", value_name = "BRANCH")]
@@ -332,7 +332,8 @@ impl DepsUpgrade {
                 bail!("pass --pr-branch for the {name} provider, whose name has a slash")
             }
             (None, Some(name)) => format!("mise/deps-{name}"),
-            (None, None) if all => "mise/deps-all".into(),
+            // Not `mise/deps-all`, which a custom provider named `all` has.
+            (None, None) if all => "mise/all-deps".into(),
             (None, None) => "mise/deps".into(),
         };
         let opts = crate::cli::upgrade_pr::PrOptions {

@@ -954,9 +954,9 @@ printf 'jobs:\n  test:\n    steps:\n      - uses: owner/test@v1.2\n' >.github/wo
 git rm -q --ignore-unmatch flake.nix flake.lock
 on_main "start over for --all"
 assert_contains "mise deps upgrade --all --pr 2>&1" "https://github.example/acme/app/pull/"
-assert "git -C $REMOTE diff --name-only main mise/deps-all" ".github/workflows/actions.lock
+assert "git -C $REMOTE diff --name-only main mise/all-deps" ".github/workflows/actions.lock
 .github/workflows/ci.yaml
 mix.lock"
-assert "git -C $REMOTE show mise/deps-all:mix.lock" "everything"
-assert "git -C $REMOTE log -1 --format=%s mise/deps-all" "Update project dependencies"
+assert "git -C $REMOTE show mise/all-deps:mix.lock" "everything"
+assert "git -C $REMOTE log -1 --format=%s mise/all-deps" "Update project dependencies"
 assert_empty "git status --porcelain"
