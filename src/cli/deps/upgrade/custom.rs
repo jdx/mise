@@ -74,6 +74,23 @@ fn definitions(
     Ok(definitions)
 }
 
+/// The providers the project's config has `mise deps upgrade` run, if it lists
+/// them. The list of the closest config file replaces the others whole.
+pub(super) fn listed(config: &Config, root: &Path) -> Result<Option<Vec<String>>> {
+    for file in config.config_files.values() {
+        let Some(project) = file.project_root() else {
+            continue;
+        };
+        if dunce::canonicalize(project)? == root
+            && let Some(deps) = file.deps_config()?
+            && deps.upgrade_providers.is_some()
+        {
+            return Ok(deps.upgrade_providers);
+        }
+    }
+    Ok(None)
+}
+
 /// Names of mise's own providers, which a project cannot override.
 pub(super) fn is_built_in(name: &str) -> bool {
     mise_config::deps::UPGRADE_PROVIDERS.contains(&name)

@@ -777,6 +777,7 @@ fn options(req: &Request) -> DepsUpgrade {
             false => vec![],
         },
         json: false,
+        listed: false,
         dry_run: req.dry_run,
         // Keeps the token that publishes the pull request from the tools
         // planning runs, such as arbitre.

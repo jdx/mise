@@ -7998,6 +7998,13 @@
             "type": "string"
           }
         },
+        "upgrade_providers": {
+          "type": "array",
+          "description": "Providers `mise deps upgrade` runs when it names none, such as \"npm\" or \"github-actions\", instead of the detected ones",
+          "items": {
+            "type": "string"
+          }
+        },
         "npm": {
           "type": "object",
           "$ref": "#/$defs/deps_provider",
