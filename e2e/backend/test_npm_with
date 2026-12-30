@@ -96,7 +96,7 @@ assert_succeed "MISE_NPM_PACKAGE_MANAGER=npm mise install --dry-run"
 assert_fail_contains "mise install 'npm:cowsay[with=github:owner/repo]@1.5.0'" "is not an npm registry package"
 
 # A tarball URL has no dependency graph to pin a range, so locked mode refuses
-# one, in a dry run too.
+# one, in a dry run and in `mise lock --check` too.
 mkdir tarball
 cat >tarball/mise.toml <<'EOF2'
 [tools."npm:https://registry.npmjs.org/cowsay/-/cowsay-1.6.0.tgz"]
@@ -106,5 +106,9 @@ EOF2
 export MISE_LOCKFILE=1
 mise -C tarball lock
 tarball="npm:https://registry.npmjs.org/cowsay/-/cowsay-1.6.0.tgz"
+assert_fail_contains "mise -C tarball lock --check" "give it an exact version"
 assert_fail_contains "mise -C tarball install --locked --dry-run '$tarball'" "give it an exact version"
 assert_fail_contains "mise -C tarball install --locked '$tarball'" "give it an exact version"
+sed -i.bak 's/semver@^7/semver@7.6.3/' tarball/mise.toml
+mise -C tarball lock
+assert_succeed "mise -C tarball lock --check"

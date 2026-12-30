@@ -1585,6 +1585,8 @@ impl Backend for NPMBackend {
     }
 
     fn validate_locked_graph(&self, config: &Config, tv: &ToolVersion) -> Result<()> {
+        let request_options = tv.request.options().literal();
+        self.ensure_with_is_locked(&self.with_packages(&NpmOptions::new(&request_options))?)?;
         let source_lockfile_version = self.aube_lockfile_version(config, tv)?;
         self.check_aube_graph_requirement(
             config,
