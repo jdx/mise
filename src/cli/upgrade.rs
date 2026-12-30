@@ -962,16 +962,26 @@ impl Upgrade {
         }
         let dry_run = self.is_dry_run();
         Box::pin(self.run_tools()).await?;
-        let upgrades = if plans_after {
-            Config::reset().await?;
-            deps_upgrade::prepare_default(age, dry_run, false).await?
-        } else {
-            upgrades
-        };
-        if let Some(upgrades) = upgrades {
-            deps_upgrade::update(&upgrades, dry_run).await?;
+        if !plans_after {
+            return match upgrades {
+                Some(upgrades) => deps_upgrade::update(&upgrades, dry_run).await,
+                None => Ok(()),
+            };
         }
-        Ok(())
+        Config::reset().await?;
+        let updated = async {
+            match deps_upgrade::prepare_default(age, dry_run, false).await? {
+                Some(upgrades) => deps_upgrade::update(&upgrades, dry_run).await,
+                None => Ok(()),
+            }
+        };
+        let updated = Box::pin(updated).await;
+        if dry_run && updated.is_err() {
+            warn!(
+                "cannot preview the dependency updates. A dry run installs no tools, so if one is missing, run `mise install` first"
+            );
+        }
+        updated
     }
 
     pub(super) async fn run_tools(mut self) -> Result<()> {

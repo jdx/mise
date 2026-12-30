@@ -139,6 +139,8 @@ plan = """command -v dummy >/dev/null || exit 1; grep -q new planned.lock && ech
 apply = "echo new >planned.lock"
 TOML
 assert_fail_contains "mise deps upgrade" "planned, from upgrade_providers"
+# A preview installs nothing, so it says what to do.
+assert_fail_contains "mise upgrade --deps --dry-run" 'run `mise install` first'
 mise upgrade --deps
 assert "cat planned.lock" "new"
 config 'upgrade_providers = ["github-actions", "docker", "hex"]'
