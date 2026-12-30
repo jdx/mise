@@ -113,6 +113,20 @@ assert_fail "cd 'proj ect' && which-one -c true"
 runs . 1.0.0
 rm -r "proj ect" "proj ect2"
 
+# a project with a flake shell goes through mise, as every command there runs with that shell
+mkdir flake
+echo '[flake]
+shell = "default"' >flake/mise.toml
+runs flake 1.0.0
+mise -C flake hook-env -s bash >/dev/null 2>&1 || true
+assert_fail_contains "cd flake && which-one -c true 2>&1" "not trusted"
+mise trust -q flake/mise.toml
+mise reshim --force
+assert_succeed "grep -q /flake/ '$shim_dir/which-one'"
+runs flake 1.0.0
+runs . 1.0.0
+rm -r flake
+
 # an untrusted project mise has not seen does not stop the global version
 mkdir untrusted
 echo '[env]

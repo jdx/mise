@@ -34,6 +34,7 @@ use crate::config::{
 };
 use crate::env::TaskEnvironments;
 use crate::file::{GENERATED_SHELL_SHIM_HEADER, display_path};
+use crate::flake::FLAKE_ENV;
 use crate::lockfile::lockfile_path_for_config;
 use crate::toolset::{
     ResolveOptions, ToolRequest, ToolRequestSet, ToolVersion, Toolset, ToolsetBuilder,
@@ -207,9 +208,9 @@ impl StaticShim {
     ///
     /// The variables it checks select another version than the global one: a task that uses
     /// project tools only, a `MISE_ENV` (or an older name of it) whose config may pin the tool,
-    /// and the tool's own `MISE_<TOOL>_VERSION`. An empty `MISE_ENV` counts, as it turns off the
-    /// environments that the global `miserc.toml` selects, and so does a `MISE_AUTO_ENV` that says
-    /// no.
+    /// a `MISE_FLAKE` whose shell may have the command, and the tool's own `MISE_<TOOL>_VERSION`.
+    /// An empty `MISE_ENV` counts, as it turns off the environments that the global `miserc.toml`
+    /// selects, and so does a `MISE_AUTO_ENV` that says no.
     fn script(&self, shims_dir: &Path, name: &str) -> Option<String> {
         let target = quote(&self.target)?;
         let fallback = quote(&fallback_path(shims_dir, name))?;
@@ -240,7 +241,7 @@ impl StaticShim {
         };
         Some(format!(
             "{GENERATED_SHELL_SHIM_HEADER}{MARKER}\
-             if [ -z \"${{{PROJECT_TOOLS_ONLY_ENV}-}}${{MISE_ENV+x}}${{MISE_PROFILE+x}}${{MISE_ENVIRONMENT+x}}${{MISE_AUTO_ENV+x}}{version_var}\" ] && [ -x {target} ]; then\n\
+             if [ -z \"${{{PROJECT_TOOLS_ONLY_ENV}-}}${{MISE_ENV+x}}${{MISE_PROFILE+x}}${{MISE_ENVIRONMENT+x}}${{MISE_AUTO_ENV+x}}${{{FLAKE_ENV}+x}}{version_var}\" ] && [ -x {target} ]; then\n\
              {run}\
              fi\n\
              exec {fallback} \"$@\"\n"
@@ -368,6 +369,8 @@ impl ProjectUse {
             Ok(aliases) => project.aliases.extend(aliases.into_keys()),
             Err(_) => project.any = true,
         }
+        // A flake shell sets variables for every command, and may have the command itself.
+        project.any |= cf.flake_config().is_some();
         project.any |= cf.loaded_text().is_some_and(|text| {
             TOOL_FILTER_SETTINGS.iter().any(|name| text.contains(name))
                 || (!unknown.is_empty() && text.contains(LAZY_BINS))
@@ -490,8 +493,8 @@ fn written_names(path: &Path, text: &str) -> Option<WrittenNames> {
         return None;
     }
     let config: toml::Table = toml::from_str(text).ok()?;
-    // An included fragment can declare tools of its own.
-    if config.contains_key("include") {
+    // An included fragment can declare tools of its own, and a flake shell is for every command.
+    if config.contains_key("include") || config.contains_key("flake") {
         return None;
     }
     let keys = |table: &str| -> Option<Vec<String>> {
@@ -1096,6 +1099,7 @@ mod tests {
                 .env_remove("MISE_PROFILE")
                 .env_remove("MISE_ENVIRONMENT")
                 .env_remove("MISE_AUTO_ENV")
+                .env_remove(FLAKE_ENV)
                 .envs(vars.iter().copied())
                 .output()
                 .unwrap();
@@ -1113,6 +1117,7 @@ mod tests {
         assert!(!runs_target(&root, &[("MISE_ENVIRONMENT", "ci")]));
         assert!(!runs_target(&root, &[("MISE_AUTO_ENV", "1")]));
         assert!(!runs_target(&root, &[("MISE_RIPGREP_VERSION", "14")]));
+        assert!(!runs_target(&root, &[(FLAKE_ENV, "github:a/b")]));
         assert!(!runs_target(&root, &[(PROJECT_TOOLS_ONLY_ENV, "1")]));
         fs::remove_file(&target).unwrap();
         assert!(!runs_target(&root, &[]));
@@ -1138,6 +1143,7 @@ mod tests {
         // What these say about a command cannot be told.
         assert_eq!(names("/p/mise.toml", "[tools\n"), None);
         assert_eq!(names("/p/mise.toml", "include = ['x']\n"), None);
+        assert_eq!(names("/p/mise.toml", "[flake]\nshell = 'x'\n"), None);
         assert_eq!(
             names("/p/mise.toml", "[settings]\ndisable_tools = ['rg']\n"),
             None

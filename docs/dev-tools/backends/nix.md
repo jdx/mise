@@ -553,8 +553,10 @@ question. Read a flake from somebody else before you run them in its folder.
 
 From then on [`mise activate`](/cli/activate.html) loads the shell when you enter
 the project and unloads it when you leave, and `mise exec`, `mise run`, and
-`mise env` use it without a flag. A `flake.nix` without `[flake]` changes
-nothing.
+`mise env` use it without a flag. [Shims](/dev-tools/shims.html) and
+[command wrappers](/dev-tools/shims.html#command-wrappers) run their command with it
+too, so editors and scripts that use shims get it. A `flake.nix` without
+`[flake]` changes nothing.
 
 | `shell`      | Development shell                                     |
 | ------------ | ----------------------------------------------------- |

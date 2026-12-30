@@ -36,6 +36,8 @@ pub struct FlakeLayer {
     pub attribute: String,
     /// The flake's directory, which a hook approval names.
     pub dir: PathBuf,
+    /// Whether a command may only use it with a warning about its inputs.
+    pub needs_warning: bool,
     hold: slots::Hold,
     _root: NixRoot,
 }
@@ -45,6 +47,11 @@ impl FlakeLayer {
     /// long as any of them keeps the inherited lock, should mise exit first.
     pub fn share_with_children(&self) -> Result<()> {
         Ok(self.hold.inherit()?)
+    }
+
+    /// The inputs, for a later process to keep in place the same way.
+    pub fn inputs(&self) -> slots::Inputs {
+        slots::Inputs::new(self._root.path(), &self.hold, &self.env.shell)
     }
 
     /// An empty, private directory for the hook launcher's files, removed
@@ -113,6 +120,7 @@ pub fn last_layer(
     prepared::note_use(&path);
     record.note_build(root.path());
     let notices = record.notices(&shell);
+    let needs_warning = !record.separate.is_empty();
     // With `nix.local_builds` turned off, a shell that needed a local build is refused.
     let conditions = conditions(super::super::system()?, local_builds_enabled(false), None)?;
     let same_conditions = record.is_made_with(&conditions);
@@ -135,6 +143,7 @@ pub fn last_layer(
             function_names: Vec::new(),
             attribute,
             dir,
+            needs_warning,
             hold,
             _root: root,
         },
@@ -245,6 +254,7 @@ pub async fn prepare_layer(
             };
             // The evaluation has shown these. Later uses of the record have to show them too.
             let warnings = separate::warnings(project, snapshot);
+            let needs_warning = !warnings.is_empty();
             if let Some(last) = last(root.path())
                 && let Some(hold) = slots::hold(root.path(), last.slot(), &closure.drv_path)
             {
@@ -281,6 +291,7 @@ pub async fn prepare_layer(
                     function_names: Vec::new(),
                     attribute: closure.attribute.clone(),
                     dir,
+                    needs_warning,
                     hold,
                     _root: root,
                 });
@@ -378,6 +389,7 @@ pub async fn prepare_layer(
                 function_names: env.function_names,
                 attribute: closure.attribute.clone(),
                 dir,
+                needs_warning,
                 hold,
                 _root: root,
             })
