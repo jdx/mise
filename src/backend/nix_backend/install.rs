@@ -656,7 +656,8 @@ fn record_transform(prefix: &Path, version: u32) -> Result<()> {
 #[cfg_attr(not(test), expect(dead_code, reason = "nothing asks for it yet"))]
 fn transform_version(prefix: &Path) -> Option<u32> {
     let text = fs::read_to_string(prefix.join(TRANSFORM)).ok()?;
-    text.trim_end().parse().ok()
+    // Without the end of the line, the file was cut short, and maybe within the number.
+    text.strip_suffix('\n')?.parse().ok()
 }
 
 /// Link the man pages of `package` as `man` into the slot, where the `man` program looks for
@@ -1173,8 +1174,10 @@ pub(super) mod tests {
             Some(jdix_relocate::TRANSFORM_VERSION)
         );
         // Cut short by a crash.
-        fs::write(prefix.join(TRANSFORM), "")?;
-        assert_eq!(transform_version(&prefix), None);
+        for text in ["", "2"] {
+            fs::write(prefix.join(TRANSFORM), text)?;
+            assert_eq!(transform_version(&prefix), None, "{text:?}");
+        }
         remove_copy(&prefix, &Default::default())?;
         assert!(!prefix.exists());
         Ok(())
