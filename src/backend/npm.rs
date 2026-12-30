@@ -2741,8 +2741,11 @@ impl NPMBackend {
     /// install along with the tool.
     fn with_packages(&self, options: &NpmOptions<'_>) -> Result<Vec<WithPackage>> {
         let packages = options.with()?;
+        // A tarball's alias comes from its URL and may name another package.
+        // `unlink_with_bins` compares the real name once aube has read it.
         let key = self.package_key();
-        if packages.iter().any(|package| package.name == key) {
+        if !is_tarball_spec(&self.tool_name()) && packages.iter().any(|package| package.name == key)
+        {
             jdx_err::bail!("npm:{} lists itself in with", self.display_tool_name());
         }
         Ok(packages)
@@ -5780,6 +5783,12 @@ packages:
         assert_eq!(with(&["b@2", "a"]).unwrap(), ["a@latest", "b@2"]);
         assert!(with(&["a@1", "a@2"]).is_err());
         assert!(with(&["textlint@1"]).is_err());
+
+        // The file name of a tarball URL is not the name of its package.
+        let raw = with_options(&["semver@7.6.3"]);
+        create_npm_git_backend("https://example.com/semver.tgz")
+            .with_packages(&NpmOptions::new(&raw))
+            .unwrap();
     }
 
     #[test]
