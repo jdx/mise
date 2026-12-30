@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Get file metadata for a list of include-side patterns or paths, retaining
@@ -63,7 +63,7 @@ pub(super) fn file_metadatas(
     patterns.extend(
         paths
             .iter()
-            .filter(|path| path.contains(['?', '[']) && globset::Glob::new(path).is_ok()),
+            .filter(|path| names_contain(path, &['?', '[']) && globset::Glob::new(path).is_ok()),
     );
 
     let mut metadatas = BTreeMap::new();
@@ -109,7 +109,7 @@ pub(super) fn file_metadatas(
 
     for path in paths {
         // No file on Windows has a `?` in its name, and looking one up is an error there.
-        if cfg!(windows) && path.contains('?') {
+        if cfg!(windows) && names_contain(path, &['?']) {
             continue;
         }
         let file = resolve_task_path(root, path);
@@ -128,6 +128,14 @@ pub(super) fn file_metadatas(
         .collect_vec();
 
     Ok(metadatas)
+}
+
+/// Whether a file or directory name in `path` holds one of `chars`. The prefix of a Windows
+/// path is no name: a verbatim one (`\\?\C:`) always holds a `?`.
+fn names_contain(path: &str, chars: &[char]) -> bool {
+    Path::new(path).components().any(|component| {
+        matches!(component, Component::Normal(name) if name.to_string_lossy().contains(chars))
+    })
 }
 
 /// The metadata of a file a walk or a literal path listed. A file that is not there, or a
@@ -466,6 +474,35 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_verbatim_path_names_its_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        for name in ["a.ts", "b[1].ts"] {
+            fs::write(root.join(name), "")?;
+            let file = root.join(name).canonicalize()?;
+            let source = file.to_string_lossy().into_owned();
+            assert!(source.starts_with(r"\\?\"), "{source}");
+            let sources = [source];
+            let matcher = build_source_matcher(root, root, &sources);
+            let patterns = source_glob_patterns(&sources);
+            let pruner = DirPruner::for_sources(&matcher, root, &sources);
+            for walk_errors in [WalkErrors::Skip, WalkErrors::Fail] {
+                let files = file_metadatas(root, &patterns, &matcher, &pruner, walk_errors)?;
+                let paths = files.iter().map(|(path, _)| path.clone()).collect_vec();
+                assert_eq!(paths, std::slice::from_ref(&file));
+            }
+        }
+        // A `?` in a name is a pattern, and is not looked up as a file.
+        let sources = ["?.ts".to_string()];
+        let matcher = build_source_matcher(root, root, &sources);
+        let pruner = DirPruner::for_sources(&matcher, root, &sources);
+        let files = file_metadatas(root, &sources, &matcher, &pruner, WalkErrors::Fail)?;
+        assert_eq!(files.len(), 1);
         Ok(())
     }
 

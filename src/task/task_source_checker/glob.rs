@@ -419,7 +419,8 @@ fn split_walk_pattern(root: &Path, pattern: &Path) -> Result<(PathBuf, String, O
             continue;
         }
         let text = component.as_os_str().to_string_lossy();
-        if !globbing && has_metacharacters(&text) {
+        // The `?` of a verbatim prefix (`\\?\C:`) is no pattern.
+        if !globbing && matches!(component, Component::Normal(_)) && has_metacharacters(&text) {
             globbing = true;
         }
         if globbing {
