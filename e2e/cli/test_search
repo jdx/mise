@@ -73,13 +73,52 @@ assert_fail "mise search --match-type equal gorename" "not found in registry"
 assert_contains "mise search npm:typescript-language-server" "npm:typescript-language-server"
 assert_contains "mise search --match-type equal cargo:ripgrep" "cargo:ripgrep"
 assert_contains "mise search --match-type equal gem:rubocop" "gem:rubocop"
+# anaconda.org's search can take longer than mise waits, so a local copy of its answers is
+# used. The channel itself is the real one.
+start_http_server --handler - <<'PY'
+import http.server
+import json
+from urllib.parse import parse_qs, urlsplit
+
+
+def package(name, owner, summary, kind="conda"):
+    return {"name": name, "owner": owner, "summary": summary, "package_types": [kind]}
+
+
+ANSWERS = {
+    "nvtop": [package("nvtop", "conda-forge", "Neat Videocard TOP")],
+    # conda-forge's own package is missing among the 100 results for that word
+    "python": [
+        package("python", "anaconda", "Another channel"),
+        package("python", "conda-forge", "Not a conda package", "pypi"),
+        package("python-abi", "conda-forge", "Metapackage"),
+    ],
+}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        url = urlsplit(self.path)
+        if url.path != "/search":
+            self.send_error(404)
+            return
+        name = parse_qs(url.query)["name"][0]
+        body = json.dumps(ANSWERS.get(name, [])).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+PY
+export MISE_URL_REPLACEMENTS="{\"https://api.anaconda.org\":\"http://127.0.0.1:$HTTP_PORT\"}"
 assert "mise search --match-type equal conda:nvtop" "conda:nvtop  Neat Videocard TOP"
 # A mirrored channel is asked itself, since anaconda.org may list what it lacks
 assert "MISE_URL_REPLACEMENTS='{\"https://conda.anaconda.org/conda-forge\":\"https://repo.prefix.dev/conda-forge\"}' mise search --match-type equal conda:nvtop" "conda:nvtop  conda:nvtop"
 # Cached results are not reused once url_replacements sends the search elsewhere
 assert_not_contains "MISE_URL_REPLACEMENTS='{\"https://api.anaconda.org\":\"http://127.0.0.1:9\"}' mise search --match-type equal conda:nvtop 2>&1 || true" "Neat Videocard TOP"
-# anaconda.org leaves conda-forge's python out of its 100 results for that word
-assert_contains "mise search --match-type equal conda:python" "conda:python"
+# anaconda.org leaves conda-forge's python out of its 100 results for that word, so the
+# channel is asked for it, which has no description
+assert "mise search --match-type equal conda:python" "conda:python  conda:python"
 # A channel anaconda.org does not host is still checked for the exact name
 assert_contains "MISE_CONDA_CHANNEL=https://repo.prefix.dev/conda-forge mise search --match-type equal conda:nvtop" "conda:nvtop"
 assert_contains "mise search --match-type equal dotnet:GitVersion.Tool" "dotnet:GitVersion.Tool"
