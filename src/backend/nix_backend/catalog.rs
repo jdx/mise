@@ -598,8 +598,8 @@ impl Output {
     }
 
     /// Select the output that the name stands for, as `nc` of libressl for netcat, if the cache
-    /// shows a program in it for each platform that has the package. So one lockfile entry has
-    /// the same output for all of them, whatever the order they are locked in. With `build`, an
+    /// shows a program in it for each platform that has the package and can be in the lockfile
+    /// entry. So one entry has the same output for all, whatever the order they are locked in. With `build`, an
     /// output that the cache does not have is fine, too, since mise can build it. Only for a new
     /// selection: a lockfile entry keeps the output it has.
     #[cfg(nix_store)]
@@ -612,12 +612,13 @@ impl Output {
         };
         let mut own = select(&named.own, self.platform)?;
         own.unfree.clone_from(&self.unfree);
-        let select_all = |tools: &[(&'static str, std::sync::Arc<_>)]| {
-            (tools.iter())
-                .map(|(platform, tool)| select(tool, platform))
-                .collect::<Result<Vec<_>>>()
-        };
-        let everywhere = select_all(&named.all)?;
+        let deciding = named.deciding(build);
+        let everywhere = (deciding.iter())
+            .map(|on| select(&on.named, on.platform))
+            .collect::<Result<Vec<_>>>()?;
+        let defaults = (deciding.iter())
+            .map(|on| select(&on.default, on.platform))
+            .collect::<Result<Vec<_>>>()?;
         let was_installed = |output: &Self| {
             super::roots::installation_root(output, true)
                 .is_ok_and(|root| super::install::metadata(&root, output).is_file())
@@ -651,7 +652,7 @@ impl Output {
             Ok(shown) => shown,
             // These may need no download, so they can go on working without the cache.
             Err(_) if everywhere.iter().any(was_installed) => return Ok(own),
-            Err(error) if select_all(&named.default)?.iter().any(was_installed) => {
+            Err(error) if defaults.iter().any(was_installed) => {
                 let reason = format!("mise cannot find out whether that has a program ({error:#})");
                 return Ok(default(self, reason));
             }

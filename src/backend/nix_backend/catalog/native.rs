@@ -589,22 +589,42 @@ const SYSTEMS: [(&str, &str); 3] = [
 #[derive(Debug, Clone)]
 pub(super) struct Named {
     pub(super) own: Arc<Tool>,
-    pub(super) all: Vec<(&'static str, Arc<Tool>)>,
-    /// The default outputs on the platforms in `all`.
-    pub(super) default: Vec<(&'static str, Arc<Tool>)>,
+    all: Vec<NamedOn>,
     /// Platforms where mise could not find out what the package is.
     pub(super) unknown: Vec<&'static str>,
 }
 
+/// The output that a name stands for on one platform.
+#[derive(Debug, Clone)]
+pub(super) struct NamedOn {
+    pub(super) platform: &'static str,
+    pub(super) named: Arc<Tool>,
+    pub(super) default: Arc<Tool>,
+    /// The unfree packages that it needs there, itself included.
+    unfree: Vec<Unfree>,
+}
+
 impl Named {
-    fn new(own: Arc<Tool>, select: impl Fn(&str) -> Result<Arc<Tool>>) -> Self {
-        let (mut all, mut default, mut unknown) = (vec![], vec![], vec![]);
+    /// The platforms that decide whether mise takes the named output. Without `build`, one where
+    /// the package needs something unfree can't be in the lockfile entry: see [unfree].
+    pub(super) fn deciding(&self, build: bool) -> Vec<&NamedOn> {
+        (self.all.iter())
+            .filter(|on| build || on.unfree.is_empty())
+            .collect()
+    }
+
+    fn new(own: Arc<Tool>, select: impl Fn(&str) -> Result<Arc<Selected>>) -> Self {
+        let (mut all, mut unknown) = (vec![], vec![]);
         for (platform, system) in SYSTEMS {
             match select(system) {
-                Ok(tool) => {
-                    if let Some(named) = tool.named_output() {
-                        all.push((platform, Arc::new(named)));
-                        default.push((platform, tool));
+                Ok(selected) => {
+                    if let Some(named) = selected.tool.named_output() {
+                        all.push(NamedOn {
+                            platform,
+                            named: Arc::new(named),
+                            default: Arc::clone(&selected.tool),
+                            unfree: selected.unfree.clone(),
+                        });
                     }
                 }
                 // A platform without the package is in no lockfile entry.
@@ -615,12 +635,7 @@ impl Named {
                 }
             }
         }
-        Self {
-            own,
-            all,
-            default,
-            unknown,
-        }
+        Self { own, all, unknown }
     }
 }
 
@@ -655,7 +670,7 @@ pub(super) async fn evaluate(
             // Only a selection of a version is for a lockfile or an install.
             let named = named
                 .filter(|_| has_version)
-                .map(|own| Named::new(own, |system| TOOLS.select_only(source, system, &attr)));
+                .map(|own| Named::new(own, |system| TOOLS.select(source, system, &attr)));
             let selected = Selected {
                 tool,
                 unfree: selected.unfree.clone(),
@@ -1598,16 +1613,21 @@ mod tests {
     #[test]
     fn a_lockfile_entry_keeps_its_output() -> Result<()> {
         // As nixpkgs' `libressl.nc`, which is `netcat`.
-        let module = r#"{ system, ... }:
+        let module = r#"{ system, config, ... }:
         let
           package = derivation {
             inherit system; name = "tls-4.4"; builder = "/unused"; outputs = [ "bin" "nc" ];
           } // { version = "4.4"; meta.mainProgram = "nc"; };
-        in {
+        in rec {
           tls = package;
           netcat = package // {
             inherit (package.nc) outputName outPath; outputSpecified = true;
           };
+          # Unfree on macOS only.
+          licensed = let
+            pkg = netcat // { pname = "tls"; meta = { license = "mine"; mainProgram = "nc"; }; };
+          in if system != "aarch64-darwin" || (config.allowUnfreePredicate or (_: false)) pkg then pkg
+            else throw "Refusing to evaluate package 'tls-4.4' because it has an unfree license";
           unsupported = throw "unsupported system";
           sourceless = { riscv64-linux = { }; }.${system};
           failed = "1" + 1;
@@ -1654,6 +1674,10 @@ mod tests {
         // It decides nothing either if nixpkgs does not have the package elsewhere. But if mise
         // cannot tell, the entry could be one that has the other output.
         let own = tools.select_only(&source, x64, "netcat")?;
+        let deciding = |named: &Named, build| -> Vec<_> {
+            let platforms = named.deciding(build).into_iter();
+            platforms.map(|on| on.platform).collect()
+        };
         for (elsewhere, absent) in [
             ("missing", true),
             ("unsupported", true),
@@ -1662,11 +1686,10 @@ mod tests {
             ("large", false),
         ] {
             let named = Named::new(own.clone(), |system| match system {
-                "aarch64-darwin" => tools.select_only(&source, system, elsewhere),
-                _ => tools.select_only(&source, system, "netcat"),
+                "aarch64-darwin" => tools.select(&source, system, elsewhere),
+                _ => tools.select(&source, system, "netcat"),
             });
-            let all: Vec<_> = named.all.iter().map(|(platform, _)| *platform).collect();
-            assert_eq!(all, ["linux-x64", "linux-arm64"]);
+            assert_eq!(deciding(&named, false), ["linux-x64", "linux-arm64"]);
             assert_eq!(named.unknown.is_empty(), absent, "{elsewhere}");
             let choice = locked_choice(own.clone(), Some(&entry), |system| {
                 tools.select_only(&source, system, elsewhere)
@@ -1680,6 +1703,13 @@ mod tests {
             assert!(!is_absence(&error), "{error:#}");
             assert!(format!("{error:#}").contains("which output of nix:netcat is in mise.lock"));
         }
+        // Where only the license is in the way, it depends on whether mise may build it.
+        let own = choose(x64, "licensed", None)?.1.unwrap();
+        let named = Named::new(own, |system| tools.select(&source, system, "licensed"));
+        assert!(named.unknown.is_empty());
+        assert_eq!(deciding(&named, false), ["linux-x64", "linux-arm64"]);
+        let all = ["linux-x64", "linux-arm64", "macos-arm64"];
+        assert_eq!(deciding(&named, true), all);
         Ok(())
     }
 

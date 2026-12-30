@@ -23,7 +23,7 @@ import base64, hashlib, sys
 from pathlib import Path
 
 # `named` does what nixpkgs' mkDerivation does for each output.
-module = """{ system, ... }:
+module = """{ system, config, ... }:
 let
   tls = derivation {
     name = "tls-VERSION";
@@ -36,6 +36,11 @@ in {
   tls = tls // { nc = named "nc"; };
   netcat = named "nc" // { meta.mainProgram = "nc"; };
   plugin = named "plugin";
+  # Unfree on macOS only.
+  licensed =
+    let pkg = named "nc" // { pname = "tls"; meta = { license = "mine"; mainProgram = "nc"; }; };
+    in if system != "aarch64-darwin" || (config.allowUnfreePredicate or (_: false)) pkg then pkg
+      else throw "Refusing to evaluate package 'tls-VERSION' because it has an unfree license";
 }""".replace("VERSION", sys.argv[2])
 nar = bytearray()
 for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
@@ -228,6 +233,25 @@ lock
 assert_not_contains "mise lock $both 2>&1" "names the output"
 rm mise.lock && touch mise.lock
 assert_not_contains "mise lock $both 2>&1" "names the output"
+
+# Without `build`, a platform where the package is unfree is not in the entry, so mise doesn't ask
+# about it. With `build` it is.
+if [[ $MISE_PLATFORM != macos-arm64 ]]; then
+  request licensed
+  lock
+  assert "wc -l <asked | tr -d ' '" "2"
+  cp mise.lock default.lock
+  list "$program"
+  rm mise.lock && touch mise.lock
+  assert_not_contains "mise lock --platform $MISE_PLATFORM 2>&1" "stands for the output"
+  assert_fail "cmp mise.lock default.lock"
+  cp mise.lock named.lock
+  printf '[tools]\n"nix:licensed" = { version = "latest", build = true }\n' >mise.toml
+  lock
+  assert "wc -l <asked | tr -d ' '" "3"
+  assert "grep -c '^nix_record = ' mise.lock" "2"
+  assert "grep -cF '$(digests named.lock)' mise.lock" "1"
+fi
 
 # An output without a program is not chosen, so what installs without one goes on doing so.
 request plugin
