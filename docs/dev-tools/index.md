@@ -300,6 +300,15 @@ such as under `mise exec --deny-write` on Linux and macOS or `mise exec --deny-e
 macOS, it deletes nothing. Run `mise ls --prunable` or
 `mise prune --dry-run` to see what it would delete.
 
+`mise prune` also deletes partial installations, which an install or uninstall that did not
+finish leaves behind. On Windows, for example, `mise upgrade --prune` cannot delete the files
+of a tool that is still running. Once the tool has exited, `mise prune` deletes the rest.
+It only deletes directories that mise marked as unfinished.
+With `mise prune node` it only looks at that tool, it leaves tools in
+[`prune.exclude`](/configuration/settings.html#prune.exclude) alone, and it keeps partial
+installations when [`always_keep_install`](/configuration/settings.html#always_keep_install)
+is set.
+
 When mise can't read a recorded config, because it is invalid, not trusted or not
 accessible, it keeps the versions the config needed when mise last read it. It does the
 same for tools that are missing from a config with an unknown top-level field, such as

@@ -35,7 +35,7 @@ use tokio::sync::OnceCell;
 
 pub use install_options::{InstallOptions, SettledVersions};
 pub use running::RunningProcess;
-pub(crate) use running::hides_processes;
+pub(crate) use running::{hides_processes, processes_running_in};
 pub use tool_deps::{ensure_compatible_install_requests, tool_key};
 pub use tool_request::{ToolRequest, validate_installable_version};
 pub(crate) use tool_request::{record_safe_mode_credential_hosts, with_safe_mode_tool_scope};

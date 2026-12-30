@@ -99,7 +99,9 @@ impl PreviousInstall {
         // The uninstall cleared the marker, and the new install may have failed before it set
         // one. Files that are back without the rest must not pass for a complete install, but
         // are worth having back even when that cannot be recorded.
-        if let Err(err) = install_state::mark_incomplete(&self.ba, &self.state_key) {
+        if let Err(err) =
+            install_state::mark_incomplete(&self.ba, &self.state_key, &self.install_path)
+        {
             warn!("{}: could not mark it incomplete: {err:#}", self.name);
         }
         file::remove_all(&self.install_path)?;

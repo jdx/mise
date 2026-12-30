@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# An install or uninstall that fails partway leaves a directory that is no installed
+# version any more, so nothing lists it. `mise prune` finds and deletes it.
+#
+# See: https://github.com/jdx/mise/issues/17863
+
+installs="$MISE_DATA_DIR/installs"
+dry_run() { mise prune --dry-run 2>&1; }
+
+echo "=== legacy layout ==="
+mise use tiny@2.0.0 dummy@2.0.0
+mise install tiny@1.0.0
+# As an uninstall leaves it that could not delete every file.
+mkdir -p "$MISE_STATE_DIR/incomplete-installs/tiny/1.0.0"
+printf '%s' "$installs/tiny/1.0.0" >"$MISE_STATE_DIR/incomplete-installs/tiny/1.0.0/incomplete"
+assert_not_contains "mise ls --installed tiny" "1.0.0"
+
+# Without a marker, nothing says that mise left these behind.
+mkdir "$installs/tiny/.tmpNew456" "$installs/tiny/.mine"
+
+# Runs a script inside an installation by the path $1, while `mise prune` must keep $2.
+assert_kept_for_script() {
+  [[ $(uname) == Linux ]] || return 0
+  echo 'while :; do sleep 0.2; done' >"$1/loop.sh"
+  sh "$1/loop.sh" &
+  local script=$!
+  sleep 0.2
+  assert_contains "mise prune --yes 2>&1" "$(basename "$2") is kept: still running as pid $script"
+  # The links may be gone now, and the script still runs.
+  assert_contains "mise prune --yes 2>&1" "$(basename "$2") is kept: still running as pid $script"
+  assert "ls -d '$2'"
+  kill "$script"
+  wait "$script" || true
+}
+
+plan="$(dry_run)"
+[[ $plan == *"installs/tiny/1.0.0: an install or uninstall that did not finish"* ]] || fail "not planned: $plan"
+[[ $plan != *".tmpNew456"* && $plan != *"tiny/.mine"* ]] || fail "planned too much: $plan"
+[[ $plan != *"2.0.0"* ]] || fail "a complete version was planned: $plan"
+assert_fail "mise prune --dry-run-code"
+assert "ls -d '$installs/tiny/1.0.0'"
+
+# Only the tools that were named, and none that are excluded.
+assert_not_contains "mise prune --dry-run dummy 2>&1" "tiny"
+assert_contains "mise prune --dry-run tiny 2>&1" "installs/tiny/1.0.0"
+assert_not_contains "MISE_PRUNE_EXCLUDE=tiny mise prune --dry-run 2>&1" "installs/tiny/1.0.0"
+# A full backend name excludes the same tool.
+mkdir -p "$installs/dummy/1.0.0" "$MISE_STATE_DIR/incomplete-installs/dummy/1.0.0"
+printf '%s' "$installs/dummy/1.0.0" >"$MISE_STATE_DIR/incomplete-installs/dummy/1.0.0/incomplete"
+assert_contains "mise prune --dry-run 2>&1" "installs/dummy/1.0.0"
+assert_not_contains "MISE_PRUNE_EXCLUDE=asdf:dummy mise prune --dry-run 2>&1" "installs/dummy/1.0.0"
+# A failed install that is kept to look at.
+assert_not_contains "MISE_ALWAYS_KEEP_INSTALL=1 mise prune --dry-run 2>&1" "installs/tiny/1.0.0"
+
+assert_fail_contains "MISE_YES=0 mise prune 2>&1" "there was nobody to ask"
+assert "ls -d '$installs/tiny/1.0.0'"
+
+# A script's process is its interpreter, and it can be started through an alias.
+ln -sfn ./1.0.0 "$installs/tiny/1"
+assert_kept_for_script "$installs/tiny/1" "$installs/tiny/1.0.0"
+
+# One that a process still runs from stays. The copy keeps its name, since `sleep` can be
+# a multicall binary.
+cp "$(command -v sleep)" "$installs/tiny/1.0.0/sleep"
+"$installs/tiny/1.0.0/sleep" 60 &
+held=$!
+sleep 0.2
+if [[ $(uname) == Linux ]]; then
+  assert_contains "mise prune --yes 2>&1" "installs/tiny/1.0.0 is kept: still running as pid $held"
+  assert "ls -d '$installs/tiny/1.0.0'"
+fi
+kill "$held"
+wait "$held" || true
+
+assert "mise prune --yes"
+assert_fail "ls -d '$installs/tiny/1.0.0'"
+assert_fail "ls '$MISE_STATE_DIR/incomplete-installs/tiny/1.0.0/incomplete'"
+assert "ls -d '$installs/tiny/.tmpNew456' '$installs/tiny/.mine' '$installs/tiny/2.0.0' '$installs/dummy/2.0.0'"
+assert_succeed "mise prune --dry-run-code"
+
+echo "=== an install that fails ==="
+plugin="$MISE_DATA_DIR/plugins/halfdone"
+mkdir -p "$plugin/bin"
+cat >"$plugin/bin/list-all" <<'SH'
+#!/usr/bin/env bash
+echo 1.0.0 1.1.0
+SH
+cat >"$plugin/bin/install" <<'SH'
+#!/usr/bin/env bash
+mkdir -p "$ASDF_INSTALL_PATH/bin"
+[ -z "$HALFDONE_FAILS" ]
+SH
+chmod +x "$plugin/bin/list-all" "$plugin/bin/install"
+fails="HALFDONE_FAILS=1 MISE_ALWAYS_KEEP_INSTALL=1"
+half_marker="$MISE_STATE_DIR/incomplete-installs/halfdone"
+mise use halfdone@1.0.0
+assert_fail "$fails mise install halfdone@1.1.0"
+assert "cat '$half_marker/1.1.0/incomplete'" "$installs/halfdone/1.1.0"
+assert "mise prune --yes"
+assert_fail "ls -d '$installs/halfdone/1.1.0'"
+# The marker of a shared copy is not about the user's complete one.
+assert_fail "$fails mise install --force --shared '$PWD/shared' halfdone@1.0.0"
+assert "cat '$half_marker/1.0.0/incomplete'" "$PWD/shared/halfdone/1.0.0"
+assert "mise prune --yes"
+assert "ls -d '$installs/halfdone/1.0.0'"
+# Nor does one of an older mise say which copy it is about.
+: >"$half_marker/1.0.0/incomplete"
+assert "mise prune --yes"
+assert "ls -d '$installs/halfdone/1.0.0'"
+mise unuse halfdone
+
+echo "=== identity layout ==="
+export MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity
+mise use tiny@3.0.0
+mise install tiny@1.1.0
+half="$(mise where tiny@1.1.0)"
+# Another spelling of the tool links the same installation, and gets no marker below.
+mise install vfox:tiny@1.1.0
+assert "readlink -f '$installs/vfox-tiny/1.1.0'" "$(readlink -f "$half")"
+[[ $(dirname "$half") == "$installs" ]] || fail "not in the identity layout: $half"
+kept="$(mise where tiny@3.0.0)"
+rm "$installs/.mise-receipts/$(basename "$half")"
+# Looks like a partial installation, but no marker says so.
+mkdir "$installs/mine-abcdefgh"
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$half")"
+marker="$MISE_STATE_DIR/incomplete-installs/tiny/$(basename "$half")"
+mkdir -p "$marker"
+touch "$marker/incomplete"
+# Another tool's is not pruned with this one.
+assert_not_contains "mise prune --dry-run dummy 2>&1" "$(basename "$half")"
+# The backend it was installed from excludes it, also when the tool has another one now.
+moved="MISE_BACKENDS_TINY=asdf:mise-plugins/mise-tiny"
+assert_contains "$moved mise prune --dry-run 2>&1" "$(basename "$half")"
+assert_not_contains "$moved MISE_PRUNE_EXCLUDE=vfox:tiny mise prune --dry-run 2>&1" "$(basename "$half")"
+
+assert_contains "mise prune --dry-run 2>&1" "$(basename "$half"): an install or uninstall that did not finish"
+printf '%s\n' "$half" tiny vfox-tiny >"$marker/incomplete"
+assert_kept_for_script "$installs/vfox-tiny/1.1.0" "$half"
+assert_fail "ls -d '$installs/vfox-tiny'"
+mkdir -p "$installs/tiny"
+ln -sfn "../$(basename "$half")" "$installs/tiny/1.1.0"
+assert_kept_for_script "$installs/tiny/1.1.0" "$half"
+assert "mise prune --yes"
+assert_fail "ls -d '$half'"
+assert "ls -d '$kept' '$installs/mine-abcdefgh'"
+# Neither the version link nor an alias that went through it is left dangling.
+dangling="$(find "$installs/tiny" -type l ! -exec test -e {} \; -print)"
+[[ -z $dangling ]] || fail "dangling links left by prune: $dangling"
+assert_fail "ls '$marker/incomplete'"
+# Nor is one that was left dangling before.
+ln -s ./1.1.0 "$installs/tiny/1.1"
+assert "mise prune --yes"
+assert_fail "readlink '$installs/tiny/1.1'"
+assert "mise install tiny@1.1.0"
+assert "ls -d '$half'"
