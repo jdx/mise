@@ -553,7 +553,7 @@ fn locked_choice(
         let other = match select(system) {
             Ok(other) => other,
             // nixpkgs does not have it there, so the entry is not from there.
-            Err(error) if error.is::<Refused>() => continue,
+            Err(error) if is_absence(&error) => continue,
             Err(error) => {
                 failure = Some(error);
                 continue;
@@ -608,7 +608,7 @@ impl Named {
                     }
                 }
                 // A platform without the package is in no lockfile entry.
-                Err(error) if error.is::<Refused>() => {}
+                Err(error) if is_absence(&error) => {}
                 Err(error) => {
                     debug!("{}: {platform}: {error:#}", own.output().record().attr);
                     unknown.push(platform);
@@ -1608,6 +1608,8 @@ mod tests {
           netcat = package // {
             inherit (package.nc) outputName outPath; outputSpecified = true;
           };
+          unsupported = throw "unsupported system";
+          sourceless = { riscv64-linux = { }; }.${system};
           failed = "1" + 1;
           large = builtins.genList (n: n) 1000000000;
         }"#;
@@ -1654,6 +1656,8 @@ mod tests {
         let own = tools.select_only(&source, x64, "netcat")?;
         for (elsewhere, absent) in [
             ("missing", true),
+            ("unsupported", true),
+            ("sourceless", true),
             ("failed", false),
             ("large", false),
         ] {

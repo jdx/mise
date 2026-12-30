@@ -55,6 +55,14 @@ let
       shell = busybox;
     };
   });
+  # The name of an output, as nixpkgs' netcat is libressl's `nc`.
+  partOf = name: text: (shWith { outputs = [ "out" "part" ]; } name (bb + ''
+    b mkdir -p $out/bin $out/share $part/bin $part/share
+    echo the whole > $out/share/data
+    echo ${text} > $part/share/data
+    b tar xf ${./sample.tar} -C $part/bin
+    b tar xf ${./sample.tar} -C $out/bin
+  '')).part // { version = "1"; outputSpecified = true; };
   goModules = derivation {
     inherit system;
     name = "mise-e2e-gotool-1-go-modules";
@@ -97,14 +105,9 @@ in {
     echo from the package > $out/share/data
     b tar xf ${./sample.tar} -C $out/bin
   '') // { version = "VERSION"; meta.mainProgram = "sample"; };
-  # The name of an output, as nixpkgs' netcat is libressl's `nc`.
-  part = (shWith { outputs = [ "out" "part" ]; } "mise-e2e-whole-1" (bb + ''
-    b mkdir -p $out/bin $out/share $part/bin $part/share
-    echo the whole > $out/share/data
-    echo a part > $part/share/data
-    b tar xf ${./sample.tar} -C $part/bin
-    b tar xf ${./sample.tar} -C $out/bin
-  '')).part // { version = "1"; outputSpecified = true; };
+  part = partOf "mise-e2e-whole-1" "a part";
+  # Free, but it needs the unfree driver.
+  unfree-part = partOf "mise-e2e-unfree-whole-1" "a part of ${driver}";
   # As buildGoModule makes it, for what mise reads of it.
   gotool = sh "mise-e2e-gotool-1" (bb + ''
     b mkdir -p $out/bin $out/share
