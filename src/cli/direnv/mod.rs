@@ -2,9 +2,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jdx_err::Result;
+use log::LevelFilter;
 
 use crate::config::Config;
-use crate::{dirs, file};
+use crate::{dirs, env, file};
 
 mod activate;
 mod envrc;
@@ -69,6 +70,11 @@ fn warn_deprecated_daily() {
         return;
     }
     warn_deprecated();
+    // A load that hides warnings, such as one with `MISE_QUIET`, showed nothing,
+    // so it must not silence the next one that would.
+    if env::term_log_level() < LevelFilter::Warn {
+        return;
+    }
     if let Err(err) = file::touch_file(&warned) {
         debug!("failed to touch {}: {err:#}", warned.display());
     }

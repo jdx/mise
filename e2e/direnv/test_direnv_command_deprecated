@@ -8,6 +8,8 @@ assert_contains "mise direnv activate 2>/dev/null" "use_mise()"
 # direnv runs the internal commands on every load of an .envrc with `use mise`.
 # They warn as well, at most once a day between them.
 warned="$MISE_STATE_DIR/direnv-deprecation-warned"
+# a load that hides warnings does not count as that day's warning
+assert_not_contains "MISE_QUIET=1 mise direnv envrc 2>&1" "deprecated [cli.direnv]"
 assert_contains "mise direnv envrc 2>&1 >/dev/null" "deprecated [cli.direnv]"
 assert_not_contains "mise direnv envrc 2>&1" "deprecated [cli.direnv]"
 # `exec` needs direnv itself, so its exit status is ignored; the warning prints
