@@ -18,6 +18,15 @@ HUB = {
     "library/postgres": {"16": OLD, "17": OLD, "18": NEW, "17-alpine": OLD},
     "library/redis": {"7.2": OLD, "7.4": OLD, "8.0": OLD},
     "library/undated": {"1": None},
+    "team/actual": {
+        "26.10.0-alpine": OLD,
+        "26.11.0-alpine": OLD,
+        "26.12.0-alpine": NEW,
+        "26.12.0": OLD,
+        "26.10.0-alpine3.23": OLD,
+        "26.12.0-alpine3.24": OLD,
+        "27.0.0-rc.1": OLD,
+    },
 }
 
 
@@ -56,7 +65,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if "page=2" in self.path:
             return self.send(403, {"message": "forbidden"})
         more = "page 2" if repo == "library/postgres" else None
-        self.send(200, {"results": [entry(name) for name in tags], "next": more})
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        wanted = query.get("name", [""])[0]
+        self.send(200, {"results": [entry(name) for name in tags if wanted in name], "next": more})
 
     def ghcr(self, path):
         if path == "token":
@@ -166,6 +177,25 @@ assert "cat compose.yaml" "$(cat expected)"
 assert "cat deploy/docker-compose.prod.yml" "services: {db: {image: postgres:17@$pg17}}"
 assert "cat vendor/compose.yml" "services: {db: {image: postgres:16}}"
 assert "cat values.yaml" "services: {db: {image: postgres:16}}"
+
+# A tag with a suffix moves to the same suffix only, and one that has to stay
+# because of it is not passed over in silence.
+mkdir variants
+cat >variants/compose.yaml <<'YAML'
+services:
+  alpine: {image: docker.io/team/actual:26.10.0-alpine}
+  pinned: {image: team/actual:26.10.0-alpine3.23}
+  candidate: {image: team/actual:27.0.0-rc.1}
+YAML
+variants="$upgrade --bump --dry-run --package docker.io/team/actual --package team/actual"
+tag="docker.io/team/actual:26.12.0-alpine"
+assert "$variants --json | jq -r '.[] | select(.name == \"docker.io/team/actual\") | .to'" "$tag@sha256:$(digest team/actual:26.12.0-alpine)"
+assert_contains "$variants --minimum-release-age 7d --json" "docker.io/team/actual:26.11.0-alpine@"
+assert_contains "$variants 2>&1" "keeping the tag of team/actual:26.10.0-alpine3.23: 26.12.0-alpine3.24 is newer"
+assert_contains "$variants 2>&1" "keeping the tag of team/actual:27.0.0-rc.1"
+assert_not_contains "$variants 2>&1" "keeping the tag of docker.io/team/actual"
+assert_not_contains "$upgrade --dry-run 2>&1" "keeping the tag of"
+rm -r variants
 
 # An image the registry does not have, or does not show, holds up no other.
 cp compose.orig compose.yaml
