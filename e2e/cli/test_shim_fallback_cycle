@@ -95,6 +95,42 @@ WRAPPER
 chmod +x "$wrapperdir/nested-tool"
 assert_completes "nested-call-complete" nested-tool
 
+# A launcher ahead of the shims that spawns the shim starts a new process each round. The guard
+# must stop that too, also when a configured tool between the rounds ends the exec chain.
+frontdir="$TMPDIR/front-bin"
+mkdir -p "$frontdir"
+ln -s "$mise_bin" "$shimdir/spawn-tool"
+ln -s "$mise_bin" "$shimdir/spawn-interpreter"
+cat >"$frontdir/spawn-tool" <<WRAPPER
+#!/usr/bin/env bash
+export SPAWN_DEPTH=\$((\${SPAWN_DEPTH:-0} + 1))
+if [[ \$SPAWN_DEPTH -ge 100 ]]; then
+  echo fixture-depth-limit
+  exit 77
+fi
+\${SPAWN_VIA:-} "$shimdir/spawn-tool" "\$@"
+exit \$?
+WRAPPER
+chmod +x "$frontdir/spawn-tool"
+mkdir -p "$TMPDIR/interpreter/bin"
+cat >"$TMPDIR/interpreter/bin/spawn-interpreter" <<'WRAPPER'
+#!/bin/sh
+"$@"
+exit $?
+WRAPPER
+chmod +x "$TMPDIR/interpreter/bin/spawn-interpreter"
+cat >mise.toml <<EOF
+[tools]
+dummy = "path:$TMPDIR/interpreter"
+EOF
+for via in "" "$shimdir/spawn-interpreter"; do
+  status=0
+  output="$(PATH="$frontdir:$PATH" SPAWN_VIA="$via" run_with_timeout 60 spawn-tool)" || status=$?
+  [[ $status -ne 0 && $status -ne 124 ]] || fail "spawned cycle was not rejected: $output"
+  assert_contains_text "$output" "shim fallback recursion detected for spawn-tool"
+  assert_not_contains_text "$output" "fixture-depth-limit"
+done
+
 # Resolving a configured command wrapper ends the inherited fallback chain.
 ln -s "$mise_bin" "$shimdir/reset-tool"
 ln -s "$mise_bin" "$shimdir/reset-wrapper"

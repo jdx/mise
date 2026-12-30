@@ -1,8 +1,9 @@
-//! Detect system-fallback handoffs that repeat in a Unix `exec` chain.
+//! Detect system-fallback handoffs that repeat, in a Unix `exec` chain or from child to child.
 
 use crate::{env, file};
-use jdx_err::{Result, bail};
+use jdx_err::{Error, Result, bail, err};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 const CHAIN_ENV: &str = "__MISE_SHIM_FALLBACK_CHAIN";
@@ -10,6 +11,14 @@ const MAX_HANDOFFS: usize = 32;
 // A program that execs into its last command (bash -c 'bash ...') legitimately
 // re-enters the same shim from the same fallback, so a few repeats are not a cycle.
 const MAX_REPEATS: usize = 8;
+
+/// How many times each command was handed on by this process and the ones it descends from. Unlike
+/// the chain it crosses process boundaries, and a configured tool in between does not end it:
+/// a launcher written in node reaches the shim again through the node shim.
+const NESTING_ENV: &str = "__MISE_SHIM_FALLBACK_NESTING";
+// Calls do nest for good reasons (scripts that run scripts, recursive make), so this is far above
+// what they need, and low enough to stop a loop before it uses up the process limit.
+const MAX_NESTING: usize = 64;
 
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Chain {
@@ -47,7 +56,10 @@ impl Chain {
     }
 
     pub(super) fn record(self, bin_name: &str, fallback: &Path) -> Result<()> {
+        let nesting = env::var(NESTING_ENV).unwrap_or_default();
+        let nesting = nested(&nesting, bin_name, fallback)?;
         env::set_var(CHAIN_ENV, self.extended(bin_name, fallback)?);
+        env::set_var(NESTING_ENV, nesting);
         Ok(())
     }
 
@@ -57,12 +69,10 @@ impl Chain {
             fallback.as_os_str().as_encoded_bytes().to_vec(),
         );
         // exec preserves the PID. A child process (e.g. bun run invoking bun)
-        // starts a fresh chain, so legitimate nested shim calls still work.
+        // starts a fresh chain, so legitimate nested shim calls still work;
+        // `nested` bounds those.
         if self.handoffs.iter().filter(|h| **h == handoff).count() >= MAX_REPEATS {
-            bail!(
-                "shim fallback recursion detected for {bin_name}: {} keeps resolving back through mise. Set a version for {bin_name}, or remove mise's shim for it.",
-                file::display_path(fallback)
-            );
+            return Err(recursion(bin_name, fallback));
         }
         if self.handoffs.len() >= MAX_HANDOFFS {
             bail!(
@@ -73,6 +83,24 @@ impl Chain {
         self.handoffs.push(handoff);
         Ok(serde_json::to_string(&self)?)
     }
+}
+
+/// The value of [`NESTING_ENV`] with one more handoff of `bin_name`.
+fn nested(value: &str, bin_name: &str, fallback: &Path) -> Result<String> {
+    let mut nesting: BTreeMap<String, usize> = serde_json::from_str(value).unwrap_or_default();
+    let count = nesting.entry(bin_name.to_owned()).or_default();
+    if *count >= MAX_NESTING {
+        return Err(recursion(bin_name, fallback));
+    }
+    *count += 1;
+    Ok(serde_json::to_string(&nesting)?)
+}
+
+fn recursion(bin_name: &str, fallback: &Path) -> Error {
+    err!(
+        "shim fallback recursion detected for {bin_name}: {} keeps resolving back through mise. Set a version for {bin_name}, or remove mise's shim for it.",
+        file::display_path(fallback)
+    )
 }
 
 #[cfg(test)]
@@ -179,5 +207,27 @@ mod tests {
         }
         assert!(Chain::parse(&value, PID).extended("tool", two).is_ok());
         assert!(Chain::parse(&value, PID).extended("tool", one).is_err());
+    }
+
+    #[test]
+    fn nested_handoffs_of_one_command_are_bounded() {
+        let mut value = String::new();
+        for n in 0..MAX_NESTING {
+            // The program handed the command may differ each time.
+            value = nested(&value, "tool", Path::new(&format!("/w/{n}/tool"))).unwrap();
+        }
+        let err = nested(&value, "tool", Path::new("/w/tool")).unwrap_err();
+        assert!(err.to_string().contains("recursion detected for tool"));
+        assert!(nested(&value, "other", Path::new("/w/other")).is_ok());
+    }
+
+    #[test]
+    fn malformed_nesting_starts_a_new_count() {
+        for value in ["", "invalid", "[]", r#"{"tool":-1}"#] {
+            assert_eq!(
+                nested(value, "tool", Path::new("/w/tool")).unwrap(),
+                r#"{"tool":1}"#
+            );
+        }
     }
 }

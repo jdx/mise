@@ -359,6 +359,17 @@ assert "writes 4" "1"
 mise upgrade --pr --group hex
 assert "writes 4" "1"
 
+# On a day that every group's schedule leaves out, the run looks for security fixes
+# only, so the dashboard keeps what the last regular one found.
+sed -i 's/^\[upgrade_prs\]$/&\nschedule = []/' mise.toml
+git commit -qam "a schedule"
+assert_contains "mise upgrade --pr 2>&1" "only security fixes, as their schedule leaves out"
+assert_contains "row 4 tools" '`2.0.0`'
+assert_contains "row 4 mix" '`9.0`'
+assert "row 4 hex" "- Open: #5"
+assert "writes 4" "1"
+git reset -q --hard HEAD~1
+
 # An update someone closed is not opened again, and the dashboard says so.
 closes 3
 mise upgrade --pr --group mix

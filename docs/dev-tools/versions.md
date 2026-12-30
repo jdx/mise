@@ -233,8 +233,9 @@ They accept the same aliases as the tool, so an `.nvmrc` that contains
 `lts/hydrogen` works in both mise and nvm.
 
 A `.tool-versions` or idiomatic version file may be a symlink to a version file
-of the same name elsewhere, such as one shared across a monorepo. mise does not
-read one that links to a file of another name and warns
+of the same name elsewhere, such as one shared across a monorepo. The target may
+leave out the leading dot: `.node-version` can link to `config/node-version`.
+mise does not read one that links to a file of another name and warns
 `not reading <path>: it is a symlink to a file of another name`: a project could
 otherwise point it at a file such as `~/.netrc` and have its text shown as tool
 names and versions. Your own files are exempt: global config such as

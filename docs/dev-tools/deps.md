@@ -1207,10 +1207,15 @@ mise deps upgrade docker --exclude-path tests --exclude-package postgres:16
 
 By default, mise keeps the tag. `--bump` can also advance numeric tags with the
 same number of components, such as `1.27` or `v1.27`, and date tags with the same
-codename. A tag that starts with `v` moves only to others that do, and tags with
-a suffix, such as `3.14-slim`, stay. Ubuntu LTS tags stay on the LTS series. Repeat `--package` with
-an image name or `name:tag` to limit the scan. An image without a tag uses
-`latest` to resolve its digest.
+codename. A tag that starts with `v` moves only to others that do. Ubuntu LTS tags
+stay on the LTS series. Repeat `--package` with an image name or `name:tag` to
+limit the scan. An image without a tag uses `latest` to resolve its digest.
+
+A tag with a suffix moves only to tags with exactly the same one:
+`26.10.0-alpine` can become `26.12.0-alpine`, but not `26.12.0` or
+`26.12.0-alpine3.24`. If mise sees a newer version that only has other suffixes,
+it keeps the tag and says so. Pre-releases, such as `1.2.0-rc.1`, and other
+versions that mise cannot compare keep their tag too, with a message.
 
 An image the registry does not have, or does not show without a login, is kept
 and marked as `deferred`, with a warning, while the others are updated. So is an
