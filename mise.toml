@@ -47,13 +47,13 @@ node = "26"
 minimum_release_age = "7d"
 
 # The aube tool and the aube crates mise embeds come from one release.
+# No automerge: a breaking release cannot be split off, since both move together.
 [upgrade_prs.groups.aube]
 tools = ["aube"]
 cargo = ["aube", "aube-*"]
 bump = true
 minimum_release_age = "0s"
 verify = "deps:check-aube"
-automerge = true
 
 # Every other tool, within its requirement, and new Node.js majors on their own.
 [upgrade_prs.groups.tools]
@@ -98,21 +98,20 @@ automerge = true
 cargo = ["rattler", "rattler_*"]
 automerge = true
 
+# These three wait for review: their crates have to move together, and
+# `breaking = "separate"` would give each crate a pull request of its own.
 [upgrade_prs.groups.cargo-sigstore]
 cargo = ["sigstore-*"]
 bump = true
 age_exclude = ["sigstore-verification"]
-automerge = true
 
 [upgrade_prs.groups.cargo-notify]
 cargo = ["notify", "notify-debouncer-full"]
 bump = true
-automerge = true
 
 [upgrade_prs.groups.cargo-phf]
 cargo = ["phf", "phf_codegen"]
 bump = true
-automerge = true
 
 # Every crate jdx publishes (usage, clx, xx, ...), by the repository its
 # Cargo.toml names.
@@ -120,6 +119,7 @@ automerge = true
 cargo = ["*"]
 source_urls = ["https://github.com/jdx/*"]
 bump = true
+breaking = "separate"
 minimum_release_age = "0s"
 automerge = true
 
