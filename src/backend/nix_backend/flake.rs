@@ -58,7 +58,7 @@ use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
 use crate::file::display_path;
 use jdix_nix_build::{
-    ClosureProfile, Installable, LocalFlake, ResolvedInstallable, ShallowGitResolution,
+    ClosureProfile, Installable, LocalFlake, ResolvedInstallable, ShallowGitResolution, Suggestion,
 };
 use jdx_err::{Result, WrapErr, bail, ensure, err};
 use std::collections::BTreeMap;
@@ -614,11 +614,13 @@ fn root_node(lock: &Path) -> String {
 }
 
 /// Add what the user can do about a flake of `project` that failed. jdix
-/// reports a lock that lacks inputs and exceeded limits only as text.
+/// reports a lock that lacks inputs and exceeded limits only as text. `suggestion` is about
+/// a name that isn't there.
 fn explain(
     error: jdx_err::Report,
     project: &project::Project,
     can_raise_limits: bool,
+    suggestion: Option<Suggestion>,
 ) -> jdx_err::Report {
     // Collected again, since joining an empty directory adds a slash.
     let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
@@ -660,8 +662,16 @@ fn explain(
             display_path(&dir)
         ));
     }
+    let suggestion = match suggestion {
+        Some(Suggestion::SimilarPaths(names) | Suggestion::SimilarNames(names)) => {
+            format!(". {}", super::did_you_mean(&names))
+        }
+        // Which systems have it.
+        Some(suggestion) => format!(": {suggestion}"),
+        None => String::new(),
+    };
     error.wrap_err(format!(
-        "cannot evaluate the flake in {}",
+        "cannot evaluate the flake in {}{suggestion}",
         display_path(&dir)
     ))
 }
@@ -822,15 +832,17 @@ fn evaluate_project<T, A>(
         ClosureProfile::Standard
     };
     // `--flake` has no --large-eval, and it alone prompts for trust.
-    let explained = |error| explain(error, project, !large_eval && !prompt_trust);
+    let can_raise_limits = !large_eval && !prompt_trust;
+    let explained = |error| explain(error, project, can_raise_limits, None);
     let mut root = project.snapshot(profile).map_err(explained)?;
     separate::accept(&mut root);
     let root = root;
     let show_separate = || separate::show(&separate::warnings(project, &root));
     // A failed evaluation can have used separate inputs too.
-    let failed = |error| {
+    let failed = |error: jdix_nix_build::BuildError| {
         show_separate();
-        explained(error)
+        let suggestion = root.suggestion(&error);
+        explain(error.into(), project, can_raise_limits, suggestion)
     };
     if let Some(grants) = &grants {
         grants.check_root(&root)?;
@@ -887,7 +899,7 @@ fn evaluate_project<T, A>(
                 )))
             },
         );
-        Selection::Git(resolved.map_err(|error| failed(error.into()))?)
+        Selection::Git(resolved.map_err(failed)?)
     } else {
         let evaluate = || {
             let inputs = verify_inputs()?;
@@ -910,7 +922,7 @@ fn evaluate_project<T, A>(
             #[cfg(not(target_os = "linux"))]
             let traced =
                 root.resolve_installable_traced(&inputs, system, selection, Some(&fetched));
-            traced.map_err(|error| failed(error.into()))
+            traced.map_err(failed)
         };
         let (resolved, reads) = if build_import.is_empty() {
             evaluations::resolve(
