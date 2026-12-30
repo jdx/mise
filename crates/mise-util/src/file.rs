@@ -2915,7 +2915,7 @@ fn resolve_below_cached_ancestor(_path: &Path) -> Vec<(PathBuf, PathBuf)> {
 /// name the managed directory itself. Telling such a link apart takes the very
 /// lookups this avoids.
 pub fn canonicalize_path_entry(path: &Path) -> Option<PathBuf> {
-    if in_wsl() && is_on_windows_drive(path, &WINDOWS_MOUNTS) {
+    if in_wsl() && is_on_windows_drive(path, &MOUNTS) {
         return Some(path.to_path_buf());
     }
     canonicalize_cached(path)
@@ -2937,56 +2937,71 @@ fn in_wsl() -> bool {
     *WSL
 }
 
-/// Where WSL mounted Windows folders. `[automount] root` in `/etc/wsl.conf` moves the
-/// drives, and the mount table says where they are without asking Windows.
-static WINDOWS_MOUNTS: Lazy<Vec<PathBuf>> = Lazy::new(|| {
+/// `[automount] root` in `/etc/wsl.conf` moves the Windows drives, and the mount table
+/// says where they are without asking Windows.
+static MOUNTS: Lazy<Vec<Mount>> = Lazy::new(|| {
     fs::read("/proc/mounts")
-        .map(|table| windows_mounts(&String::from_utf8_lossy(&table)))
+        .map(|table| parse_mounts(&String::from_utf8_lossy(&table)))
         .unwrap_or_default()
 });
 
-/// The mount points in a `/proc/mounts` table that hold Windows folders: `9p` with
-/// `aname=drvfs` on WSL 2, and `drvfs` itself on WSL 1.
-fn windows_mounts(table: &str) -> Vec<PathBuf> {
+#[derive(Debug, PartialEq)]
+struct Mount {
+    dir: PathBuf,
+    /// Holds Windows folders: `9p` with `aname=drvfs` on WSL 2, and `drvfs` on WSL 1.
+    windows: bool,
+}
+
+/// The mounts in a `/proc/mounts` table.
+fn parse_mounts(table: &str) -> Vec<Mount> {
     table
         .lines()
         .filter_map(|line| {
             let mut fields = line.split(' ').skip(1);
             let (dir, kind, options) = (fields.next()?, fields.next()?, fields.next()?);
-            let is_windows = kind == "drvfs"
+            let windows = kind == "drvfs"
                 || kind == "9p"
                     && options
                         .split([',', ';'])
                         .any(|option| option == "aname=drvfs");
             // The kernel escapes what would break the format. The backslash goes last, so
             // that one in a name does not start another escape.
-            is_windows.then(|| {
-                dir.replace("\\040", " ")
-                    .replace("\\011", "\t")
-                    .replace("\\012", "\n")
-                    .replace("\\134", "\\")
-                    .into()
-            })
+            let dir = dir
+                .replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\012", "\n")
+                .replace("\\134", "\\")
+                .into();
+            Some(Mount { dir, windows })
         })
         .collect()
 }
 
-/// True for a path in one of `mounts` or `/mnt/<drive letter>`, where WSL mounts drives
-/// by default, without `..` components, which could lead out of the mount and so still
-/// need resolving.
-fn is_on_windows_drive(path: &Path, mounts: &[PathBuf]) -> bool {
+/// True for a path on a Windows mount, or in `/mnt/<drive letter>`, where WSL mounts drives
+/// by default. A Linux folder mounted inside a drive is not on Windows. Neither is a path
+/// with `..` components, which could lead out of the mount and so still need resolving.
+fn is_on_windows_drive(path: &Path, mounts: &[Mount]) -> bool {
     use std::path::Component;
-    let on_default_mount = || {
-        path.strip_prefix("/mnt").is_ok_and(|rest| {
-            matches!(
-                rest.components().next(),
-                Some(Component::Normal(drive))
-                    if drive.len() == 1 && drive.as_encoded_bytes()[0].is_ascii_alphabetic()
-            )
-        })
-    };
-    (on_default_mount() || mounts.iter().any(|mount| path.starts_with(mount)))
-        && path.components().all(|c| c != Component::ParentDir)
+    if path.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    let depth = |dir: &Path| dir.components().count();
+    // The innermost mount holds the path, and of several on one directory the last.
+    let mount = mounts
+        .iter()
+        .filter(|mount| path.starts_with(&mount.dir))
+        .max_by_key(|mount| depth(&mount.dir));
+    if mount.is_some_and(|mount| mount.windows) {
+        return true;
+    }
+    let on_default_mount = path.strip_prefix("/mnt").is_ok_and(|rest| {
+        matches!(
+            rest.components().next(),
+            Some(Component::Normal(drive))
+                if drive.len() == 1 && drive.as_encoded_bytes()[0].is_ascii_alphabetic()
+        )
+    });
+    on_default_mount && mount.is_none_or(|mount| depth(&mount.dir) <= depth(Path::new("/mnt/c")))
 }
 
 /// Canonicalize a path using the process cache, falling back to the original

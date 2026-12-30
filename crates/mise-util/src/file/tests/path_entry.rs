@@ -22,18 +22,22 @@ fn windows_drive_mounts_are_recognized() {
 #[test]
 fn windows_drives_are_found_where_wsl_mounted_them() {
     // From WSL 2 with `root=/` in /etc/wsl.conf, shortened, and a WSL 1 line.
-    let mounts = windows_mounts(
+    let mounts = parse_mounts(
         r"/dev/sdd / ext4 rw,relatime 0 0
 drivers /usr/lib/wsl/drivers 9p ro,nosuid,aname=drivers;fmask=222;dmask=222,trans=fd 0 0
 C:\134 /c 9p rw,noatime,aname=drvfs;path=C:\;uid=0;gid=0;symlinkroot=/,trans=fd 0 0
 D:\134 /my\040drives/d 9p rw,noatime,aname=drvfs;path=D:\;uid=0,trans=fd 0 0
 E: /e drvfs rw,noatime,uid=0 0 0
+/dev/sdd /c/native ext4 rw,relatime 0 0
+/dev/sdd /mnt/c/native ext4 rw,relatime 0 0
 broken
 ",
     );
-    assert_eq!(
-        mounts,
-        ["/c", "/my drives/d", "/e"].map(PathBuf::from).to_vec()
+    let windows = mounts.iter().filter(|mount| mount.windows);
+    assert!(
+        windows
+            .map(|mount| mount.dir.as_path())
+            .eq(["/c", "/my drives/d", "/e"].map(Path::new))
     );
     for p in [
         "/c",
@@ -41,6 +45,7 @@ broken
         "/my drives/d/x",
         "/e/x",
         "/mnt/c/x",
+        "/c/native2",
     ] {
         assert!(is_on_windows_drive(Path::new(p), &mounts), "{p}");
     }
@@ -48,6 +53,8 @@ broken
         "/cc/x",
         "/usr/lib/wsl/drivers",
         "/f/x",
+        "/c/native/bin",
+        "/mnt/c/native/bin",
         "/c/../usr/bin",
         "c/x",
     ] {
