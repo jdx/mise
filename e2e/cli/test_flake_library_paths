@@ -63,6 +63,8 @@ record = dict(
     format=1, mise=version, conditions=os.environ.get('CONDITIONS', ''), drv=drv,
     attribute='devShells.default', dir=project, root=project, slot=0, reads=reads, more=False,
     index=None, variables=dict(PYTHONPATH=pythonpath, FLAKE_ONLY='flake', PYTHONSTARTUP='/x'))
+if os.environ.get('VARIABLE'):
+    record['variables'][os.environ['VARIABLE']] = project + '/lib'
 key = digest(project.encode() + b'\0\0')[:32]
 (Path(root) / f'runtime/shells/{key}.json').write_text(json.dumps(record))
 PY
@@ -135,6 +137,20 @@ ways "own shared none"
 assert_contains "cat ../messages" "applied only with --hook: PYTHONSTARTUP"
 assert_not_contains "cat ../messages" "PYTHONPATH"
 assert_not_contains "mise env -s bash" "PYTHONSTARTUP"
+
+# A copy of project files in the store is a package of the shell too. The folder in the
+# project itself isn't, see below.
+copy=$slot/r/UVWXYZABCD-src
+mkdir "$copy"
+echo 'name = "own"' >"$copy/flake_own.py"
+prepare "$copy"
+ways "own none none"
+
+# What would get around the check of the entries.
+VARIABLE=NIX_PYTHONPATH prepare "$own"
+assert_contains "mise env -s bash" "PYTHONPATH=$own"
+assert_not_contains "mise env -s bash" "NIX_PYTHONPATH"
+assert_contains "mise hook-env -s bash 2>&1 >/dev/null" "--hook: NIX_PYTHONPATH, PYTHONSTARTUP"
 
 # One other entry, and the whole variable is left out.
 ln -s "$project/lib" "$own/out"

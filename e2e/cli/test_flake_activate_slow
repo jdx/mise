@@ -70,7 +70,7 @@ assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/"
 assert_fail "mise x -- printenv PAGER"
 # A package of the shell is applied, though jq has no module.
 for flake in "" --flake; do
-  assert_contains "mise x $flake -- printenv PYTHONPATH" "$MISE_NIX_ROOT/runtime/i/"
+  assert_contains "mise x $flake -- printenv PYTHONPATH" "$MISE_NIX_ROOT/runtime/"
 done
 # What is left out is said when the shell is prepared, not for each command.
 assert_not_contains "mise x -- true 2>&1" "PAGER"
@@ -89,6 +89,29 @@ assert_fail_contains "MISE_FLAKE=$project mise x --deny-net -- true" "sandbox re
 # The shell the user asked for stays on top for a mise started in it.
 assert "mise x --flake -- mise x -- printenv FLAKE_ONLY" "one"
 assert "MISE_FLAKE=$project#ci mise x -- hello" "Hello, world!"
+
+# A copy of project files in the store is a package of the shell, but the folder in the
+# project itself isn't.
+cp flake.nix ../flake.nix
+export project
+perl -0pi -e 's|PAGER = |RUBYLIB = "\${./src}"; R_LIBS_SITE = "$ENV{project}/src"; PAGER = |' flake.nix
+mkdir src
+echo first >src/own.rb
+git add src
+assert_contains "mise install 2>&1" "applied only with --hook: PAGER, R_LIBS_SITE"
+assert_contains "mise x -- printenv RUBYLIB" "$MISE_NIX_ROOT/runtime/l/"
+assert_fail "mise x -- printenv R_LIBS_SITE"
+# An edit shows once the shell is prepared again.
+at_prompt() { bash -c 'eval "$(mise hook-env -s bash 2>/dev/null)"; cat "$RUBYLIB/own.rb"'; }
+export -f at_prompt
+assert "at_prompt" "first"
+echo second >src/own.rb
+assert "at_prompt" "first"
+assert "mise x -- sh -c 'cat \$RUBYLIB/own.rb'" "second"
+assert "at_prompt" "second"
+git rm -rqf src
+cp ../flake.nix flake.nix
+mise install
 
 # A project tool is above the shell, a global one below it.
 cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
@@ -127,7 +150,7 @@ cd ../outside; prompt; hello
 cd ../project
 mise shell --flake=.
 cd ../outside; prompt
-is "${PYTHONPATH%/i/*}" "$MISE_NIX_ROOT/runtime"
+is "${PYTHONPATH%%/runtime/*}" "$MISE_NIX_ROOT"
 cd ../project
 mise shell --unset --flake
 prompt

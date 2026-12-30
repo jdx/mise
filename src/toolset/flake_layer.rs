@@ -72,6 +72,38 @@ const LIBRARY_PATHS: &[&str] = &[
     "RUBYLIB",
 ];
 
+/// Variables with which the start-up of a language runs code from a place that nobody
+/// checked, so that they would get around the check of [LIBRARY_PATHS]. jdix doesn't list
+/// them. A `python3.withPackages` or a `bundlerEnv` of nixpkgs sets what it needs of these in
+/// its own programs, not in the shell.
+const LANGUAGE_STARTUP: &[&str] = &[
+    // The `sitecustomize` of nixpkgs' Python runs the `.pth` files in the first and takes
+    // the other two for where Python is.
+    "NIX_PYTHONPATH",
+    "NIX_PYTHONPREFIX",
+    "NIX_PYTHONEXECUTABLE",
+    // Python loads compiled modules from below the first, and its standard library from the
+    // second.
+    "PYTHONPYCACHEPREFIX",
+    "PYTHONPLATLIBDIR",
+    // On macOS, the virtual environment that Python starts in.
+    "PYTHONEXECUTABLE",
+    "__PYVENV_LAUNCHER__",
+    // Adds the working directory to where Perl looks for modules.
+    "PERL_USE_UNSAFE_INC",
+    // RubyGems loads the first at every start of Ruby, the second in Bundler's program, and
+    // runs the third, a Gemfile, in every gem's program.
+    "BUNDLER_SETUP",
+    "BUNDLE_BIN_PATH",
+    "RUBYGEMS_GEMDEPS",
+    // The start script of R sources a file below the first and puts the next two into
+    // `LD_LIBRARY_PATH`. `Rscript` starts the R in the last.
+    "R_ARCH",
+    "R_JAVA_LD_LIBRARY_PATH",
+    "R_LD_LIBRARY_PATH",
+    "RHOME",
+];
+
 /// The directories mise keeps its config, trust records and tools under.
 /// `HOME` and `XDG_CONFIG_HOME` are in jdix's own list.
 const MISE_DIRS: &[&str] = &[
@@ -201,6 +233,7 @@ fn needs_hook(name: &str, value: &str) -> bool {
         .any(|prefix| upper.starts_with(prefix))
         || MISE_DIRS.contains(&upper.as_str())
         || CI_MARKERS.contains(&upper.as_str())
+        || LANGUAGE_STARTUP.contains(&upper.as_str())
         || mise_util::env::is_agent_signal(&upper)
         || jdix_core::carries_code(name, value)
 }
@@ -596,6 +629,7 @@ mod tests {
         shell: FlakeEnv,
         root: PathBuf,
         _tmp: tempfile::TempDir,
+        _settings: crate::test::SettingsGuard,
     }
 
     #[cfg(nix_store)]
@@ -629,6 +663,7 @@ mod tests {
                 shell,
                 root,
                 _tmp: tmp,
+                _settings: crate::test::SettingsGuard::lock(),
             }
         }
 
@@ -750,6 +785,53 @@ mod tests {
         assert!(placed.set("PYTHONPATH", &own).is_some());
         std::fs::remove_dir(&own).unwrap();
         assert_eq!(placed.set("PYTHONPATH", &own), None);
+    }
+
+    #[cfg(nix_store)]
+    #[test]
+    fn library_paths_need_an_approved_hook_in_paranoid_mode() {
+        use crate::config::settings::{SettingsExt, SettingsPartial};
+        use confique::Layer;
+        use mise_settings::Paranoid;
+        let mut placed = Placed::new();
+        let own = placed.at(OWN);
+        for (paranoid, applies) in [("config", false), ("true", false), ("plugins", true)] {
+            let mut partial = SettingsPartial::empty();
+            partial.paranoid = Some(paranoid.parse::<Paranoid>().unwrap());
+            Settings::reset(Some(partial));
+            let applied = placed.set("PYTHONPATH", &own).is_some();
+            assert_eq!(applied, applies, "{paranoid}");
+        }
+    }
+
+    #[test]
+    fn startup_code_of_a_language_needs_the_hook() {
+        let mut layer = layer();
+        for name in LANGUAGE_STARTUP {
+            assert!(needs_hook(name, "1"), "{name}");
+            // In a package of the shell or not: nothing checks what it leads to.
+            layer.variables.insert(name.to_string(), "/s/go".into());
+        }
+        // What the setup hook of nixpkgs' Python and a compiler's set in ordinary shells.
+        let ordinary = [
+            "PYTHONNOUSERSITE",
+            "PYTHONHASHSEED",
+            "DETERMINISTIC_BUILD",
+            "CC",
+        ];
+        for name in ordinary {
+            layer.variables.insert(name.into(), "1".into());
+        }
+        let mut env = EnvMap::new();
+        layer
+            .apply_variables(&mut env, &mut BTreeSet::new())
+            .unwrap();
+        for name in LANGUAGE_STARTUP {
+            assert!(!env.contains_key(*name), "{name}");
+        }
+        for name in ordinary {
+            assert_eq!(env[name], "1");
+        }
     }
 
     #[cfg(nix_store)]
