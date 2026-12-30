@@ -47,6 +47,7 @@ fn init() {
         is_ignored_config: |_| false,
         system_config_files: IndexSet::new,
         global_config_files: IndexSet::new,
+        override_config_files: IndexSet::new,
         global_shared_config_path: || {
             mise_util::dirs::HOME
                 .join(".config")

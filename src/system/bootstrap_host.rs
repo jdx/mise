@@ -280,6 +280,7 @@ pub fn register() {
         is_ignored_config: |path| config::config_path_is_ignored(path, false),
         system_config_files: config::system_config_files,
         global_config_files: config::global_config_files,
+        override_config_files: config::override_config_files,
         global_shared_config_path: config::global_shared_config_path,
         config_files_with_incoming: config::config_files_with_incoming,
         safe_mode_ignores_bootstrap: config::safe_mode_ignores_bootstrap,

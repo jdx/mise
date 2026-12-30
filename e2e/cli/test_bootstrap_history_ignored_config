@@ -56,6 +56,20 @@ echo '{"declarations_changed": true}' >"$MISE_STATE_DIR/history/sync.json"
 assert_succeed "mise bootstrap --yes"
 assert "jq .declarations_changed $MISE_STATE_DIR/history/sync.json" "true"
 
+# An ignored override file can hold tracking entries too.
+echo mine >"$HOME/overridden"
+cat <<TOML >"$MISE_CONFIG_DIR/config.override.toml"
+[dotfiles]
+"~/overridden" = { mode = "track" }
+TOML
+unset MISE_IGNORED_CONFIG_PATHS
+assert_succeed "mise dot save --description override"
+count=$(mise dot history --json -n 0 | jq length)
+export MISE_IGNORED_CONFIG_PATHS="$MISE_CONFIG_DIR/config.override.toml"
+echo '{"declarations_changed": true}' >"$MISE_STATE_DIR/history/sync.json"
+assert_succeed "mise bootstrap --yes"
+assert "jq .declarations_changed $MISE_STATE_DIR/history/sync.json" "true"
+
 # A command about history says why it cannot run.
 assert_fail_contains "mise dot save --description partial" "dotfile history is unavailable because mise ignores"
 unset MISE_IGNORED_CONFIG_PATHS
@@ -63,6 +77,7 @@ unset MISE_IGNORED_CONFIG_PATHS
 assert "mise dot history --json -n 0 | jq length" "$count"
 assert_succeed "mise dot save --description second"
 assert_contains "git --git-dir=$MISE_STATE_DIR/history/repo.git ls-tree -r --name-only refs/heads/main" "app/settings"
+assert_contains "git --git-dir=$MISE_STATE_DIR/history/repo.git ls-tree -r --name-only refs/heads/main" "overridden"
 assert_not_contains "git --git-dir=$MISE_STATE_DIR/history/repo.git ls-tree -r --name-only refs/heads/main" "private.log"
 
 assert_succeed "mise bootstrap --yes"

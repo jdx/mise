@@ -176,9 +176,12 @@ pub(crate) fn layers() -> Result<Vec<(PathBuf, HistoryTomlConfig)>> {
 }
 
 /// The first system or global configuration file that exists but that mise
-/// ignores, through `ignored_config_paths`.
+/// ignores, through `ignored_config_paths`. Override files count: they hold no
+/// `[history]` that is read, but their tracking entries enroll files.
 pub(crate) fn ignored_layer() -> Option<PathBuf> {
-    config_files().find(|path| crate::host::is_ignored_config(path))
+    config_files()
+        .chain(crate::host::override_config_files())
+        .find(|path| crate::host::is_ignored_config(path))
 }
 
 /// Whether this run may record history: it is on, and the configuration that
