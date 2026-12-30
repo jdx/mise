@@ -2345,6 +2345,18 @@ async fn plan_group(
     let mut is_checked = false;
     let mut has_rest = false;
     for (provider, selection) in &claims.providers {
+        // Only a bump can take some of this provider's packages, so while that
+        // waits, they stay as they are.
+        if ctx.bump_waits.contains_key(name)
+            && !ctx.security
+            && matches!(selection, Selection::Only(_))
+            && !deps_upgrade::group::refreshes_some(provider)
+        {
+            info!(
+                "upgrade group {name} leaves its {provider} packages as they are: without a bump, {provider} can only update them all"
+            );
+            continue;
+        }
         let mut req = request(provider, selection.clone(), false);
         let mut plan = deps_upgrade::group::plan(&req)
             .await

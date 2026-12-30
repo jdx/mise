@@ -395,6 +395,8 @@ Things to know:
   or a missing `rust-version`, fails its group. The other groups still run.
 - While the condition is false, the group is matched like one without `bump` and
   `pin`, so it can take tools that a later group would refresh.
+- npm lockfiles are refreshed as a whole, so a group that takes only some `npm`
+  packages leaves them as they are while the condition is false.
 - A pull request that `breaking = "separate"` already opened stays open when the
   condition turns false. Close it if you do not want it.
 - A [security run](/dev-tools/update-automation.html#security-only) follows the
