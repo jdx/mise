@@ -555,9 +555,34 @@ these limits in mind when locking with mise:
   its URL in `flake.nix`.
 - Requests use HTTPS without credentials and, unless a proxy is configured,
   reach only public hosts (private repositories cannot be locked).
-- Locking accepts more input kinds than mise can evaluate (for example, a
-  GitLab input can be locked, while `mise nix build` evaluates GitHub inputs
-  and NixOS release archives).
+- mise cannot create or update the lock of a `gitlab:` or `sourcehut:` input yet.
+  Lock those with Nix. mise can [use them](#input-hosts) once they are locked.
+
+#### Where inputs come from {#input-hosts}
+
+mise can evaluate and build flakes with inputs from GitHub, GitLab, SourceHut,
+FlakeHub, Codeberg or any other public host: `github:`, `gitlab:`,
+`sourcehut:`, `git+https:`, and archives and files with an `https:` URL.
+
+mise downloads an input only for a [trusted](#prepare-flake) project, and only if
+`flake.lock` pins it with a hash. A download that doesn't match the hash is an
+error. After that, the input is in mise's cache and works offline. Going into a
+folder with a [`[flake]`](#project-flake) shell never downloads anything.
+
+By trusting a project you also accept that its `flake.lock` chooses which
+servers mise asks. Such a server, and any that it redirects to, sees your IP
+address, which file you ask for, and mise's version. mise tells them nothing
+else about you:
+
+- It uses HTTPS only and sends no credentials: no tokens, cookies or logins from
+  `.netrc`, even if you have some for that host. So private repositories don't
+  work. A URL with a login, or with a parameter that could be a token, is refused.
+- It never connects to an address on your own computer or network, also if a
+  name or a redirect leads there.
+- Behind an HTTP proxy, mise can't see which address the proxy connects to. So
+  it then downloads inputs only from GitHub and `releases.nixos.org`. If your
+  computer can reach another host directly, add that host to `no_proxy`.
+  `mise nix lock` does use the proxy, and the proxy then decides what it reaches.
 
 #### Separate pins below a dependency {#separate-pins}
 
@@ -892,7 +917,8 @@ request, a wrong signature or certificate, or a damaged file is still an error,
 and `--no-build` never uses your own builds.
 
 Flake downloads honor the same [HTTP proxy settings](/faq.html#how-do-i-use-mise-with-http-proxies)
-as other mise downloads and verify each download against its pinned hash.
+as other mise downloads and verify each download against its pinned hash. Inputs
+from hosts other than GitHub and `releases.nixos.org` [need a direct connection](#input-hosts).
 
 ## Store management {#store-management}
 

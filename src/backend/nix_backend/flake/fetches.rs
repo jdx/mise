@@ -94,6 +94,44 @@ pub(super) fn unlocked() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>
     }
 }
 
+/// The sender for locked flake inputs that [inputs] has no direct way for, for
+/// an online run. `flake.lock` of a trusted project names their URLs. Unlike
+/// above, the address must always be checked. Through a proxy mise cannot see
+/// it, so there is no request.
+pub(super) fn locked_inputs() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
+    let mut transport = Transport::new(Mode::new(false, true));
+    transport.clients.direct_only = !proxied_inputs();
+    move |request| {
+        refuse_secret(request.url)?;
+        let answer = Answer {
+            // Git goes on at the repository that a redirect leads to.
+            final_url: request.final_url,
+            link: None,
+        };
+        transport.send(request.url, request.headers, request.body, answer)
+    }
+}
+
+/// Refuse a locked URL with user info, or with a parameter that may hold a
+/// token. A redirect may have one: the server made it, not the user.
+fn refuse_secret(url: &str) -> io::Result<()> {
+    if jdix_core::redact::url_has_secret(url) {
+        return Err(io::Error::other(
+            "its URL contains credentials or a parameter that could be a secret",
+        ));
+    }
+    Ok(())
+}
+
+/// Debug builds only: let a proxy carry locked inputs, so that end-to-end tests
+/// can stand in for their hosts. Release builds have no such way.
+fn proxied_inputs() -> bool {
+    #[cfg(debug_assertions)]
+    return std::env::var_os("MISE_NIX_TEST_PROXIED_INPUTS").is_some();
+    #[cfg(not(debug_assertions))]
+    false
+}
+
 /// Where to put what the fetcher wants to know besides the body.
 #[derive(Clone, Copy, Default)]
 struct Answer<'a> {
@@ -161,6 +199,8 @@ impl Transport {
 struct Clients {
     /// Which proxy carries a URL. `None` sends every request direct.
     routes: Option<Matcher>,
+    /// Refuse a URL that a proxy would carry.
+    direct_only: bool,
     built: HashMap<Option<String>, reqwest::Client>,
 }
 
@@ -244,6 +284,9 @@ fn fetch(
         let left = time_left(deadline, &url)?;
         let route = clients.route(&url);
         check_target(&url, route.as_ref()).map_err(io::Error::other)?;
+        if clients.direct_only && route.is_some() {
+            return Err(io::Error::other(behind_proxy(&url)));
+        }
         let client = clients.client(route.as_ref())?;
         let request = match kind {
             Kind::Get => client.get(url.clone()),
@@ -263,6 +306,15 @@ fn fetch(
         }
     }
     unreachable!("next_hop stops after five redirects")
+}
+
+fn behind_proxy(url: &reqwest::Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    format!(
+        "mise does not download flake inputs from {host} through a proxy, because it cannot \
+         check which address the proxy connects to. If {host} can be reached without the \
+         proxy, add it to no_proxy"
+    )
 }
 
 /// What remains of a redirect chain's shared timeout.
@@ -404,6 +456,10 @@ fn guarded(route: Option<&Intercept>) -> io::Result<reqwest::Client> {
     mise_tls::build_client(|| {
         let builder = install::client_builder()
             .https_only(true)
+            // FlakeHub, SourceHut and others refuse a request without one. These
+            // hosts learn less than those of mise's other downloads: no platform
+            // and no shell.
+            .user_agent(concat!("mise/", env!("CARGO_PKG_VERSION")))
             .dns_resolver(resolver.clone());
         match &configured {
             Some(configured) => builder.proxy(configured.clone()),
@@ -809,6 +865,61 @@ mod tests {
         assert!(next_hop(&start, found, None, Kind::Get, 0).is_err());
         let go = location("https://proxy.golang.org/x/@v/list");
         assert!(next_hop(&start, found, Some(&go), Kind::Get, 0).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_locked_input_is_not_requested_through_a_proxy() {
+        // Nobody answers there, so a request would not fail with this reason.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        tokio::task::spawn_blocking(move || {
+            let mut clients = Clients {
+                routes: Some(Matcher::builder().all(proxy).no("localhost").build()),
+                direct_only: true,
+                ..Clients::default()
+            };
+            let mut fail = |url: &str| {
+                let mode = Mode::new(false, true);
+                match send(&mut clients, mode, url, &[], None, Answer::default()) {
+                    Ok(_) => panic!("{url} was sent"),
+                    Err(err) => jdx_err::Report::from(err),
+                }
+            };
+            let err = fail("https://example.invalid/a.tar.gz?sha=1").to_string();
+            assert!(
+                err.contains("from example.invalid through a proxy"),
+                "{err}"
+            );
+            // A direct one is, but only to a public address.
+            let err = format!("{:#}", fail("https://localhost/a.tar.gz"));
+            assert!(err.contains("no public network address"), "{err}");
+        })
+        .await
+        .unwrap();
+        assert!(listener.accept().is_err(), "the proxy was asked");
+    }
+
+    #[test]
+    fn a_locked_input_with_a_secret_in_its_url_is_not_requested() {
+        for url in [
+            "https://user:hunter2@example.org/a.tar.gz",
+            "https://hunter2@example.org/a.tar.gz",
+            "https://example.org/a.tar.gz?private_token=hunter2",
+            "https://example.org/a.tar.gz?sha=1&token=hunter2",
+        ] {
+            let err = refuse_secret(url).unwrap_err().to_string();
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+        for url in [
+            "https://gitlab.com/api/v4/projects/a%2Fb/repository/archive.tar.gz?sha=1",
+            "https://api.flakehub.com/f/pinned/NixOS/nixpkgs/0.1.1%2Brev-1/2/source.tar.gz",
+            "https://codeberg.org/a/b/info/refs?service=git-upload-pack",
+            "https://git.sr.ht/~a/b/archive/1.tar.gz",
+            "https://example.org/a.tar.gz?rev=1&revCount=2",
+        ] {
+            refuse_secret(url).unwrap();
+        }
     }
 
     #[test]
