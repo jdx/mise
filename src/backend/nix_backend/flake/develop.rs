@@ -612,6 +612,8 @@ impl Session<'_> {
             )
             .wrap_err("planning local builds for the development shell inputs")?;
         runtime::announce(recorded.plan());
+        let flake = self.project.root.join(&self.project.flake_dir);
+        go::check_builders(self.go, recorded.plan(), closure, &flake)?;
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         work.disable_cleanup(true);
@@ -620,7 +622,7 @@ impl Session<'_> {
         let modules = go::transport(self.go);
         let realize = || match self.go.filter(|go| go.is_public()) {
             Some(go) => go.realize_public(
-                &self.project.root.join(&self.project.flake_dir),
+                (&flake, closure),
                 &builds,
                 modules,
                 runtime::download,

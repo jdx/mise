@@ -890,8 +890,8 @@ getting 85 Go modules from proxy.golang.org, which learns their names. GOPRIVATE
   modules it redirects mise to its storage at `storage.googleapis.com`, which learns them too.
   mise sends no login and none of your code, and a flake can't choose another server.
 - **What is checked:** the modules have to match the hash in the flake. If they don't, the
-  build stops. A package without such a hash gets no modules. One module can have up to
-  500 MB, and those of one build 4 GB together.
+  build stops. If the hash is missing or empty, mise asks for no module. One module can have
+  up to 500 MB, and those of one build 4 GB together.
 
 ::: warning
 If your project uses private modules, tell mise their names with `GOPRIVATE`. Otherwise their
@@ -908,9 +908,22 @@ download private modules itself. The build also stops if `GOPROXY` names another
 or `off` or `direct`.
 
 mise reads `GOPRIVATE`, `GONOPROXY` and `GOPROXY` from your environment, from the file that
-`go env -w` writes, from your own mise config and from the project's `[env]`. Each of these
-has to allow a module. So a project can keep more names private than you do, but can't turn
-off what you set. Variables that the flake sets for its shell don't count here.
+`go env -w` writes, and from the `[env]` of every mise config that applies to the project or
+to the folder you are in, including your own. Each of these has to allow a module. So a
+project can keep more names private than you do, and a folder more than its project, but
+neither can turn off what is set elsewhere. Variables that the flake sets for its shell don't
+count here, also not for a mise that you start in it with `mise x --flake`.
+
+To keep a name private everywhere, use your environment or `go env -w GOPRIVATE=<PATTERNS>`:
+
+- With `MISE_NO_CONFIG=1` or another `MISE_CONFIG_DIR`, mise doesn't read what your mise config
+  has.
+- After `eval "$(mise env)"`, mise can't tell which variables were yours before. A project's
+  `GOPRIVATE` then replaces the one of your environment, but not the one of `go env -w`, unless
+  the project's has a value. Use `mise activate` or `mise x` instead.
+- Some packages download with [a builder that has network access](#local-builds). It doesn't
+  see your mise config. If only a mise config keeps names private, mise doesn't start one whose
+  name, script or inputs mention Go, but it can miss a Go that none of these mention.
 
 To allow only modules that you reviewed, name each with `--public-go-module` in `mise nix
 build`, `run` or `dev`. Then mise asks for no others, and stops if the build needs one. This

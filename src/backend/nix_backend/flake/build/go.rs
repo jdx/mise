@@ -8,11 +8,13 @@ use super::super::super::install;
 use super::super::fetches;
 use super::{Config, Settings, SettingsExt};
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
-use jdix_nix_build::{BuildError, GoProxyRequest, GoSettings, LocalFlake, PublicGoProxy, Request};
 #[cfg(target_os = "linux")]
-use jdix_nix_build::{FlakeClosure, GoVendorPackage};
+use jdix_nix_build::GoVendorPackage;
+use jdix_nix_build::{
+    BuildError, FlakeClosure, GoProxyRequest, GoSettings, LocalFlake, PublicGoProxy, Request,
+};
 use jdx_err::{Result, ensure, err};
-use settings::Origin;
+use settings::Layer;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -21,7 +23,10 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod network;
 mod settings;
+
+pub(in super::super) use network::check_builders;
 
 /// What jdix says, too, about a module that nobody approved.
 const UNAPPROVED: &str = "public Go proxy fetch requires host approval";
@@ -60,7 +65,7 @@ enum Public {
     Flake(Arc<Config>),
     /// The same with what a test has instead.
     #[cfg(test)]
-    Read(Vec<(Origin, GoSettings)>),
+    Read(Vec<Layer>),
 }
 
 /// What jdix calls to send one request.
@@ -108,8 +113,8 @@ impl Approvals {
     /// As [Self::for_flake] once it has read these settings, of the user and of the project.
     #[cfg(test)]
     pub(in super::super) fn for_flake_with(user: GoSettings, project: GoSettings) -> Self {
-        let all = vec![(Origin::User, user), (Origin::Project, project)];
-        Self::public(Public::Read(all))
+        let project = Layer::of_file("mise.toml".into(), project);
+        Self::public(Public::Read(vec![Layer::of_tool(user), project]))
     }
 
     fn public(public: Public) -> Self {
@@ -131,10 +136,10 @@ impl Approvals {
     }
 
     /// Have `run` run a plan that may get Go modules which [Self::choose] allows. `flake` is
-    /// the folder of the flake.
+    /// the folder of the flake, whose derivations are in `closure`.
     pub(in super::super) fn realize_public<M: Read, T>(
         &self,
-        flake: &Path,
+        (flake, closure): (&Path, &FlakeClosure),
         dir: &Path,
         mut modules: impl FnMut(&str) -> io::Result<M>,
         mut other: impl FnMut(&str) -> io::Result<Box<dyn Read>>,
@@ -150,6 +155,14 @@ impl Approvals {
                 route(request.url, Some(&mut *downloads), &mut modules, &mut other)
             },
             &mut |requests| {
+                if let Some(request) = requests.iter().find(|r| lacks_hash(closure, r.drv())) {
+                    return Err(BuildError::Unsupported(format!(
+                        "{} has an empty hash, so mise can't check its Go modules, and asked \
+                         proxy.golang.org for none. Set the hash first, for buildGoModule as \
+                         vendorHash",
+                        request.drv()
+                    )));
+                }
                 let allowed = self.choose(requests, flake)?;
                 let count = allowed.modules().count();
                 let (modules, names) = match count {
@@ -175,7 +188,7 @@ impl Approvals {
     ) -> Result<PublicGoProxy, BuildError> {
         match &self.public {
             Some(Public::Tool(settings)) => {
-                settings::approve(&[(Origin::User, settings.clone())], requests)
+                settings::approve(&[Layer::of_tool(settings.clone())], requests)
             }
             #[cfg(test)]
             Some(Public::Read(settings)) => settings::approve(settings, requests),
@@ -331,6 +344,18 @@ impl Approvals {
             spool: None,
         }
     }
+}
+
+/// Whether the hash of `drv` is empty, or the one of only zeros that `lib.fakeHash` is.
+fn lacks_hash(closure: &FlakeClosure, drv: &str) -> bool {
+    let hash = closure
+        .derivations
+        .get(drv)
+        .and_then(|drv| drv.json["outputs"]["out"]["hash"].as_str());
+    // jdix takes no fixed output without one, so this only guards against another format.
+    let Some(hash) = hash else { return true };
+    let digest = hash.split_once('-').map_or(hash, |(_, digest)| digest);
+    digest.trim_end_matches('=').chars().all(|c| c == 'A')
 }
 
 /// The only permitted wire spelling of the ZIP, `go.mod` and metadata of a validated

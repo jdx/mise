@@ -637,13 +637,9 @@ fn local_shell_downloads_an_approved_go_module_and_replays_offline() -> Result<(
         (
             settings("example.net"),
             private(),
-            "GOPRIVATE in the project's mise config says that",
+            "GOPRIVATE in mise.toml says that",
         ),
-        (
-            settings(""),
-            other_proxy,
-            "GOPROXY in the project's mise config names",
-        ),
+        (settings(""), other_proxy, "GOPROXY in mise.toml names"),
     ] {
         let mut refused = go::Approvals::for_flake_with(user, own);
         refused.fixture = Some(go_module_zip);

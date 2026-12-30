@@ -487,6 +487,8 @@ impl Local<'_> {
             "unexpected local plan without the selected package"
         );
         super::super::runtime::announce(recorded.plan());
+        let flake = self.project.join(OsStr::from_bytes(self.flake_dir));
+        go::check_builders(self.go, recorded.plan(), closure, &flake)?;
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         work.disable_cleanup(true);
@@ -499,7 +501,7 @@ impl Local<'_> {
         let vendored = false;
         let realize = || match self.go.filter(|go| go.is_public()) {
             Some(go) => go.realize_public(
-                &self.project.join(OsStr::from_bytes(self.flake_dir)),
+                (&flake, closure),
                 &builds,
                 &mut modules,
                 super::super::runtime::download,

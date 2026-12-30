@@ -60,6 +60,7 @@ shell = """        go = pkgs.mkShell {
             vendorHash = "sha256-5xyEKZG1fogU7M2y+W6UH5pztscu77ZwIyLdGwMjrdU=";
           }) ];
         };
+        loose = pkgs.mkShell { GOPRIVATE = ""; GOPROXY = "https://proxy.golang.org"; };
 """
 before = "        # A project script is built locally, never signed.\n"
 assert before in text
@@ -69,11 +70,35 @@ printf '[flake]\nshell = "go"\n' >mise.toml
 git add .
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 
+# Everything that mise downloads goes through a proxy that writes down the hosts.
+mkdir ../proxy
+: >../proxy/refused
+python3 "${TEST_ROOT}/fixtures/connect_proxy.py" ../proxy &
+proxy=$!
+trap 'kill $proxy; chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+wait_for_file ../proxy/port "the proxy" 20 "$proxy"
+unset http_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
+https_proxy="http://127.0.0.1:$(cat ../proxy/port)"
+export https_proxy
+
+# A shell can't replace what the user keeps private, for a mise in it or in a shell in it.
+user="GOPRIVATE='github.com/google/*'"
+replaced="GOPRIVATE in the environment around this shell says that the Go module"
+assert "$user mise x --flake=.#loose -- sh -c 'echo \"[\$GOPRIVATE]\"'" "[]"
+assert_fail_contains "$user mise x --flake=.#loose -- mise env --flake=.#go" "$replaced"
+assert_fail_contains "$user mise x --flake=.#loose -- mise x --flake=.#loose -- mise env --flake=.#go" "$replaced"
+printf '[tasks.go]\nrun = "mise env --flake=.#go"\n' >mise.toml
+assert_fail_contains "$user MISE_FLAKE=.#loose mise run go" "$replaced"
+printf '[flake]\nshell = "go"\n' >mise.toml
+
 line="getting 1 Go module from proxy.golang.org, which learns its name"
 assert_fail_contains "GOPRIVATE='github.com/google/*' mise install" "GOPRIVATE says that the Go module"
+assert_contains "cat ../proxy/requests" "cache.nixos.org"
+assert_not_contains "cat ../proxy/requests" "golang.org"
 assert_contains "mise hook-env -s bash 2>&1" "is not prepared"
 output=$(mise install 2>&1) || fail "$output"
 assert_contains "cat <<<'${output//\'/}'" "$line"
+assert_contains "cat ../proxy/requests" "proxy.golang.org"
 assert "mise x -- tool" "2 a module"
 # Prepared and offline, nothing is asked for again.
 assert_not_contains "MISE_OFFLINE=1 mise install 2>&1" "proxy.golang.org"

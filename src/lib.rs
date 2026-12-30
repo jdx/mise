@@ -132,6 +132,7 @@ pub mod tool_update;
 pub mod toolset;
 pub mod ui;
 pub mod upgrade_hint;
+pub mod user_go;
 mod uv;
 pub mod version;
 mod versions_host;

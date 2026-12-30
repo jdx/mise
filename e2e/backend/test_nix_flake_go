@@ -1,57 +1,8 @@
 #!/usr/bin/env bash
 # A flake of a trusted project gets its public Go modules without asking, by the rules of the
 # `nix:` tools that mise builds. Nothing is sent for a module that anybody calls private.
-# shellcheck source=e2e/fixtures/nix_build_tool.sh
-source "$ROOT/e2e/fixtures/nix_build_tool.sh"
-unset GOPROXY GOPRIVATE GONOPROXY GOENV
-module=github.com/google/shlex
-version=v0.0.0-20191202100458-e7afc7fbc510
-
-# flake [HASH]: a project whose package and shell need one Go module.
-flake() {
-  nixpkgs 1.0 "$@"
-  rm -rf project/go project/default.nix
-  mkdir -p project
-  cp -R source-1.0/. project
-  cat >project/flake.nix <<'NIX'
-{
-  outputs = { self }: {
-    packages.x86_64-linux.default =
-      (import ./. { system = "x86_64-linux"; config = { }; overlays = [ ]; }).gotool;
-    devShells.x86_64-linux.default = self.packages.x86_64-linux.default;
-  };
-}
-NIX
-}
-flake
-project=$(cd project && pwd -P)
-
-# Everything that mise downloads goes through a proxy that writes down the hosts.
-mkdir proxy
-: >proxy/refused
-python3 "$ROOT/e2e/fixtures/connect_proxy.py" proxy &
-proxy=$!
-trap 'kill $proxy; chmod -R u+w "$nix_tmp" && rm -rf "$nix_tmp"' EXIT
-wait_for_file proxy/port "the proxy" 20 "$proxy"
-unset http_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
-https_proxy="http://127.0.0.1:$(cat proxy/port)"
-export https_proxy
-
-commands=("mise nix build" "mise nix run" "mise nix dev -- true" "mise env --flake")
-nothing_sent() {
-  assert_not_contains "cat proxy/requests 2>/dev/null || true" "golang.org"
-  assert_not_contains "cat proxy/requests 2>/dev/null || true" "storage.googleapis.com"
-}
-# refuses PREFIX TEXT [COMMAND...]: no command gets the module, and all of them say why.
-refuses() {
-  local command output
-  for command in "${@:3}"; do
-    output=$(cd project && eval "$1 $command" 2>&1 </dev/null) && fail "'$1 $command' did not stop"
-    assert_contains "cat <<<'${output//\'/}'" "${2//\'/}"
-    assert_not_contains "cat <<<'${output//\'/}'" "from proxy.golang.org, which"
-  done
-  nothing_sent
-}
+# shellcheck source=e2e/fixtures/nix_flake_go.sh
+source "$ROOT/e2e/fixtures/nix_flake_go.sh"
 
 # Nothing at all happens for a project that nobody trusts.
 untrusted="env -u CI -u GITHUB_ACTIONS -u GITHUB_ACTION MISE_YES=0 MISE_TRUSTED_CONFIG_PATHS=/nonexistent"
@@ -80,13 +31,13 @@ refuses "GOPRIVATE=github.com/google/* mise x --" "GOPRIVATE says that the Go mo
 # Nor can it undo what the user's own mise config has.
 mkdir -p "$MISE_CONFIG_DIR"
 printf '[env]\nGOPRIVATE = "github.com/google/*"\n' >"$MISE_CONFIG_DIR/config.toml"
-refuses "" "GOPRIVATE in your mise config says that the Go module $module@" "mise nix build"
+refuses "" "GOPRIVATE in $(shown "$MISE_CONFIG_DIR/config.toml") says that the Go module $module@" "mise nix build"
 rm "$MISE_CONFIG_DIR/config.toml"
 # But it can keep more private, also for a command that starts somewhere else.
 printf '[env]\nGOPRIVATE = "github.com/google/*"\n' >project/mise.toml
-refuses "" "GOPRIVATE in the project's mise config says that the Go module $module@" "${commands[@]}"
-refuses "GOPRIVATE=example.org/*" "GOPRIVATE in the project's mise config says" "mise nix build"
-assert_fail_contains "mise nix build ./project" "GOPRIVATE in the project's mise config says"
+refuses "" "GOPRIVATE in $(shown "$project/mise.toml") says that the Go module $module@" "${commands[@]}"
+refuses "GOPRIVATE=example.org/*" "GOPRIVATE in $(shown "$project/mise.toml") says" "mise nix build"
+assert_fail_contains "mise nix build ./project" "GOPRIVATE in $(shown "$project/mise.toml") says"
 printf '[env]\nGOPRIVATE = { value = "github.com/google/*", tools = true }\n' >project/mise.toml
 refuses "" "has \`tools = true\`" "mise nix build"
 nothing_sent
@@ -106,8 +57,14 @@ assert_fail_contains "cd project && mise nix build --public-go-module example.or
   "requires host approval"
 nothing_sent
 
+# Without a hash nothing could be checked, so no name is sent.
+for hash in "" sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=; do
+  flake sha256-1111
+  sed -i "s|sha256-1111|$hash|" project/default.nix
+  refuses "" "has an empty hash" "mise nix build"
+done
 # The hash of the modules is checked.
-flake sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+flake sha256-5xyEKZG1fogU7M2y+W6UH5pztscu77ZwIyLdGwMjrdA=
 assert_fail_contains "cd project && mise nix build" "hash mismatch"
 assert_fail "test -e project/result"
 flake
