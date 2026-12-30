@@ -1304,7 +1304,7 @@ mod tests {
         };
         let origin = Origin::new((&project, b""), "source", "default", "shell").unwrap();
         origin.write(&build).unwrap();
-        let used = || Origin::read(&build).unwrap().1;
+        let used = || Origin::read(&build).unwrap().unwrap().1;
         let set = |time| {
             let file = build.read_dir().unwrap().next().unwrap().unwrap().path();
             let file = fs::File::options().write(true).open(file).unwrap();
@@ -1323,7 +1323,7 @@ mod tests {
             record("ab12").note_build(tmp.path());
             assert_eq!(used(), time);
         }
-        assert_eq!(Origin::read(&build).unwrap().0, origin);
+        assert_eq!(Origin::read(&build).unwrap().unwrap().0, origin);
         // A build that was removed doesn't come back.
         fs::remove_dir_all(&build).unwrap();
         record("ab12").note_build(tmp.path());
