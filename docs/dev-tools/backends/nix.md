@@ -167,6 +167,42 @@ If you share `mise.lock`, everyone who uses it needs a mise with this feature. I
 `mise install` removes the man pages from the lock file for everybody, and a newer mise does not add
 them back by itself. The steps above do. `mise install --locked` leaves the file as it is.
 
+### Names for a part of a package {#named-outputs}
+
+Some names in nixpkgs stand for only one part of a package, a so-called output. For example,
+`nix:netcat` is the `nc` of LibreSSL, and `nix:dnsutils` is `dig`, `nslookup` and others of BIND.
+mise installs that part if the binary cache shows a program in it for every platform that has this
+version of the package. If mise may [build](#build-tools) it, the cache need not have it. Otherwise
+mise installs the main part, and says so if it could not find out for some platform. All platforms
+in an entry of `mise.lock` get the same part. Some of these names have fewer programs than the whole package:
+
+| Name              | Has           | Does not have       | For those, use              |
+| ----------------- | ------------- | ------------------- | --------------------------- |
+| `nix:crane`       | `crane`       | `gcrane`            | `nix:gcrane`                |
+| `nix:regctl`      | `regctl`      | `regsync`, `regbot` | `nix:regsync`, `nix:regbot` |
+| `nix:spire-agent` | `spire-agent` | `spire-server`      | `nix:spire-server`          |
+| `nix:jre8`        | `java`        | `javac`             | `nix:jdk8`                  |
+
+Before mise knew these names, it installed the main part of the package. An entry in `mise.lock`
+keeps the part it was made with, also for platforms that you add to it, and an installed tool stays
+as it is. A new version gets the part that the name stands for. To get it for the version you have,
+remove the tool's entry from `mise.lock`, then run `mise lock` and `mise install`. Without a
+lockfile, run `mise install --force nix:<tool>`.
+
+If you share `mise.lock`, everyone who uses it needs a mise that knows these names. An older one
+refuses an entry with such a part, with the message `mise.lock Nix record is missing or differs from
+the verified selection`. If someone runs `mise lock` with the older one, it replaces the entry with
+one for the main part, for everybody. If it adds a platform with `mise lock --platform`, only that one
+gets the main part, and the tool has different programs there. To repair both, remove the tool's entry
+from `mise.lock` and run `mise lock` with the newer mise. It accepts the entries of an older one.
+
+In [offline mode](/configuration/settings.html#offline), a new selection gets the named part only if
+it was installed before. Otherwise mise uses the main part and says so, and the install fails if that
+is not on the machine. So without a lockfile, a tool that mise [built](#build-tools) cannot be
+installed again offline after `mise uninstall`. mise also uses the main part if the cache
+cannot be reached and the main part was installed before. `mise.lock` then keeps the main part, also
+for platforms that you add later, until you remove the entry.
+
 ### Prefer nix for registry tools {#prefer-nix}
 
 <span id="prefer-nix-for-registry-tools"></span>

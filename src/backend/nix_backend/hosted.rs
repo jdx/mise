@@ -174,6 +174,26 @@ pub(super) fn is_unreachable(error: &jdx_err::Report) -> bool {
         || error
             .chain()
             .any(|cause| cause.downcast_ref::<io::Error>().is_some_and(is_outage))
+        || error
+            .downcast_ref::<Failure>()
+            .is_some_and(|failure| failure.is_unreachable)
+}
+
+/// An error kept for others who need the same answer. [is_unreachable] still knows it.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{message}")]
+pub(super) struct Failure {
+    message: String,
+    is_unreachable: bool,
+}
+
+impl From<jdx_err::Report> for Failure {
+    fn from(error: jdx_err::Report) -> Self {
+        Self {
+            message: format!("{error:#}"),
+            is_unreachable: is_unreachable(&error),
+        }
+    }
 }
 
 /// The saved index is too old to use, and there was no answer to a request for a newer one.

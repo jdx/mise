@@ -2,7 +2,9 @@
 
 Usage: nix_cache_proxy.py CERT KEY DIR. Writes the port to DIR/port. Each
 request gets the status in DIR/status, or a page that is no narinfo for 200.
-A file in DIR/files with the name of the last part of the path is served instead.
+A file in DIR/files with the name of the last part of the path is served instead,
+and one that zstd compressed says so, as the lists of files in the real cache do.
+If DIR/fail-once exists, the next request for a list of files removes it and gets 503.
 Every requested path is added to DIR/requests. The port in DIR/silent-port never
 answers. Linux doesn't complete a connection to it, as if the network dropped the
 packets. macOS does.
@@ -41,10 +43,14 @@ class Proxy(socketserver.BaseRequestHandler):
                 file = folder / "files" / lines[0].split()[1].decode().split("/")[-1]
                 if file.is_file():
                     status, body = "200", file.read_bytes()
-                tls.sendall(
-                    f"HTTP/1.1 {status} X\r\nContent-Length: {len(body)}\r\n\r\n".encode()
-                    + body
-                )
+                once = folder / "fail-once"
+                if b".ls " in lines[0] and once.exists():
+                    once.unlink()
+                    status, body = "503", b""
+                headers = f"HTTP/1.1 {status} X\r\nContent-Length: {len(body)}\r\n"
+                if body.startswith(b"\x28\xb5\x2f\xfd"):
+                    headers += "Content-Encoding: zstd\r\n"
+                tls.sendall(f"{headers}\r\n".encode() + body)
 
 
 class Server(socketserver.ThreadingTCPServer):

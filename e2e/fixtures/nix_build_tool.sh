@@ -41,7 +41,8 @@ let
     in if (config.allowUnfreePredicate or (_: false)) pkg then pkg
       else throw "Refusing to evaluate package '${pname}-1' because it has an unfree license";
   driver = unfree "mise-e2e-driver" "mine" "echo from an unfree driver > $out";
-  sh = name: script: derivation {
+  sh = shWith { };
+  shWith = extra: name: script: derivation (extra // {
     inherit system name;
     builder = busybox;
     args = [ "sh" "-c" script ];
@@ -53,7 +54,15 @@ let
       args = [ "sh" "-c" "echo > $out" ];
       shell = busybox;
     };
-  };
+  });
+  # The name of an output, as nixpkgs' netcat is libressl's `nc`.
+  partOf = name: text: (shWith { outputs = [ "out" "part" ]; } name (bb + ''
+    b mkdir -p $out/bin $out/share $part/bin $part/share
+    echo the whole > $out/share/data
+    echo ${text} > $part/share/data
+    b tar xf ${./sample.tar} -C $part/bin
+    b tar xf ${./sample.tar} -C $out/bin
+  '')).part // { version = "1"; outputSpecified = true; };
   goModules = derivation {
     inherit system;
     name = "mise-e2e-gotool-1-go-modules";
@@ -96,6 +105,9 @@ in {
     echo from the package > $out/share/data
     b tar xf ${./sample.tar} -C $out/bin
   '') // { version = "VERSION"; meta.mainProgram = "sample"; };
+  part = partOf "mise-e2e-whole-1" "a part";
+  # Free, but it needs the unfree driver.
+  unfree-part = partOf "mise-e2e-unfree-whole-1" "a part of ${driver}";
   # As buildGoModule makes it, for what mise reads of it.
   gotool = sh "mise-e2e-gotool-1" (bb + ''
     b mkdir -p $out/bin $out/share

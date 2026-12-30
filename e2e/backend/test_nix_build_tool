@@ -111,3 +111,28 @@ for name in broken library; do
   [[ ! -e $MISE_DATA_DIR/installs/nix-$name/1/bin ]] || fail "nix:$name was installed"
 done
 assert_fail_contains "mise install nix:library" "the package has no program to run"
+
+# A name that stands for one output of a package gets that one.
+rm -f mise.lock
+touch mise.lock
+tool part ", build = true"
+assert_succeed "mise install"
+assert_contains "mise x -- sample" "a part"
+cp mise.lock part.lock
+assert_succeed "mise lock --platform linux-x64"
+assert_succeed "cmp mise.lock part.lock"
+# But if mise.lock has the main output for another platform, this one gets that too.
+assert_succeed "mise uninstall nix:part@1"
+rm mise.lock
+touch mise.lock
+tool part
+assert_succeed "mise lock --platform macos-arm64"
+tool part ", build = true"
+cp mise.lock macos.lock
+assert_succeed "mise lock --platform linux-x64"
+cp mise.lock whole.lock
+cp macos.lock mise.lock
+assert_succeed "mise install"
+# Not with `mise x`, which would install what mise.lock says after that.
+assert_contains "'$MISE_DATA_DIR/installs/nix-part/1/bin/sample'" "the whole"
+assert_contains "cat mise.lock" "$(grep '^nix_record = "nixpkgs-build-' whole.lock)"

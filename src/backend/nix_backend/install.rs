@@ -461,7 +461,13 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     let replay = |key: &str| gc::replay(&infos, key);
     let report = match pin {
         Pin::Indexed(pin) => pin.install(&client, &store, &payload, replay)?,
-        Pin::Native(tool) => tool.install(&client, &store, &payload, replay)?,
+        Pin::Native(tool) => {
+            let report = tool.install(&client, &store, &payload, replay)?;
+            if let Some(missing) = tool.missing_program(&report) {
+                warn_missing(output.name(), missing, &report.objects[0].path);
+            }
+            report
+        }
     };
     let pages = output
         .man_output()
@@ -588,8 +594,118 @@ pub(super) fn metadata(root: &Path, output: &Output) -> PathBuf {
     root.join(format!("{}.json", output.metadata_key()))
 }
 
-/// A tool needs its main program. One that the package does not declare is a guess, and then
-/// any other program will do.
+/// nixpkgs says that the package has the program `missing`, and it only has others.
+fn warn_missing(name: &str, missing: &str, package: &Path) {
+    const SHOWN: usize = 5;
+    let mut names: Vec<_> = (package
+        .join("bin")
+        .read_dir()
+        .into_iter()
+        .flatten()
+        .flatten())
+    .filter_map(|entry| entry.file_name().into_string().ok())
+    .filter(|name| !name.starts_with('.'))
+    .collect();
+    names.sort();
+    let more = match names.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    names.truncate(SHOWN);
+    warn!(
+        "nix:{name} has no program {missing}, although nixpkgs says so. It has {}{more}",
+        names.join(", ")
+    );
+}
+
+/// Whether the cache's list of files shows a program in the `bin` of `store_path`. The list is
+/// not signed. It only decides between two outputs of the package that nixpkgs names, and
+/// installing verifies what it downloads. None if a working cache has no list, or one that mise
+/// does not read. Any other answer is an error.
+pub(super) fn lists_program(store_path: &str) -> Result<Option<bool>> {
+    let key = jdix_lib::narinfo_path(store_path).ok_or_else(|| err!("invalid Nix output path"))?;
+    let key = key.replace(".narinfo", ".ls");
+    let asking = || format!("asking the Nix cache for the programs of {store_path}");
+    let response = respond(client()?.get(format!("{CACHE}/{key}"))).wrap_err_with(asking)?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND && is_cache(transport()) {
+        return Ok(None);
+    }
+    // The cache has it compressed, whatever the request accepts.
+    let encoding = response.headers().get("content-encoding").cloned();
+    let body = read_list(read(response).wrap_err_with(asking)?).wrap_err_with(asking)?;
+    let list = match (body, encoding.as_ref().map(|encoding| encoding.as_bytes())) {
+        (Some(body), None) => Some(body),
+        (Some(body), Some(b"zstd")) => {
+            read_list(zstd::Decoder::new(body.as_slice())?).wrap_err_with(asking)?
+        }
+        _ => None,
+    };
+    let Some(list) = list else {
+        warn_once!(
+            "mise does not read the Nix cache's list of files for {store_path}, since it has more \
+             than 1 MiB or an unknown compression"
+        );
+        return Ok(None);
+    };
+    let list = serde_json::from_slice(&list)
+        .wrap_err_with(|| format!("the answer for {key} is not from a Nix cache"))?;
+    Ok(Some(has_listed_program(&list)))
+}
+
+/// All of `list`. None if it is far larger than that of an output that a name stands for. That
+/// of jre8 has 11 kB.
+fn read_list(list: impl Read) -> io::Result<Option<Vec<u8>>> {
+    const MAX: usize = 1 << 20;
+    let mut read = Vec::new();
+    list.take(MAX as u64 + 1).read_to_end(&mut read)?;
+    Ok((read.len() <= MAX).then_some(read))
+}
+
+/// Whether `list`, as in a `.ls` file of a Nix cache, has a visible program in `bin`.
+fn has_listed_program(list: &serde_json::Value) -> bool {
+    // jre8 has a link there. One that leads to another package is no reason to choose this one.
+    let (mut path, mut names, mut links) = (vec![&list["root"]], vec!["bin"], 0);
+    while let Some(name) = names.pop() {
+        // Only a folder can be a step on the way, also before `..`.
+        let Some(entries) = path[path.len() - 1]["entries"].as_object() else {
+            return false;
+        };
+        match name {
+            "" | "." => continue,
+            ".." => {
+                path.pop();
+                if path.is_empty() {
+                    return false;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let Some(node) = entries.get(name) else {
+            return false;
+        };
+        let Some(target) = node["target"].as_str() else {
+            path.push(node);
+            continue;
+        };
+        links += 1;
+        if links > 8 || target.starts_with('/') {
+            return false;
+        }
+        names.extend(target.rsplit('/'));
+    }
+    path[path.len() - 1]["entries"]
+        .as_object()
+        .is_some_and(|entries| {
+            entries.iter().any(|(name, entry)| {
+                !name.starts_with('.')
+                    && (entry["executable"] == true || entry["type"] == "symlink")
+            })
+        })
+}
+
+/// A tool needs its main program, or any other one. nixpkgs often does not say which program
+/// is the main one, and sometimes names one that the package does not have.
 fn check_program(package: &Path, main: &str) -> Result<()> {
     let bin = package.join("bin");
     let runs = |path: &Path| {
@@ -828,6 +944,60 @@ pub(super) mod tests {
         let store = here.join("missing-store");
         assert_eq!(one_of(known.into_iter(), &store.join("sample"))?, store);
         Ok(())
+    }
+
+    #[test]
+    fn a_listed_program_is_a_visible_one_in_bin() {
+        let bin = |bin: serde_json::Value| {
+            has_listed_program(&serde_json::json!({ "version": 1, "root": {
+                "type": "directory", "entries": {
+                    "bin": bin,
+                    "lib": { "type": "directory", "entries": {
+                        "bin": { "type": "directory", "entries": {
+                            "java": { "type": "regular", "executable": true },
+                        } },
+                        "up": { "type": "symlink", "target": "../lib/bin" },
+                        "out": { "type": "symlink", "target": "../../lib/bin" },
+                    } },
+                    "alias": { "type": "symlink", "target": "lib" },
+                },
+            } }))
+        };
+        let folder = |entries: serde_json::Value| {
+            bin(serde_json::json!({ "type": "directory", "entries": entries }))
+        };
+        let link = |to: &str| bin(serde_json::json!({ "type": "symlink", "target": to }));
+        let file = |executable| serde_json::json!({ "type": "regular", "executable": executable });
+        assert!(folder(serde_json::json!({ "nc": file(true) })));
+        assert!(folder(
+            serde_json::json!({ "nc": { "type": "symlink", "target": "ncat" } })
+        ));
+        assert!(!folder(
+            serde_json::json!({ "nc": file(false), ".nc-wrapped": file(true) })
+        ));
+        assert!(!folder(serde_json::json!({})));
+        assert!(link("lib/bin"));
+        assert!(link("./lib//bin"));
+        // Links on the way, and `..` from where a link leads.
+        for target in ["alias/bin", "lib/up", "alias/up", "alias/../lib/bin"] {
+            assert!(link(target), "{target}");
+        }
+        for target in [
+            "bin",
+            "missing",
+            "/nix/store/other/bin",
+            "../bin",
+            "../lib/bin",
+            "lib/../../lib/bin",
+            "lib/out",
+            "lib/bin/java/../../bin",
+            "lib/bin/java/../.",
+        ] {
+            assert!(!link(target), "{target}");
+        }
+        for other in ["null", "[]", r#"{ "root": { "type": "regular" } }"#] {
+            assert!(!has_listed_program(&serde_json::from_str(other).unwrap()));
+        }
     }
 
     #[test]

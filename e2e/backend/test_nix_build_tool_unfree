@@ -75,6 +75,14 @@ tool mixed ", build = true"
 assert_succeed "mise lock --platform linux-x64,linux-arm64"
 assert "grep -c '^nix_record = ' mise.lock" "2"
 
+# A name that stands for one output of a package that needs an unfree one.
+: >mise.lock
+tool unfree-part
+assert_fail_contains "mise install" "$driver"
+tool unfree-part ", build = true"
+assert_contains "mise install 2>&1" "$driver"
+assert_contains "mise x -- sample" "a part of /"
+
 # Free tools don't say anything.
 rm mise.lock
 tool mixed ", build = true"

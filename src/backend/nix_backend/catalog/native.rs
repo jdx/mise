@@ -361,6 +361,11 @@ impl Tools {
         })
     }
 
+    /// As [Self::select], without the unfree packages.
+    fn select_only(&self, source: &LargeSource<'_>, system: &str, attr: &str) -> Result<Arc<Tool>> {
+        Ok(Arc::clone(&self.select(source, system, attr)?.tool))
+    }
+
     /// The result for `key`, from `evaluate` if no other lookup has it. After
     /// a failure the next waiting lookup evaluates, and the rest keep waiting.
     fn share(
@@ -514,6 +519,135 @@ fn versioned_tool(
         })
 }
 
+/// The selection for `attr`, and the output that this name stands for if that is another one,
+/// as `nc` of libressl for netcat. With a lockfile entry this is what the entry has, so that an
+/// entry from before mise knew such outputs still works. The entry of another platform decides
+/// too, so that a tool has the same programs everywhere. `select` evaluates `attr` for a system.
+fn locked_choice(
+    tool: Arc<Tool>,
+    locked: Option<&PlatformInfo>,
+    select: impl Fn(&str) -> Result<Arc<Tool>>,
+) -> Result<(Arc<Tool>, Option<Arc<Tool>>)> {
+    let Some(named) = tool.named_output().map(Arc::new) else {
+        return Ok((tool, None));
+    };
+    let Some((info, digest)) = locked.and_then(|info| {
+        let (_, digest) = info.nix_record.as_deref()?.rsplit_once(':')?;
+        Some((info, digest))
+    }) else {
+        return Ok((tool, Some(named)));
+    };
+    let is = |tool: &Tool| Ok::<_, jdx_err::Report>(record_digest(&info.url, tool)? == digest);
+    if is(&tool)? {
+        return Ok((tool, None));
+    }
+    if is(&named)? {
+        return Ok((named, None));
+    }
+    let own = &tool.output().record().system;
+    let mut failure = None;
+    for (_, system) in SYSTEMS {
+        if system == own {
+            continue;
+        }
+        let other = match select(system) {
+            Ok(other) => other,
+            // nixpkgs does not have it there, so the entry is not from there.
+            Err(error) if is_absence(&error) => continue,
+            Err(error) => {
+                failure = Some(error);
+                continue;
+            }
+        };
+        if is(&other)? {
+            return Ok((tool, None));
+        }
+        if let Some(other) = other.named_output()
+            && is(&other)?
+        {
+            return Ok((named, None));
+        }
+    }
+    // A new selection could be another output than the one that the entry has.
+    if let Some(error) = failure {
+        return Err(error.wrap_err(format!(
+            "cannot find out which output of nix:{} is in mise.lock",
+            tool.output().record().attr
+        )));
+    }
+    Ok((tool, Some(named)))
+}
+
+/// The platforms that nixpkgs has packages for, and what it calls them.
+const SYSTEMS: [(&str, &str); 3] = [
+    ("linux-x64", "x86_64-linux"),
+    ("linux-arm64", "aarch64-linux"),
+    ("macos-arm64", "aarch64-darwin"),
+];
+
+/// The output that a name stands for, on the platform of the selection and on all that have it.
+#[derive(Debug, Clone)]
+pub(super) struct Named {
+    pub(super) own: Arc<Tool>,
+    all: Vec<NamedOn>,
+    /// Platforms where mise could not find out what the package is.
+    pub(super) unknown: Vec<&'static str>,
+}
+
+/// The output that a name stands for on one platform.
+#[derive(Debug, Clone)]
+pub(super) struct NamedOn {
+    pub(super) platform: &'static str,
+    pub(super) named: Arc<Tool>,
+    pub(super) default: Arc<Tool>,
+    /// The unfree packages that it needs there, itself included.
+    unfree: Vec<Unfree>,
+}
+
+impl Named {
+    /// The platforms that decide whether mise takes the named output. Without `build`, one where
+    /// the package needs something unfree can't be in the lockfile entry: see [unfree].
+    pub(super) fn deciding(&self, build: bool) -> Vec<&NamedOn> {
+        (self.all.iter())
+            .filter(|on| build || on.unfree.is_empty())
+            .collect()
+    }
+
+    fn new(own: Arc<Tool>, select: impl Fn(&str) -> Result<Arc<Selected>>) -> Self {
+        let (mut all, mut unknown) = (vec![], vec![]);
+        let version = &own.output().record().version;
+        for (platform, system) in SYSTEMS {
+            match select(system) {
+                // Another version has a lockfile entry of its own.
+                Ok(selected) if selected.tool.output().record().version != *version => {}
+                Ok(selected) => {
+                    if let Some(named) = selected.tool.named_output() {
+                        all.push(NamedOn {
+                            platform,
+                            named: Arc::new(named),
+                            default: Arc::clone(&selected.tool),
+                            unfree: selected.unfree.clone(),
+                        });
+                    }
+                }
+                // A platform without the package is in no lockfile entry.
+                Err(error) if is_absence(&error) => {}
+                Err(error) => {
+                    debug!("{}: {platform}: {error:#}", own.output().record().attr);
+                    unknown.push(platform);
+                }
+            }
+        }
+        Self { own, all, unknown }
+    }
+}
+
+/// What a lockfile entry has of a selection from the nixpkgs at `url`.
+fn record_digest(url: &Option<String>, tool: &Tool) -> Result<String> {
+    let record = serde_json::to_vec(&(url, tool.record()))?;
+    Ok(hex::encode(Sha256::digest(record)))
+}
+
 /// If the package has another version and `suggest` is set, the error names a package that
 /// has `version`. That evaluates more packages.
 pub(super) async fn evaluate(
@@ -526,11 +660,24 @@ pub(super) async fn evaluate(
     let (platform, system) = target(name, platform)?;
     let attr = name.to_owned();
     let source = locked.map(locked_source).transpose()?;
+    let locked = locked.cloned();
+    let has_version = version.is_some();
     let wanted = version.filter(|_| suggest).map(str::to_owned);
-    let ((selected, instead), url) = resolve_progress::spawn_blocking(move || -> Result<_> {
+    let ((found, named, instead), url) = resolve_progress::spawn_blocking(move || -> Result<_> {
         let lookup = |source: &LargeSource<'_>| {
             static TOOLS: Tools = Tools::new();
             let selected = TOOLS.select(source, system, &attr)?;
+            let (tool, named) = locked_choice(selected.tool.clone(), locked.as_ref(), |system| {
+                TOOLS.select_only(source, system, &attr)
+            })?;
+            // Only a selection of a version is for a lockfile or an install.
+            let named = named
+                .filter(|_| has_version)
+                .map(|own| Named::new(own, |system| TOOLS.select(source, system, &attr)));
+            let selected = Selected {
+                tool,
+                unfree: selected.unfree.clone(),
+            };
             // Not kept in TOOLS, which has the tools that were asked for.
             let candidate = |attr: &str| {
                 let _permit = admit();
@@ -540,7 +687,7 @@ pub(super) async fn evaluate(
                 .as_deref()
                 .filter(|version| *version != selected.tool.output().record().version)
                 .and_then(|version| versioned_tool(&selected.tool, version, candidate));
-            Ok((selected, instead))
+            Ok((selected, named, instead))
         };
         if let Some(source) = source {
             Ok((source.with_source(lookup)?, source.url()))
@@ -556,9 +703,9 @@ pub(super) async fn evaluate(
         }
     })
     .await??;
-    let tool = Arc::clone(&selected.tool);
-    let mut output = from_tool(tool, platform, version, url, instead.as_ref())?;
-    output.unfree = selected.unfree.clone();
+    let mut output = from_tool(found.tool, platform, version, url, instead.as_ref())?;
+    output.unfree = found.unfree;
+    output.named = named;
     Ok(output)
 }
 
@@ -755,7 +902,7 @@ pub(super) fn ignored_output(tool: &Tool) -> Option<String> {
     ))
 }
 
-fn from_tool(
+pub(super) fn from_tool(
     tool: Arc<Tool>,
     platform: &'static str,
     version: Option<&str>,
@@ -785,15 +932,17 @@ fn from_tool(
         ))
         .into());
     }
-    let hash = Sha256::digest(serde_json::to_vec(&(&url, &record))?);
+    let digest = record_digest(&url, &tool)?;
     Ok(Output {
         record: Record::Native(tool),
-        identity: format!("{PREFIX}{}", hex::encode(hash)),
+        identity: format!("{PREFIX}{digest}"),
         url,
         platform,
         man: None,
         build: false,
         unfree: Vec::new(),
+        named: None,
+        not_named: None,
     })
 }
 
@@ -1462,6 +1611,116 @@ mod tests {
             failed.starts_with("cannot use nix:failed: cannot evaluate nixpkgs: "),
             "{failed}"
         );
+    }
+
+    #[test]
+    fn a_lockfile_entry_keeps_its_output() -> Result<()> {
+        // As nixpkgs' `libressl.nc`, which is `netcat`.
+        let module = r#"{ system, config, ... }:
+        let
+          package = derivation {
+            inherit system; name = "tls-4.4"; builder = "/unused"; outputs = [ "bin" "nc" ];
+          } // { version = "4.4"; meta.mainProgram = "nc"; };
+        in rec {
+          tls = package;
+          netcat = package // {
+            inherit (package.nc) outputName outPath; outputSpecified = true;
+          };
+          # Unfree on macOS only.
+          licensed = let
+            pkg = netcat // { pname = "tls"; meta = { license = "mine"; mainProgram = "nc"; }; };
+          in if system != "aarch64-darwin" || (config.allowUnfreePredicate or (_: false)) pkg then pkg
+            else throw "Refusing to evaluate package 'tls-4.4' because it has an unfree license";
+          # Another version on macOS.
+          newer = netcat // { version = if system == "aarch64-darwin" then "4.5" else "4.4"; };
+          unsupported = throw "unsupported system";
+          sourceless = { riscv64-linux = { }; }.${system};
+          failed = "1" + 1;
+          large = builtins.genList (n: n) 1000000000;
+        }"#;
+        let nar = jdix_store::source::nar_from_files([("default.nix", module.as_bytes(), false)])?;
+        let hash = jdix_store::source::nar_hash(&nar);
+        let source = LargeSource::verify(&nar, &hash)?;
+        let tools = Tools::new();
+        let choose = |system: &'static str, attr: &str, locked: Option<&PlatformInfo>| {
+            let select = |system: &str| tools.select_only(&source, system, attr);
+            let (tool, named) = locked_choice(select(system)?, locked, select)?;
+            Ok::<_, jdx_err::Report>((from_tool(tool, "linux-x64", None, None, None)?, named))
+        };
+        let selected = |output: &Output| output.tool().unwrap().output().record().output.clone();
+        let (x64, arm64, macos) = ("x86_64-linux", "aarch64-linux", "aarch64-darwin");
+        assert!(choose(x64, "tls", None)?.1.is_none());
+        // A new selection can have either. Both kinds of entries go on working.
+        let (old, named) = choose(x64, "netcat", None)?;
+        assert_eq!(selected(&old), "bin");
+        let new = from_tool(named.unwrap(), "linux-x64", None, None, None)?;
+        assert_eq!(selected(&new), "nc");
+        for (output, name) in [(old, "bin"), (new, "nc")] {
+            let mut output = output;
+            for build in [false, true] {
+                output = output.with_build(build);
+                let entry = output.lock();
+                let (again, undecided) = choose(x64, "netcat", Some(&entry))?;
+                again.with_build(build).check_lock(Some(&entry))?;
+                assert!(undecided.is_none());
+                // Another platform gets the same output.
+                for system in [arm64, macos] {
+                    let (other, undecided) = choose(system, "netcat", Some(&entry))?;
+                    assert_eq!(selected(&other), name);
+                    assert!(undecided.is_none());
+                }
+            }
+        }
+        // An entry that is neither decides nothing, and an install refuses it.
+        let mut entry = choose(x64, "netcat", None)?.0.lock();
+        entry.nix_record = Some(format!("{PREFIX}{}", "0".repeat(64)));
+        let (output, named) = choose(x64, "netcat", Some(&entry))?;
+        assert!(named.is_some() && output.check_lock(Some(&entry)).is_err());
+        // It decides nothing either if nixpkgs does not have the package elsewhere. But if mise
+        // cannot tell, the entry could be one that has the other output.
+        let own = tools.select_only(&source, x64, "netcat")?;
+        let deciding = |named: &Named, build| -> Vec<_> {
+            let platforms = named.deciding(build).into_iter();
+            platforms.map(|on| on.platform).collect()
+        };
+        for (elsewhere, absent) in [
+            ("missing", true),
+            ("unsupported", true),
+            ("sourceless", true),
+            ("failed", false),
+            ("large", false),
+        ] {
+            let named = Named::new(own.clone(), |system| match system {
+                "aarch64-darwin" => tools.select(&source, system, elsewhere),
+                _ => tools.select(&source, system, "netcat"),
+            });
+            assert_eq!(deciding(&named, false), ["linux-x64", "linux-arm64"]);
+            assert_eq!(named.unknown.is_empty(), absent, "{elsewhere}");
+            let choice = locked_choice(own.clone(), Some(&entry), |system| {
+                tools.select_only(&source, system, elsewhere)
+            });
+            if absent {
+                assert!(choice?.1.is_some(), "{elsewhere}");
+                continue;
+            }
+            assert_eq!(named.unknown, ["macos-arm64"]);
+            let error = choice.unwrap_err();
+            assert!(!is_absence(&error), "{error:#}");
+            assert!(format!("{error:#}").contains("which output of nix:netcat is in mise.lock"));
+        }
+        // Where only the license is in the way, it depends on whether mise may build it.
+        let own = choose(x64, "licensed", None)?.1.unwrap();
+        let named = Named::new(own, |system| tools.select(&source, system, "licensed"));
+        assert!(named.unknown.is_empty());
+        assert_eq!(deciding(&named, false), ["linux-x64", "linux-arm64"]);
+        let all = ["linux-x64", "linux-arm64", "macos-arm64"];
+        assert_eq!(deciding(&named, true), all);
+        // Another version can't be in the entry.
+        let own = choose(x64, "newer", None)?.1.unwrap();
+        let named = Named::new(own, |system| tools.select(&source, system, "newer"));
+        assert!(named.unknown.is_empty());
+        assert_eq!(deciding(&named, true), ["linux-x64", "linux-arm64"]);
+        Ok(())
     }
 
     #[tokio::test]
