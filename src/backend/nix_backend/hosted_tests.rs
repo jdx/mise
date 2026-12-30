@@ -225,3 +225,64 @@ fn a_locked_tool_uses_the_saved_index_whenever_the_server_has_no_answer() {
     let wrong = outage::pointer(|_| Err(io::Error::other("certificate"))).unwrap_err();
     assert!(!no_pointer(&wrong));
 }
+
+#[test]
+fn a_state_folder_of_somebody_else_says_what_to_do() {
+    let said = |owner, user, own| not_yours(Path::new("/h/a b/mise"), owner, user, own);
+    let root = said(1000, 0, false);
+    assert!(root.contains("Run mise without `sudo`") && root.contains("`sudo -H`"));
+    let message = said(0, 1000, true);
+    assert!(
+        message.ends_with("Run `sudo chown -R 1000 '/h/a b/mise'`"),
+        "{message}"
+    );
+    // Never a command for a folder that isn't the user's, such as / or the home itself.
+    for message in [said(0, 1000, false), said(1001, 1000, true)] {
+        assert!(!message.contains("chown"), "{message}");
+        assert!(message.contains("MISE_STATE_DIR"), "{message}");
+    }
+    assert!(said(1000, 1000, true).contains("`chmod go-w '/h/a b/mise'`"));
+    let error = opened(Err(Untrusted("only this".into()).into()), "opening");
+    assert_eq!(format!("{:#}", error.err().unwrap()), "only this");
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_be_reached_is_the_whole_message() {
+    // Nothing listens on a port that was just closed.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = client.get(format!("http://127.0.0.1:{port}/a.narinfo"));
+    let error = io::Error::other(request.send().await.unwrap_err());
+    let error = jdx_err::Report::new(error).wrap_err("cannot find out whether there are man pages");
+    let error = explain_no_connection(error);
+    let message = format!("{error:#}");
+    assert!(message.starts_with("can't reach 127.0.0.1: "), "{message}");
+    assert!(
+        message.ends_with("Check the network connection"),
+        "{message}"
+    );
+    assert!(!message.contains("man pages") && is_unreachable(&error));
+    // An answer is something else.
+    let status = io::Error::other(install::HttpStatus(reqwest::StatusCode::FORBIDDEN));
+    let status = explain_no_connection(jdx_err::Report::new(status).wrap_err("step"));
+    assert!(!status.is::<NoConnection>());
+}
+
+#[test]
+fn a_state_folder_that_cannot_be_created_names_the_folder_above() {
+    // Root can write anywhere.
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let above = tmp.path().join("state");
+    fs::create_dir(&above).unwrap();
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o500)).unwrap();
+    let error = opened(open(&above.join("mise"), true), "opening").err();
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o700)).unwrap();
+    let message = format!("{:#}", error.unwrap());
+    let expected = format!("no permission to write in {}", above.display());
+    assert!(message.ends_with(&expected), "{message}");
+}

@@ -78,10 +78,20 @@ fn is_absence(error: &jdx_err::Report) -> bool {
 /// A lookup in the pinned nixpkgs that followed a miss in the hosted index
 /// failed. Name both steps, unless the answer is about the tool itself.
 pub(in super::super) fn fallback_error(error: jdx_err::Report) -> jdx_err::Report {
-    if error.is::<Refused>() || error.is::<Unusable>() || error.is::<nixpkgs::NoSpace>() {
+    if is_absence(&error) || error.is::<Unusable>() || error.is::<nixpkgs::NoSpace>() {
         return error;
     }
     error.wrap_err("no hosted Nix index entry available and pinned nixpkgs selection failed")
+}
+
+/// The nixpkgs packages for a program or another common name, where nixpkgs has no package of
+/// that name. Usually one: see [package_for].
+fn packages_for(name: &str) -> Vec<&'static str> {
+    match name {
+        // A set of packages.
+        "rust" => vec!["rustc", "cargo"],
+        name => package_for(name).into_iter().collect(),
+    }
 }
 
 /// The nixpkgs package for a program or another common name, where nixpkgs has no package
@@ -89,10 +99,14 @@ pub(in super::super) fn fallback_error(error: jdx_err::Report) -> jdx_err::Repor
 /// stand for.
 fn package_for(name: &str) -> Option<&'static str> {
     Some(match name {
+        "7z" => "p7zip",
+        "7zip" | "7zz" => "_7zz",
         "aws" => "awscli2",
         "awk" => "gawk",
         "az" => "azure-cli",
         "btm" => "bottom",
+        "chrome" => "google-chrome",
+        "code" | "visual-studio-code" => "vscode",
         "difft" => "difftastic",
         "dot" => "graphviz",
         "dotnet" => "dotnet-sdk",
@@ -108,6 +122,7 @@ fn package_for(name: &str) -> Option<&'static str> {
         "magick" => "imagemagick",
         "make" => "gnumake",
         "mvn" => "maven",
+        "mysql" => "mysql84",
         "node" | "npm" | "npx" => "nodejs",
         "nu" => "nushell",
         "nvim" => "neovim",
@@ -126,28 +141,31 @@ fn package_for(name: &str) -> Option<&'static str> {
 }
 
 /// Say what is wrong with the tool the user named, where the evaluator only
-/// says what stopped it. `exists` tells whether nixpkgs provides a package, and is only
-/// asked about one that has the program `attr`. `similar` are names like the missing one.
+/// says what stopped it. `exists` tells whether nixpkgs provides a package, also an unfree one,
+/// and is only asked about one that has the program `attr`. `similar` are names like the missing one.
 fn explain(
     attr: &str,
     error: SelectError,
     similar: Option<Suggestion>,
-    exists: impl FnOnce(&str) -> bool,
+    exists: impl Fn(&str) -> bool,
 ) -> jdx_err::Report {
     let reason = error.to_string();
     // The evaluator adds positions inside nixpkgs on later lines.
     let first = reason.lines().next().unwrap_or_default();
     let missing = |name: &str| first.ends_with(&format!("missing attribute {name:?}"));
+    let instead = || {
+        let packages = packages_for(attr);
+        let all = !packages.is_empty() && packages.iter().all(|package| exists(package));
+        all.then(|| format!("Use nix:{} instead", packages.iter().join(" and nix:")))
+    };
     let message = if matches!(error, SelectError::InvalidRequest) {
         format!(
             "nix:{attr} is not a nixpkgs attribute path, such as nix:jq or nix:python3Packages.pip"
         )
     } else if let Some(at) = attr.split('.').position(missing) {
-        let instead = match package_for(attr).filter(|package| exists(package)) {
-            Some(package) => format!("Use nix:{package} instead"),
-            None => similar_tools(attr, at, similar)
-                .unwrap_or_else(|| "Find its name at https://search.nixos.org/packages".into()),
-        };
+        let instead = instead()
+            .or_else(|| similar_tools(attr, at, similar))
+            .unwrap_or_else(|| FIND_NAME.into());
         format!("nixpkgs has no package {attr}. {instead}")
     } else if let Some((_, refusal)) = reason.split_once("Refusing to evaluate package ") {
         // What follows is advice on Nix settings, which mise does not read.
@@ -158,10 +176,21 @@ fn explain(
                 !line.is_empty() && !line.starts_with("a) ") && !line.starts_with("See also")
             })
             .collect();
+        let refusal = refusal.join(" ");
+        if let Some(only) = only_for(&refusal) {
+            return Refused(format!("nix:{attr} is only for {only}")).into();
+        }
+        // Where the package is in nixpkgs is of no use, as the path is not on this machine.
+        let refusal = match refusal.split_once(" in /nix/store/") {
+            Some((name, rest)) => {
+                let (_, reason) = rest.split_once(' ').unwrap_or_default();
+                format!("{name} {reason}")
+            }
+            None => refusal,
+        };
         format!(
             "nixpkgs does not allow nix:{attr}, and mise has no setting to allow it. Use another backend. \
-             nixpkgs says: package {}",
-            refusal.join(" ")
+             nixpkgs says: package {refusal}"
         )
     } else if first.ends_with("exceeds evaluator limits") {
         return Unusable(format!(
@@ -170,9 +199,8 @@ fn explain(
         .into();
     } else if missing("type") {
         // Every package has a type. A group of packages has none.
-        format!(
-            "nix:{attr} is not a package in nixpkgs. Find its name at https://search.nixos.org/packages"
-        )
+        let instead = instead().unwrap_or_else(|| FIND_NAME.into());
+        format!("nix:{attr} is not a package in nixpkgs. {instead}")
     } else if matches!(error, SelectError::InvalidOutput) {
         return Unusable(format!(
             "mise cannot install nix:{attr} from nixpkgs. Use another backend for it"
@@ -182,6 +210,29 @@ fn explain(
         return jdx_err::Report::new(error).wrap_err(format!("cannot use nix:{attr}"));
     };
     Refused(message).into()
+}
+
+const FIND_NAME: &str = "Find its name at https://search.nixos.org/packages";
+
+/// The only operating system that a package is for, if nixpkgs refuses it for that reason.
+fn only_for(refusal: &str) -> Option<&'static str> {
+    let (_, reason) = refusal.split_once("not available on the requested hostPlatform")?;
+    let (_, platforms) = reason.split_once("package.meta.platforms = [")?;
+    let (platforms, _) = platforms.split_once(']')?;
+    let platforms: Vec<_> = platforms.split_whitespace().collect();
+    // In quotes, as "aarch64-darwin".
+    let all = |kernel: &str| {
+        platforms
+            .iter()
+            .all(|p| p.trim_matches('"').ends_with(kernel))
+    };
+    let own = reason.split_whitespace().nth(3)?.trim_matches('"');
+    match platforms.is_empty() {
+        true => None,
+        false if all("-darwin") && !own.ends_with("-darwin") => Some("macOS"),
+        false if all("-linux") && !own.ends_with("-linux") => Some("Linux"),
+        false => None,
+    }
 }
 
 /// Ask whether the user meant one of the names in `similar`, each in the place of the part
@@ -351,12 +402,14 @@ impl Tools {
         self.share(&key, || {
             let _permit = admit();
             resolve_progress::status("evaluating nixpkgs");
-            let select = |attr: &str| select_tool(source, system, attr);
+            // Any license will do for a name in an error.
+            let exists =
+                |attr: &str| select_any(source, system, attr, &Suggestions::default()).is_ok();
             let suggestions = Suggestions::default();
             select_any(source, system, attr, &suggestions).map_err(|error| {
                 let error = SelectError::from(error);
                 let similar = suggestions.find(&error.to_string());
-                explain(attr, error, similar, |other| select(other).is_ok())
+                explain(attr, error, similar, exists)
             })
         })
     }
@@ -813,8 +866,8 @@ pub(in super::super) async fn explain_not_built(
             format!("nix:{attr}, which provides {version}, or ")
         });
     Refused(format!(
-        "pinned nixpkgs has no prebuilt package of nix:{}@{} for {}, and mise does not build \
-         it. Use {instead}another backend for it. {}",
+        "pinned nixpkgs has no prebuilt package of nix:{}@{} for {}. Use {instead}another \
+         backend for it. {}",
         output.name(),
         output.version(),
         output.platform,
@@ -859,7 +912,8 @@ pub(in super::super) fn unfree(output: &Output, build: bool) -> Result<Vec<Strin
 pub(in super::super) fn to_build(name: &str, version: &str) -> String {
     format!(
         "To build it on this machine, set `\"nix:{name}\" = {{ version = \"{version}\", \
-         build = true }}`. A build can take long and needs several GB of disk space"
+         build = true }}`. That is quick for a package that is only unpacked, but compiling \
+         one can take hours and several GB of disk space"
     )
 }
 
@@ -890,6 +944,18 @@ async fn older_build(tool: Arc<Tool>, platform: &'static str) -> Result<Option<(
         })
     })
     .await?
+}
+
+/// What to say if `name` is a package that few people mean by it, as another program is much
+/// better known.
+pub(super) fn unlikely(name: &str) -> Option<&'static str> {
+    match name {
+        "helm" => Some(
+            "nix:helm is a software synthesizer. The package manager for Kubernetes is \
+             nix:kubernetes-helm",
+        ),
+        _ => None,
+    }
 }
 
 /// What to say if the attribute names an output that is not the installed one.
@@ -1484,11 +1550,62 @@ mod tests {
     }
 
     #[test]
+    fn only_another_system_is_named_for_a_package() {
+        let refusal = |own: &str, platforms: &str| {
+            format!(
+                "'x-1' because it is not available on the requested hostPlatform: \
+                 hostPlatform.system = \"{own}\" package.meta.platforms = [ {platforms} ] \
+                 package.meta.badPlatforms = [ ]"
+            )
+        };
+        let mac = r#""x86_64-darwin" "aarch64-darwin""#;
+        let linux = r#""x86_64-linux" "aarch64-linux""#;
+        for (own, platforms, only) in [
+            ("x86_64-linux", mac, Some("macOS")),
+            ("aarch64-darwin", linux, Some("Linux")),
+            // It is for this system, but not for this processor, or marked as bad here.
+            ("aarch64-linux", r#""x86_64-linux""#, None),
+            ("x86_64-linux", r#""aarch64-darwin" "aarch64-linux""#, None),
+            ("x86_64-linux", "", None),
+        ] {
+            assert_eq!(
+                only_for(&refusal(own, platforms)),
+                only,
+                "{own}: {platforms}"
+            );
+        }
+        assert_eq!(only_for("'x-1' because it is marked as insecure"), None);
+    }
+
+    #[test]
+    fn a_common_name_for_an_unfree_package_names_it() -> Result<()> {
+        let module = r#"{ system, config, ... }: {
+          google-chrome = if (config.allowUnfreePredicate or (_: false)) { pname = "chrome"; }
+            then derivation { inherit system; name = "chrome-1"; builder = "/unused"; }
+              // { version = "1"; meta.mainProgram = "chrome"; }
+            else throw "Refusing to evaluate package 'chrome-1' because it has an unfree license";
+        }"#;
+        let nar = jdix_store::source::nar_from_files([("default.nix", module.as_bytes(), false)])?;
+        let source = LargeSource::verify(&nar, &jdix_store::source::nar_hash(&nar))?;
+        let error = Tools::new().select(&source, "x86_64-linux", "chrome");
+        assert_eq!(
+            error.err().unwrap().to_string(),
+            "nixpkgs has no package chrome. Use nix:google-chrome instead"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_refused_tool_names_the_problem_and_not_nix_settings() {
         use jdix_lib::nix::nixpkgs::select_tool;
-        let module = r#"{ system, ... }: {
+        let module = r#"{ system, ... }: rec {
           unfree = throw "Refusing to evaluate package 'x-1' in /src/x.nix:1 because it has an unfree license\n  a) To temporarily allow unfree packages, set NIXPKGS_ALLOW_UNFREE=1";
           broken = throw "Refusing to evaluate package 'y-1' because it has problems:\n  - broken: This package is broken.\n\n  See also https://example.invalid";
+          insecure = throw "Refusing to evaluate package 'z-1' in /nix/store/8pzpdfjsqyh9scmnn2irimk7iyfig9sr-source/z.nix:67 because it is marked as insecure";
+          mac = throw "Refusing to evaluate package 'mas-7.0.0' in /nix/store/8pzpdfjsqyh9scmnn2irimk7iyfig9sr-source/m.nix:67 because it is not available on the requested hostPlatform:\n  hostPlatform.system = \"${system}\"\n  package.meta.platforms = [\n    \"aarch64-darwin\"\n  ]\n  package.meta.badPlatforms = [ ]";
+          rust = { packages = throw "not evaluated"; };
+          rustc = ripgrep;
+          cargo = ripgrep;
           other = throw "some other failure";
           asserted = assert system == "aarch64-darwin"; { };
           sourceless = { aarch64-darwin = { }; }.${system};
@@ -1553,6 +1670,19 @@ mod tests {
                 )
             );
         }
+        // Two packages together are what the name means, although it is a set of packages.
+        assert_eq!(
+            error("rust").to_string(),
+            "nix:rust is not a package in nixpkgs. Use nix:rustc and nix:cargo instead"
+        );
+        let mac = error("mac");
+        assert!(mac.is::<Refused>());
+        assert_eq!(mac.to_string(), "nix:mac is only for macOS");
+        let insecure = error("insecure").to_string();
+        assert!(
+            insecure.ends_with("nixpkgs says: package 'z-1' because it is marked as insecure"),
+            "{insecure}"
+        );
         // A set such as python3Packages.
         let group = error("nested");
         assert!(group.is::<Refused>(), "{group:?}");
@@ -1585,6 +1715,7 @@ mod tests {
             ("other", true),
             ("asserted", true),
             ("sourceless", true),
+            ("mac", true),
             ("failed", false),
             ("large", false),
             ("unversioned", false),

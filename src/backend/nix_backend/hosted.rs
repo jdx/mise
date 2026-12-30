@@ -2,6 +2,7 @@
 use super::{install, roots};
 use crate::config::{Settings, SettingsExt};
 use crate::dirs;
+use crate::file::display_path;
 use jdix_index::{
     Shard,
     feed::{Client, ClientError},
@@ -18,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod tests;
 
 mod outage;
-pub(super) use outage::{Unavailable, got_no_answer, is_outage};
+pub(super) use outage::{Unavailable, got_no_answer, is_outage, root_cause};
 
 const ORIGIN: &str = "https://nix.jdx.dev";
 // KEY is jdx/mise-pkg catalog/signing-key.hex at
@@ -93,6 +94,58 @@ fn stage_index(state: &Path, marker: &Path, key: [u8; 32]) -> Result<()> {
     Ok(())
 }
 
+/// mise's state directory can't be created, or it or the folder above isn't only the user's.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Untrusted(String);
+
+/// Refuse `folder`, which is mise's state directory or above it, if another user owns it or can
+/// change it.
+fn check_state(folder: &Path, meta: &fs::Metadata) -> Result<()> {
+    if !meta.is_dir() {
+        return Err(Untrusted(format!("{} is not a folder", display_path(folder))).into());
+    }
+    if crate::config::config_file::metadata_owned_by_user(meta) {
+        return Ok(());
+    }
+    let user = nix::unistd::geteuid().as_raw();
+    let own = folder != *dirs::HOME && folder.starts_with(*dirs::HOME);
+    Err(Untrusted(not_yours(folder, meta.uid(), user, own)).into())
+}
+
+/// Why `folder`, which `owner` owns, can't have mise's state for `user`, and what to do. `own`
+/// says that it is below the user's home, so that they may change it.
+fn not_yours(folder: &Path, owner: u32, user: u32, own: bool) -> String {
+    let name = display_path(folder);
+    let folder = super::flake::quoted(&folder.to_string_lossy());
+    if owner == user {
+        return format!(
+            "other users can write to {name}, where mise keeps its state. Run \
+             `chmod go-w {folder}`"
+        );
+    }
+    let belongs = format!("{name}, where mise keeps its state, belongs to another user");
+    if user == 0 {
+        // `sudo` can keep the user's HOME.
+        format!("{belongs}. Run mise without `sudo`, or use `sudo -H` to install for the root user")
+    } else if owner == 0 && own {
+        format!(
+            "{name}, where mise keeps its state, belongs to root, probably since mise ran with \
+             `sudo`. Run `sudo chown -R {user} {folder}`"
+        )
+    } else {
+        format!("{belongs}. Set MISE_STATE_DIR to a folder of your own")
+    }
+}
+
+/// `result` of [open], where `step` says nothing more about a folder that can't be used.
+fn opened(result: Result<Client>, step: &'static str) -> Result<Client> {
+    result.map_err(|error| match error.is::<Untrusted>() {
+        true => error,
+        false => error.wrap_err(step),
+    })
+}
+
 // STATE is mise's persistent trust directory. Serialize first use there,
 // before the feed's own namespace and publication lock exist. Release this
 // lock before any transport or caller callback.
@@ -105,7 +158,11 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(state)?;
+            .create(state)
+            .map_err(|error| match super::roots::no_permission(state, &error) {
+                Some(message) => Untrusted(message).into(),
+                None => jdx_err::Report::new(error),
+            })?;
     }
     let guard = File::options()
         .read(true)
@@ -114,11 +171,11 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
     let held = guard.metadata()?;
     let current = state.symlink_metadata()?;
     ensure!(
-        (held.dev(), held.ino()) == (current.dev(), current.ino())
-            && crate::config::config_file::metadata_owned_by_user(&held),
+        (held.dev(), held.ino()) == (current.dev(), current.ino()),
         "expected a trusted mise state directory at {}",
         state.display()
     );
+    check_state(state, &held)?;
 
     let root = state.join(INDEX);
     let marker = state.join(MARKER);
@@ -170,6 +227,7 @@ fn lookup_error(tool: &str, system: &str, error: ClientError) -> jdx_err::Report
 /// got no answer. Anything that was received and is wrong is a different error.
 pub(super) fn is_unreachable(error: &jdx_err::Report) -> bool {
     error.is::<Stale>()
+        || error.is::<NoConnection>()
         || super::flake::is_missing_input(error)
         || error
             .chain()
@@ -177,6 +235,26 @@ pub(super) fn is_unreachable(error: &jdx_err::Report) -> bool {
         || error
             .downcast_ref::<Failure>()
             .is_some_and(|failure| failure.is_unreachable)
+}
+
+/// There is no way to the server. This is the whole message, without what mise asked it for.
+#[derive(Debug, thiserror::Error)]
+#[error("can't reach {host}: {reason}. Check the network connection")]
+pub(super) struct NoConnection {
+    host: String,
+    reason: String,
+}
+
+/// `error`, or only that a server can't be reached. Do this last: nothing knows the cause then.
+pub(super) fn explain_no_connection(error: jdx_err::Report) -> jdx_err::Report {
+    let unreached = (error.chain())
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .find_map(outage::unreached);
+    let Some((host, reason)) = unreached else {
+        return error;
+    };
+    debug!("{error:#}");
+    NoConnection { host, reason }.into()
 }
 
 /// An error kept for others who need the same answer. [is_unreachable] still knows it.
@@ -273,7 +351,7 @@ fn refresh(tool: &str, system: &str, request: Request) -> Result<ReadPolicy> {
     } else {
         None
     };
-    let client = open(&dirs::STATE, true).wrap_err("opening hosted Nix index state")?;
+    let client = opened(open(&dirs::STATE, true), "opening hosted Nix index state")?;
     let result = client.refresh(tool, system, now()?, |key| {
         if let Some((expected, bytes)) = pointer.take() {
             if key != expected {
@@ -317,7 +395,8 @@ fn read<T>(
     policy: ReadPolicy,
     consume: impl FnOnce(&Shard) -> Result<T>,
 ) -> Result<T> {
-    let client = open(&dirs::STATE, false).wrap_err("opening existing hosted Nix index state")?;
+    let client = open(&dirs::STATE, false);
+    let client = opened(client, "opening existing hosted Nix index state")?;
     client
         .with_cached(tool, system, now, consume)
         .map_err(|error| match error {

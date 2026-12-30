@@ -8,7 +8,7 @@ nixpkgs 1.0
 # Off by default. The error has the line to add.
 tool sample
 assert_fail_contains "mise install" 'set `"nix:sample" = { version = "1.0", build = true }`'
-assert_fail_contains "mise install" 'can take long and needs several GB'
+assert_fail_contains "mise install" 'can take hours and several GB'
 [[ ! -e $slot/1.0/bin ]] || fail "it was installed"
 
 # Only a boolean will do, also as the string that `mise use` writes.

@@ -280,13 +280,32 @@ fn check_existing(path: &Path, data: &Path, custom: bool) -> Result<()> {
 }
 
 pub(super) fn prepare_data() -> Result<()> {
+    create_data(*dirs::DATA)
+}
+
+fn create_data(data: &Path) -> Result<()> {
     // Prepare the same data directory mise uses for the install slot.
     // A restrictive mode also keeps fresh parent directories usable under umask 002.
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(*dirs::DATA)?;
-    Ok(())
+        .create(data)
+        .map_err(|error| match no_permission(data, &error) {
+            Some(message) => jdx_err::err!(message),
+            None => error.into(),
+        })
+}
+
+/// Which folder is not writable, if `error` says that `path` can't be created for that reason.
+pub(super) fn no_permission(path: &Path, error: &io::Error) -> Option<String> {
+    let folder = path.ancestors().skip(1).find(|folder| folder.is_dir());
+    (error.kind() == io::ErrorKind::PermissionDenied).then(|| {
+        format!(
+            "cannot create {}: no permission to write in {}",
+            crate::file::display_path(path),
+            crate::file::display_path(folder.unwrap_or(path))
+        )
+    })
 }
 
 // prepare_data creates missing directories with mode 0700. In a dry run,

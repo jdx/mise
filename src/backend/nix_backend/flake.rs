@@ -595,7 +595,7 @@ fn nixpkgs_attribute(output: &str) -> &str {
 }
 
 /// Quote a word in a command to copy into a shell.
-fn quoted(word: &str) -> String {
+pub(super) fn quoted(word: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || "/._-+@%,:".contains(c);
     if word.chars().all(plain) {
         word.to_string()
