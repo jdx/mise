@@ -154,6 +154,8 @@ pub struct Host {
     pub is_global_config: fn(&Path) -> bool,
     /// Whether the user has trusted the config file.
     pub is_trusted: fn(&Path) -> bool,
+    /// Whether mise was told not to load the config file, so the loaded configuration lacks it.
+    pub is_ignored_config: fn(&Path) -> bool,
     pub system_config_files: fn() -> IndexSet<PathBuf>,
     pub global_config_files: fn() -> IndexSet<PathBuf>,
     pub global_shared_config_path: fn() -> PathBuf,
@@ -217,6 +219,10 @@ pub fn is_global_config(path: &Path) -> bool {
 
 pub fn is_trusted(path: &Path) -> bool {
     (host().is_trusted)(path)
+}
+
+pub fn is_ignored_config(path: &Path) -> bool {
+    (host().is_ignored_config)(path)
 }
 
 pub fn system_config_files() -> IndexSet<PathBuf> {

@@ -277,6 +277,7 @@ pub fn register() {
         config_root: config_file::config_root::config_root,
         is_global_config: config::is_global_config,
         is_trusted: config_file::is_trusted,
+        is_ignored_config: |path| config::config_path_is_ignored(path, false),
         system_config_files: config::system_config_files,
         global_config_files: config::global_config_files,
         global_shared_config_path: config::global_shared_config_path,
