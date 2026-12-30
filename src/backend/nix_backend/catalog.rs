@@ -44,7 +44,7 @@ mod native;
 #[cfg(all(test, nix_store))]
 pub(super) use native::fallback_error;
 #[cfg(nix_store)]
-pub(super) use native::{explain_not_built, is_build, left_out, not_known, to_build};
+pub(super) use native::{explain_not_built, is_build, left_out, not_known, to_build, unfree};
 
 enum Record {
     Indexed(Box<InstallRecord>),
@@ -69,6 +69,10 @@ pub(super) struct Output {
     /// The cache did not have it when it was selected, so mise may build it.
     #[cfg(nix_store)]
     build: bool,
+    /// The unfree packages that it needs, itself included. The record in the lockfile covers
+    /// them, since its derivation can only be evaluated with the same ones.
+    #[cfg(nix_store)]
+    unfree: Vec<jdix_lib::nix::nixpkgs::Unfree>,
 }
 
 #[derive(Debug, Clone)]
@@ -431,6 +435,8 @@ impl Output {
             man: None,
             #[cfg(nix_store)]
             build: false,
+            #[cfg(nix_store)]
+            unfree: Vec::new(),
         })
     }
 
@@ -548,6 +554,12 @@ impl Output {
         let missing =
             tokio::task::spawn_blocking(move || super::install::is_missing(fetch, &path)).await??;
         Ok(self.with_build(missing))
+    }
+
+    /// The names of the unfree packages that it needs, itself included.
+    #[cfg(nix_store)]
+    pub(super) fn unfree_names(&self) -> Vec<String> {
+        self.unfree.iter().map(|p| p.name.clone()).collect()
     }
 
     /// The package, if it was selected by evaluating nixpkgs.

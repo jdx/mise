@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 pub(in crate::backend::nix_backend) struct Package {
     pub(in crate::backend::nix_backend) source: Source,
     pub(in crate::backend::nix_backend) record: Record,
+    /// The names of the unfree packages that it needs, itself included.
+    pub(in crate::backend::nix_backend) unfree: Vec<String>,
 }
 
 /// The result of [super::build].
@@ -117,7 +119,7 @@ fn build_blocking(package: &Package, go_env: &BTreeMap<String, String>) -> Resul
 /// for it.
 fn write_flake(package: &Package) -> Result<Project> {
     let record = &package.record;
-    let text = flake_text(record)?;
+    let text = flake_text(record, &package.unfree)?;
     let input = package.source.flake_input()?;
     let mut key = Sha256::new();
     for part in [&text, &input.lock] {
@@ -149,8 +151,8 @@ fn write(parent: &Path, path: &Path, text: &str) -> Result<()> {
 }
 
 /// Import nixpkgs exactly as the selection of the tool does.
-fn flake_text(record: &Record) -> Result<String> {
-    // The selection has checked both. They go into a string here, so check again.
+fn flake_text(record: &Record, unfree: &[String]) -> Result<String> {
+    // The selection has checked them all. They go into a string here, so check again.
     let plain = |text: &str| {
         !text.is_empty()
             && text
@@ -158,16 +160,26 @@ fn flake_text(record: &Record) -> Result<String> {
                 .all(|b| b.is_ascii_alphanumeric() || b"_+-'.".contains(&b))
     };
     ensure!(
-        plain(&record.system) && plain(&record.attr),
+        plain(&record.system) && plain(&record.attr) && unfree.iter().all(|name| plain(name)),
         "invalid nixpkgs attribute"
     );
+    // Without one, the text stays as earlier versions wrote it: finished builds belong to it.
+    let config = if unfree.is_empty() {
+        "{ }".to_owned()
+    } else {
+        format!(
+            "{{ allowUnfreePredicate = pkg: builtins.elem \
+             (pkg.pname or (builtins.parseDrvName pkg.name).name) [ \"{}\" ]; }}",
+            unfree.join("\" \"")
+        )
+    };
     Ok(format!(
         r#"# Written by mise to build nix:{attr}.
 {{
   inputs.nixpkgs = {{ url = "github:NixOS/nixpkgs"; flake = false; }};
   outputs = {{ nixpkgs, ... }}: {{
     packages.{system}.default =
-      (import nixpkgs {{ system = "{system}"; config = {{ }}; overlays = [ ]; }})."{path}";
+      (import nixpkgs {{ system = "{system}"; config = {config}; overlays = [ ]; }})."{path}";
   }};
 }}
 "#,
@@ -195,10 +207,25 @@ mod tests {
 
     #[test]
     fn the_flake_selects_only_a_plain_attribute() {
-        let text = flake_text(&record("python3Packages.pip")).unwrap();
-        assert!(text.contains(r#")."python3Packages"."pip";"#), "{text}");
+        let text = flake_text(&record("python3Packages.pip"), &[]).unwrap();
+        assert!(
+            text.contains(r#"config = { }; overlays = [ ]; })."python3Packages"."pip";"#),
+            "{text}"
+        );
         for attr in ["", "a\"b", "a${b}", "a b", "a\nb", "a\\b"] {
-            assert!(flake_text(&record(attr)).is_err(), "{attr:?}");
+            assert!(flake_text(&record(attr), &[]).is_err(), "{attr:?}");
+            let unfree = ["a".into(), attr.into()];
+            assert!(flake_text(&record("a"), &unfree).is_err(), "{attr:?}");
         }
+    }
+
+    #[test]
+    fn the_flake_allows_only_the_named_unfree_packages() {
+        let text = flake_text(&record("a"), &["a".into(), "b-c".into()]).unwrap();
+        assert!(
+            text.contains(r#".name) [ "a" "b-c" ]; }; overlays"#),
+            "{text}"
+        );
+        assert!(!text.contains("allowUnfree ="), "{text}");
     }
 }
