@@ -37,7 +37,9 @@ jobs:
 
   registry-ci:
     name: registry-ci
-    if: ${{ always() && !cancelled() && needs.trusted.result != 'cancelled' && needs.untrusted.result != 'cancelled' }}
+    # Runs even after a cancellation: this check is required, and GitHub counts a skipped
+    # one as passed, so auto-merge would merge without the results.
+    if: ${{ always() }}
     permissions: {}
     needs: [trusted, untrusted]
     runs-on: ubuntu-latest
