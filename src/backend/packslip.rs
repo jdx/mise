@@ -3784,11 +3784,11 @@ mod tests {
             Ok(stacker::remaining_stack())
         })
         .unwrap();
-        // Of the 2 MiB that a thread has, not even one copy of the future is used.
-        assert!(
-            left.is_none_or(|left| left > 2 * 1024 * 1024 - FUTURE),
-            "{left:?} bytes left"
-        );
+        // Compared with a thread that does nothing, not even one copy of the future is used.
+        let whole = std::thread::spawn(stacker::remaining_stack).join().unwrap();
+        if let (Some(whole), Some(left)) = (whole, left) {
+            assert!(left + FUTURE > whole, "{left} of {whole} bytes left");
+        }
     }
 
     #[test]
