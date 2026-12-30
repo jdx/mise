@@ -69,12 +69,16 @@ struct Passed {
 }
 
 impl Passed {
-    /// Whether the app still needs the signal `info`.
-    fn take(&mut self, info: &libc::siginfo_t) -> bool {
-        let new = !self.seen.contains(&info.si_signo);
-        self.seen.push(info.si_signo);
+    /// Whether the app still needs the signal `info`. If mise didn't ask, the signal went to
+    /// the whole group, and so to an app that is `in_group`.
+    fn take(&mut self, info: &libc::siginfo_t, in_group: bool) -> bool {
         // SAFETY: the kernel fills in the sender for this code.
-        new && info.si_code == libc::SI_QUEUE && unsafe { info.si_pid() } == self.mise
+        let asked = info.si_code == libc::SI_QUEUE && unsafe { info.si_pid() } == self.mise;
+        let new = !self.seen.contains(&info.si_signo);
+        if asked || in_group {
+            self.seen.push(info.si_signo);
+        }
+        asked && new
     }
 }
 
@@ -233,10 +237,13 @@ pub(super) fn supervise(mut args: std::env::ArgsOs) -> io::Result<()> {
             break status;
         }
         let info = next_signal(true).ok_or_else(io::Error::last_os_error)?;
-        if PASSED.contains(&info.si_signo) && passed.take(&info) {
-            // The app was not reaped, so the number is still its own.
+        // The app was not reaped, so the number is still its own.
+        let pid = app.id() as libc::pid_t;
+        // SAFETY: no memory is involved.
+        let in_group = unsafe { libc::getpgid(pid) == libc::getpgrp() };
+        if PASSED.contains(&info.si_signo) && passed.take(&info, in_group) {
             // SAFETY: no memory is involved.
-            unsafe { libc::kill(app.id() as libc::pid_t, info.si_signo) };
+            unsafe { libc::kill(pid, info.si_signo) };
         }
     };
     report.write_all(&status.into_raw().to_ne_bytes())?;

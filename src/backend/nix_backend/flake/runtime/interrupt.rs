@@ -283,17 +283,31 @@ struct Processes {
     all: BTreeMap<i32, Process>,
 }
 
+/// `None` if the process ended after the folder was read, or with `skip_unreadable` if it is
+/// one of another user that `hidepid` protects.
+fn shown(process: io::Result<Process>, skip_unreadable: bool) -> io::Result<Option<Process>> {
+    match process {
+        Err(err) if is_gone(&err) => Ok(None),
+        Err(err) if skip_unreadable && err.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        process => process.map(Some),
+    }
+}
+
 impl Processes {
     /// Every process there is, or an error if `/proc` hides some.
     fn read_all() -> io::Result<Self> {
         if hides_processes(&fs::read_to_string("/proc/self/mountinfo")?) {
             return Err(io::Error::other("/proc does not show all processes"));
         }
-        Self::read()
+        Self::table(false)
     }
 
-    /// The processes that `/proc` shows.
+    /// The processes that `/proc` shows and lets mise read.
     fn read() -> io::Result<Self> {
+        Self::table(true)
+    }
+
+    fn table(skip_unreadable: bool) -> io::Result<Self> {
         let own = std::process::id() as i32;
         // Another /proc numbers processes differently.
         if fs::read_link("/proc/self")?.as_os_str() != own.to_string().as_str() {
@@ -305,13 +319,8 @@ impl Processes {
             let Some(pid) = name.to_str().and_then(|name| name.parse().ok()) else {
                 continue;
             };
-            match Process::read(pid) {
-                Ok(process) => {
-                    all.insert(pid, process);
-                }
-                // It ended after the folder was read.
-                Err(err) if is_gone(&err) => {}
-                Err(err) => return Err(err),
+            if let Some(process) = shown(Process::read(pid), skip_unreadable)? {
+                all.insert(pid, process);
             }
         }
         Ok(Self { own, all })
@@ -545,6 +554,20 @@ mod tests {
             let mut all = strangers();
             all.insert(i32::MAX - 2, process(parent));
             assert!(table(all).any_descendant());
+        }
+    }
+
+    #[test]
+    fn only_a_signal_does_without_an_unreadable_process() {
+        let error = |code| Err(io::Error::from_raw_os_error(code));
+        for code in [libc::EPERM, libc::EACCES] {
+            assert!(shown(error(code), true).unwrap().is_none());
+            assert!(shown(error(code), false).is_err());
+        }
+        for skip in [true, false] {
+            assert!(shown(error(libc::ESRCH), skip).unwrap().is_none());
+            assert!(shown(error(libc::EMFILE), skip).is_err());
+            assert!(shown(Ok(process(1)), skip).unwrap().is_some());
         }
     }
 
