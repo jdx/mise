@@ -265,6 +265,13 @@ localized wrapper keeps its mise binary, installed tools, cache and state under
 config. Add `--windows` to also write `bin/mise.cmd` for Windows runners and
 contributors; it requires `--write`.
 
+This makes `./bin/mise` a setup of its own, so you can run the same command
+locally to reproduce a job without your global tools or config getting in the
+way. System config in `/etc/mise` still applies. The `mise` in your shell does
+not switch to the wrapper's version or see the tools it installed. To ask
+everyone who works on the project for a recent enough mise, set
+[`min_version`](/configuration.html#minimum-mise-version) instead.
+
 Run the wrapper for both installing and running, so that both use those
 directories. This example assumes a Node.js project with a committed
 `package-lock.json` and a `test` script:
@@ -284,9 +291,13 @@ generate it (the newest stable release older than
 [`self_update.minimum_release_age`](/configuration/settings.html#self_update.minimum_release_age),
 24h by default), or the release passed with `--version`. Regenerate and commit
 the wrapper to move to a newer release, or set `MISE_VERSION` when running it.
-`MISE_INSTALL_PATH` overrides where it keeps the binary. Without `--localize`,
-the wrapper uses the normal mise directories and keeps its binary under the
-data directory's `bootstrap/` subdirectory.
+`MISE_INSTALL_PATH` overrides where it keeps the binary.
+
+Without `--localize`, the wrapper uses the normal mise directories and global
+config, and keeps its binary under the data directory's `bootstrap/`
+subdirectory. On a machine that also has a newer mise, the pinned release then
+[shares config and state with it](/configuration.html#no-exact-mise-version), so
+prefer `--localize` for a wrapper people also run locally.
 
 If jobs install tools from private GitHub repositories or hit API rate limits,
 give mise a token; see [GitHub tokens](/dev-tools/github-tokens.html).

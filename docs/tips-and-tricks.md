@@ -63,12 +63,13 @@ and an `env` that supports `-S`, but not shell activation. Windows does not run
 shebang lines. To commit one wrapper per tool with more install options, use
 [tool stubs](/dev-tools/tool-stubs.html).
 
-### Let contributors run tasks without installing mise {#bootstrap-script}
+### Run tasks with a separate, pinned mise {#bootstrap-script}
 
 <a id="project-local-task-entrypoints"></a>
 
-Commit a `bin/mise` wrapper that downloads a pinned mise on first use, plus one
-script per task:
+For CI, for reproducing a CI run on your machine, or for a one-off run without
+installing mise, commit a `bin/mise` wrapper that downloads a pinned mise on
+first use, plus one script per task:
 
 ```sh
 mise generate install-script --localize --write bin/mise --windows
@@ -76,8 +77,11 @@ mise generate task-stubs --mise-bin ./bin/mise
 ```
 
 Commit `bin/` and add `.mise/` to `.gitignore`; the localized wrapper keeps
-mise, its tools and its cache there. Contributors then run `./bin/test` from
-the project root, or `.\bin\test.cmd` on Windows. `--windows` also writes
+mise, its tools and its cache there. Run a task with `./bin/test` from the
+project root, or `.\bin\test.cmd` on Windows. The wrapper ignores your global
+config, and the `mise` in your shell does not use the wrapper's tools or
+version. People who work on the project regularly should
+[install mise](/installing-mise.html) instead. `--windows` also writes
 `bin/mise.cmd`, which checks the downloaded `mise.exe` against a checksum
 recorded when you generated it. Regenerate the wrapper to move to a newer mise.
 
