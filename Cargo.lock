@@ -6283,8 +6283,7 @@ checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 [[package]]
 name = "jdix-conda"
 version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f26585f6f7333080d670c43cad43aef301186e531097f96400d3cf11c868107"
+source = "git+https://github.com/jdx/jdix?rev=f86fc5138a3a1796cd25225326ed06333756155b#f86fc5138a3a1796cd25225326ed06333756155b"
 dependencies = [
  "bzip2",
  "hex",
@@ -6304,8 +6303,7 @@ dependencies = [
 [[package]]
 name = "jdix-core"
 version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5bef75ee79bfabeb712ee40d7f168123d605f738fbd7f90067f95d70e373728"
+source = "git+https://github.com/jdx/jdix?rev=f86fc5138a3a1796cd25225326ed06333756155b#f86fc5138a3a1796cd25225326ed06333756155b"
 dependencies = [
  "http",
  "rustix 1.1.7",
@@ -6315,8 +6313,7 @@ dependencies = [
 [[package]]
 name = "jdix-env"
 version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a23847313676032a5919e60da2a003ec13a97d7dd58a7cfcedf22a3f28753846"
+source = "git+https://github.com/jdx/jdix?rev=f86fc5138a3a1796cd25225326ed06333756155b#f86fc5138a3a1796cd25225326ed06333756155b"
 dependencies = [
  "jdix-core",
  "sha2 0.11.3",
@@ -6325,8 +6322,7 @@ dependencies = [
 [[package]]
 name = "jdix-index"
 version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64df0b0f35362965fa08435e748da84a10eec40e181a577b0b9053c4f72a6312"
+source = "git+https://github.com/jdx/jdix?rev=f86fc5138a3a1796cd25225326ed06333756155b#f86fc5138a3a1796cd25225326ed06333756155b"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -6340,8 +6336,7 @@ dependencies = [
 [[package]]
 name = "jdix-lib"
 version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6db3b5e25dbdf426cc02b4c1982ac3f0532794d4e83a699ae90bb3824b637dcd"
+source = "git+https://github.com/jdx/jdix?rev=f86fc5138a3a1796cd25225326ed06333756155b#f86fc5138a3a1796cd25225326ed06333756155b"
 dependencies = [
  "getrandom 0.4.4",
  "jdix-core",
@@ -6360,8 +6355,7 @@ dependencies = [
 [[package]]
 name = "jdix-nix-build"
 version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1df82cecfe872f517d59e8aeddfec48ce65aca578d33644eb03b0147c330efa"
+source = "git+https://github.com/jdx/jdix?rev=f86fc5138a3a1796cd25225326ed06333756155b#f86fc5138a3a1796cd25225326ed06333756155b"
 dependencies = [
  "agent-bridle-fdguard",
  "base64 0.23.1",
@@ -6390,8 +6384,7 @@ dependencies = [
 [[package]]
 name = "jdix-nix-eval"
 version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed661d575d33ca01a3fe3eec2267392c74af16dcf879670dbf1587c970b8a574"
+source = "git+https://github.com/jdx/jdix?rev=f86fc5138a3a1796cd25225326ed06333756155b#f86fc5138a3a1796cd25225326ed06333756155b"
 dependencies = [
  "hex",
  "jdix-core",
@@ -6408,8 +6401,7 @@ dependencies = [
 [[package]]
 name = "jdix-relocate"
 version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2889c7c88dadf69b04a329e0dd0f07655d6c8ca3660e24b29ba5a3b5d8055960"
+source = "git+https://github.com/jdx/jdix?rev=f86fc5138a3a1796cd25225326ed06333756155b#f86fc5138a3a1796cd25225326ed06333756155b"
 dependencies = [
  "crc32fast",
  "data-encoding",
@@ -6430,8 +6422,7 @@ dependencies = [
 [[package]]
 name = "jdix-store"
 version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76586da4e2583e76abb0445c4964a3697254ac46af20af765cfd765d9010f8bc"
+source = "git+https://github.com/jdx/jdix?rev=f86fc5138a3a1796cd25225326ed06333756155b#f86fc5138a3a1796cd25225326ed06333756155b"
 dependencies = [
  "base64 0.23.1",
  "bzip2",
@@ -6440,7 +6431,7 @@ dependencies = [
  "flate2",
  "jdix-core",
  "log",
- "lzma-rust2 0.26.1",
+ "lzma-rust2 0.27.0",
  "rustix 1.1.7",
  "sha2 0.11.3",
  "tar",

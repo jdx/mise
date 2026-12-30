@@ -488,3 +488,15 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 
 [profile.dev]
 debug = 1
+
+# Until jdix 1.12.0 is released
+[patch.crates-io]
+jdix-lib = { git = "https://github.com/jdx/jdix", rev = "f86fc5138a3a1796cd25225326ed06333756155b" }
+jdix-conda = { git = "https://github.com/jdx/jdix", rev = "f86fc5138a3a1796cd25225326ed06333756155b" }
+jdix-core = { git = "https://github.com/jdx/jdix", rev = "f86fc5138a3a1796cd25225326ed06333756155b" }
+jdix-env = { git = "https://github.com/jdx/jdix", rev = "f86fc5138a3a1796cd25225326ed06333756155b" }
+jdix-index = { git = "https://github.com/jdx/jdix", rev = "f86fc5138a3a1796cd25225326ed06333756155b" }
+jdix-nix-build = { git = "https://github.com/jdx/jdix", rev = "f86fc5138a3a1796cd25225326ed06333756155b" }
+jdix-nix-eval = { git = "https://github.com/jdx/jdix", rev = "f86fc5138a3a1796cd25225326ed06333756155b" }
+jdix-relocate = { git = "https://github.com/jdx/jdix", rev = "f86fc5138a3a1796cd25225326ed06333756155b" }
+jdix-store = { git = "https://github.com/jdx/jdix", rev = "f86fc5138a3a1796cd25225326ed06333756155b" }
