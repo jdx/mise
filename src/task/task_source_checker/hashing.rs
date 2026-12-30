@@ -59,11 +59,13 @@ pub(super) fn file_metadatas(
         .iter()
         .partition(|p| is_glob_pattern(p) || has_escaped_bracket(p));
     // `?` and `[` are glob syntax to the matcher but can also be part of a file's name, so an
-    // entry with no other glob syntax is looked up both ways.
+    // entry with no other glob syntax is looked up both ways. A verbatim Windows path names one
+    // file, so it is only looked up as that.
     patterns.extend(
         paths
             .iter()
-            .filter(|path| names_contain(path, &['?', '[']) && globset::Glob::new(path).is_ok()),
+            .filter(|path| !is_verbatim(path) && path.contains(['?', '[']))
+            .filter(|path| globset::Glob::new(path).is_ok()),
     );
 
     let mut metadatas = BTreeMap::new();
@@ -109,7 +111,7 @@ pub(super) fn file_metadatas(
 
     for path in paths {
         // No file on Windows has a `?` in its name, and looking one up is an error there.
-        if cfg!(windows) && names_contain(path, &['?']) {
+        if cfg!(windows) && !is_verbatim(path) && path.contains('?') {
             continue;
         }
         let file = resolve_task_path(root, path);
@@ -130,12 +132,12 @@ pub(super) fn file_metadatas(
     Ok(metadatas)
 }
 
-/// Whether a file or directory name in `path` holds one of `chars`. The prefix of a Windows
-/// path is no name: a verbatim one (`\\?\C:`) always holds a `?`.
-fn names_contain(path: &str, chars: &[char]) -> bool {
-    Path::new(path).components().any(|component| {
-        matches!(component, Component::Normal(name) if name.to_string_lossy().contains(chars))
-    })
+/// Whether `path` is a verbatim Windows path (`\\?\C:\dir`), as `canonicalize` returns there.
+fn is_verbatim(path: &str) -> bool {
+    matches!(
+        Path::new(path).components().next(),
+        Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+    )
 }
 
 /// The metadata of a file a walk or a literal path listed. A file that is not there, or a
@@ -482,7 +484,13 @@ mod tests {
     fn a_verbatim_path_names_its_file() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
-        for name in ["a.ts", "b[1].ts"] {
+        // The names `b[1].ts` and `c[1]` would match as patterns.
+        fs::create_dir_all(root.join("c1"))?;
+        fs::create_dir_all(root.join("c[1]"))?;
+        for sibling in ["b1.ts", "c1/d.ts"] {
+            fs::write(root.join(sibling), "")?;
+        }
+        for name in ["a.ts", "b[1].ts", "c[1]/d.ts"] {
             fs::write(root.join(name), "")?;
             let file = root.join(name).canonicalize()?;
             let source = file.to_string_lossy().into_owned();
