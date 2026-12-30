@@ -115,6 +115,9 @@ in {
     echo "$line" > $out/share/data
     b tar xf ${./sample.tar} -C $out/bin
   '') // { version = "1"; meta.mainProgram = "sample"; };
+  # Needs the same modules and is never done.
+  gotool-endless = sh "mise-e2e-gotool-endless-1" "read line < ${goModules}/modules.txt; while :; do :; done"
+    // { version = "1"; };
   licensed = unfree "mise-e2e-licensed" [ { fullName = "Example Source License 1.1"; } ] (bb + ''
     b mkdir -p $out/bin $out/share
     read line < ${driver}
