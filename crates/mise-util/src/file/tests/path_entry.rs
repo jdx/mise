@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn windows_drive_mounts_are_recognized() {
     for p in ["/mnt/c", "/mnt/c/Windows/System32", "/mnt/D/tools"] {
-        assert!(is_windows_drive_mount(Path::new(p)), "{p}");
+        assert!(is_on_windows_drive(Path::new(p), &[]), "{p}");
     }
     for p in [
         "/mnt",
@@ -15,7 +15,43 @@ fn windows_drive_mounts_are_recognized() {
         "/mnt/c/mise/../custom-bin",
         "/mnt/c/..",
     ] {
-        assert!(!is_windows_drive_mount(Path::new(p)), "{p}");
+        assert!(!is_on_windows_drive(Path::new(p), &[]), "{p}");
+    }
+}
+
+#[test]
+fn windows_drives_are_found_where_wsl_mounted_them() {
+    // From WSL 2 with `root=/` in /etc/wsl.conf, shortened, and a WSL 1 line.
+    let mounts = windows_mounts(
+        r"/dev/sdd / ext4 rw,relatime 0 0
+drivers /usr/lib/wsl/drivers 9p ro,nosuid,aname=drivers;fmask=222;dmask=222,trans=fd 0 0
+C:\134 /c 9p rw,noatime,aname=drvfs;path=C:\;uid=0;gid=0;symlinkroot=/,trans=fd 0 0
+D:\134 /my\040drives/d 9p rw,noatime,aname=drvfs;path=D:\;uid=0,trans=fd 0 0
+E: /e drvfs rw,noatime,uid=0 0 0
+broken
+",
+    );
+    assert_eq!(
+        mounts,
+        ["/c", "/my drives/d", "/e"].map(PathBuf::from).to_vec()
+    );
+    for p in [
+        "/c",
+        "/c/Windows/System32",
+        "/my drives/d/x",
+        "/e/x",
+        "/mnt/c/x",
+    ] {
+        assert!(is_on_windows_drive(Path::new(p), &mounts), "{p}");
+    }
+    for p in [
+        "/cc/x",
+        "/usr/lib/wsl/drivers",
+        "/f/x",
+        "/c/../usr/bin",
+        "c/x",
+    ] {
+        assert!(!is_on_windows_drive(Path::new(p), &mounts), "{p}");
     }
 }
 

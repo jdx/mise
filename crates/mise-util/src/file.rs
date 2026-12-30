@@ -2902,19 +2902,20 @@ fn resolve_below_cached_ancestor(_path: &Path) -> Vec<(PathBuf, PathBuf)> {
 
 /// Canonicalize a PATH entry for comparison against mise-managed directories.
 ///
-/// Under WSL the default Windows PATH interop appends folders on `/mnt/<drive>`
-/// (a 9p mount where every path component costs a round trip to Windows), and
-/// resolving each of them added roughly half a second to every `mise activate`
-/// and `hook-env`. So their literal path is returned as the comparison key instead
-/// of resolving them. The literal path still matches a mise directory that itself
-/// lives on a drive mount (e.g. an install root symlinked to `/mnt/c`).
+/// Under WSL the default Windows PATH interop appends folders on the Windows drives,
+/// at `/mnt/<drive>` unless `/etc/wsl.conf` moves them. Every path component there
+/// costs a round trip to Windows, and resolving those folders added roughly half a
+/// second to every `mise activate` and `hook-env`. So their literal path is returned
+/// as the comparison key instead of resolving them. The literal path still matches a
+/// mise directory that itself lives on a drive mount (e.g. an install root symlinked
+/// to `/mnt/c`).
 ///
 /// The cost is that a symlink on a drive mount to a mise-managed directory is not
 /// recognized as one, and keeps its place on PATH. That is unsupported: PATH has to
 /// name the managed directory itself. Telling such a link apart takes the very
 /// lookups this avoids.
 pub fn canonicalize_path_entry(path: &Path) -> Option<PathBuf> {
-    if is_windows_drive_mount(path) && in_wsl() {
+    if in_wsl() && is_on_windows_drive(path, &WINDOWS_MOUNTS) {
         return Some(path.to_path_buf());
     }
     canonicalize_cached(path)
@@ -2936,22 +2937,56 @@ fn in_wsl() -> bool {
     *WSL
 }
 
-/// True for `/mnt/<drive letter>/...` without `..` components, which could
-/// lead out of the mount and so still need resolving.
-fn is_windows_drive_mount(path: &Path) -> bool {
+/// Where WSL mounted Windows folders. `[automount] root` in `/etc/wsl.conf` moves the
+/// drives, and the mount table says where they are without asking Windows.
+static WINDOWS_MOUNTS: Lazy<Vec<PathBuf>> = Lazy::new(|| {
+    fs::read("/proc/mounts")
+        .map(|table| windows_mounts(&String::from_utf8_lossy(&table)))
+        .unwrap_or_default()
+});
+
+/// The mount points in a `/proc/mounts` table that hold Windows folders: `9p` with
+/// `aname=drvfs` on WSL 2, and `drvfs` itself on WSL 1.
+fn windows_mounts(table: &str) -> Vec<PathBuf> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ').skip(1);
+            let (dir, kind, options) = (fields.next()?, fields.next()?, fields.next()?);
+            let is_windows = kind == "drvfs"
+                || kind == "9p"
+                    && options
+                        .split([',', ';'])
+                        .any(|option| option == "aname=drvfs");
+            // The kernel escapes what would break the format. The backslash goes last, so
+            // that one in a name does not start another escape.
+            is_windows.then(|| {
+                dir.replace("\\040", " ")
+                    .replace("\\011", "\t")
+                    .replace("\\012", "\n")
+                    .replace("\\134", "\\")
+                    .into()
+            })
+        })
+        .collect()
+}
+
+/// True for a path in one of `mounts` or `/mnt/<drive letter>`, where WSL mounts drives
+/// by default, without `..` components, which could lead out of the mount and so still
+/// need resolving.
+fn is_on_windows_drive(path: &Path, mounts: &[PathBuf]) -> bool {
     use std::path::Component;
-    let mut components = path.components();
-    if components.next() != Some(Component::RootDir) {
-        return false;
-    }
-    if components.next() != Some(Component::Normal("mnt".as_ref())) {
-        return false;
-    }
-    matches!(
-        components.next(),
-        Some(Component::Normal(drive))
-            if drive.len() == 1 && drive.as_encoded_bytes()[0].is_ascii_alphabetic()
-    ) && components.all(|c| c != Component::ParentDir)
+    let on_default_mount = || {
+        path.strip_prefix("/mnt").is_ok_and(|rest| {
+            matches!(
+                rest.components().next(),
+                Some(Component::Normal(drive))
+                    if drive.len() == 1 && drive.as_encoded_bytes()[0].is_ascii_alphabetic()
+            )
+        })
+    };
+    (on_default_mount() || mounts.iter().any(|mount| path.starts_with(mount)))
+        && path.components().all(|c| c != Component::ParentDir)
 }
 
 /// Canonicalize a path using the process cache, falling back to the original
