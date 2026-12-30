@@ -232,7 +232,10 @@ fn other_system(attr: &str, refusal: &str) -> Option<String> {
         let all = platforms.iter().all(|platform| platform.ends_with(kernel));
         !platforms.is_empty() && all && !own.ends_with(kernel)
     };
-    let where_ = if only("-darwin") {
+    let intel_macs = !platforms.is_empty() && platforms.iter().all(|p| *p == "x86_64-darwin");
+    let where_ = if intel_macs {
+        "only for Intel Macs"
+    } else if only("-darwin") {
         "only for macOS"
     } else if only("-linux") {
         "only for Linux"
@@ -1604,6 +1607,13 @@ mod tests {
                 "aarch64-darwin",
                 linux,
                 "nix:k is only for Linux",
+            ),
+            (
+                "i",
+                "i-1",
+                "aarch64-darwin",
+                r#""x86_64-darwin""#,
+                "nix:i is only for Intel Macs",
             ),
             // Marked as bad there, or another processor.
             (

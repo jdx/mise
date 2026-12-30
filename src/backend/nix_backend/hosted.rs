@@ -121,15 +121,13 @@ fn check_state(folder: &Path, meta: &fs::Metadata) -> Result<()> {
 }
 
 /// Why `folder`, which `owner` owns, can't have mise's state for `user`, and what to do. This has
-/// no command that changes the owner: the folder can be one that others need, such as /usr/share.
+/// no command that changes the folder: it can be one that others need, such as /usr/share or /tmp.
 fn not_yours(folder: &Path, owner: u32, user: u32, sudo: bool) -> String {
-    const OWN: &str = "Set MISE_STATE_DIR to a folder of your own";
     let name = display_path(folder);
     if owner == user {
         return format!(
-            "other users can write to {name}, which mise needs for its state. Run \
-             `chmod go-w {}`, or set MISE_STATE_DIR to a folder that only you can write to",
-            super::flake::quoted(&folder.to_string_lossy())
+            "other users can write to {name}, which mise needs for its state. Set MISE_STATE_DIR \
+             to a folder that only you can write to"
         );
     }
     let who = |id| match id {
@@ -145,7 +143,7 @@ fn not_yours(folder: &Path, owner: u32, user: u32, sudo: bool) -> String {
     if user == 0 && sudo {
         format!("{belongs}. Run mise without `sudo`, or use `sudo -H` to install for root")
     } else {
-        format!("{belongs}. {OWN}")
+        format!("{belongs}. Set MISE_STATE_DIR to a folder of your own")
     }
 }
 

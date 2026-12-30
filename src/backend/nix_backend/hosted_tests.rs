@@ -241,7 +241,15 @@ fn a_state_folder_of_somebody_else_says_what_to_do() {
         // It can be a system folder.
         assert!(!message.contains("chown"), "{message}");
     }
-    assert!(said(1000, 1000, false).contains("`chmod go-w '/h/a b/mise'`"));
+    // The same for /tmp, which root owns and everybody needs.
+    for user in [0, 1000] {
+        let message = said(user, user, false);
+        assert!(
+            message.starts_with("other users can write to "),
+            "{message}"
+        );
+        assert!(message.contains("MISE_STATE_DIR") && !message.contains("chmod"));
+    }
     let error = opened(Err(Untrusted("only this".into()).into()), "opening");
     assert_eq!(format!("{:#}", error.err().unwrap()), "only this");
 }
