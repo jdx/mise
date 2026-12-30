@@ -1797,9 +1797,7 @@ async fn load_task_file(
     }
     let declaration_hash = blake3::hash(raw.as_bytes());
     let mut tasks = toml::from_str::<Tasks>(&raw)
-        .map_err(|err| {
-            config_file::diagnostic::hide_linked_source_below(err, &raw, path, config_root)
-        })
+        .map_err(|err| config_file::diagnostic::task_file_error(err, &raw, path, config_root))
         .wrap_err_with(|| format!("Error parsing task file: {}", display_path(path)))?
         .0;
     for (name, task) in &mut tasks {

@@ -100,6 +100,7 @@ export const values: Record<string, string> = {
   "tools.<cargo:…>.crate": '"cargo-edit"',
   "tools.<cargo:…>.registry": '"my-registry"',
   "tools.<cargo:…>.locked": "false",
+  "tools.<npm:…>.with": '["textlint-rule-no-todo@2.0.1"]',
   "tools.<npm:…>.allow_builds": '["esbuild"]',
   "tools.<npm:…>.trust_policy_excludes": '["chokidar@4.0.0"]',
   "tools.<npm:…>.allow_low_downloads": "true",

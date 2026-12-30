@@ -2349,10 +2349,42 @@ fn is_current_owned_mise_shim(path: &Path, mise_bin: &Path) -> Result<bool> {
         return Ok(true);
     }
     let target = resolved_symlink_target(path)?.expect("symlink target");
-    // Raw path equality is deliberate. A shim that points through to the same
-    // binary but bypasses the stable package-manager launcher must be migrated
-    // before the versioned path disappears during an upgrade.
-    Ok(file::paths_eq(&target, mise_bin))
+    Ok(is_same_launcher(&target, mise_bin))
+}
+
+/// The standard directories for executables. Merged-usr distributions make some of them links to
+/// others (`/usr/sbin -> bin`), so which one mise is found in depends only on the order of PATH.
+const SYSTEM_BIN_DIRS: [&str; 6] = [
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+];
+
+/// Whether a shim that points at `target` is as good as one that points at `mise_bin`.
+///
+/// Resolving both paths would be too loose. A shim that points through to the same binary but
+/// bypasses the stable package-manager launcher must be migrated before the versioned path
+/// disappears during an upgrade, and the same goes for a versioned directory behind a `current`
+/// link. The paths therefore have to be equal, or the same file name in two system directories
+/// that are one directory: an upgrade removes neither of those.
+fn is_same_launcher(target: &Path, mise_bin: &Path) -> bool {
+    is_same_launcher_in(target, mise_bin, &SYSTEM_BIN_DIRS.map(Path::new))
+}
+
+fn is_same_launcher_in(target: &Path, mise_bin: &Path, system_dirs: &[&Path]) -> bool {
+    if file::paths_eq(target, mise_bin) {
+        return true;
+    }
+    let (Some(target_dir), Some(mise_dir)) = (target.parent(), mise_bin.parent()) else {
+        return false;
+    };
+    target.file_name() == mise_bin.file_name()
+        && system_dirs.contains(&target_dir)
+        && system_dirs.contains(&mise_dir)
+        && file::same_file(target_dir, mise_dir)
 }
 
 pub(crate) fn list_executables_in_dir(dir: &Path) -> Result<HashSet<String>> {
@@ -5284,6 +5316,35 @@ mod tests {
         let (missing, extra) = calculate_shim_diffs(&actual, &desired, false);
         assert_eq!(missing, BTreeSet::from(["node".to_string()]));
         assert!(extra.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_launcher_through_merged_system_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = |name: &str| root.path().join(name);
+        for name in ["usr/bin", "usr/local/bin", "opt/mise/1"] {
+            fs::create_dir_all(dir(name)).unwrap();
+        }
+        fs::write(dir("usr/bin/mise"), "mise").unwrap();
+        fs::write(dir("opt/mise/1/mise"), "mise").unwrap();
+        symlink("bin", dir("usr/sbin")).unwrap();
+        symlink("1", dir("opt/mise/current")).unwrap();
+        symlink(dir("usr/bin/mise"), dir("usr/local/bin/mise")).unwrap();
+        let system_dirs = [dir("usr/bin"), dir("usr/sbin"), dir("usr/local/bin")];
+        let system_dirs = system_dirs.each_ref().map(PathBuf::as_path);
+        let same = |a: &str, b: &str| is_same_launcher_in(&dir(a), &dir(b), &system_dirs);
+
+        assert!(same("usr/bin/mise", "usr/sbin/mise"));
+        assert!(same("usr/sbin/mise", "usr/bin/mise"));
+        // Another file name in the same directory is another launcher.
+        assert!(!same("usr/bin/mise-1", "usr/sbin/mise"));
+        // These are two directory entries, and one can go away without the other.
+        assert!(!same("usr/bin/mise", "usr/local/bin/mise"));
+        // An upgrade removes the versioned directory, so its shims have to move to the link.
+        assert!(!same("opt/mise/1/mise", "opt/mise/current/mise"));
     }
 
     #[test]

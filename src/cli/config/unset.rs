@@ -96,7 +96,8 @@ impl ConfigUnset {
         let Some(raw) = crate::file::read_config_to_string_if_exists(&file)? else {
             bail!("config file not found: {}", display_path(&file));
         };
-        let config: toml::Table = toml::from_str(&raw)?;
+        let config: toml::Table = toml::from_str(&raw)
+            .map_err(|err| crate::config::config_file::diagnostic::hide_in_safe_mode(err, &file))?;
         let path = super::keys::rejoin(super::keys::split_keys(&self.key), |path| {
             get(&config, path).is_some()
         });

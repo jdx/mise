@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+
+# `with = [...]` on an npm: tool installs other packages beside it, so that a
+# tool which loads plugins from its own install directory finds them.
+cat >mise.toml <<'EOF2'
+[tools]
+node = "20.11.1"
+"npm:cowsay" = { version = "1.6.0", with = ["semver@7.6.3", "is-number@^7"] }
+EOF2
+mise install
+
+install_dir="$(mise where npm:cowsay)"
+# Resolve from the real directory of the tool, as its own `require` does.
+cat >resolve.js <<'EOF2'
+const fs = require("fs");
+const { createRequire } = require("module");
+const [dir, name] = process.argv.slice(2);
+const pkg = fs.realpathSync(`${dir}/node_modules/cowsay/package.json`);
+console.log(createRequire(pkg)(`${name}/package.json`).version);
+EOF2
+assert "mise x -- node resolve.js '$install_dir' semver" "7.6.3"
+assert "mise x -- node resolve.js '$install_dir' is-number" "7.0.0"
+
+# Only the tool's own commands are exposed.
+assert_contains "mise x -- cowsay with" "with"
+assert_succeed "test -e '$install_dir/node_modules/.bin/cowsay'"
+assert_fail "test -e '$install_dir/node_modules/.bin/semver'"
+assert_succeed "test -e '$MISE_DATA_DIR/shims/cowsay'"
+assert_fail "test -e '$MISE_DATA_DIR/shims/semver'"
+
+# Without the option the packages are not there, and the two installs are
+# separate, so neither project changes the other's.
+mkdir plain
+cat >plain/mise.toml <<'EOF2'
+[tools]
+"npm:cowsay" = "1.6.0"
+EOF2
+mise -C plain install
+plain_dir="$(mise -C plain where npm:cowsay)"
+assert_not_contains "echo '$plain_dir/'" "$install_dir/"
+assert_fail "mise x -- node resolve.js '$plain_dir' semver"
+assert "mise where npm:cowsay" "$install_dir"
+
+# A prefix request does not take a copy made for another list.
+cat >plain/mise.toml <<'EOF2'
+[tools]
+"npm:cowsay" = { version = "1.6", with = ["semver@7.6.2"] }
+EOF2
+mise -C plain install
+other_dir="$(mise -C plain where npm:cowsay)"
+assert "mise x -- node resolve.js '$other_dir' semver" "7.6.2"
+assert "mise x -- node resolve.js '$install_dir' semver" "7.6.3"
+
+# Adding the option to a tool that is already installed without it installs the
+# copy that has the packages.
+mkdir added
+cat >added/mise.toml <<'EOF2'
+[tools]
+"npm:cowsay" = "1.5.0"
+EOF2
+mise -C added install
+cat >added/mise.toml <<'EOF2'
+[tools]
+"npm:cowsay" = { version = "1.5.0", with = ["semver@7.6.3"] }
+EOF2
+mise -C added install
+added_dir="$(mise -C added where npm:cowsay)"
+assert "mise x -- node resolve.js '$added_dir' semver" "7.6.3"
+
+# mise.lock records the packages, and a locked install replays them.
+mkdir locked
+cat >locked/mise.toml <<'EOF2'
+[tools]
+node = "20.11.1"
+"npm:cowsay" = { version = "1.6.0", with = ["semver@^7.6.0"] }
+EOF2
+mise -C locked lock
+assert_contains "cat locked/mise.lock" 'semver@^7.6.0'
+assert_contains "cat locked/.mise/locks/npm-cowsay/*/aube-lock.yaml" "specifier: ^7.6.0"
+MISE_LOCKFILE=1 mise -C locked install --locked
+locked_dir="$(MISE_LOCKFILE=1 mise -C locked where npm:cowsay)"
+assert_contains "mise x -- node resolve.js '$locked_dir' semver" "7."
+assert_fail "test -e '$locked_dir/node_modules/.bin/semver'"
+assert_contains "MISE_LOCKFILE=1 mise -C locked x -- cowsay locked" "locked"
+
+# Changing the list needs a new graph.
+sed -i.bak 's/7.6.0/7.5.0/' locked/mise.toml
+assert_fail_contains "MISE_LOCKFILE=1 mise -C locked install --locked" "npm:cowsay@1.6.0 is not in the lockfile"
+
+# Only registry packages are accepted, and only by the embedded installer.
+assert_fail_contains "MISE_NPM_PACKAGE_MANAGER=npm mise install --force" "needs the embedded aube installer"
+assert_fail_contains "MISE_NPM_PACKAGE_MANAGER=npm mise install --force --dry-run" "needs the embedded aube installer"
+# A tool that is installed already needs no installer.
+assert_succeed "MISE_NPM_PACKAGE_MANAGER=npm mise install"
+assert_succeed "MISE_NPM_PACKAGE_MANAGER=npm mise install --dry-run"
+assert_fail_contains "mise install 'npm:cowsay[with=github:owner/repo]@1.5.0'" "is not an npm registry package"
+
+# A tarball URL has no dependency graph to pin a range, so locked mode refuses
+# one, in a dry run and in `mise lock --check` too.
+mkdir tarball
+cat >tarball/mise.toml <<'EOF2'
+[tools."npm:https://registry.npmjs.org/cowsay/-/cowsay-1.6.0.tgz"]
+version = "latest"
+with = ["semver@^7"]
+EOF2
+export MISE_LOCKFILE=1
+mise -C tarball lock
+tarball="npm:https://registry.npmjs.org/cowsay/-/cowsay-1.6.0.tgz"
+assert_fail_contains "mise -C tarball lock --check" "give it an exact version"
+assert_fail_contains "mise -C tarball install --locked --dry-run '$tarball'" "give it an exact version"
+assert_fail_contains "mise -C tarball install --locked '$tarball'" "give it an exact version"
+sed -i.bak 's/semver@^7/semver@7.6.3/' tarball/mise.toml
+mise -C tarball lock
+assert_succeed "mise -C tarball lock --check"

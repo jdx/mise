@@ -186,6 +186,25 @@ include '"tools/absent.toml"'
 assert_contains "MISE_SAFE=1 mise lock --platform linux-x64 2>&1" "is not a file"
 assert_succeed "diff expected.lock mise.lock"
 
+echo "=== a broken file of the checkout is an error that does not quote it ==="
+# A job can write a secret into the checkout, and the project's author may see its log.
+echo '//registry.npmjs.org/:_authToken=s3cr3t' >.npmrc
+printf 'NAME="a b"\nTOKEN=s3cr3t\n' >.env
+echo 'tools = "s3cr3t"' >tools/type.toml
+echo 's3cr3t = "s3cr3t"' >tools/key.toml
+printf 'min_version = { soft = "9999.0.0-s3cr3t" }\ntools = "bad"\n' >tools/version.toml
+ln -s ../.npmrc tools/link.toml
+for file in .npmrc .env tools/type.toml tools/key.toml tools/version.toml tools/link.toml; do
+  include "\"$file\""
+  assert_fail_contains "mise ls 2>&1" "s3cr3t" # control
+  for command in ls "lock --platform linux-x64" "env -s bash" "hook-env -s bash" config doctor; do
+    assert_not_contains "MISE_SAFE=1 MISE_TRACE=1 mise $command 2>&1 || true" "s3cr3t"
+  done
+  assert_fail_contains "MISE_SAFE=1 mise ls 2>&1" "invalid config include $file of"
+  assert_succeed "diff expected.lock mise.lock"
+done
+rm tools/link.toml
+
 # root can read every file
 if [[ $(id -u) != 0 ]]; then
   printf '[tools]\njq = "1.6"\n' >tools/unreadable.toml

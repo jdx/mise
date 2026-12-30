@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::{fmt::Debug, sync::Arc};
 use tokio::sync::Mutex as TokioMutex;
+use xx::regex;
 
 /// Tolerance applied when converting an absolute `before_date` back to a
 /// relative duration for CLI flags. This ensures that a user-supplied
@@ -42,6 +43,8 @@ use tokio::sync::Mutex as TokioMutex;
 const BEFORE_DATE_TOLERANCE_SECS: u64 = 60;
 const NPM_ALLOW_SCRIPTS_VERSION: &str = "11.16.0";
 const NPM_MIN_RELEASE_AGE_VERSION: &str = "11.10.0";
+/// The `name` in the manifest mise writes for an embedded-aube install.
+pub(crate) const AUBE_PROJECT_NAME: &str = "mise-npm-install";
 const AUBE_PROGRAM: &str = if cfg!(windows) { "aube.exe" } else { "aube" };
 const BUN_MIN_RELEASE_AGE_VERSION: &str = "1.3.0";
 const NPM_IGNORE_SCRIPTS_ARG: &str = "--ignore-scripts=true";
@@ -471,6 +474,185 @@ fn validate_registry_version(name: &str, version: &str) -> Result<()> {
     Ok(())
 }
 
+/// A package the `with` option installs beside the tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WithPackage {
+    name: String,
+    /// The version, range or dist-tag. A package given without one is `latest`.
+    requirement: String,
+}
+
+impl WithPackage {
+    /// Parse `name` or `name@version`. Like a tool's own version, which can
+    /// come from a config nobody trusted, it has to name a registry package:
+    /// an alias, URL, path or Git source would fetch code from elsewhere.
+    fn parse(spec: &str) -> Result<Self> {
+        let spec = spec.trim();
+        // A scoped name starts with an `@` of its own.
+        let (name, requirement) = match spec.char_indices().skip(1).find(|(_, c)| *c == '@') {
+            Some((at, _)) => (&spec[..at], spec[at + 1..].trim()),
+            None => (spec, "latest"),
+        };
+        let valid_name =
+            regex!(r"^(@[A-Za-z0-9~_-][A-Za-z0-9._~-]*/)?[A-Za-z0-9~_-][A-Za-z0-9._~-]*$");
+        if !valid_name.is_match(name) || validate_registry_version(name, requirement).is_err() {
+            jdx_err::bail!(
+                "with: {:?} is not an npm registry package, such as \"name\" or \"@scope/name@1.2.3\"",
+                redact_credentials(spec)
+            );
+        }
+        Ok(Self {
+            name: name.to_string(),
+            requirement: requirement.to_string(),
+        })
+    }
+
+    fn is_exact(&self) -> bool {
+        versions::SemVer::new(&self.requirement).is_some()
+    }
+
+    fn spec(&self) -> String {
+        format!("{}@{}", self.name, self.requirement)
+    }
+}
+
+/// Whether an embedded-aube install holds `with` packages: its manifest then
+/// has root dependencies besides the tool.
+pub(crate) fn holds_with_packages(install_path: &Path) -> bool {
+    std::fs::read_to_string(install_path.join("package.json"))
+        .ok()
+        .and_then(|manifest| serde_json::from_str::<Value>(&manifest).ok())
+        .is_some_and(|manifest| {
+            manifest["name"] == AUBE_PROJECT_NAME
+                && manifest["dependencies"]
+                    .as_object()
+                    .is_some_and(|dependencies| dependencies.len() > 1)
+        })
+}
+
+/// The commands aube links for a root dependency in `node_modules`: its own, and
+/// those of the packages bundled in its tarball.
+fn package_bin_names(node_modules: &Path, package: &str) -> Result<Vec<String>> {
+    fn declared(manifest: &Value, package: &str) -> Vec<String> {
+        match manifest.get("bin") {
+            Some(Value::String(_)) => {
+                vec![package.rsplit('/').next().unwrap_or(package).to_string()]
+            }
+            Some(Value::Object(bins)) => bins.keys().cloned().collect(),
+            _ => vec![],
+        }
+    }
+    let dir = node_modules.join(package);
+    let manifest: Value =
+        serde_json::from_str(&crate::file::read_to_string(dir.join("package.json"))?)?;
+    let mut bins = declared(&manifest, package);
+    // npm accepts both spellings, and `true` for every dependency.
+    let bundled: Vec<&str> = match manifest
+        .get("bundledDependencies")
+        .or_else(|| manifest.get("bundleDependencies"))
+    {
+        Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect(),
+        Some(Value::Bool(true)) => manifest
+            .get("dependencies")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|dependencies| dependencies.keys().map(String::as_str))
+            .collect(),
+        _ => vec![],
+    };
+    for name in bundled {
+        // Like aube, skip one whose manifest is missing or unreadable.
+        let path = dir.join("node_modules").join(name).join("package.json");
+        if let Some(manifest) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|contents| serde_json::from_str::<Value>(&contents).ok())
+        {
+            bins.extend(declared(&manifest, name));
+        }
+    }
+    Ok(bins)
+}
+
+/// The files aube writes to `.bin` for the command `bin`, spelled so that two
+/// names for one file on a case-insensitive filesystem are equal.
+fn bin_link_files(bin: &str) -> Vec<String> {
+    let extensions: &[&str] = if cfg!(windows) {
+        &["", ".cmd", ".ps1"]
+    } else {
+        &[""]
+    };
+    extensions
+        .iter()
+        .map(|extension| bin_file_key(&format!("{bin}{extension}")))
+        .collect()
+}
+
+fn bin_file_key(file_name: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        file_name.to_lowercase()
+    } else {
+        file_name.to_string()
+    }
+}
+
+/// Remove the commands of the `with` packages from an embedded-aube install.
+///
+/// aube links the commands of every root dependency into `node_modules/.bin`,
+/// which is what mise puts on PATH, and only the tool's own belong there.
+fn unlink_with_bins(install_path: &Path, with: &[WithPackage]) -> Result<()> {
+    if with.is_empty() {
+        return Ok(());
+    }
+    let node_modules = install_path.join("node_modules");
+    // The tool is every other root dependency, since a tarball's name is only
+    // known once aube has recorded it.
+    let manifest: Value = serde_json::from_str(&crate::file::read_to_string(
+        install_path.join("package.json"),
+    )?)?;
+    let own = manifest
+        .get("dependencies")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|dependencies| dependencies.keys())
+        .filter(|name| !with.iter().any(|package| package.name == **name))
+        .collect::<Vec<_>>();
+    if own.is_empty() {
+        // The package of a tarball URL, which `with_packages` cannot name yet.
+        jdx_err::bail!("with lists the tool's own package");
+    }
+    let mut own_files = HashSet::new();
+    for name in own {
+        for bin in package_bin_names(&node_modules, name)? {
+            own_files.extend(bin_link_files(&bin));
+        }
+    }
+    let mut unlink = HashSet::new();
+    for package in with {
+        for bin in package_bin_names(&node_modules, &package.name)? {
+            let files = bin_link_files(&bin);
+            if files.iter().any(|file| own_files.contains(file)) {
+                // Either of the two may have been linked last.
+                jdx_err::bail!(
+                    "with: {} installs a {bin:?} command, which the tool has too",
+                    package.name
+                );
+            }
+            unlink.extend(files);
+        }
+    }
+    let bin_dir = node_modules.join(".bin");
+    if unlink.is_empty() || !bin_dir.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(&bin_dir)? {
+        let entry = entry?;
+        if unlink.contains(&bin_file_key(&entry.file_name().to_string_lossy())) {
+            crate::file::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn git_package_install_spec(name: &str, version: &str, has_checksum: bool) -> Result<String> {
     validate_git_alias(name)?;
     if has_checksum {
@@ -730,6 +912,25 @@ impl<'a> NpmOptions<'a> {
         }
     }
 
+    /// The packages installed beside the tool, sorted by name.
+    fn with(&self) -> jdx_err::Result<Vec<WithPackage>> {
+        let mut packages: Vec<WithPackage> = vec![];
+        for spec in Self::string_list_option(self.values.raw().opts.get("with"), "with")? {
+            let package = WithPackage::parse(&spec)?;
+            if packages.iter().any(|other| other.name == package.name) {
+                jdx_err::bail!("with lists {} more than once", package.name);
+            }
+            packages.push(package);
+        }
+        packages.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(packages)
+    }
+
+    fn canonical_with_lockfile_value(&self) -> jdx_err::Result<Option<String>> {
+        let with = Self::string_list_option(self.values.raw().opts.get("with"), "with")?;
+        Ok((!with.is_empty()).then(|| format!("{with:?}")))
+    }
+
     fn trust_policy_excludes(&self) -> jdx_err::Result<Vec<String>> {
         Self::string_list_option(
             self.values.raw().opts.get("trust_policy_excludes"),
@@ -738,8 +939,8 @@ impl<'a> NpmOptions<'a> {
     }
 
     /// Whether this tool's own package may bypass aube's reputation gates.
-    /// Scoped to the requested package only — transitive dependencies stay
-    /// gated, and the malicious-package advisory check still runs.
+    /// Scoped to the requested package and the ones in `with` — transitive
+    /// dependencies stay gated, and the malicious-package advisory check still runs.
     fn allow_low_downloads(&self) -> jdx_err::Result<bool> {
         self.bool_option("allow_low_downloads")
     }
@@ -949,6 +1150,8 @@ impl<'a> NpmOptions<'a> {
                     self.canonical_trust_policy_excludes_lockfile_value()
                         .ok()
                         .flatten()
+                } else if key == "with" {
+                    self.canonical_with_lockfile_value().ok().flatten()
                 } else if key == "allow_exotic_deps" {
                     self.canonical_allow_exotic_deps_lockfile_value()
                         .ok()
@@ -1382,6 +1585,8 @@ impl Backend for NPMBackend {
     }
 
     fn validate_locked_graph(&self, config: &Config, tv: &ToolVersion) -> Result<()> {
+        let request_options = tv.request.options().literal();
+        self.ensure_with_is_locked(&self.with_packages(&NpmOptions::new(&request_options))?)?;
         let source_lockfile_version = self.aube_lockfile_version(config, tv)?;
         self.check_aube_graph_requirement(
             config,
@@ -1721,6 +1926,10 @@ impl Backend for NPMBackend {
         mut tv: ToolVersion,
     ) -> Result<ToolVersion> {
         let package_manager = self.installer_for_install(ctx, &tv).await.package_manager;
+        if ctx.locked {
+            let request_options = tv.request.options().literal();
+            self.ensure_with_is_locked(&self.with_packages(&NpmOptions::new(&request_options))?)?;
+        }
         if package_manager == NpmPackageManager::Aube
             && tv.aube_lock.is_none()
             && let Some(version) = tv
@@ -1770,6 +1979,25 @@ impl Backend for NPMBackend {
         Ok(tv)
     }
 
+    async fn verify_install_feasible(&self, ctx: &InstallContext, tv: &ToolVersion) -> Result<()> {
+        let request_options = tv.request.options().literal();
+        if self
+            .with_packages(&NpmOptions::new(&request_options))?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let package_manager = self.installer_for_install(ctx, tv).await.package_manager;
+        if package_manager != NpmPackageManager::Aube {
+            jdx_err::bail!(
+                "npm:{} sets with, which needs the embedded aube installer, but it installs with {package_manager}; \
+                 remove the with option or set npm.package_manager to aube",
+                self.display_tool_name()
+            );
+        }
+        Ok(())
+    }
+
     async fn is_install_satisfied(
         &self,
         config: &Arc<Config>,
@@ -1807,6 +2035,7 @@ impl Backend for NPMBackend {
         ctx: &InstallContext,
         mut tv: ToolVersion,
     ) -> Result<ToolVersion> {
+        self.verify_install_feasible(ctx, &tv).await?;
         forget_aube_install_health(&tv.install_path());
         let installer = self.installer_for_install(ctx, &tv).await;
         let package_manager = installer.package_manager;
@@ -1850,6 +2079,7 @@ impl Backend for NPMBackend {
                 self.display_tool_name()
             );
         }
+        let with = self.with_packages(&options)?;
         let bound_node = self
             .selected_node_binding(ctx, &tv, &options, package_manager)
             .await?;
@@ -1904,6 +2134,7 @@ impl Backend for NPMBackend {
                     bound_node.as_ref().map(|bound| bound.node.as_path()),
                 )
                 .await?;
+                unlink_with_bins(&install_path, &with)?;
                 if let Some(bound) = &bound_node {
                     bound.write(&install_path)?;
                 }
@@ -2123,7 +2354,7 @@ impl Backend for NPMBackend {
         // change between versions, and a package may be installed only for its files.
         if !Self::install_has_executables(&tv.install_path()) {
             warn!(
-                "{}@{} installed no executables, so mise created no shims for it. npm: tools are for command-line programs; add a library to your project's package.json instead.",
+                "{}@{} installed no executables, so mise created no shims for it. npm: tools are for command-line programs; list a plugin in the `with` option of the npm: tool that loads it, and add a library to your project's package.json.",
                 self.display_backend_name(),
                 tv.version,
             );
@@ -2504,6 +2735,37 @@ impl NPMBackend {
         } else {
             name
         }
+    }
+
+    /// The packages of the `with` option, which are root dependencies of the
+    /// install along with the tool.
+    fn with_packages(&self, options: &NpmOptions<'_>) -> Result<Vec<WithPackage>> {
+        let packages = options.with()?;
+        // A tarball's alias comes from its URL and may name another package.
+        // `unlink_with_bins` compares the real name once aube has read it.
+        let key = self.package_key();
+        if !is_tarball_spec(&self.tool_name()) && packages.iter().any(|package| package.name == key)
+        {
+            jdx_err::bail!("npm:{} lists itself in with", self.display_tool_name());
+        }
+        Ok(packages)
+    }
+
+    /// Refuse a `with` version that a locked install could resolve differently
+    /// each time. The dependency graph pins them, but a tarball URL has none
+    /// (see `resolve_aube_lock`), which leaves only the versions in the option.
+    fn ensure_with_is_locked(&self, with: &[WithPackage]) -> Result<()> {
+        if is_tarball_spec(&self.tool_name())
+            && let Some(package) = with.iter().find(|package| !package.is_exact())
+        {
+            jdx_err::bail!(
+                "npm:{} is a tarball URL, which has no dependency graph in the lockfile to pin {} from its with option; \
+                 give it an exact version to install in locked mode",
+                self.display_tool_name(),
+                package.spec()
+            );
+        }
+        Ok(())
     }
 
     /// The root dependency specifier: the version, or a git URL with the ref.
@@ -3292,6 +3554,7 @@ impl NPMBackend {
         crate::file::create_dir_all(&install_path)?;
 
         Self::warn_if_install_env_ignored(tv);
+        let with = self.with_packages(options)?;
         let allow_builds = options.allow_builds()?;
         self.write_aube_embed_project(
             &install_path,
@@ -3306,7 +3569,14 @@ impl NPMBackend {
             // and aube names it after its own package.json.
             self.write_aube_empty_dependencies(&install_path)?;
         } else {
-            self.write_aube_root_dependency(&install_path, &self.package_requirement(tv)?)?;
+            // `add` below records the `with` packages itself, but a frozen
+            // install needs the manifest its graph was resolved from.
+            let recorded: &[WithPackage] = if tv.aube_lock.is_some() { &with } else { &[] };
+            self.write_aube_root_dependencies(
+                &install_path,
+                &self.package_requirement(tv)?,
+                recorded,
+            )?;
         }
 
         if let Some(lock) = &tv.aube_lock {
@@ -3391,12 +3661,14 @@ impl NPMBackend {
         // for that the row sits on the wrapper's "installing" for however long
         // the registry takes.
         ctx.pr.set_message("checking package".into());
-        let package = package.to_string();
+        let packages = std::iter::once(package.to_string())
+            .chain(with.iter().map(WithPackage::spec))
+            .collect::<Vec<_>>();
         let install = aube::embed::scope_env(
             npm_registry::scoped_env(&ctx.config).await?,
             aube::embed::add_with_overrides(
                 &install_path,
-                std::slice::from_ref(&package),
+                &packages,
                 opts,
                 Self::aube_embed_install_overrides(),
             ),
@@ -3631,7 +3903,7 @@ impl NPMBackend {
         );
 
         let mut manifest = serde_json::json!({
-            "name": "mise-npm-install",
+            "name": AUBE_PROJECT_NAME,
             "private": true,
         });
         if let AllowBuilds::Packages(packages) = allow_builds {
@@ -3676,11 +3948,22 @@ impl NPMBackend {
         Ok(())
     }
 
-    fn write_aube_root_dependency(&self, install_path: &Path, requirement: &str) -> Result<()> {
+    fn write_aube_root_dependencies(
+        &self,
+        install_path: &Path,
+        requirement: &str,
+        with: &[WithPackage],
+    ) -> Result<()> {
         let path = install_path.join("package.json");
         let mut manifest: serde_json::Value =
             serde_json::from_str(&crate::file::read_to_string(&path)?)?;
-        manifest["dependencies"] = serde_json::json!({ self.package_key(): requirement });
+        let dependencies = std::iter::once((self.package_key(), requirement.into()))
+            .chain(
+                with.iter()
+                    .map(|package| (package.name.clone(), package.requirement.clone().into())),
+            )
+            .collect::<serde_json::Map<String, Value>>();
+        manifest["dependencies"] = Value::Object(dependencies);
         crate::file::write(
             path,
             format!("{}\n", serde_json::to_string_pretty(&manifest)?),
@@ -3729,6 +4012,25 @@ impl NPMBackend {
                 tv.version
             );
         }
+        let request_options = tv.request.options().literal();
+        let dependencies = lock
+            .graph
+            .get("importers")
+            .and_then(|v| v.get("."))
+            .and_then(|v| v.get("dependencies"));
+        for package in self.with_packages(&NpmOptions::new(&request_options))? {
+            let specifier = dependencies
+                .and_then(|v| v.get(&package.name))
+                .and_then(|v| v.get("specifier"))
+                .and_then(toml::Value::as_str);
+            if specifier != Some(package.requirement.as_str()) {
+                jdx_err::bail!(
+                    "npm:{} dependency graph does not hold {} from its with option; run `mise lock --bump`",
+                    self.display_tool_name(),
+                    package.spec()
+                );
+            }
+        }
         Ok(())
     }
 
@@ -3765,7 +4067,8 @@ impl NPMBackend {
             false,
         )?;
         let requirement = self.package_requirement(tv)?;
-        self.write_aube_root_dependency(temp.path(), &requirement)?;
+        let with = self.with_packages(&options)?;
+        self.write_aube_root_dependencies(temp.path(), &requirement, &with)?;
         let mut install_options = aube::embed::InstallOptions::new(temp.path());
         install_options.lockfile_only = true;
         install_options.ignore_scripts = true;
@@ -3789,7 +4092,11 @@ impl NPMBackend {
         // install puts them back (`aube_lock_install_yaml`).
         let contents = crate::file::read_to_string(temp.path().join("aube-lock.yaml"))?;
         let contents = self.aube_lock_stored_form(&contents);
-        self.write_aube_root_dependency(temp.path(), &self.aube_lock_stored_form(&requirement))?;
+        self.write_aube_root_dependencies(
+            temp.path(),
+            &self.aube_lock_stored_form(&requirement),
+            &with,
+        )?;
         let mut graph = crate::lockfile::AubeLock::from_yaml(&contents)?;
         graph.project = Some(crate::file::read_to_string(
             temp.path().join("package.json"),
@@ -3853,6 +4160,7 @@ impl NPMBackend {
         let allow_low_downloads = options.allow_low_downloads()?;
         let allow_exotic_deps = options.allow_exotic_deps()?;
         let allow_builds = options.allow_builds()?;
+        let with = self.with_packages(options)?;
         let mut config = toml::Table::new();
         if !matches!(allow_builds, AllowBuilds::None) {
             // The user's `.npmrc` `ignore-scripts=true` would otherwise win over
@@ -3879,14 +4187,17 @@ impl NPMBackend {
             "minimumReleaseAge".to_string(),
             toml::Value::Integer(minutes.try_into()?),
         );
-        if minutes > 0
-            && let Some(exempt) = release_age_exempt
-        {
-            // The exact version the user asked for is theirs to choose, so only
-            // its dependencies are held to the cutoff.
+        // The exact versions the user asked for are theirs to choose, so only
+        // their dependencies are held to the cutoff.
+        let exempt = release_age_exempt
+            .into_iter()
+            .chain(with.iter().filter(|p| p.is_exact()).map(WithPackage::spec))
+            .map(toml::Value::String)
+            .collect::<Vec<_>>();
+        if minutes > 0 && !exempt.is_empty() {
             config.insert(
                 "minimumReleaseAgeExclude".to_string(),
-                toml::Value::Array(vec![toml::Value::String(exempt)]),
+                toml::Value::Array(exempt),
             );
         }
         if !trust_policy_excludes.is_empty() {
@@ -3901,12 +4212,17 @@ impl NPMBackend {
             );
         }
         if allow_low_downloads || resolved_from_lockfile {
-            // Exempt only this tool's own package, not the whole install, so a
-            // transitive dependency below the threshold still fails the gate.
+            // Exempt only the packages the user named, not the whole install, so
+            // a transitive dependency below the threshold still fails the gate.
             // A matching mise.lock pin is itself approval for this check.
             config.insert(
                 "allowedUnpopularPackages".to_string(),
-                toml::Value::Array(vec![toml::Value::String(self.package_key())]),
+                toml::Value::Array(
+                    std::iter::once(self.package_key())
+                        .chain(with.iter().map(|package| package.name.clone()))
+                        .map(toml::Value::String)
+                        .collect(),
+                ),
             );
         }
         match allow_exotic_deps {
@@ -4627,6 +4943,7 @@ pub(crate) fn install_time_option_keys() -> Vec<String> {
         "allow_low_downloads".into(),
         "allow_exotic_deps".into(),
         "checksum".into(),
+        "with".into(),
     ]
 }
 
@@ -5412,6 +5729,219 @@ packages:
         .unwrap_err()
         .to_string();
         assert!(err.contains("must use https://"), "{err}");
+    }
+
+    fn with_options(specs: &[&str]) -> ToolVersionOptions {
+        let mut raw = ToolVersionOptions::default();
+        raw.opts.insert(
+            "with".to_string(),
+            toml::Value::Array(specs.iter().map(|s| (*s).into()).collect()),
+        );
+        raw
+    }
+
+    #[test]
+    fn with_accepts_only_registry_packages() {
+        let parse = |spec: &str| {
+            WithPackage::parse(spec).map(|package| (package.name, package.requirement))
+        };
+        for (spec, name, requirement) in [
+            ("plugin", "plugin", "latest"),
+            ("plugin@1.2.3", "plugin", "1.2.3"),
+            ("@scope/plugin", "@scope/plugin", "latest"),
+            ("@scope/plugin@^1 || ^2", "@scope/plugin", "^1 || ^2"),
+            ("plugin@next", "plugin", "next"),
+        ] {
+            assert_eq!(parse(spec).unwrap(), (name.into(), requirement.into()));
+        }
+        for spec in [
+            "plugin@",
+            "../plugin",
+            "./plugin.tgz",
+            "@scope",
+            "@scope/../plugin",
+            "owner/repo",
+            "github:owner/repo",
+            "plugin@npm:other@1.0.0",
+            "plugin@https://example.com/plugin.tgz",
+            "plugin@file:../plugin",
+            "git+https://example.com/repo.git",
+        ] {
+            assert!(parse(spec).is_err(), "{spec}");
+        }
+    }
+
+    #[test]
+    fn with_rejects_duplicates_and_the_tool_itself() {
+        let backend = create_npm_backend("textlint");
+        let with = |specs: &[&str]| {
+            let raw = with_options(specs);
+            backend
+                .with_packages(&NpmOptions::new(&raw))
+                .map(|packages| packages.iter().map(WithPackage::spec).collect::<Vec<_>>())
+        };
+        assert_eq!(with(&["b@2", "a"]).unwrap(), ["a@latest", "b@2"]);
+        assert!(with(&["a@1", "a@2"]).is_err());
+        assert!(with(&["textlint@1"]).is_err());
+
+        // The file name of a tarball URL is not the name of its package.
+        let raw = with_options(&["semver@7.6.3"]);
+        create_npm_git_backend("https://example.com/semver.tgz")
+            .with_packages(&NpmOptions::new(&raw))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_locked_tarball_needs_exact_with_versions() {
+        let check = |tool: &str, spec: &str| {
+            create_npm_git_backend(tool).ensure_with_is_locked(&[WithPackage::parse(spec).unwrap()])
+        };
+        let tarball = "https://pkg.pr.new/owner/repo/tool@1";
+        check(tarball, "plugin@1.2.3").unwrap();
+        assert!(check(tarball, "plugin@^1").is_err());
+        assert!(check(tarball, "plugin").is_err());
+        // The dependency graph pins the others.
+        check("tool", "plugin@^1").unwrap();
+    }
+
+    #[test]
+    fn with_order_does_not_change_the_lock_entry() {
+        let first = with_options(&["b@2", "a@1"]);
+        let second = with_options(&["a@1", "b@2"]);
+        assert_eq!(
+            NpmOptions::new(&first).lockfile_options()["with"],
+            r#"["a@1", "b@2"]"#
+        );
+        assert_eq!(
+            NpmOptions::new(&first).lockfile_options(),
+            NpmOptions::new(&second).lockfile_options()
+        );
+        let empty = with_options(&[]);
+        assert!(NpmOptions::new(&empty).lockfile_options().is_empty());
+    }
+
+    #[test]
+    fn with_packages_share_the_exemptions_of_a_named_package() {
+        let backend = create_npm_backend("textlint");
+        let mut raw = with_options(&["exact@1.2.3", "ranged@^1"]);
+        raw.opts
+            .insert("allow_low_downloads".into(), toml::Value::Boolean(true));
+        let before: Timestamp = "2026-12-05T00:00:00Z".parse().unwrap();
+        let config = backend
+            .aube_project_config(Some(before), None, &NpmOptions::new(&raw), false)
+            .unwrap();
+        assert_eq!(
+            config["allowedUnpopularPackages"],
+            toml::Value::Array(vec!["textlint".into(), "exact".into(), "ranged".into()])
+        );
+        assert_eq!(
+            config["minimumReleaseAgeExclude"],
+            toml::Value::Array(vec!["exact@1.2.3".into()])
+        );
+    }
+
+    #[test]
+    fn a_locked_graph_must_hold_the_with_packages() {
+        let backend = create_npm_backend("textlint");
+        let check = |specs: &[&str]| {
+            let mut request =
+                ToolRequest::new(backend.ba().clone(), "16.0.0", ToolSource::Argument).unwrap();
+            request.set_options(with_options(specs));
+            let tv = ToolVersion::new(request, "16.0.0".to_string());
+            let lock = crate::lockfile::AubeLock::from_yaml(
+                r#"importers:
+  .:
+    dependencies:
+      textlint:
+        specifier: 16.0.0
+        version: 16.0.0
+      rule:
+        specifier: ^1
+        version: 1.2.3
+"#,
+            )
+            .unwrap();
+            backend.validate_aube_lock(&tv, &lock)
+        };
+        check(&["rule@^1"]).unwrap();
+        assert!(check(&["rule@^2"]).is_err());
+        assert!(check(&["rule@^1", "missing"]).is_err());
+    }
+
+    #[test]
+    fn with_commands_are_unlinked_and_the_tools_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |path: &str, contents: &str| {
+            let path = tmp.path().join(path);
+            crate::file::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        };
+        write(
+            "package.json",
+            r#"{"dependencies":{"tool":"1.0.0","@scope/plugin":"1.0.0","other":"1.0.0"}}"#,
+        );
+        write("node_modules/tool/package.json", r#"{"bin":"cli.js"}"#);
+        write(
+            "node_modules/@scope/plugin/package.json",
+            r#"{"bin":"cli.js","bundleDependencies":["bundled"]}"#,
+        );
+        write(
+            "node_modules/@scope/plugin/node_modules/bundled/package.json",
+            r#"{"bin":{"bundled-bin":"b.js"}}"#,
+        );
+        // A command name never leads outside `.bin`.
+        write(
+            "node_modules/other/package.json",
+            r#"{"bin":{"helper":"h.js","../tool/package.json":"x.js"}}"#,
+        );
+        for bin in ["tool", "plugin", "helper", "bundled-bin"] {
+            write(&format!("node_modules/.bin/{bin}"), "");
+            if cfg!(windows) {
+                write(&format!("node_modules/.bin/{bin}.cmd"), "");
+                write(&format!("node_modules/.bin/{bin}.ps1"), "");
+            }
+        }
+        let with = |specs: &[&str]| {
+            specs
+                .iter()
+                .map(|spec| WithPackage::parse(spec).unwrap())
+                .collect::<Vec<_>>()
+        };
+        unlink_with_bins(tmp.path(), &with(&["@scope/plugin", "other"])).unwrap();
+        let mut left = std::fs::read_dir(tmp.path().join("node_modules/.bin"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        left.sort();
+        if cfg!(windows) {
+            assert_eq!(left, ["tool", "tool.cmd", "tool.ps1"]);
+        } else {
+            assert_eq!(left, ["tool"]);
+        }
+        assert!(tmp.path().join("node_modules/tool/package.json").exists());
+
+        // A command both have could belong to either.
+        write(
+            "node_modules/other/package.json",
+            r#"{"bin":{"tool":"h.js"}}"#,
+        );
+        let err = unlink_with_bins(tmp.path(), &with(&["other"])).unwrap_err();
+        assert!(err.to_string().contains("which the tool has too"), "{err}");
+
+        // On Windows `tool.cmd` is also a launcher of the command `tool`.
+        write(
+            "node_modules/other/package.json",
+            r#"{"bin":{"tool.cmd":"h.js"}}"#,
+        );
+        assert_eq!(
+            unlink_with_bins(tmp.path(), &with(&["other"])).is_err(),
+            cfg!(windows)
+        );
+
+        // A tarball tool named by its real package name leaves no tool.
+        write("package.json", r#"{"dependencies":{"tool":"1.0.0"}}"#);
+        let err = unlink_with_bins(tmp.path(), &with(&["tool"])).unwrap_err();
+        assert!(err.to_string().contains("own package"), "{err}");
     }
 
     #[test]

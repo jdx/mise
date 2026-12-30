@@ -659,7 +659,7 @@ impl NativeGraph for AubeLock {
                 })
                 .unwrap_or_default();
             serde_json::to_string_pretty(
-                &serde_json::json!({"name":"mise-npm-install","private":true,"dependencies":dependencies}),
+                &serde_json::json!({"name":crate::backend::npm::AUBE_PROJECT_NAME,"private":true,"dependencies":dependencies}),
             )?
         };
         Ok(vec![

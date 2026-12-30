@@ -20,8 +20,8 @@ use mise_util::env::PROJECT_TOOLS_ONLY_ENV;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ConfiguredTools, DesiredShims, RESHIM_LOCK, installed_as, same_command_name, shim_dir_lock,
-    shim_name_key,
+    ConfiguredTools, DesiredShims, RESHIM_LOCK, installed_as, is_same_launcher, same_command_name,
+    shim_dir_lock, shim_name_key,
 };
 use crate::args::{BackendArg, ProjectTools};
 use crate::backend::ABackend;
@@ -703,7 +703,7 @@ impl StaticShims {
                     !path.is_symlink()
                         && fs::read(&path).is_ok_and(|text| text == script.as_bytes())
                 }) || !fs::read_link(fallback_path(shims_dir, name))
-                    .is_ok_and(|target| target == mise_bin)
+                    .is_ok_and(|target| is_same_launcher(&target, mise_bin))
             }
         }
     }
