@@ -3889,9 +3889,9 @@ dependencies = [
 
 [[package]]
 name = "fnox-client"
-version = "1.57.0"
+version = "1.58.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e49d12e7fca5998b4db175431b762d72303d17c267b7608b94da39dac742564d"
+checksum = "ccd3f82f04fb779b02a8257be468972e4da58e02664c414ec6d767e23d45c346"
 dependencies = [
  "blake3",
  "indexmap 2.15.0",
