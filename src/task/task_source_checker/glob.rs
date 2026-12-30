@@ -221,6 +221,31 @@ pub(crate) fn expand_glob_braces(pattern: &str) -> Result<Vec<String>> {
     Ok(expanded)
 }
 
+/// Splits off the leading directories an absolute `pattern` shares with `task_cwd`, which are
+/// names even where they hold glob syntax: `{{ config_root }}` writes them into a pattern.
+/// The first part is empty for a relative pattern, and the second keeps the separator.
+fn split_literal_dirs<'a>(task_cwd: &Path, pattern: &'a str) -> (&'a str, &'a str) {
+    task_cwd
+        .ancestors()
+        .filter(|dir| dir.is_absolute() && dir.file_name().is_some())
+        .find_map(|dir| {
+            let rest = pattern.strip_prefix(dir.to_str()?)?;
+            rest.starts_with(std::path::is_separator)
+                .then(|| pattern.split_at(pattern.len() - rest.len()))
+        })
+        .unwrap_or(("", pattern))
+}
+
+/// [`expand_glob_braces`] for an entry of a task that runs in `task_cwd`, keeping braces in
+/// the names of the directories the entry shares with it.
+pub(crate) fn expand_source_braces(task_cwd: &Path, pattern: &str) -> Result<Vec<String>> {
+    let (dirs, rest) = split_literal_dirs(task_cwd, pattern);
+    Ok(expand_glob_braces(rest)?
+        .into_iter()
+        .map(|alternative| format!("{dirs}{alternative}"))
+        .collect())
+}
+
 /// Expands a trailing `**` to `**/*` so enumeration reaches files.
 ///
 /// The `glob` crate matches a trailing `**` against directories only, while the

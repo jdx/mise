@@ -63,7 +63,7 @@ assert "find '$MISE_CACHE_DIR' -name 'mycli.bash.*.completion' | wc -l | tr -d '
 # it does not exit with 3, which would retire the shell's loader.
 echo 'syntax error' >src/words.ts
 assert_fail "mise completion bash --tool mycli" "printed no script"
-assert "mise completion bash --tool mycli >/dev/null 2>&1 || echo \$?" "1"
+assert 'mise completion bash --tool mycli >/dev/null 2>&1 || echo $?' "1"
 echo fixed >src/words.ts
 assert "mise completion bash --tool mycli" "complete -W 'fixed ' mycli"
 
@@ -87,4 +87,4 @@ assert "mise completion bash --tool mycli" "complete -W 'changed ' mycli"
 # Nor can a command that fails work later, so mise says it has no script.
 sed -i.bak 's/completion {shell}/completions {shell}/' mise.toml
 echo 'syntax error' >src/words.ts
-assert "mise completion bash --tool mycli >/dev/null 2>&1 || echo \$?" "3"
+assert 'mise completion bash --tool mycli >/dev/null 2>&1 || echo $?' "3"

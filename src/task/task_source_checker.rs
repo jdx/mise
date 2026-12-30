@@ -24,9 +24,9 @@ pub(crate) use dependencies::{
     dependencies_covered_by_sources, dependency_snapshot, unkeyed_dependency_inputs,
 };
 pub(crate) use glob::{
-    expand_enumeration_patterns, expand_glob_braces, expand_trailing_globstar, glob_has_entries,
-    glob_walk, glob_walk_in, glob_walk_pruned, is_glob_pattern, source_glob_patterns,
-    symlink_walk_error_path,
+    expand_enumeration_patterns, expand_glob_braces, expand_source_braces,
+    expand_trailing_globstar, glob_has_entries, glob_walk, glob_walk_in, glob_walk_pruned,
+    is_glob_pattern, source_glob_patterns, symlink_walk_error_path,
 };
 use hashing::{
     ContentHashCache, WalkErrors, cached_entry_matches, content_hash_cache_path,

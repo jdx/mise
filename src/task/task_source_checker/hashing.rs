@@ -1,6 +1,6 @@
 use super::glob::{
-    expand_enumeration_patterns, glob_walk_many, has_escaped_bracket, is_filesystem_loop_error,
-    is_glob_pattern, prune_symlink_walk_error,
+    expand_source_braces, expand_trailing_globstar, glob_walk_many, has_escaped_bracket,
+    is_filesystem_loop_error, is_glob_pattern, prune_symlink_walk_error,
 };
 use super::matcher::{SourceMatcher, is_source};
 use super::pruner::DirPruner;
@@ -69,8 +69,8 @@ pub(super) fn file_metadatas(
     let mut metadatas = BTreeMap::new();
     let mut expanded_patterns = vec![];
     for pattern in patterns {
-        for expanded in expand_enumeration_patterns(pattern)? {
-            expanded_patterns.push(PathBuf::from(expanded));
+        for expanded in expand_source_braces(root, pattern)? {
+            expanded_patterns.push(PathBuf::from(expand_trailing_globstar(&expanded)));
         }
     }
     // Patterns that start from the same directory share one walk of it.
@@ -426,6 +426,21 @@ mod tests {
                 [cwd.join("a.ts").canonicalize()?],
                 "{name}"
             );
+            // An absolute entry selects the same files, whichever directory is the root.
+            let absolute = |pattern: &str| format!("{}/{pattern}", cwd.display());
+            for match_root in [workspace, &cwd] {
+                for pattern in ["*.ts", "?.ts", "{a,b}.ts", "**"] {
+                    assert_eq!(
+                        selected(
+                            match_root,
+                            &cwd,
+                            &[&absolute(pattern), &format!("!{}", absolute("b.ts"))]
+                        )?,
+                        [cwd.join("a.ts").canonicalize()?],
+                        "{name} {pattern}"
+                    );
+                }
+            }
             // Its exclusions do not reach a sibling that its name would match.
             for match_root in [workspace, &cwd] {
                 assert_eq!(

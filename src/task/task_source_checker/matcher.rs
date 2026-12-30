@@ -1,4 +1,6 @@
-use super::glob::{expand_glob_braces, keep_trailing_space, source_glob_patterns};
+use super::glob::{
+    expand_glob_braces, expand_source_braces, keep_trailing_space, source_glob_patterns,
+};
 use crate::task::task_source_gitignore::{GitIgnored, is_gitignore_entry};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::overrides::{Override, OverrideBuilder};
@@ -166,7 +168,7 @@ fn build_segments(
         // expanding: `{!important,other}.txt` includes a file named
         // `!important.txt`. An escaped `\!` entry stays literal as written.
         let (prefix, body) = split_negation(s);
-        let expanded = match expand_glob_braces(body) {
+        let expanded = match expand_source_braces(task_cwd, body) {
             Ok(expanded) => expanded,
             Err(e) => {
                 // Source matcher construction is infallible to callers. An
@@ -225,7 +227,7 @@ fn outer_root(match_root: &Path, task_cwd: &Path, sources: &[String]) -> Option<
         }
         let body = s.strip_prefix('!').unwrap_or(s);
         // Each brace alternative can reach a different directory.
-        let Ok(alternatives) = expand_glob_braces(body) else {
+        let Ok(alternatives) = expand_source_braces(task_cwd, body) else {
             continue;
         };
         for alternative in alternatives {

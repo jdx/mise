@@ -15,7 +15,7 @@ use crate::git::Git;
 use crate::task::Task;
 use crate::task::deps::Deps;
 use crate::task::task_source_checker::{
-    build_source_matcher, expand_glob_braces, is_source, lexical_normalize, names_one_place,
+    build_source_matcher, expand_source_braces, is_source, lexical_normalize, names_one_place,
     parent_dir_pops_glob, task_cwd,
 };
 use crate::task::task_source_gitignore::is_gitignore_entry;
@@ -691,7 +691,7 @@ fn resolve_pattern(task_cwd: &Path, pattern: &str) -> Vec<String> {
         ("", pattern)
     };
     // The matcher warns about and skips a pattern that does not expand.
-    let Ok(alternatives) = expand_glob_braces(body) else {
+    let Ok(alternatives) = expand_source_braces(task_cwd, body) else {
         return vec![pattern.to_string()];
     };
     alternatives
