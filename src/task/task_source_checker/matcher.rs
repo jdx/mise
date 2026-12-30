@@ -1,5 +1,6 @@
 use super::glob::{
     expand_glob_braces, expand_source_braces, keep_trailing_space, source_glob_patterns,
+    split_literal_dirs,
 };
 use crate::task::task_source_gitignore::{GitIgnored, is_gitignore_entry};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -231,8 +232,7 @@ fn outer_root(match_root: &Path, task_cwd: &Path, sources: &[String]) -> Option<
             continue;
         };
         for alternative in alternatives {
-            let alternative = Path::new(&alternative);
-            if parent_dir_pops_glob(alternative) {
+            if parent_dir_pops_glob(task_cwd, &alternative) {
                 continue;
             }
             let base = lexical_normalize(&task_cwd.join(alternative))
@@ -296,10 +296,12 @@ pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
 ///
 /// `**/../x` has no well-defined expansion — the `..` would have to apply to
 /// whatever each match of `**` resolved to — so callers leave such a pattern
-/// exactly as written rather than inventing a meaning for it.
-pub(crate) fn parent_dir_pops_glob(pattern: &Path) -> bool {
+/// exactly as written rather than inventing a meaning for it. The directories
+/// an absolute pattern shares with `task_cwd` are names, whatever they hold.
+pub(crate) fn parent_dir_pops_glob(task_cwd: &Path, pattern: &str) -> bool {
+    let (_, pattern) = split_literal_dirs(task_cwd, pattern);
     let mut stack: Vec<bool> = Vec::new();
-    for component in pattern.components() {
+    for component in Path::new(pattern).components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir if stack.pop() == Some(true) => {
@@ -437,7 +439,7 @@ pub(super) fn normalize_parts(
     // Inspect the pattern as written: `task_cwd` may legitimately contain a
     // glob metacharacter as a literal directory name, and folding it in would
     // make an ordinary `../` entry look like a `..` popping a glob.
-    if parent_dir_pops_glob(body_path) {
+    if parent_dir_pops_glob(task_cwd, body) {
         return raw();
     }
     let body_abs = if body_path.is_absolute() {

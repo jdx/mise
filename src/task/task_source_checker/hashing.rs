@@ -108,6 +108,10 @@ pub(super) fn file_metadatas(
     }
 
     for path in paths {
+        // No file on Windows has a `?` in its name, and looking one up is an error there.
+        if cfg!(windows) && path.contains('?') {
+            continue;
+        }
         let file = resolve_task_path(root, path);
         if !is_source(matcher, &file) {
             continue;
@@ -440,6 +444,18 @@ mod tests {
                         "{name} {pattern}"
                     );
                 }
+                // The same path with the other separator Windows has.
+                assert_eq!(
+                    selected(match_root, &cwd, &[&absolute("a.*").replace('\\', "/")])?,
+                    [cwd.join("a.ts").canonicalize()?],
+                    "{name}"
+                );
+                // A `..` after the directory's name leaves the directory, not a glob.
+                assert_eq!(
+                    selected(match_root, &cwd, &[&absolute("../project1/*.ts")])?,
+                    std::slice::from_ref(&sibling_file),
+                    "{name}"
+                );
             }
             // Its exclusions do not reach a sibling that its name would match.
             for match_root in [workspace, &cwd] {

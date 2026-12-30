@@ -223,13 +223,25 @@ pub(crate) fn expand_glob_braces(pattern: &str) -> Result<Vec<String>> {
 
 /// Splits off the leading directories an absolute `pattern` shares with `task_cwd`, which are
 /// names even where they hold glob syntax: `{{ config_root }}` writes them into a pattern.
-/// The first part is empty for a relative pattern, and the second keeps the separator.
-fn split_literal_dirs<'a>(task_cwd: &Path, pattern: &'a str) -> (&'a str, &'a str) {
+/// The first part is empty for a relative pattern, and the second keeps the separator. Any
+/// separator the platform has matches any other, so a Windows path may be written with `/`.
+pub(super) fn split_literal_dirs<'a>(task_cwd: &Path, pattern: &'a str) -> (&'a str, &'a str) {
     task_cwd
         .ancestors()
         .filter(|dir| dir.is_absolute() && dir.file_name().is_some())
         .find_map(|dir| {
-            let rest = pattern.strip_prefix(dir.to_str()?)?;
+            let mut rest = pattern.chars();
+            let same = |a: char, b: char| {
+                a == b || (std::path::is_separator(a) && std::path::is_separator(b))
+            };
+            if !dir
+                .to_str()?
+                .chars()
+                .all(|c| rest.next().is_some_and(|r| same(c, r)))
+            {
+                return None;
+            }
+            let rest = rest.as_str();
             rest.starts_with(std::path::is_separator)
                 .then(|| pattern.split_at(pattern.len() - rest.len()))
         })

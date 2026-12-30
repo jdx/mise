@@ -717,7 +717,7 @@ fn resolve_alternative(task_cwd: &Path, prefix: &str, body: &str) -> Vec<String>
         format!("{prefix}{dot}{name}")
     };
     let body_path = Path::new(body);
-    if parent_dir_pops_glob(body_path) {
+    if parent_dir_pops_glob(task_cwd, body) {
         return vec![as_is()];
     }
     let absolute = lexical_normalize(&task_cwd.join(body_path));
