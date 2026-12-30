@@ -2732,7 +2732,7 @@ type = "Bool"
 
 [nix.system_store]
 default = false
-description = "Use a /nix/store set up for you with `mise nix store setup` for `mise nix dev`, with no relocation."
+description = "Use a /nix/store set up for you with `mise nix store setup` for `mise nix dev` and, on Linux, `mise nix run --sandbox`, with no relocation."
 docs = """
 Requires `experimental = true`. By default mise relocates Nix objects into
 its own private store and needs no root. With this on, once
@@ -2740,6 +2740,7 @@ its own private store and needs no root. With this on, once
 keeps Nix inputs at their original paths in a `/nix/store` that you own. On
 macOS it runs there without copying or re-signing them. Shells from `[flake]`
 or `--flake` download into that store too, but still run from a relocated copy.
+On Linux, `mise nix run --sandbox` also uses that store.
 `mise nix build`, `mise nix run` (without `--sandbox`) and installed `nix:`
 tools (`mise install nix:<tool>`) still use mise's private store.
 

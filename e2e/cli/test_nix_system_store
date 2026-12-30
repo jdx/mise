@@ -133,7 +133,7 @@ assert "'$built' sh -c 'echo it ran'" "it ran"
 assert "$user_mise nix build" "$built"
 assert "$user_mise nix run -- sh -c 'echo it ran'" "it ran"
 assert "MISE_OFFLINE=1 $user_mise nix run -- sh -c 'echo it ran'" "it ran"
-assert "ls -A /nix/store" ""
+assert_empty "ls -A /nix/store"
 
 # Setup of an empty store forgets the receipts of an earlier one, and no others.
 receipts="$(dirname "$(dirname "$(dirname "$built")")")/runtime"

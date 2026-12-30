@@ -177,8 +177,8 @@ impl Status {
         let closed = crate::backend::nix_flake::system_store_closed()?;
         match (enabled, status.is_healthy(), closed) {
             (true, false, _) | (true, _, true) => warn!(
-                "{SETTING} is on but the store is not usable, so Nix commands fail. \
-                 Run `mise nix store setup` to finish it, or `mise settings unset {SETTING}`"
+                "{SETTING} is on but the store is not usable, so commands that use it, such as \
+                 `mise nix dev`, fail. Run `mise nix store setup` to finish it, or `mise settings unset {SETTING}`"
             ),
             (false, true, true) => info!(
                 "the store is closed by an unfinished teardown. \
