@@ -427,11 +427,11 @@ fn nothing_left(err: &jdix_nix_build::BuildError) -> bool {
         .is_ok()
 }
 
-/// macOS can't show whether a process of the build detached itself. mise does not wait for
-/// a build there when a signal ends it, so the marker stays.
+/// macOS can't show whether a process of the build detached itself. So the marker stays if
+/// mise ended the build.
 #[cfg(not(target_os = "linux"))]
 fn nothing_left(_: &jdix_nix_build::BuildError) -> bool {
-    true
+    !mise_util::wind_down::ending()
 }
 
 fn cleanup_confirms_exit(err: &jdix_nix_build::BuildError) -> bool {
