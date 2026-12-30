@@ -2992,6 +2992,23 @@
           "description": "uv prerelease policy for dependency resolution (requires uv)",
           "enum": ["disallow", "allow", "if-necessary", "explicit"]
         },
+        "allow_builds": {
+          "description": "packages a locked dependency graph may build from source where no wheel fits; true allows all (requires uv and a dependency graph)",
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
         "indexes": {
           "type": "array",
           "description": "extra uv package indexes: an array of { name, url, explicit } tables (requires uv and a dependency graph)",

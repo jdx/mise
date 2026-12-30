@@ -112,6 +112,7 @@ export const values: Record<string, string> = {
   "tools.<pypi:…>.with": '["requests", "rich"]',
   "tools.<pypi:…>.expose": '["flake8"]',
   "tools.<pypi:…>.dependency_prereleases": '"allow"',
+  "tools.<pypi:…>.allow_builds": '["regex"]',
   "tools.<pypi:…>.indexes":
     '[{ name = "private", url = "https://pypi.example.com/simple/", explicit = true }]',
   "tools.<pypi:…>.indexes[].name": '"private"',
