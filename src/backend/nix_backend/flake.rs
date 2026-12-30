@@ -40,8 +40,8 @@ pub use run::cleanup::maybe_reap_workers;
 pub use run::run;
 pub(in crate::backend::nix_backend) use runtime::system_store;
 pub use runtime::{
-    close_system_store, forget_lost_receipts, forget_receipt, reopen_system_store,
-    system_store_closed,
+    close_system_store, forget_lost_receipts, forget_receipt, forget_system_receipts,
+    reopen_system_store, system_store_closed,
 };
 pub(crate) use separate::can_warn;
 

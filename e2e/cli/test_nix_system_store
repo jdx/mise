@@ -141,8 +141,24 @@ count() { find "$receipts" -maxdepth 1 -name '*.json' | wc -l; }
 before=$(count)
 drv=/nix/store/00000000000000000000000000000000-shell.drv
 lost="$receipts/$(printf %s "system-store:shell:$drv" | sha256sum | cut -d' ' -f1).json"
-printf '{"drv_path":"%s","narinfos":{}}' "$drv" >"$lost"
-chown 65534:65534 "$lost"
+leave_receipt() {
+  printf '{"drv_path":"%s","narinfos":{}}' "$drv" >"$lost"
+  chown 65534:65534 "$lost"
+}
+leave_receipt
 assert_contains "$user_mise nix store setup" "is set up for this user"
 assert_fail "test -e '$lost'"
 [[ $(count) == "$before" && $before -ge 1 ]] || fail "setup removed other receipts"
+
+# So does a teardown, also one that stops halfway: this user can't use sudo.
+# Setup then reopens a store that may lack some of its packages.
+mkdir "/nix/store/00000000000000000000000000000000-left"
+leave_receipt
+assert_contains "$user_mise nix store setup" "is set up for this user"
+assert_succeed "test -e '$lost'"
+assert_fail_contains "$user_mise nix store teardown" "Run the command again to continue"
+assert_succeed "test -e /nix/store/.mise-teardown"
+assert_fail "test -e '$lost'"
+[[ $(count) == "$before" ]] || fail "teardown removed other receipts"
+assert_contains "$user_mise nix store setup" "nix.system_store = true is in your global config"
+assert_fail "test -e /nix/store/.mise-teardown"

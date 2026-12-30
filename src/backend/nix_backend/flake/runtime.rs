@@ -346,8 +346,24 @@ fn forget_receipt_keys(root: &Path, keys: &[String]) -> Result<bool> {
     remove_receipts(&cache, keys.iter().map(|key| receipt_file(&cache, key)))
 }
 
+/// In `mise nix store teardown`, once the user's own /nix/store is closed: forget its receipts.
+/// If its removal stops halfway and setup reopens it, a receipt could miss objects.
+pub fn forget_system_receipts() -> Result<()> {
+    let Some(root) = roots::NixRoot::existing()? else {
+        return Ok(());
+    };
+    forget_system_receipts_in(root.path())
+}
+
+fn forget_system_receipts_in(root: &Path) -> Result<()> {
+    let Some((cache, _guard)) = lock_receipts(root)? else {
+        return Ok(());
+    };
+    remove_system_receipts(&cache)
+}
+
 /// After `mise nix store setup`: forget the receipts for the user's own /nix/store if it has
-/// no objects, as after a teardown. Each of them would only stop its command.
+/// no objects, as after a teardown by an older mise. Each of them would only stop its command.
 pub fn forget_lost_receipts() -> Result<()> {
     let Some(root) = roots::NixRoot::existing()? else {
         return Ok(());
@@ -366,14 +382,19 @@ fn forget_lost_receipts_in(root: &Path, store: &Path) -> Result<()> {
             return Ok(());
         }
     }
-    let mut lost = Vec::new();
-    for entry in fs::read_dir(&cache)? {
+    remove_system_receipts(&cache)
+}
+
+/// Only while the caller holds the lock of [lock_receipts].
+fn remove_system_receipts(cache: &Path) -> Result<()> {
+    let mut receipts = Vec::new();
+    for entry in fs::read_dir(cache)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "json") && is_system_receipt(&cache, &path) {
-            lost.push(path);
+        if path.extension().is_some_and(|ext| ext == "json") && is_system_receipt(cache, &path) {
+            receipts.push(path);
         }
     }
-    remove_receipts(&cache, lost)?;
+    remove_receipts(cache, receipts)?;
     Ok(())
 }
 
@@ -430,8 +451,8 @@ pub(super) fn replay_error(err: impl Into<jdx_err::Report>, selection: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        forget_lost_receipts_in, forget_receipt_in, is_go_proxy, receipt_file, redirect,
-        replay_error,
+        forget_lost_receipts_in, forget_receipt_in, forget_system_receipts_in, is_go_proxy,
+        receipt_file, redirect, replay_error,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -548,10 +569,11 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_system_store_loses_only_its_own_receipts() {
+    fn a_removed_system_store_loses_only_its_own_receipts() {
         let root = tempfile::tempdir().unwrap();
         let store = tempfile::tempdir().unwrap();
         // Nothing to do without a runtime directory.
+        forget_system_receipts_in(root.path()).unwrap();
         forget_lost_receipts_in(root.path(), store.path()).unwrap();
         let runtime = root.path().join("runtime");
         fs::create_dir(&runtime).unwrap();
@@ -581,6 +603,13 @@ mod tests {
         fs::remove_file(&object).unwrap();
         fs::write(store.path().join(".lock"), "").unwrap();
         forget_lost_receipts_in(root.path(), store.path()).unwrap();
+        assert!(system.iter().all(|path| !path.exists()));
+        assert!(others.iter().all(|path| path.exists()));
+
+        // Teardown forgets them whatever the store holds.
+        fs::write(&system[0], &shell).unwrap();
+        fs::write(&system[1], &output).unwrap();
+        forget_system_receipts_in(root.path()).unwrap();
         assert!(system.iter().all(|path| !path.exists()));
         assert!(others.iter().all(|path| path.exists()));
     }

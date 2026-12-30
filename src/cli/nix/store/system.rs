@@ -149,6 +149,10 @@ impl Teardown {
         }
         // Never delete inputs a running command still uses.
         crate::backend::nix_flake::close_system_store()?;
+        // Setup keeps them if this is interrupted and leaves some packages.
+        if let Err(err) = crate::backend::nix_flake::forget_system_receipts() {
+            warn!("could not remove the receipts of /nix/store: {err:#}");
+        }
         run(&plan)?;
         if system::plan(Action::Teardown)?.is_done() {
             println!("The /nix/store mise set up is removed");
