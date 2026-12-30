@@ -149,6 +149,10 @@ Commands that change another tool, such as `mise use` and `mise unuse`, keep a c
 from `nixpkgs` as it is, without evaluating it again. They still look up entries from the
 catalog. `mise lock` and `mise upgrade` check all of them.
 
+So `mise use` of another tool does not repair a wrong entry, for example after a bad merge. After
+resolving a conflict in `mise.lock`, run `mise lock`. `mise lock --check` works offline and does
+not find such an entry. An install refuses it and names the command that corrects it.
+
 If your mise does not know a locked revision, `mise install` fails. `mise lock` warns and
 locks the tool as if it had no entry, and fails if the version is not available that way.
 To take a newer build of the same version, remove the tool's entry from `mise.lock` and

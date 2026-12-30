@@ -856,6 +856,12 @@ mod tests {
         output.check_lock(Some(&lock)).unwrap();
         lock.url = None;
         output.check_lock(Some(&lock)).unwrap();
+        for record in [None, Some(format!("v1-sha256:{}", "0".repeat(64)))] {
+            lock.nix_record = record;
+            let error = output.check_lock(Some(&lock)).unwrap_err().to_string();
+            assert!(error.contains("run `mise lock nix:jq`"), "{error}");
+        }
+        lock = output.lock();
         lock.checksum = Some(format!("sha256:{}", "0".repeat(64)));
         assert!(output.check_lock(Some(&lock)).is_err());
         lock = output.lock();

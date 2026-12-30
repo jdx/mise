@@ -810,7 +810,11 @@ impl Output {
         );
         ensure!(
             info.and_then(|p| p.nix_record.as_deref()) == Some(self.identity.as_str()),
-            "mise.lock Nix record is missing or differs from the verified selection"
+            "mise.lock Nix record is missing or differs from the verified selection for \
+             nix:{name}@{} on {}. To correct it, run `mise lock nix:{name}`",
+            self.version(),
+            self.platform,
+            name = self.name()
         );
         // The catalog has no man pages. A later mise may lock them for its rows, so ignore
         // that there, as earlier versions do.

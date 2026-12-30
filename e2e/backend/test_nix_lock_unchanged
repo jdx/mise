@@ -113,7 +113,25 @@ assert_succeed "mise upgrade dummy"
 assert_contains "cat mise.lock" 'version = "2.0.0"'
 assert "grep '^nix_record' mise.lock" "$(grep '^nix_record' full.lock)"
 wrong "$MISE_PLATFORM" >mise.lock
-assert_fail_contains "mise install --locked --force nix:one" "mise.lock Nix record is missing or differs from the verified selection"
+assert_fail_contains "mise install --locked --force nix:one" "mise.lock Nix record is missing or differs from the verified selection for nix:one@1.0 on $MISE_PLATFORM. To correct it, run \`mise lock nix:one\`"
+# That command does.
+assert_succeed "mise lock nix:one"
+assert_succeed "cmp full.lock mise.lock"
+
+# So does a plain `mise lock` after a merge that swapped the records of two tools, which
+# `mise use` of another tool does not notice.
+awk -F'"' '
+  /^\[/ { tool = $2; platform = $4 }
+  /^nix_record/ && NR == FNR { record[tool, platform] = $0; next }
+  NR == FNR { next }
+  /^nix_record/ { $0 = record[tool == "nix:one" ? "nix:two" : "nix:one", platform] }
+  { print }' full.lock full.lock >mise.lock
+cp mise.lock swapped.lock
+assert_fail "cmp -s full.lock mise.lock"
+assert_succeed "mise use dummy@1"
+assert_succeed "cmp swapped.lock mise.lock"
+assert_succeed "mise lock"
+assert_succeed "cmp full.lock mise.lock"
 
 # A request for another version is not answered by the old entry.
 cp full.lock mise.lock
