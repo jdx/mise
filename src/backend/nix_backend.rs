@@ -212,6 +212,14 @@ impl NixBackend {
         Ok(output)
     }
 
+    /// The first usable entry from a pinned nixpkgs, for a platform that has none itself.
+    fn locked_elsewhere<'a>(&self, tv: &'a ToolVersion) -> Option<&'a PlatformInfo> {
+        (tv.lock_platforms.keys())
+            .filter_map(|key| Some((key, locked_from_nixpkgs(&tv.lock_platforms, key)?)))
+            .find(|(key, info)| catalog::check_entry(&self.tool_name(), key, Some(info)).is_ok())
+            .map(|(_, info)| info)
+    }
+
     #[cfg(nix_store)]
     async fn output(&self, tv: &ToolVersion, platform: &str) -> Result<Output> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
@@ -367,10 +375,7 @@ impl Backend for NixBackend {
             Some(Ok(())) => own,
             // An explicit choice of the index is not overridden by another platform's entry.
             None if tv.lock_platforms.contains_key(&platform) || catalog::only_hosted() => None,
-            None => (tv.lock_platforms.keys())
-                .filter_map(|key| Some((key, locked_from_nixpkgs(&tv.lock_platforms, key)?)))
-                .find(|(key, info)| usable(key, info).is_ok())
-                .map(|(_, info)| info),
+            None => self.locked_elsewhere(tv),
         };
         // This runs for every platform, so don't also look for another package on each.
         let output = self.fetch(&platform, &tv.version, pinned, false).await;
@@ -481,6 +486,16 @@ impl Backend for NixBackend {
             );
         }
         let output = self.fetch(&platform, &tv.version, locked, true).await?;
+        // The entry of another platform decides which output of the package this one gets, as
+        // when locking.
+        #[cfg(nix_store)]
+        let output = match self.locked_elsewhere(&tv) {
+            Some(info) if locked.is_none() && output.has_choice() => {
+                let output = self.fetch(&platform, &tv.version, Some(info), true).await?;
+                output.with_build(false)
+            }
+            _ => output,
+        };
         #[cfg(nix_store)]
         let licenses = catalog::unfree(&output, may_build(&tv)?)?;
         #[cfg(nix_store)]

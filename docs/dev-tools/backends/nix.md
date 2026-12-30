@@ -171,10 +171,10 @@ them back by itself. The steps above do. `mise install --locked` leaves the file
 
 Some names in nixpkgs stand for only one part of a package, a so-called output. For example,
 `nix:netcat` is the `nc` of LibreSSL, and `nix:dnsutils` is `dig`, `nslookup` and others of BIND.
-mise installs that part if the binary cache shows a program in it for every platform that has the
-package, or if mise may [build](#build-tools) it. Otherwise it installs the main part, and says so
-if the cache does not know it for some platform. All platforms in an entry of `mise.lock` get the
-same part. Some of these names have fewer programs than the whole package:
+mise installs that part if the binary cache shows a program in it for every platform that has this
+version of the package. If mise may [build](#build-tools) it, the cache need not have it. Otherwise
+mise installs the main part, and says so if it could not find out for some platform. All platforms
+in an entry of `mise.lock` get the same part. Some of these names have fewer programs than the whole package:
 
 | Name              | Has           | Does not have       | For those, use              |
 | ----------------- | ------------- | ------------------- | --------------------------- |

@@ -597,11 +597,17 @@ impl Output {
         self.unfree.iter().map(|p| p.name.clone()).collect()
     }
 
+    /// Whether the name stands for another output than this one, and no lockfile entry decided.
+    #[cfg(nix_store)]
+    pub(super) fn has_choice(&self) -> bool {
+        self.named.is_some()
+    }
+
     /// Select the output that the name stands for, as `nc` of libressl for netcat, if the cache
     /// shows a program in it for each platform that has the package and can be in the lockfile
-    /// entry. So one entry has the same output for all, whatever the order they are locked in. With `build`, an
-    /// output that the cache does not have is fine, too, since mise can build it. Only for a new
-    /// selection: a lockfile entry keeps the output it has.
+    /// entry. So one entry has the same output for all, whatever the order they are locked in.
+    /// With `build`, an output that the cache does not have is fine, too, since mise can build it.
+    /// Only for a new selection: a lockfile entry keeps the output it has.
     #[cfg(nix_store)]
     pub(super) async fn or_named(mut self, build: bool) -> Result<Self> {
         let Some(named) = self.named.take() else {

@@ -664,29 +664,40 @@ fn read_list(list: impl Read) -> io::Result<Option<Vec<u8>>> {
 /// Whether `list`, as in a `.ls` file of a Nix cache, has a visible program in `bin`.
 fn has_listed_program(list: &serde_json::Value) -> bool {
     // jre8 has a link there. One that leads to another package is no reason to choose this one.
-    let mut path = "bin".to_owned();
-    for _ in 0..8 {
-        let node = (path.split('/').filter(|name| !matches!(*name, "" | ".")))
-            .try_fold(&list["root"], |node, name| node["entries"].get(name));
-        let Some(node) = node else {
+    let (mut path, mut names, mut links) = (vec![&list["root"]], vec!["bin"], 0);
+    while let Some(name) = names.pop() {
+        match name {
+            "" | "." => continue,
+            ".." => {
+                path.pop();
+                if path.is_empty() {
+                    return false;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let Some(node) = path[path.len() - 1]["entries"].get(name) else {
             return false;
         };
-        if let Some(target) = node["target"].as_str() {
-            if target.starts_with('/') {
-                return false;
-            }
-            let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-            path = format!("{parent}/{target}");
+        let Some(target) = node["target"].as_str() else {
+            path.push(node);
             continue;
+        };
+        links += 1;
+        if links > 8 || target.starts_with('/') {
+            return false;
         }
-        return node["entries"].as_object().is_some_and(|entries| {
+        names.extend(target.rsplit('/'));
+    }
+    path[path.len() - 1]["entries"]
+        .as_object()
+        .is_some_and(|entries| {
             entries.iter().any(|(name, entry)| {
                 !name.starts_with('.')
                     && (entry["executable"] == true || entry["type"] == "symlink")
             })
-        });
-    }
-    false
+        })
 }
 
 /// A tool needs its main program, or any other one. nixpkgs often does not say which program
@@ -937,9 +948,14 @@ pub(super) mod tests {
             has_listed_program(&serde_json::json!({ "version": 1, "root": {
                 "type": "directory", "entries": {
                     "bin": bin,
-                    "lib": { "type": "directory", "entries": { "bin": {
-                        "type": "directory", "entries": { "java": { "type": "regular", "executable": true } },
-                    } } },
+                    "lib": { "type": "directory", "entries": {
+                        "bin": { "type": "directory", "entries": {
+                            "java": { "type": "regular", "executable": true },
+                        } },
+                        "up": { "type": "symlink", "target": "../lib/bin" },
+                        "out": { "type": "symlink", "target": "../../lib/bin" },
+                    } },
+                    "alias": { "type": "symlink", "target": "lib" },
                 },
             } }))
         };
@@ -958,7 +974,19 @@ pub(super) mod tests {
         assert!(!folder(serde_json::json!({})));
         assert!(link("lib/bin"));
         assert!(link("./lib//bin"));
-        for target in ["bin", "missing", "/nix/store/other/bin", "../bin"] {
+        // Links on the way, and `..` from where a link leads.
+        for target in ["alias/bin", "lib/up", "alias/up", "alias/../lib/bin"] {
+            assert!(link(target), "{target}");
+        }
+        for target in [
+            "bin",
+            "missing",
+            "/nix/store/other/bin",
+            "../bin",
+            "../lib/bin",
+            "lib/../../lib/bin",
+            "lib/out",
+        ] {
             assert!(!link(target), "{target}");
         }
         for other in ["null", "[]", r#"{ "root": { "type": "regular" } }"#] {

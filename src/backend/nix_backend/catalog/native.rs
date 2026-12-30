@@ -615,8 +615,11 @@ impl Named {
 
     fn new(own: Arc<Tool>, select: impl Fn(&str) -> Result<Arc<Selected>>) -> Self {
         let (mut all, mut unknown) = (vec![], vec![]);
+        let version = &own.output().record().version;
         for (platform, system) in SYSTEMS {
             match select(system) {
+                // Another version has a lockfile entry of its own.
+                Ok(selected) if selected.tool.output().record().version != *version => {}
                 Ok(selected) => {
                     if let Some(named) = selected.tool.named_output() {
                         all.push(NamedOn {
@@ -1628,6 +1631,8 @@ mod tests {
             pkg = netcat // { pname = "tls"; meta = { license = "mine"; mainProgram = "nc"; }; };
           in if system != "aarch64-darwin" || (config.allowUnfreePredicate or (_: false)) pkg then pkg
             else throw "Refusing to evaluate package 'tls-4.4' because it has an unfree license";
+          # Another version on macOS.
+          newer = netcat // { version = if system == "aarch64-darwin" then "4.5" else "4.4"; };
           unsupported = throw "unsupported system";
           sourceless = { riscv64-linux = { }; }.${system};
           failed = "1" + 1;
@@ -1710,6 +1715,11 @@ mod tests {
         assert_eq!(deciding(&named, false), ["linux-x64", "linux-arm64"]);
         let all = ["linux-x64", "linux-arm64", "macos-arm64"];
         assert_eq!(deciding(&named, true), all);
+        // Another version can't be in the entry.
+        let own = choose(x64, "newer", None)?.1.unwrap();
+        let named = Named::new(own, |system| tools.select(&source, system, "newer"));
+        assert!(named.unknown.is_empty());
+        assert_eq!(deciding(&named, true), ["linux-x64", "linux-arm64"]);
         Ok(())
     }
 
