@@ -394,6 +394,12 @@ impl DepsUpgrade {
         }
         if let Some(upgrades) = &mut upgrades {
             upgrades.check_owners()?;
+            if !self.dry_run && !self.pr {
+                let root = dunce::canonicalize(".")?;
+                for links in upgrades.planned.iter().filter_map(Planned::gitlinks) {
+                    submodules::check_unmoved(&root, links)?;
+                }
+            }
             if self.dry_run {
                 // Their changes have been printed.
                 upgrades.planned.clear();

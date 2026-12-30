@@ -133,6 +133,13 @@ commit branch five 2026-03-01T00:00:00Z
 git -C lib/branch checkout -q HEAD~1
 assert_fail_contains "$upgrade --package lib/branch" "commit that or run"
 assert_empty "git diff --cached --name-only"
+# Nor does another provider write anything before that is noticed.
+echo old >own.lock
+printf '\n[deps]\nupgrade_providers = ["own", "git-submodule"]\n[deps.own.upgrade]\nfiles = ["own.lock"]\nrun = "echo new >own.lock"\n' >>mise.toml
+assert_fail_contains "mise deps upgrade" "commit that or run"
+assert "cat own.lock" "old"
+rm own.lock
+git checkout -q mise.toml
 git submodule --quiet update lib/branch
 
 # As one of the providers the project lists, it moves the checkout too.
