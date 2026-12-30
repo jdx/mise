@@ -659,6 +659,16 @@ fn explain(
              in flake.nix declares every input that `outputs` takes, then run {write}"
         ));
     }
+    if cfg!(target_os = "macos")
+        && let Some(built) = built_import(&text)
+    {
+        debug!("{error:#}");
+        return err!(
+            "the flake in {} needs {built} to be built while the flake is evaluated. mise can't \
+             do that on macOS",
+            display_path(&dir)
+        );
+    }
     if can_raise_limits && text.contains("evaluator limits") {
         return error.wrap_err(format!(
             "the flake in {} needs a larger evaluation. Retry with --large-eval, which can use \
@@ -678,6 +688,28 @@ fn explain(
         "cannot evaluate the flake in {}{suggestion}",
         display_path(&dir)
     ))
+}
+
+/// The name of what an evaluation needs to have built, if `text` is jdix's error for that. The
+/// error names an option of Nix that mise doesn't have.
+fn built_import(text: &str) -> Option<&str> {
+    let (before, _) = text.split_once("' during evaluation because the option")?;
+    let (_, path) = before.rsplit_once("cannot build '")?;
+    let (drv, _) = path.split_once(".drv^")?;
+    let (_, name) = drv.strip_prefix("/nix/store/")?.split_once('-')?;
+    Some(name)
+}
+
+#[cfg(test)]
+#[test]
+fn an_import_that_needs_a_build_is_named() {
+    let error = jdix_nix_eval::Error::UnrealizedOutput {
+        drv_path: "/nix/store/00000000000000000000000000000000-rust-1.2.toml.drv".into(),
+        output: "out".into(),
+    };
+    let text = format!("cannot evaluate: {error}");
+    assert_eq!(built_import(&text), Some("rust-1.2.toml"));
+    assert_eq!(built_import("cannot build '/nix/store/a-b.drv^out'"), None);
 }
 
 /// Refuse to read a flake where the user or the environment has not allowed it.
@@ -728,11 +760,14 @@ fn authorize(
     refuse_trust_across_ignored(root)
 }
 
-/// The root of the flake project around the current directory, if it is not trusted. This reads
-/// only directory entries.
+/// The root of the flake project around the current directory, if it is not trusted. None if the
+/// user decided to ignore it. This doesn't read the flake.
 pub fn untrusted_project() -> Option<PathBuf> {
-    let found = project::Location::find(Path::new("."), false).ok()?;
-    (!config_file::is_trusted(&found.root)).then_some(found.root)
+    let here = Path::new(".");
+    let project::Location { root, flake, .. } = project::Location::find(here, false).ok()?;
+    let ignored = refuse_ignored_flake(here, &root, &flake).is_err()
+        || refuse_trust_across_ignored(&root).is_err();
+    (!ignored && !config_file::is_trusted(&root)).then_some(root)
 }
 
 /// Find the local flake that `reference` names, in a project the user trusts,

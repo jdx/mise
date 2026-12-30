@@ -1178,11 +1178,17 @@ pub fn is_project_dir_trusted(config: &Config, dir: &Path) -> bool {
 
 /// What to run so that [`is_project_dir_trusted`] accepts `dir`, for a warning that names it.
 pub fn project_dir_trust_hint(dir: &Path) -> String {
-    let dir = display_path(dir);
+    let shown = display_path(dir);
     if Settings::get().paranoid.config() {
-        format!("trust a mise config file in {dir} with `mise trust <file>`")
-    } else {
-        format!("run `mise trust {dir}`")
+        return format!("trust a mise config file in {shown} with `mise trust <file>`");
+    }
+    // A name that no shell reads anything into. Another one is quoted for the user's shell.
+    if (shown.chars()).all(|c| c.is_alphanumeric() || "/\\:._-~+@%,".contains(c)) {
+        return format!("run `mise trust {shown}`");
+    }
+    match typed_consent::shell_path_argument(dir) {
+        Some(quoted) => format!("run `mise trust {quoted}`"),
+        None => "run `mise trust .` in that folder".into(),
     }
 }
 

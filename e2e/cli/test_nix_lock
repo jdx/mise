@@ -52,6 +52,17 @@ only="mise -C ../only trust"
 assert_contains "$only 2>&1" 'is not trusted either. Review it, then run `mise trust '
 assert_fail_contains "mise -C ../only nix lock" "untrusted flake project"
 assert_not_contains "MISE_EXPERIMENTAL=0 $only 2>&1" "flake"
+# Neither for a project that the user ignores, and it works for a name with a space.
+mkdir ../ignored "../a b"
+cp flake.nix ../ignored
+cp flake.nix "../a b"
+assert_succeed "mise trust --ignore ../ignored"
+assert_not_contains "mise -C ../ignored trust 2>&1" "flake"
+assert_contains "mise -C '../a b' trust 2>&1" 'then run `mise trust .` in that folder'
+command=$(MISE_SHELL=bash mise -C "../a b" trust 2>&1 | sed -n 's/.*then run `\(.*\)`$/\1/p')
+[[ $command == *"a b'" ]] || fail "unexpected command: $command"
+assert_succeed "$command"
+assert_not_contains "mise -C '../a b' trust 2>&1" "flake"
 assert_succeed "$only ../only"
 assert_not_contains "$only 2>&1" "flake"
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
