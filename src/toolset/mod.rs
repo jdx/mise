@@ -1547,6 +1547,7 @@ impl<'a> NeedsScan<'a> {
         let mut problem = cf
             .unknown_field()
             .map(|field| ReadProblem::UnknownField(field.to_string()));
+        keep_declared_plugin_installs(cf, path, &mut needed);
         let use_locked_version =
             self.use_locked_version && !self.exclude_locked_config_paths.contains(path);
         let opts = ResolveOptions {
@@ -1998,7 +1999,9 @@ async fn find_prunable_tools(
     let listed = ts.list_installed_versions(config).await?;
     // Every installation, also outside this scope, so the ones that stay for any reason can
     // keep the runtime they are bound to (see `keep_bound_runtimes_of_kept`).
-    let installed = with_system_copies(listed.iter().map(|(_, tv)| tv), &system_installs);
+    let mut installed = with_system_copies(listed.iter().map(|(_, tv)| tv), &system_installs);
+    let unlisted = unlisted_installs(&listed);
+    installed.extend(unlisted.iter().map(|install| install.tv.clone()));
     let mut to_delete = listed
         .into_iter()
         .flat_map(|(p, tv)| {
@@ -2016,6 +2019,22 @@ async fn find_prunable_tools(
     if !tools.is_empty() {
         to_delete.retain(|_, (_, tv)| tools.contains(&tv.ba()));
     }
+    // An installation its tool no longer uses is also named by what it was requested as.
+    to_delete.extend(
+        unlisted
+            .into_iter()
+            .filter(|install| {
+                scope.includes(&install.tv.install_path())
+                    && install.is_abandoned()
+                    && !is_excluded_from_pruning(&install.requested)
+                    && (tools.is_empty()
+                        || tools.contains(&install.tv.ba())
+                        || tools.contains(&&install.requested))
+            })
+            .map(|UnlistedInstall { backend, tv, .. }| {
+                ((needed_key(&tv), tv.install_path()), (backend, tv))
+            }),
+    );
     if let Some(only) = only {
         to_delete.retain(|(_, path), _| only.contains(path));
     }
@@ -2142,6 +2161,108 @@ async fn find_prunable_tools(
         running,
         remembered,
     })
+}
+
+/// An identity-layout installation that no installed tool lists, because the tool it was
+/// installed for resolves to another backend now: the registry moved it, or the plugin that
+/// provided it was uninstalled.
+struct UnlistedInstall {
+    backend: Arc<dyn Backend>,
+    tv: ToolVersion,
+    /// The tool it was requested as, which `tv` does not say: `tv` names the backend the
+    /// installation came from.
+    requested: BackendArg,
+}
+
+impl UnlistedInstall {
+    /// Whether it is unlisted because its tool changed backends, and not because a setting
+    /// hides the tool or its backend, or because the tool does not resolve at all. In those
+    /// cases a config that still uses it could not be seen to.
+    fn is_abandoned(&self) -> bool {
+        let settings = Settings::get();
+        tool_enabled_for_backend(
+            settings.enable_tools().as_ref(),
+            &settings.disable_tools(),
+            &self.requested,
+        ) && !backend::is_disabled_backend_type(&self.backend.get_type())
+            && self.requested.backend().is_ok()
+    }
+}
+
+/// The installations in the user's store that are not among `listed`.
+fn unlisted_installs(listed: &[TVTuple]) -> Vec<UnlistedInstall> {
+    use crate::install_layout::resolver;
+    let listed = listed
+        .iter()
+        .map(|(_, tv)| tv.install_path())
+        .filter(|path| resolver::is_primary_install(path))
+        .filter_map(|path| resolver::dir_name_of(&path))
+        .collect::<HashSet<_>>();
+    resolver::recorded_installs()
+        .into_iter()
+        .filter(|install| {
+            resolver::dir_name_of(&install.dir).is_some_and(|name| !listed.contains(&name))
+        })
+        .filter_map(|install| {
+            // Named by its backend, so that nothing the tool resolves to now is meant.
+            let ba = BackendArg::new(install.backend.clone(), Some(install.backend));
+            let requested = install
+                .requested_as
+                .map_or_else(|| ba.clone(), BackendArg::from);
+            let backend = backend::arg_to_backend(ba.clone())?;
+            let request = ToolRequest::new(Arc::new(ba), &install.name, ToolSource::Unknown)
+                .inspect_err(|err| warn!("Error listing {}: {err:#}", display_path(&install.dir)))
+                .ok()?;
+            let version = request.version();
+            let mut tv = ToolVersion::new(request, version);
+            tv.install_path = Some(install.dir);
+            Some(UnlistedInstall {
+                backend,
+                tv,
+                requested,
+            })
+        })
+        .collect()
+}
+
+/// Keep what the plugins that the tracked config `cf` declares installed. Its project gets
+/// those tools from the plugin, while the directory prune runs in, which does not have the
+/// declaration, can resolve them to another backend.
+fn keep_declared_plugin_installs(
+    cf: &Arc<dyn crate::config::config_file::ConfigFile>,
+    source: &Path,
+    needed: &mut NeededVersions,
+) {
+    use crate::install_layout::resolver;
+    // A source that does not render here leaves the names unknown.
+    let declared = match cf.plugins() {
+        Ok(plugins) if plugins.is_empty() => return,
+        Ok(plugins) => Some(plugins),
+        Err(_) => None,
+    };
+    for install in resolver::recorded_installs() {
+        let Some(short) = install.requested_as else {
+            continue;
+        };
+        let from_plugin =
+            install.backend.starts_with("asdf:") || install.backend.starts_with("vfox:");
+        let is_declared = declared.as_ref().is_none_or(|plugins| {
+            plugins
+                .keys()
+                .any(|key| crate::plugins::PluginType::plugin_entry_name(key) == short)
+        });
+        // One that its tool still lists is kept or pruned by version, like any other.
+        if from_plugin
+            && is_declared
+            && !resolver::installs_from(&BackendArg::from(short), &install.backend)
+            && let Some(dir) = resolver::dir_name_of(&install.dir)
+        {
+            needed
+                .entry((String::new(), dir))
+                .or_default()
+                .insert(source.to_path_buf());
+        }
+    }
 }
 
 /// Installations prune may remove, keyed by their retention key and install path.

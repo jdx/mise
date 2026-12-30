@@ -973,6 +973,48 @@ pub fn installs_of(ba: &crate::args::BackendArg) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// A complete installation in the user's own store, as its receipt describes it.
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedInstall {
+    pub(crate) dir: PathBuf,
+    /// The name its version is listed under.
+    pub(crate) name: String,
+    /// The canonical backend it was installed from.
+    pub(crate) backend: String,
+    /// The spelling it was first requested as.
+    pub(crate) requested_as: Option<String>,
+}
+
+/// Every complete installation in the user's own store, whether or not a tool still
+/// resolves to the backend it came from. [`installs_of`] finds only those of one tool's
+/// current backends.
+pub(crate) fn recorded_installs() -> Vec<RecordedInstall> {
+    if !enabled() {
+        return vec![];
+    }
+    let catalog = Catalog::new(dirs::INSTALLS.to_path_buf());
+    file::dir_subdirs(catalog.store())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| has_hash_suffix(name))
+        .filter_map(|name| {
+            let dir = catalog.store().join(name);
+            let receipt = read_receipt(&dir)?;
+            Some(RecordedInstall {
+                dir,
+                name: listing_name(&receipt.record),
+                backend: receipt.record.identity.backend,
+                requested_as: receipt.requested_as,
+            })
+        })
+        .collect()
+}
+
+/// Whether installations from the canonical `backend` count as installs of `ba`.
+pub(crate) fn installs_from(ba: &crate::args::BackendArg, backend: &str) -> bool {
+    backends_of(ba).iter().any(|b| b == backend)
+}
+
 /// Whether an installation is one of `ba`'s own. Tools that share a backend can
 /// still be different installs of it (two `[tool_alias]` entries of one backend
 /// with different options), and each should see only its own. An installation

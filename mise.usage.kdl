@@ -5848,9 +5848,11 @@ List the installations of the identity install layout
 
 Every installation is listed separately, so variants of one version (made
 with different options, or pinned to different artifacts by lockfiles) can
-be told apart. The Status column marks the installation mise uses when no
-lockfile pins one (`selected`), installations a lockfile pins (`pinned`), and
-installations in a read-only shared installs directory (`shared`).
+be told apart. The Backend column names the backend that made the
+installation, which can differ from the one its tool uses now. The Status
+column marks the installation mise uses when no lockfile pins one
+(`selected`), installations a lockfile pins (`pinned`), and installations in
+a read-only shared installs directory (`shared`).
 """#
         flag "-J --json" help="Output in JSON format"
         flag --no-header help="Do not print the table header"

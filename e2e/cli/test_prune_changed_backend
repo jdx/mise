@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# In the identity install layout, `mise prune` removes what a tool's previous backend
+# installed once nothing asks for that backend any more.
+# https://github.com/jdx/mise/issues/17947
+export MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity MISE_LOCKFILE=1
+
+plugins="$MISE_DATA_DIR/plugins"
+installs="$MISE_DATA_DIR/installs"
+global="$MISE_CONFIG_DIR/config.toml"
+for plugin in one two; do
+  mkdir -p "$plugins/$plugin/hooks"
+  printf 'PLUGIN = { name = "%s", version = "1.0.0" }\n' "$plugin" >"$plugins/$plugin/metadata.lua"
+  cat >"$plugins/$plugin/hooks/backend_list_versions.lua" <<'LUA'
+function PLUGIN:BackendListVersions(ctx)
+	return { versions = { "1.0.0" } }
+end
+LUA
+  cat >"$plugins/$plugin/hooks/backend_install.lua" <<'LUA'
+function PLUGIN:BackendInstall(ctx)
+	local file = io.open(ctx.install_path .. "/plugin", "w")
+	file:write(PLUGIN.name)
+	file:close()
+	return {}
+end
+LUA
+  cat >"$plugins/$plugin/hooks/backend_exec_env.lua" <<'LUA'
+function PLUGIN:BackendExecEnv(ctx)
+	return { env_vars = {} }
+end
+LUA
+done
+
+use_backend() {
+  printf '[tool_alias]\nmytool = "%s:tool"\n[tools]\nmytool = "1.0.0"\n' "$1" >"$global"
+}
+
+use_backend one
+assert "mise install"
+old="$(mise where mytool)"
+use_backend two
+assert "mise install --force mytool"
+new="$(mise where mytool)"
+[[ $old != "$new" ]] || fail "both backends installed into $old"
+assert "test -d '$old' && test -d '$new'"
+
+echo "=== mise installs ls says which backend each one came from ==="
+assert_matches "mise installs ls" "$(basename "$old") +mytool +one:tool +1.0.0"
+assert_matches "mise installs ls" "$(basename "$new") +mytool +two:tool +1.0.0"
+
+echo "=== the old installation is prunable, by any name it goes by ==="
+for args in "" "mytool" "one:tool"; do
+  assert_contains "mise prune $args --dry-run 2>&1" "one:tool@1.0.0 is prunable: no tracked config or tool stub requires one:tool"
+  assert_contains "mise prune $args --dry-run 2>&1" "$(basename "$old")"
+  assert_not_contains "mise prune $args --dry-run 2>&1" "$(basename "$new")"
+done
+assert_not_contains "mise prune dummy --dry-run 2>&1" "$(basename "$old")"
+assert "mise ls --prunable --json | jq -r '.[][].install_path'" "$old"
+
+echo "=== settings that exclude or hide the tool keep it ==="
+for setting in MISE_PRUNE_EXCLUDE=mytool MISE_PRUNE_EXCLUDE=one:tool MISE_DISABLE_TOOLS=mytool MISE_DISABLE_BACKENDS=one; do
+  assert_not_contains "env $setting mise prune --dry-run 2>&1" "$(basename "$old")"
+done
+
+echo "=== a project whose alias still names the old backend keeps it ==="
+mkdir aliased
+printf '[tool_alias]\nmytool = "one:tool"\n[tools]\nmytool = "1.0.0"\n' >aliased/mise.toml
+assert "mise trust aliased/mise.toml"
+assert "mise -C aliased where mytool" "$old"
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+rm -r aliased
+
+echo "=== so does a lockfile that pins it ==="
+mkdir locked
+echo 'tools.mytool = "1.0.0"' >locked/mise.toml
+printf '[[tools.mytool]]\nversion = "1.0.0"\nbackend = "one:tool"\n' >locked/mise.lock
+assert "mise trust locked/mise.toml"
+assert "mise -C locked ls"
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+rm -r locked
+
+echo "=== prune removes it and leaves the current one ==="
+assert "mise prune --yes"
+assert_fail "test -e '$old'"
+assert "mise where mytool" "$new"
+assert "cat '$new/plugin'" "two"
+assert "mise installs ls --json | jq length" "1"
+
+echo "=== a tool whose plugin was uninstalled ==="
+cp -RL "$plugins/dummy" "$plugins/jq"
+assert "mise install jq@1.1.0"
+old="$(mise where jq@1.1.0)"
+rm -r "$plugins/jq"
+# what an install from the registry's backend does to the version link
+rm "$installs/jq/1.1.0"
+assert_contains "mise prune --dry-run 2>&1" "asdf:jq@1.1.0 is prunable"
+
+# a project that declares the plugin still gets jq from it
+mkdir declares
+printf '[plugins]\njq = "https://example.com/asdf-jq"\n' >declares/mise.toml
+assert "mise trust declares/mise.toml"
+assert "mise -C declares ls"
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+rm -r declares
+assert "mise prune --yes"
+assert_fail "test -e '$old'"
