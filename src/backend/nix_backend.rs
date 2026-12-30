@@ -863,7 +863,8 @@ mod tests {
         }
         lock = output.lock();
         lock.checksum = Some(format!("sha256:{}", "0".repeat(64)));
-        assert!(output.check_lock(Some(&lock)).is_err());
+        let error = output.check_lock(Some(&lock)).unwrap_err().to_string();
+        assert!(error.contains("run `mise lock nix:jq`"), "{error}");
         lock = output.lock();
         lock.url = Some("https://example.invalid/cache".into());
         assert!(output.check_lock(Some(&lock)).is_err());
