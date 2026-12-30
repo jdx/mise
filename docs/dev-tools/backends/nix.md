@@ -324,9 +324,9 @@ unfree package that it needs. Whether you may use them is up to you: mise does n
 It allows only these packages, each by its name. Without `build = true`, the install fails, and
 the error names the license.
 
-`mise ls-remote` and `mise latest` show an unfree version also without the option. If a newer
-version of a tool is unfree, `mise upgrade` therefore fails without it, and the installed version
-stays.
+The [hosted catalog](#versions) has no unfree versions. For a tool that is not in it,
+`mise ls-remote` and `mise latest` show an unfree version also without the option. If such a tool
+becomes unfree in a newer version, `mise upgrade` fails without it, and the installed version stays.
 
 Packages that nixpkgs marks as broken or insecure stay refused, and mise has no option for them.
 
