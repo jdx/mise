@@ -37,7 +37,8 @@ pub fn set_group_minimum_release_age(age: Option<String>) -> Option<String> {
 
 /// Record the cutoff a command's `--minimum-release-age` flag resolved to, so
 /// [`release_age_list_window`] sizes its window by it rather than by the
-/// tool's configured cutoff.
+/// tool's configured cutoff, and [`is_default_cutoff`] knows that the user
+/// asked for it. Every command with the flag that installs tools must do so.
 pub fn set_cli_minimum_release_age_cutoff(cutoff: Timestamp) {
     *CLI_MINIMUM_RELEASE_AGE_CUTOFF.lock().unwrap() = Some(cutoff);
 }

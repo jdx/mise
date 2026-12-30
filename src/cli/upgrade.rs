@@ -14,7 +14,7 @@ use crate::file::display_path;
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::install_before::{
     effective_minimum_release_age_for_tool, format_hidden_release_details,
-    resolve_cli_minimum_release_age,
+    resolve_cli_minimum_release_age, set_cli_minimum_release_age_cutoff,
 };
 use crate::install_context::install_dependency_declarations;
 use crate::lockfile::generate::LockfilesPreserved;
@@ -1122,6 +1122,10 @@ impl Upgrade {
         }
         // Compute before_date once to ensure consistency when using relative durations
         let before_date = self.get_before_date()?;
+        if let Some(cutoff) = before_date {
+            // The cutoff alone doesn't tell the flag from the built-in default.
+            set_cli_minimum_release_age_cutoff(cutoff);
+        }
         let opts = ResolveOptions {
             use_locked_version: false,
             latest_versions: true,
