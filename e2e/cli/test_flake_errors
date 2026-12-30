@@ -60,6 +60,16 @@ assert_fail_contains "mise nix eval" "mise nix lock $(pwd -P)"
 assert_not_contains "mise nix eval 2>&1 || true" "lock declaration"
 assert_fail_contains "MISE_FLAKE=. mise install" "flake.lock is missing"
 assert_not_contains "MISE_FLAKE=. mise install 2>&1 || true" "all tools are installed"
+# Also if only a postinstall hook selects the flake.
+cat >mise.toml <<'TOML'
+[hooks]
+postinstall = "printf '\\n[flake]\\nshell = \"default\"\\n' >> mise.toml"
+TOML
+cp mise.toml hook.toml
+assert_fail_contains "mise install" "flake.lock is missing"
+cp hook.toml mise.toml
+assert_not_contains "mise install 2>&1 || true" "all tools are installed"
+rm mise.toml hook.toml
 cat >flake.lock <<'JSON'
 {"version":7,"root":"root","nodes":{"root":{"inputs":{"dep":"dep"}},"dep":{"original":{"type":"path","path":"./dep"},"locked":{"type":"path","path":"./dep"},"parent":[]}}}
 JSON

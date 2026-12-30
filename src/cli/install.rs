@@ -352,7 +352,7 @@ impl Install {
                     // then read again.
                     let current = Config::get().await.unwrap_or_else(|_| config.clone());
                     Box::pin(super::flake_args::install(&current, false)).await?;
-                    if idle && self.prepares_flake(&config) {
+                    if idle {
                         info!("{ALL_INSTALLED}");
                     }
                 }
@@ -885,12 +885,9 @@ impl Install {
         Ok(requests)
     }
 
-    /// Whether the flake shell that the config selects is prepared after the tools.
-    fn prepares_flake(&self, config: &Config) -> bool {
-        !self.system
-            && self.shared.is_none()
-            && !self.is_dry_run()
-            && crate::flake::selection(config).is_some()
+    /// Whether a flake shell that the config selects is prepared after the tools.
+    fn may_prepare_flake(&self) -> bool {
+        !self.system && self.shared.is_none() && !self.is_dry_run()
     }
 
     /// Returns whether there was nothing to install.
@@ -1024,8 +1021,9 @@ impl Install {
                 progress.finish(vec![]);
             }
             measure!("run_postinstall_hook", {
-                // The flake shell can still fail, so [Self::run] says it after that.
-                if !self.prepares_flake(&config) {
+                // A hook can still select a flake shell, and that can fail, so [Self::run] says it
+                // after both.
+                if !self.may_prepare_flake() {
                     info!("{ALL_INSTALLED}");
                 }
                 if !self.is_dry_run() {

@@ -329,7 +329,8 @@ For tools written in Go, mise downloads the public modules from `proxy.golang.or
 learns their names, and checks them against the hash in nixpkgs. It respects `GOPROXY`,
 `GOPRIVATE` and `GONOPROXY`: a private module or another Go proxy stops the build before
 any name is sent. [Flakes](#local-builds) still need your approval for modules, and a flake's
-shell can't use a package that [needs them](#unfree-packages).
+shell can't use a package built with [`buildGoModule`](#unfree-packages) whose modules no cache
+has.
 
 `mise lock` never builds. `nix.local_builds = false` also forbids these builds.
 After the build, mise deletes its compilers and other inputs, unless
@@ -397,9 +398,10 @@ cache does not have it:
 }
 ```
 
-This doesn't work yet for a package that needs Go modules from outside a cache, such as
-`terraform`: `[flake]`, `--flake` and `mise nix dev` can't download them for a shell. Leave it
-out of the shell and use a [tool with `build = true`](#build-tools) instead, which can:
+This doesn't work yet for a package built with nixpkgs' `buildGoModule` if no cache has its Go
+modules, such as `terraform`: `[flake]`, `--flake` and `mise nix dev` can't download them for a
+shell. Leave it out of the shell and use a [tool with `build = true`](#build-tools) instead,
+which can:
 
 ```toml
 [tools]
@@ -407,6 +409,9 @@ out of the shell and use a [tool with `build = true`](#build-tools) instead, whi
 ```
 
 Terraform 1.17.2 took 8 minutes to install this way on Linux with 4 CPU cores, with 627 modules.
+
+Modules that a flake fetches one by one, as with gomod2nix, do work in `mise nix dev`
+[once you approve them](#local-builds).
 
 nixpkgs dropped Intel Macs in 26.11. On one, use the `nixpkgs-26.05-darwin`
 branch instead of `nixos-unstable` and add `"x86_64-darwin"` to `systems`.
