@@ -87,6 +87,22 @@ assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
 rm -r declares
 assert_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
 
+echo "=== a backend plugin that was uninstalled ==="
+mv "$plugins/one" one-plugin
+assert_contains "mise prune --dry-run 2>&1" "one:tool@1.0.0 is prunable"
+assert_not_contains "env MISE_DISABLE_BACKENDS=one mise prune --dry-run 2>&1" "$(basename "$old")"
+# a project that still names it can use the installation once it has the plugin again
+mkdir names
+printf '[tools]\n"one:tool" = "1.0.0"\n' >names/mise.toml
+assert "mise trust names/mise.toml"
+mise -C names ls || true
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+printf '[tool_alias]\nmytool = "one:tool"\n[tools]\nmytool = "1.0.0"\n' >names/mise.toml
+assert "mise trust names/mise.toml"
+mise -C names ls || true
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+rm -r names
+
 echo "=== prune removes it and leaves the current one ==="
 assert "mise prune --yes"
 assert_fail "test -e '$old'"
@@ -128,3 +144,15 @@ rm "$installs/jq/1.1.0"
 assert "mise prune --yes"
 assert_fail "test -e '$old'"
 assert "cat '$HOME/uninstalled'" "1.1.0"
+
+echo "=== a tracked stub keeps its installation when the plugin is gone ==="
+mv one-plugin "$plugins/one"
+printf '#!/usr/bin/env -S mise tool-stub\ntool = "one:tool"\nversion = "1.0.0"\nbin = "plugin"\n' >stub
+chmod +x stub
+# it has nothing to run, but installs the tool and is tracked
+assert_fail "mise tool-stub ./stub" "does not have an executable named 'plugin'"
+stub_dir="$(mise installs ls --json | jq -r '.[] | select(.backend == "one:tool") | .dir')"
+assert "test -d '$stub_dir'"
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$stub_dir")"
+mv "$plugins/one" one-plugin
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$stub_dir")"

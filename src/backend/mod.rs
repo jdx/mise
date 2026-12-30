@@ -117,7 +117,8 @@ pub(crate) use self::install::{
     install_lock_wait_message, removes_with_sudo,
 };
 pub(crate) use self::lookup::{
-    LoadedTools, alias_backends, list_installed_excluded_by_settings, remove, swap_loaded_tools,
+    LoadedTools, alias_backends, backend_for_removal, list_installed_excluded_by_settings, remove,
+    swap_loaded_tools,
 };
 pub use self::lookup::{arg_to_backend, get, list, load_tools, platform_unsupported_reason, reset};
 pub use self::option_spec::OptionSpec;

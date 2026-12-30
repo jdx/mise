@@ -339,6 +339,19 @@ pub fn arg_to_backend(ba: BackendArg) -> Option<ABackend> {
     }
 }
 
+/// The backend that removes an installation which came from the backend `full`, for a tool
+/// requested as `short`. The plugin of a `plugin:tool` backend can be uninstalled by now:
+/// nothing can be installed from it, but what it installed can be removed without it.
+pub(crate) fn backend_for_removal(short: &str, full: &str) -> Option<ABackend> {
+    let ba = BackendArg::new(short.to_string(), Some(full.to_string()));
+    arg_to_backend(ba.clone()).or_else(|| {
+        let (plugin, _) = full.split_once(':')?;
+        (BackendType::guess(full) == BackendType::Unknown && file::is_plain_file_name(plugin)).then(
+            || -> ABackend { Arc::new(vfox::VfoxBackend::from_arg(ba, Some(plugin.to_string()))) },
+        )
+    })
+}
+
 /// The map [`load_tools`] made and what is known about it, taken out of use.
 /// The default one has it made anew.
 #[derive(Default)]

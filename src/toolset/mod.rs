@@ -1816,6 +1816,10 @@ pub async fn get_versions_needed_by_tracked_stubs(config: &Arc<Config>) -> Resul
                 "error resolving tracked tool stub version {}: {err:#}",
                 display_path(&path)
             );
+            // Which version it runs is unknown, so none of the tool's versions may go.
+            for ba in ts.versions.keys() {
+                keep_every_installation(ba, &path, &mut needed);
+            }
             continue;
         }
         collect_needed_versions(config, &ts, CollectOptions::new(true), &path, &mut needed).await?;
@@ -2185,7 +2189,9 @@ impl UnlistedInstall {
         let settings = Settings::get();
         let enable_tools = settings.enable_tools();
         let disable_tools = settings.disable_tools();
-        // A config or stub can name the backend the installation came from as well.
+        // A config or stub can name the backend the installation came from as well. One that
+        // `enable_tools` leaves out is skipped when their needs are read, so what it uses is
+        // unknown and stays.
         [&self.requested, self.tv.ba()]
             .into_iter()
             .all(|ba| tool_enabled_for_backend(enable_tools.as_ref(), &disable_tools, ba))
@@ -2216,10 +2222,7 @@ fn unlisted_installs(listed: &[TVTuple]) -> Vec<UnlistedInstall> {
                 .map_or_else(|| ba.clone(), BackendArg::from);
             // A plugin is found by the name the tool was requested as, and removing the
             // installation runs the plugin's uninstall hook.
-            let backend = backend::arg_to_backend(BackendArg::new(
-                requested.short.clone(),
-                Some(install.backend),
-            ))?;
+            let backend = backend::backend_for_removal(&requested.short, &install.backend)?;
             let request = ToolRequest::new(Arc::new(ba), &install.name, ToolSource::Unknown)
                 .inspect_err(|err| warn!("Error listing {}: {err:#}", display_path(&install.dir)))
                 .ok()?;
