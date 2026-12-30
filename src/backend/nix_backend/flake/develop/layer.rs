@@ -9,12 +9,13 @@ use super::super::evaluations::Reads;
 use super::super::{
     Request, Selection, Settings, SettingsExt, Target, evaluate_with_trees, separate,
 };
-use super::{DevelopOptions, GoApprovals, Session, prepared, signed_transport, slots};
+use super::{DevelopOptions, GoApprovals, Session, prepared, shared, signed_transport, slots};
 use crate::config::Config;
 use crate::flake::Notice;
 use crate::toolset::FlakeEnv;
 use jdix_lib::nix::Client;
 use jdix_nix_build::{BuildError, DevShellEnv, DevShellPlan};
+use jdix_relocate::SharedObjects;
 use jdx_err::{Result, WrapErr};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -258,7 +259,7 @@ pub async fn prepare_layer(
             let warnings = separate::warnings(project, snapshot);
             let needs_warning = !warnings.is_empty();
             if let Some(last) = last(root.path())
-                && let Some(hold) = slots::hold(root.path(), last.slot(), &closure.drv_path)
+                && let Some(hold) = slots::hold(root.path(), last.slot(), &last.drv)
             {
                 debug!(
                     "flake shell {} is the one prepared before",
@@ -331,28 +332,53 @@ pub async fn prepare_layer(
             }
             let inputs = plan.inputs();
             let inputs = inputs.map(|object| (&*object.store_path, &*object.nar_hash));
-            let wanted = slots::Wanted {
+            let digest = slots::inputs_digest(inputs);
+            let shared = shared::find(root.path(), &plan)
+                .inspect_err(|err| debug!("not sharing the inputs of the flake shell: {err}"))
+                .ok();
+            let shared_identity = slots::shared_identity(&closure.drv_path);
+            let shared_digest = format!("{digest} shared");
+            let mut wanted = slots::Wanted {
                 identity: &closure.drv_path,
-                inputs: &slots::inputs_digest(inputs),
+                inputs: &digest,
                 record: record.then_some(&*path),
+                shared: shared.is_some(),
             };
+            if wanted.shared {
+                (wanted.identity, wanted.inputs) = (&shared_identity, &shared_digest);
+            }
             let made_before = record
                 && !repeat
                 && prepared::Prepared::load_for(&path, &shell)
-                    .is_some_and(|last| last.drv == closure.drv_path);
+                    .is_some_and(|last| last.is_of_derivation(&closure.drv_path));
             let mut tries = 0;
             let (hold, env) = loop {
-                let (hold, env) = slots::acquire(root.path(), wanted, |inputs, fill| {
-                    capture(&plan, root.path(), inputs, fill)
-                })
-                .wrap_err("preparing the flake development shell")?;
+                let acquired = slots::acquire(root.path(), wanted, |inputs, fill| {
+                    capture(
+                        &plan,
+                        root.path(),
+                        inputs,
+                        fill,
+                        shared.as_ref().filter(|_| wanted.shared),
+                    )
+                });
+                let (hold, env) = match acquired {
+                    // Such as a shared file that changed.
+                    Err(err) if wanted.shared && is_io(&err) => {
+                        debug!("not sharing the inputs of the flake shell: {err}");
+                        (wanted.identity, wanted.inputs) = (&closure.drv_path, &digest);
+                        wanted.shared = false;
+                        continue;
+                    }
+                    acquired => acquired.wrap_err("preparing the flake development shell")?,
+                };
                 if !record {
                     break (hold, env);
                 }
                 let saved = prepared::Prepared::new(
                     &shell,
                     &source(reads.clone())?,
-                    (&closure.drv_path, &closure.attribute, hold.slot()),
+                    (wanted.identity, &closure.attribute, hold.slot()),
                     &env.variables,
                     warnings.clone(),
                 )
@@ -398,7 +424,7 @@ pub async fn prepare_layer(
             Ok(FlakeLayer {
                 env: Arc::new(FlakeEnv {
                     root: dir.clone(),
-                    shell: closure.drv_path.clone(),
+                    shell: wanted.identity.to_string(),
                     variables: env.variables,
                     trusted: runs_hook,
                     position,
@@ -417,13 +443,33 @@ pub async fn prepare_layer(
     .await
 }
 
+fn is_io(err: &jdx_err::Report) -> bool {
+    let build = err.downcast_ref::<BuildError>();
+    build.is_some_and(|err| matches!(err, BuildError::Io(_)))
+}
+
+/// Whether later commands can verify the inputs decides how they are kept. Shared ones they
+/// always can.
+fn check_verifiable(fill: slots::Fill) -> std::io::Result<()> {
+    match fill {
+        slots::Fill::Reusable => Ok(()),
+        slots::Fill::Unverified => Err(std::io::ErrorKind::Unsupported.into()),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn capture(
     plan: &DevShellPlan,
-    _root: &Path,
+    root: &Path,
     inputs: &Path,
     fill: slots::Fill,
+    shared: Option<&SharedObjects>,
 ) -> Result<DevShellEnv, BuildError> {
+    if let Some(shared) = shared {
+        check_verifiable(fill)?;
+        let own = shared::provide(root, shared, inputs)?;
+        return plan.capture_env_beside(shared, &own, &shared::store(root));
+    }
     match fill {
         slots::Fill::Reusable => plan.capture_env_reused(inputs),
         slots::Fill::Unverified => plan.capture_env_relocated(inputs),
@@ -436,8 +482,16 @@ fn capture(
     root: &Path,
     inputs: &Path,
     fill: slots::Fill,
+    shared: Option<&SharedObjects>,
 ) -> Result<DevShellEnv, BuildError> {
     use std::os::unix::fs::PermissionsExt;
+    let shared = match shared {
+        Some(shared) => {
+            check_verifiable(fill)?;
+            Some((shared, shared::provide(root, shared, inputs)?))
+        }
+        None => None,
+    };
     // A short scratch directory for setup's build directory, as for a
     // development command (see super::darwin).
     let scratch = tempfile::Builder::new()
@@ -446,9 +500,12 @@ fn capture(
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(root)?
         .keep();
-    let result = match fill {
-        slots::Fill::Reusable => plan.capture_env_reused(inputs, &scratch),
-        slots::Fill::Unverified => plan.capture_env_relocated(inputs, &scratch),
+    let result = match (&shared, fill) {
+        (Some((shared, own)), _) => {
+            plan.capture_env_beside(shared, own, &shared::store(root), &scratch)
+        }
+        (None, slots::Fill::Reusable) => plan.capture_env_reused(inputs, &scratch),
+        (None, slots::Fill::Unverified) => plan.capture_env_relocated(inputs, &scratch),
     };
     // The runner removes its own tree. Never recurse into leftovers.
     if let Err(err) = std::fs::remove_dir(&scratch) {

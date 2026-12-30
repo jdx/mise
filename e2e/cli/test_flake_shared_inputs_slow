@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+
+# What a binary cache signed is on disk once for the flake shells of all projects. The
+# compiler finds it there, and only what no shell uses any more is removed.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: a flake shell needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+mkdir one
+cd one
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+perl -0pi -e 's|packages = \[ pkgs.jq \];|packages = [ pkgs.jq pkgs.zlib (pkgs.writeShellScriptBin "own" "cat \${self}/note") ];|; s|ci = pkgs.mkShell|other = pkgs.mkShell { packages = [ pkgs.jq pkgs.hello ]; };\n        ci = pkgs.mkShell|' flake.nix
+echo first >note
+printf '[flake]\nshell = "default"\n' >mise.toml
+git add .
+root=$PWD/..
+cp -R . ../two
+sed 's/"default"/"other"/' mise.toml >../two/mise.toml
+export MISE_TRUSTED_CONFIG_PATHS="$root"
+runtime=$MISE_NIX_ROOT/runtime
+in_shell() { (cd "$root/$1" && shift && MISE_DEBUG=1 mise x -- "$@" 2>"$root/log") || fail "$(<"$root/log")"; }
+path() { in_shell "$1" sh -c "command -v $2"; }
+shared() { find "$runtime/i" -mindepth 1 -maxdepth 1 ! -name .jdix | sort; }
+
+# Everything that was signed is shared. What is from the project isn't.
+jq=$(path one jq)
+[[ $jq == "$runtime"/i/* ]] || fail "jq is $jq"
+own=$(path one own)
+[[ $own == "$runtime"/l/*/r/* ]] || fail "own is $own"
+assert "cd '$root/one' && mise x -- own" "first"
+
+# A program built in the shell finds its libraries without it.
+cat >../main.c <<'C'
+#include <stdio.h>
+#include <zlib.h>
+int main(void) { printf("%d\n", zlibVersion()[0] == ZLIB_VERSION[0]); }
+C
+in_shell one sh -c '$CC ../main.c -lz -o ../main'
+assert "env -i '$root/main'" "1"
+if [[ $MISE_PLATFORM_OS == linux ]]; then
+  assert_contains "cd '$root/one' && mise x -- sh -c 'readelf -d ../main'" "$runtime/i/"
+fi
+
+# Another project adds only what it needs besides.
+stamp=$(ls -lic "$jq")
+before=$(shared)
+assert "cd '$root/two' && mise x -- hello" "Hello, world!"
+[[ $(path two jq) == "$jq" ]] || fail "jq is $(path two jq)"
+assert "ls -lic '$jq'" "$stamp"
+added=$(comm -13 <(echo "$before") <(shared))
+[[ $added == *-hello-* && $added != *-jq-* ]] || fail "added $added"
+
+# So does an edit to the project's own files, and an open shell keeps the old ones.
+mkfifo ../go
+(cd "$root/one" && exec mise x -- sh -c 'touch ../ready; read -r _ <../go; echo "$(own) $(echo 1 | jq .)" >../open') &
+open=$!
+for _ in {1..300}; do
+  if [[ -e ../ready ]]; then break; fi
+  sleep 0.1
+done
+all=$(shared)
+echo second >note
+assert "cd '$root/one' && mise x -- own" "second"
+[[ $(shared) == "$all" ]] || fail "the shared inputs changed"
+assert_succeed "mise nix store gc --now"
+echo go >../go
+wait "$open"
+assert "cat ../open" "first 1"
+
+# A changed file is not used for the next shell, and not replaced under this one.
+hello=$(path two hello)
+chmod u+w "$hello"
+echo damaged >"$hello"
+assert "cd '$root/two' && mise install && mise x -- hello" "Hello, world!"
+[[ $(path two hello) == "$runtime"/l/* ]] || fail "hello is $(path two hello)"
+assert "cat '$hello'" "damaged"
+[[ $(path one jq) == "$jq" ]] || fail "jq is $(path one jq)"
+
+# What only the shells of `two` used is removed with the last of them.
+rm -r "$root/two"
+for n in 1 2 3 4 5 6 7 8; do
+  echo "$n" >note
+  in_shell one true
+done
+[[ ! -e $hello ]] || fail "$hello is still there"
+[[ -z $(find "$runtime" -maxdepth 1 -name 'i-old-*') ]] || fail "removed ones are still there"
+assert "ls -lic '$jq'" "$stamp"
+assert "cd '$root/one' && mise x -- own" "8"

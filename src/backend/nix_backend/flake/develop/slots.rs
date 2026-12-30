@@ -14,6 +14,9 @@
 //! Many edits, such as of a variable, change a shell but none of its inputs.
 //! The new shell then uses the same slot, and nothing is written there: see
 //! [claim].
+//!
+//! Most of a shell's inputs are not in the slot itself but in a directory for all
+//! projects, and the slot has a list of them: see [super::shared].
 use jdix_nix_build::BuildError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -45,6 +48,17 @@ pub(super) struct Wanted<'a> {
     pub(super) inputs: &'a str,
     /// The record that will name the slot, if any.
     pub(super) record: Option<&'a Path>,
+    /// Whether the slot lists shared inputs. The identity and the digest have to say so
+    /// too: see [shared_identity].
+    pub(super) shared: bool,
+}
+
+/// The identity of the shell `drv` in a slot that lists shared inputs, which is also the
+/// derivation in its record. An older mise verifies slots with the derivation alone as
+/// their identity, and would fill this one again. But it keeps a slot that a record names,
+/// whatever the derivation in there is called.
+pub(super) fn shared_identity(drv: &str) -> String {
+    format!("{drv} shared")
 }
 
 /// Tells shells with other inputs apart, by the store path and contents of each.
@@ -259,7 +273,7 @@ pub(super) fn acquire<T>(
                 Ok(value) => {
                     // An older mise doesn't note them.
                     slot.note_inputs(&id, wanted.inputs);
-                    trim(&dir, n);
+                    clean(root, &dir, n, false);
                     return Ok((slot.hold(lock), value));
                 }
                 // Nobody can tell whether they changed. Not `stale`: open
@@ -270,6 +284,11 @@ pub(super) fn acquire<T>(
                     debug!("not using flake shell inputs {n:02} again: {err}");
                 }
                 // An interrupted fill, or inputs that changed on disk.
+                // Not `stale` if they are shared: the slot's own ones can still be fine
+                // for an open terminal.
+                Err(BuildError::Io(err)) if wanted.shared => {
+                    debug!("not using flake shell inputs {n:02} again: {err}");
+                }
                 Err(BuildError::Io(err)) => {
                     debug!("filling flake shell inputs again: {err}");
                     stale = Some(n);
@@ -297,7 +316,7 @@ pub(super) fn acquire<T>(
                     if let Err(err) = touch(&slot.id) {
                         debug!("could not note the use of flake shell inputs {n:02}: {err}");
                     }
-                    trim(&dir, n);
+                    clean(root, &dir, n, false);
                     return Ok((slot.hold(lock), value));
                 }
                 // Not `stale`: it is the other shell's, which can be open.
@@ -329,6 +348,11 @@ pub(super) fn acquire<T>(
                     reset(&slot.inputs)?;
                     fill(&slot.inputs, Fill::Unverified)?
                 }
+                // Its list would keep them for nobody.
+                Err(err) if wanted.shared => {
+                    reset(&slot.inputs)?;
+                    return Err(err.into());
+                }
                 result => {
                     let value = result?;
                     slot.note_inputs(&id, wanted.inputs);
@@ -340,7 +364,7 @@ pub(super) fn acquire<T>(
             // Its identity then differs, and this run starts over.
             lock.lock_shared()?;
             if slot.id().as_deref() == Some(id.as_str()) {
-                trim(&dir, n);
+                clean(root, &dir, n, true);
                 return Ok((slot.hold(lock), value));
             }
             break;
@@ -492,9 +516,11 @@ fn kept(dir: &Path) -> BTreeSet<usize> {
 /// filled first, each under its exclusive lock. A slot in use is skipped.
 /// The lock file stays, so a process that opened it keeps a valid lock; the
 /// emptied slot is the first one filled again.
-fn trim(dir: &Path, ours: usize) {
+///
+/// Returns whether it emptied one.
+fn trim(dir: &Path, ours: usize) -> bool {
     let Ok(existing) = slots(dir) else {
-        return;
+        return false;
     };
     let recorded = kept(dir);
     let mut filled: Vec<(std::time::SystemTime, usize)> = existing
@@ -507,8 +533,9 @@ fn trim(dir: &Path, ours: usize) {
         .collect();
     // Our own slot is one of the kept ones.
     let Some(mut excess) = (filled.len() + 1).checked_sub(KEEP).filter(|&n| n > 0) else {
-        return;
+        return false;
     };
+    let mut any = false;
     filled.sort();
     for (_, n) in filled {
         if excess == 0 {
@@ -527,9 +554,23 @@ fn trim(dir: &Path, ours: usize) {
             .and_then(|()| reset(&slot.inputs))
             .and_then(|()| fs::remove_dir(&slot.inputs));
         match emptied {
-            Ok(()) => excess -= 1,
+            Ok(()) => {
+                any = true;
+                excess -= 1;
+            }
             Err(err) => debug!("could not empty flake shell inputs {n:02}: {err}"),
         }
+    }
+    any
+}
+
+/// [trim], and remove the shared inputs that were only in slots that this or `emptied`
+/// emptied.
+fn clean(root: &Path, dir: &Path, ours: usize, emptied: bool) {
+    if (trim(dir, ours) || emptied)
+        && let Err(err) = super::shared::collect(root)
+    {
+        debug!("could not remove unused flake shell inputs: {err}");
     }
 }
 
@@ -600,6 +641,7 @@ mod tests {
             identity: name,
             inputs: name,
             record: None,
+            shared: false,
         }
     }
 
@@ -609,6 +651,14 @@ mod tests {
             identity: name,
             inputs: "a",
             record: Some(record),
+            shared: false,
+        }
+    }
+
+    fn sharing(name: &str) -> Wanted<'_> {
+        Wanted {
+            shared: true,
+            ..wanted(name)
         }
     }
 
@@ -1076,5 +1126,55 @@ mod tests {
         assert_eq!(inputs, root.path().join(SLOTS).join("00"));
         assert!(!inputs.join("partial").exists());
         Ok(())
+    }
+
+    #[test]
+    fn a_slot_whose_shared_inputs_changed_is_left_alone() {
+        let root = root();
+        let mut fill = shell("a");
+        let (hold, inputs) = acquire(root.path(), sharing("a"), &mut fill).unwrap();
+        let slot = hold.slot();
+        // A terminal uses it without a lock.
+        drop(hold);
+        fs::write(inputs.join("closure"), "changed").unwrap();
+        let (hold, again) = acquire(root.path(), sharing("a"), &mut fill).unwrap();
+        assert_ne!(hold.slot(), slot);
+        assert_ne!(again, inputs);
+        assert_eq!(
+            fs::read_to_string(inputs.join("closure")).unwrap(),
+            "changed"
+        );
+        assert_eq!(id_of(slot, root.path()), Some(digest("a")));
+    }
+
+    #[test]
+    fn a_slot_that_could_not_be_filled_lists_no_shared_inputs() {
+        let root = root();
+        let mut used = None;
+        let failed = acquire(root.path(), sharing("a"), |inputs, _| {
+            fs::write(inputs.join("shared"), "1-lib\n")?;
+            used = Some(inputs.to_owned());
+            Err::<(), _>(io::Error::other("the shared lib changed").into())
+        });
+        assert!(failed.is_err());
+        assert!(!used.unwrap().join("shared").exists());
+        let (hold, _) = acquire(root.path(), wanted("a"), shell("a")).unwrap();
+        assert_eq!(hold.slot(), 0);
+    }
+
+    #[test]
+    fn a_record_of_a_shell_with_shared_inputs_keeps_its_slot() {
+        let root = root();
+        let drv = "/nix/store/a.drv";
+        let identity = shared_identity(drv);
+        let (hold, _) = acquire(root.path(), sharing(&identity), shell("a")).unwrap();
+        save(&records(root.path()).join("a.json"), hold.slot(), &identity);
+        assert_eq!(
+            kept(&root.path().join(SLOTS)),
+            BTreeSet::from([hold.slot()])
+        );
+        // An older mise looks for the derivation alone, and fills another one.
+        let (old, _) = acquire(root.path(), wanted(drv), shell("a")).unwrap();
+        assert_ne!(old.slot(), hold.slot());
     }
 }
