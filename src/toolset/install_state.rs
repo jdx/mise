@@ -1781,6 +1781,18 @@ pub fn lock_tool_version(ba: &BackendArg, v: &str) -> Result<fslock::LockFile> {
     lock_tool_version_with_notice(ba, v, &|_| {})
 }
 
+/// Makes `mise link` runs into the directory of `ba` take turns, whatever versions
+/// they link, so that two tools with the same directory name cannot both find it free.
+///
+/// Take it after [`lock_tool_version`]: an install holds that lock while its
+/// postinstall hook runs, and the hook can run `mise link` for the same tool.
+pub fn lock_tool_directory_for_link(ba: &BackendArg) -> Result<fslock::LockFile> {
+    let dir_name = crate::backend::tool_directory_name(ba.install_short());
+    LockFile::new(&dirs::INSTALLS.join(dir_name).join(".link"))
+        .with_callback(|lock| debug!("waiting for link lock on {}", display_path(lock)))
+        .lock()
+}
+
 /// Proof that a process belongs to the tool-level postinstall hook an install
 /// is running right now. The install writes a fresh token beside the
 /// incomplete marker and passes it to the hook; the file is removed when the

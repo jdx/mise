@@ -95,6 +95,7 @@ impl Link {
         }
         {
             let _state_lock = install_state::lock_tool_version(&self.tool.ba, &version_pathname)?;
+            let _link_lock = install_state::lock_tool_directory_for_link(&self.tool.ba)?;
             // A directory stands for one tool, so a link made in another tool's would
             // not be found as an installed version of this one.
             if let Some(owner) = install_state::other_tool_in_directory(&self.tool.ba)? {
