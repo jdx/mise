@@ -26,7 +26,7 @@ mkdir project outside
 cd project
 # shellcheck source=e2e/fixtures/nix_flake_workflow.sh
 source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
-perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager"; FLAKE_ONLY = builtins.readFile .\/label;\n          shellHook = "touch hook-ran";/' flake.nix
+perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager"; PYTHONPATH = "\${pkgs.jq}\/bin"; FLAKE_ONLY = builtins.readFile .\/label;\n          shellHook = "touch hook-ran";/' flake.nix
 printf one >label
 cat >mise.toml <<'TOML'
 [flake]
@@ -68,6 +68,10 @@ assert_succeed "mise install --dry-run-code"
 assert "mise x -- printenv MIXED" "mise"
 assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/"
 assert_fail "mise x -- printenv PAGER"
+# A package of the shell is applied, though jq has no module.
+for flake in "" --flake; do
+  assert_contains "mise x $flake -- printenv PYTHONPATH" "$MISE_NIX_ROOT/runtime/i/"
+done
 # What is left out is said when the shell is prepared, not for each command.
 assert_not_contains "mise x -- true 2>&1" "PAGER"
 assert_not_contains "mise run show 2>&1" "PAGER"
@@ -105,7 +109,7 @@ cat >../steps.sh <<'SH'
 set -eu
 prompt() { eval "$(mise hook-env -s "$MISE_TEST_SHELL" 2>../messages)"; }
 is() { [ "$1" = "$2" ] || { echo "expected '$2', got '$1'"; exit 1; }; }
-unset PAGER
+unset PAGER PYTHONPATH
 eval "$(mise activate "$MISE_TEST_SHELL")"
 prompt
 is "$FLAKE_ONLY $MIXED ${PAGER-none}" "one mise none"
@@ -121,11 +125,15 @@ prompt; hello
 is "${FLAKE_ONLY-none}" none
 cd ../outside; prompt; hello
 cd ../project
+mise shell --flake=.
+cd ../outside; prompt
+is "${PYTHONPATH%/i/*}" "$MISE_NIX_ROOT/runtime"
+cd ../project
 mise shell --unset --flake
 prompt
 is "$FLAKE_ONLY" two
 cd ../outside; prompt
-is "${FLAKE_ONLY-none} ${MIXED-none}" "none none"
+is "${FLAKE_ONLY-none} ${MIXED-none} ${PYTHONPATH-none}" "none none none"
 cd ../project
 printf one >label
 mise install

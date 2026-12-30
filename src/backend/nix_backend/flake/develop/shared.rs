@@ -62,6 +62,46 @@ pub(super) fn provide(root: &Path, shared: &SharedObjects, slot: &Path) -> io::R
     Ok(own)
 }
 
+/// Where the packages of one shell are: in its slot, or shared and in the slot's list.
+pub(crate) struct Packages {
+    slot: PathBuf,
+    shared: PathBuf,
+    names: BTreeSet<String>,
+}
+
+impl Packages {
+    /// Those of the shell whose slot is at `slot`.
+    pub(crate) fn of(slot: &Path) -> io::Result<Self> {
+        let slot = slot.canonicalize()?;
+        let root = slot.ancestors().nth(Path::new(SLOTS).iter().count() + 1);
+        let root = root.ok_or(io::ErrorKind::NotFound)?;
+        Ok(Self {
+            shared: root.join(DIR),
+            names: read_list(&slot.join(LIST))?,
+            slot,
+        })
+    }
+
+    /// Whether `path` is one of them or in one, going by the path alone.
+    pub(crate) fn contain(&self, path: &Path) -> bool {
+        fn first(path: &Path) -> Option<&str> {
+            path.iter().next()?.to_str()
+        }
+        if let Ok(rest) = path.strip_prefix(&self.shared) {
+            return first(rest).is_some_and(|name| self.names.contains(name));
+        }
+        let Ok(rest) = path.strip_prefix(&self.slot) else {
+            return false;
+        };
+        // Not [LIST] or a [STAGE]. jdix names a package by 8 digits of a hash or more.
+        first(rest.strip_prefix(OWN).unwrap_or(rest))
+            .and_then(|name| name.split_once('-'))
+            .is_some_and(|(hash, _)| {
+                hash.len() >= 8 && hash.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+    }
+}
+
 fn add(root: &Path, shared: &SharedObjects, slot: &Path) -> io::Result<()> {
     let dir = root.join(DIR);
     let state = dir.join(STATE);

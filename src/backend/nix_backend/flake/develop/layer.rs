@@ -131,9 +131,9 @@ pub fn last_layer(
     let unchanged = record.is_unchanged(&shell) && same_conditions;
     let exact = unchanged && !record.needs_evaluation();
     let (attribute, dir) = (record.attribute.clone(), record.dir.clone());
-    let env = record.env(shell.position(selection));
+    let env = record.env(root.path(), shell.position(selection));
     // What is left out of it was said when it was prepared.
-    if let Some(left_out) = prepared::left_out(&attribute, &env.variables) {
+    if let Some(left_out) = prepared::left_out(&attribute, &env) {
         debug!("{left_out}");
     }
     Ok(Ok(LastLayer {
@@ -263,8 +263,10 @@ pub async fn prepare_layer(
                     "flake shell {} is the one prepared before",
                     closure.attribute
                 );
+                let position = prepared::position(last.dir(), &selected);
+                let env = last.env(root.path(), position);
                 if let Some(left_out) =
-                    prepared::left_out(&closure.attribute, last.variables()).map(Notice::from)
+                    prepared::left_out(&closure.attribute, &env).map(Notice::from)
                     && !crate::flake::already_shown(&left_out)
                 {
                     // It was said when the shell was prepared.
@@ -286,9 +288,8 @@ pub async fn prepare_layer(
                         .wrap_err("recording the flake development shell")?;
                 }
                 let dir = last.dir().to_owned();
-                let position = prepared::position(&dir, &selected);
                 return Ok(FlakeLayer {
-                    env: Arc::new(last.env(position)),
+                    env: Arc::new(env),
                     hook: None,
                     functions: String::new(),
                     function_names: Vec::new(),
@@ -406,9 +407,18 @@ pub async fn prepare_layer(
             if hook && !runs_hook {
                 debug!("flake shell {} has no shellHook", closure.attribute);
             }
+            let dir = project.root.join(&project.flake_dir);
+            let layer = FlakeEnv {
+                root: dir.clone(),
+                shell: wanted.identity.to_string(),
+                variables: env.variables,
+                trusted: runs_hook,
+                inputs: hold.inputs().to_owned(),
+                position: prepared::position(&dir, &selected),
+            };
             if !runs_hook
                 && let Some(left_out) =
-                    prepared::left_out(&closure.attribute, &env.variables).map(Notice::from)
+                    prepared::left_out(&closure.attribute, &layer).map(Notice::from)
                 && !crate::flake::already_shown(&left_out)
             {
                 // A shell that is evaluated for every command gets here each time.
@@ -422,16 +432,8 @@ pub async fn prepare_layer(
                 closure.attribute,
                 hold.inputs().display()
             );
-            let dir = project.root.join(&project.flake_dir);
-            let position = prepared::position(&dir, &selected);
             Ok(FlakeLayer {
-                env: Arc::new(FlakeEnv {
-                    root: dir.clone(),
-                    shell: wanted.identity.to_string(),
-                    variables: env.variables,
-                    trusted: runs_hook,
-                    position,
-                }),
+                env: Arc::new(layer),
                 hook: env.hook,
                 functions: env.functions,
                 function_names: env.function_names,

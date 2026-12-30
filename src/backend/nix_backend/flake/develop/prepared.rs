@@ -456,10 +456,6 @@ impl Prepared {
         &self.dir
     }
 
-    pub(super) fn variables(&self) -> &BTreeMap<String, String> {
-        &self.variables
-    }
-
     /// Save the record of `shell`. The caller still holds the slot, so no other
     /// shell can fill it before the record keeps it. Right before the record is
     /// replaced, `claim` makes sure that the slot is this shell's, as in
@@ -649,12 +645,14 @@ impl Prepared {
         self.slot
     }
 
-    pub(super) fn env(self, position: FlakePosition) -> FlakeEnv {
+    /// The shell's environment, with its inputs in the Nix root `root`.
+    pub(super) fn env(&self, root: &Path, position: FlakePosition) -> FlakeEnv {
         FlakeEnv {
-            root: self.dir,
-            shell: self.drv,
-            variables: self.variables,
+            root: self.dir.clone(),
+            shell: self.drv.clone(),
+            variables: self.variables.clone(),
             trusted: false,
+            inputs: root.join(SLOTS).join(format!("{:02}", self.slot)),
             position,
         }
     }
@@ -779,8 +777,8 @@ pub(super) fn out_of_date(shell: &Shell, changed: &str) -> String {
 }
 
 /// Which variables the shell sets that are left out of the environment.
-pub(super) fn left_out(attribute: &str, variables: &BTreeMap<String, String>) -> Option<String> {
-    let code = crate::toolset::flake_layer::held_back(variables);
+pub(super) fn left_out(attribute: &str, env: &FlakeEnv) -> Option<String> {
+    let code = env.left_out();
     (!code.is_empty()).then(|| {
         format!(
             "flake shell {attribute} sets variables that run code or affect what mise trusts, applied only with --hook: {}",
@@ -832,11 +830,11 @@ fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activa
     }
     prepared.note_build(&root);
     let mut notices = prepared.notices(&shell);
-    notices.extend(left_out(&prepared.attribute, &prepared.variables).map(Notice::from));
-    let position = shell.position(selection);
+    let env = prepared.env(&root, shell.position(selection));
+    notices.extend(left_out(&prepared.attribute, &env).map(Notice::from));
     Ok(Activation {
         needs_warning: !prepared.separate.is_empty(),
-        env: Some(Arc::new(prepared.env(position))),
+        env: Some(Arc::new(env)),
         notices,
         watch,
     })
