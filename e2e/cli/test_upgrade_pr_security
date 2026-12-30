@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 
-# `mise upgrade --pr --pr-security` updates only packages with an advisory that a
-# release fixes, on branches of their own. It leaves the groups' regular pull
+# On a day that a group's schedule leaves out, `mise upgrade --pr` updates only
+# packages with an advisory that a release fixes, on branches of their own. Here an
+# empty schedule leaves out every day, and --group runs the regular updates. It leaves the groups' regular pull
 # requests alone, does not repeat what one of them has, and says which fixes a
 # setting holds back. A stand-in answers for GitHub, git's smart HTTP protocol and
 # OSV.dev, and the package managers are stand-ins too.
@@ -268,6 +269,7 @@ git config user.name Test
 git remote add origin "$server/acme/app.git"
 cat >mise.toml <<'TOML'
 [upgrade_prs]
+schedule = []
 minimum_release_age = "0s"
 
 [upgrade_prs.groups.gems]
@@ -291,7 +293,7 @@ mise trust -q
 git add -A
 git commit -qm init
 git push -q "$REMOTE" HEAD:main
-security="mise upgrade --pr --pr-security"
+security="mise upgrade --pr"
 branches() { git -C "$REMOTE" for-each-ref --format='%(refname:short)' refs/heads/mise; }
 locked() { git -C "$REMOTE" show "$1:$2" | grep -E "$3"; }
 export -f branches locked
@@ -300,8 +302,44 @@ export REMOTE
 # The groups list only what has an advisory with a fix.
 assert "$security --dry-run --json 2>/dev/null | jq -r '.[] | .branch + \" \" + (.packages | map(.name) | join(\",\"))'" "mise/upgrade-gems--security rack,sinatra
 mise/upgrade-python--security demo"
-assert_fail_contains "mise upgrade --pr --pr-security --pr-conflicts" "pr-conflicts"
-assert_fail_contains "mise upgrade --pr --pr-security --bump" "--bump cannot be combined with --pr"
+assert_fail_contains "mise upgrade --pr --bump" "--bump cannot be combined with --pr"
+
+# Each group goes by its own schedule. One that is due updates everything, also next
+# to one that is not. The days around today make up for a test at midnight.
+day() { LC_ALL=C date -u -d "$1 days" +%A | tr '[:upper:]' '[:lower:]'; }
+due="[\"$(day 0)\", \"$(day 1)\"]"
+later="$(day 4)"
+cp mise.toml ../mise.toml.old
+plan() { mise upgrade --pr --dry-run --json "$@" 2>../out | jq -r '.[] | .branch + " " + (.packages | map(.name) | join(","))'; }
+export -f plan
+sed -i "s/^schedule = .*/schedule = \"$later\"/; s/^uv = .*/&\nschedule = $due/" mise.toml
+assert "plan" "mise/upgrade-gems--security rack,sinatra
+mise/upgrade-python *"
+assert_contains "cat ../out" "only security fixes, as their schedule leaves out"
+assert_contains "cat ../out" "day: gems, tools. --group runs"
+assert "mise upgrade --pr --dry-run --json 2>/dev/null | jq -c '.[] | [.settings.schedule, .settings.security]'" "[\"$later\",true]
+[$(echo "$due" | tr -d ' '),true]"
+# A group can leave the fixes too, and --group does not wait for the day.
+sed -i 's/^bundler = .*/&\nsecurity = false/' mise.toml
+assert "plan" "mise/upgrade-python *"
+assert_contains "cat ../out" "not updated, as their schedule leaves out"
+assert_contains "cat ../out" "day: gems. --group runs"
+assert_contains "plan --group gems" "mise/upgrade-gems "
+mv ../mise.toml.old mise.toml
+sed -i 's/^schedule = .*/schedule = "weekly"/' mise.toml
+assert_fail_contains "mise upgrade --pr --dry-run" 'unknown variant `weekly`'
+git checkout -q mise.toml
+# So does a group in another directory, whose run is told which it is.
+mkdir ../nested
+cp -R . ../nested/app
+cd ../nested || exit 1
+git init -q -b main
+rm -rf app/.git app/mise.toml
+printf '[upgrade_prs]\nschedule = []\nminimum_release_age = "0s"\n\n[upgrade_prs.groups.app]\ndir = "app"\nuv = ["*"]\n' >mise.toml
+mise trust -q
+assert "plan" "mise/upgrade-app--security demo"
+assert "plan --group '*'" "mise/upgrade-app *"
+cd ../project || exit 1
 
 # A regular pull request has the fix for demo already, so only the gems get one.
 assert_succeed "mise upgrade --pr --group python"
@@ -322,7 +360,7 @@ assert_not_contains "cat $API_LOG" "issues/1/labels"
 
 # The regular run opens the group's own, and leaves the other one alone.
 before=$(git -C "$REMOTE" rev-parse mise/upgrade-gems--security)
-assert_succeed "mise upgrade --pr"
+assert_succeed "mise upgrade --pr --group '*'"
 assert "branches" "mise/upgrade-gems
 mise/upgrade-gems--security
 mise/upgrade-python"
@@ -340,7 +378,7 @@ assert "grep -c '\"path\": \"/api/v3/repos/acme/app/pulls\"' $API_LOG | tail -1"
 
 # Without an answer from OSV.dev, nothing says that the advisories are gone.
 touch "$API_LOG.down"
-assert_fail_contains "$security --group gems" "looking up advisories"
+assert_fail_contains "$security" "looking up advisories"
 assert_not_contains "cat $API_LOG" '"state": "closed"'
 rm "$API_LOG.down"
 
@@ -349,10 +387,10 @@ rm "$API_LOG.down"
 gems 1.2.0 1.0.1 1.2.0
 git commit -qam "update gems"
 # Not while only the checkout has that.
-assert_succeed "$security --group gems"
+assert_succeed "$security"
 assert_not_contains "cat $API_LOG" '"state": "closed"'
 git push -q "$REMOTE" HEAD:main
-assert_succeed "$security --group gems"
+assert_succeed "$security"
 assert "jq -r 'select(.body.state == \"closed\") | .path' $API_LOG" "/api/v3/repos/acme/app/pulls/2"
 assert_contains "cat $API_LOG" "has a known vulnerability with a fix any more"
 
@@ -362,7 +400,7 @@ awk '{ print } /^    held/ { print "    fresh (1.0.0)" }' Gemfile.lock >../new.l
 mv ../new.lock Gemfile.lock
 git commit -qam "add a gem"
 git push -q "$REMOTE" HEAD:main
-assert_succeed "$security --group gems"
+assert_succeed "$security"
 assert "locked mise/upgrade-gems--security Gemfile.lock fresh" "    fresh (1.1.0)"
 
 # One counts when merging it brings the fix to what the base has now, also for a
@@ -376,7 +414,7 @@ git -C ../fixup push -q origin HEAD
 git clone -q --depth 1 -b main "$server/acme/app.git" ../shallow
 cd ../shallow || exit 1
 mise trust -q
-$security --group python >../out 2>&1 || fail "the security run failed: $(cat ../out)"
+$security >../out 2>&1 || fail "the security run failed: $(cat ../out)"
 assert_contains "cat ../out" "pull request #1 already moves demo to a version without the advisory"
 cd ../project || exit 1
 
@@ -389,7 +427,7 @@ for arg; do case \$arg in --merge-base=*) echo "error: unknown option" >&2 && ex
 exec "$(command -v git)" "\$@"
 SH
 chmod +x ../old-git/git
-PATH="$(cd ../old-git && pwd):$PATH" $security --group python >../out 2>&1 || fail "the security run failed: $(cat ../out)"
+PATH="$(cd ../old-git && pwd):$PATH" $security >../out 2>&1 || fail "the security run failed: $(cat ../out)"
 assert_not_contains "cat ../out" "already moves demo"
 assert_contains "cat ../out" "This needs Git 2.40 or newer"
 git push -q "$REMOTE" :mise/upgrade-python--security
@@ -403,7 +441,7 @@ git -C ../conflict push -q origin HEAD
 echo "# ours" >>pyproject.toml
 git commit -qam "edit the manifest"
 git push -q "$REMOTE" HEAD:main
-$security --group python >../out 2>&1 || fail "the security run failed: $(cat ../out)"
+$security >../out 2>&1 || fail "the security run failed: $(cat ../out)"
 assert_not_contains "cat ../out" "already moves demo"
 git -C ../conflict push -q -f origin HEAD^:mise/upgrade-python
 git reset -q --hard "$base"
@@ -417,7 +455,7 @@ mv ../older.lock uv.lock
 git commit -qam "move demo back"
 git push -q "$REMOTE" HEAD:main
 git checkout -q -B main "$base"
-$security --group python >../out 2>&1 || fail "the security run failed: $(cat ../out)"
+$security >../out 2>&1 || fail "the security run failed: $(cat ../out)"
 assert_not_contains "cat ../out" "already moves demo"
 git push -q -f "$REMOTE" "$base:main"
 git push -q "$REMOTE" :mise/upgrade-python--security
@@ -425,7 +463,7 @@ git push -q "$REMOTE" :mise/upgrade-python--security
 # The release in the regular pull request got an advisory of its own since, so that
 # no longer counts as the fix.
 touch "$API_LOG.later"
-UV_TAKES=1.0.2 $security --group python >../out 2>&1 || fail "the security run failed: $(cat ../out)"
+UV_TAKES=1.0.2 $security >../out 2>&1 || fail "the security run failed: $(cat ../out)"
 assert_not_contains "cat ../out" "already moves demo"
 assert "locked mise/upgrade-python--security uv.lock '^version = .1'" 'version = "1.0.2"'
 assert "locked mise/upgrade-python uv.lock '^version = .1'" 'version = "1.0.1"'
@@ -437,7 +475,7 @@ echo "FROM debian:12" >Dockerfile
 git add -A
 git commit -qm "change the group"
 git push -q "$REMOTE" HEAD:main
-$security --group python >../out 2>&1 || fail "the security run failed: $(cat ../out)"
+$security >../out 2>&1 || fail "the security run failed: $(cat ../out)"
 assert_contains "cat ../out" "mise/upgrade-python--security still has updates that are not on main, so its pull request stays open"
 assert "grep -c '\"state\": \"closed\"' $API_LOG" "$closed"
 
@@ -445,6 +483,7 @@ assert "grep -c '\"state\": \"closed\"' $API_LOG" "$closed"
 # not taken for a fix.
 cat >mise.toml <<'TOML'
 [upgrade_prs]
+schedule = []
 minimum_release_age = "0s"
 
 [upgrade_prs.groups.crates]
@@ -469,7 +508,7 @@ printf '[package]\nname = "app"\nversion = "1.0.0"\n\n[dependencies]\ncrab = "1"
 git add -A
 git commit -qm "add a crate"
 git push -q "$REMOTE" HEAD:main
-assert_succeed "$security --group crates"
+assert_succeed "$security"
 assert "locked mise/upgrade-crates--security Cargo.toml crab" 'crab = "2"'
 assert "git -C $REMOTE show mise/upgrade-crates--security:Cargo.lock | grep -A1 crab | grep version" 'version = "2.1.0"'
 
@@ -478,7 +517,7 @@ sed -i 's/^bump = true/&\nbreaking = "separate"/' mise.toml
 git commit -qam "separate breaking updates"
 git push -q "$REMOTE" HEAD:main
 closed=$(grep -c '"state": "closed"' "$API_LOG")
-assert_succeed "$security --group crates"
+assert_succeed "$security"
 assert "locked mise/upgrade-crates--security--cargo/crab Cargo.toml crab" 'crab = "2"'
 assert "grep -c '\"state\": \"closed\"' $API_LOG" "$((closed + 1))"
 
@@ -497,6 +536,9 @@ mkdir ../capped
 cd ../capped || exit 1
 git init -q -b main
 cat >mise.toml <<'TOML'
+[upgrade_prs]
+schedule = []
+
 [upgrade_prs.groups.crates]
 cargo = ["*"]
 bump = true
@@ -549,6 +591,7 @@ git config user.name Test
 git remote add origin "$server/acme/app.git"
 cat >mise.toml <<'TOML'
 [upgrade_prs]
+schedule = []
 minimum_release_age = "0s"
 
 [upgrade_prs.groups.php]
@@ -585,10 +628,10 @@ mise/upgrade-net--security Acme.Bad 1.0.1"
 assert_contains "cat ../out" "Acme.Big (nuget) has an advisory that 2.0.0 fixes, but it is held back: a requirement, another package or the release age keeps it out, or it is a breaking update"
 # When the one Composer takes has another advisory, only the fix is left.
 touch "$API_LOG.later-php"
-assert "$security --dry-run --json --group php 2>../out | jq -r '.[].packages[] | .name + \" \" + .to'" "acme/bad 1.0.1"
+assert "$security --dry-run --json 2>../out | jq -r '.[] | select(.group == \"php\") | .packages[] | .name + \" \" + .to'" "acme/bad 1.0.1"
 rm "$API_LOG.later-php"
 # A dependency that moves too stays where it is when its new version has one.
-brings="COMPOSER_BRINGS=acme/fine $security --dry-run --json --group php 2>../out | jq -c '[.[].packages[] | [.name, .to]]'"
+brings="COMPOSER_BRINGS=acme/fine $security --dry-run --json 2>../out | jq -c '[.[] | select(.group == \"php\") | .packages[] | [.name, .to]]'"
 assert "$brings" '[["acme/bad","1.0.2"],["acme/fine","1.0.2"]]'
 touch "$API_LOG.later-fine"
 assert "$brings" '[["acme/bad","1.0.2"]]'
@@ -601,15 +644,15 @@ git reset -q --hard HEAD~1
 git push -q -f "$REMOTE" HEAD:main
 rm "$API_LOG.later-fine"
 # Nor can an update add a package that has one. The fix can do without it here.
-adds="$security --dry-run --json --group php 2>../out | jq -c '[.[].packages[] | [.name, .to]]'"
+adds="$security --dry-run --json 2>../out | jq -c '[.[] | select(.group == \"php\") | .packages[] | [.name, .to]]'"
 assert "COMPOSER_ADDS=1.0.2 $adds" '[["acme/bad","1.0.1"]]'
 assert "COMPOSER_ADDS='1.0.1 1.0.2' $adds" '[]'
 assert_contains "cat ../out" "acme/bad (composer) has an advisory that 1.0.1 fixes, but it is held back"
 # A version without the fix is no update for the advisory.
-assert "COMPOSER_TAKES=1.0.0.1 $security --dry-run --json --group php 2>../out" "[]"
+assert "COMPOSER_TAKES=1.0.0.1 $security --dry-run --json 2>../out | jq -c 'map(select(.group == \"php\"))'" "[]"
 assert_contains "cat ../out" "acme/bad (composer) has an advisory that 1.0.1 fixes, but it is held back"
 # Nor is a later one from another repository, which can lack the fix.
-assert "COMPOSER_PRIVATE=1 $security --dry-run --json --group php 2>../out" "[]"
+assert "COMPOSER_PRIVATE=1 $security --dry-run --json 2>../out | jq -c 'map(select(.group == \"php\"))'" "[]"
 $security >../out 2>&1 || fail "the security run failed: $(cat ../out)"
 assert "git -C $REMOTE show mise/upgrade-php--security:composer.lock | jq -c '[.packages[].version]'" '["1.0.2","1.0.0"]'
 assert_contains "git -C $REMOTE show mise/upgrade-net--security:app.csproj" "<Shared>1.0.1</Shared>"
@@ -623,7 +666,7 @@ assert_contains "$bodies" "https://www.nuget.org/packages/Acme.Bad/1.0.1"
 # A regular pull request with the fixes leaves nothing for another one.
 git push -q "$REMOTE" :mise/upgrade-php--security :mise/upgrade-net--security
 rm "$API_LOG.later-net"
-assert_succeed "mise upgrade --pr"
+assert_succeed "mise upgrade --pr --group '*'"
 $security >../out 2>&1 || fail "the security run failed: $(cat ../out)"
 assert_contains "cat ../out" "already moves acme/bad to a version without the advisory"
 assert_contains "cat ../out" "already moves Acme.Bad to a version without the advisory"
@@ -638,7 +681,7 @@ git init -q -b main
 git config user.email test@example.com
 git config user.name Test
 git remote add origin "$server/acme/app.git"
-printf '[upgrade_prs]\nminimum_release_age = "0s"\n\n[upgrade_prs.groups.mixed]\nnuget = ["*"]\n' >mise.toml
+printf '[upgrade_prs]\nschedule = []\nminimum_release_age = "0s"\n\n[upgrade_prs.groups.mixed]\nnuget = ["*"]\n' >mise.toml
 project='<Project><ItemGroup><PackageReference Include="Acme.Bad" Version="%s" /></ItemGroup></Project>\n'
 # shellcheck disable=SC2059 # it is the format
 printf "$project" 1.0.0 >app.csproj
@@ -649,7 +692,7 @@ git add -A
 git commit -qm init
 git push -q -f "$REMOTE" HEAD:main
 rm "$API_LOG.osv"
-assert_succeed "mise upgrade --pr"
+assert_succeed "mise upgrade --pr --group '*'"
 assert_contains "git -C $REMOTE show mise/upgrade-mixed:app.csproj" 'Version="1.0.2"'
 assert_contains "$security 2>&1" "already moves Acme.Bad to a version without the advisory"
 assert_contains "cat $API_LOG.osv" '"version": "1.0.0"'

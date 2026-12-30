@@ -582,7 +582,7 @@ assert "row hex" "- Open: !4
 - The last run failed. The output of that run says why."
 assert "state '.issues | length'" "3"
 
-# With --pr-security, a merge request takes only what has an advisory, and gets a
+# On a day without regular updates, a merge request takes only what has an advisory, and gets a
 # label. One that has the fix already is enough, and one closes once the base has it.
 mkdir ../uv-bin
 export PATH="${PWD%/*}/uv-bin:$PATH" MISE_URL_REPLACEMENTS="{\"https://api.osv.dev\": \"$SERVER/osv\", \"https://pypi.org/pypi\": \"$SERVER/pypi\"}"
@@ -592,20 +592,20 @@ cat >../uv-bin/uv <<'SH'
 sed "s/1\.0\.0/1.0.1/" uv.lock >uv.new && mv uv.new uv.lock
 SH
 chmod +x ../uv-bin/uv
-printf '[upgrade_prs]\nminimum_release_age = "0s"\n\n[upgrade_prs.groups.python]\nuv = ["*"]\n' >mise.toml
+printf '[upgrade_prs]\nschedule = []\nminimum_release_age = "0s"\n\n[upgrade_prs.groups.python]\nuv = ["*"]\n' >mise.toml
 printf '[project]\nname = "app"\nversion = "1.0.0"\n' >pyproject.toml
 printf '[[package]]\nname = "demo"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n' >uv.lock
 git add -A
 git commit -qm python
 git push -q "$REMOTE" HEAD:main
-mise upgrade --pr
+mise upgrade --pr --group python
 assert "state '.requests[4] | .source_branch, .state, .add_labels'" "mise/upgrade-python
 opened
 null"
-assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --pr-security 2>&1" "merge request !5 already moves demo to a version without the advisory"
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr 2>&1" "merge request !5 already moves demo to a version without the advisory"
 assert "state '.requests | length'" "5"
 change request 5 '{"state": "closed"}'
-mise upgrade --pr --pr-security
+mise upgrade --pr
 assert "state '.requests[5] | .source_branch, .state, .add_labels'" "mise/upgrade-python--security
 opened
 security"
@@ -614,6 +614,6 @@ sed -i.bak 's/1\.0\.0/1.0.2/' uv.lock
 rm uv.lock.bak
 git commit -qam "fix demo"
 git push -q "$REMOTE" HEAD:main
-mise upgrade --pr --pr-security
+mise upgrade --pr
 assert "state '.requests[5].state'" "closed"
 assert_contains "state '.notes[-1].body'" "None of the packages this group may update has a known vulnerability"

@@ -236,7 +236,7 @@ case "\$*" in
 esac
 SH
 chmod +x bin/go
-printf '[env]\n_.path = ["./bin"]\n' >mise.toml
+printf '[env]\n_.path = ["./bin"]\n\n[upgrade_prs]\nschedule = []\n' >mise.toml
 printf 'package app\n\nimport (\n\t_ "example.com/b"\n\t_ "example.com/flawed"\n\t_ "example.com/stuck"\n)\n' >app.go
 go_mod example.com/b v1.0.0 example.com/flawed v1.0.0 example.com/stuck v1.0.0 >go.mod
 mise x -- go mod tidy
@@ -257,10 +257,10 @@ cp go.mod.before go.mod
 cp go.sum.before go.sum
 $upgrade --package example.com/flawed
 assert_contains "cat go.mod" "example.com/flawed v1.0.1"
-# So does mise's own group, which also takes new major versions, in a run for them only.
+# So does mise's own group, which also takes new major versions, on a day without regular updates.
 cp go.mod.before go.mod
 cp go.sum.before go.sum
-assert "mise upgrade --pr --pr-security --dry-run --json | jq -r '.[] | .branch + \" \" + (.packages | map(.name) | join(\",\"))'" "mise/upgrade-go--security example.com/flawed,example.com/stuck"
+assert "mise upgrade --pr --dry-run --json | jq -r '.[] | .branch + \" \" + (.packages | map(.name) | join(\",\"))'" "mise/upgrade-go--security example.com/flawed,example.com/stuck"
 cd ..
 
 # A fix in a new major version at the same path gets a pull request of its own. It
@@ -275,7 +275,7 @@ printf 'package app\n\nimport (\n\t_ "example.com/flawed"\n\t_ "example.com/majo
 go_mod example.com/flawed v1.0.0 example.com/major v1.0.0 >go.mod
 mise trust -q
 mise x -- go mod tidy
-assert "mise upgrade --pr --pr-security --dry-run --json | jq -r '.[] | .branch + (.packages[] | \" \(.name) \(.to) \(.breaking)\")'" "mise/upgrade-go--security example.com/flawed null false
+assert "mise upgrade --pr --dry-run --json | jq -r '.[] | .branch + (.packages[] | \" \(.name) \(.to) \(.breaking)\")'" "mise/upgrade-go--security example.com/flawed null false
 mise/upgrade-go--security--go/example.com-major-05686137 example.com/major v2.0.1+incompatible true"
 cd ..
 

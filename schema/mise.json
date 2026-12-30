@@ -13966,6 +13966,49 @@
           "type": "string",
           "description": "only upgrade to releases older than this duration (7d) or published before this date, in every group that does not set its own"
         },
+        "schedule": {
+          "description": "the days, in UTC, on which `mise upgrade --pr` runs the regular updates of every group that does not set its own schedule: \"daily\", a day such as \"monday\", or a list of days. On the other days a group takes only security fixes. An empty list leaves only those. A group that --group names runs on any day",
+          "default": "daily",
+          "oneOf": [
+            {
+              "type": "string",
+              "description": "a day of the week in UTC, or \"daily\" for all of them",
+              "enum": [
+                "daily",
+                "monday",
+                "tuesday",
+                "wednesday",
+                "thursday",
+                "friday",
+                "saturday",
+                "sunday"
+              ]
+            },
+            {
+              "type": "array",
+              "description": "each day in the list; none when it is empty",
+              "items": {
+                "type": "string",
+                "description": "a day of the week in UTC, or \"daily\" for all of them",
+                "enum": [
+                  "daily",
+                  "monday",
+                  "tuesday",
+                  "wednesday",
+                  "thursday",
+                  "friday",
+                  "saturday",
+                  "sunday"
+                ]
+              }
+            }
+          ]
+        },
+        "security": {
+          "type": "boolean",
+          "description": "on the days a group's schedule leaves out, open a pull request with only the updates that fix a known vulnerability; set to false to do nothing on those days",
+          "default": true
+        },
         "branch_prefix": {
           "type": "string",
           "description": "what each group's branch name starts with; the group's name follows it",
@@ -14027,6 +14070,47 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "schedule": {
+                "description": "the days, in UTC, on which `mise upgrade --pr` runs this group's regular updates: \"daily\", a day such as \"monday\", or a list of days; overrides upgrade_prs.schedule",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "description": "a day of the week in UTC, or \"daily\" for all of them",
+                    "enum": [
+                      "daily",
+                      "monday",
+                      "tuesday",
+                      "wednesday",
+                      "thursday",
+                      "friday",
+                      "saturday",
+                      "sunday"
+                    ]
+                  },
+                  {
+                    "type": "array",
+                    "description": "each day in the list; none when it is empty",
+                    "items": {
+                      "type": "string",
+                      "description": "a day of the week in UTC, or \"daily\" for all of them",
+                      "enum": [
+                        "daily",
+                        "monday",
+                        "tuesday",
+                        "wednesday",
+                        "thursday",
+                        "friday",
+                        "saturday",
+                        "sunday"
+                      ]
+                    }
+                  }
+                ]
+              },
+              "security": {
+                "type": "boolean",
+                "description": "whether the group takes security fixes on the days its schedule leaves out; overrides upgrade_prs.security"
               },
               "bump": {
                 "type": "boolean",
