@@ -2036,6 +2036,10 @@ fn redirects_only_the_staged_path_in_installer_args() {
             "/brew/Caskroom/example/1.0.0/../base",
             "/brew/Caskroom/example/1.0.0/../base",
         ),
+        (
+            "/backup/brew/Caskroom/example/1.0.0/tool",
+            "/backup/brew/Caskroom/example/1.0.0/tool",
+        ),
         ("/brew/Caskroom/example/base", "/brew/Caskroom/example/base"),
         ("-q", "-q"),
     ] {

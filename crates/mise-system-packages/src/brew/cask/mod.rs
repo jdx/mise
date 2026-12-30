@@ -3650,8 +3650,9 @@ fn expand_installer_artifact(
 }
 
 /// Replaces `staged_path` in an installer argument with `stage`, including
-/// inside an option such as `--prefix=<path>`. A sibling that only shares the
-/// prefix (`1.0.0-beta` for `1.0.0`) or a path that climbs with `..` is kept.
+/// after `=` in an option such as `--prefix=<path>`. A longer path that merely
+/// contains it, a sibling that shares its prefix (`1.0.0-beta` for `1.0.0`),
+/// and a path that climbs with `..` are kept.
 fn redirect_staged_path(arg: &str, staged_path: &Path, stage: &Path) -> String {
     let Some((before, after)) = arg.split_once(&*staged_path.to_string_lossy()) else {
         return arg.to_string();
@@ -3659,7 +3660,9 @@ fn redirect_staged_path(arg: &str, staged_path: &Path, stage: &Path) -> String {
     let climbs = Path::new(after)
         .components()
         .any(|component| matches!(component, Component::ParentDir));
-    if climbs || !(after.is_empty() || after.starts_with('/')) {
+    let starts_path = before.is_empty() || before.ends_with('=');
+    let ends_component = after.is_empty() || after.starts_with('/');
+    if climbs || !starts_path || !ends_component {
         return arg.to_string();
     }
     format!("{before}{}{after}", stage.display())
