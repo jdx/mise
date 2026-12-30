@@ -63,6 +63,7 @@ cat <<TOML >"$MISE_CONFIG_DIR/config.override.toml"
 "~/overridden" = { mode = "track" }
 TOML
 unset MISE_IGNORED_CONFIG_PATHS
+assert "mise dot history --json -n 0 | jq length" "$count"
 assert_succeed "mise dot save --description override"
 count=$(mise dot history --json -n 0 | jq length)
 export MISE_IGNORED_CONFIG_PATHS="$MISE_CONFIG_DIR/config.override.toml"
