@@ -16,7 +16,8 @@ export MISE_EXPERIMENTAL=1
 MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
 MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
 export MISE_NIX_ROOT
-trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+open=""
+trap '{ kill "$open" 2>/dev/null && wait "$open"; } || true; chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
 chmod 700 "$MISE_DATA_DIR"
 mkdir project
 cd project
@@ -49,6 +50,10 @@ text = text.replace(start, """default = pkgs.mkShell {
         # Mise knows every file that these two depend on.
         built = pkgs.mkShell {
           BUILT = pkgs.runCommand "built" { } "echo built >$out";
+        };
+        mode = pkgs.mkShell {
+          packages = [ pkgs.jq ];
+          MODE = "one";
         };
         old = pkgs.mkShell {
 """)
@@ -128,6 +133,47 @@ prepared
 [[ $before != "$(hook)" ]] || fail "the hook is still '$before'"
 sed -i.bak 's/"hooked"/"default"/' mise.toml
 rm mise.toml.bak
+
+# An edit that changes the shell but none of its inputs doesn't copy them again.
+shell_of() { sed -i.bak "s/^shell = .*/shell = \"$1\"/" mise.toml && rm mise.toml.bak; }
+mode() { sed -i.bak "s/MODE = \"[^\"]*\"/MODE = \"$1\"/" flake.nix && rm flake.nix.bak; }
+jq_path() { mise x -- sh -c 'command -v jq'; }
+filled() { find "$MISE_NIX_ROOT/runtime/l" -name '*.id' | wc -l; }
+shell_of mode
+jq=$(jq_path)
+[[ $jq == "$MISE_NIX_ROOT"/runtime/l/* ]] || fail "jq is $jq"
+slots=$(filled)
+stamp=$(ls -lic "$jq")
+mkfifo ../go
+mise x -- sh -c 'touch ../ready; read -r _ <../go; echo "$MODE $(command -v jq) $(echo 1 | jq .)" >../open' &
+open=$!
+for _ in {1..300}; do
+  [[ -e ../ready ]] && break
+  sleep 0.1
+done
+for mode in two three; do
+  mode $mode
+  use sh -c 'echo "$MODE" >../mode'
+  prepared
+  assert "cat ../mode" "$mode"
+  [[ $(jq_path) == "$jq" ]] || fail "jq moved to $(jq_path)"
+  assert_not_contains "mise hook-env -s bash 2>&1" "not prepared"
+done
+(($(filled) == slots)) || fail "$(filled) slots instead of $slots"
+assert "ls -lic '$jq'" "$stamp"
+# A command from before the edits still has its shell.
+echo go >../go
+wait "$open"
+open=""
+assert "cat ../open" "one $jq 1"
+# Files that changed are not used for the next one.
+chmod u+w "$jq"
+echo damaged >"$jq"
+mode four
+assert "mise x -- sh -c 'echo 4 | jq .'" "4"
+[[ $(jq_path) != "$jq" ]] || fail "the damaged $jq is still used"
+assert "cat '$jq'" "damaged"
+shell_of default
 
 # Reuse doesn't get around what forbids the shell.
 use true
