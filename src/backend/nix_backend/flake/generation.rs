@@ -610,14 +610,15 @@ impl Entry {
 
     /// Whether the finished build can be used for the project's sources `source`, which its
     /// derivations don't depend on. An edit takes only what this version of mise built, so
-    /// that a new one builds with its own sandbox again. One without a record of that has the
-    /// sources in its key. The build itself still has to be checked.
+    /// that a new one builds with its own sandbox again. Without a record of that, as after a
+    /// kill in [Self::publish], the build is not used. The build itself still has to be
+    /// checked.
     pub(super) fn is_for(&self, source: &str) -> Result<bool> {
         let Some((id, _)) = read_pin(&self.pin)? else {
             return Ok(false);
         };
         let maker = Maker::read(&self.pin, &id);
-        Ok(maker.is_none_or(|maker| maker.is_ours() || maker.source == source))
+        Ok(maker.is_some_and(|maker| maker.is_ours() || maker.source == source))
     }
 
     /// Note that the finished build, which [Self::is_for] these sources, was right for them.
@@ -689,8 +690,14 @@ impl Entry {
         let builds = work.join("builds");
         roots::private(&work)?;
         roots::private(&builds)?;
+        // The cleanup takes a read of the receipt for a use of the build, and this is none.
+        let receipt = work.join("receipt");
+        let meta = receipt.symlink_metadata()?;
+        ensure!(meta.is_file(), "{} is not a file", receipt.display());
+        let opened = LocalBuildReceipt::open(&receipt, digest);
+        File::open(&receipt)?.set_times(fs::FileTimes::new().set_accessed(meta.accessed()?))?;
         Ok(Some(Earlier {
-            receipt: LocalBuildReceipt::open(&work.join("receipt"), digest)?,
+            receipt: opened?,
             builds,
             is_ours: Maker::read(&pin, &id).is_some_and(|maker| maker.is_ours()),
         }))

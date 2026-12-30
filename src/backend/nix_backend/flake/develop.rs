@@ -457,16 +457,29 @@ fn digest(value: &impl serde::Serialize) -> serde_json::Result<[u8; 32]> {
 const OFFLINE_LOCAL_MISS: &str =
     "missing local development shell receipt and no independent local build pin in offline mode";
 
+/// The name of a shell's local build.
+struct LocalKey {
+    digest: [u8; 32],
+    /// Whether it is only for the project's sources as they are now.
+    has_source: bool,
+}
+
 impl Session<'_> {
     /// Names this shell's local build pin. The derivation covers all sources that the build
     /// depends on, so an edit of any others keeps it.
-    fn local_key(&self) -> Result<[u8; 32]> {
+    fn local_key(&self) -> Result<LocalKey> {
         let [key, old] = self.local_keys()?;
         let pinned = |key| super::generation::Entry::pinned(self.data, key);
         Ok(match (pinned(key), pinned(old)) {
             // One that is built again can be for all sources.
-            (Ok(false), Ok(true)) if !self.options.rebuild => old,
-            _ => key,
+            (Ok(false), Ok(true)) if !self.options.rebuild => LocalKey {
+                digest: old,
+                has_source: true,
+            },
+            _ => LocalKey {
+                digest: key,
+                has_source: false,
+            },
         })
     }
 
@@ -489,7 +502,7 @@ impl Session<'_> {
     /// The name of the folder with this shell's local build, if it has one.
     fn local_build(&self) -> Result<Option<String>> {
         Ok(match self.local_pinned() {
-            true => Some(hex::encode(self.local_key()?)),
+            true => Some(hex::encode(self.local_key()?.digest)),
             false => None,
         })
     }
@@ -509,7 +522,7 @@ impl Session<'_> {
     fn local_pinned(&self) -> bool {
         match self
             .local_key()
-            .and_then(|key| super::generation::Entry::pinned(self.data, key))
+            .and_then(|key| super::generation::Entry::pinned(self.data, key.digest))
         {
             Ok(pinned) => pinned,
             Err(err) => {
@@ -523,27 +536,28 @@ impl Session<'_> {
     /// building anything. Only a locked input that is no longer cached is
     /// fetched again.
     fn restore_local(&self, client: &Client) -> Result<Option<jdix_nix_build::DevShellPlan>> {
+        let key = self.local_key()?;
         let entry = super::generation::Entry::lock(
             self.data,
             &self.project.root,
             self.root,
-            self.local_key()?,
+            key.digest,
             None,
         )?
         .with_origin(self.origin()?);
-        self.restore_entry(&entry, client, false)
+        self.restore_entry((&entry, &key), client, false)
     }
 
     /// The finished build in `entry` with every object checked again, or `None` if there is
     /// none for the project as it is now.
     fn restore_entry(
         &self,
-        entry: &super::generation::Entry,
+        (entry, key): (&super::generation::Entry, &LocalKey),
         client: &Client,
         offline: bool,
     ) -> Result<Option<jdix_nix_build::DevShellPlan>> {
         let source = self.snapshot.nar_hash();
-        if !entry.is_for(source)? {
+        if !key.has_source && !entry.is_for(source)? {
             return Ok(None);
         }
         let Some((receipt, store, builds)) = entry.existing_or_not()? else {
@@ -613,16 +627,17 @@ impl Session<'_> {
 
         let closure = &self.resolved.closure;
         let rebuild = self.options.rebuild;
+        let key = self.local_key()?;
         let entry = Entry::lock(
             self.data,
             &self.project.root,
             self.root,
-            self.local_key()?,
+            key.digest,
             offline.then_some(OFFLINE_LOCAL_MISS),
         )?
         .with_origin(self.origin()?);
         if !rebuild {
-            match self.restore_entry(&entry, client, offline) {
+            match self.restore_entry((&entry, &key), client, offline) {
                 Ok(Some(plan)) => return Ok(plan),
                 Ok(None) => {}
                 Err(err) => {

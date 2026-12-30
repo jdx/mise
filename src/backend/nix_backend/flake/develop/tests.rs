@@ -974,3 +974,56 @@ fn a_build_of_an_older_mise_is_used_until_the_next_edit() -> Result<()> {
     assert_eq!(own.enter(false, true)?, second);
     Ok(())
 }
+
+/// As after a kill between the writes of the record and of the pin.
+#[test]
+fn a_build_without_its_record_is_made_again() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    let first = own.enter(false, false)?;
+    own.set_makers("id", &"b".repeat(16))?;
+    assert!(own.enter(false, true).is_err());
+    let second = own.enter(false, false)?;
+    assert!(second[0] != first[0] && second[1] != first[1]);
+    assert_eq!(own.enter(false, true)?, second);
+
+    let pin = own.pin(&own.keys.borrow()[0]);
+    fs::remove_file(pin.with_extension(super::super::generation::MAKER))?;
+    own.edit()?;
+    assert!(own.enter(false, true).is_err());
+    let third = own.enter(false, false)?;
+    assert!(third[0] != second[0] && third[1] != second[1]);
+    Ok(())
+}
+
+#[test]
+fn a_failed_build_does_not_make_the_cleanup_remove_the_one_in_use() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    own.enter(false, false)?;
+    let unused = own.keys.borrow()[0].clone();
+    let changed = own.changed();
+    own.write(&changed)?;
+    let current = own.enter(false, false)?;
+    let used = own.keys.borrow()[0].clone();
+    let dir = |key: &str| own.root.join("runtime/local").join(key);
+    let hour = std::time::Duration::from_secs(60 * 60);
+    for (key, ago) in [(&unused, 72 * hour), (&used, hour)] {
+        let time = std::time::SystemTime::now() - ago;
+        let times = fs::FileTimes::new().set_accessed(time).set_modified(time);
+        fs::File::open(dir(key).join(".origin.json"))?.set_times(times)?;
+        let id = fs::read(own.pin(key))?[..16].to_vec();
+        let receipt = dir(key).join(String::from_utf8(id)?).join("receipt");
+        fs::File::open(receipt)?.set_times(times)?;
+    }
+
+    own.write(&changed.replace("echo ${text} $id >$out", "exit 1"))?;
+    assert!(own.enter(false, false).is_err());
+    own.write(&changed)?;
+    super::super::output::builds::remove_finished_now(&own.root, &own.data)?;
+    assert!(!dir(&unused).exists() && dir(&used).exists());
+    assert_eq!(own.enter(false, true)?, current);
+    Ok(())
+}

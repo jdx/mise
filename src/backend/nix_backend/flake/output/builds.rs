@@ -416,6 +416,17 @@ fn remove_finished(
     (count, errors.filter_map(Result::err).collect())
 }
 
+/// What `mise nix store gc --now` does with the builds in `root`.
+#[cfg(test)]
+pub(in super::super) fn remove_finished_now(root: &Path, data: &Path) -> Result<usize> {
+    let pass = Pass::OnDemand {
+        dry_run: false,
+        now: true,
+    };
+    let (count, errors) = remove_finished(root, data, SystemTime::now(), None, pass);
+    all_done(errors).map(|()| count)
+}
+
 /// `Ok` without errors, otherwise one with all of them, as warnings are not shown with --quiet.
 /// Those that say the same, as if a program uses the root, count once.
 fn all_done(mut errors: Vec<jdx_err::Report>) -> Result<()> {
