@@ -666,6 +666,10 @@ fn has_listed_program(list: &serde_json::Value) -> bool {
     // jre8 has a link there. One that leads to another package is no reason to choose this one.
     let (mut path, mut names, mut links) = (vec![&list["root"]], vec!["bin"], 0);
     while let Some(name) = names.pop() {
+        // Only a folder can be a step on the way, also before `..`.
+        let Some(entries) = path[path.len() - 1]["entries"].as_object() else {
+            return false;
+        };
         match name {
             "" | "." => continue,
             ".." => {
@@ -677,7 +681,7 @@ fn has_listed_program(list: &serde_json::Value) -> bool {
             }
             _ => {}
         }
-        let Some(node) = path[path.len() - 1]["entries"].get(name) else {
+        let Some(node) = entries.get(name) else {
             return false;
         };
         let Some(target) = node["target"].as_str() else {
@@ -986,6 +990,8 @@ pub(super) mod tests {
             "../lib/bin",
             "lib/../../lib/bin",
             "lib/out",
+            "lib/bin/java/../../bin",
+            "lib/bin/java/../.",
         ] {
             assert!(!link(target), "{target}");
         }
