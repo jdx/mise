@@ -621,6 +621,10 @@ mise shell --unset --flake  # back to what the project selects
 
 - `[flake]` belongs in a project's config. mise ignores it in global and system
   configs.
+- Packages from a binary cache are on disk once for the shells of all projects,
+  in `runtime/i` of mise's [Nix folder](#private-store). A shell with one more package
+  only adds that one and what it needs. `NIX_STORE` names the folder that holds
+  these and the shell's other packages, such as those that mise built.
 - A prepared shell keeps its inputs on disk until its flake is gone or nothing
   used it for 30 days. If you prepare more shells than mise has room for, the
   ones that were prepared earlier can need another `mise install`.
@@ -650,9 +654,11 @@ updated, and with `--hook`. A flake that fetches sources which `flake.lock` does
 have is evaluated by every command that compares the source.
 
 If a program of the shell stopped working, for example after a disk error, run
-`mise install`. It finds files that changed and replaces them. If the damage is in
-a package that mise built itself, it stops and says which file to delete so that
-the package is built again.
+`mise install`. It finds files that changed and gives the shell new copies. Changed
+files that shells share stay until no shell uses them. Those of a shell's own copy
+can be replaced right away, also under an open terminal. If the damage is in a package
+that mise built itself, it stops and says which file to delete so that the package is
+built again.
 
 An edit that doesn't change the shell, such as one in a README, doesn't prepare
 it again. The shell is the same if the evaluation gives the same derivation, so

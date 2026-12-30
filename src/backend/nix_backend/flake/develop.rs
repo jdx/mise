@@ -24,6 +24,7 @@ mod nested;
 mod prepared;
 #[cfg(any(target_os = "macos", test))]
 mod reuse;
+mod shared;
 pub(crate) mod slots;
 
 pub use layer::{FlakeLayer, Prepare, last_layer, prepare_layer};

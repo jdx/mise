@@ -125,6 +125,7 @@ pub(super) struct Prepared {
     format: u32,
     /// Another mise can evaluate the same source to another shell.
     mise: String,
+    /// Or [super::slots::shared_identity] of it.
     pub(super) drv: String,
     pub(super) attribute: String,
     pub(super) dir: PathBuf,
@@ -410,7 +411,11 @@ impl Prepared {
 
     /// Whether this is the shell that an evaluation gave now.
     pub(super) fn is_of(&self, drv: &str, attribute: &str, conditions: &str) -> bool {
-        self.drv == drv && self.attribute == attribute && self.is_made_with(conditions)
+        self.is_of_derivation(drv) && self.attribute == attribute && self.is_made_with(conditions)
+    }
+
+    pub(super) fn is_of_derivation(&self, drv: &str) -> bool {
+        self.drv == drv || self.drv == super::slots::shared_identity(drv)
     }
 
     pub(super) fn is_made_with(&self, conditions: &str) -> bool {

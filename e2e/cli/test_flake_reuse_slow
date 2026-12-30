@@ -141,7 +141,7 @@ jq_path() { mise x -- sh -c 'command -v jq'; }
 filled() { find "$MISE_NIX_ROOT/runtime/l" -name '*.id' | wc -l; }
 shell_of mode
 jq=$(jq_path)
-[[ $jq == "$MISE_NIX_ROOT"/runtime/l/* ]] || fail "jq is $jq"
+[[ $jq == "$MISE_NIX_ROOT"/runtime/i/* ]] || fail "jq is $jq"
 slots=$(filled)
 stamp=$(ls -lic "$jq")
 mkfifo ../go
