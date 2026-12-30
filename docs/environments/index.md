@@ -146,6 +146,10 @@ A value that a `_.file` or `_.source` directive loads also passes the check,
 even when the directive is in the same config file, so `required` can declare a
 variable that an untracked `.env` supplies.
 
+A config that `include`s another one can also supply what the included config
+requires, so a shared config can declare a variable that each project sets in its
+own `mise.toml`.
+
 `required` cannot be combined with `value` or `default`.
 
 To mask a value in task output, including one a caller supplies for a
