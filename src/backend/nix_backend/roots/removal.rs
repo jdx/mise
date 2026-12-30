@@ -433,12 +433,31 @@ impl NixStoreRemoval {
         Ok(guard)
     }
 
+    #[cfg(nix_store)]
     fn check_no_running_markers(root: &Path, store: &Path, lock: Option<&File>) -> Result<()> {
         super::super::flake::check_no_markers(
             store,
             lock,
             &format!("{} can't be removed", root.display()),
         )
+    }
+
+    /// Without the `nix` feature, a marker from before a restart counts too.
+    #[cfg(not(nix_store))]
+    fn check_no_running_markers(root: &Path, store: &Path, _lock: Option<&File>) -> Result<()> {
+        for entry in fs::read_dir(store)? {
+            let entry = entry?;
+            ensure!(
+                !(entry.file_name().as_encoded_bytes()).starts_with(b".mise-running-"),
+                "{} can't be removed: mise was stopped while a Nix build, program or shell ran, \
+                 and parts of it may still be running. Close every program that mise started \
+                 from the Nix store, and let other mise commands finish. Then delete {} and try \
+                 again",
+                root.display(),
+                entry.path().display()
+            );
+        }
+        Ok(())
     }
 }
 

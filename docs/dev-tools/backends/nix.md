@@ -976,14 +976,15 @@ not certain in most containers, on a network or shared folder, without a valid
 If a file like this is older than a day and no mise command uses the store, mise warns about it
 at most once a day.
 
-On Linux, Ctrl+C, `SIGTERM` and `SIGHUP` end a build in order, so they leave no such file. A
-second Ctrl+C exits without waiting for that.
+On Linux, Ctrl+C, `SIGTERM` and `SIGHUP` end a build in order. mise then removes the file if it can
+confirm that everything has ended. Otherwise the file stays, and you clear it as described above. A
+second signal exits without waiting for that.
 
 `mise nix run` passes `SIGTERM` and `SIGHUP` on to the program and waits until it has ended,
 however long that takes. So does `mise nix dev` on Linux. If the program ignores the signal, send
-it again to make mise exit without waiting. The file then stays. Closing the terminal ends both in
-order as well. If the program leaves something running in the background on Linux, mise removes
-the file once that has ended too.
+it again to make mise exit without waiting (`SIGHUP` only after a second). The file then stays.
+Closing the terminal ends both in order as well. If the program leaves something running in the
+background on Linux, mise removes the file once that has ended too.
 
 On macOS, the file always stays after such a signal or a closed terminal, because mise can't be sure
 there that everything the program started has ended. This is the case for `mise nix run`, and for

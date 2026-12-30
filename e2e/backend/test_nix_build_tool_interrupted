@@ -24,14 +24,41 @@ while not reached():
     if mise.poll() is not None or time.monotonic() > deadline:
         sys.exit("mise did not get there: " + open("log").read())
     time.sleep(0.01)
+def descendants():
+    "What mise started, by its number and start time: its name."
+    all, found, parents = {}, {}, {mise.pid}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            head, rest = open(f"/proc/{pid}/stat").read().rsplit(") ", 1)
+        except OSError:
+            continue
+        rest = rest.split()
+        if rest[0] not in "ZX":
+            all[int(pid)] = (int(rest[1]), rest[19], head.split(" (", 1)[1])
+    while parents:
+        parents = {pid for pid, (parent, _, _) in all.items() if parent in parents}
+        found.update({(pid, all[pid][1]): all[pid][2] for pid in parents})
+    return found
 if text.startswith("building"):
     # The builder is about to start.
+    while "bwrap" not in descendants().values():
+        if mise.poll() is not None or time.monotonic() > deadline:
+            sys.exit("no builder started: " + open("log").read())
+        time.sleep(0.01)
     time.sleep(0.3)
+before = descendants()
 (os.killpg if target == "group" else os.kill)(mise.pid, getattr(signal, name))
 start = time.monotonic()
 print(mise.wait(20))
 if time.monotonic() - start > 5:
     sys.exit("mise took too long to end")
+for (pid, started), name in before.items():
+    try:
+        stat = open(f"/proc/{pid}/stat").read().rsplit(") ", 1)[1].split()
+    except OSError:
+        continue
+    if stat[19] == started and stat[0] not in "ZX":
+        sys.exit(f"{name} still runs")
 PY
 interrupt() {
   local status left
