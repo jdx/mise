@@ -419,7 +419,8 @@ fn split_walk_pattern(root: &Path, pattern: &Path) -> Result<(PathBuf, String, O
             continue;
         }
         let text = component.as_os_str().to_string_lossy();
-        if !globbing && has_metacharacters(&text) {
+        // The `?` of a verbatim Windows prefix (`\\?\C:`) is no glob syntax.
+        if !globbing && matches!(component, Component::Normal(_)) && has_metacharacters(&text) {
             globbing = true;
         }
         if globbing {
@@ -821,6 +822,36 @@ mod tests {
     }
 
     /// Patterns from one base share a walk, and each keeps its own depth and prefix rules.
+    /// A task's `dir` can be a verbatim path, which its sources and outputs are joined to.
+    #[test]
+    #[cfg(windows)]
+    fn glob_walk_starts_below_a_verbatim_prefix() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        assert!(root.to_string_lossy().starts_with(r"\\?\"), "{root:?}");
+        fs::create_dir_all(root.join("dist"))?;
+        let file = root.join("dist").join("a.js");
+        fs::write(&file, "")?;
+        fs::write(root.join("dist").join("a.txt"), "")?;
+        for pattern in ["dist/*.js", "**/*.js", "dist/a.js"] {
+            let pattern = root.join(pattern);
+            let mut walkers = glob_walk_many(
+                Path::new("elsewhere"),
+                std::slice::from_ref(&pattern),
+                false,
+                &DirPruner::none(),
+            )?;
+            walkers.push(glob_walk(&pattern, false)?);
+            for walker in walkers {
+                let found: Vec<PathBuf> = walker
+                    .map(|entry| entry.map(|entry| entry.into_path()))
+                    .collect::<std::result::Result<_, _>>()?;
+                assert_eq!(found, std::slice::from_ref(&file), "{pattern:?}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn glob_walk_many_shares_one_walk_per_base() -> Result<()> {
         let temp = tempfile::tempdir()?;

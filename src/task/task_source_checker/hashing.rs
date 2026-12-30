@@ -505,6 +505,18 @@ mod tests {
                 assert_eq!(paths, std::slice::from_ref(&file));
             }
         }
+        // One with a wildcard is still a pattern.
+        let pattern = root
+            .canonicalize()?
+            .join("*1.ts")
+            .to_string_lossy()
+            .into_owned();
+        let sources = [pattern];
+        let matcher = build_source_matcher(root, root, &sources);
+        let pruner = DirPruner::for_sources(&matcher, root, &sources);
+        let files = file_metadatas(root, &sources, &matcher, &pruner, WalkErrors::Fail)?;
+        let paths = files.iter().map(|(path, _)| path.clone()).collect_vec();
+        assert_eq!(paths, [root.join("b1.ts").canonicalize()?]);
         // A `?` in a name is a pattern, and is not looked up as a file.
         let sources = ["?.ts".to_string()];
         let matcher = build_source_matcher(root, root, &sources);
