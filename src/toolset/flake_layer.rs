@@ -199,7 +199,7 @@ impl FlakeEnv {
     /// Whether the layer goes above a tool that `source` configures. A tool
     /// named on the command line or in a variable is above it, as the
     /// project's own are.
-    pub(crate) fn is_above(&self, source: &ToolSource) -> bool {
+    pub fn is_above(&self, source: &ToolSource) -> bool {
         let FlakePosition::Project(roots) = &self.position else {
             return true;
         };
@@ -236,6 +236,13 @@ impl FlakeEnv {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Whether the shell has the command `bin`.
+    pub fn provides(&self, bin: &str) -> bool {
+        let cwd = crate::dirs::CWD.clone().unwrap_or_default();
+        std::env::join_paths(self.path())
+            .is_ok_and(|path| which::which_in(bin, Some(path), cwd).is_ok())
     }
 
     /// Set the layer's variables over `env`, everything mise composed for

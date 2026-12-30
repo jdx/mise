@@ -2558,11 +2558,22 @@ impl Upgrade {
                         uninstalled.push(info);
                     }
                     match result {
-                        Err(e) => warn!(
-                            "Failed to uninstall old version of {}: {}",
-                            crate::toolset::install_state::state_short(&old_tv.ba().short),
-                            e
-                        ),
+                        Err(e) => {
+                            warn!(
+                                "Failed to uninstall old version of {}: {}",
+                                crate::toolset::install_state::state_short(&old_tv.ba().short),
+                                e
+                            );
+                            // It may be half deleted, and then no other command lists it.
+                            if crate::install_leftovers::is_prunable(
+                                old_tv.ba(),
+                                &old_tv.install_path(),
+                            ) {
+                                info!(
+                                    "run `mise prune` to delete what is left of it once nothing uses it"
+                                );
+                            }
+                        }
                     Ok(()) => {
                         if let Err(err) = crate::tool_purgatory::forget_path(&old_tv.install_path())
                         {
