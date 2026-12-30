@@ -2905,10 +2905,14 @@ fn resolve_below_cached_ancestor(_path: &Path) -> Vec<(PathBuf, PathBuf)> {
 /// Under WSL the default Windows PATH interop appends folders on `/mnt/<drive>`
 /// (a 9p mount where every path component costs a round trip to Windows), and
 /// resolving each of them added roughly half a second to every `mise activate`
-/// and `hook-env`. Those folders are never symlinks to a mise-managed directory,
-/// so their literal path is returned as the comparison key instead of resolving
-/// them. The literal path still matches a mise directory that itself lives on a
-/// drive mount (e.g. an install root symlinked to `/mnt/c`).
+/// and `hook-env`. So their literal path is returned as the comparison key instead
+/// of resolving them. The literal path still matches a mise directory that itself
+/// lives on a drive mount (e.g. an install root symlinked to `/mnt/c`).
+///
+/// The cost is that a symlink on a drive mount to a mise-managed directory is not
+/// recognized as one, and keeps its place on PATH. That is unsupported: PATH has to
+/// name the managed directory itself. Telling such a link apart takes the very
+/// lookups this avoids.
 pub fn canonicalize_path_entry(path: &Path) -> Option<PathBuf> {
     if is_windows_drive_mount(path) && in_wsl() {
         return Some(path.to_path_buf());
