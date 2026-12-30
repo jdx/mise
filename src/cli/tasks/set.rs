@@ -87,7 +87,9 @@ impl TasksSet {
         };
 
         let before = file::read_to_string(&path)?;
-        let mut doc: toml_edit::DocumentMut = before.parse()?;
+        let mut doc: toml_edit::DocumentMut = before
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|err| crate::config::config_file::diagnostic::hide_in_safe_mode(err, &path))?;
         let tasks = write::tasks_table(&mut doc, &path, false)?.unwrap();
         // `name = "cmd"` and `name = ["cmd", ...]` are shorthand for a task with only `run`.
         let item = tasks.get_mut(&self.task).unwrap();

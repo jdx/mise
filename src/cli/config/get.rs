@@ -74,7 +74,9 @@ impl ConfigGet {
                 bail!("config file not found: {}", display_path(&file));
             }
             let content = super::read_target(&file)?;
-            let config: toml::Value = toml::de::from_str(&content)?;
+            let config: toml::Value = toml::de::from_str(&content).map_err(|err| {
+                crate::config::config_file::diagnostic::hide_in_safe_mode(err, &file)
+            })?;
             let mut value = &config;
             if let Some(key) = &self.key {
                 let path = super::keys::rejoin(super::keys::split_keys(key), |path| {

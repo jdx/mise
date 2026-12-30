@@ -160,7 +160,9 @@ pub(crate) fn set(
     file::create_dir_all(path.parent().unwrap())?;
     let _lock = config::config_file::lock_for_edit(&path)?;
     let raw = file::read_to_string(&path).unwrap_or_default();
-    let mut config: DocumentMut = raw.parse()?;
+    let mut config: DocumentMut = raw
+        .parse::<DocumentMut>()
+        .map_err(|err| crate::config::config_file::diagnostic::hide_in_safe_mode(err, &path))?;
     if !config.contains_key("settings") {
         let mut settings = toml_edit::Table::new();
         settings.set_implicit(true);
@@ -225,7 +227,8 @@ pub(crate) fn set(
     }
 
     // validate
-    let _: SettingsFile = toml::from_str(&config.to_string())?;
+    let _: SettingsFile = toml::from_str(&config.to_string())
+        .map_err(|err| crate::config::config_file::diagnostic::hide_in_safe_mode(err, &path))?;
 
     super::write_settings_file(&path, &config.to_string())?;
     Ok(())

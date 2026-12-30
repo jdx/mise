@@ -123,8 +123,10 @@ impl ConfigExplain {
             bail!("config file not found: {}", display_path(&file));
         }
         let body = super::read_target(&file)?;
-        let doc = toml_edit::Document::parse(body.as_str())
-            .map_err(|e| jdx_err::err!("{}: {e}", display_path(&file)))?;
+        let doc = toml_edit::Document::parse(body.as_str()).map_err(|e| {
+            let err = jdx_err::err!("{}: {e}", display_path(&file));
+            crate::config::config_file::diagnostic::hide_in_safe_mode(err, &file)
+        })?;
         let mut keys = vec![];
         let positions = Positions::new(&body);
         walk(&positions, doc.as_table(), &mut vec![], &mut keys);

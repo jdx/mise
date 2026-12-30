@@ -683,6 +683,10 @@ These are skipped without an error, so resolution commands keep working:
   private repositories they should not learn about.
   What these includes declare is restricted like the project's own config, and
   together they may hold 16 MiB.
+  An include that is not valid is reported without its text or the parser's
+  message, since a project can name a file that a job wrote a secret into, such as
+  `.npmrc`. The same goes for the TOML files that `task_config.includes` names, and
+  for config files that a `.miserc.toml` names in `override_config_filenames`.
 
   Branches, tags, other hosts, `ssh://`, `oci::`, `zip::`, templates, and paths
   or links that leave the project are skipped. So is an allowed file that is
