@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+
+# `mise deps upgrade --all` runs every provider the project has something for,
+# also the ones that otherwise have to be named, and plans them all before it
+# writes anything.
+export MISE_EXPERIMENTAL=1
+export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com
+export GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com
+
+remote="$PWD/remote"
+git init -q -b main "$remote"
+git -C "$remote" config uploadpack.allowFilter true
+tag() {
+  echo "$1" >"$remote/file"
+  git -C "$remote" add file
+  git -C "$remote" commit -qm "$1"
+  git -C "$remote" -c tag.gpgSign=false tag "$1"
+}
+tag v1.0.0
+export GIT_ALLOW_PROTOCOL=file
+
+mkdir project
+cd project || exit 1
+git init -q -b main
+
+# Nothing to update is not an error.
+assert_contains "mise deps upgrade --all 2>&1" "no dependency upgrades"
+
+git config --global "url.file://$remote.insteadOf" https://git.example/lib
+git config --file .gitmodules submodule.lib.path lib
+git config --file .gitmodules submodule.lib.url https://git.example/lib
+git update-index --add --cacheinfo "160000,$(git -C "$remote" rev-parse v1.0.0),lib"
+tag v1.1.0
+tag v2.0.0
+
+mkdir -p .github/workflows bin lib
+cat >mise.toml <<'TOML'
+[env]
+_.path = ["./bin"]
+
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = "echo new >mix.lock"
+TOML
+echo old >mix.lock
+touch pyproject.toml uv.lock
+cat >bin/uv <<'SH'
+#!/bin/sh
+case "$*" in
+  "workspace dir") echo "$PWD" ;;
+  *) echo uv >uv.lock ;;
+esac
+SH
+cat >.github/workflows/ci.yaml <<'YAML'
+jobs:
+  test:
+    steps:
+      - uses: actions/checkout@v5
+      - uses: owner/test@v1.2
+YAML
+cat >bin/arbitre <<'SH'
+#!/bin/sh
+set -eu
+if [ -n "${FAIL:-}" ]; then exit 3; fi
+sed 's/@v5$/@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v6/; s/@v1.2$/@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb # v1.3/' .github/workflows/ci.yaml >tmp
+mv tmp .github/workflows/ci.yaml
+echo '[]'
+SH
+chmod +x bin/*
+git add .gitmodules mise.toml mix.lock pyproject.toml uv.lock bin .github
+git commit -qm init
+submodule() { git ls-files --stage lib | cut -d' ' -f2; }
+unchanged() { git status --porcelain --untracked-files=no; }
+export -f submodule unchanged
+
+all="mise deps upgrade --all"
+assert_fail_contains "MISE_EXPERIMENTAL=0 $all" "experimental"
+assert_fail_contains "MISE_SAFE=1 $all" "safe mode"
+for args in uv "--package x" "--exclude-package x" "--allowed-version x=1" "--age-exclude x" "--dry-run --json"; do
+  assert_fail "$all $args"
+done
+
+# A preview shows every provider and writes nothing.
+preview=$($all --dry-run)
+assert_contains "echo '$preview'" "owner/test"
+assert_contains "echo '$preview'" "lib: lib "
+assert_contains "echo '$preview'" "uv lock --upgrade"
+assert_contains "echo '$preview'" "echo new >mix.lock"
+assert_not_contains "echo '$preview'" "actions/checkout"
+assert_contains "$all --bump --dry-run" "actions/checkout"
+assert_empty unchanged
+
+# One that cannot be planned is named, and stops the others.
+assert_fail_contains "FAIL=1 $all" "planning github-actions updates"
+assert_empty unchanged
+
+# One that cannot enforce a release age is left out rather than updated to a
+# release that can be too young.
+aged=$($all --minimum-release-age 2020-01-01 --dry-run 2>&1)
+assert_contains "echo '$aged'" "skipping hex, which cannot enforce a minimum release age"
+assert_not_contains "echo '$aged'" "echo new >mix.lock"
+assert_contains "echo '$aged'" "release cutoff 2020-01-01"
+
+# Requirements files and Kubernetes manifests can be another project's.
+echo 'demo==1.0' >requirements.txt
+printf 'apiVersion: v1\nkind: Pod\nspec: {containers: [{image: "redis:7.2"}]}\n' >pod.yaml
+assert_contains "$all --dry-run 2>&1" 'run `mise deps upgrade kubernetes`'
+assert_contains "$all --dry-run 2>&1" 'run `mise deps upgrade pip`'
+rm requirements.txt pod.yaml
+
+# Two providers that own one file would undo each other's work.
+cp mise.toml "$TMPDIR/mise.toml"
+cat >>mise.toml <<'TOML'
+[deps.other.upgrade]
+files = [".github/workflows/ci.yaml"]
+run = "true"
+TOML
+assert_fail_contains "$all" "other and another upgrade provider use"
+cp "$TMPDIR/mise.toml" mise.toml
+assert_empty unchanged
+
+$all
+assert "cat mix.lock" "new"
+assert "cat uv.lock" "uv"
+assert_contains "cat .github/workflows/ci.yaml" "# v1.3"
+assert_contains "cat .github/workflows/ci.yaml" "checkout@v5"
+assert "submodule" "$(git -C "$remote" rev-parse v1.1.0)"
+
+# --bump goes to the providers that take it; hex runs as it does without.
+echo old >mix.lock
+$all --bump
+assert "cat mix.lock" "new"
+assert_contains "cat .github/workflows/ci.yaml" "# v6"
+assert "submodule" "$(git -C "$remote" rev-parse v2.0.0)"
+
+# A provider with every file excluded has nothing to do.
+echo 'terraform { required_providers { aws = { source = "hashicorp/aws", version = "1.0" } } }' >main.tf
+$all --exclude-path main.tf

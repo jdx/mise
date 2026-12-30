@@ -15,7 +15,7 @@ use super::go_majors::MajorPlan;
 use super::known::Known;
 use super::limits::Limits;
 use super::pins::Pin;
-use super::planner::Planner;
+use super::planner::{Planner, Wanted};
 use super::{
     DepsUpgrade, Planned, PlannedChange, PlannedEdit, ProjectLock, Upgrades, bump, custom,
     discover, pins, planner, poetry, publishing_token_vars, uv,
@@ -224,7 +224,13 @@ pub(in crate::cli) struct Found {
 /// groups run: package managers with a manifest and a lockfile, the project's
 /// own `[deps.<name>.upgrade]` providers, and the ones that plan ahead.
 pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
-    find(root, None).await
+    find(root, Wanted::Own).await
+}
+
+/// The providers `mise deps upgrade --all` runs at `root`: the same ones, and
+/// what they update only when named, such as images without a version to pin.
+pub(super) async fn found_for_all(root: &Path) -> Result<Vec<Found>> {
+    find(root, Wanted::All).await
 }
 
 /// Those of the providers `named` by groups that have something to take at `root`,
@@ -233,11 +239,11 @@ pub(in crate::cli) async fn found_by_name(
     root: &Path,
     named: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
-    let found = find(root, Some(named)).await?;
+    let found = find(root, Wanted::Named(named)).await?;
     Ok(found.into_iter().map(|found| found.provider).collect())
 }
 
-async fn find(root: &Path, named: Option<&BTreeSet<String>>) -> Result<Vec<Found>> {
+async fn find(root: &Path, wanted: Wanted<'_>) -> Result<Vec<Found>> {
     let config = Config::get().await?;
     let custom = custom::found(&config, root).await?;
     // A project's own provider for a lockfile updates it instead.
@@ -267,7 +273,7 @@ async fn find(root: &Path, named: Option<&BTreeSet<String>>) -> Result<Vec<Found
         release_age: plans,
     }));
     found.extend(
-        planner::found(root, named, owned)?
+        planner::found(root, wanted, owned)?
             .into_iter()
             .map(|(name, takes)| Found {
                 provider: name.to_string(),
@@ -737,6 +743,7 @@ pub(in crate::cli) async fn planning_env() -> Result<(BTreeMap<String, String>, 
 fn options(req: &Request) -> DepsUpgrade {
     DepsUpgrade {
         provider: Some(req.provider.clone()),
+        all: false,
         minimum_release_age: req.minimum_release_age.clone(),
         bump: req.bump,
         package: match &req.selection {
@@ -1532,7 +1539,7 @@ fn merge_files(
         }
         *now = diffy::merge(&before, now, &after).map_err(|_| {
             err!(
-                "two updates change the same lines of {}; put them in separate groups",
+                "two updates change the same lines of {}; put them in separate groups or upgrade one provider at a time",
                 path.display()
             )
         })?;
