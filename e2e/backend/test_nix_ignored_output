@@ -27,8 +27,16 @@ let
     outputs = [ "bin" "dev" ];
   };
   named = output: output // { version = "2.3"; meta.mainProgram = "sample"; };
+  p = derivation {
+    name = "paged";
+    inherit system;
+    builder = "/unused";
+    outputs = [ "bin" "man" ];
+  };
+  paged = output: output // { version = "2.3"; meta.outputsToInstall = [ "bin" "man" ]; };
 in {
   sample = named d // { bin = named d.bin; dev = named d.dev; };
+  paged = paged p // { man = paged p.man; };
 }"""
 nar = bytearray()
 for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
@@ -59,3 +67,13 @@ for name in sample sample.bin; do
   assert_not_contains "$lock 2>&1" "names the output"
   rm mise.lock
 done
+
+# Offline, no man pages are found. Only this computer's own platform is worth a warning, since
+# another one says nothing about what is installed here.
+printf '[tools]\n"nix:paged.man" = "2.3"\n' >mise.toml
+own=$MISE_PLATFORM
+if [[ $own == macos-arm64 ]]; then other=linux-x64; else other=macos-arm64; fi
+assert_not_contains "mise lock --platform $other 2>&1" "names the output"
+assert_contains "cat mise.lock" "$other"
+rm mise.lock
+assert "mise lock --platform $own,$other 2>&1 | grep -c 'names the output'" "1"

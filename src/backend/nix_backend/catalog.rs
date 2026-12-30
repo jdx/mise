@@ -616,17 +616,27 @@ impl Output {
         }
     }
 
+    /// Whether the name asks for the output with the man pages, which mise installs if it can.
+    #[cfg(nix_store)]
+    pub(super) fn asks_for_man(&self) -> bool {
+        let Record::Native(tool) = &self.record else {
+            return false;
+        };
+        (tool.man_output())
+            .is_some_and(|man| tool.ignored_output() == Some(man.record().output.as_str()))
+    }
+
     #[cfg(nix_store)]
     fn ignored_output(&self, dry_run: bool) -> Option<String> {
         let Record::Native(tool) = &self.record else {
             return None;
         };
         // Man pages are installed too if the cache has them, which a dry run doesn't ask.
-        let man = match dry_run && self.available_man().is_some() {
-            true => tool.man_output(),
-            false => self.man_output(),
+        let man = match dry_run {
+            true => self.available_man().is_some(),
+            false => self.man_output().is_some(),
         };
-        if man.is_some_and(|man| tool.ignored_output() == Some(man.record().output.as_str())) {
+        if man && self.asks_for_man() {
             return None;
         }
         native::ignored_output(tool)

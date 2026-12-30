@@ -827,6 +827,7 @@ mod tests {
             let with_man = output()?.keep_man(&with_man);
             assert!(with_man.man_output().is_some());
             assert_eq!(with_man.ignored_output(false).is_some(), warns);
+            assert_eq!(output()?.asks_for_man(), !warns);
             assert_eq!(output()?.ignored_output(true).is_some(), warns);
             // The cache has none, or mise builds the tool.
             assert!(output()?.ignored_output(false).is_some());
