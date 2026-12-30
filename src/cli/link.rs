@@ -106,23 +106,19 @@ impl Link {
                 );
             }
             let linked = file::is_symlink_to(&target, &path);
-            if !linked {
-                if target.exists() {
-                    if self.force {
-                        crate::tool_uninstall_hooks::remove_replaced(&target, |path| {
-                            remove_all(path)
-                        })?;
-                    } else {
-                        return Err(err!(
-                            "Tool version {} already exists, use {} to overwrite",
-                            self.tool.style(),
-                            style("--force").yellow().for_stderr()
-                        ));
-                    }
-                }
-                file::create_dir_all(target.parent().unwrap())?;
+            let exists = !linked && target.exists();
+            if exists && !self.force {
+                return Err(err!(
+                    "Tool version {} already exists, use {} to overwrite",
+                    self.tool.style(),
+                    style("--force").yellow().for_stderr()
+                ));
             }
+            file::create_dir_all(target.parent().unwrap())?;
             install_state::record_linked_tool(&self.tool.ba)?;
+            if exists {
+                crate::tool_uninstall_hooks::remove_replaced(&target, |path| remove_all(path))?;
+            }
             if !linked {
                 make_symlink(&path, &target)?;
             }

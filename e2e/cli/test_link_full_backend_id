@@ -100,17 +100,25 @@ touch "$marker/incomplete"
 printf 'short = "github:acme/busy-tool"\nfull = "github:acme/busy-tool"\n' >"$busy/.mise.backend.toml"
 assert_fail_contains "mise link github:acme-busy/tool@2.0.0 build" "belongs to github:acme/busy-tool"
 
-# When the record cannot be written, no link is left to get in the way of the next try.
+# When the record cannot be written, nothing changes: no link is left to get in the way of
+# the next try, and --force keeps the version it was going to replace. Files are not versions.
 stale="$installs/github-acme-stale-tool"
 mkdir -p "$stale"
 printf 'short = "github:acme/stale-tool"\nfull = "github:acme/stale-tool"\n' >"$stale/.mise.backend.toml"
+touch "$stale/latest"
+mkdir -p "$installs/github-acme-forced/1.0.0"
+touch "$installs/github-acme-forced/1.0.0/sentinel"
 mv "$installs/.mise-installs.toml" saved.toml
 mkdir "$installs/.mise-installs.toml"
 assert_fail "mise link github:acme-stale/tool@2.0.0 build"
 assert_fail "test -L '$stale/2.0.0'"
+assert_fail "mise link --force github:acme/forced@1.0.0 build"
+assert_succeed "test -f '$installs/github-acme-forced/1.0.0/sentinel'"
 rmdir "$installs/.mise-installs.toml"
 mv saved.toml "$installs/.mise-installs.toml"
 assert_succeed "mise link github:acme-stale/tool@2.0.0 build"
+assert_succeed "mise link --force github:acme/forced@1.0.0 build"
+assert "readlink '$installs/github-acme-forced/1.0.0'" "$PWD/build"
 
 # A name of its own works.
 printf '[tool_alias]\nmy-bar = "github:acme-foo/bar"\n' >mise.toml

@@ -433,6 +433,12 @@ fn load_plugins() -> MutexResult<InstallStatePlugins> {
 /// `tool_dir_name` keys the incomplete markers. Install writes them under the
 /// tool's short name, which a manifest can map to a differently named dir.
 fn scan_versions(dir: &Path, tool_dir_name: &str) -> Result<Vec<String>> {
+    scan_versions_except(dir, |key| is_incomplete_in(tool_dir_name, key))
+}
+
+/// [`scan_versions`] without the versions that `is_excluded` names by the key of their
+/// incomplete marker.
+fn scan_versions_except(dir: &Path, is_excluded: impl Fn(&str) -> bool) -> Result<Vec<String>> {
     let entries = match dir.read_dir() {
         std::result::Result::Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -468,7 +474,7 @@ fn scan_versions(dir: &Path, tool_dir_name: &str) -> Result<Vec<String>> {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| name.clone());
-                if !is_incomplete_in(tool_dir_name, &key) {
+                if !is_excluded(&key) {
                     versions.push(name);
                 }
                 continue;
@@ -489,7 +495,7 @@ fn scan_versions(dir: &Path, tool_dir_name: &str) -> Result<Vec<String>> {
         } else if !file_type.is_dir() {
             continue;
         }
-        if is_incomplete_in(tool_dir_name, &name) {
+        if is_excluded(&name) {
             continue;
         }
         versions.push(name);
@@ -1351,8 +1357,8 @@ fn write_backend_meta_locked(ba: &BackendArg, full: String, path: &Path) -> Resu
 /// Records which tool owns the directory `mise link` put a version in, when the
 /// directory does not already say so. Without a record a scan takes the
 /// directory's name for the tool's, so a link of `github:cli/cli` would belong to
-/// a tool called `github-cli-cli`. Check [`other_tool_in_directory`] first, and link
-/// after: if the record cannot be written, running the link again then still works.
+/// a tool called `github-cli-cli`. Check [`other_tool_in_directory`] first, and
+/// replace or link a version after: if the record cannot be written, nothing has changed.
 ///
 /// A record of the same tool is kept, since it describes versions mise installed.
 ///
@@ -1382,20 +1388,8 @@ pub fn other_tool_in_directory(ba: &BackendArg) -> Result<Option<String>> {
     if *owner == *state_short(ba.install_short()) {
         return Ok(None);
     }
-    let entries = match dirs::INSTALLS.join(&dir_name).read_dir() {
-        std::result::Result::Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
-    };
-    for entry in entries {
-        let entry = entry?;
-        if !entry.file_name().to_string_lossy().starts_with('.')
-            && !runtime_symlinks::is_runtime_link_entry(&entry.path())
-        {
-            return Ok(Some(owner));
-        }
-    }
-    Ok(None)
+    let versions = scan_versions_except(&dirs::INSTALLS.join(&dir_name), |_| false)?;
+    Ok((!versions.is_empty()).then_some(owner))
 }
 
 /// The tool recorded for the directory `dir_name`, looked for in the order a scan
