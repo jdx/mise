@@ -11,7 +11,7 @@ use crate::toolset::{EPHEMERAL_OPT_KEYS, parse_tool_options};
 use crate::{dirs, env, file, runtime_symlinks};
 use jdx_err::{Ok, Result, WrapErr};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock as Lazy, Mutex};
@@ -1649,8 +1649,13 @@ pub(crate) fn is_incomplete(ba: &BackendArg, v: &str) -> bool {
     is_incomplete_in(marker_dir_name(ba), v)
 }
 
-/// Marks `v` of `ba` as mid-install until [`clear_incomplete_marker`].
-pub(crate) fn mark_incomplete(ba: &BackendArg, v: &str) -> Result<()> {
+/// Marks `v` of `ba` as mid-install until [`clear_incomplete_marker`]. The marker says that
+/// `install_path` is the directory it is about: the version alone does not, since the user's
+/// copy of it, a shared one and one at an explicit destination go by the same marker.
+///
+/// It also lists the tools that link to an installation of the identity layout, one directory
+/// name a line, since those links can go before the last process started through one ends.
+pub(crate) fn mark_incomplete(ba: &BackendArg, v: &str, install_path: &Path) -> Result<()> {
     let path = incomplete_marker(marker_dir_name(ba), v);
     if let Some(parent) = path.parent() {
         file::create_dir_all(parent)?;
@@ -1660,7 +1665,25 @@ pub(crate) fn mark_incomplete(ba: &BackendArg, v: &str) -> Result<()> {
     // `std::fs::create_dir_all` does that for a path Windows refuses, such as
     // one ending in `nul`. Unwrapped it was a bare `The system cannot find the
     // path specified. (os error 3)` naming neither the file nor the operation.
+    // A removal that is tried again finds fewer links than the first one did.
+    let mut linked_by = read_marker(&path)
+        .filter(|(marked, _)| crate::install_layout::resolver::same_path(marked, install_path))
+        .map(|(_, linked_by)| linked_by)
+        .unwrap_or_default();
+    if crate::install_layout::resolver::is_primary_install(install_path) {
+        for (link, _) in crate::install_layout::resolver::version_links(install_path) {
+            if let Some(tool) = link.parent().and_then(Path::file_name) {
+                linked_by.insert(tool.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut content = install_path.to_string_lossy().into_owned();
+    for tool in linked_by {
+        content.push('\n');
+        content.push_str(&tool);
+    }
     file::create(&path)?;
+    file::write(&path, content)?;
     forget_installed_checks();
     Ok(())
 }
@@ -1782,7 +1805,11 @@ pub fn clear_incomplete_marker(ba: &BackendArg, v: &str) -> Result<()> {
 }
 
 fn remove_incomplete_marker(ba: &BackendArg, v: &str) -> Result<()> {
-    let tool_dir_name = marker_dir_name(ba);
+    remove_incomplete_marker_in(marker_dir_name(ba), v)
+}
+
+fn remove_incomplete_marker_in(tool_dir_name: impl AsRef<Path>, v: &str) -> Result<()> {
+    let tool_dir_name = tool_dir_name.as_ref();
     let marker = incomplete_marker(tool_dir_name, v);
     remove_marker(&marker)?;
     if let Some(dir) = marker.parent() {
@@ -1797,6 +1824,99 @@ pub(crate) fn clear_incomplete_markers(ba: &BackendArg) -> Result<()> {
     let cleared = file::remove_all(incomplete_markers_dir(marker_dir_name(ba)));
     forget_installed_checks();
     cleared
+}
+
+/// What [`mark_incomplete`] wrote: the directory a marker is about, and the directory names of
+/// the tools that linked to it. `None` for one of mise 2026.12.21 and earlier, which is empty.
+fn read_marker(marker: &Path) -> Option<(PathBuf, BTreeSet<String>)> {
+    let content = std::fs::read_to_string(marker).ok()?;
+    let mut lines = content.lines().map(str::to_string);
+    let path = lines.next()?;
+    Some((PathBuf::from(path), lines.collect()))
+}
+
+/// An incomplete marker.
+pub(crate) struct IncompleteMarker {
+    /// The directory name of the tool.
+    pub(crate) tool: String,
+    /// The version, or the name of the installation in the identity layout.
+    pub(crate) version: String,
+    /// The directory it is about, when it says so.
+    pub(crate) path: Option<PathBuf>,
+    /// The directory names of the tools that linked to it, when it says so.
+    pub(crate) linked_by: BTreeSet<String>,
+}
+
+pub(crate) fn incomplete_markers() -> Result<Vec<IncompleteMarker>> {
+    let mut markers = vec![];
+    for tool in file::dir_subdirs(&dirs::STATE.join("incomplete-installs"))? {
+        for version in file::dir_subdirs(&incomplete_markers_dir(&tool))? {
+            let marker = incomplete_marker(&tool, &version);
+            if marker.exists() {
+                let (path, linked_by) = read_marker(&marker).unzip();
+                markers.push(IncompleteMarker {
+                    tool: tool.clone(),
+                    version,
+                    path,
+                    linked_by: linked_by.unwrap_or_default(),
+                });
+            }
+        }
+    }
+    Ok(markers)
+}
+
+/// Whether one of `tools`, by directory name, has an incomplete marker for the
+/// installation `path`. One that does not say which directory it is about counts in the
+/// identity layout only, where the name of an installation is its own.
+pub(crate) fn is_marked_incomplete(tools: &[String], path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        tools.iter().any(|tool| {
+            let marker = incomplete_marker(tool, &name);
+            marker.exists()
+                && read_marker(&marker).map_or_else(
+                    || crate::install_layout::resolver::is_primary_install(path),
+                    |(marked, _)| crate::install_layout::resolver::same_path(&marked, path),
+                )
+                // A directory recorded for another spelling is not what the marker is about.
+                && recorded_short(tool)
+                    .is_none_or(|short| crate::backend::tool_directory_name(&short) == *tool)
+        })
+    })
+}
+
+/// Clears the markers of `tools`, by directory name, for the deleted installation `path`.
+pub(crate) fn clear_incomplete_markers_of(tools: &[String], path: &Path) -> Result<()> {
+    if let Some(name) = path.file_name() {
+        for tool in tools {
+            remove_incomplete_marker_in(tool, &name.to_string_lossy())?;
+        }
+    }
+    forget_installed_checks();
+    Ok(())
+}
+
+/// What is recorded for the tool directory called `dir_name`.
+fn recorded_tool(dir_name: &str) -> Option<ManifestTool> {
+    read_tool_manifest_from(&dirs::INSTALLS.join(dir_name).join(".mise.backend.toml"))
+        .or_else(|| root_manifest().get(dir_name).cloned())
+}
+
+fn recorded_short(dir_name: &str) -> Option<String> {
+    recorded_tool(dir_name).map(|tool| tool.short)
+}
+
+/// The full name of the backend recorded for the tool directory called `dir_name`.
+pub(crate) fn recorded_full(dir_name: &str) -> Option<String> {
+    recorded_tool(dir_name)?.full
+}
+
+/// The tool whose directory is called `dir_name`: the one recorded for it, else the one
+/// the name says.
+pub(crate) fn tool_of_dir(dir_name: &str) -> BackendArg {
+    let short = recorded_short(dir_name).unwrap_or_else(|| dir_name.to_string());
+    BackendArg::from(short.as_str())
 }
 
 fn remove_marker(path: &Path) -> Result<()> {
@@ -2396,7 +2516,7 @@ explicit_backend = true
         let marker = incomplete_marker(&tool_dir_name, "1.0.0");
         assert!(!marker.starts_with(*crate::dirs::CACHE));
 
-        mark_incomplete(&ba, "1.0.0").unwrap();
+        mark_incomplete(&ba, "1.0.0", std::path::Path::new("/installs/1.0.0")).unwrap();
         let _ = std::fs::remove_dir_all(ba.cache_path());
         assert!(is_incomplete(&ba, "1.0.0"));
         clear_incomplete_marker(&ba, "1.0.0").unwrap();
@@ -2636,7 +2756,7 @@ mod credential_tests {
         let ba = BackendArg::from("cargo:https://host/acme/claim-test.git");
         let clean = crate::backend::tool_directory_name(&ba.short);
         let path = std::path::Path::new("/nonexistent/claim-test");
-        super::mark_incomplete(&ba, "9.9.9").unwrap();
+        super::mark_incomplete(&ba, "9.9.9", std::path::Path::new("/installs/9.9.9")).unwrap();
         assert!(super::claim_complete_install(&clean, path, "9.9.9").is_none());
         super::clear_incomplete_marker(&ba, "9.9.9").unwrap();
         assert!(super::claim_complete_install(&clean, path, "9.9.9").is_some());

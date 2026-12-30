@@ -289,6 +289,8 @@ struct Record {
 #[serde(deny_unknown_fields)]
 struct Reservation {
     journal: PathBuf,
+    /// Only older versions of mise compare it. Btrfs, ZFS and others change
+    /// it each time they are mounted.
     device: u64,
     inode: u64,
     state: Phase,
@@ -356,7 +358,7 @@ impl Record {
 }
 
 // Under the group writer lock, before any payload exists. The journal
-// names the reserved directory by device and inode, so an interrupted
+// names the reserved directory by its inode, so an interrupted
 // install can be retired by the next writer without guessing. It also keeps
 // the short name reserved and blocks store collection until recovery.
 pub(crate) fn reserve_group(prefix: &Path, journal: &Path) -> Result<()> {
@@ -668,8 +670,7 @@ impl GroupJournal {
     }
 
     pub(crate) fn reserved(&self, meta: &fs::Metadata) -> bool {
-        meta.is_dir()
-            && (self.reservation.device, self.reservation.inode) == (meta.dev(), meta.ino())
+        meta.is_dir() && self.reservation.inode == meta.ino()
     }
 
     pub(crate) fn check_directory(&self, meta: &fs::Metadata) -> Result<()> {
@@ -715,7 +716,7 @@ impl GroupJournal {
     }
 
     // The name may be occupied by a different directory. Only the
-    // original device and inode matter for absence. Never follow a link
+    // original inode matters for absence. Never follow a link
     // or drop registrations when the reservation moved to a sibling.
     fn check_missing(&self, parent: &Path) -> Result<()> {
         for entry in parent.read_dir()? {

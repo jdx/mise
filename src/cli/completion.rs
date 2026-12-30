@@ -1,4 +1,5 @@
 use crate::cli::Cli;
+use crate::config::config_file::REQUIRE_EXPLICIT_TRUST_ENV;
 use jdx_err::Result;
 use std::ffi::OsString;
 use strum::EnumString;
@@ -163,6 +164,47 @@ fn tell_task_mounts_the_word(
     }
 }
 
+/// The words before the cursor as mise parses them, and a mise that reads the config that command
+/// would.
+///
+/// Completion runs before any config is loaded, so a completer that needs config asks another
+/// mise. It gets the line's `-C`, `-E`, `-P`, `--no-config` and `--no-env` as arguments, and so
+/// selects config as the command itself would. `None` when the words before the cursor do not
+/// parse.
+///
+/// Pressing Tab is not a decision to trust a project, so the child approves nothing on its own,
+/// not even with the `yes` setting or on CI, which `agent` rules out.
+pub(super) fn mise_for_line(
+    ctx: &usage_rs::complete::CompleteCtx<'_>,
+) -> Option<(Cli, std::process::Command)> {
+    let typed = ctx
+        .words
+        .iter()
+        .take(ctx.cword)
+        .map(std::ffi::OsStr::new)
+        .collect::<Vec<_>>();
+    let cli = Cli::parse_from_argv(&typed).ok()?;
+    let mut child = std::process::Command::new(&*crate::env::MISE_BIN);
+    child.env(REQUIRE_EXPLICIT_TRUST_ENV, "agent");
+    if let Some(dir) = &cli.cd {
+        // the words are as typed, so the shell has not expanded a `~` yet
+        child.arg("-C").arg(crate::file::replace_path(dir));
+    }
+    for env in cli.env.iter().flatten() {
+        child.arg("-E").arg(env);
+    }
+    for profile in cli.profile.iter().flatten() {
+        child.arg("-P").arg(profile);
+    }
+    if cli.no_config {
+        child.arg("--no-config");
+    }
+    if cli.no_env {
+        child.arg("--no-env");
+    }
+    Some((cli, child))
+}
+
 /// Whether the cursor is on a value a `#[usage(complete = …)]` function answers.
 ///
 /// Those are compiled into the binary, so answer them from the compiled tables directly. The
@@ -187,13 +229,11 @@ fn at_typed_completer(request: &usage_rs::complete::CompletionRequest) -> bool {
     };
     match (position.awaiting_value, position.next_arg) {
         (Some(flag), _) => meta
-            .flags
-            .iter()
-            .any(|f| std::ptr::eq(f.flag, flag) && f.complete.is_some()),
+            .flags()
+            .any(|f| f.flag().ptr_eq(flag) && f.complete().is_some()),
         (None, Some(arg)) => meta
-            .args
-            .iter()
-            .any(|a| std::ptr::eq(a.arg, arg) && a.complete.is_some()),
+            .args()
+            .any(|a| a.arg().ptr_eq(arg) && a.complete().is_some()),
         (None, None) => false,
     }
 }

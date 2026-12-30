@@ -2902,15 +2902,20 @@ fn resolve_below_cached_ancestor(_path: &Path) -> Vec<(PathBuf, PathBuf)> {
 
 /// Canonicalize a PATH entry for comparison against mise-managed directories.
 ///
-/// Under WSL the default Windows PATH interop appends folders on `/mnt/<drive>`
-/// (a 9p mount where every path component costs a round trip to Windows), and
-/// resolving each of them added roughly half a second to every `mise activate`
-/// and `hook-env`. Those folders are never symlinks to a mise-managed directory,
-/// so their literal path is returned as the comparison key instead of resolving
-/// them. The literal path still matches a mise directory that itself lives on a
-/// drive mount (e.g. an install root symlinked to `/mnt/c`).
+/// Under WSL the default Windows PATH interop appends folders on the Windows drives,
+/// at `/mnt/<drive>` unless `/etc/wsl.conf` moves them. Every path component there
+/// costs a round trip to Windows, and resolving those folders added roughly half a
+/// second to every `mise activate` and `hook-env`. So their literal path is returned
+/// as the comparison key instead of resolving them. The literal path still matches a
+/// mise directory that itself lives on a drive mount (e.g. an install root symlinked
+/// to `/mnt/c`).
+///
+/// The cost is that a symlink on a drive mount to a mise-managed directory is not
+/// recognized as one, and keeps its place on PATH. That is unsupported: PATH has to
+/// name the managed directory itself. Telling such a link apart takes the very
+/// lookups this avoids.
 pub fn canonicalize_path_entry(path: &Path) -> Option<PathBuf> {
-    if in_wsl() && is_windows_drive_mount(path) {
+    if in_wsl() && is_on_windows_drive(path, &MOUNTS) {
         return Some(path.to_path_buf());
     }
     canonicalize_cached(path)
@@ -2921,29 +2926,82 @@ pub fn canonicalize_path_entry_or_self(path: &Path) -> PathBuf {
     canonicalize_path_entry(path).unwrap_or_else(|| path.to_path_buf())
 }
 
+/// WSL sets the variables only in shells it opens itself. SSH shells and systemd
+/// services lack them, so the filesystem is checked too.
 fn in_wsl() -> bool {
     static WSL: Lazy<bool> = Lazy::new(|| {
-        std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some()
+        std::env::var_os("WSL_DISTRO_NAME").is_some()
+            || std::env::var_os("WSL_INTEROP").is_some()
+            || (cfg!(target_os = "linux") && crate::platform::is_wsl(Path::new("/")))
     });
     *WSL
 }
 
-/// True for `/mnt/<drive letter>/...` without `..` components, which could
-/// lead out of the mount and so still need resolving.
-fn is_windows_drive_mount(path: &Path) -> bool {
+/// `[automount] root` in `/etc/wsl.conf` moves the Windows drives, and the mount table
+/// says where they are without asking Windows.
+static MOUNTS: Lazy<Vec<Mount>> = Lazy::new(|| {
+    fs::read("/proc/mounts")
+        .map(|table| parse_mounts(&String::from_utf8_lossy(&table)))
+        .unwrap_or_default()
+});
+
+#[derive(Debug, PartialEq)]
+struct Mount {
+    dir: PathBuf,
+    /// Holds Windows folders: `9p` with `aname=drvfs` on WSL 2, and `drvfs` on WSL 1.
+    windows: bool,
+}
+
+/// The mounts in a `/proc/mounts` table.
+fn parse_mounts(table: &str) -> Vec<Mount> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ').skip(1);
+            let (dir, kind, options) = (fields.next()?, fields.next()?, fields.next()?);
+            let windows = kind == "drvfs"
+                || kind == "9p"
+                    && options
+                        .split([',', ';'])
+                        .any(|option| option == "aname=drvfs");
+            // The kernel escapes what would break the format. The backslash goes last, so
+            // that one in a name does not start another escape.
+            let dir = dir
+                .replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\012", "\n")
+                .replace("\\134", "\\")
+                .into();
+            Some(Mount { dir, windows })
+        })
+        .collect()
+}
+
+/// True for a path on a Windows mount, or in `/mnt/<drive letter>`, where WSL mounts drives
+/// by default. A Linux folder mounted inside a drive is not on Windows. Neither is a path
+/// with `..` components, which could lead out of the mount and so still need resolving.
+fn is_on_windows_drive(path: &Path, mounts: &[Mount]) -> bool {
     use std::path::Component;
-    let mut components = path.components();
-    if components.next() != Some(Component::RootDir) {
+    if path.components().any(|c| c == Component::ParentDir) {
         return false;
     }
-    if components.next() != Some(Component::Normal("mnt".as_ref())) {
-        return false;
+    let depth = |dir: &Path| dir.components().count();
+    // The innermost mount holds the path, and of several on one directory the last.
+    let mount = mounts
+        .iter()
+        .filter(|mount| path.starts_with(&mount.dir))
+        .max_by_key(|mount| depth(&mount.dir));
+    if mount.is_some_and(|mount| mount.windows) {
+        return true;
     }
-    matches!(
-        components.next(),
-        Some(Component::Normal(drive))
-            if drive.len() == 1 && drive.as_encoded_bytes()[0].is_ascii_alphabetic()
-    ) && components.all(|c| c != Component::ParentDir)
+    let on_default_mount = path.strip_prefix("/mnt").is_ok_and(|rest| {
+        matches!(
+            rest.components().next(),
+            Some(Component::Normal(drive))
+                if drive.len() == 1 && drive.as_encoded_bytes()[0].is_ascii_alphabetic()
+        )
+    });
+    on_default_mount && mount.is_none_or(|mount| depth(&mount.dir) <= depth(Path::new("/mnt/c")))
 }
 
 /// Canonicalize a path using the process cache, falling back to the original

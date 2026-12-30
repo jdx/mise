@@ -255,6 +255,25 @@ The service checks once an hour and updates each tool when its interval is
 due. While it runs, launches and prompts do not update tools themselves. See
 [user services](/bootstrap/services.html#user-services).
 
+## Reinstall a tool {#reinstall-tools}
+
+`mise install --force` installs a version again, for example to repair files you
+changed:
+
+```sh
+mise install --force node@24
+```
+
+The tool cannot run while its replacement is installed. If the download, its
+checksum or the build fails, or you press Ctrl-C, mise puts the previous
+installation back. It cannot do that for a Rust toolchain, a .NET SDK in the
+shared root, a `nix:` tool or a plugin with its own uninstall script or hook,
+because removing those changes more than the version's directory. With
+[`verify_installs`](/dev-tools/verify-tools.html) on, it does not put back files
+that differ from `mise.lock` either. A failed
+[`postinstall`](/hooks.html#preinstall-postinstall-hook) command leaves the new
+files, marked incomplete, for the next `mise install` to redo.
+
 ## Remove tools {#remove-tools}
 
 | Command                  | Edits config        | Deletes installed versions                                    |
@@ -280,6 +299,15 @@ that a running process started from. When some of your processes are hidden from
 such as under `mise exec --deny-write` on Linux and macOS or `mise exec --deny-env` on
 macOS, it deletes nothing. Run `mise ls --prunable` or
 `mise prune --dry-run` to see what it would delete.
+
+`mise prune` also deletes partial installations, which an install or uninstall that did not
+finish leaves behind. On Windows, for example, `mise upgrade --prune` cannot delete the files
+of a tool that is still running. Once the tool has exited, `mise prune` deletes the rest.
+It only deletes directories that mise marked as unfinished.
+With `mise prune node` it only looks at that tool, it leaves tools in
+[`prune.exclude`](/configuration/settings.html#prune.exclude) alone, and it keeps partial
+installations when [`always_keep_install`](/configuration/settings.html#always_keep_install)
+is set.
 
 When mise can't read a recorded config, because it is invalid, not trusted or not
 accessible, it keeps the versions the config needed when mise last read it. It does the

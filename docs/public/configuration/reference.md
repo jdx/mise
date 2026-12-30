@@ -7,11 +7,11 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 ## Tools
 
-- [`tools`](https://mise.jdx.dev/configuration/reference/tools.md): dev tools to use (312 keys). Guide: [Dev tools](https://mise.jdx.dev/dev-tools/)
+- [`tools`](https://mise.jdx.dev/configuration/reference/tools.md): dev tools to use (314 keys). Guide: [Dev tools](https://mise.jdx.dev/dev-tools/)
 - [`tool_alias`](https://mise.jdx.dev/configuration/reference/tool_alias.md): Tool version aliases (8 keys). Guide: [Tool aliases](https://mise.jdx.dev/dev-tools/aliases.html)
 - [`tool_config`](https://mise.jdx.dev/configuration/reference/tool_config.md): policy for tools declared by this config root (1 key). Guide: [Tool policy](https://mise.jdx.dev/configuration.html#tool-config)
 - [`plugins`](https://mise.jdx.dev/configuration/reference/plugins.md): plugins to use (1 key). Guide: [Plugins](https://mise.jdx.dev/configuration.html#plugins)
-- [`wrappers`](https://mise.jdx.dev/configuration/reference/wrappers.md): commands that intercept a binary name before delegating to the active toolset (5 keys). Guide: [Command wrappers](https://mise.jdx.dev/dev-tools/shims.html#command-wrappers)
+- [`wrappers`](https://mise.jdx.dev/configuration/reference/wrappers.md): commands that intercept a binary name before delegating to the active toolset (7 keys). Guide: [Command wrappers](https://mise.jdx.dev/dev-tools/shims.html#command-wrappers)
 - [`upgrade_prs`](https://mise.jdx.dev/configuration/reference/upgrade_prs.md): groups that split `mise upgrade --pr` into one pull request each (30 keys). Guide: [Update pull requests](https://mise.jdx.dev/dev-tools/upgrade-prs.html#split-updates-into-groups)
 
 ## Environment
@@ -54,7 +54,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 ## Machine setup
 
-- [`bootstrap`](https://mise.jdx.dev/configuration/reference/bootstrap.md): machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell) (571 keys). Guide: [Bootstrap](https://mise.jdx.dev/bootstrap.html)
+- [`bootstrap`](https://mise.jdx.dev/configuration/reference/bootstrap.md): machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell) (573 keys). Guide: [Bootstrap](https://mise.jdx.dev/bootstrap.html)
 - [`dotfiles`](https://mise.jdx.dev/configuration/reference/dotfiles.md): dotfiles applied with `mise dotfiles apply` or `mise bootstrap`, keyed by target path or a logical name when every variant overrides the target; an omitted source for the latter resolves the relative key under dotfiles.root (33 keys). Guide: [Dotfiles](https://mise.jdx.dev/dotfiles.html)
 - [`dotfile_groups`](https://mise.jdx.dev/configuration/reference/dotfile_groups.md): named directory trees of dotfiles, applied with `mise dotfiles apply` or `mise bootstrap` while [bootstrap] dotfile_groups selects them (or is unset) (39 keys). Guide: [Dotfile groups](https://mise.jdx.dev/dotfiles/groups.html)
 - [`history`](https://mise.jdx.dev/configuration/reference/history.md): dotfiles history: what is never captured, reload commands, and the setup repository (https://mise.jdx.dev/dotfiles/history.html) (11 keys). Guide: [Dotfiles history](https://mise.jdx.dev/dotfiles/history.html)

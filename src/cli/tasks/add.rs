@@ -148,7 +148,9 @@ impl TasksAdd {
         } else {
             String::new()
         };
-        let mut doc: toml_edit::DocumentMut = before.parse()?;
+        let mut doc: toml_edit::DocumentMut = before
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|err| crate::config::config_file::diagnostic::hide_in_safe_mode(err, &path))?;
         let mut task = toml_edit::Table::new();
         for (key, value) in self.fields.toml_entries(&self.run)? {
             task.insert(key, Item::Value(value));

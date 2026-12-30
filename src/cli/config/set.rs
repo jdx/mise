@@ -166,7 +166,9 @@ impl ConfigSet {
             None if may_create => String::new(),
             None => bail!("config file not found: {}", display_path(&file)),
         };
-        let mut config: toml_edit::DocumentMut = raw.parse()?;
+        let mut config: toml_edit::DocumentMut = raw
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|err| crate::config::config_file::diagnostic::hide_in_safe_mode(err, &file))?;
         let parts = super::keys::rejoin(super::keys::split_keys(&full_key), |path| {
             path.iter()
                 .try_fold(config.as_item(), |item, k| item.get(k))

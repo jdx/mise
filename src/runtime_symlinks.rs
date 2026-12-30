@@ -968,20 +968,24 @@ pub(crate) fn missing_symlinks_in_dir(installs_dir: &Path) -> Result<Vec<PathBuf
 fn is_missing_symlink(installs_dir: &Path, path: &Path) -> bool {
     use crate::install_layout::resolver;
 
+    // A version link into the identity layout whose installation is gone.
+    let names_no_installation = |slot: &Path| {
+        resolver::is_compat_link_shape(slot)
+            && resolver::link_target(slot).is_none()
+            && !resolver::link_target_hidden(slot)
+    };
     // On Windows runtime symlinks are regular files containing the relative
     // target, so `path.exists()` cannot detect a dangling pointer — resolve
     // the stored target and check that instead. On unix this is equivalent
     // to following the symlink. (#5260)
-    if let Some(target) = runtime_symlink_target(path)
-        // A target this user may not look at is not known to be missing.
-        && matches!(installs_dir.join(target).try_exists(), Ok(false))
-    {
-        return true;
+    if let Some(target) = runtime_symlink_target(path) {
+        let slot = installs_dir.join(target);
+        // A target this user may not look at is not known to be missing. One that
+        // is such a version link itself goes in the same pass, and an alias left
+        // for the next one would dangle until then.
+        return matches!(slot.try_exists(), Ok(false)) || names_no_installation(&slot);
     }
-    // A version link into the identity layout whose installation is gone.
-    resolver::is_compat_link_shape(path)
-        && resolver::link_target(path).is_none()
-        && !resolver::link_target_hidden(path)
+    names_no_installation(path)
 }
 
 pub fn is_runtime_symlink(path: &Path) -> bool {
@@ -1102,7 +1106,7 @@ mod tests {
     /// Leaves version `v` of `backend` the way an interrupted install does:
     /// the incomplete marker is still in place.
     fn interrupted_install(backend: &Arc<dyn Backend>, v: &str) -> Result<InterruptedInstall> {
-        install_state::mark_incomplete(backend.ba(), v)?;
+        install_state::mark_incomplete(backend.ba(), v, &backend.ba().installs_path().join(v))?;
         Ok(InterruptedInstall(backend.ba().clone(), v.to_string()))
     }
 
@@ -1246,6 +1250,26 @@ mod tests {
         drop(installing);
 
         remove_missing_symlinks_in_dir(&installs_dir)?;
+        assert!(!installs_dir.exists());
+        Ok(())
+    }
+
+    /// A removal that failed partway leaves the directory without a receipt. The alias
+    /// still resolves through the version link then, but not once that link is removed.
+    #[test]
+    fn remove_missing_symlinks_in_dir_removes_aliases_along_with_their_version_link() -> Result<()>
+    {
+        let temp_dir = tempfile::tempdir()?;
+        let installs_dir = temp_dir.path().join("installs").join("half-removed-test");
+        fs::create_dir_all(&installs_dir)?;
+        let installation =
+            dirs::INSTALL_STORE.join(format!("half-{}-abcdefgh", std::process::id()));
+        fs::create_dir_all(&installation)?;
+        file::make_dir_link(&installation, &installs_dir.join("1.0.0"))?;
+        make_symlink_or_file(Path::new("./1.0.0"), &installs_dir.join("1.0"))?;
+
+        remove_missing_symlinks_in_dir(&installs_dir)?;
+        fs::remove_dir_all(&installation)?;
         assert!(!installs_dir.exists());
         Ok(())
     }

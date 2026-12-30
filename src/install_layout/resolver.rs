@@ -1070,15 +1070,15 @@ pub(crate) fn guard_removal(path: &Path) -> Result<()> {
     )
 }
 
-/// Remove every version link in the installs root that names the installation
-/// `dir`, from whichever tool directory holds it (`age` and
-/// `aqua:FiloSottile/age` each have their own). Best effort: a link left behind
-/// dangles and is collected by the next rebuild.
-pub(crate) fn unlink_installation(dir: &Path) {
+/// Every version link in the installs root that names the installation `dir`, with its
+/// target, from whichever tool directory holds it (`age` and `aqua:FiloSottile/age` each
+/// have their own).
+pub(crate) fn version_links(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
     let (Some(name), Some(root)) = (dir.file_name(), dir.parent().and_then(root_of_store)) else {
-        return;
+        return vec![];
     };
     let root = root.as_path();
+    let mut links = vec![];
     for tool in file::dir_subdirs(root).unwrap_or_default() {
         if is_reserved_dir(root, &tool) {
             continue;
@@ -1090,15 +1090,59 @@ pub(crate) fn unlink_installation(dir: &Path) {
             }
             // The whole target is compared, not its name: a link to the same
             // identity in another root's store has the same name.
-            let names_it = file::resolve_symlink(&entry)
-                .ok()
-                .flatten()
-                .is_some_and(|target| {
-                    target.file_name() == Some(name) && same_path(&tool_dir.join(&target), dir)
-                });
-            if names_it && let Err(err) = file::remove_dir_link(&entry) {
-                debug!("could not remove version link {}: {err:#}", entry.display());
+            if let Some(target) = file::resolve_symlink(&entry).ok().flatten()
+                && target.file_name() == Some(name)
+                && same_path(&tool_dir.join(&target), dir)
+            {
+                links.push((entry, target));
             }
+        }
+    }
+    links
+}
+
+/// The catalog's record of the installation `dir`, for [`restore_artifacts`].
+pub(crate) fn record_of(dir: &Path) -> Option<IdentityRecord> {
+    if !is_primary_install(dir) {
+        return None;
+    }
+    Catalog::new(dirs::INSTALLS.to_path_buf()).lookup(&read_receipt(dir)?.record.identity)
+}
+
+/// Make the catalog name the artifacts of `record` again: it answers a lockfile's pin with
+/// the installation whose checksum it is.
+pub(crate) fn restore_artifacts(record: &IdentityRecord) -> Result<()> {
+    Catalog::new(dirs::INSTALLS.to_path_buf())
+        .restore_artifacts(&record.identity, &record.provenance.artifacts)
+}
+
+/// Put back `links`, the [`version_links`] of an installation that is in place again. One
+/// that exists by now is left alone: `mise installs select` made it for another
+/// installation, and holds the same lock while it does.
+pub(crate) fn restore_version_links(links: &[(PathBuf, PathBuf)]) -> Result<()> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    let _lock = Catalog::new(dirs::INSTALLS.to_path_buf()).lock()?;
+    for (link, target) in links {
+        if std::fs::symlink_metadata(link).is_ok() {
+            continue;
+        }
+        // The tool's directory went too if this was its only link.
+        if let Some(tool_dir) = link.parent() {
+            file::create_dir_all(tool_dir)?;
+        }
+        file::make_dir_link(target, link)?;
+    }
+    Ok(())
+}
+
+/// Remove every version link that names the installation `dir`. Best effort: a
+/// link left behind dangles and is collected by the next rebuild.
+pub(crate) fn unlink_installation(dir: &Path) {
+    for (link, _) in version_links(dir) {
+        if let Err(err) = file::remove_dir_link(&link) {
+            debug!("could not remove version link {}: {err:#}", link.display());
         }
     }
     reset_cache();
@@ -2532,6 +2576,39 @@ mod tests {
         file::make_dir_link(&link_value(&fx.tool_dir, &stranger), &stray).unwrap();
         assert_eq!(link_target(&stray), None);
         let _ = std::fs::remove_dir_all(&stranger);
+    }
+
+    #[test]
+    fn an_incomplete_marker_remembers_every_tool_that_linked_the_installation() {
+        use crate::toolset::install_state;
+        let fx = Fixture::new();
+        let other = Fixture::new();
+        let link = other.tool_dir.join("1.2.3");
+        for tool_dir in [&fx.tool_dir, &other.tool_dir] {
+            file::make_dir_link(&link_value(tool_dir, &fx.install), &tool_dir.join("1.2.3"))
+                .unwrap();
+        }
+        let name = |dir: &Path| dir.file_name().unwrap().to_string_lossy().into_owned();
+        let ba = crate::args::BackendArg::from(name(&fx.tool_dir).as_str());
+        let version = name(&fx.install);
+        let marker = || {
+            install_state::incomplete_markers()
+                .unwrap()
+                .into_iter()
+                .find(|marker| marker.version == version)
+                .unwrap()
+        };
+        let both = [name(&fx.tool_dir), name(&other.tool_dir)].into();
+
+        install_state::mark_incomplete(&ba, &version, &fx.install).unwrap();
+        assert_eq!(marker().path.as_ref(), Some(&fx.install));
+        assert_eq!(marker().linked_by, both);
+
+        // The next attempt to remove it finds that link gone already.
+        file::remove_dir_link(&link).unwrap();
+        install_state::mark_incomplete(&ba, &version, &fx.install).unwrap();
+        assert_eq!(marker().linked_by, both);
+        install_state::clear_incomplete_marker(&ba, &version).unwrap();
     }
 
     #[test]

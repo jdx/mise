@@ -398,6 +398,7 @@ pub struct CmdLineRunner<'a> {
     raw: bool,
     /// Refuse raw mode for this one command, however it was requested.
     never_raw: bool,
+    raw_stdout_to_stderr: bool,
     pass_signals: bool,
     on_stdout: Option<Box<dyn Fn(String) + Send + 'a>>,
     on_stderr: Option<Box<dyn Fn(String) + Send + 'a>>,
@@ -1819,6 +1820,7 @@ impl<'a> CmdLineRunner<'a> {
             redactor: Default::default(),
             raw: false,
             never_raw: false,
+            raw_stdout_to_stderr: false,
             pass_signals: false,
             on_stdout: None,
             on_stderr: None,
@@ -2458,6 +2460,21 @@ impl<'a> CmdLineRunner<'a> {
     pub fn never_raw(mut self) -> Self {
         self.never_raw = true;
         self
+    }
+
+    /// In raw mode, give the child mise's stderr as its stdout too. For a command whose
+    /// output is not what the user asked mise to print, which may be read by a program.
+    pub fn raw_stdout_to_stderr(mut self, to_stderr: bool) -> Self {
+        self.raw_stdout_to_stderr = to_stderr;
+        self
+    }
+
+    fn raw_stdout(&self) -> Stdio {
+        if self.raw_stdout_to_stderr {
+            std::io::stderr().into()
+        } else {
+            Stdio::inherit()
+        }
     }
 
     pub fn with_pass_signals(&mut self) -> &mut Self {
@@ -3346,7 +3363,7 @@ impl<'a> CmdLineRunner<'a> {
         if self.stdin.is_none() {
             self.stdio.stdin = Some(Stdio::inherit());
         }
-        self.stdio.stdout = Some(Stdio::inherit());
+        self.stdio.stdout = Some(self.raw_stdout());
         self.stdio.stderr = Some(Stdio::inherit());
         self.interrupt_on_timeout();
         let mut cp = self
@@ -3386,7 +3403,7 @@ impl<'a> CmdLineRunner<'a> {
         if self.stdin.is_none() {
             self.stdio.stdin = Some(Stdio::inherit());
         }
-        self.stdio.stdout = Some(Stdio::inherit());
+        self.stdio.stdout = Some(self.raw_stdout());
         self.stdio.stderr = Some(Stdio::inherit());
         self.interrupt_on_timeout();
         let mut cp = match self.spawn_waitable().await {

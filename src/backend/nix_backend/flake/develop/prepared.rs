@@ -11,12 +11,13 @@ use super::super::super::roots::{
     slots::{SLOTS, open_lock},
 };
 use super::super::evaluations::Reads;
+use super::super::generation::Origin;
 use super::super::project::{self, Location, Project};
-use super::super::{authorize, ensure_enabled, parse_reference};
+use super::super::{authorize, ensure_enabled, lock as flake_lock, parse_reference, separate};
 use super::slots;
 use crate::config::Config;
 use crate::file::display_path;
-use crate::flake::{Activation, Selection, Watch};
+use crate::flake::{Activation, Notice, Selection, Watch};
 use crate::toolset::{FlakeEnv, FlakePosition};
 use jdx_err::Result;
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
-use std::io::{self, Write};
+use std::io::{self, Read as _, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,6 +34,10 @@ use std::time::{Duration, SystemTime};
 const SHELLS: &str = "runtime/shells";
 /// Records of another format are ignored: the shell is prepared again.
 const FORMAT: u32 = 1;
+/// The format of a record with [Prepared::separate]. A mise that does not know
+/// the field would use the shell without its warnings, so it must ignore the
+/// record.
+const SEPARATE_FORMAT: u32 = 2;
 /// How long a record keeps its slot after it was last used.
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Uses closer together than this are not noted, so that the prompt writes
@@ -115,7 +120,7 @@ pub(super) fn position(dir: &Path, selection: &Selection) -> FlakePosition {
     ])
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Prepared {
     format: u32,
     /// Another mise can evaluate the same source to another shell.
@@ -133,6 +138,19 @@ pub(super) struct Prepared {
     /// The shell also depends on whole directories, the Git revision or the
     /// hash of the source, which only an evaluation compares.
     more: bool,
+    /// What else the shell depends on. A mise that did not record it left it empty.
+    #[serde(default)]
+    conditions: String,
+    /// The folder in `runtime/local` with the local build that the shell is from.
+    #[serde(default)]
+    build: Option<String>,
+    /// Warnings about inputs that `flake.lock` pins separately. The shell is
+    /// used only where the user sees them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) separate: Vec<String>,
+    /// Random, for [Self::mark]. A project cannot know it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    secret: String,
 }
 
 /// What a shell was evaluated from.
@@ -146,14 +164,14 @@ pub(super) struct Source<'a> {
 }
 
 /// A path that evaluation read.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Read {
     path: String,
     state: State,
     stamp: Option<Stamp>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum State {
     Missing,
     Dir,
@@ -170,7 +188,7 @@ enum State {
 }
 
 /// Tells an untouched file without reading it.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Stamp {
     len: u64,
     ino: u64,
@@ -197,6 +215,8 @@ impl Stamp {
     }
 }
 
+/// What is at `path`. Of all that is no directory or link, only a regular file
+/// is read: a pipe would keep the prompt waiting.
 fn inspect(path: &Path) -> (State, Option<Stamp>) {
     let meta = match path.symlink_metadata() {
         Ok(meta) => meta,
@@ -214,13 +234,27 @@ fn inspect(path: &Path) -> (State, Option<Stamp>) {
         State::Dir
     } else if meta.is_symlink() {
         path.read_link().map_or(State::Unknown, State::Link)
+    } else if meta.is_file()
+        && let Ok(Some(file)) = flake_lock::open_regular(path, rustix::fs::OFlags::NOFOLLOW)
+    {
+        return read_file(file).unwrap_or((State::Unknown, Some(Stamp::new(&meta))));
     } else {
-        fs::read(path).map_or(State::Unknown, |contents| State::File {
-            sha256: hex::encode(Sha256::digest(contents)),
-            executable: meta.mode() & 0o100 != 0,
-        })
+        State::Unknown
     };
     (state, Some(Stamp::new(&meta)))
+}
+
+/// The state and stamp of an open file, which can have replaced the one that
+/// was at its path a moment ago.
+fn read_file(mut file: fs::File) -> io::Result<(State, Option<Stamp>)> {
+    let meta = file.metadata()?;
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    let state = State::File {
+        sha256: hex::encode(Sha256::digest(contents)),
+        executable: meta.mode() & 0o100 != 0,
+    };
+    Ok((state, Some(Stamp::new(&meta))))
 }
 
 /// Whether a flake is likely to load a file of this name. The source root
@@ -317,27 +351,35 @@ impl Read {
     }
 }
 
+/// The files and folders that a record of `shell` follows.
+fn paths_of(shell: &Shell, reads: &Reads) -> BTreeSet<String> {
+    let mut paths = reads.entries.clone();
+    // Whatever evaluation reported, the flake and its lock decide the shell.
+    if let Ok(flake) = shell.dir.strip_prefix(&shell.root) {
+        for name in ["flake.nix", "flake.lock"] {
+            paths.extend(flake.join(name).to_str().map(str::to_string));
+        }
+    }
+    paths
+}
+
 impl Prepared {
     pub(super) fn new(
         shell: &Shell,
         source: &Source,
         (drv, attribute, slot): (&str, &str, usize),
         variables: &BTreeMap<String, String>,
+        separate: Vec<String>,
     ) -> Self {
-        let mut entries = source.reads.entries.clone();
-        // Whatever evaluation reported, the flake and its lock decide the shell.
-        if let Ok(flake) = shell.dir.strip_prefix(&shell.root) {
-            for name in ["flake.nix", "flake.lock"] {
-                entries.extend(flake.join(name).to_str().map(str::to_string));
-            }
-        }
-        let entries = entries.into_iter().map(|path| Read::entry(source, path));
+        let entries = paths_of(shell, &source.reads)
+            .into_iter()
+            .map(|path| Read::entry(source, path));
         let listings = source.reads.listings.iter();
         let listings = listings.map(|path| Read::listed(source, path.clone()));
         let reads: Vec<Read> = entries.chain(listings).collect();
         let paths = reads.iter().map(|read| read.path.as_str());
         Self {
-            format: FORMAT,
+            format: format_with(&separate),
             mise: env!("CARGO_PKG_VERSION").to_string(),
             drv: drv.to_string(),
             attribute: attribute.to_string(),
@@ -349,32 +391,114 @@ impl Prepared {
             reads,
             // Nor does the record follow the indexes of submodules.
             more: source.reads.more || !source.project.gitlinks.is_empty(),
+            conditions: String::new(),
+            build: None,
+            secret: if separate.is_empty() {
+                String::new()
+            } else {
+                new_secret()
+            },
+            separate,
         }
     }
 
+    pub(super) fn made_with(mut self, conditions: String, build: Option<String>) -> Self {
+        self.conditions = conditions;
+        self.build = build;
+        self
+    }
+
+    /// Whether this is the shell that an evaluation gave now.
+    pub(super) fn is_of(&self, drv: &str, attribute: &str, conditions: &str) -> bool {
+        self.drv == drv && self.attribute == attribute && self.is_made_with(conditions)
+    }
+
+    pub(super) fn is_made_with(&self, conditions: &str) -> bool {
+        self.conditions == conditions
+    }
+
+    /// Whether the record follows exactly what an evaluation of `shell` read now.
+    pub(super) fn has_reads(&self, shell: &Shell, reads: &Reads) -> bool {
+        let (listings, entries): (Vec<_>, Vec<_>) =
+            (self.reads.iter()).partition(|read| matches!(read.state, State::Listing(_)));
+        let paths = |reads: Vec<&Read>| -> BTreeSet<String> {
+            reads.into_iter().map(|read| read.path.clone()).collect()
+        };
+        reads.more <= self.more
+            && paths_of(shell, reads) == paths(entries)
+            && reads.listings == paths(listings)
+    }
+
+    /// The record of the same shell, evaluated from `source` now. `separate` is from that
+    /// evaluation, too.
+    pub(super) fn read_again(&self, shell: &Shell, source: &Source, separate: Vec<String>) -> Self {
+        let what = (&*self.drv, &*self.attribute, self.slot);
+        Self::new(shell, source, what, &self.variables, separate)
+            .made_with(self.conditions.clone(), self.build.clone())
+    }
+
+    /// Note that the local build of this shell is in use, so that it is not cleaned up.
+    pub(super) fn note_build(&self, root: &Path) {
+        let is_name = |name: &&String| name.bytes().all(|b| b.is_ascii_hexdigit());
+        if let Some(build) = self.build.as_ref().filter(is_name)
+            && let Err(err) = Origin::note_use(&root.join("runtime/local").join(build))
+        {
+            debug!("could not note the use of {build}: {err}");
+        }
+    }
+
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(super) fn variables(&self) -> &BTreeMap<String, String> {
+        &self.variables
+    }
+
     /// Save the record of `shell`. The caller still holds the slot, so no other
-    /// shell can take it before the record keeps it.
+    /// shell can fill it before the record keeps it. Right before the record is
+    /// replaced, `claim` makes sure that the slot is this shell's, as in
+    /// [slots::claim]. If it isn't, nothing is saved, and this returns false.
     ///
     /// A preparation that took long does not replace a record that was made
-    /// meanwhile from the files as they are now, unless it is as current.
-    pub(super) fn save(&self, path: &Path, shell: &Shell) -> Result<()> {
+    /// meanwhile from the files as they are now, unless it is as current. A record
+    /// that lost its slot, as an edit was interrupted, is replaced in any case.
+    pub(super) fn save_with(
+        &self,
+        path: &Path,
+        shell: &Shell,
+        claim: impl FnOnce() -> io::Result<bool>,
+    ) -> Result<bool> {
         let dir = path.parent().unwrap();
+        let root = dir.parent().and_then(Path::parent);
         super::super::runtime::private_dir(dir)?;
-        // Created readable by the user alone: variables may be private.
-        let temp = tempfile::NamedTempFile::new_in(dir)?;
-        let mut writer = io::BufWriter::new(temp.as_file());
-        serde_json::to_writer(&mut writer, self)?;
-        writer.flush()?;
-        drop(writer);
         let _lock = lock(dir)?;
         let last = Self::load(path);
         if let Some(last) = &last
             && last.root == shell.root
             && last.is_unchanged(shell)
             && !self.is_unchanged(shell)
+            && root.is_some_and(|root| super::slots::is_filled(root, last.slot, &last.drv))
         {
             debug!("keeping the newer record of {shell}");
-            return Ok(());
+            return Ok(true);
+        }
+        let mut record = self.clone();
+        // A terminal that has said it about this shell need not repeat it.
+        if let Some(last) = &last
+            && self.is_same_shell(last)
+        {
+            record.secret.clone_from(&last.secret);
+        }
+        // Created readable by the user alone: variables may be private.
+        let temp = tempfile::NamedTempFile::new_in(dir)?;
+        let mut writer = io::BufWriter::new(temp.as_file());
+        serde_json::to_writer(&mut writer, &record)?;
+        writer.flush()?;
+        drop(writer);
+        if !claim()? {
+            debug!("not recording {shell}: another shell has its slot");
+            return Ok(false);
         }
         // Open terminals use the last inputs until their next prompt. Before the
         // new record: from then on, nothing else keeps their slot.
@@ -384,6 +508,12 @@ impl Prepared {
             super::slots::note_replaced(runtime, last.slot, &last.drv);
         }
         temp.persist(path).map_err(|err| err.error)?;
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    fn save(&self, path: &Path, shell: &Shell) -> Result<()> {
+        assert!(self.save_with(path, shell, || Ok(true))?);
         Ok(())
     }
 
@@ -393,11 +523,30 @@ impl Prepared {
         Self::load(path).filter(|prepared| prepared.root == shell.root)
     }
 
+    /// [Self::load_for], with what `find` finds for it. A record and its slot
+    /// change one after the other, so look again once nobody is changing them.
+    pub(super) fn load_with<T>(
+        path: &Path,
+        shell: &Shell,
+        find: impl Fn(&Self) -> Option<T>,
+    ) -> Option<(Self, T)> {
+        let load = || {
+            let prepared = Self::load_for(path, shell)?;
+            let found = find(&prepared)?;
+            Some((prepared, found))
+        };
+        load().or_else(|| {
+            path.symlink_metadata().ok()?;
+            let _lock = lock(path.parent()?).ok()?;
+            load()
+        })
+    }
+
     fn load(path: &Path) -> Option<Self> {
         let bytes = fs::read(path).ok()?;
         serde_json::from_slice::<Self>(&bytes)
             .ok()
-            .filter(|prepared| prepared.format == FORMAT)
+            .filter(|prepared| prepared.format == format_with(&prepared.separate))
     }
 
     /// A file that is not as evaluation read it.
@@ -437,6 +586,60 @@ impl Prepared {
         self.index.is_some() && self.index == project::index_digest(&shell.root, paths)
     }
 
+    /// Whether `last` is the same shell, from the same lock.
+    fn is_same_shell(&self, last: &Self) -> bool {
+        self.root == last.root
+            && self.drv == last.drv
+            && self.separate == last.separate
+            && match (self.lock_file(), last.lock_file()) {
+                (Some(new), Some(old)) => new.state != State::Unknown && new.state == old.state,
+                _ => false,
+            }
+    }
+
+    fn lock_file(&self) -> Option<&Read> {
+        let path = self.dir.strip_prefix(&self.root).ok()?.join("flake.lock");
+        self.reads.iter().find(|read| Path::new(&read.path) == path)
+    }
+
+    /// What the user should know when a command or the prompt uses `shell` as
+    /// recorded. The prompt also says what is [left_out].
+    pub(super) fn notices(&self, shell: &Shell) -> Vec<Notice> {
+        let session = rustix::process::getsid(None).ok();
+        self.changed()
+            .map(|changed| out_of_date(shell, changed))
+            .into_iter()
+            .map(Notice::from)
+            .chain(self.separate.iter().map(|warning| {
+                // Without a terminal to name, no mark is like another one.
+                let mark = session.map_or_else(new_secret, |id| {
+                    self.mark(warning, id.as_raw_nonzero().get())
+                });
+                Notice::marked(warning.clone(), mark)
+            }))
+            .collect()
+    }
+
+    /// Tells the session of an activated terminal that `warning` was shown. It
+    /// is for this shell and `flake.lock` as it is now, in the terminal of the
+    /// Unix session `session`: another terminal can inherit the variable that
+    /// has the mark, and a project can set that variable.
+    fn mark(&self, warning: &str, session: i32) -> String {
+        let lock = match flake_lock::contents(&self.dir.join("flake.lock")) {
+            Ok(Some(contents)) => hex::encode(Sha256::digest(contents)),
+            Ok(None) => String::new(),
+            // It can be any lock, so no mark is like another one.
+            Err(_) => new_secret(),
+        };
+        let mut sha = Sha256::new();
+        sha.update(self.secret.as_bytes());
+        sha.update(session.to_le_bytes());
+        sha.update(lock.as_bytes());
+        sha.update([0]);
+        sha.update(warning.as_bytes());
+        hex::encode(&sha.finalize()[..16])
+    }
+
     pub(super) fn slot(&self) -> usize {
         self.slot
     }
@@ -449,6 +652,18 @@ impl Prepared {
             trusted: false,
             position,
         }
+    }
+}
+
+fn new_secret() -> String {
+    hex::encode(rand::random::<[u8; 16]>())
+}
+
+fn format_with(separate: &[String]) -> u32 {
+    if separate.is_empty() {
+        FORMAT
+    } else {
+        SEPARATE_FORMAT
     }
 }
 
@@ -509,6 +724,17 @@ pub(super) fn kept_slots(runtime: &Path) -> BTreeSet<(usize, String)> {
     kept
 }
 
+/// Whether a record besides `ours` names slot `n` for a derivation that `is_its`.
+pub(super) fn is_named_by_another(ours: &Path, n: usize, is_its: impl Fn(&str) -> bool) -> bool {
+    let records = ours.parent().and_then(|dir| dir.read_dir().ok());
+    let records = records.into_iter().flatten().flatten();
+    records
+        .map(|entry| entry.path())
+        .filter(|path| path != ours && path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| Prepared::load(&path))
+        .any(|prepared| prepared.slot == n && is_its(&prepared.drv))
+}
+
 /// The files that decide whether the record at `path` still holds, for
 /// [Watch].
 pub(crate) fn watched_by(path: &Path) -> Vec<PathBuf> {
@@ -533,6 +759,13 @@ pub(super) fn not_prepared(shell: &Shell) -> String {
     format!("flake shell {shell} is not prepared. Run `mise install` to build it")
 }
 
+/// Why `shell` is not in the environment where its warnings are hidden.
+pub(super) fn not_shown(shell: &Shell) -> String {
+    format!(
+        "flake shell {shell} is left out: its flake.lock pins an input that a dependency has follow another one, and warnings are turned off"
+    )
+}
+
 /// That the environment has `shell` as it was before `changed`.
 pub(super) fn out_of_date(shell: &Shell, changed: &str) -> String {
     format!(
@@ -553,45 +786,51 @@ pub(super) fn left_out(attribute: &str, variables: &BTreeMap<String, String>) ->
 
 /// The selected shell as last prepared, for the prompt. See
 /// [crate::flake::activation].
-pub(crate) fn activate(config: &Config, selection: &Selection) -> Activation {
-    match last(config, selection) {
+pub(crate) fn activate(config: &Config, selection: &Selection, can_warn: bool) -> Activation {
+    match last(config, selection, can_warn && separate::can_warn()) {
         Ok(activation) => activation,
         Err(err) => {
             let path = selection.reference.split('#').next().unwrap_or_default();
             let dir = Path::new(path.strip_prefix("path:").unwrap_or(path));
             Activation {
-                env: None,
-                notices: vec![format!("flake shell {}: {err:#}", selection.reference)],
+                notices: vec![format!("flake shell {}: {err:#}", selection.reference).into()],
                 watch: Some(Watch::new(None, vec![dir.join("flake.nix")])),
+                ..Default::default()
             }
         }
     }
 }
 
-fn last(config: &Config, selection: &Selection) -> Result<Activation> {
+fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activation> {
     let shell = Shell::find(config, selection)?;
     let root = NixRoot::peek()?;
     let record = shell.record(&root);
     note_use(&record);
     // Before the record is read: a change meanwhile shows at the next prompt.
     let watch = Some(Watch::new(Some(record.clone()), vec![]));
-    let prepared = Prepared::load_for(&record, &shell)
-        .filter(|prepared| slots::is_filled(&root, prepared.slot, &prepared.drv));
-    let Some(prepared) = prepared else {
+    let prepared = Prepared::load_with(&record, &shell, |prepared| {
+        slots::is_filled(&root, prepared.slot, &prepared.drv).then_some(())
+    });
+    let Some((prepared, ())) = prepared else {
         return Ok(Activation {
-            env: None,
-            notices: vec![not_prepared(&shell)],
+            notices: vec![not_prepared(&shell).into()],
             watch,
+            ..Default::default()
         });
     };
-    let notices = prepared
-        .changed()
-        .map(|changed| out_of_date(&shell, changed))
-        .into_iter()
-        .chain(left_out(&prepared.attribute, &prepared.variables))
-        .collect();
+    if !prepared.separate.is_empty() && !can_warn {
+        return Ok(Activation {
+            notices: vec![not_shown(&shell).into()],
+            watch: watch.map(Watch::without_shell),
+            ..Default::default()
+        });
+    }
+    prepared.note_build(&root);
+    let mut notices = prepared.notices(&shell);
+    notices.extend(left_out(&prepared.attribute, &prepared.variables).map(Notice::from));
     let position = shell.position(selection);
     Ok(Activation {
+        needs_warning: !prepared.separate.is_empty(),
         env: Some(Arc::new(prepared.env(position))),
         notices,
         watch,
@@ -637,7 +876,8 @@ mod tests {
     fn record(source: &Source) -> Prepared {
         let project = source.project;
         let shell = Shell::new(project.location(), project.explicit_path, "default");
-        Prepared::new(&shell, source, ("a.drv", "default", 3), &BTreeMap::new())
+        let closure = ("a.drv", "default", 3);
+        Prepared::new(&shell, source, closure, &BTreeMap::new(), vec![])
     }
 
     fn prepared(dir: &Path, reads: Reads) -> Prepared {
@@ -802,13 +1042,66 @@ mod tests {
         let last = || Prepared::load(&path).unwrap().drv;
         let slow = prepare("{ }", "old.drv");
         let new = prepare("{ outputs = 1; }", "new.drv");
+        fs::create_dir_all(runtime.join("l/03")).unwrap();
+        let give_slot = |drv| {
+            fs::write(runtime.join("l/03.id"), hex::encode(Sha256::digest(drv))).unwrap();
+        };
+        give_slot("new.drv");
         new.save(&path, &shell).unwrap();
         slow.save(&path, &shell).unwrap();
         assert_eq!(last(), "new.drv");
+        // An edit was interrupted after it got the slot.
+        give_slot("other.drv");
+        assert!(!slow.save_with(&path, &shell, || Ok(false)).unwrap());
+        assert_eq!(last(), "new.drv");
+        slow.save(&path, &shell).unwrap();
+        assert_eq!(last(), "old.drv");
+        new.save(&path, &shell).unwrap();
         // With neither current, the last one to finish stays.
         write(&dir.join("flake.nix"), "{ outputs = 2; }");
         slow.save(&path, &shell).unwrap();
         assert_eq!(last(), "old.drv");
+    }
+
+    /// The slot gets another identity, then the record another derivation.
+    #[test]
+    fn a_shell_is_found_while_an_edit_takes_over_its_slot() {
+        let (_tmp, dir) = root();
+        let runtime = dir.join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        let project = dir.join("p");
+        fs::create_dir(&project).unwrap();
+        write(&project.join("flake.nix"), "{ }");
+        let shell = shell(&project, false, "");
+        let path = shell.record(runtime.parent().unwrap());
+        let mut prepared = prepared(&project, reads(&[], &[]));
+        prepared.save(&path, &shell).unwrap();
+        prepared.drv = "b.drv".into();
+        let (claimed, reading) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let claim = || {
+                    claimed.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(100));
+                    Ok(true)
+                };
+                assert!(prepared.save_with(&path, &shell, claim).unwrap());
+            });
+            reading.recv().unwrap();
+            let is_b = |found: &Prepared| (found.drv == "b.drv").then_some(());
+            assert!(Prepared::load_with(&path, &shell, is_b).is_some());
+        });
+        // Without the slot there is no new record.
+        prepared.drv = "c.drv".into();
+        assert!(!prepared.save_with(&path, &shell, || Ok(false)).unwrap());
+        let last = Prepared::load_for(&path, &shell).unwrap();
+        assert_eq!(last.drv, "b.drv");
+        // Only another record counts, and only for that slot and derivation.
+        let named = |ours: &Path, n, drv| is_named_by_another(ours, n, |is| is == drv);
+        let other = path.with_file_name("other.json");
+        assert!(named(&other, 3, "b.drv"));
+        assert!(!named(&path, 3, "b.drv"));
+        assert!(!named(&other, 4, "b.drv") && !named(&other, 3, "a.drv"));
     }
 
     /// The same shell gets another slot too: see
@@ -876,6 +1169,269 @@ mod tests {
         fs::remove_file(project.join("flake.nix")).unwrap();
         assert_eq!(kept_slots(&runtime).len(), 0);
         assert!(!path.exists());
+    }
+
+    /// An older mise reads format 1 and ignores fields it does not know.
+    #[test]
+    fn a_record_with_a_separate_input_is_not_for_an_older_mise() {
+        let (_tmp, dir) = root();
+        write(&dir.join("flake.nix"), "{ }");
+        let path = dir.join("record.json");
+        let mut record = prepared(&dir, reads(&[], &[]));
+        let mut written = |separate: &[&str], format: u32| {
+            record.separate = separate.iter().map(|text| text.to_string()).collect();
+            record.format = format;
+            write(&path, &serde_json::to_string(&record).unwrap());
+            (
+                fs::read_to_string(&path).unwrap().contains("separate"),
+                Prepared::load(&path).map(|record| record.separate),
+            )
+        };
+        assert_eq!(written(&[], 1), (false, Some(vec![])));
+        assert_eq!(written(&["pin"], 2), (true, Some(vec!["pin".into()])));
+        // A record that would hide the warning from one of them is not used.
+        assert_eq!(written(&["pin"], 1), (true, None));
+        assert_eq!(written(&[], 2), (false, None));
+        assert_eq!((format_with(&[]), format_with(&["pin".into()])), (1, 2));
+    }
+
+    /// What the prompt showed is known by its mark. See [Prepared::mark].
+    #[test]
+    fn a_separate_input_is_new_to_another_terminal_shell_and_lock() {
+        let (_tmp, root) = root();
+        let dir = root.join("p");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(root.join("runtime")).unwrap();
+        write(&dir.join("flake.nix"), "{ }");
+        let lock = |text: &str| write(&dir.join("flake.lock"), text);
+        lock("{ }");
+        let shell = shell(&dir, true, "");
+        let path = shell.record(&root);
+        // As `mise install` leaves it.
+        let install = |drv: &str| {
+            let mut record = prepared(&dir, reads(&[], &[]));
+            record.separate = vec!["pin".into()];
+            record.format = format_with(&record.separate);
+            record.secret = new_secret();
+            record.drv = drv.into();
+            record.save(&path, &shell).unwrap();
+            Prepared::load(&path).unwrap()
+        };
+        let first = install("a.drv");
+        let mark = first.mark("pin", 1);
+        assert_eq!(first.mark("pin", 1), mark);
+        assert_ne!(first.mark("pin", 2), mark);
+        assert_ne!(first.mark("other", 1), mark);
+        // Prepared again from the same lock, as a command can do each time.
+        assert_eq!(install("a.drv").mark("pin", 1), mark);
+
+        lock("{ \"nodes\": { } }");
+        let edited = first.mark("pin", 1);
+        assert_ne!(edited, mark);
+        assert_eq!(first.mark("pin", 1), edited);
+        // Edited again before the shell is prepared again.
+        lock("{ \"nodes\": { }, \"version\": 7 }");
+        assert!(![&mark, &edited].contains(&&first.mark("pin", 1)));
+        fs::remove_file(dir.join("flake.lock")).unwrap();
+        assert!(![&mark, &edited].contains(&&first.mark("pin", 1)));
+        lock("{ \"nodes\": { } }");
+        let changed = install("a.drv").mark("pin", 1);
+        assert_ne!(changed, mark);
+        assert_ne!(install("b.drv").mark("pin", 1), changed);
+        // Without the secret, a project could work it out.
+        let mut guess = first.clone();
+        lock("{ }");
+        assert_eq!(first.mark("pin", 1), mark);
+        guess.secret.clear();
+        assert_ne!(guess.mark("pin", 1), mark);
+    }
+
+    /// The prompt must not wait for a file that became a pipe.
+    #[test]
+    fn a_file_that_became_a_pipe_has_changed() {
+        let (_tmp, dir) = root();
+        for name in ["flake.nix", "flake.lock", "shell.nix"] {
+            write(&dir.join(name), "{ }");
+        }
+        let record = prepared(&dir, reads(&["shell.nix"], &[]));
+        assert_eq!(record.changed(), None);
+        let changed = || {
+            let (record, (send, changed)) = (record.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || send.send(record.changed().map(str::to_string)));
+            changed
+                .recv_timeout(Duration::from_secs(20))
+                .expect("waits for the file")
+        };
+        for name in ["flake.nix", "flake.lock", "shell.nix"] {
+            let path = dir.join(name);
+            fs::remove_file(&path).unwrap();
+            nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            assert_eq!(changed().as_deref(), Some(name));
+            // One that was there before evaluation is not known either.
+            assert_eq!(inspect(&path).0, State::Unknown);
+            fs::remove_file(&path).unwrap();
+            write(&path, "{ }");
+            assert_eq!(changed(), None);
+        }
+    }
+
+    /// The prompt must not wait for a lock that is no regular file.
+    #[test]
+    fn a_lock_that_cannot_be_read_is_new_each_time() {
+        let (_tmp, root) = root();
+        write(&root.join("flake.nix"), "{ }");
+        let path = root.join("flake.lock");
+        let record = prepared(&root, reads(&[], &[]));
+        let mark = || {
+            let (record, (send, marks)) = (record.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || send.send(record.mark("pin", 1)));
+            marks
+                .recv_timeout(Duration::from_secs(20))
+                .expect("waits for the lock")
+        };
+        let link_to = |target: &Path| {
+            let _ = fs::remove_file(&path);
+            std::os::unix::fs::symlink(target, &path).unwrap();
+        };
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert_ne!(mark(), mark());
+        let pipe = root.join("pipe");
+        fs::rename(&path, &pipe).unwrap();
+        for target in [&pipe, Path::new("/dev/zero"), &root, &path] {
+            link_to(target);
+            assert_ne!(mark(), mark(), "{}", target.display());
+        }
+
+        let real = root.join("real.lock");
+        write(&real, "{ }");
+        link_to(&real);
+        let linked = mark();
+        assert_eq!(mark(), linked);
+        let file = fs::File::options().write(true).open(&real).unwrap();
+        file.set_len(4 << 20).unwrap();
+        assert_eq!(mark(), mark());
+        file.set_len((4 << 20) + 1).unwrap();
+        assert_ne!(mark(), mark());
+        fs::remove_file(&path).unwrap();
+        write(&path, "{ }");
+        assert_eq!(mark(), linked);
+    }
+
+    #[test]
+    fn a_record_is_only_reused_for_the_same_shell_and_conditions() {
+        let (_tmp, dir) = root();
+        write(&dir.join("flake.nix"), "{ }");
+        let shell = shell(&dir, true, "");
+        let first = prepared(&dir, reads(&[], &[]));
+        // As a mise saved it that recorded no conditions.
+        let mut old = serde_json::to_value(&first).unwrap();
+        old.as_object_mut().unwrap().remove("conditions");
+        old.as_object_mut().unwrap().remove("build");
+        let old: Prepared = serde_json::from_value(old).unwrap();
+        assert!(!old.is_of("a.drv", "default", "now"));
+
+        let record = first.made_with("now".into(), Some("ab12".into()));
+        assert!(record.is_of("a.drv", "default", "now"));
+        assert!(!record.is_of("b.drv", "default", "now"));
+        assert!(!record.is_of("a.drv", "ci", "now"));
+        assert!(!record.is_of("a.drv", "default", "later"));
+
+        // The next record of it follows what the last evaluation read.
+        write(&dir.join("new.nix"), "1");
+        let project = project(&dir, true);
+        let now = reads(&["new.nix"], &[""]);
+        assert!(record.has_reads(&shell, &reads(&["flake.nix"], &[])));
+        assert!(!record.has_reads(&shell, &now));
+        let again = record.read_again(&shell, &source(&project, now.clone()), vec![]);
+        assert!(again.has_reads(&shell, &now) && again.is_unchanged(&shell));
+        assert!(again.is_of("a.drv", "default", "now"));
+        assert_eq!(again.build, record.build);
+        let more = Reads { more: true, ..now };
+        assert!(!again.has_reads(&shell, &more));
+    }
+
+    /// Without the warnings in the record, later commands and the prompt would use the
+    /// shell silently.
+    #[test]
+    fn a_reused_shell_keeps_its_separate_inputs() {
+        let (_tmp, root) = root();
+        let dir = root.join("p");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(root.join("runtime")).unwrap();
+        write(&dir.join("flake.nix"), "{ }");
+        write(&dir.join("flake.lock"), "{ }");
+        let shell = shell(&dir, true, "");
+        let path = shell.record(&root);
+        let project = project(&dir, true);
+        let pin = vec!["pin".to_string()];
+        let first = Prepared::new(
+            &shell,
+            &source(&project, reads(&[], &[])),
+            ("a.drv", "default", 3),
+            &BTreeMap::new(),
+            pin.clone(),
+        )
+        .made_with("now".into(), None);
+        first.save(&path, &shell).unwrap();
+        write(&dir.join("flake.nix"), "{ } # edited");
+        let read = |separate| {
+            let last = Prepared::load_for(&path, &shell).unwrap();
+            let again = last.read_again(
+                &shell,
+                &source(&project, reads(&["flake.nix"], &[])),
+                separate,
+            );
+            again.save(&path, &shell).unwrap();
+            Prepared::load_for(&path, &shell).unwrap()
+        };
+        let again = read(pin.clone());
+        assert!(again.is_unchanged(&shell) && again.is_of("a.drv", "default", "now"));
+        assert_eq!((again.format, &again.separate), (SEPARATE_FORMAT, &pin));
+        assert_eq!(again.notices(&shell).len(), 1);
+        // The evaluation decides, not the last record.
+        let none = read(vec![]);
+        assert_eq!((none.format, none.separate.len()), (FORMAT, 0));
+        assert_eq!(read(pin.clone()).separate, pin);
+    }
+
+    #[test]
+    fn using_a_shell_counts_as_using_its_local_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("p");
+        let build = tmp.path().join("runtime/local/ab12");
+        for dir in [&project, &build] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        write(&project.join("flake.nix"), "{ }");
+        let record = |build: &str| {
+            prepared(&project, reads(&[], &[])).made_with("now".into(), Some(build.into()))
+        };
+        let origin = Origin::new((&project, b""), "source", "default", "shell").unwrap();
+        origin.write(&build).unwrap();
+        let used = || Origin::read(&build).unwrap().unwrap().1;
+        let set = |time| {
+            let file = build.read_dir().unwrap().next().unwrap().unwrap().path();
+            let file = fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(time).unwrap();
+            used()
+        };
+        let days = |days: u64| Duration::from_secs(days * 24 * 60 * 60);
+        let old = set(SystemTime::now() - days(8));
+        record("../local/ab12").note_build(tmp.path());
+        assert_eq!(used(), old);
+        record("ab12").note_build(tmp.path());
+        assert!(used() > SystemTime::now() - days(1));
+        // Not at every command, and never back in time.
+        for time in [SystemTime::now() - days(1) / 2, SystemTime::now() + days(3)] {
+            let time = set(time);
+            record("ab12").note_build(tmp.path());
+            assert_eq!(used(), time);
+        }
+        assert_eq!(Origin::read(&build).unwrap().unwrap().0, origin);
+        // A build that was removed doesn't come back.
+        fs::remove_dir_all(&build).unwrap();
+        record("ab12").note_build(tmp.path());
+        assert!(!build.exists());
     }
 
     #[test]

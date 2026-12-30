@@ -1,6 +1,6 @@
 //! The source SRI is the artifact checksum. The record also binds the
 //! attribute, system, derivation, output, version and predicted main program.
-use super::super::{admission::admit, hosted, install, nixpkgs};
+use super::super::{admission::admit, did_you_mean, hosted, install, nixpkgs};
 use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, target};
 use crate::backend::version_match::fuzzy_match_versions;
 use crate::ui::resolve_progress;
@@ -8,7 +8,8 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use itertools::Itertools;
 use jdix_lib::nix::InstallError;
 use jdix_lib::nix::nixpkgs::{
-    LargeSource, Record as NixpkgsRecord, SelectError, Tool, select_tool,
+    LargeSource, Record as NixpkgsRecord, SelectError, Suggestion, Suggestions, Tool, ToolError,
+    Unfree, select_tool, select_tool_allowing, select_tool_suggesting,
 };
 use jdx_err::{Result, ensure, err};
 use sha2::{Digest, Sha256};
@@ -53,10 +54,31 @@ pub(super) fn fallback<T>(lookup: &Result<T>) -> bool {
 #[error("{0}")]
 pub(super) struct Refused(String);
 
+/// Like [Refused], the whole message about the requested tool. But mise is what cannot use it,
+/// so this does not mean that nixpkgs lacks it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct Unusable(String);
+
+/// Whether `error` is the answer of nixpkgs that it does not have the tool, or not for this
+/// platform. Anything else only stopped the evaluation, such as a feature of Nix that mise
+/// does not have. Then nothing is known about the tool.
+fn is_absence(error: &jdx_err::Report) -> bool {
+    use jdix_nix_eval::Error::{Abort, AssertionFailed, Missing, MissingAttribute, Throw};
+    if error.is::<Refused>() {
+        return true;
+    }
+    // Such as `throw "unsupported system"`, or no source for the system in a set of them.
+    matches!(error.downcast_ref(), Some(SelectError::Evaluation(cause)) if matches!(
+        cause.root(),
+        Throw(_) | Abort(_) | AssertionFailed | Missing(_) | MissingAttribute(_)
+    ))
+}
+
 /// A lookup in the pinned nixpkgs that followed a miss in the hosted index
 /// failed. Name both steps, unless the answer is about the tool itself.
 pub(in super::super) fn fallback_error(error: jdx_err::Report) -> jdx_err::Report {
-    if error.is::<Refused>() || error.is::<nixpkgs::NoSpace>() {
+    if error.is::<Refused>() || error.is::<Unusable>() || error.is::<nixpkgs::NoSpace>() {
         return error;
     }
     error.wrap_err("no hosted Nix index entry available and pinned nixpkgs selection failed")
@@ -105,8 +127,13 @@ fn package_for(name: &str) -> Option<&'static str> {
 
 /// Say what is wrong with the tool the user named, where the evaluator only
 /// says what stopped it. `exists` tells whether nixpkgs provides a package, and is only
-/// asked about one to suggest.
-fn explain(attr: &str, error: SelectError, exists: impl FnOnce(&str) -> bool) -> jdx_err::Report {
+/// asked about one that has the program `attr`. `similar` are names like the missing one.
+fn explain(
+    attr: &str,
+    error: SelectError,
+    similar: Option<Suggestion>,
+    exists: impl FnOnce(&str) -> bool,
+) -> jdx_err::Report {
     let reason = error.to_string();
     // The evaluator adds positions inside nixpkgs on later lines.
     let first = reason.lines().next().unwrap_or_default();
@@ -115,13 +142,13 @@ fn explain(attr: &str, error: SelectError, exists: impl FnOnce(&str) -> bool) ->
         format!(
             "nix:{attr} is not a nixpkgs attribute path, such as nix:jq or nix:python3Packages.pip"
         )
-    } else if attr.split('.').any(missing) {
-        match package_for(attr).filter(|package| exists(package)) {
-            Some(package) => format!("nixpkgs has no package {attr}. Use nix:{package} instead"),
-            None => format!(
-                "nixpkgs has no package {attr}. Find its name at https://search.nixos.org/packages"
-            ),
-        }
+    } else if let Some(at) = attr.split('.').position(missing) {
+        let instead = match package_for(attr).filter(|package| exists(package)) {
+            Some(package) => format!("Use nix:{package} instead"),
+            None => similar_tools(attr, at, similar)
+                .unwrap_or_else(|| "Find its name at https://search.nixos.org/packages".into()),
+        };
+        format!("nixpkgs has no package {attr}. {instead}")
     } else if let Some((_, refusal)) = reason.split_once("Refusing to evaluate package ") {
         // What follows is advice on Nix settings, which mise does not read.
         let refusal: Vec<_> = refusal
@@ -137,20 +164,44 @@ fn explain(attr: &str, error: SelectError, exists: impl FnOnce(&str) -> bool) ->
             refusal.join(" ")
         )
     } else if first.ends_with("exceeds evaluator limits") {
-        format!(
+        return Unusable(format!(
             "nix:{attr} is too large for mise to evaluate from nixpkgs. Use another backend for it"
-        )
+        ))
+        .into();
     } else if missing("type") {
         // Every package has a type. A group of packages has none.
         format!(
             "nix:{attr} is not a package in nixpkgs. Find its name at https://search.nixos.org/packages"
         )
     } else if matches!(error, SelectError::InvalidOutput) {
-        format!("mise cannot install nix:{attr} from nixpkgs. Use another backend for it")
+        return Unusable(format!(
+            "mise cannot install nix:{attr} from nixpkgs. Use another backend for it"
+        ))
+        .into();
     } else {
         return jdx_err::Report::new(error).wrap_err(format!("cannot use nix:{attr}"));
     };
     Refused(message).into()
+}
+
+/// Ask whether the user meant one of the names in `similar`, each in the place of the part
+/// `at` of `attr`.
+fn similar_tools(attr: &str, at: usize, similar: Option<Suggestion>) -> Option<String> {
+    let Some(Suggestion::SimilarNames(names)) = similar else {
+        return None;
+    };
+    let mut parts: Vec<_> = attr.split('.').collect();
+    // The error has only the name, so it isn't sure which of two equal parts is missing.
+    if parts.iter().filter(|part| **part == parts[at]).count() > 1 {
+        return None;
+    }
+    let mut tools = Vec::new();
+    // A name with a dot can't be part of a tool's name.
+    for name in names.iter().filter(|name| !name.contains('.')) {
+        parts[at] = name;
+        tools.push(format!("nix:{}", parts.join(".")));
+    }
+    (!tools.is_empty()).then(|| did_you_mean(&tools))
 }
 
 fn locked_source(info: &PlatformInfo) -> Result<nixpkgs::Source> {
@@ -211,6 +262,43 @@ struct Key {
     attr: String,
 }
 
+/// A selected tool, and the unfree packages that it needs, itself included.
+struct Selected {
+    tool: Arc<Tool>,
+    unfree: Vec<Unfree>,
+}
+
+impl From<Tool> for Selected {
+    fn from(tool: Tool) -> Self {
+        Self {
+            tool: Arc::new(tool),
+            unfree: Vec::new(),
+        }
+    }
+}
+
+/// Select a tool, also if it is unfree or needs unfree packages. Whether mise installs it is
+/// decided later: see [unfree]. Each of these packages is allowed by its name, so nixpkgs still
+/// refuses what is broken or insecure. A free tool is evaluated as if this did not exist.
+fn select_any(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    suggestions: &Suggestions,
+) -> Result<Selected, ToolError> {
+    match select_tool_suggesting(source, system, attr, suggestions) {
+        // Only nixpkgs' own words say why, so ask again after any refusal.
+        Err(ToolError::Refused(_)) => {
+            let (tool, unfree) = select_tool_allowing(source, system, attr, |_| true)?;
+            Ok(Selected {
+                tool: Arc::new(tool),
+                unfree,
+            })
+        }
+        tool => tool.map(Selected::from),
+    }
+}
+
 /// Lookups of different tools run at the same time. Lookups of the same tool
 /// wait for one evaluation and share it.
 struct Tools {
@@ -220,14 +308,14 @@ struct Tools {
 
 struct State {
     /// The newest results first, at most [MAX_TOOLS].
-    results: VecDeque<(Key, Arc<Tool>)>,
+    results: VecDeque<(Key, Arc<Selected>)>,
     /// What lookups are evaluating now, each key once.
     running: Vec<(Key, Pending)>,
 }
 
 /// Set when the evaluation succeeds. Waiting lookups hold it too, so they get
 /// a result that is not retained.
-type Pending = Arc<OnceLock<Arc<Tool>>>;
+type Pending = Arc<OnceLock<Arc<Selected>>>;
 
 /// An evaluation that others wait for, until dropped.
 struct Running<'a>(&'a Tools, &'a Key);
@@ -254,7 +342,7 @@ impl Tools {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn select(&self, source: &LargeSource<'_>, system: &str, attr: &str) -> Result<Arc<Tool>> {
+    fn select(&self, source: &LargeSource<'_>, system: &str, attr: &str) -> Result<Arc<Selected>> {
         let key = Key {
             source: source.nar_hash().into(),
             system: system.into(),
@@ -264,13 +352,27 @@ impl Tools {
             let _permit = admit();
             resolve_progress::status("evaluating nixpkgs");
             let select = |attr: &str| select_tool(source, system, attr);
-            select(attr).map_err(|error| explain(attr, error, |other| select(other).is_ok()))
+            let suggestions = Suggestions::default();
+            select_any(source, system, attr, &suggestions).map_err(|error| {
+                let error = SelectError::from(error);
+                let similar = suggestions.find(&error.to_string());
+                explain(attr, error, similar, |other| select(other).is_ok())
+            })
         })
+    }
+
+    /// As [Self::select], without the unfree packages.
+    fn select_only(&self, source: &LargeSource<'_>, system: &str, attr: &str) -> Result<Arc<Tool>> {
+        Ok(Arc::clone(&self.select(source, system, attr)?.tool))
     }
 
     /// The result for `key`, from `evaluate` if no other lookup has it. After
     /// a failure the next waiting lookup evaluates, and the rest keep waiting.
-    fn share(&self, key: &Key, evaluate: impl FnOnce() -> Result<Tool>) -> Result<Arc<Tool>> {
+    fn share(
+        &self,
+        key: &Key,
+        evaluate: impl FnOnce() -> Result<Selected>,
+    ) -> Result<Arc<Selected>> {
         let mut state = self.state();
         loop {
             if let Some((_, tool)) = state.results.iter().find(|(k, _)| k == key) {
@@ -289,16 +391,16 @@ impl Tools {
         state.running.push((key.clone(), Arc::clone(&pending)));
         drop(state);
         let _running = Running(self, key);
-        let tool = Arc::new(evaluate()?);
-        let _ = pending.set(Arc::clone(&tool));
+        let selected = Arc::new(evaluate()?);
+        let _ = pending.set(Arc::clone(&selected));
         // Unlike store paths and program names, versions are arbitrary strings.
         // Still accept unusually large values, but don't retain them.
-        if tool.output().record().version.len() <= MAX_RETAINED_VERSION_BYTES {
+        if selected.tool.output().record().version.len() <= MAX_RETAINED_VERSION_BYTES {
             let results = &mut self.state().results;
-            results.push_front((key.clone(), Arc::clone(&tool)));
+            results.push_front((key.clone(), Arc::clone(&selected)));
             results.truncate(MAX_TOOLS);
         }
-        Ok(tool)
+        Ok(selected)
     }
 }
 
@@ -543,17 +645,21 @@ pub(super) async fn evaluate(
     let locked = locked.cloned();
     let has_version = version.is_some();
     let wanted = version.filter(|_| suggest).map(str::to_owned);
-    let ((tool, named, instead), url) = resolve_progress::spawn_blocking(move || -> Result<_> {
+    let ((found, named, instead), url) = resolve_progress::spawn_blocking(move || -> Result<_> {
         let lookup = |source: &LargeSource<'_>| {
             static TOOLS: Tools = Tools::new();
-            let tool = TOOLS.select(source, system, &attr)?;
-            let (tool, named) = locked_choice(tool, locked.as_ref(), |system| {
-                TOOLS.select(source, system, &attr)
+            let selected = TOOLS.select(source, system, &attr)?;
+            let (tool, named) = locked_choice(selected.tool.clone(), locked.as_ref(), |system| {
+                TOOLS.select_only(source, system, &attr)
             })?;
             // Only a selection of a version is for a lockfile or an install.
             let named = named
                 .filter(|_| has_version)
-                .map(|own| Named::new(own, |system| TOOLS.select(source, system, &attr)));
+                .map(|own| Named::new(own, |system| TOOLS.select_only(source, system, &attr)));
+            let selected = Selected {
+                tool,
+                unfree: selected.unfree.clone(),
+            };
             // Not kept in TOOLS, which has the tools that were asked for.
             let candidate = |attr: &str| {
                 let _permit = admit();
@@ -561,15 +667,15 @@ pub(super) async fn evaluate(
             };
             let instead = wanted
                 .as_deref()
-                .filter(|version| *version != tool.output().record().version)
-                .and_then(|version| versioned_tool(&tool, version, candidate));
-            Ok((tool, named, instead))
+                .filter(|version| *version != selected.tool.output().record().version)
+                .and_then(|version| versioned_tool(&selected.tool, version, candidate));
+            Ok((selected, named, instead))
         };
         if let Some(source) = source {
             Ok((source.with_source(lookup)?, source.url()))
         } else {
             let found = nixpkgs::with_source(lookup)?;
-            let pin = &found.0.output().record().source_nar_hash;
+            let pin = &found.0.tool.output().record().source_nar_hash;
             ensure!(
                 pin == &nixpkgs::source_hash()?,
                 "nixpkgs source changed during selection"
@@ -579,7 +685,8 @@ pub(super) async fn evaluate(
         }
     })
     .await??;
-    let mut output = from_tool(tool, platform, version, url, instead.as_ref())?;
+    let mut output = from_tool(found.tool, platform, version, url, instead.as_ref())?;
+    output.unfree = found.unfree;
     output.named = named;
     Ok(output)
 }
@@ -591,18 +698,21 @@ pub(super) async fn evaluate(
 /// 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. The hosted index can also have a version for
 /// some platforms that the pinned nixpkgs does not have. If no platform has `version`, it is
 /// from another revision instead. While the hosted index can't be reached, it may have
-/// `version`. `pinned` is the lockfile entry whose nixpkgs was used instead of the current one.
+/// `version`. If the evaluation failed, nixpkgs may have `version` there too, so the lockfile
+/// must not say that the platform is unsupported.
+/// `pinned` is the lockfile entry whose nixpkgs was used instead of the current one. Without
+/// `build`, a platform where the tool needs an unfree package cannot provide it either.
 pub(in super::super) async fn left_out(
     error: &jdx_err::Report,
     name: &str,
     platform: &str,
     version: &str,
     pinned: Option<&PlatformInfo>,
+    build: bool,
 ) -> Option<String> {
     // Without evaluation, safe mode has only the hosted index to lock from.
     let not_evaluated = error.is::<nixpkgs::SafeMode>();
-    let about_tool = error.is::<Refused>() || error.is::<SelectError>();
-    if !(about_tool || not_evaluated) || error.is::<hosted::Unavailable>() {
+    if !(is_absence(error) || not_evaluated) || error.is::<hosted::Unavailable>() {
         return None;
     }
     let (platform, _) = target(name, platform).ok()?;
@@ -611,7 +721,7 @@ pub(in super::super) async fn left_out(
         if other != platform
             && Output::fetch(name, other, version, pinned, false)
                 .await
-                .is_ok()
+                .is_ok_and(|output| unfree(&output, build).is_ok())
         {
             elsewhere = true;
             break;
@@ -622,17 +732,34 @@ pub(in super::super) async fn left_out(
     }
     let reason = if not_evaluated {
         "the hosted Nix index does not have it, and safe mode does not evaluate nixpkgs".into()
-    } else if let Ok(provided) = evaluate(name, platform, None, pinned, false).await {
-        format!(
-            "pinned nixpkgs provides nix:{name}@{} there",
-            provided.version()
-        )
     } else {
-        "pinned nixpkgs does not provide it there".into()
+        match evaluate(name, platform, None, pinned, false).await {
+            // Only the license is in the way.
+            Ok(provided) if provided.version() == version => error.to_string(),
+            Ok(provided) => format!(
+                "pinned nixpkgs provides nix:{name}@{} there",
+                provided.version()
+            ),
+            Err(error) if is_absence(&error) => "pinned nixpkgs does not provide it there".into(),
+            Err(_) => return None,
+        }
     };
     Some(format!(
         "nix:{name}@{version} is not available for {platform}: {reason}"
     ))
+}
+
+/// `error` from locking a tool for `platform`, which is not the one mise runs on. If the
+/// evaluation failed, say that this is not about the platform, and how to lock the others.
+pub(in super::super) fn not_known(error: jdx_err::Report, platform: &str) -> jdx_err::Report {
+    let evaluation = error.is::<SelectError>() || error.is::<Unusable>();
+    if !evaluation || is_absence(&error) || error.is::<hosted::Unavailable>() {
+        return error;
+    }
+    error.wrap_err(crate::errors::NotKnown(format!(
+        "mise could not find out whether nixpkgs has it for {platform}. To lock it without \
+         {platform}, leave that out with the tool's `os` option"
+    )))
 }
 
 /// What to say about `error`, from installing `output`: only the reason if the package has no
@@ -683,6 +810,31 @@ pub(in super::super) async fn explain_not_built(
         },
     ))
     .into()
+}
+
+/// A line for each unfree package that `output` needs, itself included. If there is one, this is
+/// an error unless the user lets mise build the tool: the cache does not have it.
+pub(in super::super) fn unfree(output: &Output, build: bool) -> Result<Vec<String>> {
+    let lines = (output.unfree.iter())
+        .map(|package| {
+            format!(
+                "{} is unfree: {}",
+                package.name,
+                package.licenses.join(", ")
+            )
+        })
+        .collect::<Vec<_>>();
+    if build || lines.is_empty() {
+        return Ok(lines);
+    }
+    Err(Refused(format!(
+        "the Nix cache does not have nix:{}@{}, because {}. {}",
+        output.name(),
+        output.version(),
+        lines.join(", and "),
+        to_build(output.name(), output.version())
+    ))
+    .into())
 }
 
 /// How to let mise build a tool.
@@ -770,6 +922,7 @@ pub(super) fn from_tool(
         platform,
         man: None,
         build: false,
+        unfree: Vec::new(),
         named: None,
         not_named: None,
     })
@@ -846,12 +999,12 @@ mod tests {
             let other = archive(&version);
             let source = LargeSource::verify(&other, &pin(&other))?;
             let next = tools.select(&source, "x86_64-linux", "d")?;
-            assert_eq!(next.output().record().version, version);
+            assert_eq!(next.tool.output().record().version, version);
         }
         assert_eq!(tools.state().results.len(), MAX_TOOLS);
         let again = tools.select(&source, "x86_64-linux", "d")?;
         assert!(!Arc::ptr_eq(&first, &again));
-        assert_eq!(first.record(), again.record());
+        assert_eq!(first.tool.record(), again.tool.record());
         Ok(())
     }
 
@@ -881,6 +1034,41 @@ mod tests {
                  the programs"
             )
         );
+        Ok(())
+    }
+
+    #[test]
+    fn man_pages_that_are_installed_are_not_an_ignored_output() -> Result<()> {
+        let bytes = jdix_store::source::nar_from_files([(
+            "default.nix",
+            br#"{ system, ... }: let
+              d = derivation {
+                inherit system; name = "sample"; builder = "/unused";
+                outputs = [ "bin" "man" "dev" ];
+              };
+              named = output: output // {
+                version = "1"; meta.outputsToInstall = [ "bin" "man" ];
+              };
+            in { sample = named d // { man = named d.man; dev = named d.dev; }; }"#
+                .as_slice(),
+            false,
+        )])?;
+        let source = LargeSource::verify(&bytes, &jdix_store::source::nar_hash(&bytes))?;
+        for (attr, warns) in [("sample.man", false), ("sample.dev", true)] {
+            let tool = Arc::new(select_tool(&source, "x86_64-linux", attr)?);
+            let output = || from_tool(Arc::clone(&tool), "linux-x64", None, None, None);
+            // With the man pages, and in a dry run, which can't tell.
+            let mut with_man = output()?.lock();
+            with_man.nix_man = man_identity(&tool, None);
+            let with_man = output()?.keep_man(&with_man);
+            assert!(with_man.man_output().is_some());
+            assert_eq!(with_man.ignored_output(false).is_some(), warns);
+            assert_eq!(output()?.asks_for_man(), !warns);
+            assert_eq!(output()?.ignored_output(true).is_some(), warns);
+            // The cache has none, or mise builds the tool.
+            assert!(output()?.ignored_output(false).is_some());
+            assert!(output()?.with_build(true).ignored_output(true).is_some());
+        }
         Ok(())
     }
 
@@ -1022,7 +1210,7 @@ mod tests {
                     ensure!(Instant::now() < deadline, "the second lookup did not wait");
                     std::thread::yield_now();
                 }
-                Ok(select_tool(&source, "x86_64-linux", "d")?)
+                Ok(select_tool(&source, "x86_64-linux", "d")?.into())
             })?;
             Ok((first, second.unwrap().join().unwrap()?))
         })?;
@@ -1036,7 +1224,7 @@ mod tests {
         let bytes = archive("rolling");
         let hash = format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(&bytes)));
         let source = LargeSource::verify(&bytes, &hash)?;
-        let evaluate = || Ok(select_tool(&source, "x86_64-linux", "d")?);
+        let evaluate = || Ok(select_tool(&source, "x86_64-linux", "d")?.into());
         let key = |attr: &str| Key {
             source: hash.clone(),
             system: "x86_64-linux".into(),
@@ -1112,7 +1300,7 @@ mod tests {
         let tools = Tools::new();
         let resolve = |name, version, url| {
             from_tool(
-                tools.select(&source, "x86_64-linux", name)?,
+                Arc::clone(&tools.select(&source, "x86_64-linux", name)?.tool),
                 "linux-x64",
                 version,
                 url,
@@ -1135,7 +1323,7 @@ mod tests {
         let changed = resolve("d", None, Some("https://example.invalid/source".into()))?;
         assert!(changed.check_lock(Some(&lock)).is_err());
         let other = from_tool(
-            tools.select(&source, "aarch64-darwin", "d")?,
+            Arc::clone(&tools.select(&source, "aarch64-darwin", "d")?.tool),
             "macos-arm64",
             None,
             None,
@@ -1198,7 +1386,7 @@ mod tests {
             ("f3", "2", None),
             ("bolt", "19", None),
         ] {
-            let tool = select(attr)?;
+            let tool = Arc::clone(&select(attr)?.tool);
             let found = versioned_tool(&tool, version, |attr| {
                 select_tool(&source, "x86_64-linux", attr).ok()
             });
@@ -1219,13 +1407,78 @@ mod tests {
     }
 
     #[test]
+    fn an_unfree_tool_needs_the_build_option() -> Result<()> {
+        let module = r#"{ system, config, ... }:
+        let
+          package = pname: license: needs: derivation {
+            inherit system needs; name = "${pname}-1"; builder = "/unused";
+          } // { inherit pname; version = "1"; meta = { inherit license; }; };
+          check = pkg: if (config.allowUnfreePredicate or (_: false)) pkg then pkg
+            else throw "Refusing to evaluate package '${pkg.name}' because it has an unfree license";
+          driver = check (package "driver" "mine" "");
+          free = package "free" "MIT" "";
+        in {
+          inherit free;
+          tool = check (package "tool" { fullName = "Example License"; } driver);
+          needs = package "needs" "MIT" driver;
+          same = if config == { } then free else throw "a free tool has another configuration";
+          bad = if (config.allowUnfreePredicate or (_: false)) { pname = "bad"; }
+            then throw "Refusing to evaluate package 'bad-1' because it is marked as insecure"
+            else throw "Refusing to evaluate package 'bad-1' because it has an unfree license";
+        }"#;
+        let nar = jdix_store::source::nar_from_files([("default.nix", module.as_bytes(), false)])?;
+        let source = LargeSource::verify(&nar, &jdix_store::source::nar_hash(&nar))?;
+        let tools = Tools::new();
+        let output = |attr: &str| -> Result<Output> {
+            let selected = tools.select(&source, "x86_64-linux", attr)?;
+            let mut output = from_tool(Arc::clone(&selected.tool), "linux-x64", None, None, None)?;
+            output.unfree = selected.unfree.clone();
+            Ok(output)
+        };
+        let (tool, driver) = ("tool is unfree: Example License", "driver is unfree: mine");
+        for (attr, licenses) in [
+            ("free", vec![]),
+            ("same", vec![]),
+            ("needs", vec![driver]),
+            ("tool", vec![tool, driver]),
+        ] {
+            let output = output(attr)?;
+            let mut lines = unfree(&output, true)?;
+            // The order is that of the evaluation.
+            lines.sort_by_key(|line| line == driver);
+            assert_eq!(lines, licenses, "{attr}");
+            let Err(error) = unfree(&output, false) else {
+                assert!(licenses.is_empty(), "{attr}");
+                continue;
+            };
+            assert!(error.is::<Refused>());
+            let error = error.to_string();
+            assert!(licenses.iter().all(|line| error.contains(line)), "{error}");
+            let line = format!("`\"nix:{attr}\" = {{ version = \"1\", build = true }}`");
+            assert!(error.contains(&line), "{error}");
+        }
+        let error = output("bad").map(|_| ()).unwrap_err().to_string();
+        assert!(
+            error.ends_with("because it is marked as insecure"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_refused_tool_names_the_problem_and_not_nix_settings() {
         use jdix_lib::nix::nixpkgs::select_tool;
         let module = r#"{ system, ... }: {
           unfree = throw "Refusing to evaluate package 'x-1' in /src/x.nix:1 because it has an unfree license\n  a) To temporarily allow unfree packages, set NIXPKGS_ALLOW_UNFREE=1";
           broken = throw "Refusing to evaluate package 'y-1' because it has problems:\n  - broken: This package is broken.\n\n  See also https://example.invalid";
           other = throw "some other failure";
-          nested = { };
+          asserted = assert system == "aarch64-darwin"; { };
+          sourceless = { aarch64-darwin = { }; }.${system};
+          failed = "1" + 1;
+          large = builtins.genList (n: n) 1000000000;
+          unversioned = derivation { inherit system; name = "x"; builder = "/unused"; };
+          nested = { ripgrep = throw "not evaluated"; };
+          again = { agian = throw "not evaluated"; };
           ripgrep = derivation {
             inherit system; name = "ripgrep"; builder = "/unused";
           } // { version = "16.0.0"; meta.mainProgram = "rg"; };
@@ -1236,9 +1489,11 @@ mod tests {
         let source = LargeSource::verify(&nar, &hash).unwrap();
         let error = |attr| {
             let select = |attr: &str| select_tool(&source, "x86_64-linux", attr);
-            explain(attr, select(attr).unwrap_err(), |other| {
-                select(other).is_ok()
-            })
+            let suggestions = Suggestions::default();
+            let error = select_tool_suggesting(&source, "x86_64-linux", attr, &suggestions);
+            let error = SelectError::from(error.unwrap_err());
+            let similar = suggestions.find(&error.to_string());
+            explain(attr, error, similar, |other| select(other).is_ok())
         };
         let program = error("rg");
         assert!(program.is::<Refused>());
@@ -1246,8 +1501,33 @@ mod tests {
             program.to_string(),
             "nixpkgs has no package rg. Use nix:ripgrep instead"
         );
-        // This nixpkgs has no nodejs to suggest.
-        for attr in ["ripgerp", "nested.ripgerp", "nested.rg", "node"] {
+        for (attr, instead) in [
+            ("ripgerp", "nix:ripgrep"),
+            ("nested.ripgerp", "nix:nested.ripgrep"),
+            ("nestd.ripgrep", "nix:nested.ripgrep"),
+        ] {
+            let error = error(attr);
+            assert!(error.is::<Refused>());
+            assert_eq!(
+                error.to_string(),
+                format!("nixpkgs has no package {attr}. Did you mean {instead}?")
+            );
+        }
+        let names = |names: &[&str]| {
+            let names = names.iter().map(|name| (*name).to_owned()).collect();
+            similar_tools("a.b", 1, Some(Suggestion::SimilarNames(names)))
+        };
+        assert_eq!(
+            names(&["x", "y", "z"]).unwrap(),
+            "Did you mean nix:a.x, nix:a.y or nix:a.z?"
+        );
+        // In quotes, a name can have a dot in Nix, but not in mise.
+        assert_eq!(names(&["1.2", "x"]).unwrap(), "Did you mean nix:a.x?");
+        assert_eq!(names(&["1.2"]), None);
+        // The first part exists and the second is missing, but the error only names "again".
+        assert!(!error("again.again").to_string().contains("Did you mean"));
+        // This nixpkgs has no nodejs to suggest, and nothing like the others.
+        for attr in ["absent", "nested.rg", "node"] {
             assert_eq!(
                 error(attr).to_string(),
                 format!(
@@ -1279,6 +1559,40 @@ mod tests {
         let other = error("other");
         assert!(!other.is::<Refused>());
         assert!(format!("{other:#}").contains("some other failure"));
+        // Only what nixpkgs says about the package can leave a platform out of the lockfile.
+        for (attr, absent) in [
+            ("ripgerp", true),
+            ("unfree", true),
+            ("broken", true),
+            ("other", true),
+            ("asserted", true),
+            ("sourceless", true),
+            ("failed", false),
+            ("large", false),
+            ("unversioned", false),
+        ] {
+            let error = error(attr);
+            assert_eq!(is_absence(&error), absent, "{error:#}");
+            // Another name is only for one that nixpkgs lacks.
+            let suggests = format!("{error:#}").contains("Did you mean");
+            assert_eq!(suggests, attr == "ripgerp", "{error:#}");
+            assert_eq!(is_absence(&fallback_error(error)), absent, "{attr}");
+        }
+        let large = fallback_error(error("large")).to_string();
+        assert!(
+            large.starts_with("nix:large is too large for mise"),
+            "{large}"
+        );
+        // A platform that nixpkgs does not have needs no such advice.
+        for (attr, known) in [("failed", false), ("large", false), ("other", true)] {
+            let error = not_known(error(attr), "macos-arm64");
+            assert_eq!(!error.is::<crate::errors::NotKnown>(), known, "{error}");
+        }
+        let failed = format!("{:#}", error("failed"));
+        assert!(
+            failed.starts_with("cannot use nix:failed: cannot evaluate nixpkgs: "),
+            "{failed}"
+        );
     }
 
     #[test]
@@ -1294,15 +1608,16 @@ mod tests {
           netcat = package // {
             inherit (package.nc) outputName outPath; outputSpecified = true;
           };
+          failed = "1" + 1;
+          large = builtins.genList (n: n) 1000000000;
         }"#;
         let nar = jdix_store::source::nar_from_files([("default.nix", module.as_bytes(), false)])?;
         let hash = jdix_store::source::nar_hash(&nar);
         let source = LargeSource::verify(&nar, &hash)?;
         let tools = Tools::new();
         let choose = |system: &'static str, attr: &str, locked: Option<&PlatformInfo>| {
-            let tool = tools.select(&source, system, attr)?;
-            let (tool, named) =
-                locked_choice(tool, locked, |system| tools.select(&source, system, attr))?;
+            let select = |system: &str| tools.select_only(&source, system, attr);
+            let (tool, named) = locked_choice(select(system)?, locked, select)?;
             Ok::<_, jdx_err::Report>((from_tool(tool, "linux-x64", None, None, None)?, named))
         };
         let selected = |output: &Output| output.tool().unwrap().output().record().output.clone();
@@ -1336,31 +1651,31 @@ mod tests {
         assert!(named.is_some() && output.check_lock(Some(&entry)).is_err());
         // It decides nothing either if nixpkgs does not have the package elsewhere. But if mise
         // cannot tell, the entry could be one that has the other output.
-        let own = tools.select(&source, x64, "netcat")?;
-        let named = |error: fn() -> jdx_err::Report| {
+        let own = tools.select_only(&source, x64, "netcat")?;
+        for (elsewhere, absent) in [
+            ("missing", true),
+            ("failed", false),
+            ("large", false),
+        ] {
             let named = Named::new(own.clone(), |system| match system {
-                "aarch64-darwin" => Err(error()),
-                _ => tools.select(&source, x64, "netcat"),
+                "aarch64-darwin" => tools.select_only(&source, system, elsewhere),
+                _ => tools.select_only(&source, system, "netcat"),
             });
             let all: Vec<_> = named.all.iter().map(|(platform, _)| *platform).collect();
-            (all, named.unknown)
-        };
-        let linux = vec!["linux-x64", "linux-arm64"];
-        assert_eq!(
-            named(|| Refused("not there".into()).into()),
-            (linux.clone(), vec![])
-        );
-        assert_eq!(
-            named(|| err!("cannot read nixpkgs")),
-            (linux, vec!["macos-arm64"])
-        );
-        let choose = |error: fn() -> jdx_err::Report| {
-            let tool = tools.select(&source, x64, "netcat")?;
-            locked_choice(tool, Some(&entry), |_| Err(error()))
-        };
-        assert!(choose(|| Refused("not there".into()).into())?.1.is_some());
-        let error = choose(|| err!("cannot read nixpkgs")).unwrap_err();
-        assert!(format!("{error:#}").contains("which output of nix:netcat is in mise.lock"));
+            assert_eq!(all, ["linux-x64", "linux-arm64"]);
+            assert_eq!(named.unknown.is_empty(), absent, "{elsewhere}");
+            let choice = locked_choice(own.clone(), Some(&entry), |system| {
+                tools.select_only(&source, system, elsewhere)
+            });
+            if absent {
+                assert!(choice?.1.is_some(), "{elsewhere}");
+                continue;
+            }
+            assert_eq!(named.unknown, ["macos-arm64"]);
+            let error = choice.unwrap_err();
+            assert!(!is_absence(&error), "{error:#}");
+            assert!(format!("{error:#}").contains("which output of nix:netcat is in mise.lock"));
+        }
         Ok(())
     }
 

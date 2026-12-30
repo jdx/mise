@@ -16,10 +16,11 @@ mise_bin=$(command -v mise)
 cat >fakebin/ssh <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>"$SSH_LOG"
+test -z "${SSH_REFUSED:-}" || exit 255
 unset MODE LOCAL_ONLY MISE_DEPS_AUTO
 while test "$#" -gt 0; do
   case "$1" in
-  -o | -p | -i | -S)
+  -o | -p | -i | -S | -F)
     shift 2
     ;;
   -tt | -T)
@@ -390,3 +391,14 @@ ran"
 
 # The feature is experimental.
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise run --on box build 2>&1" "experimental"
+
+# A destination outside the inventory uses the project's ssh_config too.
+touch ssh_config
+cat >>mise.toml <<TOML
+
+[bootstrap.remote]
+ssh_config = "ssh_config"
+TOML
+: >"$ssh_log"
+assert_fail "SSH_REFUSED=1 mise run --on elsewhere.test --force build"
+assert_contains "cat $ssh_log" "-F $PWD/ssh_config"

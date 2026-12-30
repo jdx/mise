@@ -484,8 +484,9 @@ tool with mise updates the script.
 
 A project that declares the tool still gets its own version. The script lists the
 projects mise knows of that declare the tool, declare another tool with the same
-command, or wrap the command, and goes through mise anywhere inside them. A
-project mise has not seen gets the global version until you run a mise command
+command, wrap the command, or have a
+[`[flake]` shell](/dev-tools/backends/nix.html#project-flake), and goes through
+mise anywhere inside them. A project mise has not seen gets the global version until you run a mise command
 there, such as `mise install` or `mise exec`, or enter it in an activated shell.
 The same goes for a project whose `.miserc.toml` selects
 [environments](/configuration/environments.html). What counts is the directory
@@ -497,7 +498,7 @@ Outside those projects the shim does not load any config, so it:
 - does not check for [automatic updates](/dev-tools/#automatic-tool-updates)
 - works in a project whose config is untrusted or broken, if mise has not seen it
 
-It goes through mise when `MISE_ENV`, `MISE_AUTO_ENV` or the tool's
+It goes through mise when `MISE_ENV`, `MISE_AUTO_ENV`, `MISE_FLAKE` or the tool's
 `MISE_<TOOL>_VERSION` is set, and when the global version has been removed. After
 you edit global config by hand, it starts the previous version until you run one
 of the mise commands above or `mise reshim`.
@@ -661,7 +662,7 @@ env = { RCLONE_CONFIG = "{{ config_root }}/rclone.conf" }
 ```
 
 The programs that `rclone` starts inherit the variables. A wrapper that names
-itself needs `args` or `env`.
+itself needs `args`, `env` or [`daemons`](#wrapper-daemons).
 
 When Rust comes from rustup or the system rather than mise, this routes every
 `cargo` call through [Mr Boxington](https://mr-boxington.jdx.dev/):
@@ -675,7 +676,7 @@ command = "mbx"
 env = { MBX_CARGO_SHIM_MODE = "1" }
 ```
 
-`command`, `args` and `env` values are [templates](/templates.html), so a wrapper
+`command`, `args`, `env` and `daemons` values are [templates](/templates.html), so a wrapper
 can use `vars`, `env`, `config_root` and functions such as `join_path`. Relative paths
 in functions such as `read_file` resolve from the directory of the file that declares
 the wrapper. `command` sees only `vars`, `config_root`, `config_source` and the process
@@ -687,7 +688,7 @@ command = "foo-real"
 env = { FOO_HOME = "{{ [xdg_data_home, 'foo'] | join_path }}" }
 ```
 
-In `args` and `env` values, `argv` is the list of arguments the user typed after the
+In `args`, `env` and `daemons` values, `argv` is the list of arguments the user typed after the
 command name. It does not include the wrapper's own `command` or `args`, which still
 come first; the user's arguments are forwarded unchanged. `argv[0]` on an empty list
 is not an error; it compares unequal. For example, to run `rails test` with
@@ -750,6 +751,52 @@ Tool shims on `PATH` stay available to wrapped commands. For example, with Cargo
 wrapped by mbx, `cargo mutants` can install `cargo-mutants` on first use when it
 is configured as a lazy tool.
 
+### Start daemons before a wrapped command <Badge type="warning" text="experimental" /> {#wrapper-daemons}
+
+`daemons` starts [project daemons](/daemons.html) before the command runs and waits
+until they are ready. It takes the names a task's
+[`daemons`](/daemons.html#tasks-that-require-daemons) takes: one name, a list, or `true`
+for every daemon the project declares.
+
+```toml [mise.toml]
+[daemons]
+postgres = "18"
+
+[wrappers.psql]
+command = "psql"
+daemons = "postgres"
+```
+
+When only some calls need a daemon, use a table of daemon names, each with `true`, `false`
+or a template that renders to one of them. Here `mycli chat` starts Ollama, and every
+other `mycli` command runs without it:
+
+```toml [mise.toml]
+[daemons.ollama]
+run = "exec ollama serve"
+port = 11435
+env.OLLAMA_HOST = "http://127.0.0.1:{{ port }}"
+ready_cmd = "curl -fsS http://127.0.0.1:$PORT/"
+
+[wrappers.mycli]
+command = "mycli"
+daemons = { ollama = "{{ argv[0] == 'chat' }}" }
+env.OLLAMA_HOST = "http://127.0.0.1:{{ env.OLLAMA_PORT }}"
+```
+
+A daemon that is already running is reused, and it keeps running after the command exits:
+stop it with `mise daemons stop`. There is no `stop = "after"` as there is for tasks.
+If a daemon does not start, the command does not run. Waiting for a daemon that is
+running but not ready yet, for example because an earlier call was interrupted, needs
+pitchfork 2.34.0 or later; an older one runs the command at once.
+
+Names mean the daemons of the project you call the wrapper in, wherever the wrapper is
+declared. The command gets that project's environment too, so when a subproject overrides
+a daemon, the one that starts is the one its port variables are for.
+
+A wrapper that runs inside a daemon, or in a daemon's `ready_cmd`, starts no daemons; use
+the daemon's `depends` instead. Shell completion does not start daemons either.
+
 ### Wrappers in an activated shell {#wrappers-in-an-activated-shell}
 
 A wrapper is a shim, so a call loads the config and resolves every tool before
@@ -767,6 +814,7 @@ loads the config again when any of these changed:
 Some wrappers are never remembered, and load the config on every call:
 
 - a wrapper whose `command`, `args` or `env` is a template
+- a wrapper with `daemons`, which can have stopped since
 - a wrapper in a config that sets a variable to a value the shell does not
   hold, such as an `[env]` template that renders differently each time
 - a wrapper called while a configured tool version is not installed, unless

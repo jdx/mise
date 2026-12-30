@@ -123,7 +123,7 @@ assert "cat app/Chart.lock" "$(lock "^2.1.0" 6.0.0 2.1.0 6.0.0)"
 reset
 assert "$upgrade --bump --minimum-release-age 7d --dry-run --json | jq -c '.[] | [.name, .to, .deferred]'" '["cache","^2.0.0",false]
 ["db","5.0.0",true]'
-assert_contains "$upgrade --bump --minimum-release-age 7d --dry-run 2>&1" "keeping db 5.0.0: no eligible release"
+assert_contains "$upgrade --bump --minimum-release-age 7d --dry-run 2>&1" "keeping db 5.0.0: its release age could not be checked"
 $upgrade --bump --minimum-release-age 7d --age-exclude db
 assert "cat app/Chart.yaml" "$(chart "^2.0.0" 6.0.0)"
 assert "cat app/Chart.lock" "$(lock "^2.0.0" 6.0.0 2.0.0 6.0.0)"

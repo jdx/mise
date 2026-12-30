@@ -51,6 +51,17 @@ const CACHE: &str = "https://cache.nixos.org";
 /// cleanup. It goes with the folder, and then a later cleanup removes the build.
 const BUILT_LINK: &str = ".mise-nix-build";
 
+/// Ask whether the user meant one of `names`, which is not empty.
+#[cfg(nix_store)]
+fn did_you_mean(names: &[String]) -> String {
+    match names {
+        [others @ .., last] if !others.is_empty() => {
+            format!("Did you mean {} or {last}?", others.join(", "))
+        }
+        _ => format!("Did you mean {}?", names.concat()),
+    }
+}
+
 /// Whether the user lets mise build this tool if the cache does not have it.
 #[cfg(nix_store)]
 fn may_build(tv: &ToolVersion) -> Result<bool> {
@@ -364,12 +375,28 @@ impl Backend for NixBackend {
         // This runs for every platform, so don't also look for another package on each.
         let output = self.fetch(&platform, &tv.version, pinned, false).await;
         #[cfg(nix_store)]
+        let output = output.and_then(|output| {
+            catalog::unfree(&output, build)?;
+            Ok(output)
+        });
+        #[cfg(nix_store)]
         if let Err(error) = &output
-            && let Some(message) =
-                catalog::left_out(error, &self.tool_name(), &platform, &tv.version, pinned).await
+            && let Some(message) = catalog::left_out(
+                error,
+                &self.tool_name(),
+                &platform,
+                &tv.version,
+                pinned,
+                build,
+            )
+            .await
         {
             // Lock the platforms that have this version, instead of none.
-            warn_once!("{message}");
+            if tv.lock_unsupported_platforms.contains(&platform) {
+                debug!("{message}");
+            } else {
+                warn_once!("{message}");
+            }
             return Err(crate::errors::Error::UnsupportedTarget(message).into());
         }
         #[cfg(nix_store)]
@@ -378,7 +405,13 @@ impl Backend for NixBackend {
             false => error,
         };
         #[cfg(nix_store)]
-        let output = output.map_err(unreachable);
+        let output = output.map_err(unreachable).map_err(|error| {
+            if platform == self.get_platform_key() {
+                error
+            } else {
+                catalog::not_known(error, &platform)
+            }
+        });
         let output = output?;
         #[cfg(nix_store)]
         let output = output.or_named(build).await.map_err(unreachable)?;
@@ -401,8 +434,15 @@ impl Backend for NixBackend {
             }
         };
         #[cfg(nix_store)]
-        if pinned.is_none() {
-            output.warn_ignored_output();
+        // Man pages can be missing on another platform and installed on this one, so an entry for
+        // another platform neither warns about them nor says that this one did.
+        let is_new = match output.asks_for_man() {
+            true => platform == self.get_platform_key() && (own.is_none() || pinned.is_none()),
+            false => pinned.is_none(),
+        };
+        #[cfg(nix_store)]
+        if is_new {
+            output.warn_ignored_output(false);
         }
         Ok(output.lock())
     }
@@ -428,13 +468,21 @@ impl Backend for NixBackend {
         let locked = tv.lock_platforms.get(&platform);
         ensure!(!_ctx.locked || locked.is_some(), "missing Nix lock entry");
         #[cfg(nix_store)]
-        ensure!(
-            may_build(&tv)? || !catalog::is_build(locked),
-            "mise.lock expects mise to build nix:{0}, but its `build` option is not set. {1}",
-            self.tool_name(),
-            catalog::to_build(&self.tool_name(), &tv.version)
-        );
+        if !may_build(&tv)? && catalog::is_build(locked) {
+            let name = self.tool_name();
+            // The license matters for the decision, but the answer is the same without it.
+            let output = self.fetch(&platform, &tv.version, locked, false).await;
+            let licenses = output.and_then(|output| catalog::unfree(&output, true));
+            let licenses = licenses.unwrap_or_default().into_iter();
+            jdx_err::bail!(
+                "mise.lock expects mise to build nix:{name}, but its `build` option is not set. {}{}",
+                licenses.map(|line| line + ". ").collect::<String>(),
+                catalog::to_build(&name, &tv.version)
+            );
+        }
         let output = self.fetch(&platform, &tv.version, locked, true).await?;
+        #[cfg(nix_store)]
+        let licenses = catalog::unfree(&output, may_build(&tv)?)?;
         #[cfg(nix_store)]
         let output = {
             let output = match locked {
@@ -451,6 +499,10 @@ impl Backend for NixBackend {
             self.choose_build(_ctx, &tv, locked, output).await?
         };
         output.ensure_native()?;
+        #[cfg(nix_store)]
+        for license in licenses {
+            info!("{license}");
+        }
         ensure!(
             !tv.install_path_is_explicit,
             "Nix outputs require a private user install and cannot use --system, --shared or an explicit destination"
@@ -473,7 +525,7 @@ impl Backend for NixBackend {
         };
         #[cfg(nix_store)]
         if locked.is_none() {
-            output.warn_ignored_output();
+            output.warn_ignored_output(_ctx.dry_run);
         }
         let mut tv = tv;
         #[cfg(nix_store)]
@@ -524,7 +576,11 @@ impl Backend for NixBackend {
                 for (name, value) in tv.install_env() {
                     env.insert(name, value.into_string().unwrap_or_default());
                 }
-                install::install_built(&output, &path, env).await?;
+                if let Err(err) = install::install_built(&output, &path, env).await {
+                    // Don't report a failure that is only the end of mise.
+                    mise_util::wind_down::wait_for_exit().await;
+                    return Err(err);
+                }
                 tv.lock_platforms.insert(platform, lock);
                 return Ok(tv);
             }
@@ -560,6 +616,11 @@ impl Backend for NixBackend {
         }
         certificates::update();
         Ok(())
+    }
+
+    /// Cleaning up retires the private copy the slot links to.
+    async fn can_restore_install(&self, _config: &Arc<Config>, _tv: &ToolVersion) -> bool {
+        false
     }
 
     #[cfg(nix_store)]

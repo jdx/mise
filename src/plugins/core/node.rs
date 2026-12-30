@@ -2046,6 +2046,25 @@ mod tests {
         assert_eq!(musl.as_str(), "https://corp.example/node/");
     }
 
+    #[test]
+    fn test_mirror_url_keeps_its_last_segment_without_a_trailing_slash() {
+        for (mirror, expected) in [
+            ("https://nodejs.org/dist", DEFAULT_NODE_MIRROR_URL),
+            ("https://nodejs.org/dist/", DEFAULT_NODE_MIRROR_URL),
+            (
+                "https://npmmirror.com/mirrors/node",
+                "https://npmmirror.com/mirrors/node/",
+            ),
+            ("https://corp.example", "https://corp.example/"),
+        ] {
+            let node = SettingsNode {
+                mirror_url: Some(mirror.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(node.mirror_url().as_str(), expected, "{mirror}");
+        }
+    }
+
     /// The source tarball is saved in the download directory under the last segment of its URL,
     /// which a locked URL can make anything, so the build tree, which is removed before
     /// extracting and after installing, is in the version's cache directory instead.

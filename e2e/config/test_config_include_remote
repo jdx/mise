@@ -114,6 +114,93 @@ include = ["git::https://example.test/org/platform.git//base/mise.toml?ref=main"
 TOML
 assert "version_of tiny" "3"
 
+# Files from one repository at one commit share one clone, also with task includes
+# from it. Files at one branch share one fresh clone.
+mkdir gitsrc/tasks
+cat >gitsrc/base/other.toml <<'TOML'
+[tools]
+shellcheck = "0.9"
+TOML
+cat >gitsrc/tasks/shared.toml <<'TOML'
+[shared-task]
+run = "echo shared"
+TOML
+ln -s base gitsrc/linked
+ln -s /nonexistent gitsrc/outside
+git -C gitsrc add base/other.toml tasks/shared.toml linked outside
+git -C gitsrc -c user.email=e2e@example.com -c user.name=e2e commit -q -m other
+GIT_SHA="$(git -C gitsrc rev-parse HEAD)"
+clones() {
+  mise cache clear >/dev/null 2>&1
+  set -o pipefail
+  MISE_DEBUG=1 mise tasks ls 2>&1 | grep -c "cloning https://example.test/org/platform.git"
+}
+export -f clones
+cat >mise.toml <<TOML
+include = [
+  "git::https://example.test/org/platform.git//base/mise.toml?ref=$GIT_SHA",
+  "git::https://example.test/org/platform.git//base/other.toml?ref=$GIT_SHA",
+]
+
+[task_config]
+includes = ["git::https://example.test/org/platform.git//tasks?ref=$GIT_SHA"]
+TOML
+assert "clones" "1"
+assert "version_of tiny" "3"
+assert "version_of shellcheck" "0.9"
+assert "MISE_TASK_RUN_AUTO_INSTALL=0 mise run shared-task" "shared"
+# a file the commit lacks fails alone: the shared clone stays for the others
+mkdir -p missing
+cat >missing/mise.toml <<TOML
+include = ["git::https://example.test/org/platform.git//base/missing.toml?ref=$GIT_SHA"]
+TOML
+assert_fail_contains "mise -C missing ls" "base/missing.toml does not exist in"
+assert_not_contains "MISE_DEBUG=1 mise -C missing ls 2>&1 || true" "cloning https://example.test"
+sed -i.bak 's#base/missing#outside/missing#' missing/mise.toml
+assert_fail_contains "mise -C missing ls" "outside/missing.toml does not exist in"
+# a clone that lacks another file is replaced once, not on each run
+rm "$MISE_CACHE_DIR"/remote-git-tasks-cache/*/base/other.toml
+assert_contains "MISE_DEBUG=1 mise -C missing ls 2>&1 || true" "cloning https://example.test"
+assert_not_contains "MISE_DEBUG=1 mise -C missing ls 2>&1 || true" "cloning https://example.test"
+rm -r missing
+rm -r "$MISE_CACHE_DIR/config-includes"
+assert_not_contains "MISE_DEBUG=1 mise tasks ls 2>&1" "cloning https://example.test"
+# a file that was removed from the clone is fetched again
+rm -r "$MISE_CACHE_DIR/config-includes" "$MISE_CACHE_DIR"/remote-git-tasks-cache/*/base/mise.toml
+assert "version_of tiny" "3"
+# also one that the include reaches through a link in the repository
+mkdir -p linked
+cat >linked/mise.toml <<TOML
+include = ["git::https://example.test/org/platform.git//linked/mise.toml?ref=$GIT_SHA"]
+TOML
+rm "$MISE_CACHE_DIR"/remote-git-tasks-cache/*/base/mise.toml
+assert_contains "MISE_DEBUG=1 mise -C linked ls 2>&1" "cloning https://example.test"
+rm -r linked
+# a clone whose lock cannot be taken is still read
+rm -r "$MISE_CACHE_DIR/config-includes"
+rm -r "$MISE_CACHE_DIR/lockfiles"
+touch "$MISE_CACHE_DIR/lockfiles" # not a directory, which stops root too
+assert_contains "MISE_DEBUG=1 mise ls 2>&1" "without a lock"
+assert "version_of tiny" "3"
+rm "$MISE_CACHE_DIR/lockfiles"
+assert "version_of tiny" "3"
+cat >mise.toml <<TOML
+include = [
+  "git::https://example.test/org/platform.git//base/mise.toml?ref=main",
+  "git::https://example.test/org/platform.git//base/other.toml?ref=main",
+]
+TOML
+assert "clones" "1"
+assert "version_of tiny" "3"
+assert "version_of shellcheck" "0.9"
+# and a refresh still picks up new commits on the branch, for each file
+sed -i.bak 's/"3"/"2"/' gitsrc/base/mise.toml
+sed -i.bak 's/"0.9"/"0.10"/' gitsrc/base/other.toml
+git -C gitsrc -c user.email=e2e@example.com -c user.name=e2e commit -q -am update
+assert_succeed "MISE_FETCH_REMOTE_VERSIONS_CACHE=0s mise config ls"
+assert "version_of tiny" "2"
+assert "version_of shellcheck" "0.10"
+
 # A git include must point at a .toml file (checked before any fetch).
 cat >mise.toml <<TOML
 include = ["git::https://github.com/jdx/mise.git//tasks?ref=main"]

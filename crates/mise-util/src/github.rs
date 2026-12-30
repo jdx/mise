@@ -394,13 +394,9 @@ async fn list_releases_from_api(
         {
             break;
         }
-        url = crate::http::resolve_pagination_url(&url, &next)?;
-        headers = get_headers(&url, api_url)?;
-        let (more, h) = crate::http::HTTP_FETCH
-            .json_headers_with_headers::<Vec<GithubRelease>, _>(&url, &headers)
-            .await?;
+        let more;
+        (url, more, headers) = fetch_next_release_page(api_url, &url, &next).await?;
         releases.extend(more);
-        headers = h;
         pages_fetched += 1;
     }
     releases.retain(|r| !r.draft);
@@ -440,6 +436,59 @@ async fn fetch_first_release_page(
         }
     }
     unreachable!("the smallest page size returns its result")
+}
+
+/// Retry a large release page at the same offset. GitHub can serve the
+/// first pages but time out on a later one with much larger asset lists.
+async fn fetch_next_release_page(
+    api_url: &str,
+    previous: &str,
+    next: &str,
+) -> Result<(String, Vec<GithubRelease>, HeaderMap)> {
+    let mut url = crate::http::resolve_pagination_url(previous, next)?;
+    loop {
+        let headers = get_headers(&url, api_url)?;
+        match crate::http::HTTP_FETCH
+            .json_headers_with_headers::<Vec<GithubRelease>, _>(&url, &headers)
+            .await
+        {
+            Ok((releases, headers)) => return Ok((url, releases, headers)),
+            Err(err) if is_server_error(&err) => {
+                let Some(smaller) = smaller_release_page(&url) else {
+                    return Err(err);
+                };
+                url = smaller;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn smaller_release_page(url: &str) -> Option<String> {
+    let mut url = url::Url::parse(url).ok()?;
+    let (mut page, mut size) = (None, None);
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "page" if page.is_none() => page = Some(value.parse::<u32>().ok()?),
+            "per_page" if size.is_none() => size = Some(value.parse::<u32>().ok()?),
+            // Leave opaque cursors and nonstandard pagination alone.
+            _ => return None,
+        }
+    }
+    // Use only divisors so no release is skipped or repeated. Follow the
+    // returned Link from here on, still counting each successful page.
+    let size = size?;
+    let smaller = match size {
+        100 => 50,
+        50 | 30 => 10,
+        _ => return None,
+    };
+    let offset = page?.checked_sub(1)?.checked_mul(size)?;
+    url.set_query(Some(&format!(
+        "per_page={smaller}&page={}",
+        offset / smaller + 1
+    )));
+    Some(url.into())
 }
 
 /// Whether `err` is, or was caused by, an HTTP 5xx answer.
@@ -769,13 +818,9 @@ async fn list_release_pages_from_api(
         if pages_fetched >= crate::versions_host::GITHUB_RELEASES_MAX_PAGES {
             return Ok((releases, true));
         }
-        url = crate::http::resolve_pagination_url(&url, &next)?;
-        let request_headers = get_headers(&url, api_url)?;
-        let (more, h) = crate::http::HTTP_FETCH
-            .json_headers_with_headers::<Vec<GithubRelease>, _>(&url, &request_headers)
-            .await?;
+        let more;
+        (url, more, headers) = fetch_next_release_page(api_url, &url, &next).await?;
         releases.extend(more);
-        headers = h;
         pages_fetched += 1;
     }
     Ok((releases, false))
@@ -2670,13 +2715,98 @@ pub const BROWSER_ASSET_MAX_RETRIES: i64 = 1;
 /// API endpoint instead. `get_headers`/`host_auth_headers` add the bearer token and the media type
 /// required by release assets or repository content. Shared by GitHub-backed installers so they
 /// resolve private downloads consistently.
+///
+/// A source archive is the exception: its API endpoint serves other bytes, so an outage does not
+/// lead there. See [`pick_reachable_archive_url`].
 pub async fn pick_reachable_asset_url(browser_url: &str, api_url: &str) -> String {
+    if let Some(codeload_url) = archive_codeload_url(browser_url) {
+        return pick_reachable_archive_url(browser_url, &codeload_url, api_url).await;
+    }
     pick_reachable_url(browser_url, api_url, async {
         crate::http::HTTP
             .head_without_netrc(browser_url, BROWSER_ASSET_MAX_RETRIES)
             .await
     })
     .await
+}
+
+/// The codeload.github.com URL that the source archive `browser_url`
+/// (`https://github.com/{owner}/{repo}/archive/{ref}.tar.gz`) redirects to.
+/// `None` for any other URL.
+fn archive_codeload_url(browser_url: &str) -> Option<String> {
+    let url = url::Url::parse(browser_url).ok()?;
+    if url.scheme() != "https" || url.host_str() != Some("github.com") {
+        return None;
+    }
+    let mut parts = url.path().strip_prefix('/')?.splitn(4, '/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    if parts.next()? != "archive" {
+        return None;
+    }
+    let reference = parts.next()?.strip_suffix(".tar.gz")?;
+    Some(format!(
+        "https://codeload.github.com/{owner}/{repo}/tar.gz/{reference}"
+    ))
+}
+
+/// The URL a source archive with the checksum `pin` was already downloaded
+/// from and kept under, if it was. [`pick_reachable_asset_url`] can have picked
+/// any of the three, and picking the same one again takes no request, so it
+/// also works offline. `None` for a `browser_url` that is no source archive.
+pub async fn kept_archive_url(browser_url: &str, api_url: &str, pin: &str) -> Option<String> {
+    let codeload_url = archive_codeload_url(browser_url)?;
+    let urls = [browser_url.to_string(), codeload_url, api_url.to_string()];
+    let pin = pin.to_string();
+    // Hashes the kept file.
+    tokio::task::spawn_blocking(move || {
+        urls.into_iter()
+            .find(|url| crate::http::is_download_kept(url, &pin))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// [`pick_reachable_asset_url`] for a source archive.
+///
+/// The API's tarball holds the same files under another top directory, so it
+/// never has the checksum of the archive at `browser_url`. It is used only once
+/// GitHub has answered that it does not serve the archive publicly, as for a
+/// private repository: a 401, a 404 or a login page. While github.com cannot be
+/// reached, `codeload_url` serves the same bytes, and if that fails too
+/// `browser_url` is kept: its download has the full `http_retries` budget (none
+/// with `prefer_offline`), and its error names the outage.
+async fn pick_reachable_archive_url(
+    browser_url: &str,
+    codeload_url: &str,
+    api_url: &str,
+) -> String {
+    if crate::network::offline(&Settings::get()) {
+        return browser_url.to_string();
+    }
+    for url in [browser_url, codeload_url] {
+        match crate::http::HTTP
+            .head_without_netrc(url, BROWSER_ASSET_MAX_RETRIES)
+            .await
+        {
+            Ok(resp) if !is_html(&resp) => return url.to_string(),
+            Ok(_) => {
+                debug!("{url} returned HTML (likely an auth page), using the API tarball");
+                return api_url.to_string();
+            }
+            Err(e)
+                if !crate::http::is_unavailable(&e)
+                    && matches!(crate::http::error_code(&e), Some(401 | 404)) =>
+            {
+                debug!("{url} is not public ({e}), using the API tarball");
+                return api_url.to_string();
+            }
+            // An outage, or a refusal such as a proxy's 403, does not say
+            // whether the archive is public.
+            Err(e) => debug!("could not get {url} ({e})"),
+        }
+    }
+    browser_url.to_string()
 }
 
 /// [`pick_reachable_asset_url`] for a file a release links to, which a third
@@ -2705,6 +2835,16 @@ pub async fn pick_reachable_release_link_url(
     .await
 }
 
+/// Whether a response is a web page, such as a login page, and not a file.
+fn is_html(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        // HTTP media types are case-insensitive, and the header may carry params
+        // (e.g. `text/html; charset=utf-8`), so lowercase before matching.
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"))
+}
+
 /// Runs `probe`, a HEAD of `browser_url`, unless the two URLs are the same.
 async fn pick_reachable_url(
     browser_url: &str,
@@ -2721,14 +2861,7 @@ async fn pick_reachable_url(
     // the file.
     match probe.await {
         Ok(resp) => {
-            let is_html = resp
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                // HTTP media types are case-insensitive, and the header may carry params
-                // (e.g. `text/html; charset=utf-8`), so lowercase before matching.
-                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
-            if is_html {
+            if is_html(&resp) {
                 debug!(
                     "browser URL returned HTML (likely an auth page), \
                      using the API asset endpoint"

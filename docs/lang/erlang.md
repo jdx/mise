@@ -75,6 +75,10 @@ source with kerl when none is available:
 
 Set [`erlang.compile`](/lang/erlang.html#erlang.compile) to `true` to always build from source,
 or to `false` to fail instead of compiling when no precompiled build exists.
+With `false`, `mise lock` lists platforms that have no precompiled build, such as
+musl Linux, in
+[`unsupported_platforms`](/dev-tools/mise-lock-reference.html#tool-entry-fields)
+and locks the others.
 If [`mise.lock`](/dev-tools/mise-lock.html) pins a checksum for the precompiled
 build and mise cannot find that build, the install fails instead of compiling;
 set `erlang.compile = true` to build from source.

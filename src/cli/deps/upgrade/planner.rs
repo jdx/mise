@@ -15,10 +15,11 @@ use jdx_err::{Result, bail};
 use jiff::Timestamp;
 use serde::Serialize;
 
+use super::known::{InUse, ReadAt};
 use super::submodules::{self, Gitlinks};
 use super::{
     DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, composer, flakes, gradle, helm,
-    maven, nuget, terraform,
+    maven, nuget, requirements, terraform,
 };
 
 /// Every planner, in the order mise's own groups run them.
@@ -34,6 +35,7 @@ const PLANNERS: &[&dyn Planner] = &[
     &submodules::Submodules,
     &flakes::Flake,
     &terraform::Terraform,
+    &requirements::Pip,
 ];
 
 /// A provider that works out its edits ahead.
@@ -76,6 +78,24 @@ pub(super) trait Planner: Sync {
         false
     }
 
+    /// The packages it moves whose advisories mise can look up, for a provider that
+    /// [`super::group::has_advisories`] names and that has no lookup of its own.
+    async fn in_use(&self, _root: &Path, _opts: &DepsUpgrade) -> Result<InUse> {
+        bail!("mise cannot look up advisories for {}", self.name())
+    }
+
+    /// The versions of `name` in the files as `read` has them, or None when that
+    /// is not known. OSV can be asked about each of them.
+    async fn versions_at(
+        &self,
+        _root: &Path,
+        _exclude: &[PathBuf],
+        _name: &str,
+        _read: ReadAt<'_>,
+    ) -> Result<Option<BTreeSet<String>>> {
+        Ok(None)
+    }
+
     /// The names of the packages an update could move, which the globs of a
     /// group match. One that can read them from the files does so here.
     async fn names(&self, root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
@@ -108,6 +128,9 @@ pub(super) struct Change {
     pub breaking: bool,
     /// Whether it stays as it is because no newer release is old enough.
     pub deferred: bool,
+    /// Whether that is because nothing says when the newer release came out.
+    #[serde(skip)]
+    pub undated: bool,
     /// See `PlannedChange::shown`.
     #[serde(skip)]
     pub shown: Option<(String, String)>,
@@ -294,7 +317,11 @@ pub(super) async fn run(
                 true => change.from.clone(),
                 false => format!("{} {}", change.name, change.from),
             };
-            info!("{path}: keeping {kept}: no eligible release found");
+            let why = match change.undated {
+                true => "its release age could not be checked",
+                false => "no eligible release found",
+            };
+            info!("{path}: keeping {kept}: {why}");
             continue;
         }
         let Change { name, from, to, .. } = change;

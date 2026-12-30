@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# With `build = true` mise builds an unfree nix: tool like any other that the cache does not have.
+# shellcheck source=e2e/fixtures/nix_build_tool.sh
+source "$ROOT/e2e/fixtures/nix_build_tool.sh"
+nixpkgs 1.0
+touch mise.lock
+license="mise-e2e-licensed is unfree: Example Source License 1.1"
+driver="mise-e2e-driver is unfree: mine"
+slot="$MISE_DATA_DIR/installs/nix-licensed/1"
+
+# The option is needed. Without it, the error names each license and the line to add.
+tool licensed
+assert_fail_contains "mise install" "$license, and $driver"
+assert_fail_contains "mise install" 'set `"nix:licensed" = { version = "1", build = true }`'
+assert_fail_contains "mise install" "can take long and needs several GB"
+assert_contains "mise lock --platform linux-x64 2>&1 || true" "$license"
+assert_not_contains "cat mise.lock" "nix_record"
+# The versions are no secret.
+assert "mise ls-remote nix:licensed" "1"
+assert "mise latest nix:licensed" "1"
+
+# With it, there is one line for each unfree package, also for what the tool needs.
+tool licensed ", build = true"
+assert_contains "mise install --dry-run 2>&1" "$license"
+[[ ! -e $slot/bin ]] || fail "a dry run installed it"
+assert_fail_contains "MISE_NIX_LOCAL_BUILDS=0 mise install" "nix.local_builds = false forbids"
+mise install >out 2>&1 || fail "$(cat out)"
+assert "grep -c '$license' out" "1"
+assert "grep -c '$driver' out" "1"
+assert "mise x -- sample" "sample 1.0
+from an unfree driver"
+assert_contains "cat mise.lock" 'nix_record = "nixpkgs-build-v1-sha256:'
+cp mise.lock build.lock
+assert_succeed "mise lock --platform linux-x64"
+assert_succeed "cmp mise.lock build.lock"
+assert_succeed "MISE_SAFE=1 mise lock --platform linux-x64"
+assert_succeed "cmp mise.lock build.lock"
+
+# Again without a network, from the finished build.
+assert_succeed "mise uninstall nix:licensed@1"
+assert_succeed "MISE_OFFLINE=1 mise install --locked"
+assert_contains "mise x -- sample" "from an unfree driver"
+
+# On a second machine, the lockfile is not enough: the option has to be there too.
+mkdir -m 700 second "$MISE_NIX_ROOT/2"
+second="MISE_DATA_DIR=$PWD/second MISE_NIX_ROOT=$MISE_NIX_ROOT/2"
+tool licensed
+for locked in "" --locked; do
+  assert_fail_contains "$second mise install $locked" 'its `build` option is not set. '"$license. $driver. To build it"
+done
+assert_succeed "cmp mise.lock build.lock"
+tool licensed ", build = true"
+assert_contains "$second mise install --locked 2>&1" "$license"
+assert_contains "$second mise x -- sample" "from an unfree driver"
+assert_succeed "cmp mise.lock build.lock"
+# The record names the recipe, so another one is refused.
+sed -i 's/build-v1-sha256:..../build-v1-sha256:0000/' mise.lock
+assert_succeed "$second mise uninstall nix:licensed@1"
+assert_fail_contains "$second mise install --locked" "differs from the verified selection"
+
+# One lockfile for several platforms, although nothing is built for the others.
+rm mise.lock
+assert_succeed "mise lock --platform linux-x64,linux-arm64,macos-arm64"
+assert "grep -c '^nix_record = \"nixpkgs-build-v1-sha256:' mise.lock" "3"
+# An install also locks other platforms, with the same records.
+assert_fail "grep '^nix_record' mise.lock | grep -vxFf build.lock"
+
+# If only some platforms need an unfree package, the others are locked without the option.
+rm mise.lock
+tool mixed
+assert_contains "mise lock --platform linux-x64,linux-arm64 2>&1" "nix:mixed@1 is not available for linux-arm64: the Nix cache does not have nix:mixed@1, because $driver"
+assert "grep -c '^nix_record = \"nixpkgs-v1-sha256:' mise.lock" "1"
+assert_contains "cat mise.lock" 'platforms.linux-x64'
+tool mixed ", build = true"
+assert_succeed "mise lock --platform linux-x64,linux-arm64"
+assert "grep -c '^nix_record = ' mise.lock" "2"
+
+# Free tools don't say anything.
+rm mise.lock
+tool mixed ", build = true"
+assert_not_contains "mise install 2>&1" "unfree"
+
+# A tool that becomes unfree is only upgraded with the option. The old version stays.
+tool relicensed ", build = true"
+assert_not_contains "mise install 2>&1" "unfree"
+nixpkgs 2.0
+tool relicensed
+assert_contains "mise outdated" "2.0"
+assert_fail_contains "mise upgrade" "mise-e2e-relicensed is unfree: New License"
+assert_succeed "test -x '$MISE_DATA_DIR/installs/nix-relicensed/1.0/bin/sample'"
+tool relicensed ", build = true"
+assert_contains "mise upgrade 2>&1" "mise-e2e-relicensed is unfree: New License"
+assert_contains "mise x -- sample" "sample 2.0"
+
+# The option does not allow what nixpkgs refuses for another reason.
+for name in insecure unfree-insecure; do
+  tool $name ", build = true"
+  assert_fail_contains "mise install" "marked as insecure"
+  assert_fail_contains "mise ls-remote nix:$name" "mise has no setting to allow it"
+done

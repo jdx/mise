@@ -140,6 +140,8 @@ impl<'a> Generator<'a> {
             return Ok((logical.to_owned(), source));
         }
         ensure!(!offline, "{missing}");
+        // Until the last statement, so that an interrupted mise also cleans up.
+        let _build = super::runtime::interrupt::build()?;
         let (mut work, store, builds) = entry.stage()?;
         let key = jdix_lib::narinfo_path(logical).ok_or_else(|| err!("invalid producer path"))?;
         let cache = |k: &str| {
@@ -179,7 +181,7 @@ impl<'a> Generator<'a> {
         if running.is_some() {
             work.disable_cleanup(true);
         }
-        let executed = recorded.execute_source_trusted();
+        let executed = super::build_output::reported(|| recorded.execute_source_trusted());
         if let Some(running) = running
             && running.finish_if_stopped(&executed)?
         {

@@ -2,7 +2,7 @@ use super::catalog::Pin;
 use super::roots::{self, ID_LEN, private, validate_root};
 use super::{CACHE, Output, gc};
 use crate::config::{Settings, SettingsExt};
-use futures_util::TryStreamExt;
+use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use jdx_err::{Result, WrapErr, ensure, err};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::fs::{self, File};
@@ -142,9 +142,7 @@ pub(super) fn send(request: reqwest::RequestBuilder) -> io::Result<Reader> {
 /// Send `request` and wait for the response head, from a blocking context
 /// within the Tokio runtime.
 pub(super) fn respond(request: reqwest::RequestBuilder) -> io::Result<reqwest::Response> {
-    tokio::runtime::Handle::current()
-        .block_on(request.header("Accept-Encoding", "identity").send())
-        .map_err(io::Error::other)
+    wait(request.header("Accept-Encoding", "identity").send())?.map_err(io::Error::other)
 }
 
 /// The body of a 200 response, streamed.
@@ -152,8 +150,68 @@ pub(super) fn read(response: reqwest::Response) -> io::Result<Reader> {
     if response.status() != reqwest::StatusCode::OK {
         return Err(io::Error::other(HttpStatus(response.status())));
     }
-    let stream = response.bytes_stream().map_err(io::Error::other);
-    Ok(Box::new(SyncIoBridge::new(StreamReader::new(stream))))
+    Ok(Box::new(body(response)))
+}
+
+/// The body of `response`, also of a server that no longer sends anything. See [check_wanted].
+pub(super) fn body(response: reqwest::Response) -> impl Read + Send {
+    SyncIoBridge::new(StreamReader::new(until_unwanted(
+        response.bytes_stream().map_err(io::Error::other),
+    )))
+}
+
+/// `stream`, or an error after a part of it once [check_wanted] fails.
+fn until_unwanted<T>(
+    stream: impl Stream<Item = io::Result<T>> + Send + 'static,
+) -> std::pin::Pin<Box<dyn Stream<Item = io::Result<T>> + Send>>
+where
+    T: Send + 'static,
+{
+    cut_off(stream, unwanted())
+}
+
+/// `stream` until `stop`, which then always ends it with an error rather than an end, so that
+/// nothing takes the part for the whole.
+fn cut_off<T>(
+    stream: impl Stream<Item = io::Result<T>> + Send + 'static,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> std::pin::Pin<Box<dyn Stream<Item = io::Result<T>> + Send>>
+where
+    T: Send + 'static,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Not [check_wanted] again: the last build can have ended since, and it would say yes.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop = {
+        let stopped = stopped.clone();
+        async move {
+            stop.await;
+            stopped.store(true, Ordering::SeqCst);
+        }
+    };
+    let interrupted = stream::once(async move { stopped.load(Ordering::SeqCst) })
+        .filter_map(|stopped| std::future::ready(stopped.then(|| Err(interrupted()))));
+    Box::pin(stream.take_until(Box::pin(stop)).chain(interrupted))
+}
+
+fn interrupted() -> io::Error {
+    io::Error::other("interrupted")
+}
+
+/// Wait for a part of a download, but not once [check_wanted] fails.
+pub(super) fn wait<T>(download: impl Future<Output = T>) -> io::Result<T> {
+    Handle::current().block_on(async {
+        tokio::select! {
+            done = download => Ok(done),
+            () = unwanted() => Err(interrupted()),
+        }
+    })
+}
+
+async fn unwanted() {
+    while check_wanted().is_ok() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 pub(super) fn client_builder() -> reqwest::ClientBuilder {
@@ -252,7 +310,27 @@ struct Limited<R> {
 
 impl<R: Read> Read for Limited<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        check_wanted()?;
         self.body.read(buf)
+    }
+}
+
+/// Fail once a signal ends a build, so that the build doesn't go on with its downloads.
+pub(super) fn check_wanted() -> io::Result<()> {
+    use mise_util::wind_down;
+    if wind_down::active() && wind_down::requested() {
+        return Err(interrupted());
+    }
+    Ok(())
+}
+
+/// A download that [check_wanted] ends.
+pub(super) struct Wanted<R>(pub(super) R);
+
+impl<R: Read> Read for Wanted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        check_wanted()?;
+        self.0.read(buf)
     }
 }
 
@@ -267,6 +345,7 @@ struct NixCache {
 impl NixCache {
     fn fetch(&self, origin: &str, key: &str) -> io::Result<Reader> {
         let permit = REQUESTS.acquire();
+        check_wanted()?;
         // The body keeps its own handle, so only the request needs this.
         let _runtime = self.runtime.enter();
         Ok(Box::new(Limited {
@@ -445,28 +524,69 @@ pub(super) async fn install_built(
     let package = super::flake::Package {
         source,
         record: selected,
+        unfree: output.unfree_names(),
     };
     let built = super::flake::build_tool(package, env)
         .await
         .wrap_err_with(|| format!("building {name}"))?;
-    let path = built.path.as_path();
-    check_program(path, &record.main_program).wrap_err_with(|| format!("checking {name}"))?;
+    let linked = link_built(output, slot, &built.path, (&name, &record.main_program));
+    // Also after an error: another try needs only the finished build.
+    built.finish();
+    linked
+}
+
+fn link_built(output: &Output, slot: &Path, path: &Path, (name, main): (&str, &str)) -> Result<()> {
+    check_program(path, main).wrap_err_with(|| format!("checking {name}"))?;
     let prefix = path
         .ancestors()
         .nth(2)
         .ok_or_else(|| err!("unexpected Nix build at {}", path.display()))?;
     fs::create_dir_all(slot)?;
-    let link = slot.canonicalize()?.join(super::BUILT_LINK);
+    let slot = &slot.canonicalize()?;
+    let link = slot.join(super::BUILT_LINK);
     // Recorded first: cleanup would remove a build whose link it does not know.
-    super::flake::keep_build(path, Some(&link))?;
+    super::flake::keep_tool(path, &link, &installs_of(slot)?)?;
     symlink(prefix, &link)?;
     File::create_new(slot.join(".mise-nix-record"))?
         .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
     link_siblings(path, slot)?;
     symlink(path.join("bin"), slot.join("bin"))?;
-    gc::sync_dir(slot)?;
-    built.finish();
-    Ok(())
+    gc::sync_dir(slot)
+}
+
+/// The folder with all tools that `slot` is in. It can be on a disk of its own.
+pub(super) fn installs_of(slot: &Path) -> Result<PathBuf> {
+    let known = [*crate::dirs::INSTALLS, *crate::dirs::INSTALL_STORE].map(Path::to_path_buf);
+    let known = known.into_iter().chain(crate::env::shared_install_dirs());
+    one_of(known, slot)
+}
+
+/// The innermost of the folders `known` that `slot` is in, or else the one that contains it.
+pub(super) fn one_of(known: impl Iterator<Item = PathBuf>, slot: &Path) -> Result<PathBuf> {
+    // One whose disk is missing counts too, or a folder around it would seem to be the one.
+    let known = known.map(|dir| target(&std::path::absolute(&dir).unwrap_or(dir), 40));
+    let known = known.filter(|dir| slot != dir && slot.starts_with(dir));
+    let parent = slot.parent().map(Path::to_path_buf);
+    (known.max_by_key(|dir| dir.components().count()))
+        .or(parent)
+        .ok_or_else(|| err!("unexpected installation folder {}", slot.display()))
+}
+
+/// Where `path` leads through at most `links` links to something missing. What is missing itself
+/// stays as written.
+fn target(path: &Path, links: usize) -> PathBuf {
+    if let Ok(path) = path.canonicalize() {
+        return path;
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return path.to_path_buf();
+    };
+    let parent = target(parent, links);
+    let path = parent.join(name);
+    match path.read_link() {
+        Ok(link) if links > 0 => target(&parent.join(link), links - 1),
+        _ => path,
+    }
 }
 
 /// Where an installed signed package has its cache metadata.
@@ -709,6 +829,9 @@ pub(super) fn uninstall(slot: &Path) -> Result<()> {
         if let Some(root) = prefix.parent() {
             roots::automatic::after_change(root);
         }
+    } else if slot.join(super::BUILT_LINK).is_symlink() {
+        // The link still keeps the build of this tool, as `mise install --force` needs it next.
+        super::flake::clean_local_builds(None);
     }
     Ok(())
 }
@@ -758,6 +881,55 @@ fn check_prefix(root: &Path, prefix: &Path, slot: &Path) -> Result<()> {
 pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::OpenOptionsExt;
+
+    #[test]
+    fn a_tool_is_in_the_folder_that_is_missing_without_its_disk() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let dirs = [
+            "installs/sample/1.0",
+            "disk/i/sample-abcdefgh",
+            "opt/sample",
+        ];
+        for dir in dirs {
+            fs::create_dir_all(base.join(dir))?;
+        }
+        symlink(base.join("disk/i"), base.join("store"))?;
+        // The store can also be spelled another way, and need not be there.
+        let known = ["installs", "store", "missing"].map(|dir| base.join(dir));
+        let of = |slot: &str| one_of(known.clone().into_iter(), &base.join(slot));
+        assert_eq!(of(dirs[0])?, base.join("installs"));
+        assert_eq!(of(dirs[1])?, base.join("disk/i"));
+        assert_eq!(of(dirs[2])?, base.join("opt"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_folder_of_tools_is_the_one_of_its_own_tools_only() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        fs::create_dir_all(base.join("installs/sample"))?;
+        // Written directly, and through links to folders that are missing now.
+        symlink(base.join("installs"), base.join("alias"))?;
+        symlink("alias/disk/i", base.join("store"))?;
+        symlink("loop", base.join("loop"))?;
+        let known = ["installs", "installs/shared", "store", "missing", "loop"];
+        let of = |slot: &str| one_of(known.iter().map(|dir| base.join(dir)), &base.join(slot));
+        for (slot, dir) in [
+            ("installs/shared/sample/1.0", "installs/shared"),
+            ("installs/disk/i/sample-abcdefgh", "installs/disk/i"),
+            ("installs/sample/1.0", "installs"),
+            ("installs/shared-tool/1.0", "installs"),
+        ] {
+            assert_eq!(of(slot)?, base.join(dir), "{slot}");
+        }
+        // The settings can be relative. This one is missing here.
+        let here = std::env::current_dir()?.canonicalize()?;
+        let known = [here.clone(), "missing-store".into()];
+        let store = here.join("missing-store");
+        assert_eq!(one_of(known.into_iter(), &store.join("sample"))?, store);
+        Ok(())
+    }
 
     #[test]
     fn a_listed_program_is_a_visible_one_in_bin() {
@@ -830,6 +1002,59 @@ pub(super) mod tests {
         let error = super::super::nixpkgs::explain_full_disk(error, Path::new("/store"));
         let message = "no space left in /installs/jq/1. Free some space and try again";
         assert_eq!(format!("{error:#}"), message);
+    }
+
+    /// Ctrl+C can come while a server sends nothing. In a process of its own, as it stops
+    /// all downloads.
+    #[test]
+    fn a_silent_download_ends_with_the_build() {
+        const TASK: &str = "MISE_TEST_SILENT_DOWNLOAD";
+        if std::env::var_os(TASK).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["a_silent_download_ends_with_the_build", "--test-threads=1"])
+                .env(TASK, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let part = || stream::iter([Ok(&b"part"[..])]).chain(stream::pending());
+        let guard = mise_util::wind_down::guard();
+        std::thread::scope(|scope| {
+            let head = scope.spawn(|| {
+                let _entered = runtime.enter();
+                wait(std::future::pending::<()>())
+            });
+            let mut body = SyncIoBridge::new(StreamReader::new(until_unwanted(part())));
+            let mut read = [0; 4];
+            body.read_exact(&mut read).unwrap();
+            assert_eq!(&read, b"part");
+            mise_util::cancel::mark();
+            assert_eq!(body.read(&mut read).unwrap_err().to_string(), "interrupted");
+            assert_eq!(head.join().unwrap().unwrap_err().to_string(), "interrupted");
+        });
+        // The last build ends right after the download was stopped.
+        let stop = async move {
+            unwanted().await;
+            drop(guard);
+        };
+        let mut body = SyncIoBridge::new(StreamReader::new(cut_off(part(), stop)));
+        let err = body.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(err.to_string(), "interrupted");
+        assert!(check_wanted().is_ok());
+        // Without a stop, the whole body ends as usual.
+        let whole = stream::iter([Ok(&b"whole"[..])]);
+        let mut read = String::new();
+        SyncIoBridge::new(StreamReader::new(until_unwanted(whole)))
+            .read_to_string(&mut read)
+            .unwrap();
+        assert_eq!(read, "whole");
     }
 
     #[test]

@@ -154,13 +154,39 @@ fn reference(root: &Path, shell: &FlakeShell) -> Option<String> {
     })
 }
 
+/// What the user should know about a shell: a sentence, which an activated
+/// terminal says once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub text: String,
+    /// Tells the terminal's session that it was shown.
+    mark: String,
+}
+
+impl From<String> for Notice {
+    fn from(text: String) -> Self {
+        let mark = crate::hash::hash_to_str(&text);
+        Self { text, mark }
+    }
+}
+
+impl Notice {
+    /// A notice that is new wherever `mark` is.
+    #[cfg_attr(not(nix_store), allow(dead_code))]
+    pub(crate) fn marked(text: String, mark: String) -> Self {
+        Self { text, mark }
+    }
+}
+
 /// What `mise activate` found out about the selected shell.
 #[derive(Debug, Default)]
 pub struct Activation {
     /// The shell's environment, if it was prepared.
     pub env: Option<Arc<FlakeEnv>>,
-    /// What the user should know, each a sentence.
-    pub notices: Vec<String>,
+    /// What the user should know.
+    pub notices: Vec<Notice>,
+    /// Whether `env` may only be used where one of the `notices` shows.
+    pub needs_warning: bool,
     pub watch: Option<Watch>,
 }
 
@@ -174,6 +200,9 @@ pub struct Watch {
     fingerprint: String,
     /// Digests of the notices the shell has seen.
     notices: Vec<String>,
+    /// The shell was left out because its warnings were hidden.
+    #[serde(default)]
+    left_out: bool,
 }
 
 impl Watch {
@@ -186,6 +215,19 @@ impl Watch {
         };
         watch.fingerprint = watch.current();
         watch
+    }
+
+    /// For a shell that is left out because its warnings are hidden.
+    #[cfg_attr(not(nix_store), allow(dead_code))]
+    pub(crate) fn without_shell(mut self) -> Self {
+        self.left_out = true;
+        self
+    }
+
+    /// Whether the shell was left out because its warnings were hidden. The
+    /// files do not tell whether they still are.
+    pub(crate) fn left_out(&self) -> bool {
+        self.left_out
     }
 
     fn current(&self) -> String {
@@ -207,13 +249,13 @@ impl Watch {
     }
 
     /// Record `notices` as seen. Returns those that `previous` had not seen.
-    pub fn show<'a>(&mut self, notices: &'a [String], previous: Option<&Self>) -> Vec<&'a str> {
-        self.notices = notices.iter().map(crate::hash::hash_to_str).collect();
+    pub fn show<'a>(&mut self, notices: &'a [Notice], previous: Option<&Self>) -> Vec<&'a str> {
+        self.notices = notices.iter().map(|notice| notice.mark.clone()).collect();
         notices
             .iter()
             .zip(&self.notices)
             .filter(|(_, seen)| previous.is_none_or(|previous| !previous.notices.contains(seen)))
-            .map(|(notice, _)| notice.as_str())
+            .map(|(notice, _)| notice.text.as_str())
             .collect()
     }
 }
@@ -221,34 +263,127 @@ impl Watch {
 /// The selected shell as it was last prepared. It never evaluates, downloads,
 /// builds or runs anything, and what goes wrong is a notice: this runs at the
 /// prompt.
-pub fn activation(config: &Config) -> Activation {
+///
+/// `can_warn` says whether the caller prints the notices. A shell that needs a
+/// warning is left out without it.
+pub fn activation(config: &Config, can_warn: bool) -> Activation {
     let Some(selection) = selection(config) else {
         return Activation::default();
     };
     #[cfg(nix_store)]
-    return crate::backend::nix_flake::activate(config, &selection);
+    return crate::backend::nix_flake::activate(config, &selection, can_warn);
+    #[cfg(not(nix_store))]
+    let _ = can_warn;
     #[cfg(not(nix_store))]
     Activation {
-        notices: vec![format!(
-            "{FLAKE_ENV}={} needs mise's Nix backend, on Linux or macOS",
-            selection.reference
-        )],
+        notices: vec![needs_backend(&selection)],
+        // Which the terminal's session needs to tell what it has shown.
+        watch: Some(Watch::new(None, vec![])),
         ..Default::default()
     }
 }
 
+/// Whether the last prompt left the shell out because warnings were hidden, and
+/// this one shows them. `can_warn` is as for [activation].
+pub fn can_load_now(can_warn: bool) -> bool {
+    #[cfg(nix_store)]
+    let can_warn = can_warn && crate::backend::nix_flake::can_warn();
+    let last = crate::hook_env::PREV_SESSION.flake.as_ref();
+    can_warn && last.is_some_and(Watch::left_out)
+}
+
+/// That this mise cannot use the shell. Only `MISE_FLAKE` selects one there.
+#[cfg(not(nix_store))]
+fn needs_backend(selection: &Selection) -> Notice {
+    Notice::from(format!(
+        "{FLAKE_ENV}={} needs mise's Nix backend, on Linux or macOS",
+        selection.reference
+    ))
+}
+
 /// Whether the activated shell that started this process already printed
-/// `notice`, so a command in it need not repeat it.
-#[cfg(nix_store)]
-pub(crate) fn already_shown(notice: &String) -> bool {
+/// `notice`, or a shim that did, so a command in it need not repeat it.
+pub(crate) fn already_shown(notice: &Notice) -> bool {
     crate::hook_env::PREV_SESSION
         .flake
         .as_ref()
-        .is_some_and(|watch| watch.notices.contains(&crate::hash::hash_to_str(notice)))
+        .is_some_and(|watch| watch.notices.contains(&notice.mark))
+        || std::env::var(SHOWN_ENV)
+            .is_ok_and(|shown| shown.split(',').any(|mark| mark == notice.mark))
+}
+
+/// The marks of the notices that the shims around a command printed. A build
+/// can start a compiler's shim a thousand times.
+pub const SHOWN_ENV: &str = "__MISE_FLAKE_SHOWN";
+
+/// Print `notice` unless it was [already_shown].
+fn show(notice: &Notice) {
+    if already_shown(notice) {
+        return;
+    }
+    warn_once!("{}", notice.text);
+    if *crate::env::IS_RUNNING_AS_SHIM {
+        let shown = match std::env::var(SHOWN_ENV) {
+            Ok(shown) => format!("{shown},{}", notice.mark),
+            Err(_) => notice.mark.clone(),
+        };
+        crate::env::set_var(SHOWN_ENV, shown);
+    }
+}
+
+/// The project's flake shell, or the one of `MISE_FLAKE`, for the command that
+/// the shim `name` runs. It is the shell as last prepared, as at the prompt: a
+/// shim evaluates, downloads and builds nothing. What is wrong with it is a
+/// message, and the command runs without it.
+pub async fn shim_layer(config: &Arc<Config>, name: &str, sandboxed: bool) -> Option<FlakeLayer> {
+    let selection = selection(config)?;
+    #[cfg(not(nix_store))]
+    {
+        let _ = (name, sandboxed);
+        show(&needs_backend(&selection));
+        None
+    }
+    #[cfg(nix_store)]
+    last_layer_or_notice(config, &selection, name, sandboxed).await
+}
+
+#[cfg(nix_store)]
+async fn last_layer_or_notice(
+    config: &Arc<Config>,
+    selection: &Selection,
+    name: &str,
+    sandboxed: bool,
+) -> Option<FlakeLayer> {
+    if sandboxed {
+        left_out_of_sandbox(name, selection);
+        return None;
+    }
+    let usable = |layer: &FlakeLayer| -> Result<()> {
+        layer_env(layer).apply(&mut Default::default(), &mut Default::default())?;
+        layer.share_with_children()
+    };
+    let layer = selected_layer(config, selection, false).await;
+    match layer.and_then(|layer| {
+        layer
+            .map(|layer| usable(&layer).map(|()| layer))
+            .transpose()
+    }) {
+        Ok(layer) => layer,
+        Err(err) => {
+            let (reference, why) = (&selection.reference, format!("{err:#}"));
+            show(&Notice::marked(
+                format!("{name} runs without the flake shell {reference}: {why}"),
+                crate::hash::hash_to_str(&(reference, &why)),
+            ));
+            None
+        }
+    }
 }
 
 #[cfg(nix_store)]
 pub use crate::backend::nix_flake::FlakeLayer;
+#[cfg(nix_store)]
+pub use crate::backend::nix_flake::Inputs;
 
 /// No flake layer is available without the Nix backend.
 #[cfg(not(nix_store))]
@@ -257,6 +392,23 @@ pub enum FlakeLayer {}
 #[cfg(not(nix_store))]
 impl FlakeLayer {
     pub fn share_with_children(&self) -> Result<()> {
+        match *self {}
+    }
+
+    #[cfg(unix)]
+    pub fn inputs(&self) -> Inputs {
+        match *self {}
+    }
+}
+
+/// The inputs of a [FlakeLayer].
+#[cfg(all(unix, not(nix_store)))]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum Inputs {}
+
+#[cfg(all(unix, not(nix_store)))]
+impl Inputs {
+    pub fn share_with_children(&self) -> Option<()> {
         match *self {}
     }
 }
@@ -285,12 +437,15 @@ pub async fn prepare_and_record(
     config: &Arc<Config>,
     selection: &Selection,
     prompt_trust: bool,
+    install: bool,
 ) -> Result<FlakeLayer> {
     use crate::backend::nix_flake;
     let prepare = nix_flake::Prepare {
         hook: false,
         selection: selection.clone(),
         record: true,
+        reuse: !install,
+        repeat: install,
     };
     nix_flake::prepare_layer(config.clone(), request(selection, prompt_trust), prepare).await
 }
@@ -315,17 +470,15 @@ pub async fn selected_layer(
         let (layer, notices) = match last {
             Ok(last) if last.exact || !may_prepare => (Some(last.layer), last.notices),
             _ if may_prepare => {
-                return prepare_and_record(config, selection, false)
+                return prepare_and_record(config, selection, false, false)
                     .await
                     .map(Some)
                     .wrap_err_with(|| unusable(selection));
             }
             Ok(_) => unreachable!("one of the two applies"),
-            Err(missing) => (None, vec![missing]),
+            Err(missing) => (None, vec![missing.into()]),
         };
-        for notice in notices.iter().filter(|notice| !already_shown(notice)) {
-            warn!("{notice}");
-        }
+        notices.iter().for_each(show);
         Ok(layer)
     }
     #[cfg(not(nix_store))]
@@ -361,10 +514,13 @@ pub fn may_prepare(auto_install: bool) -> bool {
 /// Say that a sandboxed command goes without the project's flake shell, whose
 /// inputs the sandbox does not grant yet. One the user selected for the command
 /// is an error instead.
-pub fn left_out_of_sandbox(what: &str) {
-    warn!(
-        "{what} runs without the project's flake shell: [flake] cannot be combined with sandbox restrictions yet"
-    );
+pub fn left_out_of_sandbox(what: &str, selection: &Selection) {
+    show(&Notice::marked(
+        format!(
+            "{what} runs without the project's flake shell: [flake] cannot be combined with sandbox restrictions yet"
+        ),
+        crate::hash::hash_to_str(&("sandbox", &selection.reference)),
+    ));
 }
 
 /// The layer's environment, for a toolset's [crate::toolset::Toolset::flake].
@@ -487,16 +643,35 @@ mod tests {
         assert_eq!(reference(root, &FlakeShell::Off), None);
     }
 
+    #[cfg(not(nix_store))]
+    #[test]
+    fn a_shell_without_the_backend_is_reported_once() {
+        let selection = Selection {
+            reference: "/reported/once".into(),
+            project: None,
+        };
+        show(&needs_backend(&selection));
+        show(&needs_backend(&selection));
+        let stderr = crate::output::tests::STDERR.lock().unwrap();
+        let text = "MISE_FLAKE=/reported/once needs mise's Nix backend";
+        assert_eq!(stderr.join("\n").matches(text).count(), 1);
+    }
+
     #[test]
     fn a_notice_shows_once_until_it_is_resolved() {
-        let stale = ["out of date".to_string()];
-        let both = [stale[0].clone(), "sets PAGER".to_string()];
+        let stale = [Notice::from("out of date".to_string())];
+        let both = [stale[0].clone(), "sets PAGER".to_string().into()];
         let watch = || Watch::new(None, vec![]);
         let (mut first, mut second, mut third) = (watch(), watch(), watch());
         assert_eq!(first.show(&stale, None), ["out of date"]);
         assert_eq!(second.show(&both, Some(&first)), ["sets PAGER"]);
         assert!(third.show(&[], Some(&second)).is_empty());
         assert_eq!(first.show(&stale, Some(&third)), ["out of date"]);
+        // The same text about something else.
+        let marked = |mark: &str| [Notice::marked("a pin".into(), mark.into())];
+        assert_eq!(second.show(&marked("a"), Some(&first)), ["a pin"]);
+        assert!(third.show(&marked("a"), Some(&second)).is_empty());
+        assert_eq!(first.show(&marked("b"), Some(&third)), ["a pin"]);
     }
 
     #[test]

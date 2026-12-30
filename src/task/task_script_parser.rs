@@ -1246,7 +1246,7 @@ pub fn has_any_usage_spec(spec: &usage::Spec) -> bool {
 
 /// Extract the selected subcommand name from parsed commands.
 /// `cmds[0]` is the root command; subsequent entries are subcommands.
-pub(super) fn subcommand_name_from_parse(cmds: &[usage::SpecCommand]) -> Option<String> {
+pub(super) fn subcommand_name_from_parse(cmds: &[Arc<usage::SpecCommand>]) -> Option<String> {
     if cmds.len() > 1 {
         let names: Vec<String> = cmds.iter().skip(1).map(|c| c.name.clone()).collect();
         Some(names.join(" "))

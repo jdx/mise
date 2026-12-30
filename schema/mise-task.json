@@ -2868,6 +2868,20 @@
     "tool_npm_options": {
       "type": "object",
       "properties": {
+        "with": {
+          "description": "registry packages, such as plugins, installed beside the tool so that it can load them; they get no shims (embedded aube only)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
         "allow_builds": {
           "description": "dependency packages whose build scripts are approved; true approves all",
           "oneOf": [
@@ -2991,6 +3005,23 @@
           "type": "string",
           "description": "uv prerelease policy for dependency resolution (requires uv)",
           "enum": ["disallow", "allow", "if-necessary", "explicit"]
+        },
+        "allow_builds": {
+          "description": "packages a locked dependency graph may build from source where no wheel fits; true allows all (requires uv and a dependency graph)",
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
         },
         "indexes": {
           "type": "array",

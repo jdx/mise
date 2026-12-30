@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 
 use super::Backend;
 use super::platform_target::PlatformTarget;
+use super::previous_install::{self, PreviousInstall};
 use crate::config::{Settings, SettingsExt};
 use crate::file::{display_path, remove_all_with_warning};
 use crate::install_context::InstallContext;
-use crate::install_tree::{self, InstalledTree};
+use crate::install_tree::{self, InstalledTree, TreeAudit};
 use crate::lockfile::ProvenanceType;
 use crate::toolset::{ToolVersion, install_state};
 use crate::{dirs, env, file};
@@ -34,6 +35,25 @@ pub(super) fn other_copy_remains(tv: &ToolVersion, install_path: &Path) -> bool 
     .any(|path| path != install_path && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()))
 }
 
+/// Whether the installed copy of `tv` is the artifact the lockfile pins for this
+/// platform. A rolling version that moved upstream is then up to date: reinstalling
+/// it would install the pinned artifact again.
+fn is_pinned_artifact_installed(tv: &ToolVersion, platform_key: &str) -> bool {
+    let digest = |checksum: &str| {
+        let checksum = checksum.trim();
+        checksum
+            .strip_prefix("sha256:")
+            .unwrap_or(checksum)
+            .to_ascii_lowercase()
+    };
+    let pinned = tv
+        .lock_platforms
+        .get(platform_key)
+        .and_then(|info| info.checksum.as_deref());
+    let installed = install_state::read_checksum(&tv.install_path());
+    pinned.is_some_and(|pinned| installed.is_some_and(|i| digest(&i) == digest(pinned)))
+}
+
 /// Names of the cached entries of a version that describe one physical
 /// installation: bin paths and a plugin's `exec-env` can name its path. Each
 /// cache file gets a key suffix (`exec_env-<key>.msgpack.z`, vfox's
@@ -57,6 +77,30 @@ pub(super) fn forget_install_cache(tv: &ToolVersion) {
             let _ = remove_all_with_warning(entry.path());
         }
     }
+}
+
+/// With install verification on, whether the installed files are not the ones mise.lock
+/// records, for an install about to be replaced: a failed reinstall must not put it back.
+/// One with files the user added is put back, as `mise install` without `--force` keeps it.
+fn known_to_differ<B: Backend + ?Sized>(
+    backend: &B,
+    ctx: &InstallContext,
+    tv: &ToolVersion,
+) -> bool {
+    if !install_tree::enabled(ctx.verify) {
+        return false;
+    }
+    let differs = matches!(
+        backend.audit_installed_tree(tv),
+        TreeAudit::Differs { kept: None, .. } | TreeAudit::Unreadable { kept: None, .. }
+    );
+    if differs {
+        warn!(
+            "{}: the installed files differ from mise.lock or cannot be read, so they will not be kept if the reinstall fails",
+            tv.style()
+        );
+    }
+    differs
 }
 
 /// Whether uninstalling `install_path` goes through the root helper, as a
@@ -323,6 +367,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     // so its install dir already existing does NOT mean it's up-to-date.
     let rolling_reinstall = !ctx.force
         && backend.is_version_installed(&ctx.config, &tv, true)
+        && !is_pinned_artifact_installed(&tv, &backend.get_platform_key_for(&tv))
         && backend.is_rolling_version_outdated(&ctx.config, &tv).await;
 
     // Handle dry-run mode early to avoid plugin installation
@@ -439,7 +484,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
             tv.style()
         );
     }
-    let tree_differs = tree_check == InstalledTree::Differs;
+    let mut tree_differs = tree_check == InstalledTree::Differs;
     // A system install that this user cannot replace, because it cannot
     // write the install or the directory it is in (where removing it takes
     // sudo), is replaced through the elevated path, which stages the new
@@ -603,6 +648,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
             return crate::system_install::install(backend, ctx, tv).await;
         }
         force = true;
+        tree_differs = true;
         will_uninstall = true;
     }
 
@@ -620,7 +666,18 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     // while holding the slot lock, as the hook may itself invoke mise.
     let replacement = crate::tool_uninstall_hooks::claim_nix_slot(backend, &tv)?;
 
+    // Put back by its drop if anything fails before the new install is in
+    // place. An install whose files are not the ones mise.lock records is not
+    // worth keeping: a failed reinstall must not leave it in use.
+    let mut previous = None;
     if will_uninstall {
+        // `--force` and rolling reinstalls skipped the check above.
+        if !tree_differs && !known_to_differ(backend, &ctx, &tv) {
+            previous = PreviousInstall::set_aside(backend, &ctx.config, &tv).await;
+        }
+        if ctx.keep_unless_replaced && previous.is_none() {
+            bail!("the installed version could not be put back if the new install failed");
+        }
         // A reinstall runs no uninstall commands, and the old record goes with
         // the old files, so that a failed replacement is not left holding it.
         let install_path = tv.install_path();
@@ -671,7 +728,12 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     let mut tv = match crate::env::with_install_env(install_env, install).await {
         Ok(tv) => tv,
         Err(e) => {
-            backend.cleanup_install_dirs_on_error(&old_tv);
+            if previous.is_some() {
+                let _ = remove_all_with_warning(old_tv.cache_path());
+                backend.cleanup_install_dirs(&old_tv);
+            } else {
+                backend.cleanup_install_dirs_on_error(&old_tv);
+            }
             if restore_kept_symlink(&old_tv) {
                 backend.settle_restored_install(&ctx, &old_tv).await;
             }
@@ -721,6 +783,11 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         }
         return Err(err);
     }
+    // The new install is in place, and stays even when a step below fails.
+    if let Some(previous) = previous.take() {
+        previous.discard();
+    }
+    previous_install::remove_leftover(&install_path);
     // A prune scheduled for an earlier copy at this path does not apply to this
     // one, which can stay installed even when a step below fails.
     if let Err(err) = crate::tool_purgatory::forget_path(&install_path) {

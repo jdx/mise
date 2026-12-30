@@ -19,7 +19,7 @@ the same package. See [compatibility with `pipx:`](#compatibility-with-pipx).
 
 Install uv, or pipx. Add Python as well: pipx needs one to run, and installs
 from a [dependency graph](#dependency-locking) need an installed interpreter
-rather than one uv downloads. Without one, mise installs from the version alone
+rather than one uv downloads, unless you [let uv choose](#choosing-python). Without one, mise installs from the version alone
 unless you pass `--locked`, which fails instead. When `uv`, `pipx` or `python` is in your config,
 mise installs it before your Python tools. The [`with`](#with),
 [`expose`](#expose) and [`dependency_prereleases`](/dev-tools/backends/pypi.html#dependency-prereleases)
@@ -163,8 +163,9 @@ Run `mise lock` after editing a sidecar to accept its new digest before you use
 ### Requirements and limitations
 
 A dependency graph needs a published wheel for every dependency on the target
-Python and platform. `mise lock` and locked installs never build source
-distributions; a plain `mise install` falls back to a version-only uv install
+Python and platform. `mise lock` and locked installs build no source
+distributions except of the packages you name in
+[`allow_builds`](#allow-builds); a plain `mise install` falls back to a version-only uv install
 when it cannot produce a wheel-only graph.
 
 Git sources and pipx installs always use version-only locking, and pipx cannot
@@ -180,7 +181,8 @@ the selected interpreter. It resolves against the selected Python when mise has
 it installed, whether or not it is on `PATH`; for a per-tool `python` that is not
 installed yet, uv may download that version for the resolution unless
 [`offline`](/configuration/settings.html#offline) is set. Installs from a graph use the selected mise Python
-and do not download another. A locked install from a lockfile in format 2 or
+and do not download another; without a mise Python, uv's own variables can
+[let uv choose](#choosing-python). A locked install from a lockfile in format 2 or
 later fails if the tool's graph is missing; run `mise lock` to create it.
 
 The graph covers the Python range that every locked requirement supports,
@@ -197,7 +199,9 @@ To use another index for every tool, set
 passes its simple index to uv and pip for installs. The per-tool
 [`registry_url`](#registry-url) option does the same for one tool: version
 listing, dependency locking and installs. Simple-only indexes must provide
-`data-requires-python` metadata on the selected release's wheel links. Keep
+`data-requires-python` metadata on the selected release's wheel links, or on
+its source distribution when it has no wheels and [`allow_builds`](#allow-builds)
+names it. Keep
 registry credentials in the installer's environment or credential provider: a
 URL containing credentials or a query string cannot be recorded in the
 lockfile. When `uvx_args` or `pipx_args` do carry credentials in a URL, the
@@ -289,7 +293,14 @@ uv = "0.12.10"
 ```
 
 Graph-locked installs use the Python configured in mise, or the first one on
-`PATH` when mise manages none. For uv version-only installs, mise passes
+`PATH` when mise manages none. To let uv choose instead of `PATH`, set
+`UV_PYTHON`, `UV_PYTHON_PREFERENCE`, `UV_MANAGED_PYTHON` or
+`UV_NO_MANAGED_PYTHON`. With `UV_PYTHON_PREFERENCE=only-managed`, for example,
+uv uses a Python it manages and downloads one if needed, unless
+`UV_PYTHON_DOWNLOADS=never` or [`offline`](/configuration/settings.html#offline) is set. An existing
+install keeps its interpreter until you uninstall and reinstall the tool.
+
+For uv version-only installs, mise passes
 `--python <mise python>` to `uv tool install` when mise manages Python, so the
 tool's environment does not depend on a Python uv downloaded itself; pass your
 own `--python` in [`uvx_args`](/dev-tools/backends/pypi.html#uvx-args) to choose another. pipx uses its own
@@ -393,6 +404,7 @@ described under [tool options](/dev-tools/tool-options.html).
 | `with`                   | uv                        |
 | `expose`                 | uv 0.8.5 or later         |
 | `dependency_prereleases` | uv                        |
+| `allow_builds`           | uv, dependency graph      |
 | `indexes`                | uv, dependency graph      |
 | `sources`                | uv, dependency graph      |
 | `python`                 | uv and pipx               |
@@ -562,6 +574,37 @@ locking a graph and in version-only installs.
 [tools]
 "pypi:azure-cli" = { version = "latest", dependency_prereleases = "allow" }
 ```
+
+### `allow_builds` {#allow-builds}
+
+Name the packages a [dependency graph](#dependency-locking) may build from
+source, for a dependency that publishes no wheel for one of your platforms:
+
+```toml
+[tools]
+"pypi:some-tool" = { version = "1.0.1", allow_builds = ["regex"] }
+```
+
+A locked install still uses a wheel wherever one fits. Where none does, it builds
+a named package from the source distribution in the lockfile, at the locked
+version and checked against the locked hash. Any other package without a wheel
+fails the install. `allow_builds = true` allows every package. To build the tool
+itself, name it as well. Changing the option changes the tool's lock entry, so
+run `mise lock` after you do.
+
+A build runs the package's own code and needs its compiler and libraries on the
+machine. The lockfile does not record what the build itself needs, such as
+`setuptools`: uv resolves that during the install, from the same index and under
+the same [minimum release age](#minimum-release-age).
+
+`mise lock` first resolves the graph from wheels alone. Only if that fails does
+it consider source distributions of the named packages, and reading the metadata
+of one can run its build. In that second attempt uv rejects a named package that
+publishes only wheels, so name only packages you need to build. In
+[safe mode](/security.html#safe-mode), `mise lock` never builds.
+
+Version-only installs ignore this option, because uv and pipx already build
+source distributions there.
 
 ### `indexes` and `sources` {#indexes-and-sources}
 

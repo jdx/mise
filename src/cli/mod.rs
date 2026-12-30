@@ -504,7 +504,16 @@ impl Commands {
                 | Self::Status(_)
                 | Self::Usage(_)
                 | Self::Version(_)
-        )
+        ) && !self.is_completion_query()
+    }
+
+    /// Whether a completer started this command to list candidates, so it must only read.
+    fn is_completion_query(&self) -> bool {
+        match self {
+            Self::Bootstrap(cmd) => cmd.is_completion_query(),
+            Self::Daemons(cmd) => cmd.is_completion_query(),
+            _ => false,
+        }
     }
 
     /// Who ran this command, as far as trust is concerned: a shell integration runs some without
@@ -526,6 +535,7 @@ impl Commands {
     /// loads the current directory's config, which `trust` and `untrust` are
     /// deciding about and so must not load. `lock --check` only reads the
     /// lockfile, so it must not uninstall tools either, and `status` only reads.
+    /// A completion query runs when the user presses Tab.
     fn allows_tool_purgatory_auto_prune(&self) -> bool {
         !matches!(
             self,
@@ -543,6 +553,7 @@ impl Commands {
                 | Self::Untrust(_)
         ) && !matches!(self, Self::Lock(cmd) if cmd.check)
             && !matches!(self, Self::Nix(cmd) if cmd.is_store_gc() || cmd.is_lock_check())
+            && !self.is_completion_query()
     }
 
     /// Whether running this command is the user's decision to run the project's code. Asking for
@@ -671,6 +682,7 @@ fn allows_cache_auto_prune(command: Option<&Commands>, dry_run_requested: bool) 
     !dry_run_requested
         && !matches!(command, Some(Commands::Cache(_) | Commands::Status(_)))
         && !matches!(command, Some(Commands::Nix(cmd)) if cmd.is_store_gc() || cmd.is_lock_check())
+        && !command.is_some_and(Commands::is_completion_query)
 }
 
 fn has_dry_run_flag(args: &[String], allow_short: bool) -> bool {
@@ -689,22 +701,22 @@ fn get_global_flags(cmd: &usage_rs::Command<'_>) -> (Vec<String>, Vec<String>) {
     let mut flags_with_values = Vec::new();
     let mut boolean_flags = Vec::new();
 
-    for arg in cmd.flags {
-        let takes_value = arg.takes_value;
+    for arg in cmd.flags() {
+        let takes_value = arg.takes_value();
         let is_bool = !takes_value;
 
         if takes_value {
-            if let Some(long) = arg.longs.first() {
+            if let Some(long) = arg.longs().first() {
                 flags_with_values.push(format!("--{}", long));
             }
-            if let Some(short) = arg.shorts.first() {
+            if let Some(short) = arg.shorts().first() {
                 flags_with_values.push(format!("-{}", *short as char));
             }
         } else if is_bool {
-            if let Some(long) = arg.longs.first() {
+            if let Some(long) = arg.longs().first() {
                 boolean_flags.push(format!("--{}", long));
             }
-            if let Some(short) = arg.shorts.first() {
+            if let Some(short) = arg.shorts().first() {
                 boolean_flags.push(format!("-{}", *short as char));
             }
         }
@@ -729,10 +741,9 @@ fn get_all_run_flags(cmd: &usage_rs::Command<'_>) -> (Vec<String>, Vec<String>) 
 }
 
 fn get_value_taking_short_flags(cmd: &usage_rs::Command<'_>) -> Vec<(String, String)> {
-    cmd.flags
-        .iter()
-        .filter(|arg| arg.takes_value)
-        .filter_map(|arg| Some((*arg.shorts.first()? as char, *arg.longs.first()?)))
+    cmd.flags()
+        .filter(|arg| arg.takes_value())
+        .filter_map(|arg| Some((*arg.shorts().first()? as char, arg.longs().first()?)))
         .map(|(short, long)| (format!("-{short}"), format!("--{long}")))
         .collect()
 }
@@ -1104,7 +1115,7 @@ pub(crate) fn init_agent_trust(args: &[String]) {
                 _ => return,
             },
             usage_rs::Event::Flag { flag, .. }
-                if env_command && flag.longs.contains(&"require-trust") => {}
+                if env_command && flag.longs().contains("require-trust") => {}
             _ => continue,
         }
         crate::env::set_var(config_file::REQUIRE_EXPLICIT_TRUST_ENV, "agent");
@@ -1158,7 +1169,7 @@ fn cd_flag(args: &[String]) -> Option<PathBuf> {
             value: Some(value),
             ..
         } = event
-            && flag.longs.contains(&"cd")
+            && flag.longs().contains("cd")
         {
             cd = std::str::from_utf8(value).ok().map(PathBuf::from);
         }
@@ -1451,8 +1462,11 @@ impl Cli {
         validate_cd_path(&cli.cd)?;
         let mut command_local = command_local_settings(&cli_settings)?;
         // `mise status` promises a summary without the network, from startup on: the registry
-        // refresh and version aliases read this, not only the toolset it resolves.
-        if matches!(&cli.command, Some(Commands::Status(_))) {
+        // refresh and version aliases read this, not only the toolset it resolves. Pressing Tab
+        // must not wait on the network either.
+        if cli.command.as_ref().is_some_and(|command| {
+            matches!(command, Commands::Status(_)) || command.is_completion_query()
+        }) {
             command_local.offline = Some(true);
         }
         measure!("add_cli_matches", {
@@ -1735,10 +1749,19 @@ impl Cli {
     }
 }
 
+/// Whether the command only failed because a signal ended a build it was waiting for.
+fn stopped_by_signal() -> bool {
+    #[cfg(unix)]
+    return mise_util::wind_down::interrupted();
+    #[cfg(not(unix))]
+    false
+}
+
 async fn run_with_exit_signal<T>(
     command: impl std::future::Future<Output = Result<T>>,
     exit_signal: impl std::future::Future<Output = i32>,
 ) -> Result<T> {
+    tokio::pin!(exit_signal);
     tokio::select! {
         // The exit signal goes first: its first poll installs the SIGINT
         // handler, and a command polled before that can start a child while
@@ -1747,8 +1770,17 @@ async fn run_with_exit_signal<T>(
         // was ignored when it started, and mise then waits forever for a task
         // that never sees the Ctrl-C it passes on.
         biased;
-        code = exit_signal => Err(request_exit(code)),
-        result = command => result,
+        code = &mut exit_signal => Err(request_exit(code)),
+        result = command => match result {
+            // The exit signal is on its way then. Not so if Ctrl-C only stops what a command
+            // runs, as in `mise run`.
+            Err(err) if stopped_by_signal() => {
+                tokio::time::timeout(std::time::Duration::from_millis(100), exit_signal)
+                    .await
+                    .map_or(Err(err), |code| Err(request_exit(code)))
+            }
+            result => result,
+        },
     }
 }
 
@@ -2683,6 +2715,27 @@ mod tests {
         );
     }
 
+    /// Completion starts these when the user presses Tab, so they must only read.
+    #[test]
+    fn completion_queries_skip_updates_and_pruning() {
+        for args in [
+            &["mise", "daemons", "ls"][..],
+            &["mise", "bootstrap", "packages", "status"],
+        ] {
+            let maintains = |args: &[&str]| {
+                let command = parse_cli(args).unwrap().command.unwrap();
+                [
+                    command.allows_auto_update(),
+                    command.allows_tool_purgatory_auto_prune(),
+                    allows_cache_auto_prune(Some(&command), false),
+                ]
+            };
+            assert_eq!(maintains(args), [true; 3], "{args:?}");
+            let query = [args, &["--complete"]].concat();
+            assert_eq!(maintains(&query), [false; 3], "{query:?}");
+        }
+    }
+
     #[test]
     fn lock_check_does_not_allow_tool_purgatory_auto_prune() {
         let allows = |args: &[&str]| {
@@ -2924,13 +2977,12 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing command path {}", path.join(" ")))
             });
             let arg = command
-                .flags
-                .iter()
-                .find(|arg| arg.name == *arg_name)
+                .flags()
+                .find(|arg| arg.name() == *arg_name)
                 .unwrap_or_else(|| panic!("missing --{arg_name} on {}", path.join(" ")));
 
             assert!(
-                arg.longs.contains(alias),
+                arg.longs().contains(alias),
                 "missing visible --{alias} alias for --{arg_name} on {}",
                 path.join(" ")
             );
@@ -2948,25 +3000,23 @@ mod tests {
     #[test]
     fn config_target_aliases_do_not_shadow_another_short_flag() {
         fn check(command: &usage_rs::Command<'_>, path: &mut Vec<String>) {
-            for arg in command.flags {
-                for alias in arg.longs.iter().skip(1) {
+            for arg in command.flags() {
+                for alias in arg.longs().skip(1) {
                     // Only this vocabulary — an unrelated alias sharing a letter with some
                     // other flag is ordinary and not what this is about.
-                    if *alias != "file" && *alias != "path" {
+                    if alias != "file" && alias != "path" {
                         continue;
                     }
                     let short = alias.chars().next().unwrap();
-                    if let Some(owner) = command
-                        .flags
-                        .iter()
-                        .find(|other| other.key != arg.key && other.shorts.contains(&(short as u8)))
-                    {
+                    if let Some(owner) = command.flags().find(|other| {
+                        other.key() != arg.key() && other.shorts().contains(&(short as u8))
+                    }) {
                         panic!(
                             "mise {}: --{alias} aliases --{}, but -{short} is --{} — \
                              drop the alias or the collision",
                             path.join(" "),
-                            arg.name,
-                            owner.name
+                            arg.name(),
+                            owner.name()
                         );
                     }
                 }
@@ -3026,18 +3076,16 @@ mod tests {
     fn quiet_owns_the_mise_quiet_environment_binding() {
         let quiet = Cli::spec()
             .root
-            .flags
-            .iter()
-            .find(|flag| flag.flag.name == "quiet")
+            .flags()
+            .find(|flag| flag.flag().name() == "quiet")
             .expect("--quiet");
         let tool = Cli::spec()
             .root
-            .flags
-            .iter()
-            .find(|flag| flag.flag.name == "tool")
+            .flags()
+            .find(|flag| flag.flag().name() == "tool")
             .expect("--tool");
-        assert_eq!(quiet.env, Some("MISE_QUIET"));
-        assert_eq!(tool.env, None);
+        assert_eq!(quiet.env(), Some("MISE_QUIET"));
+        assert_eq!(tool.env(), None);
     }
 
     #[test]

@@ -118,9 +118,10 @@ request. Mark the job's commits as fixups instead, in either of two ways:
   fixup_authors = ["123456+relock-bot[bot]@users.noreply.github.com"]
   ```
 
-Fixups must sit on top of mise's commit, each with a single parent. A merge
-commit, or any commit that is not a fixup, still freezes the branch. With
-fixups on the branch:
+Fixups must sit on top of mise's commit, each with a single parent. Any other
+commit still freezes the branch, except a
+[clean merge of the base branch](/dev-tools/upgrade-prs.html#protecting-your-commits).
+With fixups on the branch:
 
 - A run whose update matches mise's commit (the same files with the same
   contents) leaves the branch, fixups included, as it is. A group's `verify`
@@ -130,8 +131,8 @@ fixups on the branch:
   commit or a fixup changed. The job then pushes its fix again, as it does
   after Renovate rebases.
 - A run with nothing to update leaves the branch as it is, even when the base
-  changed one of those files. The pull request closes as stale only once every
-  file mise's commit and the fixups changed matches the base.
+  changed one of those files. The pull request closes as stale only once merging
+  it, fixups included, would change nothing on the base.
 - The [rebase box](/dev-tools/update-automation.html#rebase-a-pull-request) replaces the fixups, just like any
   other commit.
 - With `automerge = true`, fixups count as commits besides mise's, so their
@@ -221,7 +222,7 @@ mise upgrade --pr --pr-security
 
 That run takes only packages for which [OSV.dev](https://osv.dev) lists an
 advisory that a release fixes. It covers the `cargo`, `npm`, `uv`, `bundler`,
-`go` and `github-actions` providers of your groups, or of the built-in ones. Add
+`go`, `composer`, `nuget` and `github-actions` providers of your groups, or of the built-in ones. Add
 `--dry-run` to see what it would open. For tools, run
 [`mise upgrade --vulnerable`](/cli/upgrade.html).
 
@@ -266,11 +267,11 @@ label `security`, which you can use to notify someone or to sort the list.
 - The group's settings apply: `exclude_packages`, `allowed_versions`, `bump`,
   `breaking`, `automerge`, `verify` and the release age, which
   [lets the fix through](/dev-tools/update-groups.html#security-fixes).
-- With `cargo` and `npm`, the run does not move a package with an advisory to a later
-  release that has one of its own, also when `bump` raises its requirement. For an npm
-  package that only other packages require, it can only warn. A crate moves to such a
-  release if `Cargo.lock` has it already for another crate, as Cargo keeps only one
-  compatible version.
+- With `cargo`, `npm`, `composer` and `nuget`, the run does not move a package with an
+  advisory to a later release that has one of its own, also when `bump` raises its
+  requirement. For an npm package that only other packages require, it can only warn. A
+  crate moves to such a release if `Cargo.lock` has it already for another crate, as
+  Cargo keeps only one compatible version.
 - With `uv` and `bundler`, the run stays within the requirements, also with `bump`:
   their package managers raise one to the newest release, not to the one with the fix.
   A fix past a requirement comes with the group's regular run. Until then the
@@ -354,8 +355,9 @@ groups or use the built-in ones:
 - **Waiting** lists newer releases that are too young for the group's
   `minimum_release_age`. A provider that refreshes its lockfile as a whole does
   not say which releases it held back, so only tools, actions, images, `bump`
-  updates and custom providers with a `plan` command are listed. Releases for `uv`
-  are not listed, because looking at one that is too young could run its build code.
+  updates and custom providers with a `plan` command are listed. Releases for `uv`,
+  `poetry` and `pip` are not listed, because looking at one that is too young could
+  run its build code.
 - **Waiting for a build** lists tools whose newer release has no build for a
   platform that `mise.lock` has. The group leaves those tools at their locked
   version and updates the others.

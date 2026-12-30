@@ -2,9 +2,9 @@
 //! `GOPROXY` or fixed-output URL cannot add a destination. An HTTP proxy of the user
 //! only carries the connections, as for other downloads.
 //! A package of mise's own nixpkgs needs no approval ([Approvals::public]).
-use super::super::fetches;
+use super::super::super::install;
+use super::super::{fetches, project::Project, quoted};
 use super::{Settings, SettingsExt};
-use futures_util::TryStreamExt;
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use jdix_nix_build::{
     BuildError, GoProxyRequest, GoRefusal, GoSettings, LocalBuildReceipt, LocalFlake, LocalPackage,
@@ -12,7 +12,7 @@ use jdix_nix_build::{
 };
 #[cfg(target_os = "linux")]
 use jdix_nix_build::{FlakeClosure, GoVendorPackage};
-use jdx_err::{Result, ensure, err};
+use jdx_err::{Report, Result, ensure, err};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -20,7 +20,44 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio_util::io::{StreamReader, SyncIoBridge};
+
+/// What jdix says, too, about a module that nobody approved.
+const UNAPPROVED: &str = "public Go proxy fetch requires host approval";
+
+/// `error` with how to approve Go modules, if it is that they are not approved. A shell
+/// from `[flake]` or `--flake` has no options for that. `project` and `name` are the flake
+/// and the shell that were selected.
+pub(in super::super) fn explain_layer(error: Report, project: &Project, name: &str) -> Report {
+    let unapproved = (error.chain()).any(|cause| cause.to_string().contains(UNAPPROVED));
+    if !unapproved {
+        return error;
+    }
+    let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
+    let command = dev_command(&dir.to_string_lossy(), project.explicit_path, name);
+    error.wrap_err(format!(
+        "the flake's shell needs Go modules that no cache has. [flake] and --flake can't \
+         approve them yet. Use `{command}` for modules whose names may be sent to \
+         proxy.golang.org"
+    ))
+}
+
+/// The command that approves Go modules for the shell `name` of the flake in `dir`, from any
+/// directory. A flake is always a local directory, never a URL, so it holds no login.
+fn dev_command(dir: &str, explicit_path: bool, name: &str) -> String {
+    let scheme = if explicit_path { "path:" } else { "" };
+    let name = match name {
+        "" | "default" => String::new(),
+        name => format!("#{name}"),
+    };
+    // A flake reference ends its path at either.
+    let (cd, dir) = if dir.contains(['#', '?']) {
+        (format!("cd {} && ", quoted(dir)), ".")
+    } else {
+        (String::new(), dir)
+    };
+    let flake = quoted(&format!("{scheme}{dir}{name}"));
+    format!("{cd}mise nix dev --public-go-module <MODULE>@<VERSION> {flake} -- <COMMAND>")
+}
 
 /// Explicit --public-go-module approvals on one command line.
 const MAX_MODULES: usize = 128;
@@ -128,9 +165,10 @@ impl Approvals {
 
     /// Which of the requested modules the public proxy may be asked for.
     fn choose(&self, requests: &[GoProxyRequest]) -> Result<PublicGoProxy, BuildError> {
-        let settings = self.settings.as_ref().ok_or_else(|| {
-            BuildError::Unsupported("public Go proxy fetch requires host approval".into())
-        })?;
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or_else(|| BuildError::Unsupported(UNAPPROVED.into()))?;
         settings
             .approve(requests, |_, _| false)
             .map_err(|refusal| BuildError::Unsupported(explain(&refusal)))
@@ -534,8 +572,7 @@ impl Http {
                 response.status()
             )));
         }
-        let stream = response.bytes_stream().map_err(io::Error::other);
-        Ok(SyncIoBridge::new(StreamReader::new(stream)))
+        Ok(install::body(response))
     }
 
     fn send(&self, url: reqwest::Url) -> io::Result<reqwest::Response> {
@@ -564,8 +601,7 @@ impl Http {
         })
         .map_err(io::Error::other)?;
         let host = url.host_str().unwrap_or_default().to_owned();
-        tokio::runtime::Handle::current()
-            .block_on(client.get(url).header("Accept-Encoding", "identity").send())
+        install::wait(client.get(url).header("Accept-Encoding", "identity").send())?
             .map_err(|error| unreachable_host(&host, route.as_ref(), error))
     }
 }
@@ -671,6 +707,26 @@ mod tests {
         let mut bytes = Vec::new();
         archive.read_to_end(&mut bytes).unwrap();
         bytes
+    }
+
+    #[test]
+    fn the_command_to_approve_modules_has_the_selected_shell() {
+        let flake = |dir, explicit, name| {
+            let command = dev_command(dir, explicit, name);
+            let (cd, rest) = command.split_once("mise nix dev ").unwrap();
+            let flake = rest
+                .strip_prefix("--public-go-module <MODULE>@<VERSION> ")
+                .and_then(|rest| rest.strip_suffix(" -- <COMMAND>"));
+            format!("{cd}{}", flake.unwrap())
+        };
+        assert_eq!(flake("/p", false, ""), "/p");
+        assert_eq!(flake("/p", false, "default"), "/p");
+        assert_eq!(flake("/p", false, "go"), "'/p#go'");
+        assert_eq!(flake("/p", true, "go"), "'path:/p#go'");
+        assert_eq!(flake("/a b", false, "it's"), r"'/a b#it'\''s'");
+        assert_eq!(flake("/$(x)", false, ""), "'/$(x)'");
+        assert_eq!(flake("/a#b", false, "go"), "cd '/a#b' && '.#go'");
+        assert_eq!(flake("/a?b", true, ""), "cd '/a?b' && path:.");
     }
 
     #[test]

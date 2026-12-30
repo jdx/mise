@@ -13,6 +13,8 @@ use crate::schema::refs;
 pub struct RemoteTomlConfig {
     /// local project directory sent to inventory hosts
     pub source: Option<PathBuf>,
+    /// OpenSSH client config file passed with `-F`, read instead of `~/.ssh/config` and the system-wide file
+    pub ssh_config: Option<PathBuf>,
     /// default ordered config environments loaded by remote bootstrap
     pub mise_env: Option<Vec<String>>,
     /// install the provisioned mise on inventory hosts instead of only staging it
@@ -209,6 +211,8 @@ pub struct RemoteHostTomlConfig {
     pub port: Option<u16>,
     /// SSH identity file
     pub identity_file: Option<PathBuf>,
+    /// OpenSSH client config file for this host, replacing `[bootstrap.remote] ssh_config`
+    pub ssh_config: Option<PathBuf>,
     /// host-specific local project directory to send
     pub source: Option<PathBuf>,
     /// ordered config environments loaded by remote bootstrap

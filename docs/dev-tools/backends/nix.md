@@ -286,10 +286,9 @@ Set `NIX_SSL_CERT_FILE = false` there to turn this off.
 
 <span id="tools-that-do-not-work"></span>
 
-- Packages with an unfree license, or marked broken or insecure in nixpkgs. See
-  [Unfree packages](#unfree-packages).
-- Packages missing from `cache.nixos.org`, unless you let mise
-  [build them](#build-tools).
+- Packages marked broken or insecure in nixpkgs.
+- [Unfree packages](#unfree-packages) and others missing from `cache.nixos.org`,
+  unless you let mise [build them](#build-tools).
 - Very large expressions that exceed mise's evaluation limits. The error
   reports when a package hits this limit.
 
@@ -327,32 +326,51 @@ learns their names, and checks them against the hash in nixpkgs. It respects `GO
 any name is sent. [Flakes](#local-builds) still need your approval for modules.
 
 `mise lock` never builds. `nix.local_builds = false` also forbids these builds.
-When the tool works, mise deletes the compilers and other inputs of the build, unless
+After the build, mise deletes its compilers and other inputs, unless
 `MISE_NIX_AUTO_GC=0` or `MISE_NIX_ROOT` is set. A finished build stays for at least 7 days
-after you last built or installed it, also if you uninstall the tool. After that, once no
-tool uses it, the automatic [cleanup](#cleanup) removes it; `mise nix store gc` does not. If
-mise is killed during a build, the next cleanup, the next build that starts, or
-`mise nix store gc` removes the files that the build has in mise's store. If it is killed
-later, while it deletes the inputs, only the automatic cleanup removes the rest.
+after you last built or installed it. After that, once no installed tool uses it, the
+[cleanup](#cleanup) removes it. If the whole folder of installed tools is missing, as with
+`MISE_INSTALLS_DIR` on a disk that is not mounted, the builds of its tools stay. If a
+finished build has no program to run, the install fails, and installing it again fails the
+same way without a new build until the cleanup has removed the old one. If mise is killed
+during a build or a cleanup, the next cleanup removes what is left in mise's store.
+`mise nix store gc` does all of this too.
 
-On macOS the build itself runs on until it is done, also after Ctrl-C, but mise does not
-use its result. Until then, installing the same tool again fails and says that the builder
+On macOS, a build whose mise was killed with `SIGKILL` runs on until it is done, but mise does
+not use its result. Until then, installing the same tool again fails and says that the builder
 may still run. After that it works, and builds from the start. The working copies in `/tmp`,
 in `/tmp/mise-pkg-build-*` and in a folder with a name of five characters, stay until mise
 builds the same package again.
 
 #### Unfree packages {#unfree-packages}
 
-nixpkgs refuses unfree, broken, and insecure packages unless its configuration
-allows them, and mise keeps that default for `nix:` tools. A setting to allow
-them would rarely help: `cache.nixos.org` does not have most of these packages, and
-[`build = true`](#build-tools) does not allow them either.
+`cache.nixos.org` does not have packages with an unfree license, so mise has to build them
+on your machine. Set [`build = true`](#build-tools) for the tool:
 
-mise also ignores `NIXPKGS_ALLOW_UNFREE` and Nix's own configuration files, so
+```toml
+[tools]
+"nix:claude-code" = { version = "latest", build = true }
+```
+
+Many of these are only downloaded from their maker and unpacked, which is quick. Others, such as
+`nix:terraform`, are compiled. mise never hosts or uploads the result.
+
+When it installs the tool, mise prints the license that nixpkgs gives for it, and for each
+unfree package that it needs. Whether you may use them is up to you: mise does not check that.
+It allows only these packages, each by its name. Without `build = true`, the install fails, and
+the error names the license.
+
+The [hosted catalog](#versions) has no unfree versions. For a tool that is not in it,
+`mise ls-remote` and `mise latest` show an unfree version also without the option. If such a tool
+becomes unfree in a newer version, `mise upgrade` fails without it, and the installed version stays.
+
+Packages that nixpkgs marks as broken or insecure stay refused, and mise has no option for them.
+
+mise ignores `NIXPKGS_ALLOW_UNFREE` and Nix's own configuration files, so
 your environment does not change which packages a project gets.
 
-To use an unfree package from nixpkgs, allow it by name in your project's
-[flake](#flakes). mise builds it locally if the cache does not have it:
+In a [flake](#flakes), allow an unfree package by name instead. mise builds it locally if the
+cache does not have it:
 
 ```nix
 {
@@ -536,6 +554,32 @@ these limits in mind when locking with mise:
   GitLab input can be locked, while `mise nix build` evaluates GitHub inputs
   and NixOS release archives).
 
+#### Separate pins below a dependency {#separate-pins}
+
+A dependency can say in its `flake.nix` that an input of its own dependency
+follows another one, for example `inputs.overlay.inputs.nixpkgs.follows =
+"nixpkgs"`. After an override with Nix or `jdix`, `flake.lock` can pin a separate
+nixpkgs there instead. Like Nix, mise uses the pin and warns:
+
+```text
+mise WARN  input 'dep/overlay/nixpkgs' of '~/src/app' is locked to 'github:NixOS/nixpkgs/<rev>', but the flake.nix of 'dep' has it follow 'dep/nixpkgs'. Run `mise nix update dep --flake /home/me/src/app` to update 'dep' and lock its inputs as declared
+```
+
+The `overlay` in this example may then use another nixpkgs than the author of
+`dep` intended. Every command that evaluates the flake or uses its shell warns
+once. In a terminal with `mise activate`, the prompt warns when it loads a
+[`[flake]`](#project-flake) shell, and commands that reuse this shell don't
+repeat it. A new terminal, another shell, or a changed `flake.lock` warns again.
+
+Without the warning, mise does not use the pin: with `--quiet` or
+`log_level = "error"`, commands refuse the lock and
+[`mise activate`](#project-flake) leaves the shell out until a prompt can warn.
+If your own `flake.nix` has the `follows`, a lock that differs from it is always
+an error.
+
+mise does not save an evaluation with such a pin, so commands evaluate the flake
+again each time, except for a [`[flake]`](#project-flake) shell that has not changed.
+
 ### Use a flake dev shell in a project {#project-flake}
 
 Name the flake's development shell in the project's `mise.toml`:
@@ -561,8 +605,10 @@ question. Read a flake from somebody else before you run them in its folder.
 
 From then on [`mise activate`](/cli/activate.html) loads the shell when you enter
 the project and unloads it when you leave, and `mise exec`, `mise run`, and
-`mise env` use it without a flag. A `flake.nix` without `[flake]` changes
-nothing.
+`mise env` use it without a flag. [Shims](/dev-tools/shims.html) and
+[command wrappers](/dev-tools/shims.html#command-wrappers) run their command with it
+too, so editors and scripts that use shims get it. A `flake.nix` without
+`[flake]` changes nothing.
 
 | `shell`      | Development shell                                     |
 | ------------ | ----------------------------------------------------- |
@@ -590,8 +636,9 @@ is off or because they run through a shim, behave like the prompt.
 **Code never runs on entry.** mise does nothing with the flake before you trust
 the project. The flake's `shellHook` does not run, and variables and functions
 that make programs load code, such as `BASH_ENV`, `PAGER`, and `LD_PRELOAD`, are
-left out and listed in a warning. To run the hook, ask for it for one command
-with [`mise exec --flake --hook`](#flake-layer).
+left out. mise lists them when it prepares the shell and when you enter the
+project. To run the hook, ask for it for one command with
+[`mise exec --flake --hook`](#flake-layer).
 
 `MISE_FLAKE` selects a shell for a whole terminal, whatever project you are in.
 It takes the same reference as `--flake` and, like it, goes
@@ -614,14 +661,40 @@ mise shell --unset --flake  # back to what the project selects
   used it for 30 days. If you prepare more shells than mise has room for, the
   ones that were prepared earlier can need another `mise install`.
 - Some flakes read or list a whole directory, such as `src = ./.`, or read their
-  own Git revision. Commands check those again on every run, and the prompt can
-  miss changes there. It also does not notice files you add to or remove from
-  the Git index.
+  own Git revision. Commands compare the whole source for those on every run, and
+  evaluate the flake again if it changed. The prompt can miss changes there. It
+  also does not notice files you add to or remove from the Git index.
 - A task with `sources` does not run again just because the shell changed, as
   with a tool that `mise.lock` updates. Add `flake.nix` and `flake.lock` to its
   `sources` if its outputs depend on the shell.
 - Commands and tasks with [sandbox](/sandboxing.html) restrictions run without
   the shell, with a warning.
+
+**What is checked when.** mise verifies every package of the shell when it
+downloads or builds it, and all of them again on each `mise install`. Other
+commands don't check the package files:
+
+| Command                             | Evaluates the flake          | Checks the package files               |
+| ----------------------------------- | ---------------------------- | -------------------------------------- |
+| Prompt of `mise activate`           | Never                        | Never                                  |
+| `mise exec`, `mise run`, `mise env` | If something it read changed | Only if they have to prepare the shell |
+| `mise install`                      | If something it read changed | Always                                 |
+
+Commands have to prepare the shell if it is another one than before, if
+[`nix.local_builds`](/dev-tools/backends/nix.html#nix.local_builds) changed or mise was
+updated, and with `--hook`. A flake that fetches sources which `flake.lock` doesn't
+have is evaluated by every command that compares the source.
+
+If a program of the shell stopped working, for example after a disk error, run
+`mise install`. It finds files that changed and replaces them. If the damage is in
+a package that mise built itself, it stops and says which file to delete so that
+the package is built again.
+
+An edit that doesn't change the shell, such as one in a README, doesn't prepare
+it again. The shell is the same if the evaluation gives the same derivation, so
+this also covers everything that the shell takes from the project. `mise install`
+after such an edit does prepare it again, and also builds the packages again that
+are not in the cache.
 
 ### Add a flake dev shell to one command {#flake-layer}
 
@@ -746,8 +819,12 @@ Like Nix, `mise nix build`, `mise nix run`, `mise nix dev`, and `--flake`
 download every available object from `cache.nixos.org`, fetch uncached fixed
 outputs (such as source tarballs) over HTTPS and verify their pinned hashes,
 and build remaining derivations locally in a sandbox with no network,
-credentials, or home directory (Bubblewrap on Linux, Seatbelt on macOS). mise
-lists what it plans to download and build before starting.
+credentials, or home directory (Bubblewrap on Linux, Seatbelt on macOS). Before
+starting, mise lists what it plans to download and says how many packages it
+builds. It then names each build as it starts. A build that runs for long shows
+the last line of its output from time to time. If a build fails, mise shows the
+last lines and where the whole log is. To see all output, use `--verbose`. mise
+only gets the first 64 KiB of a line, and says so where the rest is missing.
 
 There is one exception to the missing network: dependencies that mise cannot
 download itself, such as npm packages, are downloaded by their own builder and
@@ -910,16 +987,66 @@ mise 2026.12.21 or older made stay until a newer mise uses them again.
 So the first cleanup after you remove a tool usually frees nothing. It only notes which
 objects are unused, and a cleanup at least 7 days later removes them.
 
-Cleanup of store objects needs a store on ext4, XFS or APFS. On another file system, such as
-Btrfs, ZFS or the overlay of a container, `mise nix store gc` stops with an error, and the
+Cleanup of store objects needs a store on ext4, XFS, Btrfs, ZFS, F2FS, tmpfs or APFS. On another file
+system, such as NFS or the overlay of a container, `mise nix store gc` stops with an error, and the
 automatic cleanup only removes old build outputs and local builds. Tools install and run there as usual, but
-unused packages stay on disk.
+unused packages stay on disk. In a container, put mise's data directory
+and `~/.mpkg` on a volume.
 
 [`mise nix store gc`](/cli/nix/store/gc.html) runs store cleanup on demand with
 the same 7-day grace period, removing up to 32 objects per store per run. It also removes and
-lists all old local builds that the automatic cleanup would remove over time.
+lists everything else that the automatic cleanup would remove over time: unused build outputs,
+old local builds and the inputs of [built tools](#build-tools).
 `--dry-run` only counts the objects and lists the builds, without deleting anything or advancing
 the grace timer. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
+
+If you need the space now, `--now` removes everything that nothing uses at this moment, without
+the 7 days and the limit:
+
+```sh
+mise nix store gc --now --dry-run
+mise nix store gc --now
+```
+
+The first command lists each package with its size, and old builds without one. If a package is
+damaged, it only counts them. Installed tools can share files with the packages, so
+less can become free. `--now` uses the same locks and checks as the other cleanups: what installed tools, projects
+and flake shells need stays, and it stops with an error while another mise command or a program in a flake shell is
+running. Exit programs that you started from a tool before you uninstalled it, as they
+can stop working. It also removes old local builds without the 7 days, but keeps the last one of each project.
+Every output of `mise nix build` without an `--out-link` goes too, even one that you just built.
+Outputs from mise versions that kept no record of them stay.
+
+If mise is killed, or the computer loses power, while a Nix build, program or shell runs, mise
+can't know whether parts of it still run and use the store. Cleanup then stops until you delete
+the file that the error names. Before you do, close every program that mise started from the Nix
+store and let other mise commands finish, or restart the computer.
+
+After a restart, mise ignores and removes such a file by itself, but only if it is certain that
+it's still the same computer and that the store is on a local disk (ext4, XFS or APFS). It is
+not certain in most containers, on a network or shared folder, without a valid
+`/etc/machine-id` on Linux, or for a file that an older mise left. Delete the file yourself then.
+
+If a file like this is older than a day and no mise command uses the store, mise warns about it
+at most once a day.
+
+On Linux, Ctrl+C, `SIGTERM` and `SIGHUP` end a build in order. mise then removes the file if it can
+confirm that everything has ended. Otherwise the file stays, and you clear it as described above. On
+macOS they end the builder and remove its folders in `/tmp`, but the file always stays, as a process
+that detached itself can't be found there. A second signal exits without waiting for the build.
+
+`mise nix run` passes `SIGTERM` and `SIGHUP` on to the program and waits until it has ended,
+however long that takes. So does `mise nix dev` on Linux. If the program ignores the signal, send
+it again to make mise exit without waiting (`SIGHUP` only after a second). The file then stays.
+Closing the terminal ends both in order as well. If the program leaves something running in the
+background on Linux, mise removes the file once that has ended too.
+
+On macOS, the file always stays after such a signal or a closed terminal, because mise can't be sure
+there that everything the program started has ended. This is the case for `mise nix run`, and for
+`mise nix dev` with your own `/nix/store`. `mise nix run` prints the command that deletes the file,
+and `mise nix store gc` prints it too. After a restart, mise removes the file by itself as described
+above. The copy of the program that `mise nix run` made stays as well, in the folder that it names.
+mise doesn't remove that folder later, so delete it when nothing uses it any more.
 
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
 removed as usual, and a warning names it and says [what to do](#repair). The same happens to
@@ -986,7 +1113,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | Path too long / `prefix cannot fit`           | Set `MISE_NIX_ROOT` to a short private directory you own outside `/nix` and mise's directories (for example `/mise`).                                   |
 | Tool cannot find files in its own `share`     | Installs from mise 2026.12.20 and earlier link only `bin`. Run `mise install nix:<tool>` once to add the other folders. It doesn't reinstall.           |
 | `other users can write to` a folder           | A Nix store needs parent folders that only you or root can change. Run the `chmod` from the message, or use a folder elsewhere.                         |
-| Cleanup removes nothing                       | Unused store objects stay for 7 days, and their cleanup needs ext4, XFS or APFS. See [Remove tools and reclaim space](#cleanup).                        |
+| Cleanup removes nothing                       | Unused store objects stay for 7 days, and their cleanup doesn't work on every file system. See [Remove tools and reclaim space](#cleanup).              |
 | Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 4 GiB of memory).                                                    |
 | Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.                  |
 | Store `is not owned by` this installation     | `rm -rf` on mise's data leaves read-only packages. The message has a command to remove them. `mise implode` deletes all data properly.                  |

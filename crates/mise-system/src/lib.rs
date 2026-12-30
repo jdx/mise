@@ -357,6 +357,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
 
         let remote = lower.remote;
         or(&mut self.remote.source, remote.source);
+        or(&mut self.remote.ssh_config, remote.ssh_config);
         or(&mut self.remote.mise_env, remote.mise_env);
         or(&mut self.remote.install_mise, remote.install_mise);
         or(&mut self.remote.copy_links, remote.copy_links);
@@ -3214,7 +3215,13 @@ fn package_sources_from_config_files(
 ) -> Vec<(&'static str, ManagerPackageOptions)> {
     let mut out = vec![];
     let sources = apt_sources_from_config_files(config_files);
-    if !sources.is_empty() {
+    if cfg!(target_os = "android") {
+        // They are written under /etc/apt for Debian and Ubuntu packages, which
+        // cannot run in Termux. Skipped so a shared config still applies.
+        if !sources.is_empty() {
+            debug!("[bootstrap.apt.sources] skipped (not supported on android)");
+        }
+    } else if !sources.is_empty() {
         out.push(("apt", ManagerPackageOptions::Apt { sources }));
     }
     let repos = dnf_repos_from_config_files(config_files);
@@ -5265,8 +5272,8 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
     }
 
     /// A source declared absent is removed even once no apt package is left in
-    /// the config.
-    #[cfg(unix)]
+    /// the config. Android skips apt sources.
+    #[cfg(all(unix, not(target_os = "android")))]
     #[test]
     fn absent_apt_source_runs_apt_without_packages() -> Result<()> {
         let apt = |toml: &str| -> Result<Option<ManagerPackages>> {

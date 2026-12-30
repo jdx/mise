@@ -28,6 +28,7 @@ pub(crate) mod slots;
 
 pub use layer::{FlakeLayer, Prepare, last_layer, prepare_layer};
 pub(crate) use prepared::{activate, watched_by};
+pub use slots::Inputs;
 
 /// Per-invocation opt-ins. None are persisted in the shell receipt.
 #[derive(Clone, Copy, Default)]
@@ -257,6 +258,8 @@ impl Session<'_> {
         // scratch setup succeeds).
         #[cfg(target_os = "linux")]
         let status = {
+            // Until the marker is gone, so that an interrupted mise also removes it.
+            let _program = runtime::interrupt::program(true)?;
             let running = lease.before_launch()?;
             let result = match (&workspace, self.options.shell_hook) {
                 (Some(source), true) => {
@@ -300,7 +303,9 @@ impl Session<'_> {
                     return Err(err).wrap_err("running the trusted development command");
                 }
             };
-            running.finish()?;
+            if !runtime::program_left(status) {
+                running.finish()?;
+            }
             // Bubblewrap's own status if it can't start.
             if status.code() == Some(1)
                 && let inputs = plan.inputs().map(|object| object.path.as_path())
@@ -459,6 +464,14 @@ impl Session<'_> {
         .into())
     }
 
+    /// The name of the folder with this shell's local build, if it has one.
+    fn local_build(&self) -> Result<Option<String>> {
+        Ok(match self.local_pinned() {
+            true => Some(hex::encode(self.local_key()?)),
+            false => None,
+        })
+    }
+
     /// The shell that its local builds are of, whatever the sources.
     fn origin(&self) -> Result<super::generation::Origin> {
         super::generation::Origin::new(
@@ -561,7 +574,18 @@ impl Session<'_> {
         )?
         .with_origin(self.origin()?);
         if let Some((receipt, store, builds)) = entry.existing()? {
-            return self.restore_receipt(&receipt, client, (&store, &builds), offline);
+            return self
+                .restore_receipt(&receipt, client, (&store, &builds), offline)
+                .map_err(|err| {
+                    // An input that is missing or wrong is not a fault of the build.
+                    let hint = match err.is::<super::inputs::Unverified>() {
+                        true => String::new(),
+                        false => entry.rebuild_hint(&err),
+                    };
+                    err.wrap_err(format!(
+                        "cannot use the finished local build of this shell{hint}"
+                    ))
+                });
         }
         ensure!(!offline, OFFLINE_LOCAL_MISS);
         ensure!(
@@ -569,6 +593,8 @@ impl Session<'_> {
             "could not verify the build sandbox"
         );
         let inputs = super::inputs::for_plan(self.snapshot, self.cache, closure, offline)?;
+        // Until the last statement, so that an interrupted mise also cleans up.
+        let _build = runtime::interrupt::build()?;
         let (mut work, store, builds) = entry.stage()?;
         let recorded = self
             .snapshot
@@ -584,12 +610,14 @@ impl Session<'_> {
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         work.disable_cleanup(true);
-        let realized = recorded.realize_dev_shell_trusted_with_downloads(
-            closure,
-            // Only reviewed public modules reach the Go proxy. Every
-            // other fixed output is downloaded by its pinned hash.
-            go::upstream(self.go, &builds, go::get, runtime::download),
-        );
+        let realized = super::build_output::reported(|| {
+            recorded.realize_dev_shell_trusted_with_downloads(
+                closure,
+                // Only reviewed public modules reach the Go proxy. Every
+                // other fixed output is downloaded by its pinned hash.
+                go::upstream(self.go, &builds, go::get, runtime::download),
+            )
+        });
         if running.finish_if_stopped(&realized)? {
             work.disable_cleanup(false);
         }

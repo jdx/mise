@@ -59,7 +59,7 @@ mod elf_glibc;
 mod enablement;
 pub(crate) mod expr_env;
 mod external_plugin_cache;
-pub(crate) mod gem;
+pub mod gem;
 pub(crate) mod git_refs;
 pub(crate) mod github;
 pub(crate) mod go;
@@ -89,6 +89,7 @@ pub mod pipx;
 pub mod platform_target;
 mod platform_tokens;
 mod postinstall;
+mod previous_install;
 mod release_age;
 pub(crate) mod release_dates;
 mod remote_versions;
@@ -486,6 +487,38 @@ mod tests {
             Ok(tv)
         }
     }
+}
+
+/// The default [`Backend::dependency_toolset_of`]: the dependencies as the config
+/// selects them. Apart from the trait so that an override can start from it.
+async fn configured_dependency_toolset<B: Backend + ?Sized>(
+    backend: &B,
+    config: &Arc<Config>,
+    only: Option<&str>,
+) -> jdx_err::Result<Toolset> {
+    let dependencies = backend
+        .get_all_dependencies(true)?
+        .into_iter()
+        .map(|ba| ba.short)
+        .filter(|short| only.is_none_or(|only| short == only))
+        .collect();
+    let mut ts: Toolset = config
+        .get_tool_request_set()
+        .await?
+        .filter_by_tool(dependencies)
+        .into();
+    // Dependency envs only need PATH entries for tools that are already
+    // available. Resolving offline avoids applying global release-age
+    // cutoffs to helper tools like node/npm while querying another backend.
+    ts.resolve_with_opts(
+        config,
+        &ResolveOptions {
+            offline: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(ts)
 }
 
 #[async_trait]
@@ -1840,6 +1873,11 @@ pub trait Backend: Debug + Send + Sync {
                 // request. The request's version slot is a compatibility link that
                 // can point at only one variant, so it is not consulted.
                 if crate::install_layout::resolver::governs(tv) {
+                    return check_path(&tv.install_path(), check_symlink);
+                }
+                // An npm tool with a `node` or `with` option is its own copy of the
+                // version, which the plain one does not stand for.
+                if tv.has_npm_variant_option() {
                     return check_path(&tv.install_path(), check_symlink);
                 }
                 // A Version request names its directory after the version as written,
@@ -3321,12 +3359,49 @@ pub trait Backend: Debug + Send + Sync {
         versions.into_iter().find(|v| v.version == version)
     }
 
+    /// Whether the remote listing says `version` is a rolling release, whose
+    /// artifact changes while its name stays (`nightly`).
+    async fn is_rolling_version(
+        &self,
+        config: &Arc<Config>,
+        version: &str,
+    ) -> jdx_err::Result<bool> {
+        Ok(self.rolling_version_info(config, version).await?.is_some())
+    }
+
+    /// `version` from the remote listing when it is a rolling release. The
+    /// version is already chosen, so pre-releases are not left out: a channel
+    /// named `master` or `snapshot` counts as one.
+    async fn rolling_version_info(
+        &self,
+        config: &Arc<Config>,
+        version: &str,
+    ) -> jdx_err::Result<Option<VersionInfo>> {
+        let resolved_opts = config.resolve_tool_opts_with_overrides(self.ba()).await?;
+        let mut opts = resolved_opts.effective().clone();
+        opts.opts
+            .insert("prerelease".to_string(), toml::Value::Boolean(true));
+        Ok(self
+            .list_remote_versions_with_info_with_selection_options(config, &opts, false)
+            .await?
+            .into_iter()
+            .find(|v| v.rolling && v.version == version))
+    }
+
     /// Whether the backend's installer updates an already installed rolling
     /// version in place. When it does, a rolling reinstall skips the uninstall
     /// that would otherwise precede it, so a failed install leaves the old
     /// version usable (rustup shares one toolchain between projects).
     fn updates_rolling_version_in_place(&self) -> bool {
         false
+    }
+
+    /// Whether the install of `tv` works again once its directory is moved away
+    /// and back, with its uninstall run in between. A reinstall then keeps it
+    /// until the new one is in place. Not so when uninstalling changes
+    /// something outside that directory.
+    async fn can_restore_install(&self, _config: &Arc<Config>, _tv: &ToolVersion) -> bool {
+        true
     }
 
     /// Check if a rolling version has changed (by comparing checksums)
@@ -3347,9 +3422,8 @@ pub trait Backend: Debug + Send + Sync {
         }
 
         // Get the latest version info
-        let version_info = match self.get_version_info(config, &version).await {
-            Some(v) if v.rolling => v,
-            _ => return false, // Not rolling or not found
+        let Ok(Some(version_info)) = self.rolling_version_info(config, &version).await else {
+            return false; // Not rolling or not found
         };
 
         // The versions host carries the platform-independent rolling bit, but
@@ -3738,6 +3812,10 @@ pub trait Backend: Debug + Send + Sync {
         }
         self.uninstall_version_unlocked(config, tv, pr, false)
             .await?;
+        // Not before: if the removal fails, this can be the only copy that works.
+        if previous_install::remove_leftover(&tv.install_path()) {
+            self.cleanup_empty_installs_dir(tv);
+        }
         Ok(true)
     }
     async fn uninstall_version_unlocked(
@@ -3784,7 +3862,7 @@ pub trait Backend: Debug + Send + Sync {
             self.check_install_resources(tv)?;
             // A removal in progress leaves a directory that is not the install it was, which a
             // check that takes no lock must not read as complete; the marker is cleared below.
-            install_state::mark_incomplete(tv.ba(), &tv.state_key())?;
+            install_state::mark_incomplete(tv.ba(), &tv.state_key(), &install_path)?;
         }
         let removed_with_sudo = if dryrun {
             false
@@ -3953,7 +4031,7 @@ pub trait Backend: Debug + Send + Sync {
         // write is what reports it, naming the path.
         let was_incomplete = install_state::is_incomplete(tv.ba(), &tv.state_key());
         self.check_install_resources(tv)?;
-        install_state::mark_incomplete(tv.ba(), &tv.state_key())?;
+        install_state::mark_incomplete(tv.ba(), &tv.state_key(), &tv.install_path())?;
         // An incompatible install may be replaced without a prior uninstall.
         self.cleanup_install_resources(tv)?;
         // An identity-layout receipt lives outside the directory about to be
@@ -4049,7 +4127,7 @@ pub trait Backend: Debug + Send + Sync {
             .await
             && self.verify_repaired_install(ctx, tv).await.is_ok();
         if !usable {
-            let _ = install_state::mark_incomplete(tv.ba(), &tv.state_key());
+            let _ = install_state::mark_incomplete(tv.ba(), &tv.state_key(), &tv.install_path());
         }
     }
 
@@ -4079,29 +4157,7 @@ pub trait Backend: Debug + Send + Sync {
         config: &Arc<Config>,
         only: Option<&str>,
     ) -> jdx_err::Result<Toolset> {
-        let dependencies = self
-            .get_all_dependencies(true)?
-            .into_iter()
-            .map(|ba| ba.short)
-            .filter(|short| only.is_none_or(|only| short == only))
-            .collect();
-        let mut ts: Toolset = config
-            .get_tool_request_set()
-            .await?
-            .filter_by_tool(dependencies)
-            .into();
-        // Dependency envs only need PATH entries for tools that are already
-        // available. Resolving offline avoids applying global release-age
-        // cutoffs to helper tools like node/npm while querying another backend.
-        ts.resolve_with_opts(
-            config,
-            &ResolveOptions {
-                offline: true,
-                ..Default::default()
-            },
-        )
-        .await?;
-        Ok(ts)
+        configured_dependency_toolset(self, config, only).await
     }
 
     async fn dependency_which(&self, config: &Arc<Config>, bin: &str) -> Option<PathBuf> {

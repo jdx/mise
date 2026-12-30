@@ -50,6 +50,25 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/tags/release
 }
 
 #[test]
+fn finds_files_deleted_from_the_working_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let run = |args: &[&str]| {
+        let status = Command::new("git").args(args).current_dir(root).status();
+        assert!(status.unwrap().success(), "git {args:?} failed");
+    };
+    run(&["-c", "init.defaultBranch=main", "init", "-q"]);
+    std::fs::write(root.join("file"), "x\n").unwrap();
+    run(&["add", "."]);
+
+    let git = Git::new(root);
+    std::fs::write(root.join("file"), "changed\n").unwrap();
+    assert!(!git.has_deleted_files().unwrap());
+    std::fs::remove_file(root.join("file")).unwrap();
+    assert!(git.has_deleted_files().unwrap());
+}
+
+#[test]
 fn reads_files_from_the_merge_base_and_head() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

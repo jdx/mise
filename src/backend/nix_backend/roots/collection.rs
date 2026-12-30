@@ -5,13 +5,18 @@ use super::{
     short_root, validate_root,
 };
 use crate::config::Settings;
+use crate::daemons::prune::human_size;
 use crate::dirs;
+#[cfg(target_os = "linux")]
+use jdix_lib::nix::gc::{FilesystemSupport, filesystem_support};
 use jdix_lib::nix::{
     Client, Object,
-    gc::{Collected, Registry, Root, RootKind},
+    gc::{Collected, Entry, Inventory, Registry, Root, RootKind},
 };
-use jdx_err::{Result, WrapErr, ensure};
-use std::fs::{self, File};
+use jdx_err::{Result, WrapErr, ensure, err};
+#[cfg(target_os = "linux")]
+use nix::sys::statfs::FsType;
+use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -26,18 +31,34 @@ mod tests;
 
 const GRACE: u64 = 7 * 24 * 60 * 60;
 const BATCH: usize = 32;
+/// For messages.
+const CLEANABLE: &str = if cfg!(target_os = "macos") {
+    "APFS"
+} else {
+    "ext4, XFS, Btrfs, ZFS or F2FS, which in a container is a volume on one"
+};
 
 impl NixRoot {
     /// Only for dedicated managed roots. External consumers must participate
     /// in the same registry from before lookup through their last use.
-    pub fn prune_store(dry_run: bool) -> Result<()> {
+    ///
+    /// With `now`, everything goes that nothing uses, not only what an earlier cleanup saw
+    /// unused 7 days before. Every lock and check is the same.
+    pub fn prune_store(dry_run: bool, now: bool) -> Result<()> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
         ensure!(
             std::env::var_os("MISE_NIX_ROOT").is_none(),
             "cannot collect a custom MISE_NIX_ROOT"
         );
         // First, as this works on every file system.
-        let builds = super::super::flake::collect_local_builds(dry_run)?;
+        let builds = super::super::flake::collect_local_builds(dry_run, now);
+        // An error there is no reason to keep the unused objects of a store.
+        let store = Self::prune_objects((dry_run, now), *builds.as_ref().unwrap_or(&true));
+        both(builds.map(drop), store)
+    }
+
+    /// With `builds`, there are local builds, so a missing store is nothing to mention.
+    fn prune_objects((dry_run, now): (bool, bool), builds: bool) -> Result<()> {
         let client = Client::default();
         let purpose = Purpose::Cleanup(check_volume);
         let stores = Stores::lock(&dirs::DATA, &short_root()?, &client, purpose)?;
@@ -45,20 +66,34 @@ impl NixRoot {
             info!("No managed Nix store found");
         }
         for store in &stores.managed {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let path = store.path.display();
             let found = if dry_run {
                 let found = store
-                    .preview(&client, now)
+                    .preview(&client, time)
                     .wrap_err_with(|| format!("cannot verify Nix inventory at {path}"))?;
+                if now {
+                    for (name, size) in store.unused(&client, time, &found) {
+                        info!("{path} [dryrun] {name} ({})", human_size(size));
+                    }
+                    info!("{path} [dryrun] {}", total(&found));
+                    store.warn_kept(&client, &found);
+                    continue;
+                }
                 info!(
                     "{path} [dryrun] up to {} unused Nix objects. A cleanup without --dry-run removes those that an earlier one saw unused at least 7 days before, up to {BATCH} per run",
                     found.objects
                 );
                 found
+            } else if now {
+                let found = store
+                    .reclaim_all(&client, time)
+                    .wrap_err_with(|| format!("cannot complete Nix cleanup at {path}"))?;
+                info!("{path} removed {}", total(&found));
+                found
             } else {
                 let found = store
-                    .reclaim(&client, now)
+                    .reclaim(&client, time)
                     .wrap_err_with(|| format!("cannot complete Nix cleanup at {path}"))?;
                 info!("{path} removed {}", removed(found.objects));
                 found
@@ -71,12 +106,29 @@ impl NixRoot {
     }
 }
 
+/// Tools share files with the store, so less can become free.
+fn total(found: &Collected) -> String {
+    format!(
+        "{} unused Nix objects, up to {}",
+        found.objects,
+        human_size(found.nar_bytes)
+    )
+}
+
+/// With both errors in one, as a warning is not shown with --quiet.
+fn both(first: Result<()>, second: Result<()>) -> Result<()> {
+    match (first, second) {
+        (Err(first), Err(second)) => Err(err!("{first:#}\n{second:#}")),
+        (first, second) => first.and(second),
+    }
+}
+
 fn removed(count: usize) -> String {
     if count >= BATCH {
         format!("{count} Nix objects, the most for one run. Another run may remove more")
     } else {
         format!(
-            "{count} Nix objects. An unused one stays until 7 days after a cleanup first saw it unused"
+            "{count} Nix objects. An unused one stays until 7 days after a cleanup first saw it unused, or until you run this with --now"
         )
     }
 }
@@ -101,7 +153,7 @@ fn exclusive(path: &Path) -> Result<File> {
 #[derive(Clone, Copy)]
 enum Purpose {
     /// Cleanup trusts inode numbers across runs, so it checks the volume
-    /// (tests pass a check that accepts their tmpfs), and it needs every
+    /// (tests pass a check that accepts any), and it needs every
     /// receipt as a root.
     Cleanup(fn(&Path, &File) -> Result<()>),
     /// Repair takes the same locks to set one object aside. It reads no
@@ -267,18 +319,76 @@ impl Store {
             .map_err(crate::backend::nix_backend::gc::name_repair)
     }
 
+    /// The names and sizes of what [Self::preview] `found`. Empty if they can't be told, as
+    /// jdix lists nothing in a store with a damaged object.
+    fn unused(&self, client: &Client, now: u64, found: &Collected) -> Vec<(String, u64)> {
+        let list = || -> io::Result<Vec<(String, u64)>> {
+            let objects = self.registry.objects(client)?;
+            let entries: Vec<_> = (objects.iter())
+                .map(|object| Entry {
+                    object,
+                    unreferenced_since: None,
+                })
+                .collect();
+            let inventory = Inventory {
+                complete: true,
+                entries: &entries,
+                roots: &self.roots()?,
+            };
+            let plan = self.registry.plan(&inventory, now, 0)?;
+            Ok((plan.candidate_order().ordered.iter())
+                .map(|object| {
+                    let name = object.store_path.rsplit('/').next().unwrap_or_default();
+                    // Without the hash.
+                    let name = name.split_once('-').map_or(name, |(_, name)| name);
+                    (name.to_owned(), object.nar_size)
+                })
+                .collect())
+        };
+        let mut list = match list() {
+            Ok(list) if list.len() == found.objects => list,
+            Ok(_) => return Vec::new(),
+            Err(e) => {
+                debug!("cannot list the unused Nix objects: {e}");
+                return Vec::new();
+            }
+        };
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        list
+    }
+
     fn reclaim(&self, client: &Client, now: u64) -> Result<Collected> {
-        self.reclaim_batch(client, now, BATCH)
+        self.reclaim_batch(client, now, GRACE, BATCH)
+    }
+
+    /// Without the days of grace, and until nothing is left.
+    fn reclaim_all(&self, client: &Client, now: u64) -> Result<Collected> {
+        let mut all = Collected::default();
+        loop {
+            let found = self.reclaim_batch(client, now, 0, BATCH)?;
+            all.kept = found.kept;
+            if found.objects == 0 {
+                return Ok(all);
+            }
+            all.objects += found.objects;
+            all.nar_bytes += found.nar_bytes;
+        }
     }
 
     /// An object that fails its check is kept and listed, and the rest is
     /// removed. An unreadable record, root or lock still ends the pass.
-    fn reclaim_batch(&self, client: &Client, now: u64, limit: usize) -> Result<Collected> {
+    fn reclaim_batch(
+        &self,
+        client: &Client,
+        now: u64,
+        grace: u64,
+        limit: usize,
+    ) -> Result<Collected> {
         // Host locks still exclude every prefix change. The registry freshly
         // authenticates inventory, pins, applications and leases under its
         // own exclusive lock. Never pass a preview to the writer.
         self.registry
-            .collect(client, now, GRACE, limit, || self.roots())
+            .collect(client, now, grace, limit, || self.roots())
             .map_err(crate::backend::nix_backend::gc::name_repair)
     }
 
@@ -306,38 +416,56 @@ impl Store {
     }
 }
 
-/// Whether cleanup can trust the inode numbers of this file system.
-pub(super) fn can_clean_up(volume: &nix::sys::statfs::Statfs) -> bool {
+/// Whether an interrupted cleanup on this file system can be finished later, which needs
+/// inode numbers that stay the same.
+#[cfg(target_os = "linux")]
+fn is_cleanable(support: FilesystemSupport, magic: FsType) -> bool {
+    // jdix lists it, but nobody has tested it there.
+    const BCACHEFS: FsType = FsType(0xCA45_1A4E_u32 as _);
+    support.supports_reclaim() && magic != BCACHEFS
+}
+
+/// Whether cleanup works for a store in `place`, for `mise doctor`.
+pub(super) fn can_clean_up(place: &Path) -> Result<bool> {
+    let place = place.canonicalize()?;
+    let volume = nix::sys::statfs::statfs(&place)?;
     #[cfg(target_os = "linux")]
-    {
-        use nix::sys::statfs::{EXT4_SUPER_MAGIC, FsType};
-        // nix leaves XFS_SUPER_MAGIC out on musl, so spell out the magic
-        // ("XFSB") to keep the musl release targets building.
-        const XFS_SUPER_MAGIC: FsType = FsType(0x5846_5342);
-        matches!(volume.filesystem_type(), EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC)
-    }
+    let supported = is_cleanable(filesystem_support(&place)?, volume.filesystem_type());
     #[cfg(target_os = "macos")]
-    {
-        volume.filesystem_type_name() == "apfs"
-    }
+    let supported = volume.filesystem_type_name() == "apfs";
+    Ok(supported)
 }
 
 fn check_volume(path: &Path, parent: &File) -> Result<()> {
     let volume = nix::sys::statfs::fstatfs(parent)?;
     #[cfg(target_os = "linux")]
-    {
-        let mounts = fs::read("/proc/self/mountinfo")?;
+    let (supported, name) = {
+        let mounts = std::fs::read("/proc/self/mountinfo")?;
         let visible = crate::linux_mounts::visible(&mounts);
         ensure!(
             !visible.is_empty() && visible.iter().all(|m| !m.mount_point.starts_with(path)),
             "cannot collect a mounted Nix root or cross a nested mount"
         );
-    }
+        let name = (visible.iter())
+            .filter(|mount| path.starts_with(&mount.mount_point))
+            .max_by_key(|mount| mount.mount_point.as_os_str().len())
+            .map_or("an unknown file system".into(), |mount| {
+                mount.fstype.to_string_lossy().into_owned()
+            });
+        let support = filesystem_support(path)?;
+        (is_cleanable(support, volume.filesystem_type()), name)
+    };
+    #[cfg(target_os = "macos")]
+    let (supported, name) = {
+        let name = volume.filesystem_type_name();
+        (name == "apfs", name)
+    };
     ensure!(
-        can_clean_up(&volume),
-        "mise can only clean up a Nix store on ext4, XFS or APFS. {} is on another file system, \
-         such as Btrfs, ZFS or the overlay of a container. Installed tools work there, but \
-         unused packages stay on disk",
+        supported,
+        "mise can't clean up the Nix store in {}, as it is on {name}, where an interrupted cleanup \
+         could not be finished safely. Installed tools work there, but unused packages stay on \
+         disk. Cleanup needs a local disk with {CLEANABLE}. `mise implode` deletes all of mise's \
+         data, with all tools",
         path.display()
     );
     #[cfg(target_os = "macos")]
@@ -366,19 +494,10 @@ pub(in crate::backend::nix_backend) fn lock_runtime(root: &Path) -> Result<Optio
     }
     private(&path)?;
     let guard = exclusive(&path)?;
-    for entry in fs::read_dir(&path)? {
-        let marker = entry?.path();
-        // Liveness is not provable here, so only a person can clear a
-        // marker that an interrupted launcher left behind.
-        ensure!(
-            !marker
-                .file_name()
-                .is_some_and(|name| name.as_encoded_bytes().starts_with(b".mise-running-")),
-            "unfinished Nix workload, skipping cleanup. Once every program mise ran \
-             from the Nix store has exited, whichever mise command started it and \
-             including anything those programs started, remove {} and retry",
-            marker.display()
-        );
-    }
+    super::super::flake::check_no_markers(
+        &path,
+        Some(&guard),
+        "the Nix store can't be cleaned up",
+    )?;
     Ok(Some(guard))
 }

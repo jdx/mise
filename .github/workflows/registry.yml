@@ -23,9 +23,9 @@ jobs:
     uses: $/.github/workflows/registry-impl.yml
     with:
       trusted: true
+    # Ordinary pull requests use the read-only job token.
     secrets:
-      MISE_GH_TOKEN: ${{ secrets.MISE_GH_TOKEN }}
-      MISE_VERSIONS_API_SECRET: ${{ secrets.MISE_VERSIONS_API_SECRET }}
+      MISE_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || github.head_ref == 'release') && secrets.MISE_GH_TOKEN || '' }}
 
   untrusted:
     if: ${{ (github.actor != 'jdx' && github.actor != 'mise-en-dev') || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev'))) }}
@@ -37,7 +37,9 @@ jobs:
 
   registry-ci:
     name: registry-ci
-    if: ${{ always() && !cancelled() && needs.trusted.result != 'cancelled' && needs.untrusted.result != 'cancelled' }}
+    # Runs even after a cancellation: this check is required, and GitHub counts a skipped
+    # one as passed, so auto-merge would merge without the results.
+    if: ${{ always() }}
     permissions: {}
     needs: [trusted, untrusted]
     runs-on: ubuntu-latest
