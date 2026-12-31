@@ -768,7 +768,6 @@ async fn base_hook_env(config: &Arc<Config>, ts: &Toolset, hook: Hooks) -> Resul
     for (key, value) in crate::env::mise_env_for_child() {
         env.insert(key.to_string(), value);
     }
-    crate::user_go::hand_on(&mut env, &Default::default());
     Ok(env)
 }
 

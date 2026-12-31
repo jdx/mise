@@ -1262,6 +1262,14 @@ impl Config {
         self.dir_view.as_ref()?.environments.as_ref()
     }
 
+    /// Whether `[env]` is off in the folder of this view, and the files that its `env_file`
+    /// setting selects.
+    pub(crate) fn dotenv_files(&self) -> (bool, Vec<PathBuf>) {
+        let view = self.dir_view.clone();
+        let view = view.unwrap_or_else(settings::DirView::current);
+        (Settings::no_env() || view.no_env, view.files)
+    }
+
     pub(crate) fn is_dir_view(&self) -> bool {
         self.dir_view.is_some()
     }

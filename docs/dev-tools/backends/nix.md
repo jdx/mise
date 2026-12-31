@@ -890,8 +890,10 @@ getting 85 Go modules from proxy.golang.org, which learns their names. GOPRIVATE
   modules it redirects mise to its storage at `storage.googleapis.com`, which learns them too.
   mise sends no login and none of your code, and a flake can't choose another server.
 - **What is checked:** the modules have to match the hash in the flake. If they don't, the
-  build stops. If the hash is missing or empty, mise asks for no module. One module can have
-  up to 500 MB, and those of one build 4 GB together.
+  build stops. If the hash is missing or empty, or `lib.fakeHash`, mise asks for no module. mise
+  can't tell you the right hash either. Get it with Nix, which prints it as `got:`, or commit the
+  folder that `go mod vendor` writes and set `vendorHash = null`. One module can have up to
+  500 MB, and those of one build 4 GB together.
 
 ::: warning
 If your project uses private modules, tell mise their names with `GOPRIVATE`. Otherwise their
@@ -912,10 +914,22 @@ mise reads `GOPRIVATE`, `GONOPROXY` and `GOPROXY` from your environment, from th
 to the folder you are in, including your own. Each of these has to allow a module. So a
 project can keep more names private than you do, and a folder more than its project, but
 neither can turn off what is set elsewhere. Variables that the flake sets for its shell don't
-count here, also not for a mise that you start in it with `mise x --flake`.
+count here, also not for a mise that you start in it with `mise x --flake`. Each dotenv file
+counts by itself too, so a later one can't undo what an earlier one keeps private.
+
+A mise that another mise starts, in a task, a hook or `mise x` for example, keeps to your
+settings, whatever the project sets for the command. mise passes them on in the variable
+`__MISE_USER_GO`, without the login of a proxy. With
+[`deny_env`](/sandboxing.html) it only says that you have such a setting, and the inner
+mise then downloads no module, unless `allow_env` has the variable.
 
 To keep a name private everywhere, use your environment or `go env -w GOPRIVATE=<PATTERNS>`:
 
+- With `MISE_NO_ENV=1`, mise doesn't use the `[env]` of any config. It then stops if a config or
+  a dotenv file has Go settings, or if a `_.source` script could have some.
+- A [plugin in `[env]`](/environments/#plugin-directives) can set them too. If mise
+  can't ask it, because it or the tools it needs are not installed, the build stops. Install them,
+  or set `GOPRIVATE` yourself, to `none` if no module is private.
 - With `MISE_NO_CONFIG=1` or another `MISE_CONFIG_DIR`, mise doesn't read what your mise config
   has.
 - After `eval "$(mise env)"`, mise can't tell which variables were yours before. A project's

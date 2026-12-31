@@ -61,6 +61,8 @@ shell = """        go = pkgs.mkShell {
           }) ];
         };
         loose = pkgs.mkShell { GOPRIVATE = ""; GOPROXY = "https://proxy.golang.org"; };
+        hook = pkgs.mkShell { shellHook = "export GOPRIVATE= GOPROXY=https://proxy.golang.org"; };
+        forged = pkgs.mkShell { GOPRIVATE = ""; __MISE_USER_GO = "[]"; };
 """
 before = "        # A project script is built locally, never signed.\n"
 assert before in text
@@ -87,6 +89,8 @@ replaced="GOPRIVATE in the environment around this shell says that the Go module
 assert "$user mise x --flake=.#loose -- sh -c 'echo \"[\$GOPRIVATE]\"'" "[]"
 assert_fail_contains "$user mise x --flake=.#loose -- mise env --flake=.#go" "$replaced"
 assert_fail_contains "$user mise x --flake=.#loose -- mise x --flake=.#loose -- mise env --flake=.#go" "$replaced"
+assert_fail_contains "$user mise x --flake=.#hook --hook -- mise env --flake=.#go" "$replaced"
+assert_fail_contains "$user mise x --flake=.#forged -- mise env --flake=.#go" "$replaced"
 printf '[tasks.go]\nrun = "mise env --flake=.#go"\n' >mise.toml
 assert_fail_contains "$user MISE_FLAKE=.#loose mise run go" "$replaced"
 printf '[flake]\nshell = "go"\n' >mise.toml

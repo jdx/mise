@@ -13,6 +13,7 @@ use indexmap::IndexMap;
 use itertools::Itertools;
 use jdx_err::{Context, err};
 use mise_util::env::env_key_eq;
+use mise_util::user_go;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{Debug, Formatter};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ pub(crate) use mise_util::env_value::EnvValue;
 
 mod file;
 mod module;
+pub(crate) use module::is_env_module_installed;
 pub use module::skipped_env_modules;
 mod path;
 pub mod prompt;
@@ -70,6 +72,9 @@ pub struct EnvResults {
     pub has_uncacheable: bool,
     /// Read from the env cache, so an earlier run may have resolved it
     pub from_cache: bool,
+    /// The Go settings of each dotenv file, also those that a later one replaced, for
+    /// [mise_util::user_go]
+    pub(crate) go_of_files: Vec<(PathBuf, EnvMap)>,
 }
 
 pub(super) struct EnvDirectiveContext<'a> {
@@ -644,6 +649,36 @@ impl SubstitutionMarks {
 ///
 /// Only a `**` the pattern writes descends. Expanding a group can put a `*` next to another, as
 /// `*{*,dev}` does, and each run of `*`s it forms is one `*`.
+/// The files of a `_.file` entry in the config `source`, found without running anything. None if
+/// its path is a template, or a glob, which is not looked up here.
+pub(crate) fn plain_files(directive: &EnvDirective, source: &Path) -> Option<Vec<PathBuf>> {
+    let (inputs, options) = match directive {
+        EnvDirective::File(input, options) => (std::slice::from_ref(input), options),
+        EnvDirective::FileGroup(inputs, options) => (&inputs[..], options),
+        _ => return None,
+    };
+    let root = super::config_file::config_root::config_root(source);
+    let mut files = vec![];
+    for input in inputs {
+        if is_templated(input) || super::is_glob_pattern(input) {
+            return None;
+        }
+        let path = root.join(crate::file::replace_path(input));
+        if !options.find_up {
+            files.push(path);
+            continue;
+        }
+        // An absolute path starts at its own folder.
+        let name = match Path::new(input).is_relative() {
+            true if !input.starts_with('~') => Path::new(input),
+            _ => Path::new(path.file_name()?),
+        };
+        let start = path.ancestors().nth(name.components().count())?;
+        files.extend(start.ancestors().map(|dir| dir.join(name)));
+    }
+    Some(files)
+}
+
 fn glob_files_in(dir: &Path, pattern: &str) -> Vec<PathBuf> {
     use crate::task::task_source_checker::{expand_glob_braces, expand_trailing_globstar};
     let shielded = mark_written_star_runs(pattern);
@@ -919,7 +954,25 @@ impl EnvResults {
     }
 
     /// Assign `key` over what the directives resolved to.
+    /// Keep what the dotenv file `file` says about Go, whatever is assigned after it.
+    pub(crate) fn note_go_settings<'a>(
+        &mut self,
+        file: &Path,
+        env: impl IntoIterator<Item = (&'a String, &'a String)>,
+    ) {
+        let own = |(name, _): &(&String, &String)| user_go::NAMES.contains(&name.as_str());
+        let set: EnvMap = (env.into_iter().filter(own))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        if !set.is_empty() {
+            self.go_of_files.push((file.into(), set));
+        }
+    }
+
     pub(crate) fn assign_env(&mut self, key: String, value: String, source: PathBuf) {
+        if key == user_go::HANDED_ON {
+            return;
+        }
         if cfg!(windows) {
             for (name, entry) in self.env.iter_mut() {
                 if env_key_eq(name, &key) {
@@ -1384,6 +1437,7 @@ impl EnvResults {
                         Self::file(&mut directive_ctx, inputs, opts.expand, opts.find_up).await?;
                     for (f, new_env) in files {
                         r.env_files.push(f.clone());
+                        r.note_go_settings(&f, &new_env);
                         for (k, v) in new_env {
                             r.track_redaction_override(&k, redact, resolve_opts.vars);
                             if resolve_opts.vars {
@@ -1566,6 +1620,9 @@ impl EnvResults {
                 r.env.insert(k, (v, source));
             }
         }
+        // Only mise sets it, and nothing may take it from the commands it starts.
+        r.env.shift_remove(user_go::HANDED_ON);
+        r.env_remove.remove(user_go::HANDED_ON);
         // trace!("resolve: paths: {:#?}", &paths);
         // trace!("resolve: ctx.env: {:#?}", &ctx.get("env"));
         Self::prepend_paths(&mut r.env_paths, &paths, normalize_path);

@@ -927,7 +927,10 @@ impl ToolVersion {
     }
 
     pub(crate) fn install_env(&self) -> IndexMap<String, EnvValue> {
-        self.request.options().core.install_env
+        let mut env = self.request.options().core.install_env;
+        // Only mise sets it.
+        env.shift_remove(mise_util::user_go::HANDED_ON);
+        env
     }
 
     pub(crate) fn runtime_path(&self) -> PathBuf {

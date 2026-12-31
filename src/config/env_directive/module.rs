@@ -87,6 +87,11 @@ fn env_plugin(name: &str) -> (VfoxPlugin, PathBuf) {
     (VfoxPlugin::new(name.to_string(), path.clone()), path)
 }
 
+/// Whether the plugin of `[env] _.<name>` is there, so that asking it downloads nothing.
+pub(crate) fn is_env_module_installed(name: &str) -> bool {
+    env_plugin(name).0.is_installed()
+}
+
 /// `[env] _.<name>` modules that are skipped because their plugin is not
 /// installed and has no source, with the config file that declares each.
 /// Modules that safe mode ignores are left out: they are never loaded.

@@ -604,6 +604,13 @@ impl SandboxConfig {
         // An allowed variable that holds the GitHub OAuth token mise exported
         // stays bound to its host for a mise the sandboxed command runs.
         crate::github::oauth::keep_export_marker(env, &mut filtered);
+        // A mise in the sandbox has to know that the user keeps modules private.
+        let name = crate::user_go::HANDED_ON;
+        let handed_on = env.get(name).cloned().or_else(|| std::env::var(name).ok());
+        if let Some(value) = handed_on {
+            let value = crate::user_go::behind_deny_env(&value, |name| self.keeps_env_key(name));
+            filtered.insert(name.into(), value);
+        }
         filtered
     }
 

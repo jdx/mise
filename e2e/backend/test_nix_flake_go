@@ -61,7 +61,7 @@ nothing_sent
 for hash in "" sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=; do
   flake sha256-1111
   sed -i "s|sha256-1111|$hash|" project/default.nix
-  refuses "" "has an empty hash" "mise nix build"
+  refuses "" "has no real hash (vendorHash is empty or lib.fakeHash)" "mise nix build"
 done
 # The hash of the modules is checked.
 flake sha256-5xyEKZG1fogU7M2y+W6UH5pztscu77ZwIyLdGwMjrdA=

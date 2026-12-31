@@ -157,9 +157,11 @@ impl Approvals {
             &mut |requests| {
                 if let Some(request) = requests.iter().find(|r| lacks_hash(closure, r.drv())) {
                     return Err(BuildError::Unsupported(format!(
-                        "{} has an empty hash, so mise can't check its Go modules, and asked \
-                         proxy.golang.org for none. Set the hash first, for buildGoModule as \
-                         vendorHash",
+                        "{} has no real hash (vendorHash is empty or lib.fakeHash), so mise can't \
+                         check its Go modules, and asked proxy.golang.org for none. mise can't tell \
+                         you the right hash. Nix can: with lib.fakeHash, `nix build` prints it as \
+                         \"got:\". Or run `go mod vendor`, commit the folder and set \
+                         vendorHash = null",
                         request.drv()
                     )));
                 }

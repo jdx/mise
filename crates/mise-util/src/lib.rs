@@ -101,6 +101,7 @@ pub mod tokens;
 pub mod unix_accounts;
 pub mod untrusted_hosts;
 pub mod user_agent;
+pub mod user_go;
 pub mod versions_host;
 pub mod wildcard;
 #[cfg(unix)]

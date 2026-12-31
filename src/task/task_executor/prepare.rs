@@ -344,7 +344,6 @@ impl TaskExecutor {
         if let Ok(serialized) = EnvDiff::from_final_env(&pristine, &env_for_diff).serialize() {
             env.insert("__MISE_DIFF".into(), serialized);
         }
-        crate::user_go::hand_on(&mut env, &env_remove);
 
         // PRISTINE_ENV already lacks the inherited keys, so any that `env` holds were set by
         // mise itself

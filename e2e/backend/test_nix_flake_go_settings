@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# No place that has Go settings can undo what another one keeps private, whatever starts mise.
-# test_nix_flake_go has the rest.
+# No place that has Go settings can undo what another one keeps private, for a mise
+# that the user starts. test_nix_flake_go_nested_slow has those that another mise starts.
 # shellcheck source=e2e/fixtures/nix_flake_go.sh
 source "$ROOT/e2e/fixtures/nix_flake_go.sh"
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
@@ -38,22 +38,63 @@ for config in "$MISE_CONFIG_DIR/config.toml" project/mise.toml; do
 done
 env_of "$private" >"$MISE_CONFIG_DIR/config.toml"
 refuses "MISE_NO_ENV=1" "while MISE_NO_ENV or the setting no_env is on" "mise nix build"
-rm "$MISE_CONFIG_DIR/config.toml"
+# Without `[env]`, mise only looks at the text of a dotenv file, and runs no script.
+for config in "$MISE_CONFIG_DIR/config.toml" project/mise.toml; do
+  env_of "_.file = \"$PWD/x.env\"" >"$config"
+  refuses "MISE_NO_ENV=1" "GOPRIVATE in $(shown "$PWD/x.env") doesn't count" "mise nix build" "mise --no-env nix build"
+  env_of "_.source = \"$PWD/x.sh\"" >"$config"
+  echo "touch $PWD/it-ran" >x.sh
+  refuses "MISE_NO_ENV=1" "mise doesn't run it" "mise nix build"
+  assert_fail "test -e it-ran"
+  rm "$config"
+done
+echo "GOPRIVATE=github.com/google/*" >project/.env
+refuses "MISE_NO_ENV=1 MISE_ENV_FILE=.env" "GOPRIVATE in $(shown "$project/.env") doesn't count" "mise nix build"
 
-# A mise that another one starts knows what the user has, whatever replaced it.
-# test_flake_go_modules_slow has the same for a flake shell.
-user="GOPRIVATE=github.com/google/*"
-replaced="GOPRIVATE in the environment around this shell says that the Go module $module@"
-printf '[tasks.build]\nrun = "mise nix build"\nenv.GOPRIVATE = ""\n' >project/mise.toml
-refuses "$user" "$replaced" "mise run build"
-printf '[env]\n%s\n[tools]\ndummy = "1"\n[hooks]\npostinstall = "mise nix build >../hook 2>&1; true"\n' "$empty" >project/mise.toml
-assert_succeed "cd project && $user mise install"
-assert_contains "cat hook" "$replaced"
-nothing_sent
+# Each dotenv file counts by itself, whatever a later one says.
+echo "GOPRIVATE=github.com/google/*" >.env
+echo "GOPRIVATE=" >project/.env
+refuses "MISE_ENV_FILE=.env" "$(says "$(pwd -P)/.env")" "mise nix build"
+rm .env project/.env
+echo "GOPRIVATE=" >y.env
+env_of "_.file = [\"$PWD/x.env\", \"$PWD/y.env\"]" >project/mise.toml
+refuses "" "$(says "$PWD/x.env")" "mise nix build"
 rm project/mise.toml
-# It hands on nothing if nothing is replaced.
-assert_not_contains "cd project && $user mise x -- env" "__MISE_USER_GO"
 
+# A plugin that needs the tools first is asked if they are installed. If not, only the user can
+# say what is private.
+mkdir -p "$MISE_DATA_DIR/plugins/late/hooks"
+cat >"$MISE_DATA_DIR/plugins/late/metadata.lua" <<'LUA'
+PLUGIN = { name = "late", version = "1.0.0", description = "test", author = "mise" }
+LUA
+cat >"$MISE_DATA_DIR/plugins/late/hooks/mise_env.lua" <<'LUA'
+function PLUGIN:MiseEnv(ctx)
+  return { { key = "GOPRIVATE", value = ctx.options.private } }
+end
+LUA
+late() { printf '[env]\n_.late = { tools = true, private = "%s" }\n[tools]\ndummy = "%s"\n' "$1" "$2" >project/mise.toml; }
+assert_succeed "mise install dummy@1.0.0"
+late "github.com/google/*" 1.0.0
+refuses "" "$(says "$project/mise.toml")" "mise nix build"
+late "github.com/google/*" 2.0.0
+unknown="runs after the tools, and some are not installed. Run \`mise install\`, or set GOPRIVATE yourself"
+refuses "" "$unknown" "mise nix build"
+refuses "GOPRIVATE='github.com/google/*'" "GOPRIVATE says that the Go module" "mise nix build"
+sent() {
+  : >proxy/requests
+  assert_fail "cd project && $1"
+  assert_contains "cat proxy/requests" "proxy.golang.org"
+  : >proxy/requests
+}
+echo proxy.golang.org >proxy/refused
+# None of these is private, so the module is asked for.
+sent "GOPRIVATE=none mise nix build"
+late "" 1.0.0
+sent "mise nix build"
+: >proxy/refused
+rm project/mise.toml
+
+user="GOPRIVATE=github.com/google/*"
 # Builders with network access don't see the config of mise, so none starts that may have Go.
 # They can't use the proxy on this machine, so what shows that none ran is its output.
 unset https_proxy

@@ -160,6 +160,7 @@ impl Config {
                 watch_files: cached.watch_files.clone(),
                 has_uncacheable: false,
                 from_cache: true,
+                go_of_files: Vec::new(),
             };
             // Keep only explicit wrappers in the non-tool environment. Tool-derived
             // wrappers are selected later, after sourced env and tool templates resolve.
@@ -261,6 +262,8 @@ impl Config {
                                 true,
                                 mise_util::env::vars_without_inherited_secrets(),
                             );
+                            env_results
+                                .note_go_settings(&env_file, items.iter().map(|(k, v)| (k, v)));
                             for (k, v) in items {
                                 env_results.assign_env(k, v, env_file.clone());
                             }

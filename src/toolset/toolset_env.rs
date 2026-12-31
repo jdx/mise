@@ -978,6 +978,8 @@ impl Toolset {
             flake.apply_variables(&mut env, &mut BTreeSet::new())?;
         }
         extend_env(&mut env, compose(false));
+        // Only mise sets it.
+        env.remove(mise_util::user_go::HANDED_ON);
         Ok(env)
     }
 
@@ -1091,6 +1093,23 @@ impl Toolset {
         self.certificates(config)
             .decide(&mut env, &mut env_results.env_remove);
         Ok((env, env_results))
+    }
+
+    /// What `config` leaves with the plugins that need its tools. None if one of the tools is not
+    /// installed. It has no flake shell and looks up no version online.
+    #[cfg(nix_store)]
+    pub(crate) async fn env_with_late_plugins(config: &Arc<Config>) -> Result<Option<EnvResults>> {
+        let options = crate::toolset::ResolveOptions {
+            offline: true,
+            ..Default::default()
+        };
+        let builder = crate::toolset::ToolsetBuilder::new().with_resolve_options(options);
+        let toolset = builder.build(config).await?;
+        if !toolset.list_missing_versions(config).await.is_empty() {
+            return Ok(None);
+        }
+        let (_, results) = toolset.final_env(config).await?;
+        Ok(Some(results))
     }
 
     /// `final_env` as the env cache keeps it, whose key does not cover the certificates.

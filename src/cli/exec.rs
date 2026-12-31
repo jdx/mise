@@ -638,9 +638,6 @@ impl Exec {
         if let Ok(serialized) = serialized {
             env.insert("__MISE_DIFF".to_string(), serialized);
         }
-        if ts.explicit_flake().is_some() {
-            crate::user_go::hand_on(&mut env, &env_remove);
-        }
 
         // Build sandbox config from settings and CLI flags.
         let mut sandbox = self.sandbox_config();
