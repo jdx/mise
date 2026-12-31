@@ -242,8 +242,7 @@ fn load_in(dir: &Path) -> Result<MisercSettings> {
 }
 
 /// The first project miserc file for `dir` that can hide config files, or that can't be read. One
-/// in the home folder is the user's own. The environments that the user's own files select count
-/// where those apply, so here it is only about those of another project file.
+/// in the home folder is the user's own.
 #[cfg(nix_store)]
 pub(crate) fn hiding_configs(dir: &Path) -> Option<PathBuf> {
     if super::Settings::no_config() {
@@ -260,25 +259,27 @@ pub(crate) fn hiding_configs(dir: &Path) -> Option<PathBuf> {
         })
     };
     let chosen_by_user = env::explicit_environment(&env::ARGS.read().unwrap()).is_some();
+    // As a run with only these files has them, so with what a project file can't take away.
     let environments = |files: &[PathBuf]| {
         let settings = load_miserc_files(files.to_vec()).unwrap_or_default();
         let names = settings.env.filter(|_| !chosen_by_user);
         let mut names = expand_with(names.unwrap_or_default(), settings.env_sets.as_ref());
-        let auto = env::var_bool("MISE_AUTO_ENV").or(settings.auto_env);
+        let global_auto = get_global_auto_env().filter(|on| *on);
+        let auto = (env::var_bool("MISE_AUTO_ENV").or(global_auto)).or(settings.auto_env);
         if auto.unwrap_or_else(|| env::auto_env_default_for_version(&crate::version::V)) {
             names.extend(env::platform_env_names());
         }
         names
     };
-    let files: Vec<PathBuf> = find_miserc_files(Some(dir))
-        .into_iter()
-        .filter(|path| {
-            let own = [dirs::HOME.to_path_buf(), dirs::HOME.join(".config")];
-            !(path.parent())
-                .is_some_and(|dir| is_global_miserc_dir(dir) || own.iter().any(|own| own == dir))
-        })
-        .collect();
+    let own = [dirs::HOME.to_path_buf(), dirs::HOME.join(".config")];
+    let is_own = |path: &Path| {
+        (path.parent()).is_some_and(|dir| is_global_miserc_dir(dir) || own.iter().any(|o| o == dir))
+    };
+    let files = find_miserc_files(Some(dir));
     let found = (files.iter().enumerate()).find(|(i, path)| {
+        if is_own(path) {
+            return false;
+        }
         let with_it = environments(&files[*i..]);
         hides(path) || (environments(&files[i + 1..]).iter()).any(|name| !with_it.contains(name))
     });

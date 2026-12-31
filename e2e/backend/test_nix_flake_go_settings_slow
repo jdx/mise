@@ -27,7 +27,22 @@ done
 echo 'env = ["work"]' >.miserc.toml
 echo 'env = ["dev"]' >project/.miserc.toml
 sent "MISE_ENV=other mise nix build"
-rm mise.linux.toml mise.work.toml .miserc.toml
+# A project can't take away what the global file selects, so nothing is hidden.
+printf 'env = ["work"]\nauto_env = true\n' >"$MISE_CONFIG_DIR/miserc.toml"
+printf 'env = ["work"]\nauto_env = true\n' >.miserc.toml
+printf 'env = ["dev"]\nauto_env = false\n' >project/.miserc.toml
+for file in mise.work.toml mise.linux.toml; do
+  refuses "" "$(says "$above/$file")" "mise nix build"
+  env_of 'A = "1"' >"$file"
+done
+sent "mise nix build"
+rm mise.linux.toml mise.work.toml .miserc.toml "$MISE_CONFIG_DIR/miserc.toml"
+# But it can with a file in the home folder.
+echo 'env = ["work"]' >"$HOME/.miserc.toml"
+echo 'env = ["dev"]' >project/.miserc.toml
+env_of "$private" >"$MISE_CONFIG_DIR/config.work.toml"
+asks "$(shown "$project/.miserc.toml") can hide a mise config" ""
+rm "$HOME/.miserc.toml" "$MISE_CONFIG_DIR/config.work.toml"
 # One that hides nothing is no reason to stop, nor is the user's own.
 echo 'env = ["dev"]' >project/.miserc.toml
 env_of 'A = "1"' >mise.toml
