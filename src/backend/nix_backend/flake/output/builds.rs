@@ -481,6 +481,13 @@ fn remove_shells(
                 format!("the flake shell in {}, {why}", slot.display()),
             );
         }
+        if unused.slots.is_empty() && !unused.shared.is_empty() {
+            let count = unused.shared.len();
+            pass.log(
+                root,
+                format!("{count} shared packages that no flake shell uses any more"),
+            );
+        }
         if unused.recent > 0 {
             info!(
                 "{} {} flake shells without a project stay until a day after their last use, as open terminals may use them",
@@ -559,7 +566,7 @@ pub(in super::super::super) fn collect_local_builds(dry_run: bool, now: bool) ->
         if errs.is_empty() || went.builds > 0 {
             info!("{} {done} {} old local builds", root.display(), went.builds);
         }
-        if went.shells + went.packages > 0 {
+        if went.shells + went.packages > 0 || went.size > 0 {
             info!(
                 "{} {done} {} flake shells and {} packages that only flakes used, up to {}",
                 root.display(),
