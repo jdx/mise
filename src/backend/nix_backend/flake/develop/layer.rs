@@ -198,7 +198,7 @@ pub async fn prepare_layer(
         repeat,
     } = prepare;
     let started = std::time::SystemTime::now();
-    let build_local = request.downloads;
+    let build_local = request.local_builds;
     let public = build_local.then(|| Arc::clone(&config));
     evaluate_with_trees(
         config,

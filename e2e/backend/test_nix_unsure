@@ -106,7 +106,7 @@ case $other in
   linux-x64) there="MISE_OS=linux MISE_ARCH=x64" ;;
   macos-arm64) there="MISE_OS=macos MISE_ARCH=arm64" ;;
 esac
-assert_fail_contains "$there MISE_LOCKFILE_PLATFORMS= mise install --locked nix:sample" "missing Nix lock entry"
+assert_fail_contains "$there MISE_LOCKFILE_PLATFORMS= mise install --locked nix:sample" "has no entry for nix:sample@1.0 on $other"
 # `mise lock` has to find out, and fails.
 assert_fail_contains "mise lock" "mise could not find out whether nixpkgs has it for $other"
 assert_succeed "cmp own.lock mise.lock"

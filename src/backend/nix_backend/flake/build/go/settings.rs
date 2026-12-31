@@ -658,6 +658,11 @@ mod tests {
             1,
             "a system tool",
         ),
+        (
+            "src/backend/nix_backend/flake/runtime/sandboxed_macos.rs",
+            1,
+            "a system tool",
+        ),
         ("src/cli/nix/witness.rs", 1, "mise itself, which only waits"),
     ];
 

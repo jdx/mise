@@ -202,7 +202,9 @@ fn plan_options<'a>(
     fetched: &'a Fetches<'a>,
     inputs: &'a FetchedSources,
 ) -> PlanOptions<'a> {
-    let options = PlanOptions::new().with_inputs(inputs).with_fetches(fetched);
+    let options = PlanOptions::new()
+        .with_inputs(inputs)
+        .with_fetches(fetched.sources());
     match trees {
         Some(trees) => options.with_shallow_git(trees),
         None => options,

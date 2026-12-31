@@ -24,6 +24,8 @@ mod runtime;
 pub(super) use runtime::check_no_markers;
 mod separate;
 mod shallow;
+#[cfg(test)]
+mod test_dir;
 mod turns;
 
 pub use super::certificates::update as update_certificates;
@@ -76,10 +78,9 @@ use std::sync::Arc;
 pub struct Request {
     pub reference: String,
     pub build_import: Vec<String>,
-    /// Download sources the evaluated code locks itself. Off with
-    /// --no-build or `nix.local_builds = false`: recorded fetches still
-    /// replay, and anything else fails.
-    pub downloads: bool,
+    /// See [local_builds_enabled]. Without them, evaluated code gets only
+    /// sources whose contents mise can check, and what is recorded.
+    pub local_builds: bool,
     /// Ask on a terminal to trust an untrusted project, as for a flake the
     /// command line names with `--flake`.
     pub prompt_trust: bool,
@@ -809,7 +810,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         let Request {
             reference,
             build_import,
-            downloads,
+            local_builds,
             prompt_trust,
         } = request;
         ensure!(
@@ -831,7 +832,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                 // The user trusts the project, so it may use the memory that a large one needs.
                 profile: ClosureProfile::Nixpkgs,
                 build_import,
-                downloads,
+                local_builds,
                 grants,
             },
             preflight,
@@ -848,7 +849,7 @@ struct Evaluation {
     /// and such evaluations take turns.
     profile: ClosureProfile,
     build_import: Vec<String>,
-    downloads: bool,
+    local_builds: bool,
     grants: Option<shallow::Grants>,
 }
 
@@ -871,7 +872,7 @@ fn evaluate_project<T, A>(
     let Evaluation {
         profile,
         build_import,
-        downloads,
+        local_builds,
         grants,
     } = options;
     let system = system()?;
@@ -908,7 +909,7 @@ fn evaluate_project<T, A>(
     // are planned with any local build of this selection.
     let fetched = fetches::locked(
         &cache,
-        fetches::Mode::new(Settings::get().offline(), downloads),
+        fetches::Mode::new(Settings::get().offline(), local_builds),
     );
     let selection = match target {
         Target::Package => Installable::Package(output),
@@ -977,7 +978,7 @@ fn evaluate_project<T, A>(
                 &project.root,
                 &root,
                 (system, selection),
-                downloads,
+                local_builds,
                 turn,
                 evaluate,
             )?

@@ -173,6 +173,27 @@ fi
 assert "mise x -- dummy --version 2>&1" "$good"
 cd ../../others
 
+# So does the one after `-C`, `-E` or for a task's `mise_env`, which name what to lock.
+mkdir "../a selected"
+cat >"../a selected/mise.ci.toml" <<'TOML'
+[tools]
+dummy = "2.0.0"
+TOML
+cat >"../a selected/mise.toml" <<'TOML'
+[tasks.version]
+mise_env = "ci"
+run = "dummy --version"
+TOML
+selected=$(cd "../a selected" && pwd -P)
+for command in "mise -C '../a selected' -E ci x -- dummy --version" "mise -C '../a selected' run version"; do
+  : >"../a selected/mise.ci.lock"
+  assert_fail_contains "$command 2>&1" "Run \`mise -C '$selected' -E ci lock\` to add it"
+  assert_succeed "mise -C '$selected' -E ci lock"
+  assert_contains "$command" "$good"
+done
+: >"../a selected/mise.ci.lock"
+assert_fail_contains "cd '../a selected' && MISE_ENV=ci mise x -- dummy --version 2>&1" 'Run `mise lock` to add it'
+
 # A scope that locked_scopes leaves out.
 cd ../project
 cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'

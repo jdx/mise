@@ -42,11 +42,13 @@ printf '[env]\nGOPRIVATE = { value = "github.com/google/*", tools = true }\n' >p
 refuses "" "GOPRIVATE in $(shown "$project/mise.toml") says" "mise nix build"
 nothing_sent
 
-# Without local builds nothing is built, so nothing is asked for.
+# Without local builds mise still downloads the sources that a trusted flake pins to evaluate it,
+# but no Go module.
 printf '[flake]\nshell = "default"\n' >project/mise.toml
-assert_fail_contains "cd project && mise nix build --no-build" "missing from the signed Nix cache"
-assert_fail "cd project && mise nix dev --no-build -- true"
-assert_fail "cd project && MISE_NIX_LOCAL_BUILDS=false mise env --flake"
+for command in "mise nix build --no-build" "mise nix run --no-build" "mise nix dev --no-build -- true" \
+  "MISE_NIX_LOCAL_BUILDS=false mise nix build" "MISE_NIX_LOCAL_BUILDS=false mise env --flake"; do
+  assert_fail_contains "cd project && $command" "local builds are disabled by --no-build"
+done
 assert_fail "cd project && MISE_OFFLINE=1 mise nix build"
 # The prompt never starts a build.
 assert_contains "cd project && mise hook-env -s bash 2>&1" "is not prepared"

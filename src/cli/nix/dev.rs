@@ -75,7 +75,7 @@ use jdx_err::Result;
     ),
     example(
         "mise nix dev --snapshot --no-build -- cargo test",
-        help = "Use only inputs from the signed cache"
+        help = "Build nothing, and fail if an input would have to be built"
     ),
     example(
         "mise nix dev --snapshot --public-go-module github.com/pkg/errors@v0.9.1 -- go build",
@@ -86,8 +86,10 @@ pub(super) struct Dev {
     #[usage(flatten)]
     source: super::Source,
 
-    /// Only use the signed cache: fail, naming what is missing, instead of
-    /// building it. Same as nix.local_builds = false or Nix's --max-jobs 0
+    /// Never build: use the signed cache, and fail, naming what is missing. Like
+    /// nix.local_builds = false. To evaluate the flake, mise still downloads
+    /// pinned sources if it can check their contents, from hosts that the
+    /// flake's code chooses
     #[usage(long)]
     no_build: bool,
 

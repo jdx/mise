@@ -12806,6 +12806,7 @@ source = "oldrc""#,
     #[test]
     fn apply_one_keeps_what_it_replaces_and_names_repointed_links() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _backups = crate::apply_backup::RemoveBackups;
         let source = dir.path().join("source");
         file::create_dir_all(&source)?;
         file::write(source.join("conf"), "managed")?;
@@ -15812,6 +15813,7 @@ source = "oldrc""#,
     fn an_unreadable_target_is_a_conflict_force_can_clear() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir()?;
+        let _backups = crate::apply_backup::RemoveBackups;
         let req = template_req(dir.path(), true)?;
         file::write(&req.target, "work = true\n")?;
         save_target_state(&req, "work = true\n");
