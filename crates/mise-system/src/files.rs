@@ -5383,7 +5383,9 @@ fn save_copy_state(req: &FileRequest) {
     // a grouped file is recorded by its group too, which takes precedence;
     // this record follows every apply, so it stays current if the copy later
     // joins a group that has no record of it
-    if let Ok(digest) = mise_util::hash::file_hash_sha256(&req.target, None) {
+    let hash = |path: &Path| mise_util::hash::file_hash_sha256(path, None);
+    // a mode such as `0200` keeps the copy from being read back
+    if let Ok(digest) = hash(&req.target).or_else(|_| hash(&req.source)) {
         save_target_digest(req, digest);
     }
 }
@@ -5433,6 +5435,15 @@ fn copy_last_writes(req: &FileRequest) -> Vec<(PathBuf, PathBuf, LastWrite)> {
     }
     let pairs = if req.source.is_dir() {
         walk_source_files(req).unwrap_or_default()
+    } else if !req.source.exists() && req.target.is_dir() {
+        // the source directory is gone, but the record still names its files
+        recorded
+            .keys()
+            .filter_map(|target| {
+                let relative = target.strip_prefix(&req.target).ok()?;
+                Some((req.source.join(relative), target.clone()))
+            })
+            .collect()
     } else {
         vec![(req.source.clone(), req.target.clone())]
     };
@@ -8667,25 +8678,26 @@ fn recheck_removal(req: &FileRequest, rendered: Option<&str>, force: bool) -> Re
 /// add` took an edit into the source; without a new record the next source
 /// would seem to overwrite that edit.
 fn target_digest_update(req: &FileRequest, rendered: Option<String>) -> Option<String> {
-    if req.mode == FileMode::Copy {
+    let digest = match req.mode {
         // what `create_if_missing` left alone may be the user's
-        if req.source.is_dir() || keeps_existing(req) {
-            return None;
+        FileMode::Copy if !req.source.is_dir() && !keeps_existing(req) => {
+            mise_util::hash::file_hash_sha256(&req.source, None).ok()?
         }
-        let digest = mise_util::hash::file_hash_sha256(&req.source, None).ok()?;
-        let recorded = load_target_state(req).and_then(|state| state.content_digest);
-        return (recorded.as_ref() != Some(&digest)).then_some(digest);
-    }
-    if req.mode != FileMode::Template {
-        return None;
-    }
-    let rendered = rendered?;
-    // a converged removal wrote nothing; the record keeps the last write
-    if removes_target(req, Some(&rendered)) || target_state_matches(req, &rendered) {
-        None
-    } else {
-        Some(content_digest(&rendered))
-    }
+        FileMode::Template => {
+            let rendered = rendered?;
+            // a converged removal wrote nothing; the record keeps the last write
+            if removes_target(req, Some(&rendered)) {
+                return None;
+            }
+            content_digest(&rendered)
+        }
+        _ => return None,
+    };
+    let recorded = load_target_state(req).and_then(|state| state.content_digest);
+    // a target that cannot be read passes for converged by its mode alone
+    // (`permissions = "0200"`, say), which does not prove what it holds
+    let holds = || LastWrite::of(&req.target, Some(&digest)) == LastWrite::Unchanged;
+    (recorded.as_ref() != Some(&digest) && holds()).then_some(digest)
 }
 
 /// Journal and write the records of converged templates and copies.

@@ -150,6 +150,14 @@ if [[ $(id -u) != 0 ]]; then
   chmod 644 "$HOME/etc-copy/b.conf"
 fi
 
+# The record still names the files while the source directory is gone.
+mv "$DOTS/etc/tree" "$DOTS/etc/tree.bak"
+assert "since ~/etc-copy" "source_missing,unchanged"
+echo local >>"$HOME/etc-copy/b.conf"
+assert "since ~/etc-copy" "source_missing,edited"
+echo b >"$HOME/etc-copy/b.conf"
+mv "$DOTS/etc/tree.bak" "$DOTS/etc/tree"
+
 # A link counts by its text, also when the group has only links.
 mkdir -p "$DOTS/links/tree"
 ln -s one "$DOTS/links/tree/link"
@@ -171,3 +179,24 @@ assert "since ~/links" "differs,unknown"
 echo new >"$DOTS/etc/tree/new.conf"
 echo mine >"$HOME/etc-copy/new.conf"
 assert "since ~/etc-copy" "differs,unknown"
+
+# A target that cannot be read is applied by its mode alone. An apply does not
+# record the new source for it, since the target may still hold the old one.
+if [[ $(id -u) != 0 ]]; then
+  echo one >secret-src
+  echo 'v={{ "one" }}' >secret-tmpl
+  cat <<EOT >mise.toml
+[dotfiles]
+"~/.secret" = { source = "secret-src", mode = "copy", permissions = "0200" }
+"~/.secret-template" = { source = "secret-tmpl", mode = "template", permissions = "0200" }
+EOT
+  assert_succeed "mise dot apply --yes"
+  assert "since ~/.secret" "applied,unknown"
+  echo two >secret-src
+  echo 'v={{ "two" }}' >secret-tmpl
+  assert_succeed "mise dot apply --yes"
+  chmod 600 "$HOME/.secret" "$HOME/.secret-template"
+  assert "cat $HOME/.secret" "one"
+  assert "since ~/.secret" "differs,unchanged"
+  assert "since ~/.secret-template" "differs,unchanged"
+fi
