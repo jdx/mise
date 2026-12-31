@@ -161,22 +161,31 @@ for selected in "" '[flake]\nshell = "ci"\n'; do
   cp ../kept.toml mise.toml
 done
 
-# Nor is one of a flake elsewhere that [flake] selects another shell of.
+# Nor is one of a flake elsewhere that [flake] selects another shell of, also if only a hook of the
+# install selects it.
 mkdir ../other
-printf '[flake]\nshell = "../project#ci"\n' >../other/mise.toml
+printf '[flake]\nshell = "../project#ci"\n' >../other/selected
 export MISE_TRUSTED_CONFIG_PATHS="$PWD:$PWD/../other"
 cd ../other
 shell=../project
-flag
-flag
-as_it_is
-file=$(readlink -f "$(tail -1 ../out)")
-chmod u+w "$(dirname "$file")" "$file"
-echo damaged >"$file"
-assert_succeed "mise install"
-flag
-prepared
-assert "mise x --flake=../project -- sh -c 'echo 4 | jq .'" "4"
+for by in config hook; do
+  if [ "$by" = config ]; then
+    cp selected mise.toml
+  else
+    printf '[hooks]\npostinstall = "cp selected mise.local.toml"\n' >mise.toml
+  fi
+  flag
+  flag
+  as_it_is
+  file=$(readlink -f "$(tail -1 ../out)")
+  chmod u+w "$(dirname "$file")" "$file"
+  echo damaged >"$file"
+  assert_succeed "mise install"
+  assert_contains "cat mise*.toml" "../project#ci"
+  flag
+  prepared
+  assert "mise x --flake=../project -- sh -c 'echo 4 | jq .'" "4"
+done
 unset shell
 cd ../project
 
