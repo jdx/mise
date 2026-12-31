@@ -12,7 +12,8 @@ description: "Manage services from `[bootstrap.services]`"
 Manage services from `[bootstrap.services]`
 
 System-scope entries, the default for entries without `builtin`, start,
-stop, enable, disable, or mask systemd units that already exist on Linux.
+stop, enable, disable, or mask systemd units on Linux and services on
+Windows that already exist.
 User-scope entries (`scope = "user"`, or any `builtin` service) define a
 service for the current user on every platform: a systemd user unit on
 Linux, a LaunchAgent on macOS, or a Scheduled Task on Windows. For options

@@ -193,7 +193,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [System files and directories](https://mise.jdx.dev/bootstrap/files.md): Write system files and directories with exact content, owner, and permissions, using sudo only where a change needs it.
 - [SSH keys and agents](https://mise.jdx.dev/bootstrap/ssh.md): Declare which public keys may log in as each user, create SSH keys held by the Secure Enclave or TPM, and keep SSH client Host entries in ~/.ssh/config, with mise bootstrap.
 - [Secret inputs](https://mise.jdx.dev/bootstrap/secrets.md): Declare the secret values that bootstrap templates and Compose projects need without storing them in mise configuration.
-- [Services](https://mise.jdx.dev/bootstrap/services.md): Run your own programs and mise's built-in services in the background, or start and enable existing Linux system and user units.
+- [Services](https://mise.jdx.dev/bootstrap/services.md): Run your own programs and mise's built-in services in the background, or start and enable existing Linux units and Windows services.
 - [Host firewall](https://mise.jdx.dev/bootstrap/firewall.md): Manage a Linux host firewall with nftables, firewalld, or UFW, or the macOS Application Firewall, from mise.toml.
 - [Docker Compose projects](https://mise.jdx.dev/bootstrap/compose.md): Keep Docker Compose projects running, stopped, or removed on a host, after mise bootstrap installs Docker and writes their files.
 - [Repeated entries](https://mise.jdx.dev/bootstrap/repeat.md): Declare bootstrap entries once and apply them once per item, with the count or list taken from a host's inventory vars.

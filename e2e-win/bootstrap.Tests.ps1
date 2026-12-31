@@ -193,6 +193,139 @@ backend = "nftables"
         $out | Should -BeLike '*bootstrap firewall management is only supported on Linux*'
     }
 
+    Context 'services' {
+        # These make and change services, so they only run on a hosted runner, which is thrown
+        # away afterwards.
+        BeforeAll {
+            $script:Hosted = $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
+            if (-not $script:Hosted) { return }
+
+            $source = @'
+using System.ServiceProcess;
+public class MiseTestService : ServiceBase {
+    protected override void OnStart(string[] args) { }
+    protected override void OnStop() { }
+    public static void Main() { Run(new MiseTestService()); }
+}
+'@
+            $script:ServiceExe = Join-Path $env:RUNNER_TEMP 'mise-test-service.exe'
+            $source | Out-File -FilePath "$script:ServiceExe.cs" -Encoding utf8
+            powershell.exe -NoProfile -Command "Add-Type -Path '$script:ServiceExe.cs' -ReferencedAssemblies System.ServiceProcess -OutputType ConsoleApplication -OutputAssembly '$script:ServiceExe'"
+            if ($LASTEXITCODE -ne 0) { throw 'could not build the test service' }
+            New-Service -Name mise-test -BinaryPathName $script:ServiceExe -StartupType Manual | Out-Null
+            New-Service -Name mise-test-user -BinaryPathName $script:ServiceExe -StartupType Manual -DependsOn mise-test | Out-Null
+
+            function script:Get-State([string]$Name) {
+                $service = Get-CimInstance Win32_Service -Filter "Name='$Name'"
+                "$($service.State) $($service.StartMode)"
+            }
+
+            function script:Get-ServiceProcess([string]$Name) {
+                (Get-CimInstance Win32_Service -Filter "Name='$Name'").ProcessId
+            }
+        }
+
+        AfterAll {
+            if ($script:Hosted) {
+                foreach ($name in 'mise-test-user', 'mise-test') {
+                    Stop-Service -Name $name -Force -ErrorAction Ignore
+                    sc.exe delete $name | Out-Null
+                }
+            }
+        }
+
+        It 'starts, stops and disables a service, once' {
+            if (-not $script:Hosted) { Set-ItResult -Skipped -Because 'it changes services'; return }
+            foreach ($step in @(
+                    @{ Config = ''; State = 'Running Auto' },
+                    @{ Config = 'enabled = false'; State = 'Running Manual' },
+                    @{ Config = "state = 'stopped'`nenabled = false`nmasked = true"; State = 'Stopped Disabled' },
+                    @{ Config = "state = 'unchanged'"; State = 'Stopped Auto' },
+                    @{ Config = "enabled = false"; State = 'Running Manual' })) {
+                "[bootstrap.services.mise-test]`n$($step.Config)" |
+                    Out-File -FilePath mise.toml -Encoding utf8NoBOM
+                $before = Get-State mise-test
+
+                $out = mise bootstrap services apply --dry-run 2>&1 | Out-String
+                $LASTEXITCODE | Should -Be 0 -Because $out
+                $out | Should -BeLike '*would *service mise-test*'
+                Get-State mise-test | Should -Be $before
+                mise bootstrap services status --missing 2>&1 | Out-Null
+                $LASTEXITCODE | Should -Be 1
+
+                $out = mise bootstrap services apply --yes 2>&1 | Out-String
+                $LASTEXITCODE | Should -Be 0 -Because $out
+                Get-State mise-test | Should -Be $step.State
+
+                $out = mise bootstrap services status --missing 2>&1 | Out-String
+                $LASTEXITCODE | Should -Be 0 -Because $out
+                $out = mise bootstrap services apply --yes 2>&1 | Out-String
+                $out | Should -BeLike '*already converged*'
+            }
+        }
+
+        It 'restarts a service, and what needs it, when a file changes' {
+            if (-not $script:Hosted) { Set-ItResult -Skipped -Because 'it changes services'; return }
+            Start-Service mise-test-user
+            $before = 'mise-test', 'mise-test-user' | ForEach-Object { Get-ServiceProcess $_ }
+            $before | Should -Not -Contain 0
+            @"
+[bootstrap.services.mise-test]
+enabled = false
+
+[bootstrap.files."$script:FileTarget"]
+content = "one"
+notify = ["mise-test"]
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+
+            $out = mise bootstrap --yes --only files,services 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $after = 'mise-test', 'mise-test-user' | ForEach-Object { Get-ServiceProcess $_ }
+            $after | Should -Not -Contain 0
+            $after[0] | Should -Not -Be $before[0]
+            $after[1] | Should -Not -Be $before[1]
+
+            # The file matches now, so nothing restarts again.
+            $out = mise bootstrap --yes --only files,services 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            Get-ServiceProcess mise-test | Should -Be $after[0]
+        }
+
+        It 'holds a restart until its check passes' {
+            if (-not $script:Hosted) { Set-ItResult -Skipped -Because 'it changes services'; return }
+            Start-Service mise-test
+            @"
+[bootstrap.services.mise-test]
+state = "stopped"
+enabled = false
+restart_when = { run = "exit 1", timeout = "1s", interval = "1s", on_timeout = "skip" }
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $out = mise bootstrap services apply --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            Get-State mise-test | Should -Be 'Running Manual'
+            $out = mise bootstrap services apply --yes --force-restart 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            Get-State mise-test | Should -Be 'Stopped Manual'
+        }
+
+        It 'leaves out a service that this computer does not have, unless asked for it' {
+            @"
+[bootstrap.services.mise-no-such-service]
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $out = mise bootstrap --dry-run 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -BeLike '*skipping mise-no-such-service: service not found*'
+
+            $out = mise bootstrap plan 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -BeLike '*service not found*'
+
+            $out = mise bootstrap services apply --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Not -Be 0
+            $out | Should -BeLike '*refusing unsafe change*mise-no-such-service*'
+        }
+    }
+
     It 'rejects services selected through bootstrap config roots' {
         $serviceRoot = Join-Path $TestDrive 'service-root'
         New-Item -ItemType Directory -Path $serviceRoot | Out-Null
@@ -209,7 +342,7 @@ config_roots = ["service-root"]
 
         $out = mise bootstrap services apply --yes 2>&1 | Out-String
         $LASTEXITCODE | Should -Not -Be 0
-        $out | Should -BeLike '*bootstrap system services are only supported on Linux*'
+        $out | Should -BeLike '*refusing unsafe change to bootstrap service*example*service not found*'
     }
 
     It 'reports an installed WinGet package' -Skip:(-not $script:WingetReady) {

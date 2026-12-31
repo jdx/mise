@@ -221,6 +221,9 @@ impl Sid {
     }
 }
 
+/// Why a change was refused, and what to do about it.
+pub(crate) const ELEVATION_HINT: &str = "it needs administrator rights, and mise does not ask for them on Windows; run it again in a terminal opened with \"Run as administrator\"";
+
 /// Whether this process has administrator rights: run "as administrator", as a service with
 /// them, or over SSH as an administrator.
 ///

@@ -30,10 +30,10 @@ use super::{
     content_matches_declared, is_permission_denied, validate_privileged_target,
 };
 use crate::windows_security::{
-    BackupPrivileges, DELETE, DesiredSecurity, ExpectedSecurity, FileSecurity, READ_CONTROL,
-    SHARE_ALL, Sid, WRITE_DAC, WRITE_OWNER, check, create_ordinary_file, create_private_directory,
-    create_private_file, is_elevated, link_is_untrusted, may_open, open_no_follow, resolve,
-    set_security, verbatim,
+    BackupPrivileges, DELETE, DesiredSecurity, ELEVATION_HINT, ExpectedSecurity, FileSecurity,
+    READ_CONTROL, SHARE_ALL, Sid, WRITE_DAC, WRITE_OWNER, check, create_ordinary_file,
+    create_private_directory, create_private_file, is_elevated, link_is_untrusted, may_open,
+    open_no_follow, resolve, set_security, verbatim,
 };
 
 /// `FILE_READ_DATA` on a file, `FILE_LIST_DIRECTORY` on a directory.
@@ -1297,8 +1297,6 @@ pub(super) fn explain_refusal(error: jdx_err::Report, description: &str) -> jdx_
     }
     error.wrap_err(format!("cannot {description}: {ELEVATION_HINT}"))
 }
-
-pub(super) const ELEVATION_HINT: &str = "it needs administrator rights, and mise does not ask for them on Windows; run it again in a terminal opened with \"Run as administrator\"";
 
 #[cfg(test)]
 mod tests;
