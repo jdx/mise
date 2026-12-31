@@ -364,14 +364,15 @@ fn environment_files(
     found
 }
 
-/// `<env>` in `conf.d/<any>.<env>.toml`, with a `.local` that follows it.
+/// `<env>` in `conf.d/<any>.<env>.toml`, with a `.local` that follows it. As in
+/// the loader, everything after the first dot is the environment.
 fn env_of_fragment(file_name: &str) -> Option<String> {
     let stem = file_name.strip_suffix(".toml")?;
     let (stem, local) = match stem.strip_suffix(".local") {
         Some(stem) => (stem, ".local"),
         None => (stem, ""),
     };
-    let (any, env) = stem.rsplit_once('.')?;
+    let (any, env) = stem.split_once('.')?;
     (!any.is_empty()).then(|| format!("{env}{local}"))
 }
 
@@ -655,7 +656,8 @@ mod tests {
     fn fragments_name_their_environment_last() {
         for (file, env) in [
             ("packages.mac.toml", Some("mac")),
-            ("a.b.mac.local.toml", Some("mac.local")),
+            ("packages.mac.local.toml", Some("mac.local")),
+            ("tools.linux.x64.toml", Some("linux.x64")),
             ("packages.toml", None),
             (".mac.toml", None),
             ("packages.mac.md", None),

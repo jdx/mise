@@ -36,7 +36,7 @@ pub(super) fn global_config_checkout() -> Result<Option<PathBuf>> {
     if top != resolved && !crate::file::is_symlink_or_junction(&dir) {
         return Ok(None);
     }
-    if !has_upstream(&top) {
+    if upstream_ref(&top).is_none() {
         debug!(
             "bootstrap: {} has no upstream to fast-forward from",
             top.display_user()
@@ -46,34 +46,29 @@ pub(super) fn global_config_checkout() -> Result<Option<PathBuf>> {
     Ok(Some(top))
 }
 
-/// Whether the branch checked out in `top` has an upstream whose ref exists,
-/// as `git rev-parse @{upstream}` would resolve it. The braces of that
+/// The full name of the upstream of the branch checked out in `top`, if its ref
+/// exists, as `git rev-parse @{upstream}` would resolve it. The braces of that
 /// spelling would reach MSYS2's git expanded away, so this reads
 /// `%(upstream)` instead.
-fn has_upstream(top: &Path) -> bool {
+fn upstream_ref(top: &Path) -> Option<String> {
     // a detached HEAD has no branch
-    let Some(branch) = git_stdout(top, ["symbolic-ref", "-q", "HEAD"]) else {
-        return false;
-    };
+    let branch = git_stdout(top, ["symbolic-ref", "-q", "HEAD"])?;
     // the pattern also matches branches below this one (`main/x`), so the
     // branch's own line is picked out
-    let Some(refs) = git_stdout(
+    let refs = git_stdout(
         top,
         ["for-each-ref", "--format=%(refname) %(upstream)", &branch],
-    ) else {
-        return false;
-    };
+    )?;
     let upstream = refs.lines().find_map(|line| {
         line.split_once(' ')
             .filter(|(name, _)| *name == branch)
             .map(|(_, upstream)| upstream.to_string())
-    });
+    })?;
     // empty for a branch with no upstream; a configured upstream whose ref
     // was pruned has nothing to fast-forward from either
-    upstream.is_some_and(|upstream| {
-        !upstream.is_empty()
-            && git_stdout(top, ["rev-parse", "--verify", "--quiet", &upstream]).is_some()
-    })
+    let exists = !upstream.is_empty()
+        && git_stdout(top, ["rev-parse", "--verify", "--quiet", &upstream]).is_some();
+    exists.then_some(upstream)
 }
 
 /// A git command's trimmed output, or `None` when it fails.
@@ -279,10 +274,7 @@ fn clone_for_review(url: &str, git_ref: Option<&str>, copy: &Path) -> Result<()>
 
 /// The branch on origin that a pull of the checkout would follow.
 fn followed_branch(checkout: &Path) -> Result<String> {
-    git_stdout(
-        checkout,
-        ["rev-parse", "--symbolic-full-name", "HEAD@{upstream}"],
-    )
+    upstream_ref(checkout)
     .and_then(|name| Some(name.strip_prefix("refs/remotes/origin/")?.to_string()))
     .ok_or_else(|| {
         err!(
@@ -300,7 +292,7 @@ fn require_reviewed(
     local: Option<&str>,
     reviewed: &str,
 ) -> Result<()> {
-    let commit = format!("{target}^{{commit}}");
+    let commit = crate::git::peel_to_commit(target);
     if git_stdout(checkout, ["rev-parse", "--verify", "--quiet", &commit]).as_deref()
         != Some(reviewed)
     {
