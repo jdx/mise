@@ -272,7 +272,7 @@ pub async fn prepare_layer(
                 {
                     say_left_out(&left_out, (record && !repeat).then_some(&last), &env);
                 }
-                let told = last.told_with(&env);
+                let told = last.told_with(&env, separate::can_warn());
                 if last.is_unchanged(&shell)
                     && last.has_reads(&shell, &reads)
                     && last.separate == warnings
@@ -348,7 +348,7 @@ pub async fn prepare_layer(
             if wanted.shared {
                 (wanted.identity, wanted.inputs) = (&shared_identity, &shared_digest);
             }
-            let made_before = (record && !repeat)
+            let made_before = record
                 .then(|| prepared::Prepared::load_for(&path, &shell))
                 .flatten()
                 .filter(|last| last.is_of_derivation(&closure.drv_path));
@@ -384,10 +384,10 @@ pub async fn prepare_layer(
                     warnings.clone(),
                 )
                 .made_with(conditions.clone(), session.local_build()?);
-                let told = made_before
-                    .as_ref()
-                    .unwrap_or(&saved)
-                    .told_with(&saved.env(root.path(), FlakePosition::Top));
+                let told = made_before.as_ref().unwrap_or(&saved).told_with(
+                    &saved.env(root.path(), FlakePosition::Top),
+                    separate::can_warn(),
+                );
                 let saved = saved
                     .with_told(told)
                     .save_with(&path, &shell, || slots::claim(&hold, &wanted))
@@ -428,7 +428,7 @@ pub async fn prepare_layer(
                 && !crate::flake::already_shown(&left_out)
             {
                 // A shell that is evaluated for every command gets here each time.
-                say_left_out(&left_out, made_before.as_ref(), &layer);
+                say_left_out(&left_out, made_before.as_ref().filter(|_| !repeat), &layer);
             }
             debug!(
                 "flake shell {} uses inputs in {}",

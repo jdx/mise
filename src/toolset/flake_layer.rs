@@ -337,6 +337,20 @@ impl FlakeEnv {
             .collect()
     }
 
+    /// The directories of the [LIBRARY_PATHS] that the layer applies without the hook, for
+    /// whoever uses its environment again without this check.
+    #[cfg(nix_store)]
+    pub(crate) fn libraries(&self) -> Vec<PathBuf> {
+        if self.trusted {
+            return vec![];
+        }
+        LIBRARY_PATHS
+            .iter()
+            .filter_map(|name| self.library_path(name, self.variables.get(*name)?))
+            .flat_map(|value| value.split(':').map(PathBuf::from).collect::<Vec<_>>())
+            .collect()
+    }
+
     /// The value of one of [LIBRARY_PATHS] with every link resolved, if each entry is in a
     /// package of this shell. The project is trusted by now: there is no layer for one that
     /// is not. But in paranoid mode's `config` category the user approves what a hook

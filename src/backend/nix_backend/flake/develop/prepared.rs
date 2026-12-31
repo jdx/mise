@@ -152,8 +152,8 @@ pub(super) struct Prepared {
     /// Random, for [Self::mark]. A project cannot know it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     secret: String,
-    /// The variables that were left out when the user was last told which. None from a mise
-    /// that did not record it.
+    /// The variables that were left out when the user was last told which, or when the shell
+    /// was first recorded if warnings were hidden then. None from a mise that did not record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     told: Option<Vec<String>>,
 }
@@ -419,13 +419,13 @@ impl Prepared {
         self
     }
 
-    /// What to record as told once this process has said what is left out of `env`.
-    pub(super) fn told_with(&self, env: &FlakeEnv) -> Option<Vec<String>> {
-        if separate::can_warn() {
-            Some(env.left_out().into_iter().map(String::from).collect())
-        } else {
-            self.told.clone()
+    /// What to record as told once this process has said what is left out of `env`. If it may
+    /// not say it, what was told before stays, so that a variable lost since is still said.
+    pub(super) fn told_with(&self, env: &FlakeEnv, can_warn: bool) -> Option<Vec<String>> {
+        if self.told.is_some() && !can_warn {
+            return self.told.clone();
         }
+        Some(env.left_out().into_iter().map(String::from).collect())
     }
 
     pub(super) fn has_told(&self, told: &Option<Vec<String>>) -> bool {
@@ -875,6 +875,7 @@ fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activa
     let mut notices = prepared.notices(&shell);
     let env = prepared.env(&root, shell.position(selection));
     notices.extend(left_out(&prepared.attribute, &env).map(Notice::from));
+    let watch = watch.map(|watch| watch.with_libraries(env.libraries()));
     Ok(Activation {
         needs_warning: !prepared.separate.is_empty(),
         env: Some(Arc::new(env)),
@@ -1471,6 +1472,13 @@ mod tests {
         let record = record.with_told(Some(vec!["PYTHONSTARTUP".into()]));
         let again = record.read_again(&shell, &source(&project, reads(&[], &[])), vec![]);
         assert_eq!(again.told, record.told);
+
+        // While warnings are hidden, what the user was told stays. The first record has what
+        // was left out then, so that a library path that applied is missed later.
+        assert_eq!(record.told_with(&env, false), record.told);
+        assert_eq!(record.told_with(&env, true).unwrap().len(), 2);
+        let first = record.with_told(None).told_with(&env, false).unwrap();
+        assert_eq!(first, ["PYTHONPATH", "PYTHONSTARTUP"]);
     }
 
     #[test]

@@ -81,6 +81,13 @@ assert_contains "MISE_PARANOID=config mise x -- true 2>&1" "$lost"
 assert_contains "MISE_PARANOID=config mise install 2>&1" "applied only with --hook: PAGER, PYTHONPATH"
 assert_not_contains "MISE_PARANOID=config mise x -- true 2>&1" "PYTHONPATH"
 assert_contains "mise install 2>&1" "applied only with --hook: PAGER"
+# Also after `mise install` with hidden warnings, for a shell that was recorded before or not.
+for record in kept removed; do
+  if [[ $record == removed ]]; then rm "$MISE_NIX_ROOT"/runtime/shells/*.json; fi
+  assert_not_contains "mise -q install 2>&1" "--hook"
+  assert_not_contains "mise x -- true 2>&1" "--hook"
+  assert_contains "MISE_PARANOID=config mise x -- true 2>&1" "$lost"
+done
 assert_fail "mise x --no-flake -- printenv FLAKE_ONLY"
 assert "mise x --flake -- printenv MIXED" "flake"
 assert "mise env --json | jq -r '.MIXED + .FLAKE_ONLY'" "miseone"

@@ -674,8 +674,9 @@ package of this shell. While you are in the shell, the variable replaces your ow
 value, as with `--hook`.
 
 If one entry is anything else, such as a directory of the project, mise leaves the
-whole variable out and lists it, and only `--hook` sets it. mise checks this each time,
-and warns if a variable that it set before is left out now. A copy of project files
+whole variable out and lists it, and only `--hook` sets it. mise checks this each time
+it sets the variable, and warns if one that it set before is left out now. An activated
+terminal keeps its value until the next prompt. A copy of project files
 in the Nix store, as in `PYTHONPATH = "${./src}"`, counts as a package of the shell, so
 your edits there show only after mise has prepared the shell again.
 

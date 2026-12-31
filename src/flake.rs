@@ -203,6 +203,9 @@ pub struct Watch {
     /// The shell was left out because its warnings were hidden.
     #[serde(default)]
     left_out: bool,
+    /// The directories of the shell's library paths, with every link resolved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    libraries: Vec<PathBuf>,
 }
 
 impl Watch {
@@ -224,6 +227,13 @@ impl Watch {
         self
     }
 
+    /// For a shell that applies library paths with these `libraries`.
+    #[cfg_attr(not(nix_store), allow(dead_code))]
+    pub(crate) fn with_libraries(mut self, libraries: Vec<PathBuf>) -> Self {
+        self.libraries = libraries;
+        self
+    }
+
     /// Whether the shell was left out because its warnings were hidden. The
     /// files do not tell whether they still are.
     pub(crate) fn left_out(&self) -> bool {
@@ -242,10 +252,11 @@ impl Watch {
         crate::deps::stamp_fingerprint(self.record.iter().chain(&self.paths).chain(&read))
     }
 
-    /// Whether a file changed that evaluation read, or the shell was prepared
-    /// again or removed.
+    /// Whether a file changed that evaluation read, the shell was prepared
+    /// again or removed, or a library path leads somewhere else now.
     pub(crate) fn changed(&self) -> bool {
-        self.current() != self.fingerprint
+        let leads_there = |dir: &PathBuf| dir.canonicalize().is_ok_and(|real| real == *dir);
+        self.current() != self.fingerprint || !self.libraries.iter().all(leads_there)
     }
 
     /// Record `notices` as seen. Returns those that `previous` had not seen.
