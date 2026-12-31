@@ -19,6 +19,9 @@ use mise_settings::Settings;
 
 use std::ffi::OsString;
 
+mod worktree_name;
+pub use worktree_name::{WORKTREE_NAME_MAX_LENGTH, worktree_name};
+
 pub struct Git {
     pub dir: PathBuf,
     pub repo: OnceCell<gix::Repository>,
@@ -1607,27 +1610,33 @@ pub fn hashed_worktree_slot(root: &Path) -> u16 {
 /// distinct checkouts, which is what matters to a caller allocating a resource
 /// per working copy rather than mapping a path.
 pub fn in_linked_worktree(path: &Path) -> bool {
+    linked_worktree_root(path).is_some()
+}
+
+/// The root of the linked worktree that `path` sits inside, if it is in one
+/// (see [`in_linked_worktree`]).
+fn linked_worktree_root(path: &Path) -> Option<&Path> {
     for wt_root in path.ancestors() {
         let dotgit = wt_root.join(".git");
         if is_git_dir(&dotgit) {
             // Main checkout or a nested independent repository; either way the
             // search stops rather than consulting an outer repository.
-            return false;
+            return None;
         }
         if dotgit.is_file() {
             if worktree_gitdir(&dotgit).is_some() {
-                return true;
+                return Some(wt_root);
             }
             // A submodule belongs to whatever checkout contains it, and the
             // same submodule in two worktrees is two working copies, so keep
             // walking. Any other `.git` file is an independent repository, so
             // stop exactly as a nested `.git` directory does.
             if !is_submodule_gitdir(&dotgit) {
-                return false;
+                return None;
             }
         }
     }
-    false
+    None
 }
 
 /// The private git dir of a linked worktree, or None when this `.git` file

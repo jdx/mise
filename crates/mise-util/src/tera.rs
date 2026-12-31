@@ -948,6 +948,17 @@ static TERA: Lazy<Tera> = Lazy::new(|| {
         },
     );
     tera.register_filter(
+        "worktree_name",
+        move |s: &str, args: Kwargs, _: &State| -> TeraResult<Value> {
+            let max_length = args
+                .get::<usize>("max_length")?
+                .unwrap_or(crate::git::WORKTREE_NAME_MAX_LENGTH);
+            crate::git::worktree_name(Path::new(s), max_length)
+                .map(Value::from)
+                .map_err(tera_err)
+        },
+    );
+    tera.register_filter(
         "quote",
         move |s: &str, _: Kwargs, _: &State| -> TeraResult<Value> {
             Ok(Value::from(posix_shell_quote(s)))
@@ -1457,6 +1468,22 @@ static TERA1: Lazy<tera1::Tera> = Lazy::new(|| {
         },
     );
     tera.register_filter(
+        "worktree_name",
+        move |value: &JsonValue, args: &HashMap<String, JsonValue>| {
+            let p = Path::new(json_path(value)?);
+            let max_length = match args.get("max_length") {
+                Some(length) => length
+                    .as_u64()
+                    .and_then(|length| usize::try_from(length).ok())
+                    .ok_or_else(|| tera1_err("max_length must be a positive integer"))?,
+                None => crate::git::WORKTREE_NAME_MAX_LENGTH,
+            };
+            crate::git::worktree_name(p, max_length)
+                .map(|name| json!(name))
+                .map_err(tera1_err)
+        },
+    );
+    tera.register_filter(
         "dirname",
         move |value: &JsonValue, _: &HashMap<String, JsonValue>| {
             let p = Path::new(json_path(value)?);
@@ -1770,12 +1797,13 @@ fn get_tera_v1(dir: Option<&Path>) -> tera1::Tera {
 /// worktree, but that is enough to confirm a guess about a path outside the
 /// project, and reading `/dev/zero` never ends.
 const SAFE_DISABLED_FUNCTIONS: [&str; 3] = ["exec", "read_file", "get_env"];
-const SAFE_DISABLED_FILTERS: [&str; 5] = [
+const SAFE_DISABLED_FILTERS: [&str; 6] = [
     "hash_file",
     "file_size",
     "last_modified",
     "canonicalize",
     "worktree_slot",
+    "worktree_name",
 ];
 /// The tests that ask whether a path exists, which would let a template probe
 /// files outside the project.

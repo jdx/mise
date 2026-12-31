@@ -207,8 +207,8 @@ AWS_ACCOUNT_ID = "{{ exec(command='aws sts get-caller-identity --query Account -
 Both functions need a [trusted](/security.html#configuration-trust) config. In
 [safe mode](/security.html#safe-mode) (`MISE_SAFE=1`), they fail with an error
 instead of running, and neither is available in `.miserc.toml`. Safe mode also
-refuses `get_env()` and the `hash_file`, `file_size`, `last_modified` and
-`worktree_slot` filters, and `env` and `vars` are empty outside global and system config files.
+refuses `get_env()` and the `hash_file`, `file_size`, `last_modified`,
+`canonicalize`, `worktree_slot` and `worktree_name` filters, and `env` and `vars` are empty outside global and system config files.
 
 ::: warning
 `exec()` runs every time its template renders, including under `--dry-run`.
@@ -296,18 +296,19 @@ run = "touch {{ config_root | quote }}/generated.toml"
 
 ### Paths {#path-manipulation}
 
-| Filter          | Returns | Description                                                                                  |
-| --------------- | ------- | -------------------------------------------------------------------------------------------- |
-| `absolute`      | string  | Makes a path absolute. The path does not have to exist.                                      |
-| `canonicalize`  | string  | Makes a path absolute and resolves symlinks. Fails when the path does not exist.             |
-| `dirname`       | string  | `/foo/bar/baz.txt` becomes `/foo/bar`                                                        |
-| `basename`      | string  | `/foo/bar/baz.txt` becomes `baz.txt`                                                         |
-| `extname`       | string  | `/foo/bar/baz.txt` becomes `txt`, without a leading dot                                      |
-| `file_stem`     | string  | `/foo/bar/baz.txt` becomes `baz`                                                             |
-| `file_size`     | number  | The file's size in bytes                                                                     |
-| `last_modified` | number  | The file's modification time, in seconds since the Unix epoch                                |
-| `worktree_slot` | number  | `0`, or `1` to `511` for a project directory in a [linked Git worktree](#worktree-slot)      |
-| `join_path`     | string  | Joins a list of path parts: <span v-pre>`{{ [config_root, "bar.txt"] \| join_path }}`</span> |
+| Filter                        | Returns | Description                                                                                      |
+| ----------------------------- | ------- | ------------------------------------------------------------------------------------------------ |
+| `absolute`                    | string  | Makes a path absolute. The path does not have to exist.                                          |
+| `canonicalize`                | string  | Makes a path absolute and resolves symlinks. Fails when the path does not exist.                 |
+| `dirname`                     | string  | `/foo/bar/baz.txt` becomes `/foo/bar`                                                            |
+| `basename`                    | string  | `/foo/bar/baz.txt` becomes `baz.txt`                                                             |
+| `extname`                     | string  | `/foo/bar/baz.txt` becomes `txt`, without a leading dot                                          |
+| `file_stem`                   | string  | `/foo/bar/baz.txt` becomes `baz`                                                                 |
+| `file_size`                   | number  | The file's size in bytes                                                                         |
+| `last_modified`               | number  | The file's modification time, in seconds since the Unix epoch                                    |
+| `worktree_slot`               | number  | `0`, or `1` to `511` for a project directory in a [linked Git worktree](#worktree-slot)          |
+| `worktree_name([max_length])` | string  | `main`, or the directory name of a [linked Git worktree](#worktree-name) in `a-z`, `0-9` and `_` |
+| `join_path`                   | string  | Joins a list of path parts: <span v-pre>`{{ [config_root, "bar.txt"] \| join_path }}`</span>     |
 
 #### Worktree slot {#worktree-slot}
 
@@ -333,6 +334,50 @@ recorded, so read a daemon's port from its
 [exported variable](/daemons/worktrees.html#port-variables) instead of computing
 it from the slot. Two worktrees can get the same slot, and mise does not check whether a
 port built from it is free.
+
+#### Worktree name {#worktree-name}
+
+<span v-pre>`{{ config_root | worktree_name }}`</span> gives each checkout of a
+repository a readable name of its own, for data on a server that they share:
+
+```toml
+[env]
+PGDATABASE = "app_{{ config_root | worktree_name }}"
+TEST_DATABASE = "app_test_{{ config_root | worktree_name }}"
+```
+
+`PGDATABASE` is `app_main` in the main checkout and `app_fix_login` in a worktree
+in the directory `fix-login`. mise only makes the name; creating and dropping
+the database is up to you.
+
+A name has only `a-z`, `0-9` and `_`. For a host name, turn the underscores into
+hyphens: <span v-pre>`{{ config_root | worktree_name | replace(from="_", to="-") }}`</span>.
+A name can start with a digit, as the directory's name can, so put a prefix before
+it where that is not allowed.
+
+No two worktrees of a repository get the same name, and none gets `main`. A name
+also never changes because another worktree is added or removed. To make sure of
+both, mise adds a hash of the worktree's path, as in `fix_login_3fa2b1c4`, unless
+the directory's name:
+
+- consists of lowercase letters and digits with single hyphens between them, so
+  `fix_login` and `Fix-Login` get a hash and `fix-login` does not
+- is not `main`, and does not end in a hyphen and eight hexadecimal digits
+- fits in `max_length`
+- is also the name Git gave the worktree. If a repository already has a worktree
+  in a directory called `fix`, Git numbers the next one with that name, and mise
+  adds a hash to it.
+
+`max_length` is the longest name, `40` by default and `16` at the least. The
+default leaves 23 characters for your prefix within the 63 bytes that Postgres
+keeps of a name. A longer name is cut and ends with the hash:
+<span v-pre>`{{ config_root | worktree_name(max_length=30) }}`</span>.
+
+A path below a checkout gives the name of the checkout, so give each project of
+a monorepo its own prefix. A directory outside a linked worktree gets `main`. So
+does a worktree when mise cannot read the repository it belongs to, for example
+in a container that has only the worktree. Moving or renaming a worktree's
+directory can change its name.
 
 ### Hashing {#hash}
 
