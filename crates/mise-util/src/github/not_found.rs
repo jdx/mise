@@ -29,21 +29,32 @@ const REMEMBER_FOR: Duration = Duration::from_secs(5 * 60);
 #[error("{0}")]
 pub(crate) struct RememberedNotFound(String);
 
-static RELEASES: LazyLock<Mutex<HashMap<String, (Instant, RememberedNotFound)>>> =
-    LazyLock::new(Default::default);
+/// By lookup, then by the token it was made with, as [`token_scope`] gives it.
+/// `None` stands for every token.
+type Releases = HashMap<String, HashMap<Option<String>, (Instant, RememberedNotFound)>>;
+static RELEASES: LazyLock<Mutex<Releases>> = LazyLock::new(Default::default);
 
-/// `key` for lookups at `api_url` with the token that applies there now. A
-/// hash, to keep no copy of the token.
-fn key_with_token(api_url: &str, key: &str) -> String {
-    let token = super::resolve_token_for_api_url(api_url);
-    crate::hash::hash_to_str(&(api_url, key, token))
+/// The token that applies at `api_url` now, as a hash, to keep no copy of it.
+/// This can run the user's credential helper, so no lock is held around it.
+fn token_scope(api_url: &str) -> String {
+    crate::hash::hash_to_str(&super::resolve_token_for_api_url(api_url))
 }
 
 pub(super) fn remembered_release(api_url: &str, key: &str) -> Option<RememberedNotFound> {
-    let key = key_with_token(api_url, key);
-    let releases = RELEASES.lock().unwrap();
-    let (since, not_found) = releases.get(&key)?;
-    (since.elapsed() < REMEMBER_FOR).then(|| not_found.clone())
+    let recent = |scope: &Option<String>| {
+        let releases = RELEASES.lock().unwrap();
+        let (since, not_found) = releases.get(key)?.get(scope)?;
+        (since.elapsed() < REMEMBER_FOR).then(|| not_found.clone())
+    };
+    if let Some(not_found) = recent(&None) {
+        return Some(not_found);
+    }
+    // mise-versions answers most lookups without a token, so one is resolved
+    // only when there is an answer that depends on it.
+    if !RELEASES.lock().unwrap().contains_key(key) {
+        return None;
+    }
+    recent(&Some(token_scope(api_url)))
 }
 
 /// Remembers `err` if it says that the release does not exist. Both ways
@@ -56,11 +67,22 @@ pub(super) fn remember_release(api_url: &str, key: &str, err: &jdx_err::Report) 
         && !crate::versions_host::is_temporarily_unavailable(err)
     {
         let not_found = RememberedNotFound(format!("{err:#}"));
+        let scope = (!not_found.0.ends_with(super::MIRROR_404)).then(|| token_scope(api_url));
         RELEASES
             .lock()
             .unwrap()
-            .insert(key_with_token(api_url, key), (Instant::now(), not_found));
+            .entry(key.to_string())
+            .or_default()
+            .insert(scope, (Instant::now(), not_found));
     }
+}
+
+/// What an answer says about whether there are attestations.
+enum Found {
+    None,
+    Some,
+    /// The lookup failed.
+    Unknown,
 }
 
 #[derive(Default)]
@@ -97,13 +119,14 @@ impl AttestationLookup {
         let api_url = api_url.unwrap_or(super::API_URL).trim_end_matches('/');
         let digest = digest.strip_prefix("sha256:").unwrap_or(digest);
         let question = format!("{owner}/{repo}:{digest}").to_ascii_lowercase();
-        let key = key_with_token(api_url, &format!("{question}:{predicate_type:?}"));
+        let key =
+            crate::hash::hash_to_str(&(api_url, question, predicate_type, token_scope(api_url)));
         let cell = ATTESTATIONS.lock().unwrap().entry(key).or_default().clone();
         Self { cell: Some(cell) }
     }
 
     /// `ask`, unless GitHub has just said there are no attestations. `none`
-    /// is that answer, and `is_none` recognises it.
+    /// is that answer, and `found` reads one.
     ///
     /// Callers that come while the first is asking wait for it. If it learns
     /// anything but "none", they go on side by side, so a slow or failing API
@@ -111,7 +134,7 @@ impl AttestationLookup {
     async fn unless_none<T, E>(
         self,
         none: impl FnOnce() -> Result<T, E>,
-        is_none: impl FnOnce(&Result<T, E>) -> bool,
+        found: impl FnOnce(&Result<T, E>) -> Found,
         ask: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
         let Some(cell) = self.cell else {
@@ -128,10 +151,15 @@ impl AttestationLookup {
             Some(asked) => asked,
             None => cell.lock().await,
         };
-        if is_none(&answer) {
-            *asked = Asked::None(Instant::now());
-        } else if !matches!(*asked, Asked::None(since) if since.elapsed() < REMEMBER_FOR) {
-            *asked = Asked::Other;
+        match found(&answer) {
+            Found::None => *asked = Asked::None(Instant::now()),
+            Found::Some => *asked = Asked::Other,
+            // Leaves a "none" that a lookup beside this one got.
+            Found::Unknown => {
+                if !matches!(*asked, Asked::None(since) if since.elapsed() < REMEMBER_FOR) {
+                    *asked = Asked::Other;
+                }
+            }
         }
         answer
     }
@@ -141,8 +169,12 @@ impl AttestationLookup {
         self,
         ask: impl Future<Output = Result<bool, DetectError>>,
     ) -> Result<bool, DetectError> {
-        self.unless_none(|| Ok(false), |found| matches!(found, Ok(false)), ask)
-            .await
+        let found = |found: &Result<bool, DetectError>| match found {
+            Ok(false) => Found::None,
+            Ok(true) => Found::Some,
+            Err(_) => Found::Unknown,
+        };
+        self.unless_none(|| Ok(false), found, ask).await
     }
 
     /// `ask` fetches the attestations.
@@ -150,12 +182,12 @@ impl AttestationLookup {
         self,
         ask: impl Future<Output = Result<Vec<Attestation>, AttestationError>>,
     ) -> Result<Vec<Attestation>, AttestationError> {
-        self.unless_none(
-            || Ok(vec![]),
-            |found| matches!(found, Ok(attestations) if attestations.is_empty()),
-            ask,
-        )
-        .await
+        let found = |fetched: &Result<Vec<Attestation>, AttestationError>| match fetched {
+            Ok(attestations) if attestations.is_empty() => Found::None,
+            Ok(_) => Found::Some,
+            Err(_) => Found::Unknown,
+        };
+        self.unless_none(|| Ok(vec![]), found, ask).await
     }
 
     /// `ask` fetches the attestations and verifies the artifact with them.
@@ -163,12 +195,14 @@ impl AttestationLookup {
         self,
         ask: impl Future<Output = Result<bool, AttestationError>>,
     ) -> Result<bool, AttestationError> {
-        self.unless_none(
-            || Err(AttestationError::NoAttestations),
-            |verified| matches!(verified, Err(AttestationError::NoAttestations)),
-            ask,
-        )
-        .await
+        let found = |verified: &Result<bool, AttestationError>| match verified {
+            Err(AttestationError::NoAttestations) => Found::None,
+            Err(err) if super::sigstore::is_api_failure(err) => Found::Unknown,
+            // Attestations that do not verify are there all the same.
+            Ok(_) | Err(_) => Found::Some,
+        };
+        self.unless_none(|| Err(AttestationError::NoAttestations), found, ask)
+            .await
     }
 }
 
@@ -245,10 +279,10 @@ mod tests {
             return; // the machine has just started
         };
         let not_found = RememberedNotFound("404".into());
-        RELEASES.lock().unwrap().insert(
-            key_with_token(super::super::API_URL, "forgotten"),
-            (long_ago, not_found),
-        );
+        RELEASES
+            .lock()
+            .unwrap()
+            .insert("forgotten".into(), [(None, (long_ago, not_found))].into());
         assert!(remembered_release(super::super::API_URL, "forgotten").is_none());
     }
 
@@ -333,6 +367,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn found_attestations_replace_an_earlier_none() {
+        let lookup = || AttestationLookup::new(None, "owner", "raced", DIGEST, None);
+        assert!(lookup().detect(async { Ok(true) }).await.unwrap());
+        // Two lookups side by side: this one is answered last.
+        let slow = lookup().detect(async {
+            assert!(!lookup().detect(async { Ok(false) }).await.unwrap());
+            Ok(true)
+        });
+        assert!(slow.await.unwrap());
+        assert!(lookup().verify(async { Ok(true) }).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn another_token_asks_for_itself() {
         let env = |token: &str| {
             indexmap::IndexMap::from([(
@@ -349,7 +396,11 @@ mod tests {
         .await;
         crate::env::with_install_env(env("two"), async {
             assert!(remembered_release(url, "private").is_none());
+            // Every token is told that a public repository has no such tag.
+            let public = jdx_err::err!("v1 not found {}", super::super::MIRROR_404);
+            remember_release(url, "public", &public);
         })
         .await;
+        assert!(remembered_release(url, "public").is_some());
     }
 }

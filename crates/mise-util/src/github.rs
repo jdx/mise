@@ -1107,6 +1107,10 @@ where
     }
 }
 
+/// How a 404 for something in a public repository reads, which no token would
+/// change.
+const MIRROR_404: &str = "(404 from mise-versions.jdx.dev)";
+
 /// After mise-versions answered 404 for `what` in `repo` (a release tag, a
 /// directory): only a repository mise-versions doesn't list at all may be
 /// private. A public repository's missing tag or path is a plain 404, which
@@ -1117,7 +1121,7 @@ async fn after_mirror_404(repo: &str, what: &str) -> Result<()> {
         Ok(None) => ensure_private_repo_lookup(repo, what),
         // A listing that failed can't say the repository is private; the 404
         // stands, so callers still try their next spelling of the tag.
-        Ok(Some(_)) | Err(_) => bail!("{what} not found (404 from mise-versions.jdx.dev)"),
+        Ok(Some(_)) | Err(_) => bail!("{what} not found {MIRROR_404}"),
     }
 }
 
