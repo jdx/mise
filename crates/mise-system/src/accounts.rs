@@ -4258,9 +4258,13 @@ mod tests {
 
     #[test]
     fn removing_a_group_that_userdel_took_along_is_not_an_error() {
-        let action = AccountAction::RemoveGroup {
-            name: "mise-no-such-group".to_string(),
-        };
+        let name = "mise-no-such-group".to_string();
+        // Never run `groupdel` on a group this host really has.
+        assert_eq!(
+            mise_util::unix_accounts::group_by_name(&name).unwrap(),
+            None
+        );
+        let action = AccountAction::RemoveGroup { name };
         action.linux_step().run().unwrap();
     }
 
