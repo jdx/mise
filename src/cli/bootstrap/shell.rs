@@ -169,6 +169,7 @@ impl BootstrapShellApply {
 
 impl BootstrapShellStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let activations = system::shell_activation_from_config(&config);
         let mut any_missing = false;
@@ -251,6 +252,7 @@ impl BootstrapUserApply {
 
 impl BootstrapUserStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let login_shell = system::login_shell_from_config(&config);
         let mut any_missing = false;

@@ -77,6 +77,7 @@ pub(crate) struct DotfilesStatus {
 
 impl DotfilesStatus {
     pub(crate) async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         let mut any_missing = false;

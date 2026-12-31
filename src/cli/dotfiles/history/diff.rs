@@ -54,6 +54,7 @@ pub(crate) struct HistoryDiff {
 
 impl HistoryDiff {
     pub(crate) async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.exit_code);
         // a local-only path's checkpoints are in this machine's own history
         if let Some(path) = &self.path
             && crate::cli::dotfiles::route_local(&[std::path::PathBuf::from(path)]).await?

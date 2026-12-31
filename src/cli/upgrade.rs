@@ -762,6 +762,7 @@ impl Upgrade {
     }
 
     pub(crate) async fn run(mut self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.dry_run_code);
         // A preview would untick the box without redoing anything. The flag
         // conflict misses `mise --dry-run upgrade` and `--dry-run-code`.
         if self.pr_rebase.is_some() && self.is_dry_run() {
