@@ -61,11 +61,8 @@ const LEFT: &str = "mise was stopped while a Nix build, program or shell ran, an
 /// What to do about `markers`. `then` follows in the sentence that says to delete them.
 fn advice(markers: Vec<PathBuf>, then: &str) -> String {
     let ends = |path: &PathBuf| {
-        let marker = File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(path);
-        marker.is_ok_and(|marker| super::boot::ends_with_restart(&marker))
+        let marker = open_own(path).ok().flatten();
+        marker.is_some_and(|marker| super::boot::ends_with_restart(&marker))
     };
     let close =
         "every program that mise started from the Nix store and let other mise commands finish";
@@ -99,22 +96,28 @@ fn markers(store: &Path) -> io::Result<Vec<PathBuf>> {
 /// counts. Only under the exclusive lock of the store: a command makes its marker under a
 /// shared one, so none can appear meanwhile.
 fn is_ended(path: &Path) -> bool {
-    let ended = || -> io::Result<bool> {
-        let marker = File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(path)?;
-        let (held, current) = (marker.metadata()?, path.symlink_metadata()?);
-        Ok(held.is_file()
-            && held.nlink() == 1
-            && held.uid() == nix::unistd::geteuid().as_raw()
-            && (held.dev(), held.ino()) == (current.dev(), current.ino())
-            && super::boot::restarted_since(&marker))
-    };
-    ended().unwrap_or_else(|err| {
-        debug!("can't check {}: {err}", path.display());
-        false
-    })
+    match open_own(path) {
+        Ok(marker) => marker.is_some_and(|marker| super::boot::restarted_since(&marker)),
+        Err(err) => {
+            debug!("can't check {}: {err}", path.display());
+            false
+        }
+    }
+}
+
+/// The marker at `path`, if it is a file that only this user's mise can have made. mise removes no
+/// other, also not one with a second hard link, such as from a backup.
+fn open_own(path: &Path) -> io::Result<Option<File>> {
+    let marker = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let (held, current) = (marker.metadata()?, path.symlink_metadata()?);
+    let is_own = held.is_file()
+        && held.nlink() == 1
+        && held.uid() == nix::unistd::geteuid().as_raw()
+        && (held.dev(), held.ino()) == (current.dev(), current.ino());
+    Ok(is_own.then_some(marker))
 }
 
 /// The exclusive lock of `store`. `None` if there is no such store or a command uses it.
@@ -581,6 +584,13 @@ mod tests {
             std::slice::from_ref(&earlier_path)
         );
         assert!(!earlier_path.exists());
+        // Only a marker that this removes after a restart needs nothing else.
+        let goes_on = || advice(vec![current_path.clone()], "").contains("goes on by itself");
+        assert!(goes_on());
+        let backup = root.path().join("backup");
+        fs::hard_link(&current_path, &backup)?;
+        assert!(!goes_on());
+        fs::remove_file(backup)?;
         let lock = File::open(&store)?;
         lock.try_lock()?;
         for path in [&current_path, &old_mise_path, &link] {
