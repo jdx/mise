@@ -11,6 +11,8 @@ case $MISE_PLATFORM in
   *) exit 0 ;;
 esac
 export MISE_EXPERIMENTAL=1
+# mise leaves the caller's own value alone.
+unset LD_LIBRARY_PATH
 MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
 MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
 export MISE_NIX_ROOT
@@ -68,7 +70,9 @@ if os.environ.get('VARIABLE'):
     record['variables'][os.environ['VARIABLE']] = os.environ.get('VALUE', project + '/lib')
 if os.environ.get('TOLD'):
     record['told'] = os.environ['TOLD'].split()
-key = digest(project.encode() + b'\0\0')[:32]
+if os.environ.get('HAS_HOOK'):
+    record['has_hook'] = os.environ['HAS_HOOK'] == 'true'
+key = digest(project.encode() + b'\0\0' + os.environ.get('NAME', '').encode())[:32]
 (Path(root) / f'runtime/shells/{key}.json').write_text(json.dumps(record))
 PY
 }
@@ -160,7 +164,7 @@ assert_contains "mise hook-env -s bash 2>&1 >/dev/null" "--hook: NIX_PYTHONPATH,
 
 # LD_LIBRARY_PATH reaches the programs of the system too. It is left out, also with only a
 # package of the shell in it, and on entry mise says what may fail without it.
-VARIABLE=LD_LIBRARY_PATH VALUE=$own prepare "$own"
+HAS_HOOK=true VARIABLE=LD_LIBRARY_PATH VALUE=$own prepare "$own"
 assert_not_contains "mise env -s bash 2>/dev/null" "LD_LIBRARY_PATH"
 assert_contains "mise env -s bash 2>/dev/null" "PYTHONPATH=$own"
 if [[ $MISE_PLATFORM == linux-* ]]; then
@@ -174,6 +178,22 @@ eval "$(mise hook-env -s bash)"
 SH
   assert "bash ../twice.sh 2>&1 >/dev/null | grep -c 'numpy.*mise exec --flake --hook -- COMMAND'" "1"
   assert_not_contains "bash ../twice.sh 2>&1 >/dev/null" "set:"
+  # The command selects the same shell wherever that is.
+  assert_contains "cd ../outside && MISE_FLAKE=$project mise hook-env -s bash 2>&1 >/dev/null" "run \`mise exec --flake=$project --hook -- COMMAND\`"
+  for name in ci group.ci; do
+    NAME=$name HAS_HOOK=true VARIABLE=LD_LIBRARY_PATH VALUE=$own prepare "$own"
+    assert_contains "MISE_FLAKE='.#$name' mise hook-env -s bash 2>&1 >/dev/null" "run \`mise exec --flake='.#$name' --hook -- COMMAND\`"
+    assert_contains "cd ../outside && MISE_FLAKE='$project#$name' mise hook-env -s bash 2>&1 >/dev/null" "run \`mise exec --flake='$project#$name' --hook -- COMMAND\`"
+  done
+  # Without a hook, --hook applies nothing.
+  HAS_HOOK=false VARIABLE=LD_LIBRARY_PATH VALUE=$own prepare "$own"
+  assert_contains "mise hook-env -s bash 2>&1 >/dev/null" "or set LD_LIBRARY_PATH in [env]"
+  assert_not_contains "mise hook-env -s bash 2>&1 >/dev/null" "mise exec"
+  # Then a value in [env] applies.
+  cp mise.toml ../mise.toml.bak
+  printf '\n[env]\nLD_LIBRARY_PATH = "/own"\n' >>mise.toml
+  assert "mise exec -- printenv LD_LIBRARY_PATH 2>/dev/null" "/own"
+  mv ../mise.toml.bak mise.toml
 fi
 
 # One other entry, and the whole variable is left out.

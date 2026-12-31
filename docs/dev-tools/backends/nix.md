@@ -796,11 +796,19 @@ Python program, `command-not-found`.
 **`LD_LIBRARY_PATH` needs `--hook`**, even if it only names the shell's packages. Many
 Python flakes set it for packages with compiled parts. Without it, `import numpy` can
 fail with `libstdc++.so.6: cannot open shared object file`. mise lists the variable as
-left out. To set it for one command:
+left out. To set it for one command, if the shell has a `shellHook`:
 
 ```sh
 mise exec --flake --hook -- python -c 'import numpy'
 ```
+
+This is for the default shell of the nearest flake. For another one, name it, as in
+`--flake='./nix#ci'`.
+
+Shells from `mkShell` always have a `shellHook`. Without one, `--hook` applies nothing. Then
+add an empty one to the shell, `shellHook = "";`, or set `LD_LIBRARY_PATH` in
+[`[env]`](/environments/) yourself. From there it reaches every command in the project,
+not just one.
 
 mise doesn't set it by itself because it reaches every program that starts in the
 shell, and system programs can stop working with the flake's libraries. With
