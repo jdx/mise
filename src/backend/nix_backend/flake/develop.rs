@@ -609,7 +609,7 @@ impl Session<'_> {
                 fetch,
             )
             .wrap_err("planning local builds for the development shell inputs")?;
-        runtime::announce(recorded.plan());
+        runtime::announce(recorded.plan(), &self.resolved.ignored_nix_config);
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         work.disable_cleanup(true);

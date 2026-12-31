@@ -484,7 +484,7 @@ impl Local<'_> {
                 || recorded.plan().fetches().contains(&closure.drv_path),
             "unexpected local plan without the selected package"
         );
-        super::super::runtime::announce(recorded.plan());
+        super::super::runtime::announce(recorded.plan(), &resolved.ignored_nix_config);
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         work.disable_cleanup(true);

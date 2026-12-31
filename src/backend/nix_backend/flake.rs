@@ -1010,11 +1010,16 @@ fn evaluate_project<T, A>(
     )
 }
 
+/// Whether the ignored `nixConfig` settings `names` include binary caches. Which ones isn't
+/// known here, and it can be cache.nixos.org alone.
+fn names_caches(names: &[&str]) -> bool {
+    names.iter().any(|name| name.ends_with("substituters"))
+}
+
 /// What it means that mise does not use the settings `names` of a flake's `nixConfig`.
 fn ignored_settings(names: &[&str]) -> String {
-    let caches = (names.iter()).any(|name| name.ends_with("substituters"));
-    let effect = if caches {
-        ". Only cache.nixos.org is used, so mise has to build what only the flake's own cache has"
+    let effect = if names_caches(names) {
+        ". Only cache.nixos.org is used, so mise has to build what only another cache has"
     } else {
         ""
     };
@@ -1034,7 +1039,7 @@ mod ignored_settings_tests {
             ignored_settings(&["extra-substituters", "extra-trusted-public-keys"]),
             "mise ignores the flake's `nixConfig` settings extra-substituters, \
              extra-trusted-public-keys. Only cache.nixos.org is used, so mise has to build what \
-             only the flake's own cache has"
+             only another cache has"
         );
         assert_eq!(
             ignored_settings(&["sandbox"]),

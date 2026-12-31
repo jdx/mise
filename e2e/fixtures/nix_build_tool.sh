@@ -98,6 +98,13 @@ let
       runHook postInstall
     '';
   };
+  crowd = name: count: shWith {
+    parts = builtins.genList (n: sh "mise-e2e-${name}-${toString n}" "echo > $out") count;
+  } "mise-e2e-${name}-1" (bb + ''
+    b mkdir -p $out/bin $out/share
+    echo ${name} > $out/share/data
+    b tar xf ${./sample.tar} -C $out/bin
+  '') // { version = "1"; meta.mainProgram = "sample"; };
   bb = "b() { ${busybox} \\"$@\\"; }; ";
 in {
   sample = sh "mise-e2e-sample-VERSION" (bb + ''
@@ -106,6 +113,9 @@ in {
     b tar xf ${./sample.tar} -C $out/bin
   '') // { version = "VERSION"; meta.mainProgram = "sample"; };
   part = partOf "mise-e2e-whole-1" "a part";
+  # With the packages that only they need and the stdenv: 100 and 120 builds.
+  hundred = crowd "hundred" 98;
+  more = crowd "more" 118;
   # Free, but it needs the unfree driver.
   unfree-part = partOf "mise-e2e-unfree-whole-1" "a part of ${driver}";
   # As buildGoModule makes it, for what mise reads of it.
