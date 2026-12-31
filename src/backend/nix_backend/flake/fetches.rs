@@ -12,7 +12,7 @@ use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use jdix_nix_build::{LockedFetchPolicy, LockedFetches, Request};
 use std::collections::HashMap;
 use std::io::{self, Read};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::OnceLock;
 
 /// A boxed sender, so every caller names one [LockedFetches] type.
@@ -53,7 +53,21 @@ impl Mode {
 
 /// The fetcher for one resolution. Cached fetches replay offline.
 pub(super) fn locked(cache: &Cache, mode: Mode) -> Fetches<'_> {
-    LockedFetches::new(cache, LockedFetchPolicy::default(), Box::new(sender(mode)))
+    let mut send = sender(Transport::new(mode));
+    // An evaluation error keeps only the text of this one.
+    let send = move |request: &Request<'_>| send(request).map_err(with_causes);
+    LockedFetches::new(cache, LockedFetchPolicy::default(), Box::new(send))
+}
+
+/// `err` with its causes in its own text.
+fn with_causes(err: io::Error) -> io::Error {
+    let first = std::error::Error::source(&err);
+    if first.is_none() {
+        return err;
+    }
+    let causes = std::iter::successors(first, |cause| cause.source());
+    let text = causes.fold(err.to_string(), |text, cause| format!("{text}: {cause}"));
+    io::Error::new(err.kind(), text)
 }
 
 /// Offline fetches with nothing cached, for tests that evaluate nothing
@@ -67,15 +81,14 @@ pub(super) fn none() -> &'static Fetches<'static> {
     )))
 }
 
-fn sender(mode: Mode) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
-    let mut transport = Transport::new(mode);
+fn sender(mut transport: Transport) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
     move |request| {
-        transport.send(
-            request.url,
-            request.headers,
-            request.body,
-            Answer::default(),
-        )
+        let answer = Answer {
+            // Git goes on at the repository that a redirect leads to.
+            final_url: request.final_url,
+            link: None,
+        };
+        transport.send(request.url, request.headers, request.body, answer)
     }
 }
 
@@ -92,6 +105,40 @@ pub(super) fn unlocked() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>
         };
         transport.send(request.url, request.headers, request.body, answer)
     }
+}
+
+/// The sender for locked flake inputs that [inputs] has no direct way for, for
+/// an online run. `flake.lock` of a trusted project names their URLs. Unlike
+/// above, the address must always be checked. Through a proxy mise cannot see
+/// it, so there is no request.
+pub(super) fn locked_inputs() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
+    let mut transport = Transport::new(Mode::new(false, true));
+    transport.clients.direct_only = !proxied_inputs();
+    let mut send = sender(transport);
+    move |request| {
+        refuse_secret(request.url)?;
+        send(request)
+    }
+}
+
+/// Refuse a locked URL with user info, or with a parameter that may hold a
+/// token. A redirect may have one: the server made it, not the user.
+fn refuse_secret(url: &str) -> io::Result<()> {
+    if jdix_core::redact::url_has_secret(url) {
+        return Err(io::Error::other(
+            "its URL contains credentials or a parameter that could be a secret",
+        ));
+    }
+    Ok(())
+}
+
+/// Debug builds only: let a proxy carry locked inputs, so that end-to-end tests
+/// can stand in for their hosts. Release builds have no such way.
+fn proxied_inputs() -> bool {
+    #[cfg(debug_assertions)]
+    return std::env::var_os("MISE_NIX_TEST_PROXIED_INPUTS").is_some();
+    #[cfg(not(debug_assertions))]
+    false
 }
 
 /// Where to put what the fetcher wants to know besides the body.
@@ -161,6 +208,9 @@ impl Transport {
 struct Clients {
     /// Which proxy carries a URL. `None` sends every request direct.
     routes: Option<Matcher>,
+    /// Refuse a URL that a proxy would carry.
+    direct_only: bool,
+    network: Network,
     built: HashMap<Option<String>, reqwest::Client>,
 }
 
@@ -172,7 +222,9 @@ impl Clients {
     fn client(&mut self, route: Option<&Intercept>) -> io::Result<&reqwest::Client> {
         Ok(match self.built.entry(route_key(route)) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(guarded(route)?),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(guarded(route, self.network)?)
+            }
         })
     }
 }
@@ -243,7 +295,10 @@ fn fetch(
     for followed in 0.. {
         let left = time_left(deadline, &url)?;
         let route = clients.route(&url);
-        check_target(&url, route.as_ref()).map_err(io::Error::other)?;
+        check_target(&url, route.as_ref(), clients.network).map_err(io::Error::other)?;
+        if clients.direct_only && route.is_some() {
+            return Err(io::Error::other(behind_proxy(&url)));
+        }
         let client = clients.client(route.as_ref())?;
         let request = match kind {
             Kind::Get => client.get(url.clone()),
@@ -263,6 +318,15 @@ fn fetch(
         }
     }
     unreachable!("next_hop stops after five redirects")
+}
+
+fn behind_proxy(url: &reqwest::Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    format!(
+        "mise does not download this flake input from {host} through a proxy, because it cannot \
+         check which address the proxy connects to. If {host} can be reached without the \
+         proxy, add it to no_proxy"
+    )
 }
 
 /// What remains of a redirect chain's shared timeout.
@@ -396,14 +460,19 @@ pub(super) fn reqwest_proxy(route: &Intercept) -> io::Result<reqwest::Proxy> {
 
 /// A client for one route. With a route, every request goes through that
 /// proxy. Redirects are left to [fetch].
-fn guarded(route: Option<&Intercept>) -> io::Result<reqwest::Client> {
+fn guarded(route: Option<&Intercept>, network: Network) -> io::Result<reqwest::Client> {
     let configured = route.map(reqwest_proxy).transpose()?;
     let resolver = PublicOnly {
         proxy: route.and_then(proxy_host),
+        network,
     };
     mise_tls::build_client(|| {
         let builder = install::client_builder()
             .https_only(true)
+            // FlakeHub, SourceHut and others refuse a request without one. These
+            // hosts learn less than those of mise's other downloads: no platform
+            // and no shell.
+            .user_agent(concat!("mise/", env!("CARGO_PKG_VERSION")))
             .dns_resolver(resolver.clone());
         match &configured {
             Some(configured) => builder.proxy(configured.clone()),
@@ -415,21 +484,21 @@ fn guarded(route: Option<&Intercept>) -> io::Result<reqwest::Client> {
 
 /// [check_destination], and through a proxy never the proxy's own host:
 /// only the connection to the proxy may resolve its name privately.
-fn check_target(url: &reqwest::Url, route: Option<&Intercept>) -> Result<(), String> {
-    check_proxied(url, route.and_then(proxy_host).as_deref())
-}
-
-fn check_proxied(url: &reqwest::Url, proxy: Option<&str>) -> Result<(), String> {
-    check_destination(url)?;
-    match (proxy, url.host_str().map(host_name)) {
+fn check_target(
+    url: &reqwest::Url,
+    route: Option<&Intercept>,
+    network: Network,
+) -> Result<(), String> {
+    check_destination(url, network)?;
+    match (route.and_then(proxy_host), url.host_str().map(host_name)) {
         (Some(proxy), Some(host)) if host == proxy => Err(format!("{url} is the configured proxy")),
         _ => Ok(()),
     }
 }
 
-/// Refuse non-HTTPS URLs, credentials and private address literals. Names
-/// are checked when they resolve.
-pub(super) fn check_destination(url: &reqwest::Url) -> Result<(), String> {
+/// Refuse non-HTTPS URLs, credentials and addresses that are private or in the
+/// user's own network. Names are checked when they resolve.
+fn check_destination(url: &reqwest::Url, network: Network) -> Result<(), String> {
     if url.scheme() != "https" {
         return Err(format!("{url} is not an HTTPS URL"));
     }
@@ -444,34 +513,57 @@ pub(super) fn check_destination(url: &reqwest::Url) -> Result<(), String> {
     };
     match literal {
         Some(ip) if !is_public(ip) => Err(format!("{url} is a private network destination")),
-        _ => Ok(()),
+        Some(ip) => reachable(&ip.to_string(), std::iter::once(ip), (network.own)()).map(drop),
+        None => Ok(()),
     }
 }
 
-/// Resolves names to public addresses only. In a client that sends through
-/// a proxy, the proxy's own name is the exception: a proxy is often on the
-/// local network, and through it no other name is resolved here. A direct
-/// client has no exception.
+type Lookup = std::pin::Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
+
+/// What the address checks ask the system. Tests give their own answers.
+#[derive(Clone, Copy)]
+struct Network {
+    lookup: fn(String) -> Lookup,
+    own: fn() -> io::Result<Vec<OwnNetwork>>,
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Self {
+            lookup: |host| {
+                Box::pin(
+                    async move { Ok(tokio::net::lookup_host((host.as_str(), 0)).await?.collect()) },
+                )
+            },
+            own: own_networks,
+        }
+    }
+}
+
+/// Resolves names only to public addresses outside the user's own network. In a
+/// client that sends through a proxy, the proxy's own name is the exception: a
+/// proxy is often on the local network, and through it no other name is resolved
+/// here. A direct client has no exception.
 #[derive(Clone, Default)]
 struct PublicOnly {
     proxy: Option<String>,
+    network: Network,
 }
 
 impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let proxy = self.proxy.as_deref() == Some(host_name(name.as_str()).as_str());
+        let network = self.network;
         Box::pin(async move {
             let host = name.as_str().to_owned();
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .filter(|addr| proxy || is_public(addr.ip()))
-                .collect();
-            if addrs.is_empty() {
-                return Err(
-                    io::Error::other(format!("{host} has no public network address")).into(),
-                );
+            // With the scope of a link-local address, which a proxy can have.
+            let mut found = (network.lookup)(host.clone()).await?;
+            if !proxy {
+                let ips = found.iter().map(SocketAddr::ip);
+                let allowed = reachable(&host, ips, (network.own)()).map_err(io::Error::other)?;
+                found.retain(|addr| allowed.contains(&addr.ip()));
             }
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+            Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
@@ -482,38 +574,11 @@ pub(super) fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => public_v4(ip),
         IpAddr::V6(ip) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                return public_v4(v4);
+            let embedded = embedded_v4(ip);
+            if !embedded.is_empty() {
+                return embedded.into_iter().all(public_v4);
             }
             let s = ip.segments();
-            // Well-known NAT64 (64:ff9b::/96) embeds an IPv4 address.
-            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                let [a, b] = s[6].to_be_bytes();
-                let [c, d] = s[7].to_be_bytes();
-                return public_v4(Ipv4Addr::new(a, b, c, d));
-            }
-            // IPv4-translated (::ffff:0:0:0/96) embeds an IPv4 address.
-            if s[..6] == [0, 0, 0, 0, 0xffff, 0] {
-                let [a, b] = s[6].to_be_bytes();
-                let [c, d] = s[7].to_be_bytes();
-                return public_v4(Ipv4Addr::new(a, b, c, d));
-            }
-            // 6to4 (2002::/16) embeds an IPv4 address in segments 1..3.
-            if s[0] == 0x2002 {
-                let [a, b] = s[1].to_be_bytes();
-                let [c, d] = s[2].to_be_bytes();
-                return public_v4(Ipv4Addr::new(a, b, c, d));
-            }
-            // Teredo (2001:0000::/32) embeds server IPv4 in segments 2..4 and
-            // bitwise-inverted client IPv4 in segments 6..8.
-            if s[0] == 0x2001 && s[1] == 0x0000 {
-                let [sa, sb] = s[2].to_be_bytes();
-                let [sc, sd] = s[3].to_be_bytes();
-                let [ca, cb] = (!s[6]).to_be_bytes();
-                let [cc, cd] = (!s[7]).to_be_bytes();
-                return public_v4(Ipv4Addr::new(sa, sb, sc, sd))
-                    && public_v4(Ipv4Addr::new(ca, cb, cc, cd));
-            }
             !(ip.is_unspecified()
                 || ip.is_loopback()
                 || ip.is_multicast()
@@ -527,6 +592,166 @@ pub(super) fn is_public(ip: IpAddr) -> bool {
                 || (s[0] == 0x0100 && s[1..4] == [0, 0, 0]) // discard-only
                 || s[..6] == [0, 0, 0, 0, 0, 0]) // IPv4-compatible
         }
+    }
+}
+
+/// The IPv4 addresses that a gateway or tunnel takes from `ip`.
+fn embedded_v4(ip: Ipv6Addr) -> Vec<Ipv4Addr> {
+    let s = ip.segments();
+    let v4 = |high: u16, low: u16| Ipv4Addr::from(u32::from(high) << 16 | u32::from(low));
+    match s {
+        // Mapped (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96) and
+        // well-known NAT64 (64:ff9b::/96).
+        [0, 0, 0, 0, 0, 0xffff, a, b]
+        | [0, 0, 0, 0, 0xffff, 0, a, b]
+        | [0x64, 0xff9b, 0, 0, 0, 0, a, b] => vec![v4(a, b)],
+        // 6to4 (2002::/16).
+        [0x2002, a, b, ..] => vec![v4(a, b)],
+        // Teredo (2001:0000::/32): the server, and the client with its bits inverted.
+        [0x2001, 0, a, b, _, _, c, d] => vec![v4(a, b), v4(!c, !d)],
+        _ => Vec::new(),
+    }
+}
+
+/// The addresses that one of this computer's interfaces reaches directly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnNetwork {
+    interface: String,
+    ip: IpAddr,
+    /// Only the bits of the network, or all of them for just [Self::ip].
+    mask: u128,
+}
+
+impl OwnNetwork {
+    fn new(interface: &str, ip: IpAddr, mask: Option<IpAddr>) -> io::Result<Self> {
+        let mask = match mask {
+            Some(mask) if mask.is_ipv4() == ip.is_ipv4() => bits(mask),
+            _ => {
+                let text = format!("{ip} of {interface} has no readable netmask");
+                return Err(io::Error::other(text));
+            }
+        };
+        // Every address is in a network without any bits.
+        let mask = if mask == 0 { u128::MAX } else { mask };
+        let interface = interface.to_owned();
+        Ok(Self {
+            interface,
+            ip,
+            mask,
+        })
+    }
+
+    /// What an interface with `ip` reaches. If it has a `peer`, the other end of the
+    /// connection, Linux applies the mask to that address.
+    fn of(
+        interface: &str,
+        ip: IpAddr,
+        peer: Option<IpAddr>,
+        mask: Option<IpAddr>,
+    ) -> io::Result<Vec<Self>> {
+        std::iter::once(ip)
+            .chain(peer)
+            .map(|ip| Self::new(interface, ip, mask))
+            .collect()
+    }
+
+    fn has(&self, ip: IpAddr) -> bool {
+        self.ip.is_ipv4() == ip.is_ipv4() && bits(self.ip) & self.mask == bits(ip) & self.mask
+    }
+}
+
+impl std::fmt::Display for OwnNetwork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let first = bits(self.ip) & self.mask;
+        let (first, width) = match self.ip {
+            IpAddr::V4(_) => (IpAddr::V4(Ipv4Addr::from_bits(first as u32)), 32),
+            IpAddr::V6(_) => (IpAddr::V6(Ipv6Addr::from_bits(first)), 128),
+        };
+        let length = self.mask.count_ones().min(width);
+        write!(
+            f,
+            "{first}/{length} of network interface {}",
+            self.interface
+        )
+    }
+}
+
+fn bits(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(ip) => u128::from(ip.to_bits()),
+        IpAddr::V6(ip) => ip.to_bits(),
+    }
+}
+
+/// The networks of this computer as they are now: one can come and go while mise
+/// runs, so nothing keeps them.
+fn own_networks() -> io::Result<Vec<OwnNetwork>> {
+    use nix::{ifaddrs::getifaddrs, sys::socket::SockaddrStorage};
+    let ip = |addr: &SockaddrStorage| {
+        let v4 = addr.as_sockaddr_in().map(|addr| IpAddr::V4(addr.ip()));
+        v4.or_else(|| addr.as_sockaddr_in6().map(|addr| IpAddr::V6(addr.ip())))
+    };
+    let mut found = Vec::new();
+    for interface in getifaddrs()? {
+        // Others, such as hardware addresses, are no destination.
+        let Some(address) = interface.address.as_ref().and_then(ip) else {
+            continue;
+        };
+        let mask = interface.netmask.as_ref().and_then(ip);
+        // Without the point-to-point flag, Linux gives a peer in the place of the
+        // broadcast address. A real broadcast address is in the range anyway.
+        let peer = interface.destination.or(interface.broadcast);
+        let peer = peer.as_ref().and_then(ip);
+        let name = &interface.interface_name;
+        found.extend(OwnNetwork::of(name, address, peer, mask)?);
+    }
+    if found.is_empty() {
+        return Err(io::Error::other("no interface has an address"));
+    }
+    Ok(found)
+}
+
+/// The one of `own` that `ip`, or an IPv4 address in it, is in.
+fn own_network(ip: IpAddr, own: &[OwnNetwork]) -> Option<&OwnNetwork> {
+    let embedded = match ip {
+        IpAddr::V4(_) => Vec::new(),
+        IpAddr::V6(ip) => embedded_v4(ip),
+    };
+    let mut all = std::iter::once(ip).chain(embedded.into_iter().map(IpAddr::V4));
+    all.find_map(|ip| own.iter().find(|network| network.has(ip)))
+}
+
+/// Those of `addrs`, the addresses of `host`, that a direct connection may go
+/// to, or why there is none. Nothing is allowed if `own` could not be read.
+fn reachable(
+    host: &str,
+    addrs: impl Iterator<Item = IpAddr>,
+    own: io::Result<Vec<OwnNetwork>>,
+) -> Result<Vec<IpAddr>, String> {
+    let public: Vec<IpAddr> = addrs.filter(|ip| is_public(*ip)).collect();
+    let Some(first) = public.first() else {
+        return Err(format!("{host} has no public network address"));
+    };
+    let own = own.map_err(|err| {
+        format!(
+            "cannot tell whether {host} is in your own network, because the network \
+             interfaces cannot be read: {err}"
+        )
+    })?;
+    let others = public.iter().filter(|ip| own_network(**ip, &own).is_none());
+    let others: Vec<IpAddr> = others.copied().collect();
+    match own_network(*first, &own) {
+        Some(network) if others.is_empty() => {
+            let address = match first.to_string() {
+                ip if ip == host => ip,
+                ip => format!("{host} ({ip})"),
+            };
+            Err(format!(
+                "{address} is in {network}, so it is in your own network, and mise does not \
+                 connect to it"
+            ))
+        }
+        _ => Ok(others),
     }
 }
 
@@ -691,7 +916,8 @@ mod tests {
 
     #[test]
     fn destinations_need_https_without_credentials_or_private_literals() {
-        let check = |url: &str| check_destination(&reqwest::Url::parse(url).unwrap());
+        let check =
+            |url: &str| check_destination(&reqwest::Url::parse(url).unwrap(), Network::default());
         assert!(check("https://example.com/a.tar.gz").is_ok());
         assert!(check("https://[2606:4700::1111]/x").is_ok());
         for url in [
@@ -705,6 +931,310 @@ mod tests {
         ] {
             assert!(check(url).is_err(), "{url}");
         }
+    }
+
+    fn ips(ips: &[&str]) -> Vec<IpAddr> {
+        ips.iter().map(|ip| ip.parse().unwrap()).collect()
+    }
+
+    fn network(ip: &str, mask: &str) -> OwnNetwork {
+        OwnNetwork::new("eth0", ip.parse().unwrap(), Some(mask.parse().unwrap())).unwrap()
+    }
+
+    #[test]
+    fn only_the_public_addresses_of_a_name_are_used() {
+        let find = |found: &[&str]| reachable("h.example", ips(found).into_iter(), Ok(vec![]));
+        for (found, used) in [
+            (&["10.0.0.1", "8.8.8.8"][..], &["8.8.8.8"][..]),
+            (&["8.8.8.8", "127.0.0.1", "::1"], &["8.8.8.8"]),
+            (
+                &[
+                    "::ffff:192.168.0.1",
+                    "2606:4700::1111",
+                    "fd00::1",
+                    "1.1.1.1",
+                ],
+                &["2606:4700::1111", "1.1.1.1"],
+            ),
+        ] {
+            assert_eq!(find(found).unwrap(), ips(used), "{found:?}");
+        }
+        for found in [&["10.0.0.1", "::1"][..], &["::ffff:127.0.0.1"], &[]] {
+            let err = find(found).unwrap_err();
+            assert_eq!(err, "h.example has no public network address");
+        }
+    }
+
+    #[test]
+    fn an_address_in_the_users_own_network_is_not_used() {
+        let own = vec![
+            network("93.184.216.20", "255.255.255.0"),
+            network("2a02:1234:5678:1::5", "ffff:ffff:ffff:ffff::"),
+            // Only the address itself.
+            network("9.9.9.9", "0.0.0.0"),
+            network("1.0.0.1", "255.255.255.255"),
+            network("2606:4700::1", "::"),
+        ];
+        let find = |found: &[&str]| reachable("h.example", ips(found).into_iter(), Ok(own.clone()));
+        for ip in [
+            "93.184.216.20",
+            "93.184.216.255",
+            "2a02:1234:5678:1::10",
+            "9.9.9.9",
+            "1.0.0.1",
+            "2606:4700::1",
+            // Other spellings of 93.184.216.34.
+            "::ffff:93.184.216.34",
+            "64:ff9b::5db8:d822",
+            "2002:5db8:d822::1",
+        ] {
+            let err = find(&[ip]).unwrap_err();
+            assert!(err.contains("is in your own network"), "{err}");
+            assert_eq!(find(&[ip, "1.1.1.1"]).unwrap(), ips(&["1.1.1.1"]), "{ip}");
+        }
+        for ip in [
+            "93.184.217.1",
+            "2a02:1234:5678:2::10",
+            "8.8.8.8",
+            "9.9.9.8",
+            "2606:4700::2",
+        ] {
+            assert_eq!(find(&[ip]).unwrap(), ips(&[ip]));
+        }
+    }
+
+    #[test]
+    fn the_error_names_the_address_and_its_network() {
+        let own = || {
+            Ok(vec![
+                network("93.184.216.20", "255.0.0.0"),
+                network("2a02:1234:5678:1::5", "ffff:ffff:ffff:ffff::"),
+                network("1.0.0.1", "0.0.0.0"),
+            ])
+        };
+        let fail = |host: &str, ip| reachable(host, ips(&[ip]).into_iter(), own()).unwrap_err();
+        let end = "so it is in your own network, and mise does not connect to it";
+        assert_eq!(
+            fail("h.example", "93.184.216.34"),
+            format!("h.example (93.184.216.34) is in 93.0.0.0/8 of network interface eth0, {end}")
+        );
+        let ip = "2a02:1234:5678:1::10";
+        assert_eq!(
+            fail(ip, ip),
+            format!("{ip} is in 2a02:1234:5678:1::/64 of network interface eth0, {end}")
+        );
+        let err = fail("1.0.0.1", "1.0.0.1");
+        assert!(err.starts_with("1.0.0.1 is in 1.0.0.1/32 of"), "{err}");
+    }
+
+    /// A network where every name has the address 93.184.216.34, and so has this
+    /// computer's network.
+    fn at_home() -> Network {
+        Network {
+            lookup: |_| Box::pin(async { Ok(vec!["93.184.216.34:0".parse().unwrap()]) }),
+            own: || Ok(vec![network("93.184.216.20", "255.255.255.0")]),
+        }
+    }
+
+    /// Send a request for `url`, which must fail, and return the text with its causes.
+    async fn refused(mut clients: Clients, url: &'static str) -> String {
+        tokio::task::spawn_blocking(move || {
+            let mode = Mode::new(false, true);
+            match send(&mut clients, mode, url, &[], None, Answer::default()) {
+                Ok(_) => panic!("{url} was sent"),
+                Err(err) => with_causes(err).to_string(),
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_do_not_go_to_the_users_own_network() {
+        for (url, address) in [
+            ("https://nas.example/a", "nas.example (93.184.216.34)"),
+            ("https://93.184.216.34/a", "93.184.216.34"),
+        ] {
+            let clients = Clients {
+                network: at_home(),
+                ..Clients::default()
+            };
+            let err = refused(clients, url).await;
+            let expected = format!("{address} is in 93.184.216.0/24 of network interface eth0");
+            assert!(err.contains(&expected), "{err}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_redirect_does_not_lead_to_the_users_own_network() {
+        for (to, address) in [
+            ("https://nas.example/a", "nas.example (93.184.216.34)"),
+            ("https://93.184.216.34/a", "93.184.216.34"),
+        ] {
+            // Stands in for start.example, and carries nothing else.
+            let (port, root) = redirecting_proxy("start.example", to);
+            let proxy = format!("http://127.0.0.1:{port}");
+            let routes = Matcher::builder()
+                .all(proxy.as_str())
+                .no("nas.example,93.184.216.34")
+                .build();
+            let mut clients = Clients {
+                network: at_home(),
+                ..Clients::default()
+            };
+            let start = "https://start.example/a";
+            let through = route(&routes, &reqwest::Url::parse(start).unwrap());
+            let trusting = install::client_builder()
+                .tls_certs_merge([root])
+                .proxy(reqwest::Proxy::all(proxy).unwrap());
+            let key = route_key(through.as_ref());
+            clients.built.insert(key, trusting.build().unwrap());
+            clients.routes = Some(routes);
+            let err = refused(clients, start).await;
+            let expected = format!("{address} is in 93.184.216.0/24 of network interface eth0");
+            assert!(err.contains(&expected), "{err}");
+        }
+    }
+
+    /// An HTTP proxy that answers one request for `host` itself, with a redirect.
+    /// Returns its port and the certificate of the host.
+    fn redirecting_proxy(host: &str, to: &str) -> (u16, reqwest::Certificate) {
+        use std::io::Write;
+        fn read_head(stream: &mut impl Read) {
+            let (mut head, mut byte) = (Vec::new(), [0]);
+            while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                head.extend(byte);
+            }
+        }
+        let certified = rcgen::generate_simple_self_signed([host.to_owned()]).unwrap();
+        let root = reqwest::Certificate::from_der(certified.cert.der()).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der());
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certified.cert.der().clone()], key.unwrap())
+            .unwrap();
+        let answer = format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_head(&mut stream);
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            let session = rustls::ServerConnection::new(config.into()).unwrap();
+            let mut tls = rustls::StreamOwned::new(session, stream);
+            read_head(&mut tls);
+            let _ = tls.write_all(answer.as_bytes()).and_then(|()| tls.flush());
+        });
+        (port, root)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proxy_keeps_the_scope_of_its_address() {
+        use reqwest::dns::Resolve;
+        let address = std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 0, 0, 7);
+        let mut network = at_home();
+        network.lookup = |_| {
+            let address = std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 0, 0, 7);
+            Box::pin(async move { Ok(vec![address.into()]) })
+        };
+        let resolver = PublicOnly {
+            proxy: Some("proxy.example".to_owned()),
+            network,
+        };
+        let found = resolver.resolve("proxy.example".parse().unwrap()).await;
+        let found: Vec<SocketAddr> = found.unwrap_or_else(|err| panic!("{err}")).collect();
+        assert_eq!(found, [SocketAddr::V6(address)]);
+        // Any other name gets no such address.
+        let other = resolver.resolve("other.example".parse().unwrap()).await;
+        assert!(other.is_err());
+    }
+
+    #[test]
+    fn a_point_to_point_connection_is_the_users_own_network() {
+        for (ip, peer, mask, own, others) in [
+            // WireGuard: Linux gives the address itself as the peer, or none.
+            (
+                "93.184.216.2",
+                Some("93.184.216.2"),
+                "255.255.255.0",
+                &["93.184.216.2", "93.184.216.1", "93.184.216.255"][..],
+                &["93.184.217.1"][..],
+            ),
+            (
+                "2a02:1234:5678:1::2",
+                None,
+                "ffff:ffff:ffff:ffff::",
+                &["2a02:1234:5678:1::2", "2a02:1234:5678:1::1"],
+                &["2a02:1234:5678:2::1"],
+            ),
+            // A tunnel to one other computer.
+            (
+                "93.184.216.2",
+                Some("8.8.4.4"),
+                "255.255.255.255",
+                &["93.184.216.2", "8.8.4.4"],
+                &["93.184.216.1", "8.8.4.5"],
+            ),
+            // The range is the peer's.
+            (
+                "93.184.216.2",
+                Some("8.8.4.4"),
+                "255.255.255.0",
+                &["93.184.216.2", "8.8.4.4", "8.8.4.5"],
+                &["8.8.8.8"],
+            ),
+            (
+                "93.184.216.2",
+                Some("8.8.4.4"),
+                "0.0.0.0",
+                &["93.184.216.2", "8.8.4.4"],
+                &["93.184.216.1", "8.8.4.5", "1.1.1.1"],
+            ),
+            (
+                "2606:4700::1",
+                None,
+                "::",
+                &["2606:4700::1"],
+                &["2606:4700::2"],
+            ),
+        ] {
+            let peer = peer.map(|peer| peer.parse().unwrap());
+            let mask = Some(mask.parse().unwrap());
+            let networks = OwnNetwork::of("wg0", ip.parse().unwrap(), peer, mask).unwrap();
+            for ip in ips(own) {
+                assert!(own_network(ip, &networks).is_some(), "{ip} in {networks:?}");
+            }
+            for ip in ips(others) {
+                assert!(
+                    own_network(ip, &networks).is_none(),
+                    "{ip} not in {networks:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_interfaces_allow_nothing() {
+        let own = Err(io::Error::other("denied"));
+        let err = reachable("h.example", ips(&["1.1.1.1"]).into_iter(), own).unwrap_err();
+        assert!(err.contains("cannot be read: denied"), "{err}");
+        let ip = "1.1.1.1".parse().unwrap();
+        assert!(OwnNetwork::new("eth0", ip, None).is_err());
+        assert!(OwnNetwork::new("eth0", ip, Some("ffff::".parse().unwrap())).is_err());
+    }
+
+    #[test]
+    fn the_interfaces_of_this_computer_are_read() {
+        let own = own_networks().unwrap();
+        let network = own_network("127.0.0.1".parse().unwrap(), &own);
+        let text = network.map(ToString::to_string).unwrap_or_default();
+        assert!(
+            text.starts_with("127.0.0.0/8 of network interface lo"),
+            "{own:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -738,8 +1268,12 @@ mod tests {
             .build();
         let target = reqwest::Url::parse("https://example.invalid/source.tar.gz").unwrap();
         let route = route(&routes, &target).expect("the proxy carries it");
-        check_target(&target, Some(&route)).unwrap();
-        let sent = guarded(Some(&route)).unwrap().get(target).send().await;
+        check_target(&target, Some(&route), Network::default()).unwrap();
+        let sent = guarded(Some(&route), Network::default())
+            .unwrap()
+            .get(target)
+            .send()
+            .await;
         assert!(sent.is_err(), "the proxy refused the tunnel");
         assert_eq!(
             proxy.join().unwrap().trim_end(),
@@ -757,8 +1291,13 @@ mod tests {
         let target = reqwest::Url::parse("https://localhost:8443/").unwrap();
         let route = route(&routes, &target);
         assert!(route.is_none(), "no_proxy sends it direct");
-        check_target(&target, None).unwrap();
-        let err = guarded(None).unwrap().get(target).send().await.unwrap_err();
+        check_target(&target, None, Network::default()).unwrap();
+        let err = guarded(None, Network::default())
+            .unwrap()
+            .get(target)
+            .send()
+            .await
+            .unwrap_err();
         let chain = std::iter::successors(Some(&err as &dyn std::error::Error), |e| e.source())
             .map(ToString::to_string)
             .collect::<Vec<_>>()
@@ -811,6 +1350,61 @@ mod tests {
         assert!(next_hop(&start, found, Some(&go), Kind::Get, 0).is_err());
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_locked_input_is_not_requested_through_a_proxy() {
+        // Nobody answers there, so a request would not fail with this reason.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        tokio::task::spawn_blocking(move || {
+            let mut clients = Clients {
+                routes: Some(Matcher::builder().all(proxy).no("localhost").build()),
+                direct_only: true,
+                ..Clients::default()
+            };
+            let mut fail = |url: &str| {
+                let mode = Mode::new(false, true);
+                match send(&mut clients, mode, url, &[], None, Answer::default()) {
+                    Ok(_) => panic!("{url} was sent"),
+                    Err(err) => jdx_err::Report::from(err),
+                }
+            };
+            let err = fail("https://example.invalid/a.tar.gz?sha=1").to_string();
+            assert!(
+                err.contains("from example.invalid through a proxy"),
+                "{err}"
+            );
+            // A direct one is, but only to a public address.
+            let err = format!("{:#}", fail("https://localhost/a.tar.gz"));
+            assert!(err.contains("no public network address"), "{err}");
+        })
+        .await
+        .unwrap();
+        assert!(listener.accept().is_err(), "the proxy was asked");
+    }
+
+    #[test]
+    fn a_locked_input_with_a_secret_in_its_url_is_not_requested() {
+        for url in [
+            "https://user:hunter2@example.org/a.tar.gz",
+            "https://hunter2@example.org/a.tar.gz",
+            "https://example.org/a.tar.gz?private_token=hunter2",
+            "https://example.org/a.tar.gz?sha=1&token=hunter2",
+        ] {
+            let err = refuse_secret(url).unwrap_err().to_string();
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+        for url in [
+            "https://gitlab.com/api/v4/projects/a%2Fb/repository/archive.tar.gz?sha=1",
+            "https://api.flakehub.com/f/pinned/NixOS/nixpkgs/0.1.1%2Brev-1/2/source.tar.gz",
+            "https://codeberg.org/a/b/info/refs?service=git-upload-pack",
+            "https://git.sr.ht/~a/b/archive/1.tar.gz",
+            "https://example.org/a.tar.gz?rev=1&revCount=2",
+        ] {
+            refuse_secret(url).unwrap();
+        }
+    }
+
     #[test]
     fn a_redirect_chain_shares_one_timeout() {
         let url = reqwest::Url::parse("https://example.com/a").unwrap();
@@ -851,11 +1445,11 @@ mod tests {
             target,
             reqwest::Url::parse("https://PROXY.example.:443/x").unwrap(),
         ] {
-            let err = check_target(&target, Some(&route)).unwrap_err();
+            let err = check_target(&target, Some(&route), Network::default()).unwrap_err();
             assert!(err.contains("configured proxy"), "{err}");
         }
         let other = reqwest::Url::parse("https://example.com/x").unwrap();
-        check_target(&other, Some(&route)).unwrap();
+        check_target(&other, Some(&route), Network::default()).unwrap();
     }
 
     #[test]
