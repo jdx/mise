@@ -1359,8 +1359,10 @@ mise unuse nix:jq
 mise nix store gc --now
 ```
 
-`mise unuse` takes the tool out of `mise.toml` and uninstalls it if no other project needs it. It asks
-first. `mise uninstall nix:jq@1.8.2` keeps it in `mise.toml`, so mise can install it again. Both leave
+`mise unuse` takes the tool out of `mise.toml`. If no other project that mise knows needs it, mise then
+asks whether to uninstall it. If you say no, it only stays installed. mise knows a project once it has
+loaded its config; another one just installs the tool again.
+`mise uninstall nix:jq@1.8.2` keeps it in `mise.toml`, so mise can install it again. Both leave
 the packages in mise's store, since other tools can share them. The second command deletes those that
 nothing uses. `mise nix store gc --now --dry-run` only lists them, most with their size. Installed
 tools can share files with them, so less can become free.
