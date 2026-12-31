@@ -82,6 +82,13 @@ assert_not_contains "cat mise.local.toml" "skills]"
 before="$(cat mise.local.toml "$sets"/*.toml)"
 assert_fail_contains "mise skills remove html" 'remove these skills there: html in ~/.config/mise/skill-sets/later.toml, an `include` of ~/workdir/web/mise.local.toml'
 assert_fail_contains "mise skills remove html --path mise.local.toml" "html in ~/.config/mise/skill-sets/later.toml"
+# also in a file that is not loaded here
+cp mise.local.toml mise.staging.toml
+mkdir ../elsewhere
+cp mise.local.toml ../elsewhere/mise.toml
+assert_fail_contains "mise skills remove html --env staging" 'an `include` of ~/workdir/web/mise.staging.toml'
+assert_fail_contains "mise skills remove html --path ../elsewhere/mise.toml" "html in ~/.config/mise/skill-sets/later.toml"
+rm mise.staging.toml
 assert_fail_contains "mise skills remove nope" "not declared in [skills]: nope"
 assert "cat mise.local.toml $sets/*.toml" "$before"
 
@@ -149,6 +156,10 @@ sed -i.bak 's#../outside/#shared/#' mise.toml && rm mise.toml.bak
 echo "=== add --all leaves a skill that an include declares ==="
 assert_contains "mise skills add --all git::file://$repo 2>&1" "already declared, so left as they are: pdf"
 assert_contains "cat mise.toml" "[skills.docx]"
+assert_not_contains "cat mise.toml" "[skills.pdf]"
+
+# safe mode hides the project's skills from use, which does not make them new
+assert_contains "MISE_SAFE=1 mise skills add --all git::file://$repo 2>&1" "already declared, so left as they are: docx, pdf"
 assert_not_contains "cat mise.toml" "[skills.pdf]"
 
 echo "=== the lock entry goes with the declaration ==="

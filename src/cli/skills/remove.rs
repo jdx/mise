@@ -7,8 +7,8 @@ use jdx_err::{Result, bail};
 use crate::config::config_file::{self, ConfigFile, mise_toml::MiseToml};
 use crate::config::settings::SettingsExt;
 use crate::config::{
-    Config, ConfigPathOptions, Settings, describe_include, is_global_config_by_name,
-    is_system_config, resolve_target_config_path,
+    Config, ConfigPathOptions, Settings, apply_includes, describe_include,
+    is_global_config_by_name, is_system_config, resolve_target_config_path,
 };
 use crate::file::{display_path, same_file};
 
@@ -81,23 +81,23 @@ impl SkillsRemove {
             };
             let path = match &target {
                 Some(path) => {
-                    if path.exists()
-                        && MiseToml::from_file(path)?
-                            .skills_to_lock()
-                            .contains_key(name)
-                    {
-                        Some(path.clone())
-                    } else {
-                        let include = config
-                            .config_files
-                            .iter()
-                            .filter(|(loaded, _)| same_file(loaded, path))
-                            .find_map(|(loaded, cf)| include_in(loaded, cf));
-                        if let Some(include) = include {
-                            included.push(include);
-                            continue;
-                        }
+                    if !path.exists() {
                         None
+                    } else {
+                        let cf: Arc<dyn ConfigFile> = Arc::new(MiseToml::from_file(path)?);
+                        if cf.skills_to_lock().contains_key(name) {
+                            Some(path.clone())
+                        } else {
+                            // the file may be of another project or environment,
+                            // so it is not read from the loaded config
+                            let root = cf.config_root();
+                            let cf = Box::pin(apply_includes(cf, Some(&root))).await?;
+                            if let Some(include) = include_in(path, &cf) {
+                                included.push(include);
+                                continue;
+                            }
+                            None
+                        }
                     }
                 }
                 // files are listed from the one that wins down

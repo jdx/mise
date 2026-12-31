@@ -626,11 +626,11 @@ async fn skill_names_on_disk(path: &Path) -> Result<Vec<String>> {
 }
 
 /// The names `[skills]` declares in the TOML config at `path`, its includes
-/// merged in.
+/// merged in, also those that safe mode hides from use.
 async fn skill_names_in(path: &Path) -> Result<Vec<String>> {
     let cf: Arc<dyn ConfigFile> = Arc::new(MiseToml::from_file(path)?);
     let cf = Box::pin(apply_includes(cf, None)).await?;
-    Ok(cf.skills_config().into_keys().collect())
+    Ok(cf.skills_to_lock().into_keys().collect())
 }
 
 /// Whether an override file declares `name`, and so may be what holds its lock
