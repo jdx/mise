@@ -76,7 +76,7 @@ If you cannot identify it, leave it in place.
 
 ## Flags
 - **`--build-import <DRV^OUTPUT>`** — Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
-- **`--no-build`** — Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's --max-jobs 0
+- **`--no-build`** — Never build: use the signed cache, and fail, naming what is missing. Sources that the flake's code pins by hash are still downloaded to evaluate it. Same as nix.local_builds = false. Nix's --max-jobs 0 allows the same downloads
 - **`--public-go-module <MODULE@VERSION>`** — For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing shell input, such as a gomod2nix module (.zip file). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git
 - **`--public-go-sum <SHA256>`** — Approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod-only entries. Only versions a missing shell input needs are downloaded. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum (on macOS, shasum -a 256 go.sum) and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with --public-go-module
 - **`--shell-hook`** — Run the trusted shellHook before this command (Linux only)

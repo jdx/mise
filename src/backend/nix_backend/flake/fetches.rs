@@ -4,7 +4,9 @@
 //! no private network destination, also after a redirect. A proxy mise's
 //! other downloads would use carries the request too, and then the proxy
 //! resolves the name and decides where it goes. mise-pkg checks every
-//! archive against its pinned hash.
+//! archive against its pinned hash. Evaluation gets them with --no-build and
+//! `nix.local_builds = false` too, as nothing runs. Fixed-output derivations are
+//! builds and don't come this way.
 use super::super::install;
 use super::cache::Cache;
 use super::inputs;
@@ -26,28 +28,19 @@ pub(super) type Fetches<'a> = LockedFetches<'a, Sender>;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Mode {
     offline: bool,
-    downloads: bool,
 }
 
 impl Mode {
-    /// `downloads` is false with --no-build or `nix.local_builds = false`.
-    pub(super) fn new(offline: bool, downloads: bool) -> Self {
-        Self { offline, downloads }
+    pub(super) fn new(offline: bool) -> Self {
+        Self { offline }
     }
 
     fn refusal(self, url: &str) -> Option<io::Error> {
-        let message = if self.offline {
-            format!("fetching {url} for flake evaluation is disabled in offline mode")
-        } else if !self.downloads {
-            format!(
-                "fetching {url} for flake evaluation is disabled: like other downloads for \
-                 local builds, {}",
-                super::build::no_local_builds_reason()
-            )
-        } else {
-            return None;
-        };
-        Some(io::Error::other(message))
+        self.offline.then(|| {
+            io::Error::other(format!(
+                "fetching {url} for flake evaluation is disabled in offline mode"
+            ))
+        })
     }
 }
 
@@ -75,10 +68,7 @@ fn with_causes(err: io::Error) -> io::Error {
 // Only the build and import tests use it, which run on x86_64 Linux.
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) fn none() -> &'static Fetches<'static> {
-    Box::leak(Box::new(locked(
-        super::cache::none(),
-        Mode::new(true, true),
-    )))
+    Box::leak(Box::new(locked(super::cache::none(), Mode::new(true))))
 }
 
 fn sender(mut transport: Transport) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
@@ -97,7 +87,7 @@ fn sender(mut transport: Transport) -> impl FnMut(&Request<'_>) -> io::Result<Bo
 /// It also reports redirects and the servers' `Link` headers, which name the
 /// fixed archive behind a moving one.
 pub(super) fn unlocked() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
-    let mut transport = Transport::new(Mode::new(false, true));
+    let mut transport = Transport::new(Mode::new(false));
     move |request| {
         let answer = Answer {
             final_url: request.final_url,
@@ -112,7 +102,7 @@ pub(super) fn unlocked() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>
 /// above, the address must always be checked. Through a proxy mise cannot see
 /// it, so there is no request.
 pub(super) fn locked_inputs() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
-    let mut transport = Transport::new(Mode::new(false, true));
+    let mut transport = Transport::new(Mode::new(false));
     transport.clients.direct_only = !proxied_inputs();
     let mut send = sender(transport);
     move |request| {
@@ -127,7 +117,7 @@ pub(super) fn locked_inputs() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn 
 /// there is no login. Behind a proxy, the proxy decides where the request goes.
 pub(super) fn guarded_git(request: &Request<'_>) -> io::Result<Box<dyn Read>> {
     refuse_secret(request.url)?;
-    sender(Transport::new(Mode::new(false, true)))(request)
+    sender(Transport::new(Mode::new(false)))(request)
 }
 
 /// Refuse a locked URL with user info, or with a parameter that may hold a
@@ -782,7 +772,7 @@ mod tests {
 
     #[test]
     fn evaluation_threads_send_without_a_runtime_of_their_own() {
-        let mut transport = Transport::new(Mode::new(false, true));
+        let mut transport = Transport::new(Mode::new(false));
         // A proxy in the test environment would carry the request instead.
         transport.clients.routes = None;
         let result = std::thread::spawn(move || {
@@ -1037,7 +1027,7 @@ mod tests {
     /// Send a request for `url`, which must fail, and return the text with its causes.
     async fn refused(mut clients: Clients, url: &'static str) -> String {
         tokio::task::spawn_blocking(move || {
-            let mode = Mode::new(false, true);
+            let mode = Mode::new(false);
             match send(&mut clients, mode, url, &[], None, Answer::default()) {
                 Ok(_) => panic!("{url} was sent"),
                 Err(err) => with_causes(err).to_string(),
@@ -1361,7 +1351,7 @@ mod tests {
                 ..Clients::default()
             };
             let mut fail = |url: &str| {
-                let mode = Mode::new(false, true);
+                let mode = Mode::new(false);
                 match send(&mut clients, mode, url, &[], None, Answer::default()) {
                     Ok(_) => panic!("{url} was sent"),
                     Err(err) => jdx_err::Report::from(err),
@@ -1465,23 +1455,10 @@ mod tests {
                 Ok(_) => panic!("{url} was sent"),
                 Err(err) => err.to_string(),
             };
-        let err = send_in(
-            Mode::new(true, true),
-            "https://example.com/a.tar.gz",
-            &[],
-            None,
-        );
+        let err = send_in(Mode::new(true), "https://example.com/a.tar.gz", &[], None);
         assert!(err.contains("disabled in offline mode"), "{err}");
-        // --no-build and nix.local_builds = false stop downloads too.
-        let err = send_in(
-            Mode::new(false, false),
-            "https://example.com/a.tar.gz",
-            &[],
-            None,
-        );
-        assert!(err.contains("--no-build"), "{err}");
         let mut fail = |url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, offline| {
-            send_in(Mode::new(offline, true), url, headers, body)
+            send_in(Mode::new(offline), url, headers, body)
         };
         assert!(fail("http://example.com/a.tar.gz", &[], None, false).contains("HTTPS"));
         let err = fail("https://Proxy.Golang.org./x/@v/list", &[], None, false);

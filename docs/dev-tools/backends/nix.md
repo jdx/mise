@@ -1097,14 +1097,21 @@ checked against their pinned hash. For these builders:
   private modules, for example with `GOPRIVATE`, because it could send their
   names to public servers.
 
-To forbid local builds and only substitute from the signed cache (equivalent to
-Nix's `--max-jobs 0`), pass `--no-build` or set
+To forbid local builds and only install from the signed cache, pass `--no-build` or set
 [`nix.local_builds`](/dev-tools/backends/nix.html#nix.local_builds) to `false`:
 
 ```toml
 [settings]
 nix.local_builds = false
 ```
+
+mise then runs no builder, and doesn't download fixed outputs such as source
+tarballs that the cache lacks. It still downloads what it needs to evaluate a
+[trusted](#prepare-flake) flake, as Nix does with `--max-jobs 0`: the inputs in
+`flake.lock`, and sources that the flake's code pins by hash with
+`builtins.fetchTree` or `builtins.fetchTarball`. The code names the hosts of these
+sources, and mise can check the hash only after the download. To download nothing at
+all, use `MISE_OFFLINE=1`.
 
 Some flakes require explicit opt-in flags because they build generated evaluation
 inputs or fetch additional external sources:

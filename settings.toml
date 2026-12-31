@@ -2711,8 +2711,11 @@ pnpm, Yarn 2+ and Composer dependencies, the derivation's own builder runs in
 the sandbox with network access, as in Nix. Its result must match the pinned
 hash too. mise evaluates and builds only flakes in projects you trust.
 
-Set this to `false`, or pass `--no-build`, to only substitute, as Nix's
-`--max-jobs 0` does. Anything missing from the cache then fails and is named.
+Set this to `false`, or pass `--no-build`, to only substitute. Anything missing
+from the cache then fails and is named. As with Nix's `--max-jobs 0`, mise still
+downloads what it needs to evaluate a trusted flake: its locked inputs, and
+sources that the flake's code pins by hash. The code names their hosts, and the
+hash can only be checked after the download.
 Offline, mise reuses earlier local builds but cannot plan new ones, since
 planning needs the signed cache's metadata.
 """

@@ -86,8 +86,9 @@ pub(super) struct Dev {
     #[usage(flatten)]
     source: super::Source,
 
-    /// Only use the signed cache: fail, naming what is missing, instead of
-    /// building it. Same as nix.local_builds = false or Nix's --max-jobs 0
+    /// Never build: use the signed cache, and fail, naming what is missing. Sources
+    /// that the flake's code pins by hash are still downloaded to evaluate it. Same as
+    /// nix.local_builds = false. Nix's --max-jobs 0 allows the same downloads
     #[usage(long)]
     no_build: bool,
 

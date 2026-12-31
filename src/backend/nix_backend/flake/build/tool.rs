@@ -69,7 +69,6 @@ fn build_blocking(package: &Package, go_env: &BTreeMap<String, String>) -> Resul
         // Nobody was asked to trust it.
         profile: ClosureProfile::Standard,
         build_import: Vec::new(),
-        downloads: true,
         grants: None,
     };
     let permit = admit();

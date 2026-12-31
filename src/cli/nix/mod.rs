@@ -136,7 +136,6 @@ impl Source {
         Ok(crate::backend::nix_flake::Request {
             reference: self.reference.unwrap_or_default(),
             build_import: self.build_import,
-            downloads: crate::backend::nix_flake::local_builds_enabled(no_build),
             prompt_trust: false,
         })
     }

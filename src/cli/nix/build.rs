@@ -84,8 +84,9 @@ pub(super) struct Build {
 /// Builder and input permissions shared by packages and applications.
 #[derive(Debug, usage_rs::Args)]
 pub(super) struct Approvals {
-    /// Only use the signed cache: fail, naming what is missing, instead of
-    /// building it. Same as nix.local_builds = false or Nix's --max-jobs 0
+    /// Never build: use the signed cache, and fail, naming what is missing. Sources
+    /// that the flake's code pins by hash are still downloaded to evaluate it. Same as
+    /// nix.local_builds = false. Nix's --max-jobs 0 allows the same downloads
     #[usage(long)]
     pub(super) no_build: bool,
 

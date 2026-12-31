@@ -76,10 +76,6 @@ use std::sync::Arc;
 pub struct Request {
     pub reference: String,
     pub build_import: Vec<String>,
-    /// Download sources the evaluated code locks itself. Off with
-    /// --no-build or `nix.local_builds = false`: recorded fetches still
-    /// replay, and anything else fails.
-    pub downloads: bool,
     /// Ask on a terminal to trust an untrusted project, as for a flake the
     /// command line names with `--flake`.
     pub prompt_trust: bool,
@@ -809,7 +805,6 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         let Request {
             reference,
             build_import,
-            downloads,
             prompt_trust,
         } = request;
         ensure!(
@@ -831,7 +826,6 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                 // The user trusts the project, so it may use the memory that a large one needs.
                 profile: ClosureProfile::Nixpkgs,
                 build_import,
-                downloads,
                 grants,
             },
             preflight,
@@ -848,7 +842,6 @@ struct Evaluation {
     /// and such evaluations take turns.
     profile: ClosureProfile,
     build_import: Vec<String>,
-    downloads: bool,
     grants: Option<shallow::Grants>,
 }
 
@@ -871,7 +864,6 @@ fn evaluate_project<T, A>(
     let Evaluation {
         profile,
         build_import,
-        downloads,
         grants,
     } = options;
     let system = system()?;
@@ -904,12 +896,10 @@ fn evaluate_project<T, A>(
             .wrap_err("verifying locked flake inputs")
     };
     // Sources the evaluated code locks itself (fetchTarball, fetchTree),
-    // as pure Nix allows. Unlocked fetches stay refused. The same trees
+    // as pure Nix allows, also where local builds are off. The project is
+    // trusted by now. Unlocked fetches stay refused. The same trees
     // are planned with any local build of this selection.
-    let fetched = fetches::locked(
-        &cache,
-        fetches::Mode::new(Settings::get().offline(), downloads),
-    );
+    let fetched = fetches::locked(&cache, fetches::Mode::new(Settings::get().offline()));
     let selection = match target {
         Target::Package => Installable::Package(output),
         Target::App => Installable::App((!output.is_empty()).then_some(output)),
@@ -973,14 +963,7 @@ fn evaluate_project<T, A>(
             traced.map_err(failed)
         };
         let (resolved, reads) = if build_import.is_empty() {
-            evaluations::resolve(
-                &project.root,
-                &root,
-                (system, selection),
-                downloads,
-                turn,
-                evaluate,
-            )?
+            evaluations::resolve(&project.root, &root, (system, selection), turn, evaluate)?
         } else {
             // The approvals are for this run only.
             let _turn = turn();

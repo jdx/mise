@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+
+# With --no-build or nix.local_builds = false, evaluating a trusted flake still downloads the
+# sources that its code pins by hash. It gets nothing else. A local proxy stands in for all
+# hosts and counts the requests, so nothing here reaches the network.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64) system=x86_64-linux ;;
+  linux-arm64) system=aarch64-linux ;;
+  macos-arm64) system=aarch64-darwin ;;
+  *) exit 0 ;;
+esac
+require_cmd python3
+require_cmd openssl
+export MISE_EXPERIMENTAL=1 MISE_CACHE_DIR="$PWD/cache"
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+chmod 700 "$MISE_DATA_DIR"
+
+mkdir -p proxy/files project src/data
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout proxy/ca.key -out proxy/ca.pem \
+  -subj "/CN=mise e2e" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -keyout proxy/key -out proxy/csr -subj "/CN=hosts" 2>/dev/null
+openssl x509 -req -in proxy/csr -CA proxy/ca.pem -CAkey proxy/ca.key -CAcreateserial -days 2 \
+  -extfile <(printf "%s\n" "subjectAltName=DNS:cache.nixos.org,DNS:files.example.org" "extendedKeyUsage=serverAuth") \
+  -out proxy/cert 2>/dev/null
+echo 404 >proxy/status
+python3 "$TEST_ROOT/fixtures/nix_cache_proxy.py" proxy/cert proxy/key proxy &
+proxy=$!
+trap 'kill $proxy; chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+wait_for_file proxy/port "the proxy" 20 "$proxy"
+unset NO_PROXY no_proxy https_proxy ALL_PROXY all_proxy
+HTTPS_PROXY="http://127.0.0.1:$(cat proxy/port)"
+MISE_EXTRA_CA_CERTS="$PWD/proxy/ca.pem"
+export HTTPS_PROXY MISE_EXTRA_CA_CERTS
+
+# archive NAME TEXT: a tarball that the host has, and the hash of its tree.
+archive() {
+  printf '%s' "$2" >src/data/value
+  tar -C src -czf "proxy/files/$1" data
+  python3 - "$2" <<'PY'
+import base64, hashlib, sys
+
+def field(text):
+    data = text.encode()
+    return len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+
+nar = b"".join(map(field, [
+    "nix-archive-1", "(", "type", "directory", "entry", "(", "name", "value", "node",
+    "(", "type", "regular", "contents", sys.argv[1], ")", ")", ")",
+]))
+print("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+}
+tarball=$(archive tarball.tar.gz one)
+tree=$(archive tree.tar.gz two)
+archive other.tar.gz three
+printf fixed >proxy/files/fixed
+fixed=$(python3 -c 'import hashlib; print(hashlib.sha256(b"fixed").hexdigest())')
+
+cd project || exit
+cat >flake.nix <<NIX
+{
+  outputs = { self }: let
+    url = name: "https://files.example.org/\${name}";
+    package = name: derivation { inherit name; system = "$system"; builder = "/never-built"; };
+    read = source: builtins.readFile "\${source}/value";
+    fixed = derivation {
+      name = "fixed";
+      system = "builtin";
+      builder = "builtin:fetchurl";
+      url = url "fixed";
+      outputHashMode = "flat";
+      outputHashAlgo = "sha256";
+      outputHash = "$fixed";
+    };
+  in {
+    packages.$system = {
+      tarball = package "e2e-\${read (fetchTarball { url = url "tarball.tar.gz"; sha256 = "$tarball"; })}";
+      tree = package "e2e-\${read (fetchTree { type = "tarball"; url = url "tree.tar.gz"; narHash = "$tree"; })}";
+      wrong = package "e2e-\${read (fetchTarball { url = url "other.tar.gz"; sha256 = "$tarball"; })}";
+      unpinned = package "e2e-\${read (fetchTree { type = "tarball"; url = url "other.tar.gz"; })}";
+      address = package "e2e-\${read (fetchTarball { url = "https://127.0.0.1/other.tar.gz"; sha256 = "$tree"; })}";
+      inherit fixed;
+      import = package "e2e-\${builtins.readFile fixed}";
+    };
+  };
+}
+NIX
+printf '{"nodes":{"root":{}},"root":"root","version":7}' >flake.lock
+
+# requests COMMAND TEXT PATH...: the command fails with the text, after exactly these requests,
+# or "none". An empty text wouldn't be compared.
+requests() {
+  local command=$1 text=$2
+  shift 2
+  : >../proxy/requests
+  assert_fail_contains "$command" "$text"
+  assert "sed 's| HTTP.*||; s|^GET .*/||; s|.*narinfo|narinfo|' ../proxy/requests | sort -u | xargs | sed 's/^$/none/'" "$*"
+}
+no_build=("mise nix build --no-build path:.#" "MISE_NIX_LOCAL_BUILDS=0 mise nix build path:.#")
+
+# Without trust, nothing is requested. Offline neither.
+export MISE_TRUSTED_CONFIG_PATHS=/nonexistent MISE_YES=0
+for build in "${no_build[@]}"; do
+  requests "env -u CI -u GITHUB_ACTIONS $build""tarball </dev/null" "untrusted flake project" none
+done
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+for build in "${no_build[@]}"; do
+  requests "MISE_OFFLINE=1 $build""tarball" "disabled in offline mode" none
+done
+
+for build in "${no_build[@]}"; do
+  rm -rf "$MISE_CACHE_DIR"
+  requests "$build""tarball" "e2e-one is missing from the signed Nix cache" narinfo tarball.tar.gz
+  requests "$build""tree" "e2e-two is missing from the signed Nix cache" narinfo tree.tar.gz
+  # They are recorded now.
+  requests "$build""tree" "e2e-two is missing from the signed Nix cache" narinfo
+  requests "$build""wrong" "SHA-256 mismatch" other.tar.gz
+  requests "$build""unpinned" "doesn't fetch unlocked input" none
+  requests "$build""address" "127.0.0.1" none
+  # A fixed output is a build, also for evaluation.
+  requests "$build""fixed" "fixed is missing from the signed Nix cache" narinfo
+  requests "$build""import" "--build-import" none
+done
+rm -rf "$MISE_CACHE_DIR"
+assert_contains "MISE_NIX_LOCAL_BUILDS=0 mise nix eval path:.#tree" "e2e-two"

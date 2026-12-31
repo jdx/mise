@@ -202,7 +202,7 @@ pub async fn prepare_layer(
         repeat,
     } = prepare;
     let started = std::time::SystemTime::now();
-    let build_local = request.downloads;
+    let build_local = local_builds_enabled(false);
     let approvals = GoApprovals::default();
     evaluate_with_trees(
         config,
