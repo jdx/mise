@@ -45,7 +45,7 @@ pub struct UpgradePrsConfig {
     /// turn on auto-merge for the pull request of every group that does not set its own automerge
     #[serde(default)]
     pub automerge: bool,
-    /// also turn on auto-merge for the pull request of each breaking update that breaking = "separate" splits off, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review
+    /// also turn on auto-merge for pull requests with an update its provider calls breaking, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review
     #[serde(default)]
     pub automerge_breaking: bool,
     /// comment the release notes of the new versions on each pull request, copied from the GitHub releases of the tools and packages it updates; set to false to leave them out
@@ -196,7 +196,7 @@ pub struct UpgradePrGroup {
     /// write the exact version each tool resolves to, as `mise upgrade --bump --pin` does; implies bump for tools
     #[serde(default)]
     pub pin: bool,
-    /// "separate" opens a pull request of its own, on the <group branch>--<provider>/<package> branch, for each package update its provider calls breaking; tools are never split
+    /// "separate" opens a pull request of its own, on the <group branch>--<provider>/<package> branch, for each package update its provider calls breaking; "grouped" opens one for all of them, on the <group branch>--breaking branch; tools are never split
     #[serde(default)]
     pub breaking: Breaking,
     /// the directory, relative to the project of the config that declares [upgrade_prs], whose config and dependencies this group upgrades; its tools are those that config declares
@@ -222,9 +222,9 @@ pub struct UpgradePrGroup {
     pub verify: Option<String>,
     /// the first line of this group's commit message and its pull request's title; overrides upgrade_prs.commit_message
     pub commit_message: Option<String>,
-    /// turn on auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase, or on GitLab as the project is set up; a breaking update that breaking = "separate" splits off waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge
+    /// turn on auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase, or on GitLab as the project is set up; a pull request with an update its provider calls breaking waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge
     pub automerge: Option<bool>,
-    /// also turn on auto-merge for the pull request of each breaking update that breaking = "separate" splits off, when the group has automerge; overrides upgrade_prs.automerge_breaking
+    /// also turn on auto-merge for pull requests with an update its provider calls breaking, when the group has automerge; overrides upgrade_prs.automerge_breaking
     pub automerge_breaking: Option<bool>,
     /// globs of package names, keyed by dependency provider
     #[serde(flatten)]
@@ -334,7 +334,7 @@ impl ScheduleDay {
     }
 }
 
-/// whether a group's breaking package updates stay in its pull request or get one each
+/// whether a group's breaking package updates stay in its pull request, get one each, or share another one
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Breaking {
@@ -343,6 +343,8 @@ pub enum Breaking {
     Together,
     /// each breaking update gets a pull request of its own
     Separate,
+    /// the group's breaking updates share one pull request, apart from its other updates
+    Grouped,
 }
 
 fn take_groups(table: &mut toml::Table) -> toml::Table {

@@ -935,6 +935,7 @@ impl Upgrade {
                 fixup_authors: vec![],
                 published: published.clone(),
                 automerge: false,
+                automerge_breaking: false,
                 release_notes: self.release_notes,
             };
             return super::upgrade_pr::run(&opts, Box::pin(self.run_tools()))
