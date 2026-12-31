@@ -58,9 +58,10 @@ done < <(compgen -e)
 exec "$@"
 SH
 chmod +x "$attended"
-# Runs a command on a new terminal, types y, and passes on its output and exit
-# code. Not `script`: under load, util-linux's sometimes stops passing anything
-# on in either direction, so mise waits for the answer forever.
+# Runs a command on a new terminal, types the first argument and Enter, and
+# passes on its output and exit code. Not `script`: under load, util-linux's
+# sometimes stops passing anything on in either direction, so mise waits for the
+# answer forever.
 require_cmd python3
 on_tty="$PWD/../on-tty"
 cat >"$on_tty" <<'PY'
@@ -68,14 +69,14 @@ import os, pty, select, signal, sys, time
 
 pid, fd = pty.fork()
 if pid == 0:
-    os.execvp(sys.argv[1], sys.argv[1:])
-os.write(fd, b"y\n")
+    os.execvp(sys.argv[2], sys.argv[2:])
+os.write(fd, sys.argv[1].encode() + b"\n")
 deadline = time.monotonic() + 120
 while True:
     left = deadline - time.monotonic()
     if left <= 0 or not select.select([fd], [], [], left)[0]:
         os.kill(pid, signal.SIGKILL)
-        sys.exit("on-tty: still running after 120 s: " + " ".join(sys.argv[1:]))
+        sys.exit("on-tty: still running after 120 s: " + " ".join(sys.argv[2:]))
     try:
         chunk = os.read(fd, 4096)
     except OSError:  # Linux: nothing has the terminal open any more
@@ -88,16 +89,22 @@ status = os.waitpid(pid, 0)[1]
 sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status))
 PY
 yes_on_tty() {
-  printf '%s\n' "$attended python3 $on_tty $1"
+  printf '%s\n' "$attended python3 $on_tty y $1"
+}
+enter_on_tty() {
+  printf '%s\n' "$attended python3 $on_tty '' $1"
 }
 # With stderr on a terminal but stdin piped, as the command's input, the
 # piped lines answer nothing.
 piped_yes_on_tty() {
-  printf '%s\n' "python3 $on_tty sh -c 'yes | $1'"
+  printf '%s\n' "python3 $on_tty y sh -c 'yes | $1'"
 }
 assert_fail_contains "$(piped_yes_on_tty "mise x --flake -- printenv MIXED")" "untrusted flake project"
 # Paranoid mode never asks, and records nothing.
 assert_fail_contains "$(yes_on_tty "env MISE_PARANOID=config mise x --flake -- printenv MIXED")" "untrusted flake project"
+assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "untrusted flake project"
+# Enter alone means no, and records nothing.
+assert_fail_contains "$(enter_on_tty "mise x --flake -- printenv MIXED")" "Trust "
 assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "untrusted flake project"
 assert_contains "$(yes_on_tty "mise x --flake -- printenv MIXED")" "flake"
 assert "mise x --flake -- printenv MIXED </dev/null" "flake"
