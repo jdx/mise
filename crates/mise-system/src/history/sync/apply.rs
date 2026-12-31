@@ -82,7 +82,7 @@ pub struct ApplyOutcome {
 
 /// One path of a pull's plan: a row of the `--dry-run` table, and an
 /// element of its `--json` form.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct PlanEntry {
     #[serde(serialize_with = "serialize_path")]
     pub path: PathBuf,
@@ -811,9 +811,11 @@ impl Applying<'_> {
         let scope = &self.scope;
         let ready = self.ready;
         if !scope.starting_head_is(planned_head.as_deref())? {
-            return Err(stale(
-                "local saved history changed since planning; nothing was applied; run pull again",
-            ));
+            let current = repo.ref_oid(HistoryRepo::HISTORY_REF)?;
+            return Err(match (planned_head, &current) {
+                (Some(planned), Some(current)) => stale_between(repo, planned, current)?,
+                _ => stale(vec![]),
+            });
         }
         if let (Some(tree), Some(local)) = (self.inventory_tree, planned_head) {
             let heads = super::graph::Heads::read(repo)?;
@@ -865,19 +867,14 @@ impl Applying<'_> {
                 restored = saved.write(repo, &restored)?;
             }
             if restored != planned_tree {
-                return Err(stale(
-                    "local files were saved after enrollment planning; retry pull",
-                ));
+                return Err(stale_between(repo, &planned_tree, &restored)?);
             }
             // Do not let a divergent text merge or a stale resolution differ
             // from the complete tree that will be adopted.
             for step in ready {
                 if repo.restored_object_at(tree, &step.pending.branch_path)? != step.pending.object
                 {
-                    return Err(stale(format!(
-                        "{} changed in the complete repository merge; reconcile again",
-                        display_path(&step.path)
-                    )));
+                    return Err(stale(vec![display_path(&step.path)]));
                 }
             }
             let candidate = heads
@@ -908,6 +905,8 @@ impl Applying<'_> {
         Ok(())
     }
 
+    /// Makes sure that `mise dot undo` can bring back what this pull replaces.
+    ///
     /// A fresh adoption has no history of its own, so its operation took
     /// no protective checkpoint, and taking the repository's version of
     /// a file that exists here would leave the replaced contents nowhere.
@@ -915,25 +914,20 @@ impl Applying<'_> {
     /// of it, so `mise dot undo` restores them.
     fn protect_replaced_files(&mut self) -> Result<()> {
         let repo = self.pull.repo;
+        if !self.fresh_adoption {
+            return self.protect_unsaved_edits();
+        }
         let replaced: Vec<&Step> = self
             .ready
             .iter()
             .copied()
             .filter(|step| step.before.is_some() && step.before != step.pending.object)
             .collect();
-        if self.fresh_adoption && !replaced.is_empty() {
+        if !replaced.is_empty() {
             // Refuse a file history cannot save before anything changes,
             // so a retry plans from the same state.
             for step in &replaced {
-                if let Err(reason) = std::fs::symlink_metadata(&step.path)
-                    .map_err(|err| err.to_string())
-                    .and_then(|meta| crate::history::tracked::classify_file(&meta))
-                {
-                    bail!(
-                        "could not save this machine's version of {} before replacing it ({reason}); nothing was written. Move it aside and pull again",
-                        display_path(&step.path)
-                    );
-                }
+                refuse_unsavable(step)?;
             }
             let heads = super::graph::Heads::read(repo)?;
             if heads.local != self.application_head || heads.remote != self.upstream_commit {
@@ -971,6 +965,144 @@ impl Applying<'_> {
             }
         }
         Ok(())
+    }
+
+    /// **An unsaved edit is saved before it is replaced**, an edited mode
+    /// included. The checkpoint this operation started with leaves out
+    /// manual-save files and ones history does not save, and `undo` restores
+    /// from history alone. Only history says what is saved: a path whose saved
+    /// version is another machine's is planned with its live file as the saved
+    /// version. Such a path cannot be saved here before the pull. One this
+    /// machine has never saved is replaced with a warning; any other edit that
+    /// history still does not hold stops the pull.
+    fn protect_unsaved_edits(&mut self) -> Result<()> {
+        let repo = self.pull.repo;
+        let is_saved = |head: Option<&str>, step: &Step| -> Result<bool> {
+            let saved = head
+                .map(|head| repo.restored_object_at(head, &step.pending.branch_path))
+                .transpose()?
+                .flatten();
+            Ok(same_object(&step.before, &saved)
+                && step.before_mode
+                    == saved_permissions(
+                        repo,
+                        head,
+                        &step.pending.branch_path,
+                        saved.as_ref(),
+                        &step.path,
+                    )?)
+        };
+        let planned = self.application_head.as_deref();
+        let mut unsaved = vec![];
+        for step in self.ready.iter().copied() {
+            let replaced = step.before.is_some()
+                && (step.before != step.pending.object || step.before_mode != step.desired_mode);
+            if replaced && !is_saved(planned, step)? {
+                unsaved.push(step);
+            }
+        }
+        if unsaved.is_empty() {
+            return Ok(());
+        }
+        // a file that is still as this machine last saved it, before another
+        // machine saved a newer version, holds no edit
+        let unheld = super::share::current(repo, self.pull.tracked)?.unheld;
+        let mut edited = vec![];
+        for step in unsaved {
+            let untouched = match unheld.get(&step.pending.branch_path) {
+                Some(base @ Some(_)) if same_object(&step.before, base) => {
+                    self.has_last_saved_mode(step)?
+                }
+                _ => false,
+            };
+            if !untouched {
+                edited.push(step);
+            }
+        }
+        let unsaved = edited;
+        if unsaved.is_empty() {
+            return Ok(());
+        }
+        for step in &unsaved {
+            refuse_unsavable(step)?;
+        }
+        let paths: Vec<PathBuf> = unsaved.iter().map(|step| step.path.clone()).collect();
+        if !self.scope.recapture_before(&paths)? {
+            bail!("{COULD_NOT_SAVE}");
+        }
+        let head = repo.ref_oid(HistoryRepo::HISTORY_REF)?;
+        let mut missing = vec![];
+        for step in unsaved {
+            if !is_saved(head.as_deref(), step)? {
+                missing.push(step);
+            }
+        }
+        if !missing.is_empty() {
+            let walk = self.pull.tracked.walk()?;
+            let left_out = |step: &Step, reasons: &[crate::history::store::PathReason]| {
+                reasons
+                    .iter()
+                    .find(|left_out| {
+                        step.path
+                            .starts_with(mise_util::file::replace_path(&left_out.path))
+                    })
+                    .map(|left_out| left_out.reason.clone())
+            };
+            for step in missing {
+                if let Some(reason) = left_out(step, &walk.omitted) {
+                    return Err(unsavable(step, &reason));
+                }
+                // a scan that stopped early may never have reached the file,
+                // whether or not it was saved before
+                if !walk.files.contains_key(&step.path)
+                    && let Some(reason) = left_out(step, &walk.incomplete)
+                {
+                    return Err(unsavable(step, &reason));
+                }
+                let branch_path = &step.pending.branch_path;
+                match unheld.get(branch_path) {
+                    Some(Some(_)) => {
+                        return Err(unsavable(
+                            step,
+                            "it was edited here, and another machine has saved a newer version",
+                        ));
+                    }
+                    Some(None) => {}
+                    None => {
+                        let saved_here = planned
+                            .map(|head| repo.object_at(head, branch_path))
+                            .transpose()?
+                            .flatten()
+                            .is_some();
+                        if saved_here {
+                            return Err(unsavable(step, "the checkpoint does not hold it"));
+                        }
+                    }
+                }
+                warn!(
+                    "history: this machine's version of {} is not saved, so `mise dot undo` cannot bring it back",
+                    display_path(&step.path)
+                );
+            }
+        }
+        self.application_head = head;
+        // that checkpoint saved whatever else changed meanwhile, too
+        self.check_planning_still_holds()
+    }
+
+    /// Whether a file that has the contents this machine last held also has
+    /// the mode it had then. Object ids do not carry permissions, and another
+    /// machine may have saved the same contents with other ones since.
+    fn has_last_saved_mode(&self, step: &Step) -> Result<bool> {
+        let (Some(mode), Some(object)) = (step.before_mode, &step.before) else {
+            return Ok(true);
+        };
+        let Some(entry) = self.pull.tracked.entry_for(&step.path) else {
+            return Ok(false);
+        };
+        let held = crate::history::held::Held::load(self.pull.repo)?;
+        let stream = entry.tree_path(&entry.path)?;
+        Ok(held.frozen_permissions(&stream, &step.pending.branch_path, object) == Some(mode))
     }
 
     fn write_batch(&mut self) -> Result<()> {
@@ -1097,19 +1229,47 @@ impl Applying<'_> {
     /// as a failure stopped the watcher's automatic applies until someone
     /// pulled by hand, though all it had hit was a save landing while it
     /// planned.
-    fn is_stale_before_first_write(&self, error: &jdx_err::Report) -> bool {
-        !self.fresh_adoption
-            && self.touched.is_empty()
-            && error.downcast_ref::<StalePlan>().is_some()
+    fn stale_before_first_write(&self, error: &jdx_err::Report) -> Option<StalePlan> {
+        if self.fresh_adoption || !self.touched.is_empty() {
+            return None;
+        }
+        error.downcast_ref::<StalePlan>().cloned()
     }
 
-    fn finish_planned_again(self, error: &jdx_err::Report) {
-        self.scope.finish(
-            Some(format!("{error:#}")),
-            Some(Summary {
-                message: Some("apply planned again: history changed while planning".into()),
-            }),
-        );
+    /// Hands the operation back for the next plan. Its lock stays held, so no
+    /// other operation saves in between.
+    ///
+    /// **A choice to take the repository's version survives a save of the edits
+    /// it replaces.** A choice is bound to the saved version it was made
+    /// against, and this operation's own checkpoint, or another operation
+    /// before it, just saved those edits: the next plan would drop the choice,
+    /// and could then merge the edits with the repository's version instead of
+    /// taking it. Only a save of exactly what the choice was made for keeps
+    /// it, and the next refresh still checks the live file and the
+    /// repository's version against it.
+    fn plan_again(self, status: &mut SyncStatus) -> Result<OperationScope> {
+        let pull = self.pull;
+        let head = pull.repo.ref_oid(HistoryRepo::HISTORY_REF)?;
+        let report = super::share::current(pull.repo, pull.tracked)?;
+        let saved = report.objects();
+        for (branch_path, choice) in &mut status.resolutions {
+            let Some(path) = pull.roots.locate(branch_path).path().map(Path::to_path_buf) else {
+                continue;
+            };
+            if !choice.take_remote || saved.get(branch_path) != choice.live.as_ref() {
+                continue;
+            }
+            choice.local = choice.live.clone();
+            choice.local_mode = saved_permissions(
+                pull.repo,
+                head.as_deref(),
+                branch_path,
+                choice.live.as_ref(),
+                &path,
+            )?;
+        }
+        run::write_status(pull.state_dir, status)?;
+        Ok(self.scope)
     }
 
     /// Restores what was written and pauses sharing until the failure is looked at.
@@ -1330,12 +1490,86 @@ fn refuse_untracked_choices(
     Ok(())
 }
 
+/// The checkpoint that protects what a pull replaces could not be taken.
+pub(crate) const COULD_NOT_SAVE: &str = "could not save the files here before writing incoming changes; nothing was applied. Fix the problem reported above, then run `mise dot pull` again";
+
+/// How often one pull plans before it gives up on files that keep changing.
+const MAX_PLANS: usize = 3;
+
+/// How one plan of a pull ended.
+enum Attempt {
+    Done(ApplyOutcome),
+    /// Nothing was written: the plan no longer matched local history.
+    Stale(StalePlan),
+}
+
+/// Applies incoming changes, planning again when local history moved under the
+/// plan.
+///
+/// **A pull's own protective checkpoint can make its plan stale.** Starting
+/// the operation saves every unsaved edit, also those in files the pull does
+/// not write. A plan made before that would drop them from the merged history,
+/// so it is never applied. The file can change before every pull (a shell
+/// history that records the pull itself), so running the command again met the
+/// same refusal each time. The next plan is made on top of that checkpoint,
+/// under the same operation.
 pub(crate) async fn apply_locked_with_scope(
     store: &Store,
     tracked: &TrackedSet,
     req: &ApplyRequest,
     mut operation_scope: Option<OperationScope>,
 ) -> Result<ApplyOutcome> {
+    let mut shown = None;
+    for plan in 1..=MAX_PLANS {
+        let replanning = plan > 1;
+        let attempt = apply_once(
+            store,
+            tracked,
+            req,
+            &mut operation_scope,
+            replanning,
+            &mut shown,
+        )
+        .await;
+        let result = match attempt {
+            Ok(Attempt::Stale(stale)) if plan < MAX_PLANS => {
+                if !req.automatic {
+                    info!("history: {stale} changed while this pull was planned; planning again");
+                }
+                continue;
+            }
+            Ok(Attempt::Stale(stale)) => Err(jdx_err::err!(
+                "{stale} kept changing while this pull was planned; nothing was applied. Close the program that writes there, then run `mise dot pull` again"
+            )),
+            Ok(Attempt::Done(outcome)) => Ok(outcome),
+            Err(error) => Err(error),
+        };
+        // A later plan that ended without a transaction (a conflict, a held
+        // path, files that keep changing) leaves the operation of the first
+        // one open.
+        if replanning && let Some(scope) = operation_scope.take() {
+            scope.finish(
+                result.as_ref().err().map(|error| format!("{error:#}")),
+                Some(Summary {
+                    message: Some("history changed while planning; nothing was applied".into()),
+                }),
+            );
+        }
+        return result;
+    }
+    unreachable!("the last plan always returns")
+}
+
+/// Plans and applies once. A stale plan leaves its operation in
+/// `operation_scope` for the next one; `shown` is the plan printed last.
+async fn apply_once(
+    store: &Store,
+    tracked: &TrackedSet,
+    req: &ApplyRequest,
+    operation_scope: &mut Option<OperationScope>,
+    replanning: bool,
+    shown: &mut Option<Vec<PlanEntry>>,
+) -> Result<Attempt> {
     if !req.paths.is_empty() {
         bail!("partial pulls are not supported: apply the complete setup without PATH arguments");
     }
@@ -1364,10 +1598,10 @@ pub(crate) async fn apply_locked_with_scope(
     }
     refuse_untracked_choices(tracked, &status, req, &Roots::current())?;
     if req.automatic && status.application_failure.is_some() {
-        return Ok(ApplyOutcome {
+        return Ok(Attempt::Done(ApplyOutcome {
             held: status.pending_applications.len().max(1),
             ..Default::default()
-        });
+        }));
     }
     run::refresh_with_interaction(
         store,
@@ -1394,7 +1628,9 @@ pub(crate) async fn apply_locked_with_scope(
         run::write_status(state_dir, &status)?;
     }
     if !status.conflicts.is_empty() {
-        return pull.pause_for_conflicts(&status, &decisions);
+        return pull
+            .pause_for_conflicts(&status, &decisions)
+            .map(Attempt::Done);
     }
 
     if let Some(tree) = &inventory_tree {
@@ -1417,7 +1653,7 @@ pub(crate) async fn apply_locked_with_scope(
             }
             info!("history: nothing to apply");
         }
-        return Ok(ApplyOutcome {
+        return Ok(Attempt::Done(ApplyOutcome {
             plan: skipped
                 .iter()
                 .map(|(path, reason)| {
@@ -1425,7 +1661,7 @@ pub(crate) async fn apply_locked_with_scope(
                 })
                 .collect(),
             ..Default::default()
-        });
+        }));
     }
 
     let holds = pull.find_holds(&status, &steps)?;
@@ -1450,24 +1686,25 @@ pub(crate) async fn apply_locked_with_scope(
         skipped: &skipped,
     };
     let entries = plan.entries();
-    if !req.automatic && !req.json {
+    if !req.automatic && !req.json && shown.as_ref() != Some(&entries) {
         plan_table(&entries).print()?;
+        *shown = Some(entries.clone());
     }
     if req.dry_run {
         if !req.plan_only && !req.json {
             miseprintln!("history: dry run; nothing was changed");
         }
-        return Ok(ApplyOutcome {
+        return Ok(Attempt::Done(ApplyOutcome {
             plan: entries,
             ..Default::default()
-        });
+        }));
     }
     if ready.is_empty() && !((fresh_adoption || inventory_tree.is_some()) && held.is_empty()) {
         if req.automatic {
-            return Ok(ApplyOutcome {
+            return Ok(Attempt::Done(ApplyOutcome {
                 held: held.len(),
                 ..Default::default()
-            });
+            }));
         }
         bail!("nothing can be applied until the held paths are decided");
     }
@@ -1475,6 +1712,12 @@ pub(crate) async fn apply_locked_with_scope(
     // the transaction
     let reload = crate::history::config::reload_commands()?;
     let scope = if let Some(scope) = operation_scope.take() {
+        // The files this plan replaces may have changed since the first
+        // checkpoint: protect them as they are now, as a new operation would.
+        if replanning && let Err(error) = scope.protect_again() {
+            *operation_scope = Some(scope);
+            return Err(error);
+        }
         scope
     } else if req.automatic {
         OperationScope::begin_automatic_apply().await?
@@ -1503,16 +1746,32 @@ pub(crate) async fn apply_locked_with_scope(
         adopted_head: None,
     };
     match applying.run() {
-        Ok(()) => applying.record_success(&mut status),
-        Err(error) if applying.is_stale_before_first_write(&error) => {
-            applying.finish_planned_again(&error);
-            Err(error)
-        }
+        Ok(()) => applying.record_success(&mut status).map(Attempt::Done),
         Err(error) => {
+            if let Some(stale) = applying.stale_before_first_write(&error) {
+                *operation_scope = Some(applying.plan_again(&mut status)?);
+                return Ok(Attempt::Stale(stale));
+            }
             applying.record_failure(&error, &mut status)?;
             Err(error)
         }
     }
+}
+
+/// Fails for a file history cannot save, which a pull therefore never replaces.
+fn refuse_unsavable(step: &Step) -> Result<()> {
+    std::fs::symlink_metadata(&step.path)
+        .map_err(|err| err.to_string())
+        .and_then(|meta| crate::history::tracked::classify_file(&meta))
+        .map(drop)
+        .map_err(|reason| unsavable(step, &reason))
+}
+
+fn unsavable(step: &Step, reason: &str) -> jdx_err::Report {
+    jdx_err::err!(
+        "could not save this machine's version of {} before replacing it ({reason}); nothing was written. Move it aside and pull again",
+        display_path(&step.path)
+    )
 }
 
 fn audit_incoming_history(repo: &crate::history::shadow::HistoryRepo, head: &str) -> Result<()> {
@@ -1723,20 +1982,37 @@ impl std::fmt::Display for UnusableLive {
 impl std::error::Error for UnusableLive {}
 
 /// The plan no longer matches local history, found before anything was
-/// written: planning again is the whole remedy.
-#[derive(Debug)]
-pub(super) struct StalePlan(String);
+/// written: planning again is the whole remedy. Holds the files that changed.
+#[derive(Clone, Debug)]
+struct StalePlan(Vec<String>);
 
 impl std::fmt::Display for StalePlan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        const NAMED: usize = 3;
+        if self.0.is_empty() {
+            return f.write_str("the saved setup");
+        }
+        f.write_str(&self.0[..self.0.len().min(NAMED)].join(", "))?;
+        match self.0.len().saturating_sub(NAMED) {
+            0 => Ok(()),
+            more => write!(f, " and {more} more"),
+        }
     }
 }
 
 impl std::error::Error for StalePlan {}
 
-fn stale(reason: impl Into<String>) -> jdx_err::Report {
-    jdx_err::Report::new(StalePlan(reason.into()))
+fn stale(changed: Vec<String>) -> jdx_err::Report {
+    jdx_err::Report::new(StalePlan(changed))
+}
+
+/// A stale plan, naming what differs between the history it was made for and
+/// the one found.
+fn stale_between(repo: &HistoryRepo, planned: &str, found: &str) -> Result<jdx_err::Report> {
+    let changes = crate::history::checkpoint::changes_between(repo, planned, found)?;
+    Ok(stale(
+        [changes.added, changes.modified, changes.removed].concat(),
+    ))
 }
 
 /// Each of these names the path, because a blanket resolution repeats the

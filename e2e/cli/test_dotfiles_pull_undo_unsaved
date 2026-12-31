@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# `--take-remote` replaces an unsaved edit only once history holds it, so that
+# `mise dot undo` can bring it back. The checkpoint a pull starts with leaves
+# out manual-save files and files that are too large.
+require_cmd git
+export MISE_HISTORY_NOTIFY=false
+export MISE_LOG_LEVEL=info
+origin="$PWD/undo-origin.git"
+git init -q --bare -b main "$origin"
+echo v1 >~/.manual
+echo v1 >~/.large
+echo one >~/.shell_history
+assert_succeed "mise dot track ~/.manual --no-autosave --yes"
+assert_succeed "mise dot track ~/.large ~/.shell_history"
+assert_succeed "mise dot track ~/.config/mise/config.toml --yes"
+assert_succeed "mise dot save ~/.manual"
+assert_succeed "mise dot origin set file://$origin --sync manual --yes"
+assert_succeed "mise dot sync"
+
+second="$(dirname "$HOME")/second"
+mkdir -p "$second"
+export second
+b() {
+  (
+    cd "$second" || exit
+    env HOME="$second" XDG_CONFIG_HOME="$second/.config" MISE_CONFIG_DIR="$second/.config/mise" \
+      MISE_STATE_DIR="$second/.local/state/mise" MISE_DATA_DIR="$second/.local/share/mise" \
+      MISE_CACHE_DIR="$second/.cache/mise" MISE_TRUSTED_CONFIG_PATHS="$second" mise "$@"
+  )
+}
+export -f b
+assert_succeed "b bootstrap --adopt file://$origin --yes"
+
+# a manual-save file, next to a file that makes the pull plan again
+echo v2 >~/.manual
+assert_succeed "mise dot save ~/.manual"
+assert_succeed "mise dot sync"
+assert_contains "b dot sync 2>&1" "1 incoming change(s) pending"
+echo mine >"$second/.manual"
+echo "mise dot pull" >>"$second/.shell_history"
+assert_contains "b dot pull --yes --take-remote $second/.manual 2>&1" "planning again"
+assert "cat $second/.manual" "v2"
+assert_succeed "b dot undo --yes"
+assert "cat $second/.manual" "mine"
+assert_contains "tail -n 1 $second/.shell_history" "mise dot pull"
+assert_succeed "b dot save"
+assert_succeed "b dot sync"
+assert_succeed "mise dot sync"
+assert_succeed "mise dot pull --yes"
+
+# an edited mode is an edit too
+echo v3 >~/.manual
+assert_succeed "mise dot save ~/.manual"
+assert_succeed "mise dot sync"
+assert_contains "b dot sync 2>&1" "1 incoming change(s) pending"
+chmod 600 "$second/.manual"
+assert_succeed "b dot pull --yes --take-remote $second/.manual"
+assert "cat $second/.manual" "v3"
+assert_not_contains "ls -l $second/.manual" "-rw-------"
+assert_succeed "b dot undo --yes"
+assert_contains "ls -l $second/.manual" "-rw-------"
+assert_succeed "b dot save"
+assert_succeed "b dot sync"
+assert_succeed "mise dot sync"
+assert_succeed "mise dot pull --yes"
+
+# a file larger than history saves is not replaced
+echo v2 >~/.large
+assert_succeed "mise dot save"
+assert_succeed "mise dot sync"
+b dot sync
+head -c 17000000 /dev/zero >"$second/.large"
+status=0
+b dot pull --yes --take-remote "$second/.large" >large.out 2>&1 || status=$?
+assert_not "echo $status" "0"
+assert_contains "cat large.out" "could not save this machine's version of ~/.large before replacing it"
+assert "wc -c <$second/.large | tr -d ' '" "17000000"
+rm "$second/.large"
+assert_succeed "b dot pull --yes --take-remote $second/.large"
+assert "cat $second/.large" "v2"

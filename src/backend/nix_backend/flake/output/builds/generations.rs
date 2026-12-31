@@ -104,6 +104,9 @@ impl Selection {
             (Reason::Gone, Some((origin, _))) => {
                 format!("a build of {origin}, as that folder is gone")
             }
+            (Reason::Missing, Some((origin, _))) => format!(
+                "a build of {origin}, as that folder is missing and nothing used it for 30 days"
+            ),
             (Reason::Tool, Some((origin, _))) => {
                 let output = origin.output.as_deref().unwrap_or("a tool");
                 format!("the build of {output}, as no installed tool uses it")
@@ -146,7 +149,8 @@ impl Selection {
     fn forget(&self) -> Result<()> {
         let build = self.pin.with_extension("build");
         // This one first: without it, nothing uses the others or the build.
-        for path in [&self.pin, &build, &build.with_extension(TRANSFORM)] {
+        let maker = self.pin.with_extension(generation::MAKER);
+        for path in [&self.pin, &build, &build.with_extension(TRANSFORM), &maker] {
             match fs::remove_file(path) {
                 Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
                 _ => {}
@@ -190,9 +194,15 @@ impl Selection {
     }
 }
 
+/// How long the build of a project stays that is missing, but maybe not deleted. It is the same
+/// for flake shells.
+const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
 enum Reason {
     Replaced,
     Gone,
+    /// The project's folder may only be out of reach, but nothing used the build for [KEEP].
+    Missing,
     /// The caller has to check that nothing links to it.
     Tool,
     Unpinned,
@@ -278,7 +288,11 @@ fn due<'a>(
         if origin.is_tool(data) {
             return Some(Reason::Tool);
         }
-        origin.is_gone().then_some(Reason::Gone)
+        if origin.is_gone() {
+            return Some(Reason::Gone);
+        }
+        let is_old = now.duration_since(*used).is_ok_and(|age| age >= KEEP);
+        (is_old && origin.is_missing()).then_some(Reason::Missing)
     };
     let mut due = Vec::new();
     for selection in &selections.list {
@@ -401,7 +415,7 @@ fn unneeded<'a>(
     Ok(due)
 }
 
-/// What an interrupted removal left in the folder `records`.
+/// What an interrupted removal left in the folder `records`, but not [super::originals::left].
 pub(super) fn interrupted(records: &Path) -> Result<Vec<PathBuf>> {
     let entries = match generation::entries(records) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -410,7 +424,10 @@ pub(super) fn interrupted(records: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     // [unused] lists this too, and reports what can't be listed.
     for entry in entries.flatten() {
-        if (entry.file_name().as_encoded_bytes()).starts_with(REMOVING.as_bytes()) {
+        let name = entry.file_name();
+        if (name.as_encoded_bytes()).starts_with(REMOVING.as_bytes())
+            && !super::originals::is_ours(&name)
+        {
             found.push(entry.path());
         }
     }

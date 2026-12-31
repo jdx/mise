@@ -46,6 +46,10 @@ struct Record {
     /// version when it stopped being selected.
     #[serde(default)]
     frozen: BTreeMap<String, Option<Object>>,
+    /// The file permissions saved with each frozen version, by branch path.
+    /// Objects do not carry them; a path without one had its default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    frozen_permissions: BTreeMap<String, BTreeMap<String, u32>>,
     /// Streams whose live version `--keep-local` chose: the next capture
     /// saves them, while a pull still compares them as not held, so a
     /// later `--take-remote` can take the repository's version instead.
@@ -107,19 +111,44 @@ impl Held {
         self.record.as_ref()?.frozen.get(stream)?.as_ref()
     }
 
+    /// The permissions `path` had in its stream's frozen version, where
+    /// `object` is what that version holds at the path.
+    pub(crate) fn frozen_permissions(
+        &self,
+        stream: &str,
+        path: &str,
+        object: &Object,
+    ) -> Option<u32> {
+        let recorded = self
+            .record
+            .as_ref()
+            .and_then(|record| record.frozen_permissions.get(stream)?.get(path).copied());
+        recorded
+            .or_else(|| super::manifest::Manifest::default().file_permissions(path, Some(object)))
+    }
+
     /// Record a capture: `held` are the selected streams it held, and
-    /// `saved` reads a stream's version in the history it started from.
+    /// `saved` and `permissions` read a stream's version and the permissions
+    /// of its files in the history it started from.
     /// A stream held before and not selected now keeps that version.
     pub(crate) fn observe(
         &mut self,
         held: BTreeSet<String>,
         saved: impl Fn(&str) -> Result<Option<Object>>,
+        permissions: impl Fn(&str) -> Result<BTreeMap<String, u32>>,
     ) -> Result<()> {
         let mut next = self.record.clone().unwrap_or_default();
         for stream in next.selected.difference(&held) {
             next.frozen.insert(stream.clone(), saved(stream)?);
+            next.frozen_permissions.remove(stream);
+            let permissions = permissions(stream)?;
+            if !permissions.is_empty() {
+                next.frozen_permissions.insert(stream.clone(), permissions);
+            }
         }
         next.frozen.retain(|stream, _| !held.contains(stream));
+        next.frozen_permissions
+            .retain(|stream, _| !held.contains(stream));
         next.kept.retain(|stream| !held.contains(stream));
         next.selected = held;
         self.record = Some(next);
@@ -313,10 +342,18 @@ mod tests {
         };
         // no record yet: everything counts as held
         assert!(held.holds("home@work/.f", Some(&obj("a"))));
-        held.observe(streams(&["home/.g", "home@work/.f"]), |_| Ok(None))?;
+        held.observe(
+            streams(&["home/.g", "home@work/.f"]),
+            |_| Ok(None),
+            |_| Ok(BTreeMap::new()),
+        )?;
         assert!(held.holds("home@work/.f", Some(&obj("a"))));
         // deselected at version a
-        held.observe(streams(&["home/.g"]), |_| Ok(Some(obj("a"))))?;
+        held.observe(
+            streams(&["home/.g"]),
+            |_| Ok(Some(obj("a"))),
+            |_| Ok(BTreeMap::new()),
+        )?;
         assert!(held.holds("home@work/.f", Some(&obj("a"))));
         // another machine's newer version is not the one held here
         assert!(!held.holds("home@work/.f", Some(&obj("b"))));
@@ -325,7 +362,11 @@ mod tests {
         // a stream never held here
         assert!(!held.holds("home@home/.h", Some(&obj("h"))));
         // held again
-        held.observe(streams(&["home/.g", "home@work/.f"]), |_| Ok(None))?;
+        held.observe(
+            streams(&["home/.g", "home@work/.f"]),
+            |_| Ok(None),
+            |_| Ok(BTreeMap::new()),
+        )?;
         assert!(held.holds("home@work/.f", Some(&obj("b"))));
         Ok(())
     }
@@ -344,7 +385,11 @@ mod tests {
         assert!(!held.kept("home@work/.f"));
         held.keep("home@work/.f");
         // the capture that saves it holds it
-        held.observe(streams(&["home@work/.f"]), |_| Ok(None))?;
+        held.observe(
+            streams(&["home@work/.f"]),
+            |_| Ok(None),
+            |_| Ok(BTreeMap::new()),
+        )?;
         assert!(!held.kept("home@work/.f"));
         assert!(held.holds("home@work/.f", Some(&obj("b"))));
         Ok(())

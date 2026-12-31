@@ -1265,10 +1265,12 @@ impl Lock {
             return Ok(Plan::default());
         }
         if self.check {
-            let problems = groups
-                .into_iter()
-                .filter_map(|group| group.check_lock(config).err().map(|err| format!("{err:#}")))
-                .collect::<Vec<_>>();
+            let mut problems = vec![];
+            for group in groups {
+                if let Err(err) = group.check_lock(config).await {
+                    problems.push(format!("{err:#}"));
+                }
+            }
             if !problems.is_empty() {
                 bail!("{}", problems.join("\n"));
             }

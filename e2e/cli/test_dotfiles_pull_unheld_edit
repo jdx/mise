@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# A profile file this machine saved before the profile went inactive, and that
+# another machine saved a newer version of since: a pull does not replace an
+# edit made here meanwhile, because it cannot save that edit first.
+require_cmd git
+export MISE_HISTORY_NOTIFY=false
+origin="$PWD/profile-origin.git"
+git init -q --bare -b main "$origin"
+echo work-v1 >~/.work
+echo base >~/.shared
+assert_succeed "mise dot track ~/.work --profile work --yes"
+assert_succeed "mise dot track ~/.shared ~/.config/mise/config.toml --yes"
+assert_succeed "mise dot origin set file://$origin --sync manual --yes"
+assert_succeed "mise dot sync"
+assert "git --git-dir=$origin show main:home@work/.work" "work-v1"
+
+machine() {
+  local dir="$1"
+  shift
+  (
+    cd "$dir" || exit
+    env HOME="$dir" XDG_CONFIG_HOME="$dir/.config" MISE_CONFIG_DIR="$dir/.config/mise" \
+      MISE_STATE_DIR="$dir/.local/state/mise" MISE_DATA_DIR="$dir/.local/share/mise" \
+      MISE_CACHE_DIR="$dir/.cache/mise" MISE_TRUSTED_CONFIG_PATHS="$dir" mise "$@"
+  )
+}
+export -f machine
+second="$(dirname "$HOME")/second"
+mkdir -p "$second"
+export second
+b() { machine "$second" "$@"; }
+export -f b
+
+# the second machine saves the file, then the profile goes inactive there and
+# the first machine saves a newer version
+assert_succeed "b bootstrap --adopt file://$origin --yes"
+assert_succeed "b -E work dot pull --yes"
+assert "cat $second/.work" "work-v1"
+echo work-v2 >"$second/.work"
+assert_succeed "b -E work dot save"
+assert_succeed "b -E work dot sync"
+assert_succeed "b dot save"
+assert_succeed "mise -E work dot sync"
+assert_succeed "mise -E work dot pull --yes"
+# it also saves the same contents with another mode, which is not the mode the
+# second machine saved
+chmod 600 ~/.work
+assert_succeed "mise -E work dot save"
+echo work-v3 >~/.work
+assert_succeed "mise -E work dot save"
+assert_succeed "mise -E work dot sync"
+assert_succeed "b dot sync"
+# records that version there without writing the file
+assert_succeed "b dot pull --yes"
+assert "cat $second/.work" "work-v2"
+
+# an edit made there meanwhile cannot be saved before the pull, so it is kept
+echo mine >"$second/.work"
+assert_fail "b -E work dot pull --take-remote $second/.work" "could not save this machine's version of ~/.work before replacing it"
+assert "cat $second/.work" "mine"
+
+# so is an edited mode
+echo work-v2 >"$second/.work"
+chmod 600 "$second/.work"
+assert_fail "b -E work dot pull --take-remote $second/.work" "could not save this machine's version of ~/.work before replacing it"
+assert "cat $second/.work" "work-v2"
+assert_contains "ls -l $second/.work" "-rw-------"
+
+# the file as it was last saved there holds no edit
+chmod 644 "$second/.work"
+assert_succeed "b -E work dot pull --yes"
+assert "cat $second/.work" "work-v3"

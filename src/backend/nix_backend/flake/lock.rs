@@ -2,7 +2,8 @@
 //! `mise nix update` come here: every other flake command reads the lock and
 //! leaves the checkout alone. `mise.lock` plays no part.
 
-use super::{ensure_enabled, fetches, open_project, project::Project, quoted};
+use super::super::status;
+use super::{advice, ensure_enabled, fetches, open_project, project::Project, quoted};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
 use jdix_nix_build::{
@@ -13,6 +14,7 @@ use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 /// jdix evaluates no flake with a larger `flake.lock`.
@@ -40,7 +42,7 @@ pub enum LockMode {
 /// Nothing is evaluated beyond the declarations of inputs, and nothing is built.
 pub async fn lock(config: Arc<Config>, request: LockRequest) -> Result<()> {
     ensure_enabled()?;
-    tokio::task::spawn_blocking(move || {
+    status::spawn(move || {
         let (project, output) = open_project(&config, &request.reference, false)?;
         ensure!(
             output.is_empty(),
@@ -94,7 +96,7 @@ impl LockedAt {
 /// all of them without any, and write nothing. The flake needs a lock.
 pub async fn relock(config: Arc<Config>, inputs: Vec<String>) -> Result<Relock> {
     ensure_enabled()?;
-    tokio::task::spawn_blocking(move || {
+    status::spawn(move || {
         let (project, _) = open_project(&config, "", false)?;
         let dir = project.root.join(&project.flake_dir);
         let path = dir.join("flake.lock");
@@ -239,6 +241,7 @@ fn resolve(
     let offline = Settings::get().offline();
     let refused = Cell::new(false);
     let mut send = fetches::unlocked();
+    let resolving = status::phase("looking up flake inputs");
     let result = locker.resolve_with_source(source, |request| {
         if mode == LockMode::Check {
             refused.set(true);
@@ -251,12 +254,14 @@ fn resolve(
         }
         send(request)
     });
+    resolving.finish();
     match result {
         Err(_) if refused.get() => Ok(None),
         Err(error) => {
             // With every cause, since a failed request names its URL there.
             let text = format!("{:#}", jdx_err::Report::from(error));
-            Err(err!(shown(reason(&text))))
+            let short = advice::unlockable(&text);
+            Err(err!(short.unwrap_or_else(|| shown(reason(&text)))))
         }
         Ok(outcome) => Ok(Some(outcome)),
     }
@@ -327,16 +332,45 @@ pub(super) fn command(project: &Project, dir: &Path) -> String {
 }
 
 /// A flake in Git sees only files in the index. mise leaves the index alone.
-/// Some projects ignore flake.lock, which `git add` refuses without -f.
 fn warn_untracked(project: &Project, dir: &Path) -> Result<()> {
     if project.is_untracked(&project.flake_dir.join("flake.lock"))? {
-        warn!(
-            "{} is not in the Git index, so the flake cannot use it. Run `git -C {} add -f flake.lock`",
-            display_path(dir.join("flake.lock")),
-            quoted(&dir.to_string_lossy())
-        );
+        warn!("{}", untracked(dir));
     }
     Ok(())
+}
+
+/// What to do about the lock in `dir` that the Git index lacks. Some projects
+/// ignore flake.lock, which `git add` refuses without -f.
+pub(super) fn untracked(dir: &Path) -> String {
+    let lock = dir.join("flake.lock");
+    let force = if is_lock_ignored(dir) { "-f " } else { "" };
+    format!(
+        "{} is not in the Git index, so the flake cannot use it. Run `git -C {} add {force}flake.lock`",
+        display_path(&lock),
+        quoted(&dir.to_string_lossy())
+    )
+}
+
+/// Whether `git add` refuses the lock in `dir` without -f. Without an answer from Git, no: it
+/// names the option itself when it refuses.
+fn is_lock_ignored(dir: &Path) -> bool {
+    let mut command = Command::new("git");
+    mise_util::git::sanitize_git_command(&mut command);
+    command
+        // The project's config can name a program for each of these: one that watches files, and
+        // one that fetches a `.gitignore` that a partial clone lacks.
+        .args(["-c", "core.fsmonitor=false"])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        // Older versions of Git don't know that variable.
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .arg("-C")
+        .arg(dir)
+        .args(["check-ignore", "-q", "flake.lock"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// The text of `flake.nix` in the snapshot that relative inputs come from.
@@ -419,12 +453,23 @@ fn hold(dir: &Path) -> Result<File> {
     };
     let context = || format!("locking {}", display_path(dir));
     let file = File::open(dir).wrap_err_with(context)?;
-    loop {
-        match flock(&file, FlockOperation::LockExclusive) {
-            Ok(()) | Err(Errno::NOLCK | Errno::OPNOTSUPP) => return Ok(file),
-            Err(Errno::INTR) => continue,
-            Err(error) => return Err(io::Error::from(error)).wrap_err_with(context),
+    let lock = |operation| {
+        loop {
+            match flock(&file, operation) {
+                Err(Errno::INTR) => {}
+                result => return result,
+            }
         }
+    };
+    let locked = match lock(FlockOperation::NonBlockingLockExclusive) {
+        Err(Errno::WOULDBLOCK) => {
+            status::waiting_for_other_mise(|| lock(FlockOperation::LockExclusive))
+        }
+        locked => locked,
+    };
+    match locked {
+        Ok(()) | Err(Errno::NOLCK | Errno::OPNOTSUPP) => Ok(file),
+        Err(error) => Err(io::Error::from(error)).wrap_err_with(context),
     }
 }
 

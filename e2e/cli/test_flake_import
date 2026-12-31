@@ -55,7 +55,19 @@ done
 assert_fail_contains "mise nix eval" "--build-import '$drv^dev'"
 assert_fail_contains "mise nix build" "--build-import '$drv^dev'"
 assert_fail_contains "mise nix dev -- true" "--build-import '$drv^dev'"
-assert_fail_contains "mise nix run" "--build-import '$drv^dev'"
+assert_fail_contains "mise nix run" "--build-import '$drv^dev' before any"
+assert_fail_contains "mise nix eval" "needs generated to be built while mise evaluates it"
+# These have no such option, so the whole command that has it is named.
+command="use \`mise nix dev --build-import '$drv^dev' $(pwd -P) -- <COMMAND>\`"
+assert_fail_contains "mise exec --flake -- true" "$command"
+printf '[flake]\nshell = "default"\n' >mise.toml
+git add mise.toml
+assert_fail_contains "mise install" "[flake] and --flake have no option for that yet"
+assert_fail_contains "mise install" "$command"
+assert_fail_contains "mise exec -- true" "$command"
+printf '[tasks.demo]\nrun = "true"\n' >>mise.toml
+assert_fail_contains "mise run demo" "$command"
+git rm -qf mise.toml
 assert_fail_contains "mise nix eval --build-import '$drv^out'" "--build-import '$drv^dev'"
 # A generator is a local build, so the opt-out covers it too.
 assert_fail_contains "mise nix build --no-build --build-import '$drv^dev'" "nix.local_builds = false disallow"

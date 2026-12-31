@@ -373,11 +373,9 @@ fn global_scope_command<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Command {
     command
         .args(args)
         .env_clear()
-        .envs(
-            env::PRISTINE_ENV
-                .iter()
-                .filter(|(key, _)| !key.starts_with("__MISE_")),
-        )
+        .envs(env::PRISTINE_ENV.iter().filter(|(key, _)| {
+            !key.starts_with("__MISE_") || *key == mise_util::user_go::HANDED_ON
+        }))
         // `MISE_CD`, like `--cd`, would put it back in the directory it left.
         .env_remove("MISE_CD")
         .env(GLOBAL_SCOPE_ENV, "1")

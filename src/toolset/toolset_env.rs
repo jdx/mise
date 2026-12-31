@@ -982,6 +982,8 @@ impl Toolset {
             flake.apply_variables(&mut env, &mut BTreeSet::new())?;
         }
         extend_env(&mut env, compose(false));
+        // Only mise sets it.
+        env.remove(mise_util::user_go::HANDED_ON);
         Ok(env)
     }
 
@@ -1099,6 +1101,36 @@ impl Toolset {
         self.nixpkgs_fallbacks(config)
             .decide(&mut env, &mut env_results.env_remove);
         Ok((env, env_results))
+    }
+
+    /// What the `tools = true` entries of `config` leave. None if not all of its tools are there,
+    /// or if these entries are off. It has no flake shell and looks up no version online.
+    #[cfg(nix_store)]
+    pub(crate) async fn late_env(config: &Arc<Config>) -> Result<Option<EnvResults>> {
+        let options = crate::toolset::ResolveOptions {
+            offline: true,
+            ..Default::default()
+        };
+        let builder = crate::toolset::ToolsetBuilder::new().with_resolve_options(options);
+        let toolset = builder.build(config).await?;
+        // A request that could not be resolved has no version.
+        let resolved = toolset.versions.values().all(|list| {
+            let requests = list.requests.iter().filter(|tool| tool.is_os_supported());
+            let versions = (list.versions.iter()).filter(|tool| tool.request.is_os_supported());
+            versions.count() >= requests.count()
+        });
+        if *crate::config::env_directive::SKIP_TOOLS_ENV
+            || !resolved
+            || !toolset.list_missing_versions(config).await.is_empty()
+        {
+            return Ok(None);
+        }
+        let late = toolset.final_env(config).await?.1;
+        jdx_err::ensure!(
+            !TOOL_ENV_FAILED.load(Ordering::Relaxed),
+            "a tool can't say which variables it sets"
+        );
+        Ok(Some(late))
     }
 
     /// `final_env` as the env cache keeps it, whose key does not cover the certificates.

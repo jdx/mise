@@ -127,7 +127,9 @@ async fn look_up<T: Send + 'static>(ask: impl FnOnce() -> Result<T> + Send + 'st
 /// The result of `task`. Nothing cancels it but the end of mise, for example after Ctrl+C. That
 /// is no failure to report, so then this never returns.
 #[cfg(nix_store)]
-async fn answer<T>(task: tokio::task::JoinHandle<Result<T>>) -> Result<T> {
+async fn answer<T>(
+    task: impl Future<Output = Result<Result<T>, tokio::task::JoinError>>,
+) -> Result<T> {
     match task.await {
         Err(err) if err.is_cancelled() => std::future::pending().await,
         answer => answer?,

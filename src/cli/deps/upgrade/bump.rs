@@ -520,7 +520,8 @@ impl ProjectLock {
 }
 
 fn check_unchanged(path: &Path, expected: &str) -> Result<()> {
-    if !path.symlink_metadata()?.is_file()
+    // One that is gone has changed too.
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file())
         || dunce::canonicalize(path)? != path
         || std::fs::read_to_string(path)? != expected
     {

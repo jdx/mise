@@ -221,9 +221,10 @@ fn sandbox_local_app_replays_without_relocation_or_writer_locks() -> Result<()> 
     changed.program = Some(format!("{}/missing", app.store_path()));
     assert!(sandbox_program(&changed, root.path(), &client, true, Some(local), no_fetch).is_err());
     let pin = fs::read_dir(data.path().join("nix-local-pins"))?
-        .next()
-        .unwrap()?
-        .path();
+        .map(|entry| entry.map(|entry| entry.path()))
+        // Not the record beside it.
+        .find(|path| path.as_ref().is_ok_and(|path| path.extension().is_none()))
+        .unwrap()?;
     fs::write(pin, b"tamper")?;
     assert!(prepare(true).is_err());
     Ok(())

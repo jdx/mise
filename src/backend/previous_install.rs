@@ -159,7 +159,7 @@ impl Drop for PreviousInstall {
         // The install has released this lock. Cleanup of the Nix store takes it too, and must not
         // look while the installation is in neither place. That of builds looks twice instead.
         let backend = self.backend.as_ref();
-        let _publication = backend.and_then(|backend| backend.lock_install_publication().ok());
+        let _publication = backend.and_then(|backend| backend.lock_install_publication(None).ok());
         let restored = self.restore();
         resolver::reset_cache();
         install_state::reset_tools();

@@ -177,6 +177,7 @@ assert "cat $second/.three" b-three-own
 assert "cat $second/.two" b-two-7
 # again only the held path needs deciding, and ~/.two keeps the local version
 # --keep-local-all chose for it
-assert_succeed "b dot pull --take-remote $second/.three --yes"
+# nothing of b's was ever saved at this path, so undo has no version to restore
+assert_contains "b dot pull --take-remote $second/.three --yes 2>&1" "this machine's version of ~/.three is not saved, so \`mise dot undo\` cannot bring it back"
 assert "cat $second/.three" a-three
 assert "cat $second/.two" b-two-7
