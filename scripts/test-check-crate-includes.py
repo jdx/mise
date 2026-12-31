@@ -77,6 +77,17 @@ fn f<'a>(x: &'a str) { include_str!("missing.txt"); }
         }
         self.assertEqual(self.problems(files), [("src/real.rs", 3)])
 
+    def test_module_shared_with_tests(self):
+        include = 'include_str!("missing.txt");'
+        files = {
+            "src/lib.rs": 'mod shared;\n#[cfg(test)]\n#[path = "shared.rs"]\nmod copy;',
+            "src/shared.rs": "mod child;" + include,
+            "src/shared/child.rs": include,
+        }
+        self.assertEqual(
+            self.problems(files), [("src/shared.rs", 1), ("src/shared/child.rs", 1)]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

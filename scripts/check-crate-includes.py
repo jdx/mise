@@ -35,7 +35,11 @@ TOKEN = re.compile(
 )
 CFG_TEST = re.compile(r"#\[cfg\((?:test|all\(\s*test\b[^\]]*)\)\]")
 ATTRIBUTE = re.compile(r"\s*#\[[^\]]*\]")
-MODULE = re.compile(r"\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*;")
+MODULE = re.compile(
+    r"(?P<attributes>(?:#\[[^\]]*\]\s*)*)"
+    r"(?:\bpub(?:\([^)]*\))?\s+)?\bmod\s+(?:r#)?(?P<name>\w+)\s*;"
+)
+PATH = re.compile(r'#\[path\s*=\s*"([^"]+)"\]')
 MACRO = re.compile(r"\binclude(?:_str|_bytes)?!\s*[(\[{]")
 LITERAL = re.compile(r'\s*"([^"\\]*)"\s*,?\s*[)\]}]')
 MANIFEST_DIR = re.compile(
@@ -68,28 +72,32 @@ def item_end(code, start):
 
 
 def scan(source):
-    """Return (includes, test modules) of one Rust file.
+    """Return (includes, modules) of one Rust file.
 
     An include is (line, kind, path) where kind is "file" for a path relative to
     the source file, "manifest" for one relative to the crate, or "unknown". A
-    test module is (name, `#[path]` or None) for each `#[cfg(test)] mod name;`.
+    module is (name, `#[path]` or None, whether it is only for tests) for each
+    `mod name;`.
     """
     code = mask(source)
     skipped = []
-    modules = []
     for match in CFG_TEST.finditer(code):
         start = match.end()
-        attributes = match.end()
         while attribute := ATTRIBUTE.match(code, start):
             start = attribute.end()
-        if module := MODULE.match(code, start):
-            path = re.search(r'#\[path\s*=\s*"([^"]+)"\]', source[attributes:start])
-            modules.append((module[1], path and path[1]))
         skipped.append((match.start(), item_end(code, start)))
+
+    def in_test(at):
+        return any(start <= at < end for start, end in skipped)
+
+    modules = []
+    for match in MODULE.finditer(code):
+        path = PATH.search(source[slice(*match.span("attributes"))])
+        modules.append((match["name"], path and path[1], in_test(match.start("name"))))
 
     includes = []
     for match in MACRO.finditer(code):
-        if any(start <= match.start() < end for start, end in skipped):
+        if in_test(match.start()):
             continue
         line = source.count("\n", 0, match.start()) + 1
         if literal := LITERAL.match(source, match.end()):
@@ -115,14 +123,34 @@ def module_paths(file, name, path):
 def check_crate(root, packaged):
     """Return a problem for each embedded file that `packaged` lacks."""
     scanned = {}
+    children = {}
     tests = set()
     for name in sorted(packaged):
         if name.endswith(".rs") and (root / name).is_file():
             file = root / name
             includes, modules = scan(file.read_text(encoding="utf-8"))
             scanned[file] = includes
-            for module in modules:
-                tests.update(module_paths(file, *module))
+            children[file] = []
+            for module, path, test in modules:
+                paths = module_paths(file, module, path)
+                if test:
+                    tests.update(paths)
+                else:
+                    children[file] += [paths[0], paths[1] / "mod.rs"]
+
+    # A file can be a test module in one place and a normal one in another, so
+    # follow the normal declarations from the files that are not tests.
+    shipped = {
+        file
+        for file in scanned
+        if file not in tests and tests.isdisjoint(file.parents)
+    }
+    pending = list(shipped)
+    while pending:
+        for child in children[pending.pop()]:
+            if child in scanned and child not in shipped:
+                shipped.add(child)
+                pending.append(child)
 
     problems = []
     for file, includes in scanned.items():
@@ -130,7 +158,7 @@ def check_crate(root, packaged):
         # Cargo builds these directories only for tests and benchmarks.
         if relative.parts[0] in ("tests", "benches", "examples"):
             continue
-        if file in tests or not tests.isdisjoint(file.parents):
+        if file not in shipped:
             continue
         for line, kind, path in includes:
             if kind == "unknown":
