@@ -1613,6 +1613,9 @@ struct BatchChange {
 /// they set.
 #[cfg(windows)]
 fn runs_with_sudo(changes: &[BatchChange]) -> Vec<bool> {
+    if crate::windows_security::is_elevated() {
+        return vec![false; changes.len()];
+    }
     let mut planned = windows::PlannedDirectories::default();
     let mut refused = false;
     changes
@@ -3799,10 +3802,14 @@ impl ManagedPathKind {
 
 pub(crate) fn absolute_target(path: &str) -> Result<PathBuf> {
     let path = mise_util::file::replace_path(Path::new(path));
-    let path = validate_privileged_target(&path)?;
+    Ok(one_spelling(validate_privileged_target(&path)?))
+}
+
+/// The path as this process spells it everywhere. Only Windows has more than one spelling.
+pub(crate) fn one_spelling(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     let path = windows::one_spelling(&path);
-    Ok(path)
+    path
 }
 
 fn validate_privileged_target(path: &Path) -> Result<PathBuf> {

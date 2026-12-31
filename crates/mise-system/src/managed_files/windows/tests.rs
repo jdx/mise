@@ -574,6 +574,18 @@ fn a_tree_is_removed_whole_or_not_at_all() {
     };
     assert!(!refused());
 
+    // Rights to the directory are not enough to remove a file that only SYSTEM may open.
+    let file = open_no_follow(&tree.join("first"), READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+    let set = |acl: &Acl| set_security(&file, &resolve(None, Some(acl), false).unwrap());
+    set(&Acl::from([(SYSTEM.to_string(), AclAccess::Full)])).unwrap();
+    assert_eq!(refused(), !is_elevated());
+    if !is_elevated() {
+        assert!(fs::remove_file(tree.join("first")).is_err());
+        set(&acl()).unwrap();
+        assert!(!refused());
+    }
+    drop(file);
+
     // Nobody but SYSTEM may list it, which stops a run that is not elevated.
     let system_only = Acl::from([(SYSTEM.to_string(), AclAccess::Full)]);
     // Once it applies, its owner cannot open the directory again to take it back.
@@ -704,4 +716,53 @@ fn privileges_stay_on_until_nothing_needs_them() {
     let listed = fs::read_dir(&directory).is_ok();
     set(&acl());
     assert_eq!(listed, is_elevated());
+}
+
+#[test]
+fn a_linked_parent_is_judged_by_where_it_leads() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("real");
+    let link = temp.path().join("link");
+    create_directory(&real, None, Some(&acl()), false).unwrap();
+    // Not every user may make a symbolic link, and not every process may follow a link that a
+    // user without administrator rights made.
+    if std::os::windows::fs::symlink_dir(&real, &link).is_err() {
+        junction::create(&real, &link).unwrap();
+    }
+    if fs::read_dir(&link).is_err() {
+        return;
+    }
+    let mut planned = PlannedDirectories::default();
+    assert_eq!(
+        planned.locate(&link.join("Name"), false),
+        planned.locate(&real.join("Name"), false)
+    );
+    assert_ne!(planned.locate(&link, false), planned.locate(&real, false));
+
+    let read_only = Acl::from([(me(), AclAccess::Read)]);
+    let new = request(&link.join("new"), Some("new"));
+    let refused = |planned: &PlannedDirectories| {
+        change_needs_elevation(&new, &inspect_path(new.clone()).unwrap(), planned).unwrap()
+    };
+    let [link_handle, real_handle] = [&link, &real]
+        .map(|path| open_no_follow(path, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap());
+    let set = |handle: &File, acl: &Acl| {
+        set_security(handle, &resolve(None, Some(acl), false).unwrap()).unwrap();
+    };
+    set(&link_handle, &read_only);
+    assert!(!refused(&planned));
+    set(&real_handle, &read_only);
+    assert_eq!(refused(&planned), !is_elevated());
+    set(&real_handle, &acl());
+
+    // The run changes where the link leads, or puts a directory in its place.
+    let mut change = request(&real, None);
+    change.directory = true;
+    change.acl = Some(read_only);
+    planned.add(&change, &inspect_path(change.clone()).unwrap());
+    assert_eq!(refused(&planned), !is_elevated());
+    change.path = link.clone();
+    change.acl = Some(acl());
+    planned.add(&change, &PathInspection::Missing);
+    assert!(!refused(&planned));
 }

@@ -940,7 +940,7 @@ impl PlannedDirectories {
         );
         if request.directory && request.check_metadata && (created || request.acl.is_some()) {
             self.0.push(PlannedDirectory {
-                path: request.path.clone(),
+                path: self.locate(&request.path, false),
                 created,
                 acl: request.acl.clone(),
             });
@@ -949,6 +949,32 @@ impl PlannedDirectories {
 
     fn get(&self, path: &Path) -> Option<&PlannedDirectory> {
         self.0.iter().find(|planned| planned.path == path)
+    }
+
+    /// Where `path` leads once the changes are made, through the links on the way to it, and
+    /// through one at its end only with `follow`. The other methods take paths from here, so that
+    /// one place has one path.
+    fn locate(&self, path: &Path, follow: bool) -> PathBuf {
+        let located = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => self.locate(parent, true).join(name),
+            _ => path.to_path_buf(),
+        };
+        let is_link = || fs::symlink_metadata(&located).is_ok_and(|metadata| metadata.is_symlink());
+        // A link that a directory replaces leads nowhere any more.
+        if self.get(&located).is_some_and(|planned| planned.created) || !follow && is_link() {
+            return located;
+        }
+        fs::canonicalize(&located).unwrap_or(located)
+    }
+
+    /// Whether this user may remove what is at `path`. Rights to its directory can stand in for
+    /// `DELETE`, but not for the `SYNCHRONIZE` that every open asks for.
+    fn allow_removal(&self, path: &Path) -> Result<bool> {
+        Ok(self.allow(path, DELETE)?
+            || self.allow(path, 0)?
+                && path
+                    .parent()
+                    .map_or(Ok(true), |parent| self.allow(parent, DELETE_CHILD))?)
     }
 
     fn affect(&self, path: &Path) -> bool {
@@ -1010,14 +1036,13 @@ pub(super) fn change_needs_elevation(
     if is_elevated() {
         return Ok(false);
     }
-    let path = &request.path;
+    let path = &planned.locate(&request.path, false);
     let allows = |path: &Path, access| planned.allow(path, access);
     let parent_allows = |access| {
         path.parent()
             .map_or(Ok(true), |parent| allows(parent, access))
     };
-    let removable =
-        || Ok::<_, jdx_err::Report>(allows(path, DELETE)? || parent_allows(DELETE_CHILD)?);
+    let removable = || planned.allow_removal(path);
     let owner_refused = || owner_needs_elevation(request.owner.as_deref());
     Ok(match inspection {
         PathInspection::NeedsElevation => true,
@@ -1077,11 +1102,10 @@ fn tree_is_removable(directory: &Path, planned: &PlannedDirectories) -> Result<b
         Ok(children) => children,
         Err(error) => return Ok(error.kind() != io::ErrorKind::PermissionDenied),
     };
-    let any_child = planned.allow(directory, DELETE_CHILD)?;
     for child in children {
         let child = child?;
         let path = child.path();
-        if !any_child && !planned.allow(&path, DELETE)?
+        if !planned.allow_removal(&path)?
             || child.file_type()?.is_dir() && !tree_is_removable(&path, planned)?
         {
             return Ok(false);
