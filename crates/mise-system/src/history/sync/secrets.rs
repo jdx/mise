@@ -182,6 +182,53 @@ fn ends_value(rest: &str) -> bool {
     rest.chars().next().is_none_or(char::is_whitespace)
 }
 
+/// The Markdown code spans of a line, read from left to right.
+#[derive(Default)]
+struct CodeSpans {
+    /// How far the line was read.
+    at: usize,
+    /// How many backticks opened the span that is not closed at `at`.
+    open: Option<usize>,
+}
+
+impl CodeSpans {
+    /// The number of backticks that close the span `at` is in, if it is in one.
+    /// Calls must not go back in the line, so that a long one is read once.
+    fn closing_at(&mut self, line: &str, at: usize) -> Option<usize> {
+        while let Some(start) = line
+            .get(self.at..at)
+            .and_then(|rest| rest.find('`'))
+            .map(|start| self.at + start)
+        {
+            let run = leading_backticks(&line[start..at]);
+            self.at = start + run;
+            match self.open {
+                None => self.open = Some(run),
+                // a run of another length is part of what the span holds
+                Some(open) if open == run => self.open = None,
+                Some(_) => {}
+            }
+        }
+        self.at = self.at.max(at);
+        self.open
+    }
+}
+
+fn leading_backticks(text: &str) -> usize {
+    text.len() - text.trim_start_matches('`').len()
+}
+
+/// Whether `after`, what follows a value, closes a code span of `backticks`
+/// backticks, with only punctuation up to the next space: "`--key=value`, and".
+/// More of a word after the backtick can be the rest of a secret.
+fn closes_code_span(after: &str, backticks: usize) -> bool {
+    leading_backticks(after) == backticks
+        && after[backticks..]
+            .chars()
+            .take_while(|c| !c.is_whitespace())
+            .all(|c| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '|' | '*'))
+}
+
 /// Where a quoted value that opens with a template expression followed directly
 /// by `/` ends: the offset of its closing `quote` in `from_value`. The value is
 /// plain text and `{{ ... }}` expressions, wherever they sit, and the
@@ -300,6 +347,7 @@ fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
     // `line`, advanced monotonically so repeated bare structured assignments
     // avoid rescanning both the comment and any trailing whitespace.
     let mut next_comment: Option<(usize, usize)> = None;
+    let mut code_spans = CodeSpans::default();
     for found in ASSIGNMENT.captures_iter(line) {
         let Some(value) = ["dq", "sq", "bare"]
             .iter()
@@ -337,6 +385,23 @@ fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
         // part of the value, so the capture is incomplete.
         let bare = found.name("bare").is_some();
         let quote = line[..value.start()].chars().next_back().unwrap_or('"');
+        // An approved value stands where it is all that a code span has left. This
+        // only approves: what is flagged is still judged with the backtick and all.
+        if let Some(backticks) = code_spans.closing_at(line, whole.start) {
+            let rest = &line[value.start()..];
+            let in_span = allowed.iter().find(|value| {
+                rest.strip_prefix(value.as_str())
+                    .and_then(|after| match bare {
+                        true => Some(after),
+                        false => after.strip_prefix(quote),
+                    })
+                    .is_some_and(|after| closes_code_span(after, backticks))
+            });
+            if let Some(in_span) = in_span {
+                covered.push(value.start()..value.start() + in_span.len());
+                continue;
+            }
+        }
         let continues = if bare {
             let rest = &line[value.end()..];
             let tail = rest.trim_start();
@@ -962,6 +1027,77 @@ mod tests {
             &scalar
         ));
         assert!(suspicious("password: ctx7_api_key extra words", &scalar));
+    }
+
+    #[test]
+    fn an_allowed_value_in_a_code_span_ends_at_its_backtick() {
+        let line = "sealed with `systemd-creds --user --with-key=host+tpm2`, and a drop-in";
+        assert!(suspicious(line, &[]));
+        let allowed = vec!["host+tpm2".to_string()];
+        for line in [
+            line,
+            "`--with-key=host+tpm2`",
+            "(see `--with-key=host+tpm2`).",
+            "| `--with-key=host+tpm2` | note |",
+            "``--with-key=host+tpm2``, and",
+            "a `code` span, then `--with-key=host+tpm2`: note",
+            "`with-key: host+tpm2`, and a drop-in",
+            "`WITH_KEY=\"host+tpm2\"`, and a drop-in",
+            "`WITH_KEY='host+tpm2'`, and a drop-in",
+            "`--with-key=host+tpm2`; and `--other-key=host+tpm2`.",
+        ] {
+            assert!(!suspicious(line, &allowed), "{line}");
+        }
+        // what a config already allows, the backtick and comma included, still works
+        assert!(!suspicious(line, &["host+tpm2`,".to_string()]));
+        // the value is only part of the word, or there is no span for the backtick to end
+        for line in [
+            "--with-key=host+tpm2`, and a drop-in",
+            "WITH_KEY=host+tpm2`actual-secret`",
+            "with-key: host+tpm2`, actual-secret",
+            "a `code` span, then --with-key=host+tpm2`, and",
+            "`--with-key=host+tpm2`actual-secret",
+            "`--with-key=host+tpm2`,actual-secret",
+            "`--with-key=host+tpm2-actual-secret`, and",
+            "`--with-key=host+tpm2,actual-secret`, and",
+            "`--with-key=actual-secret`, and host+tpm2",
+            "``--with-key=host+tpm2`actual-secret``, and",
+            "`WITH_KEY=\"host+tpm2\"actual-secret`, and",
+            "`WITH_KEY=\"host+tpm2`actual-secret\"`, and",
+            "`with-key: host+tpm2 actual-secret`, and",
+        ] {
+            assert!(suspicious(line, &allowed), "{line}");
+        }
+        // an approved span hides nothing else on its line
+        for line in [
+            "`--with-key=host+tpm2`, then `DB_PASSWORD=hunter2hunter2`",
+            "`--with-key=host+tpm2`; DB_PASSWORD=hunter2hunter2",
+            "`DB_PASSWORD=hunter2hunter2`, then `--with-key=host+tpm2`",
+            "`--with-key=host+tpm2`, `ghp_abcdefghijklmnopqrstuvwxyz0123456789`",
+            "`with-key: host+tpm2`, password: hunter2hunter2",
+        ] {
+            assert!(suspicious(line, &allowed), "{line}");
+        }
+    }
+
+    #[test]
+    fn secrets_in_and_around_backticks_are_flagged() {
+        for line in [
+            "run `export DB_PASSWORD=hunter2hunter2`, then",
+            "run `export DB_PASSWORD=\"hunter2hunter2\"`, then",
+            "`password: hunter2hunter2`",
+            "``API_KEY=abcdefghijkl``",
+            "password: hunter2`hunter2",
+            "password: abc`defghijkl",
+            "`x` password=abc`defghijkl",
+            "`password=abc`defghijkl",
+            "`password=abc`,defghijkl",
+            "`x password=hunter2hunter2",
+            "`ghp_abcdefghijklmnopqrstuvwxyz0123456789`",
+            "`API_KEY=a;DEPLOY_TOKEN=abcdefghijkl1234`",
+        ] {
+            assert!(suspicious(line, &[]), "{line}");
+        }
     }
 
     #[test]
