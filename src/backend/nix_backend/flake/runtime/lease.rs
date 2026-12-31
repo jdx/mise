@@ -49,16 +49,33 @@ pub(in super::super::super) fn check_no_markers(
     }
     ensure!(
         markers.is_empty(),
-        "{refusal}: {}. Then delete what marks it, and try again:\n  rm {}",
-        LEFT,
-        quoted(markers)
+        "{refusal}: {LEFT}. {}",
+        advice(markers, ", and try again")
     );
     Ok(())
 }
 
 const LEFT: &str = "mise was stopped while a Nix build, program or shell ran, and parts of it \
-     may still be running. Close every program that mise started from the Nix store, and \
-     let other mise commands finish. After a restart of the computer nothing of it is left";
+     may still be running";
+
+/// What to do about `markers`. `then` follows in the sentence that says to delete them.
+fn advice(markers: Vec<PathBuf>, then: &str) -> String {
+    let ends = |path: &PathBuf| {
+        let marker = open_own(path).ok().flatten();
+        marker.is_some_and(|marker| super::boot::ends_with_restart(&marker))
+    };
+    let close =
+        "every program that mise started from the Nix store and let other mise commands finish";
+    let what = if markers.iter().all(ends) {
+        format!(
+            "Restart the computer, and mise goes on by itself. Or close {close}, and delete what \
+             marks it{then}"
+        )
+    } else {
+        format!("Restart the computer, or close {close}. After either, delete what marks it{then}")
+    };
+    format!("{what}:\n  rm {}", quoted(markers))
+}
 
 fn markers(store: &Path) -> io::Result<Vec<PathBuf>> {
     let mut markers = Vec::new();
@@ -79,22 +96,28 @@ fn markers(store: &Path) -> io::Result<Vec<PathBuf>> {
 /// counts. Only under the exclusive lock of the store: a command makes its marker under a
 /// shared one, so none can appear meanwhile.
 fn is_ended(path: &Path) -> bool {
-    let ended = || -> io::Result<bool> {
-        let marker = File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(path)?;
-        let (held, current) = (marker.metadata()?, path.symlink_metadata()?);
-        Ok(held.is_file()
-            && held.nlink() == 1
-            && held.uid() == nix::unistd::geteuid().as_raw()
-            && (held.dev(), held.ino()) == (current.dev(), current.ino())
-            && super::boot::restarted_since(&marker))
-    };
-    ended().unwrap_or_else(|err| {
-        debug!("can't check {}: {err}", path.display());
-        false
-    })
+    match open_own(path) {
+        Ok(marker) => marker.is_some_and(|marker| super::boot::restarted_since(&marker)),
+        Err(err) => {
+            debug!("can't check {}: {err}", path.display());
+            false
+        }
+    }
+}
+
+/// The marker at `path`, if it is a file that only this user's mise can have made. mise removes no
+/// other, also not one with a second hard link, such as from a backup.
+fn open_own(path: &Path) -> io::Result<Option<File>> {
+    let marker = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let (held, current) = (marker.metadata()?, path.symlink_metadata()?);
+    let is_own = held.is_file()
+        && held.nlink() == 1
+        && held.uid() == nix::unistd::geteuid().as_raw()
+        && (held.dev(), held.ino()) == (current.dev(), current.ino());
+    Ok(is_own.then_some(marker))
 }
 
 /// The exclusive lock of `store`. `None` if there is no such store or a command uses it.
@@ -181,8 +204,8 @@ pub(in super::super) fn old_markers(
         .set_modified(now)?;
     Ok((!found.is_empty()).then(|| {
         format!(
-            "mise no longer cleans up the Nix store: {LEFT}. Then delete what marks it:\n  rm {}",
-            quoted(found)
+            "mise no longer cleans up the Nix store: {LEFT}. {}",
+            advice(found, "")
         )
     }))
 }
@@ -356,11 +379,7 @@ impl Running<'_> {
         self,
         result: &std::result::Result<T, jdix_nix_build::BuildError>,
     ) -> Result<bool> {
-        if result.is_ok()
-            || result
-                .as_ref()
-                .is_err_and(|err| super::confirms_stopped(err) && nothing_left(err))
-        {
+        if result.is_ok() || result.as_ref().is_err_and(nothing_left) {
             self.finish()?;
             Ok(true)
         } else {
@@ -415,6 +434,9 @@ pub(in super::super) fn program_left(status: std::process::ExitStatus) -> bool {
 #[cfg(target_os = "linux")]
 fn nothing_left(err: &jdix_nix_build::BuildError) -> bool {
     use std::os::unix::process::ExitStatusExt;
+    if !super::confirms_stopped(err) {
+        return false;
+    }
     let killed = matches!(
         err,
         jdix_nix_build::BuildError::Failed(status) if status.signal().is_some()
@@ -427,11 +449,16 @@ fn nothing_left(err: &jdix_nix_build::BuildError) -> bool {
         .is_ok()
 }
 
-/// macOS can't show whether a process of the build detached itself. So the marker stays if
-/// mise ended the build.
-#[cfg(not(target_os = "linux"))]
-fn nothing_left(_: &jdix_nix_build::BuildError) -> bool {
-    !mise_util::wind_down::ending()
+/// A process can have left the group that jdix kills. So if mise ended the build, look for
+/// what is left, whatever the error is. Without that proof the marker stays.
+#[cfg(target_os = "macos")]
+fn nothing_left(err: &jdix_nix_build::BuildError) -> bool {
+    if !mise_util::wind_down::ending() {
+        return super::confirms_stopped(err);
+    }
+    super::interrupt::confirm_gone()
+        .inspect_err(|err| warn!("could not confirm that a stopped Nix build is gone: {err}"))
+        .is_ok()
 }
 
 fn cleanup_confirms_exit(err: &jdix_nix_build::BuildError) -> bool {
@@ -557,6 +584,13 @@ mod tests {
             std::slice::from_ref(&earlier_path)
         );
         assert!(!earlier_path.exists());
+        // Only a marker that this removes after a restart needs nothing else.
+        let goes_on = || advice(vec![current_path.clone()], "").contains("goes on by itself");
+        assert!(goes_on());
+        let backup = root.path().join("backup");
+        fs::hard_link(&current_path, &backup)?;
+        assert!(!goes_on());
+        fs::remove_file(backup)?;
         let lock = File::open(&store)?;
         lock.try_lock()?;
         for path in [&current_path, &old_mise_path, &link] {

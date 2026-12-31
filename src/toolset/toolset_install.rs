@@ -1132,8 +1132,13 @@ impl Toolset {
             let concurrent = crate::jobs::resolve(Settings::get().jobs, opts.jobs) > 1
                 && !opts.raw
                 && !Settings::get().raw;
+            let request = tv.request.clone();
             preparations.start(config.clone(), tv.clone(), concurrent)?;
-            backend.install_version(ctx, tv).await
+            let installed = backend.install_version(ctx, tv).await;
+            if installed.is_err() {
+                preparations.cancel(&request);
+            }
+            installed
         } else {
             backend.install_version(ctx, tv).await
         };

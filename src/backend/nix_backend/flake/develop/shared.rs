@@ -332,21 +332,37 @@ mod tests {
     const TOOL: &str = "/nix/store/22222222222222222222222222222222-tool";
     const OTHER: &str = "/nix/store/33333333333333333333333333333333-other";
 
+    /// A directory directly in `/tmp`, to choose the length of its path.
+    struct Temp(tempfile::TempDir);
+
+    impl Temp {
+        fn new(prefix: &str, random: usize) -> Self {
+            let mut dir = tempfile::Builder::new();
+            dir.prefix(prefix).rand_bytes(random);
+            dir.permissions(fs::Permissions::from_mode(0o700));
+            Self(dir.tempdir_in(tmp()).unwrap())
+        }
+    }
+
+    impl Drop for Temp {
+        /// `TempDir` can't delete the read-only directories of relocated packages.
+        fn drop(&mut self) {
+            let removed = remove_tree(self.0.path());
+            assert!(removed.is_ok() || std::thread::panicking(), "{removed:?}");
+        }
+    }
+
+    fn tmp() -> PathBuf {
+        Path::new("/tmp").canonicalize().unwrap()
+    }
+
     /// A Nix root with a short path, and the trees that a cache signed.
-    struct Root(tempfile::TempDir);
+    struct Root(Temp);
 
     impl Root {
         /// None where files can't be verified later, as in a terminal whose files macOS labels.
         fn new() -> Option<Self> {
-            let tmp = Path::new("/tmp").canonicalize().unwrap();
-            let root = Self(
-                tempfile::Builder::new()
-                    .prefix("s")
-                    .rand_bytes(5)
-                    .permissions(fs::Permissions::from_mode(0o700))
-                    .tempdir_in(tmp)
-                    .unwrap(),
-            );
+            let root = Self(Temp::new("s", 5));
             for path in ["runtime", SLOTS, DIR, "runtime/i/.jdix"] {
                 private(&root.path().join(path));
             }
@@ -360,7 +376,7 @@ mod tests {
         }
 
         fn path(&self) -> &Path {
-            self.0.path()
+            self.0.0.path()
         }
 
         fn tree(&self, path: &str) -> PathBuf {
@@ -414,27 +430,18 @@ mod tests {
 
     #[test]
     fn packages_are_found_whatever_the_length_of_the_root() {
-        let tmp = Path::new("/tmp").canonicalize().unwrap();
+        let tmp = tmp();
         for len in [12_usize, 14, 15, 16, 18, 19, 22, 30, 34] {
             let Some(random) = len.checked_sub(tmp.as_os_str().len() + 1) else {
                 continue;
             };
-            let root = tempfile::Builder::new()
-                .prefix("")
-                .rand_bytes(random)
-                .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir_in(&tmp)
-                .unwrap();
-            assert_eq!(root.path().as_os_str().len(), len);
-            let slot = |n: &str| root.path().join(SLOTS).join(n);
+            let dir = Temp::new("", random);
+            let root = dir.0.path();
+            assert_eq!(root.as_os_str().len(), len);
+            let slot = |n: &str| root.join(SLOTS).join(n);
             // Without and with shared ones.
             for (slot, dir) in [(slot("00"), slot("00")), (slot("01"), slot("01").join(OWN))] {
-                for path in [
-                    &root.path().join("runtime"),
-                    slot.parent().unwrap(),
-                    &slot,
-                    &dir,
-                ] {
+                for path in [&root.join("runtime"), slot.parent().unwrap(), &slot, &dir] {
                     private(path);
                 }
                 let names = [

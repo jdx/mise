@@ -2,8 +2,8 @@
 
 # A signal that ends mise ends its Nix build in order. Nothing of the build is left then,
 # neither processes nor files, so `mise nix store gc` still works. Needs a network for the
-# static BusyBox that nixpkgs starts from (89 kB). On macOS a process of a build can hide from
-# mise. So the marker of the build stays there, and mise says what to do.
+# static BusyBox that nixpkgs starts from (89 kB). On macOS mise doesn't end a process that left
+# the group of its build. It has to see it, though, and then the marker stays.
 detect_platform
 case "$MISE_PLATFORM" in
   linux-x64) system=x86_64-linux ;;
@@ -21,7 +21,8 @@ require_cmd python3
 export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="$PWD"
 # `mise nix store gc` needs mise's own store, and that a short path.
 nix_tmp=$(cd -P /tmp && mktemp -d "$PWD/mn.XXXXXX")
-trap 'chmod -R u+w "$nix_tmp" && rm -rf "$nix_tmp"' EXIT
+# A process of a failed test would keep the marker of each later one on macOS.
+trap 'pkill -KILL -f "mise-e2e-${nix_tmp##*.}-" || true; chmod -R u+w "$nix_tmp" && rm -rf "$nix_tmp"' EXIT
 unset MISE_NIX_ROOT
 
 cat >flake.in <<'NIX'
@@ -64,6 +65,11 @@ cat >flake.in <<'NIX'
         # The builder never sees its grandchild again, which runs without a parent.
         detached = package "mise-e2e-detached" ''
           (${sh} sh -c "trap : INT TERM HUP; ${endless}" TOKEN-daemon &)
+          ${forever}
+        '';
+        # The daemon gets a process group of its own, so on macOS it outlives the build.
+        moved = package "mise-e2e-moved" ''
+          (set -m; ${sh} -c "${endless}" TOKEN-daemon < /dev/null &)
           ${forever}
         '';
         # Evaluating the second one needs a build of the first, whose inputs are in the cache.
@@ -179,7 +185,9 @@ macos() {
       [[ ! -e $dir ]] || fail "$signal left $dir"
     done
     [[ $(<log) != *Error* ]] || fail "$signal showed an error: $(<log)"
-    marker_stays
+    [[ $(markers) == 0 ]] || fail "$signal left a marker: $(<log)"
+    [[ $(unfinished) == 0 ]] || fail "$signal left files: $(<log)"
+    assert_succeed "mise nix store gc"
   done <<'CASES'
 SIGINT group endless late 130
 SIGINT mise deaf late 130
@@ -188,11 +196,19 @@ SIGHUP group endless late -1
 SIGINT group both both 130
 SIGTERM mise both both -15
 CASES
+  # A process that left its build is found, so the marker stays.
+  status=$(python3 interrupt.py "build .#moved" SIGINT group late once) || fail "$status"
+  [[ $status == "130 fast" ]] || fail "moved: $status: $(<log)"
+  [[ $(processes) == 1 ]] || fail "moved: $(processes) processes: $(<log)"
+  [[ $(<log) == *"still running"* ]] || fail "moved: $(<log)"
+  pkill -KILL -f "$token" || true
+  marker_stays
   # The second one ends mise at once. The builder is gone all the same.
   status=$(python3 interrupt.py "build .#deaf" SIGINT group late twice) || fail "$status"
   [[ $status == "130 fast" ]] || fail "twice: $status: $(<log)"
   [[ $(processes) == 0 ]] || fail "twice left processes: $(pgrep -lf "$token")"
-  marker_stays
+  # mise may have been done by then.
+  [[ $(markers) == 0 ]] || marker_stays
   # A second SIGTERM this early can leave the builder running, and the marker says so.
   status=$(python3 interrupt.py "build .#deaf" SIGTERM mise late twice) || fail "$status"
   [[ $status == "-15 fast" ]] || fail "SIGTERM twice: $status: $(<log)"
