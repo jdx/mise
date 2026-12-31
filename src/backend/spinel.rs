@@ -171,7 +171,7 @@ or point the `spinel` tool option at a compiler binary.",
         file::create_dir_all(&bin_dir)?;
 
         let git = |args: &[&str]| -> Result<()> {
-            CmdLineRunner::new("git")
+            crate::git::sanitize_git_cmd_runner(CmdLineRunner::new("git"))
                 .args(args)
                 .current_dir(&source)
                 .with_pr(ctx.pr.as_ref())

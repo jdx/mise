@@ -58,8 +58,7 @@ pub(in super::super) fn explain_layer(error: Report, project: &Project, name: &s
     if !unapproved {
         return error;
     }
-    let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
-    let command = dev_command(&dir.to_string_lossy(), project.explicit_path, name);
+    let command = shell_command(project, name, APPROVE);
     error.wrap_err(format!(
         "the flake's shell needs Go modules that no cache has. [flake] and --flake can't \
          approve them yet. Use `{command}`, with one --public-go-module for each module, if their \
@@ -75,9 +74,19 @@ fn needs_vendored(package: &str) -> Report {
     )
 }
 
-/// The command that approves Go modules for the shell `name` of the flake in `dir`, from any
-/// directory. A flake is always a local directory, never a URL, so it holds no login.
-fn dev_command(dir: &str, explicit_path: bool, name: &str) -> String {
+/// The option that approves a Go module, for [shell_command].
+const APPROVE: &str = "--public-go-module <MODULE>@<VERSION> ";
+
+/// The `mise nix dev` command for the shell `name` of `project`, from any directory. `options`
+/// ends with a space if there are any.
+pub(in super::super) fn shell_command(project: &Project, name: &str, options: &str) -> String {
+    let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
+    dev_command(&dir.to_string_lossy(), project.explicit_path, name, options)
+}
+
+/// [shell_command] for the flake in `dir`. That is always a local directory, never a URL, so it
+/// holds no login.
+fn dev_command(dir: &str, explicit_path: bool, name: &str, options: &str) -> String {
     let scheme = if explicit_path { "path:" } else { "" };
     let name = match name {
         "" | "default" => String::new(),
@@ -90,7 +99,7 @@ fn dev_command(dir: &str, explicit_path: bool, name: &str) -> String {
         (String::new(), dir)
     };
     let flake = quoted(&format!("{scheme}{dir}{name}"));
-    format!("{cd}mise nix dev --public-go-module <MODULE>@<VERSION> {flake} -- <COMMAND>")
+    format!("{cd}mise nix dev {options}{flake} -- <COMMAND>")
 }
 
 /// Explicit --public-go-module approvals on one command line.
@@ -174,7 +183,7 @@ impl Approvals {
         plan.realize_trusted_choosing(
             |request| {
                 if request.body.is_some() || !request.headers.is_empty() {
-                    return Err(io::Error::other("unsupported request for a source"));
+                    return super::super::runtime::download_git(request);
                 }
                 let mut downloads = downloads.borrow_mut();
                 route(request.url, Some(&mut *downloads), &mut modules, &mut other)
@@ -506,15 +515,21 @@ impl Read for Archive {
 /// the reviewed public modules in `approvals` may reach the Go proxy, which
 /// is matched by parsed host so no spelling of it skips them. Every other
 /// URL goes to `other`, which must refuse the proxy itself, including by
-/// redirect, as [super::super::runtime::download] does.
+/// redirect, as [super::super::runtime::download] does. So does what Git
+/// requests go to.
 pub(in super::super) fn upstream<'a, M: Read>(
     approvals: Option<&Approvals>,
     dir: &Path,
     mut modules: impl FnMut(&str) -> io::Result<M> + 'a,
     mut other: impl FnMut(&str) -> io::Result<Box<dyn Read>> + 'a,
-) -> impl FnMut(&str) -> io::Result<Box<dyn Read>> + 'a {
+) -> impl FnMut(&jdix_nix_build::Request<'_>) -> io::Result<Box<dyn Read>> + 'a {
     let mut downloads = approvals.map(|approvals| approvals.downloads(dir));
-    move |url| route(url, downloads.as_mut(), &mut modules, &mut other)
+    move |request| {
+        if super::super::runtime::is_git(request) {
+            return super::super::runtime::download_git(request);
+        }
+        route(request.url, downloads.as_mut(), &mut modules, &mut other)
+    }
 }
 
 fn route<M: Read>(
@@ -606,7 +621,7 @@ impl Http {
                 response.status()
             )));
         }
-        Ok(install::body(response))
+        install::body(response)
     }
 
     fn send(&self, url: reqwest::Url) -> io::Result<reqwest::Response> {
@@ -635,7 +650,8 @@ impl Http {
         })
         .map_err(io::Error::other)?;
         let host = url.host_str().unwrap_or_default().to_owned();
-        install::wait(client.get(url).header("Accept-Encoding", "identity").send())?
+        let request = client.get(url).header("Accept-Encoding", "identity");
+        install::wait(async { request.send().await })?
             .map_err(|error| unreachable_host(&host, route.as_ref(), error))
     }
 }
@@ -768,7 +784,7 @@ mod tests {
     #[test]
     fn the_command_to_approve_modules_has_the_selected_shell() {
         let flake = |dir, explicit, name| {
-            let command = dev_command(dir, explicit, name);
+            let command = dev_command(dir, explicit, name, APPROVE);
             let (cd, rest) = command.split_once("mise nix dev ").unwrap();
             let flake = rest
                 .strip_prefix("--public-go-module <MODULE>@<VERSION> ")
@@ -1009,7 +1025,8 @@ mod tests {
 
         // Other fixed outputs use the generic downloader with or without
         // approvals. Every spelling of the proxy host goes to the approvals.
-        let mut get = upstream(Some(&approved), dir.path(), |_| Ok(&b"ZIP"[..]), other);
+        let mut downloads = approved.downloads(dir.path());
+        let mut get = |url: &str| route(url, Some(&mut downloads), |_| Ok(&b"ZIP"[..]), other);
         assert_eq!(read(&mut get, tarball)?, b"tarball");
         assert_eq!(read(&mut get, zip)?, b"ZIP");
         for spelling in [
@@ -1022,10 +1039,48 @@ mod tests {
 
         // Without approvals the proxy is refused before any request.
         let forbidden = |_: &str| -> io::Result<io::Empty> { panic!("unapproved request") };
-        let mut get = upstream(None, dir.path(), forbidden, other);
+        let mut get = |url: &str| route(url, None, forbidden, other);
         assert_eq!(read(&mut get, tarball)?, b"tarball");
         let error = read(&mut get, zip).unwrap_err();
         assert!(error.to_string().contains("unapproved"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_sends_git_requests_only_to_public_git_servers() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir()?;
+        for (url, refusal) in [
+            (
+                "https://127.0.0.1/repo.git",
+                "a private network destination",
+            ),
+            ("https://[::1]/repo.git", "a private network destination"),
+            ("https://proxy.golang.org/repo.git", "approval"),
+        ] {
+            // jdix makes the request, as for the source of a build.
+            let rev = "a".repeat(40);
+            let hash = format!("sha256-{}=", "A".repeat(43));
+            let lock = serde_json::json!({"version": 7, "root": "root", "nodes": {
+                "root": {"inputs": {"tool": "tool"}},
+                "tool": {"flake": false, "original": {"type": "git", "url": url},
+                    "locked": {"type": "git", "url": url, "rev": rev, "narHash": hash}},
+            }})
+            .to_string();
+            let modules = |_: &str| -> io::Result<io::Empty> { panic!("a module") };
+            let other = |_: &str| -> io::Result<Box<dyn Read>> { panic!("a plain download") };
+            let mut send = upstream(None, dir.path(), modules, other);
+            let cache = super::super::super::cache::Cache::new(dir.path().join("inputs"))?;
+            let digest = Sha256::digest(&lock).into();
+            let mut requests = 0;
+            let fetched = jdix_nix_build::FetchedSources::fetch_with(&lock, digest, &cache, |r| {
+                requests += 1;
+                send(r)
+            });
+            let error = fetched.err().unwrap().to_string();
+            assert!(error.contains(refusal), "{error}");
+            assert_eq!(requests, 1, "{url}");
+        }
         Ok(())
     }
 
@@ -1146,13 +1201,7 @@ mod tests {
 
     const MODULE: &str = "https://proxy.golang.org/example.org/secret/@v/v1.0.0.zip";
 
-    /// As in a build, which runs on a thread that may block.
     fn get_module(http: &Http) -> io::Result<Vec<u8>> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()?;
-        let _entered = runtime.enter();
         let mut body = Vec::new();
         http.get(MODULE)?.read_to_end(&mut body)?;
         Ok(body)

@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Ctrl+C, SIGTERM or SIGHUP during the first install of `nix:` tools ends mise quietly and leaves
+# no half-made copy. After a kill, the copy that is left doesn't stop `mise nix store gc`.
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
+  exit 0
+fi
+# shellcheck source=e2e/fixtures/nix_slow_cache.sh
+source "$TEST_ROOT/fixtures/nix_slow_cache.sh"
+
+cat >interrupt.py <<'PY'
+"""Start `mise install` as a terminal does, send it a signal some time after it has asked for the
+first archive, and print its status."""
+import signal, subprocess, sys, time
+from pathlib import Path
+name, after, twice = getattr(signal, sys.argv[1]), float(sys.argv[2]), sys.argv[3] == "twice"
+# A script starts its background jobs with SIGINT ignored, and nohup does that to SIGHUP.
+def defaults():
+    for one in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(one, signal.SIG_DFL)
+requests = Path("proxy/requests")
+requests.write_text("")
+log = open("log", "wb")
+mise = subprocess.Popen(["mise", "install"], stdout=log, stderr=log, preexec_fn=defaults)
+deadline = time.monotonic() + 60
+while "/nar/" not in requests.read_text():
+    if mise.poll() is not None or time.monotonic() > deadline:
+        mise.kill()
+        sys.exit("mise did not get there: " + Path("log").read_text())
+    time.sleep(0.002)
+time.sleep(after)
+mise.send_signal(name)
+if twice:
+    time.sleep(0.02)
+    mise.send_signal(name)
+try:
+    print(mise.wait(20))
+except subprocess.TimeoutExpired:
+    mise.kill()
+    sys.exit("mise did not end")
+PY
+# This one is there before and stays.
+printf '[tools]\n"nix:nodenv" = "1.0"\n' >mise.toml
+assert_succeed "mise install"
+nodenv_works
+[[ $(copies) == 1 ]] || fail "there are $(copies) copies"
+cleans=1
+if ! can_clean; then
+  cleans=
+  echo "leaving out the cleanup: mise doesn't clean up a store on this file system"
+fi
+printf '"nix:tfenv" = "1.0"\n"nix:tmuxifier" = "1.0"\n' >>mise.toml
+# Then an automatic cleanup is due, but not when the user waits for mise to exit.
+touch -t 202001010000 "$store/.mise-auto-gc-v1"
+# About a second for all of it.
+echo 0.05 >proxy/pace
+
+while read -r signal after times expected; do
+  status=$(python3 interrupt.py "$signal" "$after" "$times") || fail "$signal: $status"
+  what="$signal $times after $after s"
+  [[ $signal == SIGKILL || $store/.mise-auto-gc-v1 -ot mise.toml ]] || fail "$what: the automatic cleanup ran"
+  [[ $status == "$expected" ]] || fail "$what: mise ended with $status: $(<log)"
+  [[ $(<log) != *panicked* && $(<log) != *rror* && $(<log) != *ailed* ]] || fail "$what: $(<log)"
+  assert_not_contains "mise ls --installed" "tfenv"
+  # The second signal and the kill don't wait until it is gone.
+  if [[ $times == once && $signal != SIGKILL ]]; then
+    [[ $(copies) == 1 ]] || fail "$what: there are $(copies) copies"
+  elif [[ $signal == SIGKILL ]]; then
+    [[ $(copies) == 3 ]] || fail "$what: there are $(copies) copies"
+  fi
+  if [[ $cleans ]]; then
+    left=$(copies)
+    clean --now
+    [[ $left == 1 || $gc == *"was interrupted"*"mise uninstall nix:t"*"@1.0"* ]] || fail "$what: it said: $gc"
+  fi
+  nodenv_works
+done <<'CASES'
+SIGINT 0 once 130
+SIGINT 0.5 once 130
+SIGINT 0.3 twice 130
+SIGTERM 0.3 once -15
+SIGHUP 0.3 once -1
+SIGKILL 0.4 once -9
+CASES
+
+echo "=== while the cache is still asked about another tool ==="
+cp mise.toml mise.toml.before
+sed -i.bak 's/^"nix:tmuxifier" = .*/"nix:tmuxifier" = { version = "1.0", build = true }/' mise.toml
+info=dk3f4pyagykykq5z5915pkr9h257pfpr.narinfo
+echo 5 >"proxy/files/$info.pace"
+for signal in "SIGINT 130" "SIGTERM -15"; do
+  status=$(python3 interrupt.py "${signal% *}" 0.3 once) || fail "$signal: $status"
+  [[ $(<proxy/requests) == *"$info"* ]] || fail "the cache was not asked: $(<proxy/requests)"
+  [[ $status == "${signal#* }" ]] || fail "$signal: mise ended with $status: $(<log)"
+  [[ $(<log) != *rror* && $(<log) != *ailed* && $(<log) != *interrupted* ]] || fail "$signal: $(<log)"
+done
+rm "proxy/files/$info.pace"
+mv mise.toml.before mise.toml
+
+# The advice for what the last kill left.
+assert_succeed "mise uninstall nix:tfenv@1.0"
+[[ $(copies) == 2 ]] || fail "there are $(copies) copies"
+rm proxy/pace
+assert_succeed "mise install"
+[[ $(copies) == 3 ]] || fail "there are $(copies) copies"
+assert_succeed "test -x '$installs/nix-tfenv/1.0/bin/tfenv'"
+if [[ $cleans ]]; then
+  [[ $store/.mise-auto-gc-v1 -nt mise.toml ]] || fail "the automatic cleanup did not run"
+  clean --now
+  [[ $gc != *interrupted* ]] || fail "it said: $gc"
+fi

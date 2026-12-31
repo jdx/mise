@@ -87,6 +87,16 @@ impl Packages {
         })
     }
 
+    /// Where each of them is.
+    pub(crate) fn paths(&self) -> impl Iterator<Item = PathBuf> {
+        let shared = self.names.iter().map(|name| self.shared.join(name));
+        let own = [self.slot.clone(), self.slot.join(OWN)];
+        let own = own
+            .into_iter()
+            .flat_map(crate::backend::nix_backend::packages_in);
+        shared.chain(own.filter(|path| self.contain(path)))
+    }
+
     /// Whether `path` is one of them or in one, going by the path alone.
     pub(crate) fn contain(&self, path: &Path) -> bool {
         fn first(path: &Path) -> Option<&str> {

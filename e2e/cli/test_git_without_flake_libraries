@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# The git that mise starts doesn't get the libraries of a flake shell or of [env], since they
+# can break it. A user's own LD_LIBRARY_PATH stays. No real library or network is needed.
+case $(uname -s) in Linux | Darwin) ;; *) exit 0 ;; esac
+export MISE_NIX_ROOT="$PWD/nix" MISE_GIX=0 MISE_LIBGIT2=0
+# The runner hands over the caller's.
+unset LD_LIBRARY_PATH
+libs="$MISE_NIX_ROOT/runtime/l/00/r/A-made-up/lib"
+mkdir -p "$libs" bin own
+git init -q -b main plugin
+mkdir plugin/bin
+printf '#!/bin/sh\necho 1.0.0\n' >plugin/bin/list-all
+printf '#!/bin/sh\n' >plugin/bin/install
+chmod +x plugin/bin/*
+git -C plugin add .
+git -C plugin -c user.name=t -c user.email=t@t commit -qm plugin
+
+# A git that notes the variable, and fails like the real one with a wrong library.
+real=$(command -v git)
+cat >bin/git <<SH
+#!/bin/sh
+echo "[\$LD_LIBRARY_PATH]" >>"$PWD/seen"
+case "\$LD_LIBRARY_PATH" in *made-up*) echo "git: symbol lookup error" >&2; exit 127 ;; esac
+exec "$real" "\$@"
+SH
+chmod +x bin/git
+export PATH="$PWD/bin:$PATH"
+# check EXPECTED: every git since the last check had this value.
+check() {
+  assert "sort -u '$PWD/seen'" "[$1]"
+  rm "$PWD/seen"
+}
+assert_succeed "mise plugins install tiny 'file://$PWD/plugin'"
+check ""
+
+# From a shell around mise, such as `mise x --flake . -- bash`
+assert_succeed "LD_LIBRARY_PATH='$libs' mise plugins update tiny"
+check ""
+assert_succeed "LD_LIBRARY_PATH='$libs:$PWD/own:' mise plugins update tiny"
+check "$PWD/own"
+assert_succeed "LD_LIBRARY_PATH='$PWD/own' mise plugins update tiny"
+check "$PWD/own"
+
+# From [env], in a task and in an activated terminal
+cat >mise.toml <<TOML
+[env]
+LD_LIBRARY_PATH = "$libs:$PWD/own:/nix/store/a-made-up/lib"
+[tasks.update]
+run = "mise plugins update tiny"
+TOML
+assert_succeed "mise run update"
+check "$PWD/own"
+assert_succeed 'eval "$(mise hook-env -s bash)" && mise plugins update tiny'
+check "$PWD/own"
+# The command itself still gets all of it.
+assert "mise x -- sh -c 'echo \$LD_LIBRARY_PATH'" "$libs:$PWD/own:/nix/store/a-made-up/lib"
+
+# Commands that aren't git keep the libraries, also where mise prepares them for a checkout.
+rm mise.toml
+git init -q -b main project
+printf '[tasks.show]\nrun = "echo \\"task $LD_LIBRARY_PATH\\" >>%s/kept"\n' "$PWD" >project/mise.toml
+git -C project add .
+git -C project -c user.name=t -c user.email=t@t commit -qm project
+rm -f seen
+export SETUP="echo \"setup \$LD_LIBRARY_PATH\" >>'$PWD/kept'"
+assert_succeed "LD_LIBRARY_PATH='$libs' mise -C project run --at HEAD --at-setup \"\$SETUP\" show"
+assert "cat kept" "setup $libs
+task $libs"
+check ""
