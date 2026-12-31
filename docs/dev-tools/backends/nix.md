@@ -1400,18 +1400,19 @@ This keeps mise and your other tools:
    Remove them, `[flake]`, and the `nix:` entries of `[packages]` and of `packages` in tasks from your
    config files. Otherwise mise installs them again.
 3. Close the programs and shells that came from them, and let other mise commands finish.
-4. Delete the folder and mise's cache. The files are read-only, so `rm` alone fails. By default, it is
-   one of these two, or both:
+4. Delete the folder and mise's cache. By default, the folder is one of the two in the commands below,
+   or both. Before you run them:
+   - If you set `MISE_NIX_ROOT` or `MISE_DATA_DIR`, use the folder that `mise doctor` showed instead.
+   - If you use more than one mise data directory, look at `~/.mpkg/.mise-data`. It names the one that
+     `~/.mpkg` belongs to. If that isn't the one you are removing, leave `~/.mpkg` out of both commands.
+
+   The files are read-only, so `rm` alone fails:
 
    ```sh
    chmod -R u+w ~/.local/share/mise/nix ~/.mpkg
    rm -rf ~/.local/share/mise/nix ~/.mpkg
    mise cache clear
    ```
-
-   If you set `MISE_NIX_ROOT` or `MISE_DATA_DIR`, delete the folder that `mise doctor` showed instead.
-   If you use more than one mise data directory, look at `~/.mpkg/.mise-data` first: it names the one
-   that `~/.mpkg` belongs to.
 
 If you ran `mise nix store setup`, also run [`mise nix store teardown`](#system-store). To remove mise
 itself with everything that it installed, use [`mise implode`](/cli/implode.html).
