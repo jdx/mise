@@ -1150,13 +1150,15 @@ pub(super) fn change_needs_elevation(
                         || !removable()?
                         || !allows(path, read)?)
             } else if same_kind {
-                let access = || -> Result<u32> {
+                let refused = || -> Result<bool> {
                     let mut security =
                         resolve(request.owner.as_deref(), request.acl.as_ref(), true)?;
                     leave_out_current_owner(path, &mut security)?;
-                    Ok(security_access(&security))
+                    // Only an owner that changes takes administrator rights.
+                    Ok(security.owner.is_some() && owner_refused()?
+                        || !allows(path, security_access(&security))?)
                 };
-                !metadata_matches && (owner_refused()? || !allows(path, access()?)?)
+                !metadata_matches && refused()?
             } else {
                 // Replaced by a directory
                 owner_refused()?

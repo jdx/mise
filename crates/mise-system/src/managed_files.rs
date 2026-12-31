@@ -1298,6 +1298,16 @@ fn resolve_source_path(base: &Path, source: &str) -> PathBuf {
 }
 
 impl ManagedDirectoryRequest {
+    /// Whether applying it puts a directory in the place of a link or file.
+    fn replaces_other_type(&self) -> bool {
+        self.state == ManagedState::Present
+            && self.replace
+            && matches!(
+                &self.inspection,
+                Some(PathInspection::Present { kind, .. }) if *kind != ManagedPathKind::Directory
+            )
+    }
+
     /// A directory another bootstrap section needs, such as `~/.ssh` for `[bootstrap.ssh]`.
     pub(crate) fn generated(
         path: PathBuf,
@@ -2773,7 +2783,7 @@ fn declared_ownership_needs_privilege(
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.uid() != uid.as_raw() => return Ok(true),
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if is_absent(&error) => {}
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(true),
         Err(error) => return Err(error.into()),
     }
@@ -2857,7 +2867,7 @@ fn listed_in_parent(path: &Path) -> Option<bool> {
 fn own_directory_entry(path: &Path) -> Result<Option<EntryMetadata>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(Some(EntryMetadata::from_metadata(&metadata))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if is_absent(&error) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
@@ -2875,7 +2885,7 @@ fn keeps_a_group_the_user_lacks(path: &Path) -> Result<bool> {
         Ok(metadata) => Ok(!mise_util::unix_accounts::process_has_group(
             nix::unistd::Gid::from_raw(metadata.gid()),
         )?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) if is_absent(&error) => Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(true),
         Err(error) => Err(error.into()),
     }
@@ -2906,7 +2916,7 @@ fn nearest_existing_ancestor_owner(path: &Path) -> Result<Option<u32>> {
     for ancestor in path.ancestors().skip(1) {
         match fs::metadata(ancestor) {
             Ok(metadata) => return Ok(Some(metadata.uid())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if is_absent(&error) => {}
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 return Ok(None);
             }
@@ -2919,7 +2929,7 @@ fn nearest_existing_ancestor_owner(path: &Path) -> Result<Option<u32>> {
 fn replacement_is_not(path: &Path, expected: ManagedPathKind) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(ManagedPathKind::from_metadata(&metadata) != expected),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) if is_absent(&error) => Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(true),
         Err(error) => Err(error.into()),
     }
@@ -3187,48 +3197,36 @@ fn inspect_paths(
     files: &mut [ManagedFileRequest],
     directories: &mut [ManagedDirectoryRequest],
 ) -> Result<()> {
-    inspect_present_paths(files, directories)?;
-    forget_what_is_replaced(files, directories);
+    inspect_kept_paths(files, directories)?;
+    // The helper may have found more directories that replace something.
+    let replaced: Vec<PathBuf> = directories
+        .iter()
+        .filter(|directory| directory.replaces_other_type())
+        .map(|directory| directory.path.clone())
+        .collect();
+    for file in files.iter_mut() {
+        if is_below_any(&file.path, &replaced) {
+            file.inspection = Some(PathInspection::Missing);
+        }
+    }
+    for directory in directories.iter_mut() {
+        if is_below_any(&directory.path, &replaced) {
+            directory.inspection = Some(PathInspection::Missing);
+        }
+    }
     Ok(())
 }
 
-/// Count everything below a link or file that a declared directory replaces as
-/// missing. What was found there goes away with it, so the new directory needs
-/// each entry again, even one that matched.
-fn forget_what_is_replaced(
-    files: &mut [ManagedFileRequest],
-    directories: &mut [ManagedDirectoryRequest],
-) {
-    let replaced: Vec<PathBuf> = directories
-        .iter()
-        .filter(|directory| {
-            directory.state == ManagedState::Present
-                && directory.replace
-                && matches!(
-                    &directory.inspection,
-                    Some(PathInspection::Present { kind, .. })
-                        if *kind != ManagedPathKind::Directory
-                )
-        })
-        .map(|directory| directory.path.clone())
-        .collect();
-    let is_replaced = |path: &Path| {
-        path.ancestors()
-            .skip(1)
-            .any(|parent| replaced.iter().any(|replaced| replaced == parent))
-    };
-    for file in files.iter_mut().filter(|file| is_replaced(&file.path)) {
-        file.inspection = Some(PathInspection::Missing);
-    }
-    for directory in directories
-        .iter_mut()
-        .filter(|directory| is_replaced(&directory.path))
-    {
-        directory.inspection = Some(PathInspection::Missing);
-    }
+fn is_below_any(path: &Path, directories: &[PathBuf]) -> bool {
+    path.ancestors()
+        .skip(1)
+        .any(|parent| directories.iter().any(|directory| directory == parent))
 }
 
-fn inspect_present_paths(
+/// Inspect what is on disk, except below a link or file that a declared
+/// directory replaces. What is found there goes away with it, so the new
+/// directory needs each entry again, even one that matched: it is missing.
+fn inspect_kept_paths(
     files: &mut [ManagedFileRequest],
     directories: &mut [ManagedDirectoryRequest],
 ) -> Result<()> {
@@ -3239,24 +3237,40 @@ fn inspect_present_paths(
 
     let mut privileged = vec![];
     let mut targets = vec![];
-    for (index, file) in files.iter_mut().enumerate() {
-        let request = file.inspection_request();
-        match inspect_path(request.clone()) {
-            Ok(inspection) => file.inspection = Some(inspection),
-            Err(error) if is_permission_denied(&error) => {
-                privileged.push(request);
-                targets.push(Target::File(index));
-            }
-            Err(error) => return Err(error),
+    let mut replaced = vec![];
+    let mut order: Vec<usize> = (0..directories.len()).collect();
+    order.sort_by_key(|index| directories[*index].path.components().count());
+    for index in order {
+        let directory = &mut directories[index];
+        if is_below_any(&directory.path, &replaced) {
+            directory.inspection = Some(PathInspection::Missing);
+            continue;
         }
-    }
-    for (index, directory) in directories.iter_mut().enumerate() {
         let request = directory.inspection_request();
         match inspect_path(request.clone()) {
             Ok(inspection) => directory.inspection = Some(inspection),
             Err(error) if is_permission_denied(&error) => {
                 privileged.push(request);
                 targets.push(Target::Directory(index));
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+        if directory.replaces_other_type() {
+            replaced.push(directory.path.clone());
+        }
+    }
+    for (index, file) in files.iter_mut().enumerate() {
+        if is_below_any(&file.path, &replaced) {
+            file.inspection = Some(PathInspection::Missing);
+            continue;
+        }
+        let request = file.inspection_request();
+        match inspect_path(request.clone()) {
+            Ok(inspection) => file.inspection = Some(inspection),
+            Err(error) if is_permission_denied(&error) => {
+                privileged.push(request);
+                targets.push(Target::File(index));
             }
             Err(error) => return Err(error),
         }
@@ -3657,7 +3671,7 @@ fn change_needs_sudo(
     let path = &request.path;
     let entry = match fs::symlink_metadata(path) {
         Ok(metadata) => Some(EntryMetadata::from_metadata(&metadata)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) if is_absent(&error) => None,
         // Only root could inspect it, so only root can change it.
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(true),
         Err(error) => return Err(error.into()),
@@ -3811,6 +3825,15 @@ fn user_can_write_entry(path: &Path, entry: Option<&EntryMetadata>, uid: u32) ->
         ),
         None => true,
     })
+}
+
+/// Whether nothing is at a path, which is also so when a file is where one of
+/// its parent directories would be.
+fn is_absent(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 pub(crate) fn is_permission_denied(error: &jdx_err::Report) -> bool {
@@ -7340,6 +7363,30 @@ mod tests {
             assert_eq!(directories[1].plan().unwrap().action, action);
             assert_eq!(files[1].plan().unwrap().action, ResourceAction::Noop);
         }
+
+        // Nothing can be looked up below a file, which it may replace too.
+        fs::remove_file(&top).unwrap();
+        fs::write(&top, "").unwrap();
+        let me = nix::unistd::User::from_uid(nix::unistd::geteuid())
+            .unwrap()
+            .unwrap()
+            .name;
+        files[0].owner = Some(me.clone());
+        directories[1].owner = Some(me);
+        // The order in the config does not matter.
+        directories.reverse();
+        inspect_requests(&mut files, &mut directories).unwrap();
+        assert_eq!(files[0].plan().unwrap().action, ResourceAction::Create);
+        assert_eq!(files[1].plan().unwrap().action, ResourceAction::Noop);
+        assert_eq!(
+            directories[0].plan().unwrap().action,
+            ResourceAction::Create
+        );
+        assert_eq!(
+            directories[1].plan().unwrap().action,
+            ResourceAction::Update
+        );
+        apply_labeled(&files, &directories, "files", &[], true, true, false).unwrap();
     }
 
     #[cfg(target_os = "linux")]

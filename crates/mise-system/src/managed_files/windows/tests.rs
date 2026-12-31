@@ -998,3 +998,29 @@ fn every_open_asks_for_synchronize() {
         assert!(!may_open_with("0x0f01ff", access));
     }
 }
+
+#[test]
+fn another_owner_that_is_right_already_takes_no_elevation() {
+    // Windows itself owns this one, and every user may read who does.
+    let path = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let owner = security(&path).owner().unwrap().name();
+    let mut security = resolve(Some(&owner), None, true).unwrap();
+    leave_out_current_owner(&path, &mut security).unwrap();
+    assert!(security.owner.is_none());
+
+    let mut change = request(&path, None);
+    change.directory = true;
+    let differs = PathInspection::Present {
+        kind: ManagedPathKind::Directory,
+        current: String::new(),
+        metadata_matches: false,
+        content_matches: None,
+    };
+    let refused = |change: &PrivilegedPathInspection| {
+        change_needs_elevation(change, &differs, &Default::default()).unwrap()
+    };
+    change.owner = Some(owner);
+    assert!(!refused(&change));
+    change.owner = Some(SYSTEM.to_string());
+    assert_eq!(refused(&change), !is_elevated());
+}
