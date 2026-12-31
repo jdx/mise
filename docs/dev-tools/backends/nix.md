@@ -1055,13 +1055,15 @@ mise reads `GOPRIVATE`, `GONOPROXY` and `GOPROXY` from your environment, from th
 `go env -w` writes, and from the `[env]` of every mise config that applies to the project or
 to the folder you are in, including your own. Each config and dotenv file counts by itself, and
 each has to allow a module. So a project can keep more names private than you do, and a folder
-more than its project, but neither can turn off what is set elsewhere. Variables that the flake
-sets for its shell don't count.
+more than its project, but neither can turn off what is set elsewhere. A `default` in `[env]`
+doesn't count if you have a value in your environment. Variables that the flake sets for its shell
+never count.
 
 If mise can't be sure, it downloads no module and says why:
 
 - **A setting that it finds but can't read,** for example since it can't be decrypted, stops the
-  build. So does a URL or a clone address in `GOPRIVATE` or `GONOPROXY`. The message says what to
+  build. In a dotenv file, that is also one next to a broken line or a value over several lines.
+  So does a URL or a clone address in `GOPRIVATE` or `GONOPROXY`. The message says what to
   write instead.
 - **A place that could have a setting** stops it too, unless you set `GOPRIVATE` or `GONOPROXY`
   yourself, in your environment or with `go env -w GOPRIVATE=<PATTERNS>`. Use `none` if no module

@@ -1382,10 +1382,18 @@ pub static PRISTINE_ENV: Lazy<EnvMap> = Lazy::new(|| {
     env
 });
 
+/// The value of a variable. One that is no text gets a text that no other value has, as none has
+/// a zero byte.
+pub(crate) fn text_of(value: OsString) -> String {
+    value
+        .into_string()
+        .unwrap_or_else(|value| format!("\0{value:?}"))
+}
+
 /// Only these variables of [PRISTINE_ENV], none of them `PATH`. This is cheap enough for each
-/// prompt. A value that is no text stays set.
+/// prompt. A value that is no text stays set, see [text_of].
 pub(crate) fn pristine_vars(names: &[&str]) -> EnvMap {
-    let own = |name: &&str| Some((name.to_string(), var_os(name)?.to_string_lossy().into()));
+    let own = |name: &&str| Some((name.to_string(), text_of(var_os(name)?)));
     let mut env =
         reverse_diff_preserving_overrides(&__MISE_DIFF, names.iter().filter_map(own).collect());
     env.retain(|name, _| names.contains(&name.as_str()));

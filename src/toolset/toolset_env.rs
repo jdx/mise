@@ -1105,9 +1105,11 @@ impl Toolset {
         };
         let builder = crate::toolset::ToolsetBuilder::new().with_resolve_options(options);
         let toolset = builder.build(config).await?;
-        // A tool that could not be resolved has a request, but no version.
+        // A request that could not be resolved has no version.
         let resolved = toolset.versions.values().all(|list| {
-            !list.versions.is_empty() || !list.requests.iter().any(|tool| tool.is_os_supported())
+            let requests = list.requests.iter().filter(|tool| tool.is_os_supported());
+            let versions = (list.versions.iter()).filter(|tool| tool.request.is_os_supported());
+            versions.count() >= requests.count()
         });
         if *crate::config::env_directive::SKIP_TOOLS_ENV
             || !resolved

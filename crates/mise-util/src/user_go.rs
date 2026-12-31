@@ -48,12 +48,26 @@ pub(crate) static VALUE: Lazy<Option<String>> = Lazy::new(|| {
         return None;
     }
     // Once something replaced the settings, that stays so for all below it.
-    let inherited = std::env::var_os(HANDED_ON).filter(|value| !value.is_empty());
-    match inherited {
-        Some(value) => Some(value.to_string_lossy().into()),
-        None => fingerprint(&crate::env::pristine_vars(&NAMES)),
-    }
+    (INHERITED.clone()).or_else(|| fingerprint(&crate::env::pristine_vars(&NAMES)))
 });
+
+/// What the mise around this one handed on. [hand_on] reads it before it sets it.
+static INHERITED: Lazy<Option<String>> = Lazy::new(|| {
+    let value = std::env::var_os(HANDED_ON).filter(|value| !value.is_empty())?;
+    Some(value.to_string_lossy().into())
+});
+
+/// Variables of what mise runs, such as a task, a hook or a flake shell. Each of these can set
+/// variables that a mise in it can't tell from the user's.
+const RUN_BY_MISE: [&str; 7] = [
+    "MISE_PROJECT_ROOT",
+    "MISE_CONFIG_ROOT",
+    "MISE_TASK_NAME",
+    "MISE_TASK_PGID_MANAGED",
+    "MISE_TOOL_NAME",
+    "MISE_FLAKE",
+    "__MISE_FLAKE_PROJECT",
+];
 
 /// Put it in the environment of this process. Call this before there are other threads.
 pub fn hand_on() {
@@ -67,12 +81,21 @@ pub fn replaced() -> bool {
     VALUE.is_some() && *VALUE != fingerprint(&crate::env::pristine_vars(&NAMES))
 }
 
+/// Whether one of [SETTINGS] has a value in the user's own environment, for a process that is not
+/// [replaced]. If that is not sure, it has none: a mise with Go settings of the user hands them
+/// on, so without that, a value in what mise runs came from somewhere else.
+pub fn is_own(name: &str) -> bool {
+    let is_set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    (crate::env::pristine_vars(&[name]).get(name)).is_some_and(|value| !value.is_empty())
+        && (INHERITED.is_some() || !RUN_BY_MISE.into_iter().any(is_set))
+}
+
 /// A variable that chooses configs, if the `[env]` of a config changed it for this process. This
 /// doesn't see what a task or `deny_env` does.
 pub fn changed_config() -> Option<&'static str> {
     let before = crate::env::pristine_vars(&CONFIGS);
     CONFIGS.into_iter().find(|name| {
-        let now = std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+        let now = std::env::var_os(name).map(crate::env::text_of);
         now.as_ref() != before.get(*name)
     })
 }
@@ -121,19 +144,51 @@ pub fn go_env_file(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     Some(dir.join("go/env"))
 }
 
-/// Which of [NAMES] the text of an env file, of any format, assigns. This reads the text without
-/// running or decrypting anything, so it doesn't know the values.
+/// Which of [NAMES] the text of an env file, of any format, assigns, each as often as it does. This
+/// reads the text without running or decrypting anything, so it doesn't know the values.
 pub fn assigned_in(text: &str) -> Vec<&'static str> {
     static ASSIGNED: Lazy<regex::Regex> = Lazy::new(|| {
         let names = NAMES.join("|");
         regex::Regex::new(&format!(r#"(?m)(?:^|[\s{{,"'])({names})["']?\s*[=:]"#)).unwrap()
     });
-    let found: Vec<_> = (ASSIGNED.captures_iter(text))
-        .filter_map(|found| Some(found.get(1)?.as_str()))
-        .collect();
-    let mut names = NAMES.to_vec();
-    names.retain(|name| found.contains(name));
-    names
+    (ASSIGNED.captures_iter(text))
+        .filter_map(|found| NAMES.into_iter().find(|name| *name == &found[1]))
+        .collect()
+}
+
+/// The text of a dotenv file without the lines that assign one of [NAMES] a value of ordinary
+/// characters only.
+pub fn without_plain_lines(text: &str) -> String {
+    static PLAIN: Lazy<regex::Regex> = Lazy::new(|| {
+        let names = NAMES.join("|");
+        let value = r"[\w.,:/@%+|*?-]*";
+        let quoted = r"[\w.,:/@%+|*? -]*";
+        regex::Regex::new(&format!(
+            r#"(?m)^[ \t]*(?:export[ \t]+)?(?:{names})=(?:{value}|"{quoted}"|'{quoted}')[ \t\r]*$"#
+        ))
+        .unwrap()
+    });
+    PLAIN.replace_all(text, "").into()
+}
+
+/// Whether each line of a dotenv file is empty, a comment or one assignment that ends there.
+pub fn has_only_whole_lines(text: &str) -> bool {
+    static WHOLE: Lazy<regex::Regex> = Lazy::new(|| {
+        // A quote further inside of a value never goes on in the next line.
+        let value = r#"[^\s"'\\](?:.*[^\\])?|"(?:[^"\\]|\\.)*"|'[^']*'"#;
+        regex::Regex::new(&format!(
+            r"^(?:#.*|(?:export\s+)?[\w.-]+\s*=\s*(?:{value})?(?:\s+#.*)?)?$"
+        ))
+        .unwrap()
+    });
+    text.lines().all(|line| WHOLE.is_match(line.trim()))
+}
+
+/// The text of an env file without the lines that are comments.
+pub fn without_comments(text: &str) -> String {
+    static COMMENT: Lazy<regex::Regex> =
+        Lazy::new(|| regex::Regex::new(r"(?m)^[ \t]*#.*$").unwrap());
+    COMMENT.replace_all(text, "").into()
 }
 
 /// If a list of private modules has a URL or a clone address, what to write instead. Go ignores
@@ -161,7 +216,9 @@ pub fn url_in(list: &str) -> Option<String> {
         .next()
         .is_some_and(|host| host.contains('.'))
         && path.chars().all(valid)
-        && (entry.contains('@') || whole && !list.contains('@'));
+        && (entry.contains('@') || whole)
+        // With a login, a comma could also be a part of it.
+        && !(list.contains('@') && list.contains(','));
     Some(match is_clear {
         true => format!("Write {path} instead"),
         false => "Write a module path instead, such as git.example.com/team/*".into(),
@@ -175,6 +232,18 @@ mod tests {
     fn map(pairs: &[(&str, &str)]) -> EnvMap {
         let own = |(name, value): &(&str, &str)| (name.to_string(), value.to_string());
         pairs.iter().map(own).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_no_text_is_like_no_other() {
+        use std::os::unix::ffi::OsStringExt;
+        let print = |value: Vec<u8>| {
+            let value = crate::env::text_of(std::ffi::OsString::from_vec(value));
+            fingerprint(&map(&[("GOPRIVATE", &value)]))
+        };
+        assert_ne!(print(b"a\xff".into()), print("a\u{fffd}".into()));
+        assert_ne!(print(b"a\xff".into()), print(b"a\xfe".into()));
     }
 
     #[test]
@@ -233,6 +302,7 @@ mod tests {
         ] {
             assert_eq!(assigned_in(text), ["GOPRIVATE"], "{text}");
         }
+        assert_eq!(assigned_in("GOPRIVATE=a\nGOPRIVATE=b").len(), 2);
         for text in [
             "A=$HOME/bin",
             "MY_GOPRIVATE=a",
@@ -240,6 +310,55 @@ mod tests {
             "GOPRIVATE_X=1",
         ] {
             assert!(assigned_in(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_lines_with_one_meaning_count() {
+        for text in [
+            "GOPRIVATE=a.example/*,b.example",
+            "export GOPRIVATE='a.example, b.example'\r\nGOPROXY=\"https://a.example|direct\"",
+            "  # GOPRIVATE=$X\nGOPRIVATE=",
+        ] {
+            assert!(
+                assigned_in(&without_plain_lines(&without_comments(text))).is_empty(),
+                "{text}"
+            );
+        }
+        for text in [
+            "GOPRIVATE=$X",
+            "GOPRIVATE=\"\n${X}\n\"",
+            "GOPRIVATE='a\nb'",
+            "GOPRIVATE=a\\\nb",
+            "GOPRIVATE=`x`",
+            "GOPRIVATE={{ env.X }}",
+            "GOPRIVATE=ENC[a]",
+            "GOPRIVATE=a # b",
+            "GOPRIVATE = a",
+            "GOPRIVATE\n=a",
+            "GOPRIVATE=a b",
+        ] {
+            assert!(
+                !assigned_in(&without_plain_lines(text)).is_empty(),
+                "{text}"
+            );
+        }
+        for text in [
+            "",
+            "# it's\n\nA=1\r\nexport B = 'a b' # c\nC=\"a\\\"b $D\"\nD=it's ${A}:{{ x }}\nE=",
+        ] {
+            assert!(has_only_whole_lines(text), "{text}");
+        }
+        for text in [
+            "A",
+            "BROKEN line",
+            "A='\n'",
+            "A=\"b\nc\"",
+            "A=b\\\nc",
+            "A=\"b\\\"",
+            "A: b",
+        ] {
+            assert!(!has_only_whole_lines(text), "{text}");
         }
     }
 
@@ -263,6 +382,8 @@ mod tests {
             "u:secret",
             "https://b.example?t=secret",
             "https://u.se:c,ret@b.example",
+            "https://u:pa@ss.word,rest@b.example",
+            "a.example,https://u:secret@b.example",
         ] {
             assert!(url_in(list).unwrap().contains("such as"), "{list}");
         }

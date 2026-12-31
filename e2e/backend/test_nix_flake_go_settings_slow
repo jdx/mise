@@ -94,6 +94,88 @@ env_of "_.source = \"$PWD/scripts/*.sh\"" >project/mise.toml
 asks "\`_.source\` in $(shown "$project/mise.toml") can have Go settings that another entry or file replaces" ""
 rm -r project/mise.toml scripts
 
+# Nor can another entry replace the folder with the file of `go env -w` that a script names.
+mkdir -p moved/go none
+echo "GOPRIVATE=github.com/google/*" >moved/go/env
+echo "export XDG_CONFIG_HOME='$PWD/moved'" >x.sh
+env_of "_.source = \"$PWD/x.sh\"" >project/mise.toml
+refuses "" "$(says "$project")" "mise nix build"
+moved="\`_.source\` in $(shown "$project/mise.toml") can have Go settings that another entry or file replaces"
+env_of "XDG_CONFIG_HOME = \"$PWD/none\"" >project/mise.local.toml
+asks "$moved" ""
+rm project/mise.local.toml
+echo "XDG_CONFIG_HOME=$PWD/none" >project/.env
+asks "$moved" "MISE_ENV_FILE=.env"
+rm project/.env
+echo "export GOENV='$PWD/moved/go/env'" >x.sh
+env_of 'GOENV = "off"' >project/mise.local.toml
+asks "$moved" ""
+rm project/mise.local.toml
+# One that only one place sets is no reason to stop.
+echo "export XDG_CONFIG_HOME='$PWD/none'" >x.sh
+sent "mise nix build"
+env_of "XDG_CONFIG_HOME = \"$PWD/none\"" >project/mise.toml
+sent "mise nix build"
+rm -r project/mise.toml moved none
+
+# A default counts, unless the user has a value. mise can't tell whose it is in a task, or if
+# anything else in `[env]` could take it away.
+for default in "github.com/google/*" "{{ 'github.com/google' }}/*"; do
+  env_of "GOPRIVATE = { default = \"$default\" }" >project/mise.toml
+  printf '[tasks]\nown = { run = "mise nix build", env.GOPRIVATE = "none" }\nbuild = "mise nix build"\n' >>project/mise.toml
+  refuses "" "$(says "$project/mise.toml")" "mise nix build" "mise x -- mise nix build" "mise run build"
+  refuses "GOPRIVATE=" "$(says "$project/mise.toml")" "mise nix build"
+  refuses "" "GOPRIVATE in $(shown "$project/mise.toml")" "mise run own"
+  refuses "MISE_NO_ENV=1 GOPRIVATE=none" "GOPRIVATE in $(shown "$project/mise.toml")" "mise nix build"
+  for command in "mise nix build" "mise x -- mise nix build" "mise run build"; do
+    sent "GOPRIVATE=example.org/* $command"
+  done
+  env_of 'GOPRIVATE = "none"' >project/mise.local.toml
+  refuses "GOPRIVATE=none" "GOPRIVATE in $(shown "$project/mise.toml")" "mise nix build"
+  env_of 'GOPRIVATE = false' >project/mise.local.toml
+  refuses "GOPRIVATE=none" "GOPRIVATE in $(shown "$project/mise.toml")" "mise nix build"
+  rm project/mise.local.toml
+done
+env_of 'GOPRIVATE = { default = "github.com/google/*", tools = true }' >project/mise.toml
+refuses "" "$(says "$project/mise.toml")" "mise nix build"
+printf '[tools]\ndummy = "2.0.0"\n' >>project/mise.toml
+asks 'needs tools that are not installed. Run `mise install`' ""
+# Also if only the second version of a tool is missing, here because it isn't locked.
+assert_succeed "mise install dummy@1.0.0"
+late() { printf '[settings]\nlocked = true\n[env]\nGOPRIVATE = { value = "example.org", tools = true }\n[tools]\ndummy = %s\n' "$1" >project/mise.toml; }
+late '"1.0.0"'
+assert_succeed "cd project && MISE_LOCKED=0 mise lock"
+sent "mise nix build"
+late '["1.0.0", "2.0.0"]'
+asks 'needs tools that are not installed. Run `mise install`' ""
+rm project/mise.toml project/mise.lock
+
+# A dotenv file with anything unusual in it is not known, nor what comes before that.
+dotenv() { printf '%s\n' "$@" >project/.env; }
+unusual() {
+  dotenv "$@"
+  unreadable "$project/.env" "MISE_ENV_FILE=.env"
+}
+unusual "GOPRIVATE=none" "BROKEN line" "GOPRIVATE=github.com/google/*"
+unusual 'GOPRIVATE="' '${PRIVATE_MODULES}' '"' "GOPRIVATE=none"
+unusual 'GOPRIVATE="' '${PRIVATE_MODULES}' '"'
+unusual 'GOPRIVATE=$PRIVATE_MODULES' "GOPRIVATE=none"
+unusual "GOPRIVATE=none" "KEY='" "a'"
+# Of two plain values both count, whichever mise uses.
+for values in "none github.com/google/*" "github.com/google/* none"; do
+  read -r first second <<<"$values"
+  dotenv "GOPRIVATE=$first" "GOPRIVATE=$second"
+  refuses "MISE_ENV_FILE=.env" "$(says "$project/.env")" "mise nix build"
+done
+# A value that refers to another is the one that mise uses.
+dotenv "B=github.com/google" 'GOPRIVATE=$B/*'
+refuses "MISE_ENV_FILE=.env" "$(says "$project/.env")" "mise nix build"
+dotenv "B=example.org" 'GOPRIVATE=$B/*' '# GOPRIVATE=$X' "MSG=it's \$B # it's"
+sent "MISE_ENV_FILE=.env mise nix build"
+dotenv "KEY='" "a'" 'A=$HOME/x' "BROKEN line"
+sent "MISE_ENV_FILE=.env mise nix build"
+rm project/.env
+
 # Nor can a project's `[env]` hide the user's config from a mise that starts with it.
 env_of "$private" >"$MISE_CONFIG_DIR/config.toml"
 for variable in 'NO_CONFIG = "1"' 'CONFIG_DIR = "/none"' "IGNORED_CONFIG_PATHS = \"$MISE_CONFIG_DIR/config.toml\""; do

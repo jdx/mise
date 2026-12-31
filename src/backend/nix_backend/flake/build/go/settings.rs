@@ -7,7 +7,9 @@
 //! have settings that nobody sees is `open`: then only the user's own `GOPRIVATE` lets the
 //! build go on. So a new way to lose a setting stops a build instead of sending a name.
 use super::super::super::dirs;
-use crate::config::env_directive::{EnvResults, is_env_module_installed, is_templated};
+use crate::config::env_directive::{
+    EnvResults, SKIP_TOOLS_ENV, is_env_module_installed, is_templated,
+};
 use crate::config::{Config, Settings, SettingsExt, miserc};
 use crate::env::PRISTINE_ENV;
 use crate::file::{decode_text, display_path};
@@ -207,7 +209,17 @@ impl Found {
         let (no_env, mut files) = config.dotenv_files();
         let off = no_env || Settings::safe_mode();
         let mut all = vec![config.env_results().await?.clone()];
-        // What ran and can set any variable, and whether a file sets one for Go.
+        let is_set = |env: &EnvResults, name: &str| {
+            env.env.contains_key(name) || env.env_remove.contains(name)
+        };
+        let unused = match off {
+            true => vec![],
+            false => (unused_defaults(config)?.into_iter())
+                .filter(|name| !is_set(&all[0], name))
+                .collect(),
+        };
+        // What ran and can set any variable, and whether a file sets one for Go or moves the file
+        // of `go env -w`.
         let mut ran = vec![];
         let mut plain = false;
         let mut late = None;
@@ -218,6 +230,7 @@ impl Found {
             for entry in file.env_entries()? {
                 let tools = entry.options().tools;
                 let (what, is_file) = match &entry {
+                    EnvDirective::Default(name, ..) if unused.contains(&name.as_str()) => continue,
                     EnvDirective::Val(name, value, _) | EnvDirective::Default(name, value, _)
                         if user_go::NAMES.contains(&name.as_str()) =>
                     {
@@ -237,7 +250,7 @@ impl Found {
                         continue;
                     }
                     EnvDirective::Rm(name, _) => {
-                        plain |= user_go::SETTINGS.contains(&name.as_str());
+                        plain |= user_go::NAMES.contains(&name.as_str());
                         continue;
                     }
                     // The files that it names are read below.
@@ -281,6 +294,9 @@ impl Found {
         if let Some(what) = late {
             match Toolset::late_env(config).await {
                 Ok(Some(env)) => all.insert(0, env),
+                Ok(None) if *SKIP_TOOLS_ENV => self.open(format!(
+                    "{what} is left out in this uninstall hook. Run this outside of it"
+                )),
                 Ok(None) => self.open(format!(
                     "{what} needs tools that are not installed. Run `mise install`"
                 )),
@@ -292,12 +308,22 @@ impl Found {
             let value = all.iter().find_map(|env| env.env.get(name));
             value.is_some_and(|(value, from)| from == path && !value.is_empty())
         };
+        let mut unknown = vec![];
         files.extend(all.iter().flat_map(|env| env.env_files.clone()));
         for path in files.into_iter().collect::<BTreeSet<_>>() {
             let set = match dotenv(&path) {
-                Ok((set, names)) => {
-                    unread.extend(names.into_iter().map(|name| (name.into(), path.clone())));
-                    set
+                Ok(Dotenv::Plain(set)) => set,
+                Ok(Dotenv::Unread(names)) => {
+                    for name in &names {
+                        let is_only = names.iter().filter(|other| *other == name).count() == 1;
+                        let list = if is_only { &mut unread } else { &mut unknown };
+                        list.push((name.to_string(), path.clone()));
+                    }
+                    continue;
+                }
+                Ok(Dotenv::Unknown(names)) => {
+                    unknown.extend(names.into_iter().map(|name| (name.into(), path.clone())));
+                    continue;
                 }
                 Err(error) => {
                     self.open(format!("{} can't be read: {error:#}", display_path(&path)));
@@ -306,19 +332,20 @@ impl Found {
             };
             plain |= self.add(&path, set)?;
         }
-        for (name, path) in &unread {
+        let unread = unread
+            .iter()
+            .map(|(name, path)| (name, path, known(name, path)));
+        let unknown = unknown.iter().map(|(name, path)| (name, path, false));
+        for (name, path, is_known) in unread.chain(unknown) {
             let decides = user_go::SETTINGS.contains(&name.as_str());
-            match known(name, path) {
-                true => plain |= decides,
+            match is_known {
+                true => plain = true,
                 false if decides => bail!("{}", unreadable(name, path)),
                 // It only moves the file of `go env -w`.
                 false => self.open(unreadable(name, path)),
             }
         }
-        let is_set = |env: &EnvResults, name: &str| {
-            env.env.contains_key(name) || env.env_remove.contains(name)
-        };
-        let any = (all.iter()).any(|env| user_go::SETTINGS.iter().any(|name| is_set(env, name)));
+        let any = (all.iter()).any(|env| user_go::NAMES.iter().any(|name| is_set(env, name)));
         // The value of a script or plugin counts, but not one that something else replaced.
         // A glob is one entry with several scripts.
         let scripts: usize = all.iter().map(|env| env.env_scripts.len()).sum();
@@ -343,7 +370,7 @@ impl Found {
     }
 
     /// Each of the values that the file `path` sets counts, also one that a later one replaces.
-    /// Returns whether there is a Go setting.
+    /// Returns whether there is any.
     fn add(&mut self, path: &Path, set: Values) -> Result<bool> {
         for (own, value) in &set {
             let last = |name: &str| set.iter().rfind(|(other, _)| other == name);
@@ -355,48 +382,82 @@ impl Found {
             self.layers
                 .push(Layer::new(Origin::Config(path.into()), var)?);
         }
-        Ok((set.iter()).any(|(name, _)| user_go::SETTINGS.contains(&name.as_str())))
+        Ok(!set.is_empty())
     }
 }
 
 fn unreadable(name: &str, path: &Path) -> String {
     format!(
-        "mise can't tell what {name} in {} is: it can't be decrypted or parsed, is empty, needs \
-         tools that are not installed, or something replaces it. Fix that, or write it there as plain text",
+        "mise can't tell what {name} in {} is: it can't be decrypted or parsed, is empty, is next \
+         to a broken line or a value over several lines, needs tools that are not installed, or \
+         something replaces it. Fix that, or write it there as plain text",
         display_path(path)
     )
 }
 
-/// The Go settings in the text of an env file, and the names of those that are not plain there.
-fn dotenv(path: &Path) -> Result<(Values, Vec<&'static str>)> {
+/// The Go settings with a default in `[env]` that is not used, since the user has a value. If
+/// something that runs after the tools could take that away, there are none.
+fn unused_defaults(config: &Config) -> Result<Vec<&'static str>> {
+    for file in config.config_files.values() {
+        let is_late = |entry: &EnvDirective| {
+            entry.options().tools
+                && match entry {
+                    EnvDirective::Val(name, ..)
+                    | EnvDirective::Rm(name, _)
+                    | EnvDirective::Age { key: name, .. } => {
+                        user_go::NAMES.contains(&name.as_str())
+                    }
+                    EnvDirective::Default(..) => false,
+                    _ => true,
+                }
+        };
+        if file.env_entries()?.iter().any(is_late) {
+            return Ok(vec![]);
+        }
+    }
+    let mut names = user_go::SETTINGS.to_vec();
+    names.retain(|name| user_go::is_own(name));
+    Ok(names)
+}
+
+/// The Go settings in an env file.
+enum Dotenv {
+    Plain(Values),
+    /// Only what the file leaves in the end can be known of these.
+    Unread(Vec<&'static str>),
+    /// Not even that.
+    Unknown(Vec<&'static str>),
+}
+
+/// Only plain values of a file with nothing unusual are taken from its text.
+fn dotenv(path: &Path) -> Result<Dotenv> {
     match std::fs::metadata(path) {
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return Ok(Default::default());
+            return Ok(Dotenv::Plain(vec![]));
         }
         // Reading a pipe could take what is meant for another reader.
         found => ensure!(found?.is_file(), "it is no regular file"),
     }
     let text = decode_text(&std::fs::read(path)?)?;
-    let names = user_go::assigned_in(&text);
+    let names = user_go::assigned_in(&user_go::without_comments(&text));
     let ext = path.extension().and_then(|ext| ext.to_str());
     let is_dotenv = !ext.is_some_and(|ext| ["json", "yaml", "toml"].contains(&ext));
-    // A reference, a template or an encrypted value.
-    let depends = |line: &str| {
-        ["$", "{{", "{%", "ENC["]
-            .iter()
-            .any(|start| line.contains(start))
-    };
-    let mut lines = text.lines();
-    if !is_dotenv || lines.any(|line| depends(line) && !user_go::assigned_in(line).is_empty()) {
-        return Ok((vec![], names));
+    if names.is_empty() {
+        return Ok(Dotenv::Plain(vec![]));
     }
-    match mise_dotenv::parse_partial(&text, true, []) {
-        (mut set, None) => {
-            set.retain(|(name, _)| user_go::NAMES.contains(&name.as_str()));
-            Ok((set, vec![]))
-        }
-        _ => Ok((vec![], names)),
+    if !is_dotenv {
+        return Ok(Dotenv::Unread(names));
     }
+    let (mut set, error) = mise_dotenv::parse_partial(&text, true, []);
+    if error.is_some() || !user_go::has_only_whole_lines(&text) {
+        return Ok(Dotenv::Unknown(names));
+    }
+    let rest = user_go::without_plain_lines(&user_go::without_comments(&text));
+    if !user_go::assigned_in(&rest).is_empty() {
+        return Ok(Dotenv::Unread(names));
+    }
+    set.retain(|(name, _)| user_go::NAMES.contains(&name.as_str()));
+    Ok(Dotenv::Plain(set))
 }
 
 /// A variable as the user has it, without what `mise activate` or `mise exec` set.

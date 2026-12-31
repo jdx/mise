@@ -64,12 +64,18 @@ late() { printf '[env]\n_.late = { tools = true, private = "%s", key = "%s" }\n[
 assert_succeed "mise install dummy@1.0.0"
 late "github.com/google/*" GOPRIVATE 1.0.0
 refuses "" "$(says "$project/mise.toml")" "mise nix build"
-refuses "__MISE_SKIP_TOOLS_ENV=1" 'needs tools that are not installed. Run `mise install`' "mise nix build"
+refuses "__MISE_SKIP_TOOLS_ENV=1" 'is left out in this uninstall hook. Run this outside of it' "mise nix build"
 late "github.com/google/*" GOPRIVATE 2.0.0
 asks 'needs tools that are not installed. Run `mise install`' ""
 refuses "GOPRIVATE='github.com/google/*'" "GOPRIVATE says that the Go module" "mise nix build"
 env_of '_.nobody = {}' >project/mise.toml
 asks "is not installed. Install it" ""
+
+# A default in `[env]` counts, but not if the user has a value.
+env_of 'GOPROXY = { default = "direct" }' >project/mise.toml
+refuses "" "GOPROXY in $(shown "$project/mise.toml") names direct first" "mise nix build"
+refuses "GOPROXY=" "GOPROXY in $(shown "$project/mise.toml") names direct first" "mise nix build"
+sent "GOPROXY=https://proxy.golang.org mise nix build"
 
 # Nobody without Go settings is stopped or asked: with a plugin, a script, dotenv files, values
 # that can't be decrypted, a task, a hook or another mise.
