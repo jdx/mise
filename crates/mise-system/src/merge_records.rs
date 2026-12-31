@@ -451,11 +451,9 @@ mod tests {
             let path = dir.path().join(name);
             std::fs::create_dir_all(path.join("hosts/web")).unwrap();
             let git = |args: &[&str]| {
-                let status = std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&path)
-                    .args(args)
-                    .status();
+                let mut command = std::process::Command::new("git");
+                mise_util::git::sanitize_git_command(&mut command);
+                let status = command.arg("-C").arg(&path).args(args).status();
                 assert!(status.unwrap().success());
             };
             git(&["init", "-q"]);
