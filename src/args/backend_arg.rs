@@ -465,6 +465,11 @@ impl BackendArg {
         ba
     }
 
+    /// Whether this names where an existing installation came from (see [`Self::recorded`]).
+    pub(crate) fn is_recorded(&self) -> bool {
+        self.resolution.recorded
+    }
+
     pub(crate) fn new_raw(
         short: String,
         full: Option<String>,

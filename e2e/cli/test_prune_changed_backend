@@ -174,10 +174,11 @@ function PLUGIN:BackendUninstall(ctx)
 	return {}
 end
 LUA
-# `py` is an alias, so only the backend says that it is a Python
+# nothing about `py` and its backend's `org/cpython` says that it is a Python
 for name in node ruby python py; do
   runtime="${name/%py/python}"
-  printf '[tool_alias]\n%s = "one:%s"\n[tools]\n%s = "1.0.0"\n' "$name" "$runtime" "$name" >"$global"
+  tool="${name/%py/org/cpython}"
+  printf '[tool_alias]\n%s = "one:%s"\n[tools]\n%s = "1.0.0"\n' "$name" "$tool" "$name" >"$global"
   assert "mise install"
   old="$(mise where "$name")"
   # a tool in the default layout that runs on it
@@ -197,7 +198,7 @@ for name in node ruby python py; do
     printf 'short = "gem:bound"\nfull = "gem:bound"\n' >"$bound/.mise.backend.toml"
     ln -s "$old/plugin" "$bound/1.0.0/libexec/bin/ruby"
   fi
-  printf '[tool_alias]\n%s = "two:%s"\n[tools]\n%s = "1.0.0"\n' "$name" "$runtime" "$name" >"$global"
+  printf '[tool_alias]\n%s = "two:%s"\n[tools]\n%s = "1.0.0"\n' "$name" "$tool" "$name" >"$global"
   assert "mise install"
   exclude="MISE_PRUNE_EXCLUDE=npm:bound,gem:bound,pypi:bound"
   assert_not_contains "$exclude mise prune --dry-run 2>&1" "$(basename "$old")"

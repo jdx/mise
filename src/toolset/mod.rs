@@ -2451,25 +2451,20 @@ pub fn need_rubies_of_gems(
 /// Whether other installations can run on this tool, so that it has to be removed
 /// after them.
 pub fn is_env_runtime(tv: &ToolVersion) -> bool {
-    is_install_of_runtime(tv, "python") || is_install_of_runtime(tv, "ruby")
+    may_be_runtime(tv, "python") || may_be_runtime(tv, "ruby")
 }
 
-/// Whether `tv` is an installation of the tool `runtime`. One from a backend that the tool
-/// no longer resolves to is named by that backend. Its receipt says what it was for, unless
-/// it was requested as an alias or by its backend, whose name for the tool tells it then.
-fn is_install_of_runtime(tv: &ToolVersion, runtime: &str) -> bool {
+/// Whether `tv` is, or may be, an installation of the tool `runtime`. One from a backend
+/// that its tool no longer resolves to can have been that under any name (an alias, a
+/// repository), so it counts unless it is a package, which itself needs a runtime.
+fn may_be_runtime(tv: &ToolVersion, runtime: &str) -> bool {
     use crate::backend::backend_type::BackendType;
-    // A package of that name runs on a runtime and is none.
-    if matches!(
-        tv.ba().backend_type(),
-        BackendType::Pipx | BackendType::Gem | BackendType::Npm
-    ) {
-        return false;
-    }
     *tv.ba() == BackendArg::from(runtime)
-        || tv.ba().tool_name == runtime
-        || crate::install_layout::catalog::requested_as(&tv.install_path())
-            .is_some_and(|requested| requested == runtime)
+        || (tv.ba().is_recorded()
+            && !matches!(
+                tv.ba().backend_type(),
+                BackendType::Pipx | BackendType::Gem | BackendType::Npm
+            ))
 }
 
 /// The replaced environments in `needed` that are not among `deleting`.
@@ -2673,12 +2668,12 @@ impl EnvRuntimes {
             .or_else(|| {
                 self.unknown
                     .as_deref()
-                    .filter(|_| is_install_of_runtime(tv, "python"))
+                    .filter(|_| may_be_runtime(tv, "python"))
             })
             .or_else(|| {
                 self.unknown_ruby
                     .as_deref()
-                    .filter(|_| is_install_of_runtime(tv, "ruby"))
+                    .filter(|_| may_be_runtime(tv, "ruby"))
             })
     }
 }
