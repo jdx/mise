@@ -1015,11 +1015,12 @@ new. To build all packages again that are not in the cache, run
 `mise install --force`, which also reinstalls the project's tools. After an update of
 mise, the first edit builds them again, too.
 
-Packages that `mise nix run` or `mise nix build` built in the same project aren't built
-again for the shell, and the other way round. The same goes for the project's other
+Packages that `mise nix run` or `mise nix build` built from the same flake aren't built
+again for the shell, and the other way round. The same goes for the flake's other
 shells. mise checks every file against its hash from the build first, and takes nothing
-that another version of mise built. Other projects and `nix:` tools with `build = true`
-build for themselves. So does a command with `--go-vendor`, but others can use what it built.
+that another version of mise built. Other projects, other flakes in the same project and
+`nix:` tools with `build = true` build for themselves. So does a command with
+`--go-vendor`, but others can use what it built.
 
 `mise install --force` builds only the shell in `[flake]` again. A package that you run
 with `mise nix run` keeps its own finished build until you next change the project, and
