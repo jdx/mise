@@ -399,9 +399,21 @@ fn discard(path: &Path) {
     }
 }
 
-/// Deletes the backups that this test process made, at the end of a test.
+/// Deletes the backups of a test at its end. The tests of a process share the folder, so only
+/// one that makes backups can run at a time.
 #[cfg(test)]
-pub(crate) struct RemoveBackups;
+pub(crate) struct RemoveBackups {
+    _only_one: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl RemoveBackups {
+    pub(crate) fn at_the_end() -> Self {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _only_one = ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self { _only_one }
+    }
+}
 
 #[cfg(test)]
 impl Drop for RemoveBackups {
