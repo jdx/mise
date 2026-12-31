@@ -341,7 +341,9 @@ pub(super) fn is_there(dir: &Path, device: Option<u64>) -> bool {
 
 /// Whether `path`, which was on the disk `device`, was certainly deleted, moved or renamed. Its
 /// disk may only be missing for now, unless what is left of the folders around it is on it. The
-/// number of a disk can change with a restart. Then this can't be told, as with any error.
+/// number of a disk can change with a restart. Then this can't be told, as with any error. An
+/// equal number is no full proof either: what was missing can be a folder of the same disk that
+/// was mounted there, or two disks can have swapped their numbers. What goes can be made again.
 pub(super) fn is_deleted(path: &Path, device: Option<u64>) -> bool {
     let is_not_found = |err: &io::Error| err.kind() == io::ErrorKind::NotFound;
     let is_missing = || path.symlink_metadata().is_err_and(|err| is_not_found(&err));
@@ -416,6 +418,12 @@ impl Origin {
     /// missing for now, it is not.
     pub(super) fn is_gone(&self) -> bool {
         is_deleted(Path::new(&self.project), self.device)
+    }
+
+    /// Whether the project's folder isn't there, for whatever reason.
+    pub(super) fn is_missing(&self) -> bool {
+        let meta = Path::new(&self.project).symlink_metadata();
+        meta.is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
     }
 
     /// `None` without a record, as mise 2026.12.21 and older made none. A damaged one is an error.

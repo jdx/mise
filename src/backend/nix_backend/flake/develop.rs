@@ -34,6 +34,11 @@ pub(crate) use prepared::{activate, watched_by};
 pub use slots::Inputs;
 pub(super) use slots::remove_unused as remove_unused_shells;
 
+/// What to say, at most once a day, if the record of a shell in `root` can't be read.
+pub(super) fn record_warning(root: &Path, now: std::time::SystemTime) -> Option<String> {
+    prepared::warning(&root.join("runtime"), now)
+}
+
 /// The derivations of the shells that a record in `root` has. Without `clean`, no record that
 /// is out of use is removed. An error if one can't be read.
 pub(super) fn recorded_shells(root: &Path, clean: bool) -> io::Result<BTreeSet<String>> {

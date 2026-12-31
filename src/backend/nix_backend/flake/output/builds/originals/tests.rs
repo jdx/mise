@@ -244,3 +244,14 @@ fn the_automatic_cleanup_stops_after_its_time_until_another_day() -> Result<()> 
     assert_eq!((fixture.collect(days(2), NOW)?, left()?), (3, 0));
     Ok(())
 }
+
+#[test]
+fn after_an_error_the_automatic_cleanup_waits_for_another_day() -> Result<()> {
+    let fixture = Fixture::new();
+    let damaged = fixture.receipt("shell:/nix/store/a.drv", &[1]);
+    fs::write(&damaged, "damaged")?;
+    assert!(fixture.collect(fixture.now, Pass::Automatic).is_err());
+    assert_eq!(fixture.collect(fixture.now, Pass::Automatic)?, 0);
+    assert!(fixture.collect(fixture.now + DAY, Pass::Automatic).is_err());
+    Ok(())
+}

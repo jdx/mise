@@ -247,7 +247,9 @@ fn is_shareable(dir: &Path, n: usize, wanted: &Wanted) -> bool {
     };
     slot.inputs_of(&id).as_deref() == Some(wanted.inputs)
         && wanted.record.is_none_or(|record| {
-            !super::prepared::is_named_by_another(record, n, |drv| digest(drv) == id)
+            let runtime = dir.parent().unwrap_or(dir);
+            let can_be = !slot.is_proven(super::prepared::records(runtime, false).proof());
+            !super::prepared::is_named_by_another(record, n, |drv| digest(drv) == id, can_be)
         })
 }
 
@@ -265,9 +267,13 @@ pub(super) fn claim(hold: &Hold, wanted: &Wanted) -> io::Result<bool> {
     if !is_shareable(dir, hold.slot(), wanted) {
         return Ok(false);
     }
+    let proof = slot.proof();
     // In this order, an interruption leaves a slot whose inputs nobody shares.
     slot.write_inputs(&id, wanted.inputs)?;
     write_id(&slot.id, &id)?;
+    if let Some(proof) = proof {
+        slot.write_proof(&id, &proof)?;
+    }
     Ok(true)
 }
 
@@ -391,6 +397,11 @@ pub(super) fn acquire<T>(
             // interrupted fill is never taken for these inputs.
             remove_if_present(&slot.id)?;
             remove_if_present(&slot.same)?;
+            remove_if_present(&slot.proof)?;
+            // While the slot is empty, as from here on no older record can name it.
+            let runtime = root.join("runtime");
+            let proof = super::prepared::records(&runtime, false);
+            let proof = proof.proof();
             reset(&slot.inputs)?;
             let value = match fill(&slot.inputs, Fill::Reusable) {
                 Err(err) if unsupported(&err) => {
@@ -409,6 +420,9 @@ pub(super) fn acquire<T>(
                     value
                 }
             };
+            if let Some(proof) = proof {
+                slot.write_proof(&id, proof)?;
+            }
             write_id(&slot.id, &id)?;
             // Not atomic: another process may fill the slot in between.
             // Its identity then differs, and this run starts over.
@@ -454,6 +468,9 @@ struct Slot {
     /// An older mise doesn't know this file and leaves it, so it only counts
     /// with the same identity as in `id`.
     same: PathBuf,
+    /// The identity, and the records that couldn't be read when the slot was filled. As long as
+    /// they are unchanged, they are not for this slot. See [super::prepared::Records::proof].
+    proof: PathBuf,
 }
 
 impl Slot {
@@ -464,6 +481,7 @@ impl Slot {
             lock: dir.join(format!("{name}.lock")),
             id: dir.join(format!("{name}.id")),
             same: dir.join(format!("{name}.inputs")),
+            proof: dir.join(format!("{name}.others")),
         }
     }
 
@@ -490,6 +508,23 @@ impl Slot {
         }
     }
 
+    fn proof(&self) -> Option<BTreeSet<String>> {
+        let text = fs::read_to_string(&self.proof).ok()?;
+        let (of, records) = text.split_once('\n')?;
+        (Some(of) == self.id().as_deref()).then(|| records.lines().map(str::to_owned).collect())
+    }
+
+    fn write_proof(&self, id: &str, records: &BTreeSet<String>) -> io::Result<()> {
+        let records = Vec::from_iter(records.iter().map(String::as_str)).join("\n");
+        write_id(&self.proof, &format!("{id}\n{records}"))
+    }
+
+    /// Whether none of the `unreadable` records is for this slot.
+    fn is_proven(&self, unreadable: Option<&BTreeSet<String>>) -> bool {
+        let proof = unreadable.zip(self.proof());
+        proof.is_some_and(|(unreadable, proof)| unreadable.is_subset(&proof))
+    }
+
     fn is_populated(&self) -> bool {
         let entries = self.inputs.read_dir();
         entries.is_ok_and(|mut entries| entries.next().is_some())
@@ -502,7 +537,7 @@ impl Slot {
     /// Remove what is in it. The lock file stays, so a process that opened it keeps a valid
     /// lock, which the caller holds exclusively.
     fn empty(&self) -> io::Result<()> {
-        for file in [&self.id, &self.same] {
+        for file in [&self.id, &self.same, &self.proof] {
             remove_if_present(file)?;
         }
         // jdix makes it beside the inputs, a few megabytes for a large shell.
@@ -566,19 +601,26 @@ fn candidates(
 }
 
 /// The filled slots that records of prepared shells name, or may name: if one can't be read,
-/// that is all of them.
+/// that is each slot that was filled before the record was in that state.
 fn kept(dir: &Path) -> BTreeSet<usize> {
     let Some(runtime) = dir.parent() else {
         return BTreeSet::new();
     };
-    match super::prepared::records(runtime, true).complete() {
-        Ok(records) => filled(dir, records.kept),
-        Err(err) => {
-            debug!("{err}");
-            let all = slots(dir).unwrap_or_default().into_iter();
-            all.filter(|n| Slot::new(dir, *n).id().is_some()).collect()
-        }
+    let mut records = super::prepared::records(runtime, true);
+    let mut kept = filled(dir, std::mem::take(&mut records.kept));
+    if records.is_incomplete() {
+        let may_be_named = |n: &usize| {
+            let slot = Slot::new(dir, *n);
+            slot.id().is_some() && !slot.is_proven(records.proof())
+        };
+        kept.extend(
+            slots(dir)
+                .unwrap_or_default()
+                .iter()
+                .filter(|n| may_be_named(n)),
+        );
     }
+    kept
 }
 
 /// The slots `n` with these derivations that still have their inputs.
@@ -1278,27 +1320,63 @@ mod tests {
     }
 
     #[test]
-    fn no_slot_goes_or_is_filled_for_others_while_a_record_can_not_be_read() -> jdx_err::Result<()>
-    {
+    fn no_slot_that_an_unreadable_record_may_name_goes_and_others_do() -> jdx_err::Result<()> {
         let root = root();
+        let dir = root.path().join(SLOTS);
+        let fill = |name: &str| -> jdx_err::Result<usize> {
+            let (hold, _) = acquire(root.path(), wanted(name), |inputs, _| {
+                Ok(fs::write(inputs.join("closure"), "")?)
+            })?;
+            Ok(hold.slot())
+        };
         let record = records(root.path()).join("a.json");
+        let before = ["a", "b", "c"].map(|name| fill(name).unwrap());
         fs::write(&record, "damaged")?;
-        let mut slots = BTreeSet::new();
-        for name in ["a", "b", "c", "d", "e", "f"] {
-            slots.insert(acquire(root.path(), wanted(name), shell(name))?.0.slot());
+        for n in 0..20 {
+            fill(&format!("edit {n}"))?;
         }
-        assert_eq!(slots.len(), 6);
+        // Those that were filled since aren't for that record, so they make room for each other.
+        assert_eq!(kept(&dir), before.into());
+        let filled = || {
+            slots(&dir).map(|all| {
+                all.into_iter()
+                    .filter(|n| dir.join(format!("{n:02}.id")).exists())
+                    .count()
+            })
+        };
+        assert_eq!(filled()?, before.len() + KEEP);
         let later = SystemTime::now() + DAY * 30;
         for dry_run in [true, false] {
             let err = remove_unused(root.path(), later, Duration::ZERO, dry_run, None);
             let err = err.unwrap_err().to_string();
             assert!(err.contains(record.to_str().unwrap()), "{err}");
         }
-        assert_eq!(kept(&root.path().join(SLOTS)), slots);
+        // It can name any of them again after a change.
+        fs::write(&record, "damaged in another way")?;
+        assert_eq!(kept(&dir).len(), before.len() + KEEP);
         fs::remove_file(record)?;
-        assert_eq!(kept(&root.path().join(SLOTS)), BTreeSet::new());
+        assert_eq!(kept(&dir), BTreeSet::new());
         let unused = remove_unused(root.path(), later, Duration::ZERO, false, None)?;
-        assert_eq!(unused.slots.len(), 6);
+        assert_eq!(unused.slots.len(), before.len() + KEEP);
+        Ok(())
+    }
+
+    #[test]
+    fn an_edit_shares_the_inputs_of_a_slot_that_no_unreadable_record_names() -> jdx_err::Result<()>
+    {
+        let root = root();
+        let record = records(root.path()).join("ours.json");
+        let share = |of: &str, to: &str| -> jdx_err::Result<bool> {
+            let (hold, _) = acquire(root.path(), edited(of, &record), shell("same"))?;
+            let slot = hold.slot();
+            let (hold, _) = acquire(root.path(), edited(to, &record), shell("same"))?;
+            Ok(claim(&hold, &edited(to, &record))? && hold.slot() == slot)
+        };
+        acquire(root.path(), edited("a", &record), shell("same"))?;
+        fs::write(record.with_file_name("damaged.json"), "damaged")?;
+        // The slot of `a` can be that of the damaged one, but not those from here on.
+        assert!(!share("a", "b")?);
+        assert!(share("b", "c")? && share("c", "d")?);
         Ok(())
     }
 

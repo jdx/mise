@@ -773,7 +773,7 @@ fn a_project_that_may_only_be_out_of_reach_is_not_deleted() -> Result<()> {
     let device = origin["device"].as_u64().unwrap();
     origin["device"] = (device + 1).into();
     fs::write(&record, origin.to_string())?;
-    fixture.used(&build, 90)?;
+    fixture.used(&build, 20)?;
     fs::remove_dir(&project)?;
     // Other disks are beside it, as in /Volumes on a Mac.
     fs::create_dir(disk.join("other"))?;
@@ -784,11 +784,34 @@ fn a_project_that_may_only_be_out_of_reach_is_not_deleted() -> Result<()> {
     // The folder above is gone too, as with a disk that the system mounts by its name.
     fs::remove_dir(&disk)?;
     assert_eq!(fixture.collect()?, 0);
+    // Not with --now either, which waits for nothing else.
+    let now = Pass::OnDemand {
+        dry_run: false,
+        now: true,
+    };
+    let collect_now = || {
+        let place = (&*fixture.root, &*fixture.data);
+        collect(place, fixture.now, None, now)
+    };
+    assert_eq!(collect_now()?, 0);
     assert!(build.exists());
     // What is left is on its disk, so that isn't missing.
     origin["device"] = device.into();
     fs::write(&record, origin.to_string())?;
-    fixture.used(&build, 90)?;
+    fixture.used(&build, 20)?;
+    assert_eq!(fixture.collect()?, 1);
+    // One that stays out of reach goes after 30 days without use.
+    fs::create_dir_all(&project)?;
+    let build = fixture.build_in("disk/project", 2, "default", "one", 0)?;
+    let record = build.join(".origin.json");
+    fs::write(
+        &record,
+        origin.to_string().replace(&device.to_string(), "1"),
+    )?;
+    fs::remove_dir_all(&disk)?;
+    fixture.used(&build, 29)?;
+    assert_eq!((fixture.collect()?, collect_now()?), (0, 0));
+    fixture.used(&build, 30)?;
     assert_eq!(fixture.collect()?, 1);
     Ok(())
 }

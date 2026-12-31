@@ -38,6 +38,8 @@ const FORMAT: u32 = 1;
 /// the field would use the shell without its warnings, so it must ignore the
 /// record.
 const SEPARATE_FORMAT: u32 = 2;
+/// In `runtime`. Its time says when [warning] last had something to say.
+const TOLD: &str = ".last-record-warning";
 /// How long a record keeps its slot after it was last used.
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Uses closer together than this are not noted, so that the prompt writes
@@ -818,8 +820,12 @@ pub(super) struct Records {
     pub(super) kept: BTreeSet<(usize, String)>,
     /// Those that only the records of deleted flakes name.
     pub(super) gone: BTreeSet<(usize, String)>,
-    /// Why one can't be read. It may keep any slot.
+    /// Why one can't be read. It may keep any slot that has no [Self::proof] against that.
     unreadable: Option<String>,
+    /// Identifies all those records as they are now. `None` if that isn't possible.
+    seen: Option<BTreeSet<String>>,
+    /// What to say about one that can't be read, but that says which slot it keeps.
+    foreign: Option<String>,
 }
 
 impl Records {
@@ -831,16 +837,88 @@ impl Records {
         }
     }
 
+    /// Whether one can't be read, and may keep any slot.
+    pub(super) fn is_incomplete(&self) -> bool {
+        self.unreadable.is_some()
+    }
+
+    /// What to tell the user about records that can't be read.
+    pub(super) fn warning(self) -> Option<String> {
+        let blocked = |why| format!("mise no longer cleans up flake shells: {why}");
+        self.unreadable.map(blocked).or(self.foreign)
+    }
+
+    /// What to leave in a slot that gets filled from here on: none of the records that can't be
+    /// read can name it, as they are older. `None` if there are none, or it isn't certain.
+    ///
+    /// A time of the last change that differs later means that somebody wrote or used one since.
+    pub(super) fn proof(&self) -> Option<&BTreeSet<String>> {
+        self.seen.as_ref().filter(|_| self.unreadable.is_some())
+    }
+
     fn note_unreadable(&mut self, path: &Path, err: &io::Error) {
+        // Without the folder, there is no telling which records there are.
+        let id = path.symlink_metadata().ok().filter(|meta| meta.is_file());
+        let id = id.zip(path.file_name()).map(|(meta, name)| {
+            let (ino, time, nano) = (meta.ino(), meta.ctime(), meta.ctime_nsec());
+            format!("{} {ino} {time}.{nano}", name.to_string_lossy())
+        });
+        if self.unreadable.is_none() {
+            self.seen = Some(BTreeSet::new());
+        }
+        self.seen = self.seen.take().zip(id).map(|(mut seen, id)| {
+            seen.insert(id);
+            seen
+        });
         self.unreadable.get_or_insert_with(|| {
+            let advice = if is_newer(path) {
+                "A newer mise wrote it, so use that one to clean up"
+            } else {
+                "If the file is damaged, delete it, and run `mise install` in its project again"
+            };
             format!(
-                "can't tell which flake shell {} is for, so all flake shells and their downloads \
-                 stay: {err}. If a newer mise wrote it, clean up with that one. If the file is \
-                 damaged, delete it, and run `mise install` in its project again",
+                "can't tell which flake shell {} is for, so the shells and downloads that it may \
+                 need stay: {err}. {advice}",
                 path.display()
             )
         });
     }
+}
+
+/// Whether a newer mise wrote the record at `path`.
+fn is_newer(path: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct Format {
+        format: u32,
+    }
+    let format = fs::read(path).map(|bytes| serde_json::from_slice::<Format>(&bytes));
+    matches!(format, Ok(Ok(found)) if found.format > SEPARATE_FORMAT)
+}
+
+/// The slot, by number and derivation, that the record at `path` keeps, though the rest of it
+/// can't be read. Only if the slot confirms it: a newer mise may mean something else.
+fn named(runtime: &Path, path: &Path) -> Option<(usize, String)> {
+    #[derive(Deserialize)]
+    struct Named {
+        slot: usize,
+        drv: String,
+    }
+    let Named { slot, drv } = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    super::slots::is_filled(runtime.parent()?, slot, &drv).then_some((slot, drv))
+}
+
+/// What to say, at most once a day, if a record below `runtime` can't be read.
+pub(super) fn warning(runtime: &Path, now: SystemTime) -> Option<String> {
+    let told = runtime.join(TOLD);
+    let is_due = told.symlink_metadata().and_then(|meta| meta.modified());
+    let is_due = is_due.map_or(true, |last| {
+        now.duration_since(last).is_ok_and(|age| age >= NOTE)
+    });
+    let warning = records(runtime, false).warning().filter(|_| is_due)?;
+    if let Err(err) = fs::File::create(&told).and_then(|file| file.set_modified(now)) {
+        debug!("could not note a warning in {}: {err}", told.display());
+    }
+    Some(warning)
 }
 
 /// What the records below `runtime` say. With `clean`, those that are unused for [KEEP] are
@@ -882,7 +960,12 @@ pub(super) fn records(runtime: &Path, clean: bool) -> Records {
                     Ok(Some(last)) => last,
                     Ok(None) => continue,
                     Err(err) => {
-                        found.note_unreadable(&path, &err);
+                        if let Some(slot) = named(runtime, &path) {
+                            found.kept.insert(slot);
+                            found.foreign.get_or_insert_with(|| foreign(&path, &err));
+                        } else {
+                            found.note_unreadable(&path, &err);
+                        }
                         continue;
                     }
                 };
@@ -907,16 +990,39 @@ pub(super) fn records(runtime: &Path, clean: bool) -> Records {
     found
 }
 
+/// [Records::foreign] for the record at `path`.
+fn foreign(path: &Path, err: &io::Error) -> String {
+    let advice = if is_newer(path) {
+        "A newer mise wrote it. Use that one in its project"
+    } else {
+        "If the file is damaged, delete it, and run `mise install` in its project again"
+    };
+    let path = path.display();
+    format!("can't read all of {path}, so the flake shell that it names stays: {err}. {advice}")
+}
+
 /// Whether a record besides `ours` names slot `n` for a derivation that `is_its`, or may do so,
-/// as it can't be read.
-pub(super) fn is_named_by_another(ours: &Path, n: usize, is_its: impl Fn(&str) -> bool) -> bool {
+/// as it can't be read. The caller knows whether that `can_be` so for this slot.
+pub(super) fn is_named_by_another(
+    ours: &Path,
+    n: usize,
+    is_its: impl Fn(&str) -> bool,
+    can_be: bool,
+) -> bool {
+    let runtime = ours.ancestors().nth(2);
     let records = ours.parent().and_then(|dir| dir.read_dir().ok());
     let records = records.into_iter().flatten().flatten();
     records
         .map(|entry| entry.path())
         .filter(|path| path != ours && path.extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|path| Prepared::read(&path).transpose())
-        .any(|read| read.map_or(true, |prepared| prepared.slot == n && is_its(&prepared.drv)))
+        .any(|path| match Prepared::read(&path) {
+            Ok(None) => false,
+            Ok(Some(found)) => found.slot == n && is_its(&found.drv),
+            Err(_) => match runtime.and_then(|runtime| named(runtime, &path)) {
+                Some((slot, drv)) => slot == n && is_its(&drv),
+                None => can_be,
+            },
+        })
 }
 
 /// The files that decide whether the record at `path` still holds, for
@@ -1390,7 +1496,7 @@ mod tests {
         let last = Prepared::load_for(&path, &shell).unwrap();
         assert_eq!(last.drv, "b.drv");
         // Only another record counts, and only for that slot and derivation.
-        let named = |ours: &Path, n, drv| is_named_by_another(ours, n, |is| is == drv);
+        let named = |ours: &Path, n, drv| is_named_by_another(ours, n, |is| is == drv, true);
         let other = path.with_file_name("other.json");
         assert!(named(&other, 3, "b.drv"));
         assert!(!named(&path, 3, "b.drv"));
@@ -1539,8 +1645,52 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
             // It may name any slot.
             let other = path.with_file_name("other.json");
-            assert!(is_named_by_another(&other, 3, |_| true));
+            assert!(is_named_by_another(&other, 3, |_| true, true));
         }
+    }
+
+    #[test]
+    fn a_record_of_a_newer_mise_keeps_only_its_own_slot() {
+        let (_temp, base) = root();
+        let runtime = base.join("runtime");
+        let shells = runtime.join("shells");
+        fs::create_dir_all(&shells).unwrap();
+        fs::create_dir_all(runtime.join("l/03")).unwrap();
+        let path = shells.join("a.json");
+        let now = SystemTime::now();
+        write(
+            &path,
+            r#"{"format": 99, "slot": 3, "drv": "a.drv", "new": 1}"#,
+        );
+        // The slot has another shell, so `slot` may mean something else by now.
+        assert!(records(&runtime, true).complete().is_err());
+        write(
+            &runtime.join("l/03.id"),
+            &hex::encode(Sha256::digest("a.drv")),
+        );
+        let found = records(&runtime, true).complete().unwrap();
+        assert_eq!(found.kept, [(3, "a.drv".to_string())].into());
+        assert!(path.exists());
+        let named =
+            |n, drv: &str| is_named_by_another(&shells.join("b.json"), n, |is| is == drv, true);
+        assert!(named(3, "a.drv") && !named(4, "a.drv") && !named(3, "b.drv"));
+
+        let text = warning(&runtime, now).unwrap();
+        assert!(
+            text.contains("newer mise") && !text.contains("delete it"),
+            "{text}"
+        );
+        assert!(text.contains(path.to_str().unwrap()), "{text}");
+        // At most once a day.
+        assert_eq!(warning(&runtime, now), None);
+        write(&path, "damaged");
+        let text = warning(&runtime, now + NOTE).unwrap();
+        assert!(
+            text.contains("no longer cleans up") && text.contains("delete it"),
+            "{text}"
+        );
+        fs::remove_file(&path).unwrap();
+        assert_eq!(warning(&runtime, now + NOTE * 2), None);
     }
 
     /// An older mise reads format 1 and ignores fields it does not know.

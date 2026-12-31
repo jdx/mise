@@ -206,6 +206,12 @@ pub(super) fn collect(
     let Some(guard) = pass.lock(root, data)? else {
         return Ok(removed);
     };
+    let mut errors = Errors::default();
+    // First, so that at most one command a day takes longer, also if there is more to do or if
+    // something stops the rest.
+    if pass == Pass::Automatic {
+        errors.note(&root.join("runtime").join(STAMP), stamp(root, STAMP, now));
+    }
     // A program can outlive a mise that was killed. Then its marker is still there.
     drop(roots::lock_workloads(root)?);
     if !pass.is_dry_run()
@@ -245,7 +251,6 @@ pub(super) fn collect(
         Pass::Automatic => BATCH.saturating_sub(left.len()).max(1),
         Pass::OnDemand { .. } => usize::MAX,
     };
-    let mut errors = Errors::default();
     let mut doomed = left;
     let trash = Records::open(root)?.dir.clone();
     let mut sizes = BTreeMap::new();
@@ -274,10 +279,6 @@ pub(super) fn collect(
         }
     }
     removed.size = sizes.values().sum();
-    // Also if there is more, so that at most one command a day takes longer.
-    if pass == Pass::Automatic {
-        errors.note(&root.join("runtime").join(STAMP), stamp(root, STAMP, now));
-    }
     delete_until(&guard, doomed, (usize::MAX, until), &mut errors)?;
     errors.result(removed)
 }

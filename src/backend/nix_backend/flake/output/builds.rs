@@ -347,6 +347,9 @@ pub(in super::super::super) fn clean(using: Option<&str>) {
         warn!("{message}");
     }
     for root in roots {
+        if let Some(message) = develop::record_warning(&root, now) {
+            warn!("{message}");
+        }
         let mut errors = match remove_unfinished(&root, false) {
             Ok((_, errors)) => errors,
             Err(err) => vec![err],
