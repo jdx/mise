@@ -342,8 +342,8 @@ ln -sfn /data/data/com.termux/files/usr/bin/fish /data/data/com.termux/files/hom
 
 - mise searches `PATH` for a shell name, and then `$PREFIX/bin`.
 - `status` shows the shell that a new session starts. Without a link, or with a
-  link to a file that you cannot execute, that is Termux's default: bash if it
-  is installed, otherwise sh.
+  link that Termux passes over, such as one to a shell that is gone, that is
+  Termux's default: bash if it is installed, otherwise sh.
 - `apply` fails and leaves the link as it is when the new shell is not a file
   that you can execute. `mise bootstrap` installs [`[tools]`](/dev-tools/) after
   it sets the login shell, so for a shell from there, run
