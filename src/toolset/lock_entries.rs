@@ -111,6 +111,20 @@ fn why_and_hint(config: &Arc<Config>, request: &ToolRequest) -> (String, String)
     )
 }
 
+/// The lockfile that lacks an entry of `request` for `platform`, and the command that adds it.
+pub(crate) fn lock_platform_command(
+    config: &Config,
+    request: &ToolRequest,
+    platform: &str,
+) -> (String, String) {
+    let source = request.lockfile_source();
+    let path = source.and_then(|source| lockfile::lockfile_path_for_tool_source(config, source));
+    (
+        path.map_or_else(|| "mise.lock".to_string(), |(path, _)| display_path(path)),
+        format!("{} --platform {platform}", lock_command(config, source)),
+    )
+}
+
 fn lock_command(config: &Config, source: Option<&ToolSource>) -> String {
     let Some(path) = source.and_then(ToolSource::path) else {
         return "mise lock".to_string();

@@ -76,13 +76,25 @@ cp mise.lock without.lock
 # There, it is an error that names the tool and the platform, and always one in locked mode.
 assert_fail_contains "$there mise install nix:sample@1.0" "nix:sample is not available for $called"
 assert_fail_contains "$there mise latest nix:sample" "nix:sample is not available for $called"
-assert_fail_contains "$there mise install --locked" "missing Nix lock entry"
+recorded="nix:sample@1.0 is not available for $other, as the lockfile records (--locked mode)"
+assert_fail_contains "$there mise install --locked" "$recorded"
+assert_fail_contains "$there mise install --locked" "skip $other with the tool's \`os\` option"
+assert_not_contains "$there mise install --locked 2>&1 || true" "mise lock"
+assert_fail_contains "mise lock --check --platform $other" "$recorded"
 assert_succeed "cmp without.lock mise.lock"
-# Also if the lockfile doesn't say why it has no entry.
+# If the lockfile doesn't say that, mise names the command that finds out.
 sed '/^unsupported_platforms/d' without.lock >mise.lock
 cp mise.lock silent.lock
-assert_fail_contains "$there mise install --locked" "missing Nix lock entry"
+add="mise lock --platform $other"
+no_entry="has no entry for nix:sample@1.0 on $other (--locked mode)"
+for command in "mise install --locked" "mise install --locked nix:sample" "MISE_LOCKED=1 mise install"; do
+  assert_fail_contains "$there $command" "~/workdir/mise.lock $no_entry"
+  assert_fail_contains "$there $command" "hint: Run \`$add\` to add it"
+done
 assert_succeed "cmp silent.lock mise.lock"
+# nixpkgs doesn't have it there. The command says so and records it.
+assert_contains "$there $add 2>&1" "$message"
+assert_fail_contains "$there mise install --locked" "$recorded"
 
 # Other problems don't mean that there is no package: a nixpkgs with a wrong hash, one that is not
 # there, a hosted index that can't be reached, and an evaluation that fails.
@@ -103,3 +115,28 @@ cp without.lock mise.lock
 assert_succeed "$lock"
 assert "grep -c '^nix_record = ' mise.lock" "2"
 assert_not_contains "cat mise.lock" "unsupported_platforms"
+
+# That command also adds an entry that is only missing, on that platform and in locked mode, and
+# keeps the locked version of a request for the latest one.
+added() { # LOCKFILE COMMAND
+  assert_succeed "$2 --platform $MISE_PLATFORM"
+  assert "grep -c '^nix_record = ' $1" "1"
+  assert_not_contains "cat $1" "$other"
+  assert_fail_contains "$there mise install --locked" "$1 $no_entry"
+  assert_fail_contains "$there mise install --locked" "hint: Run \`$2 --platform $other\` to add it"
+  assert_succeed "$there MISE_LOCKED=1 $2 --platform $other"
+  assert_contains "cat $1" "platforms.$other\"]"
+  assert "grep -c '^nix_record = ' $1" "2"
+  assert "grep '^version = ' $1" 'version = "1.0"'
+  # The entry is enough. Only the real platform can install it.
+  assert_fail_contains "$there mise install --locked --dry-run" "requires a matching native host"
+}
+request sample latest
+added "~/workdir/mise.lock" "mise lock"
+mv mise.toml mise.local.toml
+rm mise.lock
+added "~/workdir/mise.local.lock" "mise lock"
+mkdir -p "$MISE_CONFIG_DIR"
+mv mise.local.toml "$MISE_CONFIG_DIR/config.toml"
+rm mise.local.lock
+added "~/.config/mise/mise.lock" "mise lock --global"

@@ -34,6 +34,7 @@ use std::{
 use tokio::sync::OnceCell;
 
 pub use install_options::{InstallOptions, SettledVersions};
+pub(crate) use lock_entries::lock_platform_command;
 pub use running::RunningProcess;
 pub(crate) use running::{hides_processes, processes_running_in};
 pub use tool_deps::{ensure_compatible_install_requests, tool_key};

@@ -13,7 +13,7 @@ use crate::backend::{Backend, OptionSpec, VersionInfo};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::install_context::InstallContext;
 use crate::lockfile::PlatformInfo;
-use crate::toolset::{ToolVersion, ToolVersionOptions};
+use crate::toolset::{ToolVersion, ToolVersionOptions, lock_platform_command};
 
 #[cfg(nix_store)]
 pub(crate) mod admission;
@@ -215,6 +215,19 @@ impl NixBackend {
         Ok(output)
     }
 
+    /// The error for a platform without an entry, if the lockfile says that the tool is not there.
+    fn recorded_as_unsupported(&self, tv: &ToolVersion, platform: &str) -> Option<jdx_err::Report> {
+        tv.lock_unsupported_platforms.contains(platform).then(|| {
+            jdx_err::err!(
+                "nix:{}@{} is not available for {platform}, as the lockfile records (--locked mode)\n\
+                 hint: Use another version or backend there, or skip {platform} with the tool's \
+                 `os` option",
+                self.tool_name(),
+                tv.version
+            )
+        })
+    }
+
     /// The first usable entry from a pinned nixpkgs, for a platform that has none itself.
     fn locked_elsewhere<'a>(&self, tv: &'a ToolVersion) -> Option<&'a PlatformInfo> {
         (tv.lock_platforms.keys())
@@ -239,7 +252,18 @@ impl NixBackend {
     async fn prepare(&self, _ctx: &InstallContext, tv: ToolVersion) -> Result<ToolVersion> {
         let platform = self.get_platform_key();
         let locked = tv.lock_platforms.get(&platform);
-        ensure!(!_ctx.locked || locked.is_some(), "missing Nix lock entry");
+        if _ctx.locked && locked.is_none() {
+            if let Some(error) = self.recorded_as_unsupported(&tv, &platform) {
+                return Err(error);
+            }
+            let (lockfile, command) = lock_platform_command(&_ctx.config, &tv.request, &platform);
+            jdx_err::bail!(
+                "{lockfile} has no entry for nix:{}@{} on {platform} (--locked mode)\n\
+                 hint: Run `{command}` to add it",
+                self.tool_name(),
+                tv.version
+            );
+        }
         #[cfg(nix_store)]
         if !may_build(&tv)? && catalog::is_build(locked) {
             let name = self.tool_name();
@@ -571,10 +595,15 @@ impl Backend for NixBackend {
 
     fn locked_entry_error(
         &self,
-        _tv: &ToolVersion,
+        tv: &ToolVersion,
         platform: &str,
         locked: Option<&PlatformInfo>,
     ) -> Option<jdx_err::Report> {
+        if locked.is_none()
+            && let Some(error) = self.recorded_as_unsupported(tv, platform)
+        {
+            return Some(error);
+        }
         Settings::get()
             .ensure_experimental(mise_config::experimental::NIX.what)
             .and_then(|()| catalog::check_entry(&self.tool_name(), platform, locked))
