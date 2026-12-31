@@ -206,7 +206,7 @@ pub async fn prepare_layer(
     evaluate_with_trees(
         config,
         request,
-        Target::DevShell,
+        Target::Layer,
         Vec::new(),
         move |root| go::Approvals::for_develop(root, &approvals),
         move |selection, system, project, snapshot, (fetched, cache), go| {

@@ -16,11 +16,13 @@ export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 
 # Remote flakes and registry names are not local directories.
 assert_fail_contains "mise nix run 'nixpkgs#hello'" "mise use nix:hello"
-assert_fail_contains "mise nix build 'github:example/tool#cli'" "Clone the repository"
+assert_fail_contains "mise nix build 'github:example/tool#cli'" "Run \`git clone https://github.com/example/tool\`, review it, allow it with \`mise trust ./tool\`, then use its directory, as in \`mise nix run './tool#cli'\`"
+assert_fail_contains "mise exec --flake=github:example/tool/v1.2 -- true" '`git clone https://github.com/example/tool && git -C tool checkout v1.2`'
+assert_fail_contains "mise nix build 'gitlab:example/tool#cli'" "Clone the repository"
 assert_fail_contains "mise nix build 'tools#cli'" "Clone the repository"
 assert_fail_contains "mise nix run 'nixpkgs/nixos-unstable#hello'" "mise use nix:hello"
 assert_fail_contains "mise nix run 'github:NixOS/nixpkgs/master#hello'" "mise use nix:hello"
-assert_fail_contains "mise nix run 'github:nixos/nixpkgs-example#tool'" "Clone the repository"
+assert_fail_contains "mise nix run 'github:nixos/nixpkgs-example#tool'" "git clone https://github.com/nixos/nixpkgs-example"
 assert_fail_contains "mise nix run 'nixpkgs#hello; echo extra'" "mise use 'nix:hello; echo extra'"
 # A nix: tool has no output set, system or selected outputs.
 assert_fail_contains "mise nix run 'nixpkgs#legacyPackages.$system.python3Packages.black^out'" 'mise use nix:python3Packages.black`'
@@ -78,11 +80,32 @@ git add flake.lock
 assert_contains "mise nix eval" "locked"
 assert_fail_contains "mise nix eval '.#typo'" "cannot evaluate the flake in"
 write_flake path:./other
-assert_fail_contains "mise nix eval" "flake.nix uses an input that"
+here=$(pwd -P)
+changed="the input dep has another address in flake.nix than when ~/workdir/project/flake.lock was written: now "
+assert_fail_contains "mise nix eval" "$changed\`path:./other\`, before \`path:./dep\`. Run \`mise nix lock $here\` to update the lock"
+assert_fail_contains "MISE_FLAKE=. mise install" "$changed"
+# That is all there is to say.
+assert_not_contains "mise nix eval 2>&1 || true" "lock declaration"
+# mise can't lock a short name, so it says at once what to write instead.
+write_flake nixpkgs/nixos-26.05
+short='mise does not look up short names such as `nixpkgs/nixos-26.05`. Write `github:NixOS/nixpkgs/nixos-26.05` in flake.nix'
+assert_fail_contains "mise nix eval" "$changed\`nixpkgs/nixos-26.05\`, before \`path:./dep\`. $short, then run \`mise nix lock $here\`"
+assert_fail_contains "mise nix lock" "input dep: $short"
+write_flake tools
+assert_fail_contains "mise nix lock" 'Write its whole address, such as `github:OWNER/REPO`, in flake.nix'
+# The command that it names works.
+mkdir other
+cp dep/flake.nix other/
+write_flake path:./other
+git add flake.nix other
+cp flake.lock ../before.lock
+assert_succeed "mise nix lock '$here'"
+assert_contains "mise nix eval" "locked"
+cp ../before.lock flake.lock
 # A lock may give the project's own node any name.
 sed -i.bak -e 's/"root":"root"/"root":"top"/' -e 's/"nodes":{"root":/"nodes":{"top":/' flake.lock
 assert_contains "cat flake.lock" '"root":"top","nodes":{"top":'
-assert_fail_contains "mise nix eval" "flake.nix uses an input that"
+assert_fail_contains "mise nix eval" "$changed"
 # Outside the Git index, the lock and its names are not used.
 git rm -qf --cached flake.lock
 assert_fail_contains "mise nix eval" "git -C $(pwd -P) add -f flake.lock"
