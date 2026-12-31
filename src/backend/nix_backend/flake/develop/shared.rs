@@ -271,7 +271,7 @@ fn read_list(path: &Path) -> io::Result<BTreeSet<String>> {
 }
 
 /// The shared inputs that no slot lists besides those in `emptied`. An error if one list can't
-/// be read. The caller holds the lock.
+/// be read. Without the lock, it can name some that a shell is adding.
 fn unlisted(root: &Path, emptied: &BTreeSet<usize>) -> io::Result<Vec<OsString>> {
     let mut used = BTreeSet::new();
     for n in slots(&root.join(SLOTS))? {
@@ -299,6 +299,17 @@ pub(super) fn unused(root: &Path, emptied: &BTreeSet<usize>) -> io::Result<Vec<P
     let _lock = lock(root)?;
     let names = unlisted(root, emptied)?.into_iter();
     Ok(names.map(|name| dir.join(name)).collect())
+}
+
+/// Whether there may be some that no slot lists. This doesn't wait for the lock, so [unused] and
+/// [collect] look again. Without any shared inputs, no list is read.
+pub(super) fn has_unlisted(root: &Path) -> io::Result<bool> {
+    let entries = match root.join(DIR).read_dir() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        entries => entries?,
+    };
+    let has_any = entries.flatten().any(|entry| entry.file_name() != STATE);
+    Ok(has_any && !unlisted(root, &BTreeSet::new())?.is_empty())
 }
 
 /// Whether [collect] has moved some away, but not deleted all of them yet.
