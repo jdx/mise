@@ -171,12 +171,10 @@ fn links(headers: &reqwest::header::HeaderMap) -> impl Iterator<Item = String> +
         .filter_map(|value| value.to_str().ok().map(str::to_owned))
 }
 
-/// mise-pkg evaluates, and so calls this, on a thread of its own. Keep the
-/// runtime mise built the fetcher on, since downloads block on it.
+/// mise-pkg evaluates, and so calls this, on a thread of its own.
 struct Transport {
     clients: Clients,
     mode: Mode,
-    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl Transport {
@@ -187,7 +185,6 @@ impl Transport {
                 ..Clients::default()
             },
             mode,
-            runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
 
@@ -198,7 +195,6 @@ impl Transport {
         body: Option<&[u8]>,
         answer: Answer<'_>,
     ) -> io::Result<Box<dyn Read>> {
-        let _runtime = self.runtime.as_ref().map(tokio::runtime::Handle::enter);
         send(&mut self.clients, self.mode, url, headers, body, answer)
     }
 }
@@ -776,15 +772,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn evaluation_threads_send_through_the_runtime_that_built_the_fetcher() {
-        // mise builds the fetcher on its runtime. mise-pkg evaluates, and so
-        // calls it, on a thread of its own with no runtime context.
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut transport = runtime.block_on(async { Transport::new(Mode::new(false, true)) });
+    fn evaluation_threads_send_without_a_runtime_of_their_own() {
+        let mut transport = Transport::new(Mode::new(false, true));
         // A proxy in the test environment would carry the request instead.
         transport.clients.routes = None;
         let result = std::thread::spawn(move || {

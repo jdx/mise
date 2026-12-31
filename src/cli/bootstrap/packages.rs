@@ -155,6 +155,7 @@ impl BootstrapPluginsApply {
 
 impl BootstrapPluginsStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let installed = crate::toolset::install_state::list_plugins();
         let drift = bootstrap_plugin_drift(&config);

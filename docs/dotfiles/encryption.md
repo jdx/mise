@@ -233,7 +233,9 @@ versions the origin does not have yet and refuses to publish when a line looks
 like a secret: a provider token (`ghp_`, `github_pat_`, `glpat-`, `sk-`,
 `AKIA`, `xox`), a private key block, or an assignment to a name ending in
 `_KEY`, `_TOKEN`, `_SECRET`, or `_PASSWORD`. The error names the file, line,
-column, saved version, and matched rule or key name, never the value. Files
+column, saved version, and matched rule or key name, never the value.
+`mise dot status` and `mise doctor` show it until a sync can publish again; in
+the meantime mise still saves checkpoints and fetches. Files
 over 1 MiB and binary files are not read, and very long lines in minified
 `.js`, `.mjs`, `.cjs`, `.css`, and `.map` files are checked only for provider
 tokens and private key blocks.
@@ -256,8 +258,10 @@ in your global config instead of skipping the check:
 allow_secret_values = ["ctx7_api_key"]
 ```
 
-The scan then ignores that value where it is a whole value, not a key name or
-part of a longer value. In a code span of a Markdown file (`.md`,
+The error says which columns of the line hold the value to list. In YAML or
+prose, that is everything after the colon, up to the end of the line or a
+comment. The scan then ignores that value where it is a whole value, not a key
+name or part of a longer value. In a code span of a Markdown file (`.md`,
 `.markdown`) that is on one line, with nothing but `,.;:!?)]|*` between it and
 the next space, the value ends at the closing backtick, so list `host+tpm2` for a note that says `--with-key=host+tpm2`. A line that also holds another suspicious value is
 still refused, and the encryption check still runs.

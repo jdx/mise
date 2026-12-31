@@ -122,9 +122,10 @@ fn audit_history_cached(
                         && outer.ciphertext.0.starts_with(b"age-encryption.org/v1\n")
                 });
             if !valid {
-                bail!(
-                    "cannot publish: encrypted path {path} has an unencrypted or invalid version in commit {commit}; encrypting the latest version does not erase earlier plaintext. Remove that history before pushing, or use `mise dot sync --allow-plaintext-history` to publish it anyway",
-                );
+                return Err(super::publish::Refused(format!(
+                    "encrypted path {path} has an unencrypted or invalid version in commit {commit}; encrypting the latest version does not erase earlier plaintext. Remove that history before pushing, or use `mise dot sync --allow-plaintext-history` to publish it anyway",
+                ))
+                .into());
             }
             Ok(())
         })?;
