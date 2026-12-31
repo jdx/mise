@@ -81,6 +81,14 @@ pub(super) fn for_install(
     let mut bindings = task_tool_bindings(config, configs, lockfile);
     retain_request_bindings(&mut bindings, &stubs, lockfile);
     retain_unread_stub_bindings(&mut bindings, lockfile_path, lockfile);
+    // Options can differ per platform (`compile` applies to the host only), and so can the Python
+    // a tool selects, so keep every variant the lockfile can hold.
+    let mut platforms = lockfile
+        .all_platform_keys()
+        .iter()
+        .filter_map(|key| Platform::parse(key).ok())
+        .collect::<Vec<_>>();
+    platforms.push(Platform::current());
     for request in versions
         .values()
         .flatten()
@@ -88,27 +96,20 @@ pub(super) fn for_install(
         .chain(&stubs)
     {
         // A bad `python` option must not fail an unrelated lockfile rewrite.
-        let dependency = match crate::backend::pipx::selected_python_dependency(request) {
-            Ok(dependency) => dependency,
-            Err(err) => {
-                debug!("skipping selected python of {}: {err:#}", request.ba());
-                continue;
-            }
-        };
-        if let Some(dependency) = dependency {
-            // Options can differ per platform (`compile` applies to the host
-            // only), so keep every variant the lockfile can hold.
-            let mut platforms = lockfile
-                .all_platform_keys()
-                .iter()
-                .filter_map(|key| Platform::parse(key).ok())
-                .collect::<Vec<_>>();
-            platforms.push(Platform::current());
-            for platform in platforms {
+        let dependencies =
+            match crate::backend::pipx::selected_python_dependencies(request, &platforms) {
+                Ok(dependencies) => dependencies,
+                Err(err) => {
+                    debug!("skipping selected python of {}: {err:#}", request.ba());
+                    continue;
+                }
+            };
+        for dependency in dependencies {
+            for platform in &platforms {
                 let options = dependency
                     .backend()
                     .and_then(|backend| {
-                        backend.locked_options(&dependency, &PlatformTarget::new(platform))
+                        backend.locked_options(&dependency, &PlatformTarget::new(platform.clone()))
                     })
                     .unwrap_or_default();
                 bindings

@@ -270,15 +270,13 @@ impl Lock {
         let mut pythons: Vec<ToolRequest> = Vec::new();
         let mut select_python = |ba: &crate::args::BackendArg, request: &ToolRequest| {
             configured.push(ba.clone());
-            let locked_somewhere = platforms
-                .iter()
-                .any(|platform| request.is_os_supported_on(platform));
-            if (named(ba) || python_named)
-                && locked_somewhere
-                && let Some(python) = crate::backend::pipx::selected_python_dependency(request)?
-            {
-                configured.push(python.ba().as_ref().clone());
-                pythons.push(python);
+            if named(ba) || python_named {
+                for python in
+                    crate::backend::pipx::selected_python_dependencies(request, platforms)?
+                {
+                    configured.push(python.ba().as_ref().clone());
+                    pythons.push(python);
+                }
             }
             jdx_err::Ok(())
         };

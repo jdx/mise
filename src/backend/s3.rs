@@ -40,7 +40,7 @@ use crate::backend::options::BackendOptions;
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::{
     ArchiveLayout, get_filename_from_url, install_artifact, render_bin_path, template_string,
-    template_string_for_target, verify_artifact,
+    template_string_for_target, try_template_string_for_target, verify_artifact,
 };
 use crate::backend::version_list;
 use crate::backend::{Backend, VersionInfo, runtime_path_for_install_path};
@@ -703,6 +703,16 @@ impl Backend for S3Backend {
         let raw_opts = tv.request.options();
         let opts = S3Options::new(&raw_opts);
         super::http_install_operation_count(opts.checksum().is_some(), &self.get_platform_key(), tv)
+    }
+
+    fn configured_lock_url(&self, tv: &ToolVersion, target: &PlatformTarget) -> Option<String> {
+        let raw_opts = tv.request.options();
+        // Unknown, not different, where the template does not render.
+        try_template_string_for_target(
+            &S3Options::new(&raw_opts).url_for_target(target)?,
+            tv,
+            target,
+        )
     }
 
     fn configured_lock_checksum(

@@ -694,9 +694,9 @@ pub trait Backend: Debug + Send + Sync {
         ))
     }
 
-    /// Why the lockfile's entry on `key` names a URL that cannot be installed
-    /// there: a build for another platform, or another URL than the config
-    /// sets now, whose checksum is of that other artifact.
+    /// Why the lockfile's entry on `key` names an artifact that cannot be installed
+    /// there: a build for another platform, another URL than the config sets now,
+    /// whose checksum is of that other artifact, or another checksum than it pins.
     fn locked_url_error(
         &self,
         tv: &ToolVersion,
@@ -707,15 +707,24 @@ pub trait Backend: Debug + Send + Sync {
         if let Some(err) = self.locked_platform_error(tv, target, key, locked) {
             return Some(err);
         }
-        let locked = locked?.url.as_deref()?;
-        let configured = self.configured_lock_url(tv, target)?;
-        if static_helpers::is_lock_url(Some(locked), &configured) {
+        let locked = locked?;
+        let differs = if let Some(url) = locked.url.as_deref()
+            && let Some(configured) = self.configured_lock_url(tv, target)
+            && !static_helpers::is_lock_url(Some(url), &configured)
+        {
+            "url"
+        } else if let Some(checksum) = locked.checksum.as_deref()
+            && let Some(configured) = self.configured_lock_checksum(tv, target)
+            && static_helpers::checksums_contradict(&configured, checksum)
+        {
+            "checksum"
+        } else {
             return None;
-        }
-        // Neither URL is printed: the configured one can hold a value from the
+        };
+        // Neither value is printed: the configured URL can hold a value from the
         // runner that no redaction knows to hide.
         Some(jdx_err::err!(
-            "{}@{}: the locked url on {key} is not the url the config sets; run `mise lock` to update it",
+            "{}@{}: the locked {differs} on {key} is not the {differs} the config sets; run `mise lock` to update it",
             tv.ba().short,
             tv.version,
         ))

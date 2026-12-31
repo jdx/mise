@@ -173,13 +173,16 @@ fn lock_tool_matches(a: &LockTool, b: &LockTool) -> bool {
 
 fn selected_python_requests<'a>(
     tools: impl IntoIterator<Item = &'a LockTool>,
+    platforms: &[Platform],
 ) -> Result<Vec<ToolRequest>> {
-    tools
-        .into_iter()
-        .filter_map(|(_, tv)| {
-            crate::backend::pipx::selected_python_dependency(&tv.request).transpose()
-        })
-        .collect()
+    let mut pythons = vec![];
+    for (_, tv) in tools {
+        pythons.extend(crate::backend::pipx::selected_python_dependencies(
+            &tv.request,
+            platforms,
+        )?);
+    }
+    Ok(pythons)
 }
 
 /// Resolves a request for the lockfile. Generating a lockfile is how a tool gets
@@ -4433,18 +4436,18 @@ impl Lock {
             push_unique_lock_tool(&mut all_tools, (tv.ba().clone(), tv));
         }
 
+        let platforms = self.target_platforms(target_lockfile_path, context.after_install)?;
         let task_python_requests = self
             .add_task_tools_to_lock(
                 config,
-                context.tasks,
                 target_lockfile_path,
                 config_paths,
                 context,
+                &platforms,
                 &mut all_tools,
             )
             .await?;
 
-        let platforms = self.target_platforms(target_lockfile_path, context.after_install)?;
         // Version arguments change what a tool is locked at, so those settle below.
         if let Some(projects) = context.projects.filter(|_| self.tool.is_empty()) {
             settle_lock_backends(
@@ -4459,7 +4462,7 @@ impl Lock {
         }
 
         if self.tool.is_empty() {
-            let requests = selected_python_requests(&all_tools)?;
+            let requests = selected_python_requests(&all_tools, &platforms)?;
             self.add_selected_python_locks(
                 config,
                 context,
@@ -4491,6 +4494,7 @@ impl Lock {
                 all_tools
                     .iter()
                     .filter(|(ba, _)| specified_request(ba).is_none()),
+                &platforms,
             )?;
             other_python_requests.extend(stub_python_requests);
             other_python_requests.extend(task_python_requests);
@@ -4606,7 +4610,7 @@ impl Lock {
             };
             settle(&mut unique_tools).await?;
             // A tool that now comes from another backend selects no Python there.
-            let mut python_requests = selected_python_requests(&unique_tools)?;
+            let mut python_requests = selected_python_requests(&unique_tools, &platforms)?;
             // The python entries are rebuilt from the returned set, so once it
             // holds any python, the Pythons that other tools select must be in
             // it too. `mise lock python` locks them; otherwise they keep the
@@ -4667,14 +4671,14 @@ impl Lock {
     async fn add_task_tools_to_lock(
         &self,
         config: &Arc<Config>,
-        tasks: &BTreeMap<String, Task>,
         target_lockfile_path: &Path,
         config_paths: &[PathBuf],
         context: &LockCollectionContext<'_>,
+        platforms: &[Platform],
         all_tools: &mut Vec<LockTool>,
     ) -> Result<Vec<ToolRequest>> {
         let mut unnamed_python_requests = Vec::new();
-        for task in tasks.values() {
+        for task in context.tasks.values() {
             let Some(config_path) =
                 task.tool_lock_config_path(config, context.config_files, config_paths)
             else {
@@ -4702,8 +4706,10 @@ impl Lock {
                             tool.ba.clone(),
                             ToolSource::MiseToml(config_path.clone()),
                         )?;
-                        match crate::backend::pipx::selected_python_dependency(&request) {
-                            Ok(dependency) => unnamed_python_requests.extend(dependency),
+                        match crate::backend::pipx::selected_python_dependencies(
+                            &request, platforms,
+                        ) {
+                            Ok(dependencies) => unnamed_python_requests.extend(dependencies),
                             Err(err) => debug!(
                                 "skipping selected python of task tool {}: {err:#}",
                                 tool.ba.short

@@ -550,17 +550,23 @@ fn names_configured_download(
         && backend
             .configured_lock_checksum(&tv, &target)
             .zip(info.checksum.as_deref())
-            .is_none_or(|(configured, recorded)| !contradicts(&configured, recorded))
+            .is_none_or(|(configured, recorded)| confirms(&configured, recorded))
 }
 
-/// Whether two checksums of the same algorithm differ. Those of two algorithms can both be right.
-fn contradicts(configured: &str, recorded: &str) -> bool {
-    match (configured.split_once(':'), recorded.split_once(':')) {
-        (Some((algo, configured)), Some((other, recorded))) => {
-            algo.eq_ignore_ascii_case(other) && !configured.eq_ignore_ascii_case(recorded)
-        }
-        _ => false,
-    }
+/// Whether the entry's checksum `recorded` can stay for one the config pins. One of another
+/// algorithm may be of another artifact, so the entry is resolved again, which records the pinned
+/// one. A weak pin is never recorded (see [`is_strong_pin`]), so that would not settle.
+///
+/// [`is_strong_pin`]: crate::backend::static_helpers::is_strong_pin
+fn confirms(configured: &str, recorded: &str) -> bool {
+    use crate::backend::static_helpers::{checksums_contradict, is_strong_pin};
+    let algorithm = |checksum: &str| {
+        checksum
+            .split_once(':')
+            .map(|(algorithm, _)| algorithm.trim().to_ascii_lowercase())
+    };
+    !checksums_contradict(configured, recorded)
+        && (!is_strong_pin(configured) || algorithm(configured) == algorithm(recorded))
 }
 
 /// With install verification on, whether `info`, the entry of `tv` on
