@@ -789,9 +789,18 @@ is ignored. In pitchfork's LAN mode (`proxy.lan = true` or a `proxy.lan_ip`),
 the TLD is `local`.
 
 If something forwards port 443 to the proxy, such as the redirect
-`pitchfork proxy setup` installs for `proxy.port = 8443`, set
-`proxy.advertised_port = 443` in pitchfork's user config to leave the port out
-of these URLs. LAN mode ignores it. Pitchfork needs a version with this setting
+`pitchfork proxy setup` installs for an unprivileged port, advertise that port
+in pitchfork's user config to leave the port out of these URLs:
+
+```toml
+# ~/.config/pitchfork/config.toml
+[settings.proxy]
+enable = true
+port = 8443
+advertised_port = 443
+```
+
+LAN mode ignores `advertised_port`. Pitchfork needs a version with this setting
 to show the same URLs; see
 [its guide](https://pitchfork.jdx.dev/guides/port-management#advertised-port).
 
