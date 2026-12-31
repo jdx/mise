@@ -28,6 +28,10 @@ use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget, UnknownSkills
 /// A real directory or a link of your own at a skill's name is left alone and
 /// reported.
 ///
+/// Where that keeps out a skill `[skills]` declares, the command fails once
+/// everything else is linked, and lists the paths in the way. For a skill that
+/// comes with a tool it only warns.
+///
 /// A `[skills]` entry with `dirs` is linked only into those directories, and
 /// --prune removes the links mise made for it in the others that sync links
 /// into. --dir takes every skill.
@@ -194,6 +198,7 @@ impl SkillsSync {
         let several = collected.len() > 1;
         let mut done: Vec<PathBuf> = vec![];
         let mut failed = vec![];
+        let mut occupied = vec![];
         for (target, skills, unknown, unread, start) in collected {
             // two entries of `skills.dirs` can name one directory through a
             // link. After one that failed, the other is still tried.
@@ -208,7 +213,10 @@ impl SkillsSync {
                 continue;
             }
             match sync_one(&target, &skills, &unknown, &unread, prune, start) {
-                Ok(()) => done.push(target.dir.clone()),
+                Ok(paths) => {
+                    done.push(target.dir.clone());
+                    occupied.extend(paths.iter().map(display_path));
+                }
                 // the other directories are still synced
                 Err(err) if several => {
                     let dir = display_path(&target.dir);
@@ -218,8 +226,18 @@ impl SkillsSync {
                 Err(err) => return Err(err),
             }
         }
+        let mut problems = vec![];
         if !failed.is_empty() {
-            bail!("could not sync skills into {}", failed.join(", "));
+            problems.push(format!("could not sync skills into {}", failed.join(", ")));
+        }
+        if !occupied.is_empty() {
+            problems.push(format!(
+                "could not link skills declared in [skills], as something mise did not make is at {}; move it away and run `mise skills sync` again",
+                occupied.join(", ")
+            ));
+        }
+        if !problems.is_empty() {
+            bail!("{}", problems.join("\n"));
         }
         Ok(())
     }
@@ -248,7 +266,8 @@ fn keep_links(target: &SkillsTarget, unknown: &[UnknownSkills], unread: &[PathBu
     }
 }
 
-/// Link `skills` into one directory and say what changed.
+/// Link `skills` into one directory and say what changed. Returns the paths where
+/// something else keeps a declared skill out.
 fn sync_one(
     target: &SkillsTarget,
     skills: &[Skill],
@@ -256,7 +275,7 @@ fn sync_one(
     unread: &[PathBuf],
     prune: bool,
     start: u64,
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
     let dir = &target.dir;
     let roots = crate::skills::link_roots();
     let report = crate::skills::sync_skills(target, skills, unknown, unread, &roots, prune, start)?;
@@ -284,5 +303,5 @@ fn sync_one(
             display_path(dir)
         );
     }
-    Ok(())
+    Ok(report.occupied)
 }

@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+
+# `mise skills sync` fails when something else is where a skill `[skills]`
+# declares goes. It leaves that alone and links everything else first.
+
+mkdir project
+cd project || exit 1
+mkdir -p src/first src/second elsewhere .agents/skills/first .claude/skills
+echo "# first" >src/first/SKILL.md
+echo "# second" >src/second/SKILL.md
+echo "# mine" >.agents/skills/first/SKILL.md
+cat >mise.toml <<EOF2
+[settings.skills]
+dirs = [".agents/skills", ".claude/skills"]
+
+[skills.first]
+source = "path:src/first"
+
+[skills.second]
+source = "path:src/second"
+EOF2
+
+assert_fail "mise skills sync" "project/.agents/skills/first; move it away"
+assert "cat .agents/skills/first/SKILL.md" "# mine"
+assert "cat .agents/skills/second/SKILL.md" "# second"
+assert "cat .claude/skills/first/SKILL.md" "# first"
+assert "cat .claude/skills/second/SKILL.md" "# second"
+# Still in the way with nothing left to link, and pruning does not remove it.
+assert_fail "mise skills sync --prune" ".agents/skills/first"
+assert "cat .agents/skills/first/SKILL.md" "# mine"
+
+# Linking after an install only warns.
+MISE_SKILLS_AUTO_SYNC=1 assert_contains "mise install 2>&1" "skipped skill first"
+
+# A link to something else is in the way too, also with --dir. One to the same
+# skill is not.
+mkdir other
+ln -s "$PWD/elsewhere" other/first
+ln -s "$PWD/src/second" other/second
+assert_fail "mise skills sync --dir other" "other/first; move it away"
+assert "readlink other/first" "$PWD/elsewhere"
+rm other/first
+assert_succeed "mise skills sync --dir other"
+
+rm -r .agents/skills/first
+assert_succeed "mise skills sync"
+assert "cat .agents/skills/first/SKILL.md" "# first"
+
+# A copy kept in the skill directory can be the declared one.
+mkdir -p .agents/skills/own
+echo "# own" >.agents/skills/own/SKILL.md
+cat >>mise.toml <<EOF2
+
+[skills.own]
+source = "path:.agents/skills/own"
+EOF2
+assert_succeed "mise skills sync"
+assert "cat .claude/skills/own/SKILL.md" "# own"
+
+# The global directories fail the same way.
+mkdir -p "$MISE_CONFIG_DIR" "$HOME/mine/everywhere" "$HOME/.copilot/skills/everywhere"
+echo "# everywhere" >"$HOME/mine/everywhere/SKILL.md"
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF2
+[settings.skills]
+global_dirs = [".copilot/skills", ".agents/skills"]
+
+[skills.everywhere]
+source = "path:mine/everywhere"
+EOF2
+assert_fail "mise skills sync --global" "~/.copilot/skills/everywhere"
+assert "cat $HOME/.agents/skills/everywhere/SKILL.md" "# everywhere"
