@@ -207,9 +207,29 @@ assert_fail_contains "mise -C '../a selected' run version 2>&1" "Run \`mise -C '
 mkdir "../a selected/sub"
 echo 'env = ["team"]' >"../a selected/sub/.miserc.toml"
 assert_fail_contains "mise -C '../a selected/sub' x -- dummy --version 2>&1" "Run \`mise -C '$selected' lock\` with an environment that loads"
+# The folder that the command names may give a set other members, or select nothing itself.
+printf '[env_sets]\nteam = ["dev"]\n' >"../a selected/.miserc.toml"
+printf '[env_sets]\nteam = ["ci"]\n' >"../a selected/sub/.miserc.toml"
+assert_fail_contains "mise -C '../a selected/sub' -E team x -- dummy --version 2>&1" "Run \`mise -C '$selected' -E ci lock\` to add it"
+echo 'env = ["ci"]' >"../a selected/sub/.miserc.toml"
+assert_fail_contains "mise -C '../a selected/sub' x -- dummy --version 2>&1" "Run \`mise -C '$selected' -E ci lock\` to add it"
+printf '[env_sets]\nteam = ["ci"]\nci = ["dev"]\n' >"../a selected/.miserc.toml"
 assert_succeed "mise -C '$selected' -E team lock"
 assert_contains "mise -C '../a selected' run version" "$good"
 rm "../a selected/.miserc.toml"
+
+# With `auto_env`, a platform's file loads by itself. `-E` would let it win over a more specific one.
+if [[ $(uname) != MINGW* ]]; then
+  mkdir ../auto
+  cd ../auto
+  echo 'auto_env = true' >.miserc.toml
+  printf '[vars]\nversion = "1.0.0"\n[tools]\ndummy = "{{vars.version}}"\n' >mise.unix.toml
+  printf '[vars]\nversion = "2.0.0"\n' >"mise.$(uname | sed 's/Darwin/macos/; s/Linux/linux/').toml"
+  assert_fail_contains "mise x -- dummy --version 2>&1" 'Run `mise lock` to add it'
+  mise lock
+  assert "mise x -- dummy --version" "$good"
+  cd ../project
+fi
 
 # A task's `mise_env` also replaces `-E` for a tool from the base file.
 printf '[tasks.base]\nmise_env = "ci"\nrun = "dummy --version"\n[tools]\ndummy = "2.0.0"\n' >"../a selected/mise.toml"

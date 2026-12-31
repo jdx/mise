@@ -324,7 +324,7 @@ pub(crate) fn environment_by_name(file: &Path, env_conf_d: bool) -> Option<Strin
             .filter(|_| env_conf_d)
             .map(|(env, _)| env.to_string())
     } else {
-        lockfile::extract_env_from_config_path(file)
+        lockfile::environment_in_name(file)
     }
 }
 

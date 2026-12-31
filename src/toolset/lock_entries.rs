@@ -11,7 +11,7 @@ use itertools::Itertools;
 
 use crate::args::BackendArg;
 use crate::config::config_file::config_root::config_root;
-use crate::config::{Config, environment_by_name, is_global_config, miserc};
+use crate::config::{Config, environment_by_name, is_global_config};
 use crate::env;
 use crate::file::display_path;
 use crate::lockfile::{self, Lockfile};
@@ -143,8 +143,8 @@ struct LockCommand {
 }
 
 /// The `mise lock` that covers the config at `source`, to run where the user started this mise.
-/// It repeats the environments that the user or a task selected, since `MISE_ENV` may be set for
-/// one command only, or else names the one that the file belongs to.
+/// It has the same environments active as the command that failed, or else the one that the file
+/// belongs to. `-E` also repeats `MISE_ENV`, which may be set for one command only.
 fn lock_command(config: &Config, source: Option<&ToolSource>) -> LockCommand {
     let path = source.and_then(ToolSource::path);
     let global = path.is_some_and(is_global_config);
@@ -156,22 +156,30 @@ fn lock_command(config: &Config, source: Option<&ToolSource>) -> LockCommand {
         || config.project_root != root
         || env::original_cwd() != std::env::current_dir().ok();
     let dir = root.filter(|_| elsewhere && !global);
-    let selected = match config.task_environments() {
-        Some(task) => Some(task.selected.clone()),
-        None => env::explicit_environment(&env::ARGS.read().unwrap()),
+    let (selected, active, names) = match config.task_environments() {
+        Some(task) => (Some(task.selected.clone()), &task.with_auto, &task.names),
+        None => (
+            env::explicit_environment(&env::ARGS.read().unwrap()),
+            &*env::MISE_ENV_WITH_AUTO,
+            &*env::MISE_ENV,
+        ),
     };
     let env_conf_d = if global {
         env::global_env_conf_d()
     } else {
         env::env_conf_d()
     };
+    let own = path.and_then(|path| environment_by_name(path, env_conf_d));
+    let loads = |active: &[String]| own.as_ref().is_none_or(|own| active.contains(own));
+    // That folder may have other environment sets, or another `.miserc.toml` that selects some.
     let runs_in = dir.clone().or_else(env::original_cwd).unwrap_or_default();
-    let envs = match path.and_then(|path| environment_by_name(path, env_conf_d)) {
-        Some(name) => [selected, Some(vec![name.clone()])]
-            .into_iter()
-            .find(|names| miserc::selects_in(&runs_in, names.as_deref(), &name)),
-        None => Some(selected),
-    };
+    let there = |envs: &Option<Vec<String>>| env::environments_in(&runs_in, envs.as_deref());
+    let own_only = own.clone().map(|own| vec![own]);
+    let envs = [selected, Some(names.clone())]
+        .into_iter()
+        .find(|envs| loads(active) && there(envs) == *active)
+        // Such as a config that only a task loads.
+        .or_else(|| Some(own_only).filter(|envs| loads(&there(envs))));
     let unselected = path.filter(|_| envs.is_none()).map(Path::to_path_buf);
     let envs = envs.flatten().unwrap_or_default();
     LockCommand {

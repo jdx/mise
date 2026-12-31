@@ -5501,9 +5501,15 @@ pub(crate) fn is_local_config(path: &Path) -> bool {
     filename.contains(".local.")
 }
 
+/// [`environment_in_name`] of a config with a lockfile of its own for that environment. One
+/// with a dot in the environment's name shares `mise.lock`.
+pub(crate) fn extract_env_from_config_path(path: &Path) -> Option<String> {
+    environment_in_name(path).filter(|env| !env.contains('.'))
+}
+
 /// Extracts environment name from config filename
 /// e.g., "mise.test.toml" -> Some("test"), "mise.test.local.toml" -> Some("test"), "mise.toml" -> None
-pub(crate) fn extract_env_from_config_path(path: &Path) -> Option<String> {
+pub(crate) fn environment_in_name(path: &Path) -> Option<String> {
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -5525,7 +5531,7 @@ pub(crate) fn extract_env_from_config_path(path: &Path) -> Option<String> {
     let env = ["mise.", ".mise.", "config."]
         .iter()
         .find_map(|prefix| stem.strip_prefix(prefix))?;
-    (!env.is_empty() && !env.contains('.') && env != "local").then(|| env.to_string())
+    (!env.is_empty() && env != "local").then(|| env.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
