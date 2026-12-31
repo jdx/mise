@@ -321,6 +321,10 @@ impl InstallProgress for TtyInstallProgress {
         }
     }
 
+    fn count_lookup(&self, took: Duration) {
+        self.state.lock().unwrap().count_lookup(took);
+    }
+
     fn set_waiting(&self, key: &str, dependencies: Vec<String>) {
         let mut state = self.state.lock().unwrap();
         state.set_waiting(key, dependencies);

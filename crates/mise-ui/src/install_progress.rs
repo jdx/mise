@@ -5,6 +5,7 @@
 //! interactive terminal. Both read the same [`State`], so they cannot disagree
 //! about what is done, what is running, or how far along it is.
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::multi_progress_report::MultiProgressReport;
 use super::progress_report::SingleReport;
@@ -40,6 +41,9 @@ pub trait InstallProgress: Send + Sync {
     /// Tools that never reached a worker (blocked by a failed dependency, or
     /// refused before scheduling) and the final summary.
     fn finish(&mut self, failures: Vec<(String, String)>);
+
+    /// Count the time that looking up these tools took before this session.
+    fn count_lookup(&self, took: Duration);
 
     /// The caller prints its own successful results (for example, upgrade).
     /// Captured output still keeps its complete progress record.

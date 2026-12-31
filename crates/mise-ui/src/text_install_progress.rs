@@ -470,6 +470,11 @@ impl State {
         }
     }
 
+    /// Move the start back, since the user also waited for the lookup.
+    pub(super) fn count_lookup(&mut self, took: Duration) {
+        self.started = self.started.checked_sub(took).unwrap_or(self.started);
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.tools.is_empty()
     }
@@ -828,6 +833,10 @@ impl InstallProgress for TextInstallProgress {
         self.state.lock().unwrap().queue_tool(key);
     }
 
+    fn count_lookup(&self, took: Duration) {
+        self.state.lock().unwrap().count_lookup(took);
+    }
+
     fn set_waiting(&self, key: &str, dependencies: Vec<String>) {
         self.state.lock().unwrap().set_waiting(key, dependencies);
     }
@@ -978,6 +987,15 @@ mod tests {
         let mut state = State::new((0..3).map(|i| (i.to_string(), format!("tool{i}@1"))));
         state.started = started;
         state
+    }
+
+    #[test]
+    fn the_summary_counts_the_lookup_before_the_session() {
+        let start = Instant::now();
+        let mut state = state(start);
+        state.count_lookup(Duration::from_secs(9));
+        let summary = state.summary_text(start + Duration::from_secs(1), &[]);
+        assert!(summary.ends_with(" in 10.0s"), "{summary}");
     }
 
     fn tool_progress(state: State) -> (Arc<Mutex<State>>, TextToolProgress) {
