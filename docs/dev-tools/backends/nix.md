@@ -309,16 +309,29 @@ linking then fails with `library not found for -liconv` or `-lresolv`. If you ne
 libraries or a compiler from nixpkgs, use a [flake's development shell](#flakes),
 where nixpkgs sets them up together.
 
-In a flake's shell made with `mkShell`, Apple's `git` stops with `error: tool 'git' not
-found`, because the shell points Apple's tools to the SDK from nixpkgs. Add `pkgs.git` to
-the shell, or use `mkShellNoCC` if you don't need a compiler.
-
 mise doesn't add apps to `/Applications`. If a package has one, open it from the
 tool's folder:
 
 ```sh
 open "$(mise where nix:alacritty)/Applications/Alacritty.app"
 ```
+
+#### Apple's `git` in a flake shell {#apple-git}
+
+A shell made with `mkShell` sets `DEVELOPER_DIR` to the Apple SDK from nixpkgs. Apple's
+own `git`, `python3`, and `swift` in `/usr/bin` can then stop with
+`error: tool 'git' not found`, as in `nix develop`. This happens if no developer folder
+was ever selected on the Mac. Select one once:
+
+```sh
+sudo xcode-select -s /Library/Developer/CommandLineTools
+```
+
+If you use Xcode, give its path instead, such as `/Applications/Xcode.app`.
+`sudo xcode-select --reset` undoes the change.
+
+Without administrator rights, add `pkgs.git` to the shell's packages, or use
+`mkShellNoCC` if you don't need a compiler from nixpkgs.
 
 ### Packages that do not work {#unsupported-packages}
 
