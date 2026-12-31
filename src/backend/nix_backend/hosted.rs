@@ -5,7 +5,7 @@ use crate::dirs;
 use crate::file::display_path;
 use jdix_index::{
     Shard,
-    feed::{Client, ClientError},
+    feed::{Client, ClientError, DamagedFile},
 };
 use jdx_err::{Result, WrapErr, ensure};
 use std::fs::{self, File};
@@ -221,6 +221,17 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
     Ok(client)
 }
 
+/// The saved file of the index that `error` is about. With a network, jdix downloads such a file
+/// again.
+fn damaged(error: &io::Error) -> Option<&Path> {
+    Some(error.get_ref()?.downcast_ref::<DamagedFile>()?.path())
+}
+
+/// Which saved file of the index is damaged, and what to do.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Damaged(String);
+
 // Only a tool's own verified bucket can establish the absence of a target. A
 // missing object on disk or a network failure must remain a lookup error.
 #[derive(Debug, thiserror::Error)]
@@ -229,6 +240,16 @@ pub(super) struct Absent;
 
 fn lookup_error(tool: &str, system: &str, error: ClientError) -> jdx_err::Report {
     match error {
+        ClientError::Io(ref io) if let Some(file) = damaged(io) => {
+            let file = display_path(file);
+            let host = ORIGIN.trim_start_matches("https://");
+            debug!("{error}");
+            Damaged(format!(
+                "{file} is damaged. mise replaces it when it can reach {host}, but not in offline \
+                 mode"
+            ))
+            .into()
+        }
         ClientError::Index(jdix_index::Error::Missing) => {
             super::catalog::unsupported(tool, system).wrap_err(Absent)
         }

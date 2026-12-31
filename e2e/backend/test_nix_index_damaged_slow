@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# A damaged file of the saved Nix index is downloaded again. Without a network, mise names it.
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
+  exit 0
+fi
+unset MISE_NIX_INDEX
+export MISE_EXPERIMENTAL=1 MISE_STATE_DIR="$PWD/state" MISE_LOCKFILE=1 MISE_LOCKFILE_MODE=generate
+chmod go-w "$HOME" "$PWD"
+# A store needs a short path. Nothing is installed here.
+MISE_NIX_ROOT=$(dirname "$HOME")/n
+export MISE_NIX_ROOT
+# A cache of its own for each command, so that each one reads the saved index.
+fresh() { echo "MISE_CACHE_DIR=$(mktemp -d "$PWD/cache.XXXXXX")"; }
+offline="HTTPS_PROXY=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 NO_PROXY='' no_proxy=''"
+
+printf '[tools]\n"nix:jq" = "latest"\n' >mise.toml
+assert_succeed "MISE_NIX_INDEX=hosted mise lock --platform $MISE_PLATFORM"
+assert_succeed "mise ls-remote nix:jq >versions"
+index=$(echo state/nix-index/*)
+cp -R "$index" good
+same() { assert_succeed "diff -r '$1' '$2'"; }
+
+for kind in roots buckets shards snapshots; do
+  for file in "$index/$kind"-*; do
+    saved="${file##*/}"
+    case $kind in
+      roots) echo more >>"$file" ;;
+      buckets) : >"$file" ;;
+      *) head -c 20 "good/$saved" >"$file" ;;
+    esac
+    cp -R "$index" damaged
+    # The file isn't used, and stays for the next run with a network.
+    locked="mise install --locked --dry-run"
+    assert_fail_contains "$(fresh) $offline $locked" "$saved is damaged. mise replaces it when it can reach nix.jdx.dev"
+    assert_fail_contains "$(fresh) MISE_OFFLINE=1 $locked" "$saved is damaged"
+    assert_fail_contains "$(fresh) MISE_OFFLINE=1 mise ls-remote nix:jq" "$saved is damaged"
+    same damaged "$index"
+    rm -r damaged
+    # Any command that asks the index replaces it.
+    case $kind in
+      roots) assert_succeed "$(fresh) $locked" ;;
+      buckets) assert_succeed "$(fresh) mise lock" ;;
+      shards) assert_succeed "$(fresh) MISE_PREFER_OFFLINE=1 mise ls-remote nix:jq" ;;
+      snapshots) assert_succeed "$(fresh) mise ls-remote nix:jq >again && cmp versions again" ;;
+    esac
+    assert_succeed "cmp 'good/$saved' '$file'"
+    assert_succeed "$(fresh) $offline $locked"
+  done
+done
+
+# These keep mise from using an older index, so nothing replaces them.
+for file in checkpoint history; do
+  echo damaged >"$index/$file"
+  assert_fail_contains "$(fresh) mise ls-remote nix:jq" "invalid checkpoint"
+  assert "cat '$index/$file'" "damaged"
+  cp "good/$file" "$index/$file"
+done
+assert_succeed "$(fresh) mise ls-remote nix:jq"
