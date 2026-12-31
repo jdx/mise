@@ -2,10 +2,13 @@
 //! unselected team folders off the target, including during a dry run.
 use super::{Declarations, Package, declarations, git};
 use crate::config::Settings;
-use crate::system::remote::{FolderSource, FolderState, RemoteHost};
+use crate::system::remote::{
+    FolderSource, FolderState, RemoteHost, archive_excludes, excluded_path,
+};
 use crate::system::remote_repository::Source;
 use indexmap::IndexMap;
 use jdx_err::{Result, bail};
+use std::path::Path;
 use std::sync::Arc;
 use tempfile::NamedTempFile;
 use tokio::sync::Mutex;
@@ -14,6 +17,9 @@ use tokio::sync::Mutex;
 struct HostFolders {
     sources: Declarations,
     envs: Vec<String>,
+    excludes: globset::GlobSet,
+    patterns: Vec<String>,
+    global: bool,
     fetches: Arc<Mutex<git::Fetches>>,
     yes: bool,
     update: bool,
@@ -37,7 +43,25 @@ pub(in crate::cli::bootstrap) fn archives(
         } else {
             &host.source
         };
-        let (sources, envs) = declarations(dir, repository.is_some(), host.mise_env.as_deref())?;
+        let files = super::manifests(repository.is_some());
+        if !files.iter().any(|name| dir.join(name).exists()) {
+            continue;
+        }
+        // Ask the same tar that sends the project which names survive.
+        // Use empty files so excluded declarations are never read.
+        let markers = tempfile::tempdir()?;
+        for name in files {
+            let path = markers.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::File::create(path)?;
+        }
+        let listing = filtered_listing(markers.path(), &host.exclude)?;
+        let files: Vec<_> = files
+            .iter()
+            .copied()
+            .filter(|name| listing.lines().any(|s| s.trim_start_matches("./") == *name))
+            .collect();
+        let (sources, envs) = declarations(dir, &files, host.mise_env.as_deref())?;
         if sources.is_empty() {
             continue;
         }
@@ -50,6 +74,9 @@ pub(in crate::cli::bootstrap) fn archives(
             Arc::new(HostFolders {
                 sources,
                 envs,
+                excludes: archive_excludes(&host.exclude)?,
+                patterns: host.exclude.clone(),
+                global: repository.is_some(),
                 yes,
                 update,
                 fetches: fetches.clone(),
@@ -80,6 +107,68 @@ fn platform_name(name: &str) -> bool {
         os,
         "linux" | "macos" | "windows" | "freebsd" | "netbsd" | "openbsd" | "android"
     )
+}
+
+impl HostFolders {
+    // Do not silently truncate a pinned tree. Check both its Git paths
+    // and the names under which the host would see the imported files.
+    fn check_tree(&self, root: &Path, name: &str, source: &str) -> Result<()> {
+        let git = git::parse(source)?;
+        let mount = Path::new(if self.global {
+            "conf.d"
+        } else {
+            ".mise/conf.d"
+        })
+        .join(name);
+        let mut entries = 0;
+        for item in walkdir::WalkDir::new(root) {
+            entries += 1;
+            let item = item?;
+            let relative = item.path().strip_prefix(root)?;
+            if excluded_path(&self.excludes, &Path::new(&git.path).join(relative))
+                || excluded_path(&self.excludes, &mount.join(relative))
+                || excluded_path(&self.excludes, relative)
+            {
+                bail!(
+                    "a remote exclusion would omit part of conf.d/{name}; cannot send an incomplete snapshot"
+                );
+            }
+        }
+        // The local tar is authoritative for platform-specific patterns.
+        // Check its listing before adding the protocol metadata (e.g.
+        // --exclude '*.json' must not remove pins.json). Git paths containing
+        // newlines and links were already rejected at export.
+        if filtered_listing(root, &self.patterns)?.lines().count() != entries {
+            bail!("remote exclusions prevent sending a complete conf.d/{name} snapshot")
+        }
+        Ok(())
+    }
+}
+
+fn filtered_listing(root: &Path, patterns: &[String]) -> Result<String> {
+    let archive = NamedTempFile::new()?;
+    let status = tar()
+        .args(["-cf", "-"])
+        .args(patterns.iter().map(|p| format!("--exclude={p}")))
+        .arg("-C")
+        .arg(root)
+        .arg(".")
+        .stdout(archive.reopen()?)
+        .status()?;
+    if !status.success() {
+        bail!("could not check remote conf.d exclusions")
+    }
+    let listing = tar().args(["-tf", "-"]).stdin(archive.reopen()?).output()?;
+    if !listing.status.success() {
+        bail!("could not list remote conf.d archive")
+    }
+    Ok(String::from_utf8(listing.stdout)?)
+}
+
+fn tar() -> std::process::Command {
+    let mut cmd = std::process::Command::new("tar");
+    cmd.env_remove("TAR_OPTIONS").env("COPYFILE_DISABLE", "1");
+    cmd
 }
 
 #[async_trait::async_trait]
@@ -117,13 +206,12 @@ impl FolderSource for HostFolders {
             package
                 .resolve(&mut fetches, &d.source, self.yes, false)
                 .await?;
+            self.check_tree(&package.tree(&d.source), name, &d.source)?;
         }
         drop(fetches);
         package.save()?;
         let archive = NamedTempFile::new()?;
-        let status = std::process::Command::new("tar")
-            .env_remove("TAR_OPTIONS")
-            .env("COPYFILE_DISABLE", "1")
+        let status = tar()
             .args(["-czf", "-", "-C"])
             .arg(temp.path())
             .arg(".")

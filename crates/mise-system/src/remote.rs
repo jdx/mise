@@ -1665,6 +1665,24 @@ pub async fn ssh(
 const MAX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SOURCE_FILES: u64 = 100_000;
 
+/// Share the source archive's exclusion rules with separately staged trees.
+pub fn archive_excludes(patterns: &[String]) -> Result<globset::GlobSet> {
+    let mut globs = globset::GlobSetBuilder::new();
+    for pattern in patterns {
+        // tar wildcards are `*`, `?` and `[..]`; globset also reads braces as
+        // alternation, which would skip files tar archives.
+        if let Ok(glob) = globset::Glob::new(&literal_braces(pattern)) {
+            globs.add(glob);
+        }
+    }
+    Ok(globs.build()?)
+}
+
+/// A match on a directory also omits all the files beneath it.
+pub fn excluded_path(globs: &globset::GlobSet, path: &Path) -> bool {
+    path.ancestors().any(|ancestor| excluded(globs, ancestor))
+}
+
 /// Whether `tar --exclude=PATTERN` would skip `relative`. GNU and BSD tar match
 /// an exclude against the member name as archived (`./a/b`) and against every
 /// trailing run of its components (`a/b`, `b`), and `*` matches `/`.
@@ -1831,15 +1849,7 @@ fn check_source(host: &RemoteHost, home: &Path, max_bytes: u64, max_files: u64) 
             canonical.display()
         );
     }
-    let mut globs = globset::GlobSetBuilder::new();
-    for exclude in &host.exclude {
-        // tar wildcards are `*`, `?` and `[..]`; globset also reads braces as
-        // alternation, which would skip files tar archives
-        if let Ok(glob) = globset::Glob::new(&literal_braces(exclude)) {
-            globs.add(glob);
-        }
-    }
-    let globs = globs.build()?;
+    let globs = archive_excludes(&host.exclude)?;
     let mut tally = SourceTally {
         bytes: 0,
         files: 0,

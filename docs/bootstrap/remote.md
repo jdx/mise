@@ -144,9 +144,12 @@ These rules decide each host's final settings:
   sends the selected files and revisions without the Git checkout or its
   credentials. Repeat runs reuse matching snapshots on the target without
   fetching them again. Pass `--update` to refresh selected folders.
-  With `--initial-user`, the account and authorized key steps
-  can also use those folders. The target account handles its own global
-  sources separately when you send a project.
+  An excluded miserc file contributes no folders. If an exclusion matches
+  part of a selected Git folder, mise stops before sending the folder.
+  With `--initial-user`, enable experimental features for both the initial
+  account and the inventory user so the account and authorized key steps
+  can use those folders. The target account handles its own global sources
+  separately when you send a project.
 - mise checks only the hosts you select, and it checks all of them, with
   command-line overrides applied, before it opens any connection. A stale entry
   you did not select does not block a run, and an invalid selected one cannot

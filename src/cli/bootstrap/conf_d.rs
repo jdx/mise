@@ -66,19 +66,22 @@ impl Conf {
     }
 }
 
+fn manifests(global: bool) -> &'static [&'static str] {
+    if global {
+        &["miserc.toml", "miserc.local.toml"]
+    } else {
+        &[".config/miserc.toml", ".miserc.toml", ".miserc.local.toml"]
+    }
+}
+
 fn declarations(
     dir: &Path,
-    global: bool,
+    files: &[&str],
     names: Option<&[String]>,
 ) -> Result<(Declarations, Vec<String>)> {
     let mut result = Declarations::new();
     let mut defaults = vec![];
     let mut sets = BTreeMap::new();
-    let files: &[&str] = if global {
-        &["miserc.toml", "miserc.local.toml"]
-    } else {
-        &[".config/miserc.toml", ".miserc.toml", ".miserc.local.toml"]
-    };
     for filename in files {
         let path = dir.join(filename);
         let Some(text) = file::read_config_to_string_if_exists(&path)? else {
@@ -317,7 +320,7 @@ struct Request {
 
 impl Request {
     fn read(dir: &Path, global: bool) -> Result<Self> {
-        let (declarations, _) = declarations(dir, global, None)?;
+        let (declarations, _) = declarations(dir, manifests(global), None)?;
         let owner = if global {
             dir.to_owned()
         } else {
