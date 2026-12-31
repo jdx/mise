@@ -825,10 +825,23 @@ pub(super) fn out_of_date(shell: &Shell, changed: &str) -> String {
 pub(super) fn left_out(attribute: &str, env: &FlakeEnv) -> Option<String> {
     let code = env.left_out();
     (!code.is_empty()).then(|| {
-        format!(
+        let mut text = format!(
             "flake shell {attribute} sets variables that run code or affect what mise trusts, applied only with --hook: {}",
             code.join(", ")
-        )
+        );
+        // What fails without it says nothing of this shell.
+        if cfg!(target_os = "linux") && code.contains(&"LD_LIBRARY_PATH") {
+            // The flake chose the name, and the user may copy the command.
+            let name = attribute.rsplit('.').next().unwrap_or_default();
+            let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+            let flake = match name {
+                "default" => "--flake".into(),
+                name if name.chars().all(is_plain) => format!("--flake=.#{name}"),
+                _ => "--flake=.#NAME".into(),
+            };
+            text.push_str(&format!(". Without LD_LIBRARY_PATH, Python packages with compiled parts, such as numpy, may not find their libraries. To set it for one command, run `mise exec {flake} --hook -- COMMAND`"));
+        }
+        text
     })
 }
 
@@ -1526,6 +1539,36 @@ mod tests {
         assert_eq!(record.told_with(&env, true).unwrap().len(), 2);
         let first = record.with_told(None).told_with(&env, false).unwrap();
         assert_eq!(first, ["PYTHONPATH", "PYTHONSTARTUP"]);
+    }
+
+    #[test]
+    fn a_left_out_library_path_says_what_may_fail() {
+        let _guard = crate::test::SettingsGuard::lock();
+        let (_tmp, dir) = root();
+        write(&dir.join("flake.nix"), "{ }");
+        let mut record = prepared(&dir, reads(&[], &[]));
+        record.variables.insert("PYTHONSTARTUP".into(), "/x".into());
+        let said = |record: &Prepared| {
+            left_out(&record.attribute, &record.env(&dir, FlakePosition::Top)).unwrap()
+        };
+        assert!(said(&record).ends_with("only with --hook: PYTHONSTARTUP"));
+        record
+            .variables
+            .insert("LD_LIBRARY_PATH".into(), "/x".into());
+        let text = said(&record);
+        assert!(text.contains("only with --hook: LD_LIBRARY_PATH, PYTHONSTARTUP"));
+        // The variable does nothing on macOS.
+        assert_eq!(text.contains("numpy"), cfg!(target_os = "linux"), "{text}");
+        #[cfg(target_os = "linux")]
+        for (name, flake) in [
+            ("default", "--flake"),
+            ("ci", "--flake=.#ci"),
+            ("a`b", "--flake=.#NAME"),
+        ] {
+            record.attribute = format!("devShells.x86_64-linux.{name}");
+            let command = format!("`mise exec {flake} --hook -- COMMAND`");
+            assert!(said(&record).ends_with(&command), "{name}");
+        }
     }
 
     #[test]

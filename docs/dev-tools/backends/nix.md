@@ -791,6 +791,28 @@ Python program, `command-not-found`.
 
 :::
 
+<span id="flake-ld-library-path"></span>
+
+**`LD_LIBRARY_PATH` needs `--hook`**, even if it only names the shell's packages. Many
+Python flakes set it for packages with compiled parts. Without it, `import numpy` can
+fail with `libstdc++.so.6: cannot open shared object file`. mise lists the variable as
+left out. To set it for one command:
+
+```sh
+mise exec --flake --hook -- python -c 'import numpy'
+```
+
+mise doesn't set it by itself because it reaches every program that starts in the
+shell, and system programs can stop working with the flake's libraries. With
+`stdenv.cc.cc.lib`, `zlib`, and `openssl` in it:
+
+- On Ubuntu 22.04 and 24.04 and Debian 12, `git` over HTTPS, `curl`, and `ssh` didn't start
+  with a nixpkgs from December 2026, which is built for a newer C library.
+- On Ubuntu 26.04, Fedora 45, and Arch Linux, everything tested worked with that nixpkgs.
+  With nixpkgs 24.11, programs such as `cmake`, `node`, and `gdb` didn't start.
+
+`--hook` has the same effect on system programs in that command.
+
 Trust a project only if you would run its packages. `mise exec`, `mise run`,
 `mise install`, `mise watch`, and `mise daemons start`
 [trust the project themselves](/security.html#implicit-trust), without a question, and

@@ -65,7 +65,7 @@ record = dict(
     attribute='devShells.default', dir=project, root=project, slot=0, reads=reads, more=False,
     index=None, variables=dict(PYTHONPATH=pythonpath, FLAKE_ONLY='flake', PYTHONSTARTUP='/x'))
 if os.environ.get('VARIABLE'):
-    record['variables'][os.environ['VARIABLE']] = project + '/lib'
+    record['variables'][os.environ['VARIABLE']] = os.environ.get('VALUE', project + '/lib')
 if os.environ.get('TOLD'):
     record['told'] = os.environ['TOLD'].split()
 key = digest(project.encode() + b'\0\0')[:32]
@@ -157,6 +157,24 @@ VARIABLE=NIX_PYTHONPATH prepare "$own"
 assert_contains "mise env -s bash" "PYTHONPATH=$own"
 assert_not_contains "mise env -s bash" "NIX_PYTHONPATH"
 assert_contains "mise hook-env -s bash 2>&1 >/dev/null" "--hook: NIX_PYTHONPATH, PYTHONSTARTUP"
+
+# LD_LIBRARY_PATH reaches the programs of the system too. It is left out, also with only a
+# package of the shell in it, and on entry mise says what may fail without it.
+VARIABLE=LD_LIBRARY_PATH VALUE=$own prepare "$own"
+assert_not_contains "mise env -s bash 2>/dev/null" "LD_LIBRARY_PATH"
+assert_contains "mise env -s bash 2>/dev/null" "PYTHONPATH=$own"
+if [[ $MISE_PLATFORM == linux-* ]]; then
+  cat >../twice.sh <<'SH'
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash)"
+[ -z "${LD_LIBRARY_PATH-}" ] || echo "set: $LD_LIBRARY_PATH" >&2
+eval "$(mise hook-env -s bash)"
+touch mise.toml
+eval "$(mise hook-env -s bash)"
+SH
+  assert "bash ../twice.sh 2>&1 >/dev/null | grep -c 'numpy.*mise exec --flake --hook -- COMMAND'" "1"
+  assert_not_contains "bash ../twice.sh 2>&1 >/dev/null" "set:"
+fi
 
 # One other entry, and the whole variable is left out.
 ln -s "$project/lib" "$own/out"
