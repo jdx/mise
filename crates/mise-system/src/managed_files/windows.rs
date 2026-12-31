@@ -960,8 +960,7 @@ impl PlannedDirectories {
             _ => path.to_path_buf(),
         };
         let is_link = || fs::symlink_metadata(&located).is_ok_and(|metadata| metadata.is_symlink());
-        // A link that a directory replaces leads nowhere any more.
-        if self.get(&located).is_some_and(|planned| planned.created) || !follow && is_link() {
+        if self.is_new(&located) || !follow && is_link() {
             return located;
         }
         fs::canonicalize(&located).unwrap_or(located)
@@ -975,6 +974,14 @@ impl PlannedDirectories {
                 && path
                     .parent()
                     .map_or(Ok(true), |parent| self.allow(parent, DELETE_CHILD))?)
+    }
+
+    /// Whether `path` is in or below a directory that the changes create. What is found there now
+    /// is behind a link that the directory replaces, so it does not count.
+    fn is_new(&self, path: &Path) -> bool {
+        self.0
+            .iter()
+            .any(|planned| planned.created && path.starts_with(&planned.path))
     }
 
     fn affect(&self, path: &Path) -> bool {
@@ -1001,7 +1008,7 @@ impl PlannedDirectories {
     /// directory that this user creates.
     fn security(&self, path: &Path) -> Result<ExpectedSecurity> {
         let planned = self.get(path);
-        let existing = if planned.is_some_and(|planned| planned.created) {
+        let existing = if self.is_new(path) {
             None
         } else {
             Entry::open(path, 0)?
@@ -1072,7 +1079,8 @@ pub(super) fn change_needs_elevation(
                 if !allows(ancestor, ADD_SUBDIRECTORY)? {
                     return Ok(true);
                 }
-                if planned.get(ancestor).is_some() || ancestor.exists() {
+                if planned.get(ancestor).is_some() || !planned.is_new(ancestor) && ancestor.exists()
+                {
                     break;
                 }
             }
@@ -1116,6 +1124,9 @@ pub(super) fn change_needs_elevation(
 
 /// Whether this user may remove everything in `directory`.
 fn tree_is_removable(directory: &Path, planned: &PlannedDirectories) -> Result<bool> {
+    if planned.is_new(directory) {
+        return Ok(true);
+    }
     let children = match fs::read_dir(directory) {
         Ok(children) => children,
         Err(error) => return Ok(error.kind() != io::ErrorKind::PermissionDenied),

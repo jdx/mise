@@ -758,13 +758,27 @@ fn a_linked_parent_is_judged_by_where_it_leads() {
     // The run changes where the link leads, or puts a directory in its place.
     let mut change = request(&real, None);
     change.directory = true;
-    change.acl = Some(read_only);
+    change.acl = Some(read_only.clone());
     planned.add(&change, &inspect_path(change.clone()).unwrap());
     assert_eq!(refused(&planned), !is_elevated());
     change.path = link.clone();
     change.acl = Some(acl());
     planned.add(&change, &PathInspection::Missing);
     assert!(!refused(&planned));
+    // What is behind the link that it replaces does not count.
+    fs::write(real.join("new"), "old").unwrap();
+    fs::create_dir(real.join("sub")).unwrap();
+    set(&real_handle, &read_only);
+    assert!(!refused(&planned));
+    for path in [link.join("new"), link.join("sub").join("file")] {
+        assert_eq!(
+            planned.locate(&path, false),
+            planned
+                .locate(&link, false)
+                .join(path.strip_prefix(&link).unwrap())
+        );
+    }
+    set(&real_handle, &acl());
 }
 
 #[test]
