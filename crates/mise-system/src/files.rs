@@ -1185,7 +1185,7 @@ impl LastWrite {
         }
     }
 
-    /// Compare the file at `target` with the digest `recorded` for it.
+    /// Compare the file at `target` with the `recorded` digest, if there is one.
     fn of(target: &Path, recorded: Option<&str>) -> Self {
         let Some(recorded) = recorded else {
             return Self::Unknown;
@@ -3576,6 +3576,27 @@ where
 /// every command in a trusted config); only `--dry-run` promises to execute
 /// nothing and therefore skips template checks entirely.
 pub fn check(config: &Config, req: &FileRequest, secrets: &SecretValues) -> Result<FileState> {
+    check_keeping_render(config, req, secrets, &mut None)
+}
+
+/// [`check`], and [`last_write`] for the same render.
+pub fn check_with_last_write(
+    config: &Config,
+    req: &FileRequest,
+    secrets: &SecretValues,
+) -> (Result<FileState>, Option<LastWrite>) {
+    let mut rendered = None;
+    let state = check_keeping_render(config, req, secrets, &mut rendered);
+    (state, last_write(req, rendered.as_deref()))
+}
+
+/// [`check`], leaving what it rendered in `rendered`.
+fn check_keeping_render(
+    config: &Config,
+    req: &FileRequest,
+    secrets: &SecretValues,
+    rendered: &mut Option<String>,
+) -> Result<FileState> {
     if req.mode == FileMode::Track {
         return Ok(FileState::Tracked);
     }
@@ -3587,12 +3608,9 @@ pub fn check(config: &Config, req: &FileRequest, secrets: &SecretValues) -> Resu
         return Ok(FileState::SourceMissing);
     }
     // render at most once per call — templates may use exec()
-    let rendered = match req.mode {
-        FileMode::Template | FileMode::Fnox if !keeps_existing(req) => {
-            Some(computed_content(config, req, secrets)?)
-        }
-        _ => None,
-    };
+    if matches!(req.mode, FileMode::Template | FileMode::Fnox) && !keeps_existing(req) {
+        *rendered = Some(computed_content(config, req, secrets)?);
+    }
     check_rendered(req, rendered.as_deref())
 }
 
@@ -4974,9 +4992,11 @@ fn load_target_state(req: &FileRequest) -> Option<TargetState> {
 /// Record `content` as what mise last wrote to `req`'s target. A record that
 /// cannot be written only costs a later `--force`, so it warns.
 fn save_target_state(req: &FileRequest, content: &str) {
-    update_target_state(req, |state| {
-        state.content_digest = Some(content_digest(content));
-    });
+    save_target_digest(req, content_digest(content));
+}
+
+fn save_target_digest(req: &FileRequest, digest: String) {
+    update_target_state(req, |state| state.content_digest = Some(digest));
 }
 
 /// Add `created` to the directories recorded as mise's for `req`'s target,
@@ -5302,9 +5322,10 @@ fn content_digest(content: &str) -> String {
 
 /// Whether the target of a copy or template entry was edited since mise last
 /// wrote it, by the check behind the marks and warnings of an apply; `None` for
-/// the other modes. `state` is what [`check`] found. A directory copy is edited
-/// when one of its files is, and unchanged only when all that exist are.
-pub fn last_write(req: &FileRequest, state: &FileState) -> Option<LastWrite> {
+/// the other modes. `rendered` is what a template writes now, when it was
+/// rendered. A directory copy is edited when one of its files is, and unchanged
+/// only when all that exist are.
+fn last_write(req: &FileRequest, rendered: Option<&str>) -> Option<LastWrite> {
     if !matches!(req.mode, FileMode::Copy | FileMode::Template) {
         return None;
     }
@@ -5313,13 +5334,7 @@ pub fn last_write(req: &FileRequest, state: &FileState) -> Option<LastWrite> {
         return Some(LastWrite::Unknown);
     }
     if req.mode == FileMode::Template {
-        return Some(match template_last_write(req) {
-            // it already holds the new render, so there is no edit to lose
-            LastWrite::Edited if *state == FileState::Applied && !keeps_existing(req) => {
-                LastWrite::Unchanged
-            }
-            last_write => last_write,
-        });
+        return Some(template_last_write(req, rendered));
     }
     let files = copy_last_writes(req);
     let any = |wanted| files.iter().any(|(_, _, found)| *found == wanted);
@@ -5332,16 +5347,27 @@ pub fn last_write(req: &FileRequest, state: &FileState) -> Option<LastWrite> {
     })
 }
 
-fn template_last_write(req: &FileRequest) -> LastWrite {
+/// How a template's target compares with what mise last wrote there. One that
+/// already holds what it renders now has no edit an apply would lose.
+fn template_last_write(req: &FileRequest, rendered: Option<&str>) -> LastWrite {
     let recorded = load_target_state(req).and_then(|state| state.content_digest);
-    LastWrite::of(&req.target, recorded.as_deref())
+    match LastWrite::of(&req.target, recorded.as_deref()) {
+        LastWrite::Edited
+            if rendered.is_some_and(|rendered| {
+                LastWrite::of(&req.target, Some(&content_digest(rendered))) == LastWrite::Unchanged
+            }) =>
+        {
+            LastWrite::Unchanged
+        }
+        last_write => last_write,
+    }
 }
 
 /// Warn before an apply replaces a template target that differs from what mise
 /// last wrote there, so the edit can be moved into the source first. Without a
 /// record nothing is known about the file, so it stays quiet.
-fn warn_if_template_target_edited(req: &FileRequest) {
-    if template_last_write(req) == LastWrite::Edited {
+fn warn_if_template_target_edited(req: &FileRequest, rendered: &str) {
+    if template_last_write(req, Some(rendered)) == LastWrite::Edited {
         warn!(
             "files: {} was edited since mise last wrote it; applying overwrites the edit. Move it into {} to keep it",
             req.target.display_user(),
@@ -5358,14 +5384,21 @@ fn save_copy_state(req: &FileRequest) {
     // this record follows every apply, so it stays current if the copy later
     // joins a group that has no record of it
     if let Ok(digest) = mise_util::hash::file_hash_sha256(&req.target, None) {
-        update_target_state(req, |state| state.content_digest = Some(digest));
+        save_target_digest(req, digest);
     }
+}
+
+/// What a record says mise put at a path of a copy entry.
+enum CopyRecord {
+    Digest(String),
+    /// a recreated symlink, by its text
+    Link(PathBuf),
 }
 
 /// What mise last wrote to the files of a copy entry, by target: the entry's
 /// own record for a single file, and what its dotfile group deployed.
-fn recorded_copy_digests(req: &FileRequest) -> HashMap<PathBuf, String> {
-    let mut digests = HashMap::new();
+fn copy_records(req: &FileRequest) -> HashMap<PathBuf, CopyRecord> {
+    let mut records = HashMap::new();
     if let Some(record) = req
         .group
         .as_deref()
@@ -5373,7 +5406,9 @@ fn recorded_copy_digests(req: &FileRequest) -> HashMap<PathBuf, String> {
     {
         for path in record.paths {
             if let Some(digest) = path.digest {
-                digests.insert(path.target, digest);
+                records.insert(path.target, CopyRecord::Digest(digest));
+            } else if let Some(text) = path.link_text {
+                records.insert(path.target, CopyRecord::Link(text));
             }
         }
     }
@@ -5383,16 +5418,16 @@ fn recorded_copy_digests(req: &FileRequest) -> HashMap<PathBuf, String> {
     if !req.source.is_dir()
         && let Some(digest) = load_target_state(req).and_then(|state| state.content_digest)
     {
-        digests.insert(req.target.clone(), digest);
+        records.insert(req.target.clone(), CopyRecord::Digest(digest));
     }
-    digests
+    records
 }
 
 /// How each file a copy entry has in place compares with what mise last wrote
 /// there, as (source, target, result). Empty when mise has no record at all. A
 /// file that already matches its source holds no edit an apply would lose.
 fn copy_last_writes(req: &FileRequest) -> Vec<(PathBuf, PathBuf, LastWrite)> {
-    let recorded = recorded_copy_digests(req);
+    let recorded = copy_records(req);
     if recorded.is_empty() {
         return vec![];
     }
@@ -5405,17 +5440,23 @@ fn copy_last_writes(req: &FileRequest) -> Vec<(PathBuf, PathBuf, LastWrite)> {
     let outgrown = outgrown_links(req).unwrap_or_default();
     pairs
         .into_iter()
-        // what is seen through a link that apply replaces is not in place
-        .filter(|(_, target)| target.symlink_metadata().is_ok() && !is_beneath(target, &outgrown))
+        // what is seen through a link that apply replaces is not in place, and
+        // a path that cannot be read may well be
+        .filter(|(_, target)| {
+            !is_beneath(target, &outgrown)
+                && !target
+                    .symlink_metadata()
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        })
         .map(|(source, target)| {
-            // a link the copy recreated has no digest, but its text tells
+            // a link that is already as the source wants it loses nothing
             if req.source.is_dir()
                 && let Ok(CopyKind::Link(text)) = copy_kind(req, &source)
                 && link_holds(&target, &text)
             {
                 return (source, target, LastWrite::Unchanged);
             }
-            let digest = recorded.get(&target).or_else(|| {
+            let record = recorded.get(&target).or_else(|| {
                 // a record keeps the spelling of an earlier apply, and Windows ignores case
                 if !cfg!(windows) {
                     return None;
@@ -5423,11 +5464,15 @@ fn copy_last_writes(req: &FileRequest) -> Vec<(PathBuf, PathBuf, LastWrite)> {
                 recorded
                     .iter()
                     .find(|(path, _)| same_path_any_case(path, &target))
-                    .map(|(_, digest)| digest)
+                    .map(|(_, record)| record)
             });
-            let last_write = match LastWrite::of(&target, digest.map(String::as_str)) {
-                LastWrite::Edited if hash(&source) == hash(&target) => LastWrite::Unchanged,
-                last_write => last_write,
+            let last_write = match record {
+                Some(CopyRecord::Link(text)) if link_holds(&target, text) => LastWrite::Unchanged,
+                Some(CopyRecord::Digest(digest)) => match LastWrite::of(&target, Some(digest)) {
+                    LastWrite::Edited if hash(&source) == hash(&target) => LastWrite::Unchanged,
+                    last_write => last_write,
+                },
+                _ => LastWrite::Unknown,
             };
             (source, target, last_write)
         })
@@ -6880,9 +6925,9 @@ pub struct ApplyOpts {
 pub struct ApplyPlan<'a> {
     todo: Vec<(&'a FileRequest, Option<String>)>,
     record_symlink_each: Vec<&'a FileRequest>,
-    /// converged templates whose ownership record is missing or stale, with
-    /// the content to record
-    record_templates: Vec<(&'a FileRequest, String)>,
+    /// converged templates and single-file copies whose record is missing or
+    /// stale, with the digest to record
+    record_digests: Vec<(&'a FileRequest, String)>,
     /// converged entries whose target is already gone but whose record
     /// still lists directories mise created that are there: an earlier
     /// prune could not remove them, so this run retries. Not a file change,
@@ -7881,7 +7926,7 @@ fn execute_layer(
                 save_symlink_each_state(req);
                 journal::commit_changes(pending);
             }
-            record_template_states(&plan.record_templates)?;
+            record_target_digests(&plan.record_digests)?;
             crate::dotfile_groups::record_applied(
                 plan.requests
                     .iter()
@@ -7931,8 +7976,10 @@ fn execute_layer(
         return Ok(true);
     }
     for (req, rendered) in &plan.todo {
-        if req.mode == FileMode::Template && rendered.is_some() {
-            warn_if_template_target_edited(req);
+        if req.mode == FileMode::Template
+            && let Some(rendered) = rendered
+        {
+            warn_if_template_target_edited(req, rendered);
         }
         warn_if_copy_targets_edited(req);
     }
@@ -8153,7 +8200,7 @@ fn execute_layer(
         return Err(err);
     }
     prune_after_apply(removals, &plan);
-    record_template_states(&plan.record_templates)?;
+    record_target_digests(&plan.record_digests)?;
     for req in plan.record_symlink_each {
         if !plan.todo.iter().any(|(todo, _)| std::ptr::eq(*todo, req)) {
             let pending = journal::begin_changes(
@@ -8232,7 +8279,7 @@ fn plan_apply_after<'a>(
     let mut broken = vec![];
     let mut conflicts = vec![];
     let mut record_symlink_each = vec![];
-    let mut record_templates = vec![];
+    let mut record_digests = vec![];
     let mut prune_leftovers = vec![];
     let mut missing_permission_targets = vec![];
     for (index, req) in requests.iter().enumerate() {
@@ -8338,8 +8385,8 @@ fn plan_apply_after<'a>(
                 if req.mode == FileMode::SymlinkEach && symlink_each_state_needs_update(req)? {
                     record_symlink_each.push(req);
                 }
-                if let Some(update) = template_state_update(req, rendered) {
-                    record_templates.push((req, update));
+                if let Some(update) = target_digest_update(req, rendered) {
+                    record_digests.push((req, update));
                 }
                 continue;
             }
@@ -8412,7 +8459,7 @@ fn plan_apply_after<'a>(
     Ok(ApplyPlan {
         todo,
         record_symlink_each,
-        record_templates,
+        record_digests,
         prune_leftovers,
         claimed_dirs,
         reconciliation: plan_symlink_each_reconciliation(active_requests, requests)?,
@@ -8613,10 +8660,22 @@ fn recheck_removal(req: &FileRequest, rendered: Option<&str>, force: bool) -> Re
     Ok(())
 }
 
-/// The ownership-record change a converged template needs, if any. Recording
-/// every template, not just `remove_empty` ones, means turning `remove_empty`
-/// on later still finds the evidence that the current file is mise's.
-fn template_state_update(req: &FileRequest, rendered: Option<String>) -> Option<String> {
+/// The digest a converged template or single-file copy must record, if any.
+/// Recording every template, not just `remove_empty` ones, means turning
+/// `remove_empty` on later still finds the evidence that the current file is
+/// mise's. A copy can match its source without a write, such as after `mise dot
+/// add` took an edit into the source; without a new record the next source
+/// would seem to overwrite that edit.
+fn target_digest_update(req: &FileRequest, rendered: Option<String>) -> Option<String> {
+    if req.mode == FileMode::Copy {
+        // what `create_if_missing` left alone may be the user's
+        if req.source.is_dir() || keeps_existing(req) {
+            return None;
+        }
+        let digest = mise_util::hash::file_hash_sha256(&req.source, None).ok()?;
+        let recorded = load_target_state(req).and_then(|state| state.content_digest);
+        return (recorded.as_ref() != Some(&digest)).then_some(digest);
+    }
     if req.mode != FileMode::Template {
         return None;
     }
@@ -8625,16 +8684,16 @@ fn template_state_update(req: &FileRequest, rendered: Option<String>) -> Option<
     if removes_target(req, Some(&rendered)) || target_state_matches(req, &rendered) {
         None
     } else {
-        Some(rendered)
+        Some(content_digest(&rendered))
     }
 }
 
-/// Journal and write the records of converged templates.
-fn record_template_states(updates: &[(&FileRequest, String)]) -> Result<()> {
-    for (req, content) in updates {
+/// Journal and write the records of converged templates and copies.
+fn record_target_digests(updates: &[(&FileRequest, String)]) -> Result<()> {
+    for (req, digest) in updates {
         let pending =
             journal::begin_changes(DOTFILES_PART, &req.target_raw, [target_state_path(req)])?;
-        save_target_state(req, content);
+        save_target_digest(req, digest.clone());
         journal::commit_changes(pending);
     }
     Ok(())
@@ -15424,7 +15483,7 @@ source = "oldrc""#,
         assert!(target_state_matches(&req, "work = true\n"));
         // converged with a current record: nothing to record
         assert_eq!(
-            template_state_update(&req, Some("work = true\n".into())),
+            target_digest_update(&req, Some("work = true\n".into())),
             None
         );
 
@@ -15435,7 +15494,7 @@ source = "oldrc""#,
         // removed: converged, and the record still holds the last write so
         // a file brought back by undo is recognised
         assert_eq!(check_rendered(&req, Some(""))?, FileState::Applied);
-        assert_eq!(template_state_update(&req, Some(String::new())), None);
+        assert_eq!(target_digest_update(&req, Some(String::new())), None);
         assert!(target_state_matches(&req, "work = true\n"));
         remove_target_state(&req)?;
         Ok(())
@@ -15447,8 +15506,8 @@ source = "oldrc""#,
         let req = template_req(dir.path(), false)?;
         file::write(&req.target, "work = true\n")?;
         assert_eq!(
-            template_state_update(&req, Some("work = true\n".into())),
-            Some("work = true\n".into())
+            target_digest_update(&req, Some("work = true\n".into())),
+            Some(content_digest("work = true\n"))
         );
         save_target_state(&req, "work = true\n");
         assert!(target_state_matches(&req, "work = true\n"));
@@ -15825,7 +15884,7 @@ source = "oldrc""#,
         let plan = ApplyPlan {
             todo: vec![],
             record_symlink_each: vec![],
-            record_templates: vec![],
+            record_digests: vec![],
             prune_leftovers: vec![&absent],
             claimed_dirs: HashSet::new(),
             reconciliation: SymlinkEachReconciliation {

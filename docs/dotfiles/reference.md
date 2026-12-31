@@ -397,8 +397,16 @@ mise dot status --json |
   mise dot apply --yes
 ```
 
-Add `or .since_last_write == "unknown"` to also stop before mise replaces a
-file it has no record of.
+To also stop before mise replaces a file it has no record of:
+
+```sh
+mise dot status --json |
+  jq -e '[.files[] | select(.state == "differs" and
+    (.since_last_write == "edited" or .since_last_write == "unknown"))] == []'
+```
+
+The status covers the config and files as they are when it runs. A hook or an
+app that changes them before the apply is not checked.
 
 ## State files {#state-files}
 
@@ -420,13 +428,13 @@ what it wrote.
 | `~/.config/mise/config.local.toml`             | `[history.origin]`, written by `mise dot origin set`                                                                                                                                                                                     |
 | `~/.config/mise/conf.d/dotfiles-tracking.toml` | Tracking entries for files that another `[dotfiles]` entry already manages                                                                                                                                                               |
 
-mise records a digest for every template target, so turning on
-`remove_empty` later still allows a safe removal. An apply that finds a target
-already identical to the rendered output records it too: that file counts as
-written by mise, and any later edit to it makes a removal a conflict. Without
-these records, mise cannot remove links or directories it created earlier,
-cannot tell its own template output from your edits, and cannot find orphaned
-group files.
+mise records a digest for every template and single-file `copy` target, so
+turning on `remove_empty` later still allows a safe removal. An apply that
+finds a target already identical to the rendered output or the source records
+it too: that file counts as written by mise, and any later edit to it makes a
+removal a conflict. Without these records, mise cannot remove links or
+directories it created earlier, cannot tell its own template output from your
+edits, and cannot find orphaned group files.
 
 ## Checkpoint contents {#what-a-checkpoint-records}
 

@@ -49,6 +49,25 @@ echo 'name=two' >"$HOME/.rendered"
 assert "since ~/.copied" "applied,unchanged"
 assert "since ~/.rendered" "applied,unchanged"
 
+# An apply that finds nothing to write records them, so the next source is an
+# ordinary update.
+assert_succeed "mise dot apply --yes"
+echo three >src
+echo 'name={{ "three" }}' >tmpl
+assert "since ~/.copied" "differs,unchanged"
+assert "since ~/.rendered" "differs,unchanged"
+
+# Only the content counts: one that matches but has other permissions holds no
+# edit, and an apply does not warn about one.
+echo four >src
+echo four >"$HOME/.copied"
+echo 'name={{ "four" }}' >tmpl
+echo 'name=four' >"$HOME/.rendered"
+chmod 600 "$HOME/.copied" "$HOME/.rendered"
+assert "since ~/.copied" "differs,unchanged"
+assert "since ~/.rendered" "differs,unchanged"
+assert_not_contains "mise dot apply --yes 2>&1" "was edited since"
+
 # An edit is still one while the source is gone.
 echo mine >"$HOME/.copied"
 mv src src.bak
@@ -88,6 +107,8 @@ assert "since ~/tree" "applied,unknown"
 echo mine >"$HOME/.seeded"
 echo mine >"$HOME/.seeded-template"
 assert "since ~/.seeded" "applied,edited"
+assert_succeed "mise dot apply --yes"
+assert "since ~/.seeded" "applied,edited"
 assert "since ~/.seeded-template" "applied,edited"
 
 # The files of a dotfile group have records: one answer for a directory, or for
@@ -120,8 +141,33 @@ assert "since ~/etc-copy/b.conf" "differs,edited"
 assert "since ~/one.conf" "differs,edited"
 assert_contains "mise dot apply --dry-run 2>&1" "1 edited since mise last wrote them"
 
-# A file the group did not deploy has no record.
+# A file that cannot be read is not taken for an unchanged one.
 echo b >"$HOME/etc-copy/b.conf"
+assert "since ~/etc-copy" "differs,unchanged"
+if [[ $(id -u) != 0 ]]; then
+  chmod 000 "$HOME/etc-copy/b.conf"
+  assert "since ~/etc-copy" "differs,unknown"
+  chmod 644 "$HOME/etc-copy/b.conf"
+fi
+
+# A link counts by its text, also when the group has only links.
+mkdir -p "$DOTS/links/tree"
+ln -s one "$DOTS/links/tree/link"
+cat <<EOT >>mise.toml
+
+[dotfile_groups.links]
+root = "links"
+mode = "copy"
+entries."~/links" = { source = "tree" }
+EOT
+assert_succeed "mise dot apply --yes ~/links"
+assert "since ~/links" "applied,unchanged"
+ln -sfn two "$DOTS/links/tree/link"
+assert "since ~/links" "differs,unchanged"
+ln -sfn mine "$HOME/links/link"
+assert "since ~/links" "differs,unknown"
+
+# A file the group did not deploy has no record.
 echo new >"$DOTS/etc/tree/new.conf"
 echo mine >"$HOME/etc-copy/new.conf"
 assert "since ~/etc-copy" "differs,unknown"

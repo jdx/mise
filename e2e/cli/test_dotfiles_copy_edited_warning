@@ -25,6 +25,18 @@ assert "cat $HOME/.copied" "three"
 echo four >src
 echo four >"$HOME/.copied"
 assert_not_contains "mise dot apply --yes 2>&1" "was edited since"
+# ...and the next source over it is an ordinary update.
+echo five >src
+assert_not_contains "mise dot apply --dry-run 2>&1" "edited since"
+assert_not_contains "mise dot apply --yes 2>&1" "was edited since"
+
+# So is the one after `mise dot add` took an edit into the source.
+echo captured >"$HOME/.copied"
+assert_succeed "mise dot add --yes ~/.copied"
+assert "cat src" "captured"
+echo six >src
+assert_not_contains "mise dot apply --dry-run 2>&1" "edited since"
+assert_not_contains "mise dot apply --yes 2>&1" "was edited since"
 
 # A target that predates mise has no record, so there is nothing to compare.
 echo other >src2

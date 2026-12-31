@@ -26,10 +26,10 @@ use crate::ui::table::MiseTable;
 /// each entry's origin and a state of `applied`, `missing`, `differs`,
 /// `source_missing`, or `tracked`. For `copy` and `template` entries,
 /// `since_last_write` is `edited` when the target was edited since mise last
-/// wrote it, `unchanged` when it was not, and `unknown` when mise has no
-/// record of it. Orphaned files appear in a separate `orphaned` array with the
-/// state `orphaned`, or `orphaned_changed` when the file was modified after it
-/// was deployed. See
+/// wrote it, `unchanged` when it was not or already matches the entry, and
+/// `unknown` when mise has no record of it or cannot compare it. Orphaned files
+/// appear in a separate `orphaned` array with the state `orphaned`, or
+/// `orphaned_changed` when the file was modified after it was deployed. See
 /// https://mise.jdx.dev/dotfiles/reference.html#status-states for every state.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
@@ -102,7 +102,12 @@ impl DotfilesStatus {
         for req in &files {
             // an absent entry that cannot be checked (a directory at the
             // target, say) is an error, not a pending removal
-            let (state, removable) = match system::files::check(&config, req, &secrets) {
+            let (state, last_write) = if self.json {
+                system::files::check_with_last_write(&config, req, &secrets)
+            } else {
+                (system::files::check(&config, req, &secrets), None)
+            };
+            let (state, removable) = match state {
                 Ok(state) => (state, true),
                 Err(err) => (FileState::Differs(format!("{err}")), false),
             };
@@ -170,7 +175,7 @@ impl DotfilesStatus {
                     "omitted": omitted,
                     "nested": nested,
                 });
-                if let Some(last_write) = system::files::last_write(req, &state) {
+                if let Some(last_write) = last_write {
                     entry["since_last_write"] = json!(last_write.as_str());
                 }
                 if let Some((_, reason)) = &unselected {
