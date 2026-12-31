@@ -328,7 +328,7 @@ pub fn argv_with_env(program: &str, args: &[String], envs: &[(String, String)]) 
 
 /// Quote words for a shell, leaving `NAME=value` assignments and `--opt=value`
 /// options readable by quoting only the value.
-fn join_quoted<S: AsRef<str>>(words: &[S]) -> String {
+pub fn join_quoted<S: AsRef<str>>(words: &[S]) -> String {
     words
         .iter()
         .map(|word| {
@@ -900,7 +900,8 @@ pub fn run_with_input_output(program: &str, args: &[String], input: &[u8]) -> Re
         .write_all(input);
     let output = child.wait_with_output()?;
     if refusal_possible {
-        std::io::stderr().write_all(&output.stderr)?;
+        // whether the helper failed matters more than whether anyone reads why
+        let _ = mise_util::output::stderr().write_all(&output.stderr);
     }
     if !output.status.success() {
         if refusal_possible && is_password_refusal(&String::from_utf8_lossy(&output.stderr)) {

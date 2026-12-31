@@ -361,8 +361,11 @@ pub async fn askpass(socket: &Path) -> Result<()> {
         bail!("the controlling mise gave no usable password");
     }
     let mut stdout = tokio::io::stdout();
-    stdout.write_all(&reply).await?;
-    stdout.flush().await?;
+    let written = async {
+        stdout.write_all(&reply).await?;
+        stdout.flush().await
+    };
+    written.await.map_err(mise_util::output::mark_closed)?;
     Ok(())
 }
 

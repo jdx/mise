@@ -1,5 +1,5 @@
 //! The logging and output macros the system modules use, as thin wrappers over `log` and
-//! `calm_io`. mise's own versions capture output in mise's tests, which these modules never read.
+//! `mise_util`. mise's own versions capture output in mise's tests, which these modules never read.
 
 macro_rules! debug {
     ($($arg:tt)*) => {{
@@ -56,19 +56,19 @@ macro_rules! deprecated_at {
     }};
 }
 
-/// Print a line to stdout, ignoring a closed pipe like `calm_io` does. Expands to `?`, so the
+/// Print a line to stdout, returning the error instead of panicking. Expands to `?`, so the
 /// caller returns a `Result` whose error converts from `std::io::Error`.
 macro_rules! miseprintln {
     () => {
-        calm_io::stdoutln!()?;
+        mise_util::stdoutln!()?;
     };
     ($($arg:tt)*) => {{
-        calm_io::stdoutln!($($arg)*)?;
+        mise_util::stdoutln!($($arg)*)?;
     }};
 }
 
 macro_rules! miseprint {
     ($($arg:tt)*) => {{
-        calm_io::stdout!($($arg)*)
+        mise_util::stdout!($($arg)*)
     }};
 }

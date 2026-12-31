@@ -21,8 +21,9 @@ Checking dotfiles can render trusted templates, which may run `exec()`.
 The rest of `[bootstrap.settings]` is not checked yet: use
 `mise bootstrap settings status`.
 
-`--missing` exits with status 1 if anything differs from the config; it
-still lists every entry.
+`--missing` exits with status 1 if anything differs from the config, or if
+an `on_change` command of a file or directory is due; it still lists every
+entry.
 
 ## Flags
 - **`-J --json`** — Output in JSON format

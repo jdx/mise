@@ -402,17 +402,26 @@ such as one that makes the system read the new file:
 ```toml
 [bootstrap.files."/etc/sysctl.d/99-inotify.conf"]
 content = "fs.inotify.max_user_watches = 524288"
-on_change = "sudo sysctl --system"
+on_change = { run = "sysctl --system", run_as = "root" }
 
 [bootstrap.files."/etc/udev/rules.d/70-keyboard.rules"]
 source = "udev/70-keyboard.rules"
-on_change = ["sudo udevadm control --reload-rules", "sudo udevadm trigger"]
+on_change = { run = ["udevadm control --reload-rules", "udevadm trigger"], run_as = "root" }
+
+[bootstrap.files."/etc/default/grub.d/50-console.cfg"]
+content = 'GRUB_CMDLINE_LINUX="console=ttyS0"'
+on_change = { run = "update-grub", run_as = "root" }
 ```
 
-The value is one command or a list of them. Commands run like
-[bootstrap hooks](/bootstrap.html#hooks): in the default inline shell, as the user
-running mise, with the same template variables. Add `sudo` to a command that
-needs root, even when the file itself is written with it. A config has to be
+The value is one command, a list of them, or a table with `run` and `run_as`.
+Commands run like [bootstrap hooks](/bootstrap.html#hooks): in the default inline
+shell, as the user running mise, with the same template variables.
+
+A command that needs root has to ask for it, even when the file itself is written
+with root. `run_as = "root"` runs the commands of the entry
+[as root](/bootstrap.html#run-as-root), the way mise writes the file: through
+`sudo`, or directly when mise already runs as root. mise versions without it
+refuse the table. A config has to be
 [trusted](/cli/trust.html) for any of this to apply.
 
 ### When `on_change` commands run
@@ -422,7 +431,7 @@ directories are written:
 
 - In `mise bootstrap`, `pre-packages` commands run before packages are
   installed, and all `on_change` commands run before the services step (so
-  before reloads and restarts that `notify` asks for).
+  before reloads and restarts that `notify` asks for, and before the firewall).
 - In `mise bootstrap files apply`, both phases apply together, and `on_change`
   commands run before `notify` reloads and restarts.
 - A command that removes a unit or rule can use `on_change` on a
@@ -452,10 +461,39 @@ The record holds the entry's path and config file, not the command. A later run
 uses the command the config declares then, so you can correct a command that
 failed, and removing `on_change` or the entry drops it.
 
+Retries also work with [`mise bootstrap remote`](/bootstrap/remote.html), which
+unpacks the project into a new directory on each run: mise tells projects apart
+by their Git origin and their path in that repository, or by their path on the
+machine you run it from when there is no origin. If that changes, a command that
+was still pending is not retried. In
+[pull mode](/bootstrap/pull.html), a failed command fails the commit, and the
+retry of that commit runs it.
+
+### See which commands are due
+
+`mise bootstrap files status`, `mise bootstrap status`, and
+`mise bootstrap plan` list each command that the next apply would run, with the
+action `run`. That covers the commands of entries that would change and the ones
+still pending from an earlier run, whose files already match:
+
+<!-- cli: skip -->
+
+```text
+$ mise bootstrap files status
+unchanged  file:/etc/default/grub.d/50-console.cfg  file mode 0644 uid 0 gid 0  file mode 0644    ~/fleet/mise.toml
+run        on-change:1                              failed or not run earlier   update-grub (as root)  ~/fleet/mise.toml
+```
+
+A command that is due counts as a difference: `status --missing` exits with
+status 1, `plan --detailed-exitcode` with status 2, and
+`mise bootstrap remote status` reports the host as drifted. In JSON, its `id`
+has the kind `on-change`, and `depends_on` names the files and directories that
+ask for it.
+
 `--dry-run` prints the commands without running them.
 `mise --no-hooks bootstrap`, the `no_hooks` setting, and safe mode run none,
-and leave them pending; their dry runs print none, as with hooks. Status, plans,
-and shell activation never run them.
+and leave them pending; their dry runs, plans, and status list none, as with
+hooks. Status, plans, and shell activation never run them.
 
 `on_change` in [`[bootstrap.services]`](/bootstrap/services.html#system-services)
 is a different key: it picks what a notification does to the service.
@@ -510,7 +548,7 @@ declarations. See
 ```sh
 mise bootstrap files status            # state of each declared path
 mise bootstrap files status --json     # the same, with origin details
-mise bootstrap files status --missing  # exit 1 if anything would change
+mise bootstrap files status --missing  # exit 1 if anything would change or run
 mise bootstrap files apply --dry-run   # print the changes without making them
 mise bootstrap files apply             # apply after a confirmation prompt
 mise bootstrap files apply --yes       # apply without prompting
@@ -606,7 +644,7 @@ contents, declare it absent with `recursive = true`.
 | `phase`        | both        | `"pre-packages"` or `"post-packages"`                                       | `"post-packages"`                                         |
 | `os`           | both        | Selector or list of selectors                                               | Every platform                                            |
 | `notify`       | both        | Names of system services in `[bootstrap.services]`                          | `[]`                                                      |
-| `on_change`    | both        | A command or list of commands to run after a change                         | `[]`                                                      |
+| `on_change`    | both        | A command, a list of commands, or a table, to run after a change            | `[]`                                                      |
 
 An absent file cannot set `source`, `content`, `block`, or `remove_empty`. A
 file without `source`, `content`, or `block` that sets no `mode`, `owner`, or

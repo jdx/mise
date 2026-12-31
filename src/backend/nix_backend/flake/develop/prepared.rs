@@ -134,7 +134,8 @@ pub(super) struct Prepared {
     slot: usize,
     variables: BTreeMap<String, String>,
     reads: Vec<Read>,
-    /// Which of `reads` the Git index had, if it decides what is in the source.
+    /// Which of `reads` the source had, if Git decides what is in it: a digest from
+    /// [Project::tracked_digest].
     index: Option<String>,
     /// The shell also depends on whole directories, the Git revision or the
     /// hash of the source, which only an evaluation compares.
@@ -392,7 +393,7 @@ impl Prepared {
             root: shell.root.clone(),
             slot,
             variables: variables.clone(),
-            index: source.project.index_digest(paths),
+            index: source.project.tracked_digest(paths),
             reads,
             // Nor does the record follow the indexes of submodules.
             more: source.reads.more || !source.project.gitlinks.is_empty(),
@@ -609,7 +610,7 @@ impl Prepared {
     pub(super) fn is_unchanged(&self, shell: &Shell) -> bool {
         self.mise == env!("CARGO_PKG_VERSION")
             && self.changed().is_none()
-            && self.has_index_of(shell)
+            && self.has_source_of(shell)
     }
 
     /// Whether an [unchanged](Self::is_unchanged) shell can still differ from
@@ -620,14 +621,15 @@ impl Prepared {
         self.more || self.reads.iter().any(listed)
     }
 
-    /// Whether Git includes the same files: `git add` and `git rm --cached`
-    /// change the source without touching them.
-    fn has_index_of(&self, shell: &Shell) -> bool {
+    /// Whether Git includes the same files and directories: `git add` and
+    /// `git rm --cached` change the source without touching them, and a directory
+    /// is only in it while a tracked file in it exists.
+    fn has_source_of(&self, shell: &Shell) -> bool {
         if !shell.in_git {
             return self.index.is_none();
         }
         let paths = self.reads.iter().map(|read| read.path.as_str());
-        self.index.is_some() && self.index == project::index_digest(&shell.root, paths)
+        self.index.is_some() && self.index == project::tracked_digest(&shell.root, paths)
     }
 
     /// Whether `last` is the same shell, from the same lock.
@@ -1043,6 +1045,51 @@ mod tests {
         let project = project(&dir, false);
         let shell = Shell::new(project.location(), false, "");
         assert!(record(&source(&project, reads(&[], &[]))).is_unchanged(&shell));
+    }
+
+    /// The files on disk don't show it: the directory itself stays.
+    #[test]
+    fn a_directory_without_its_tracked_files_needs_an_evaluation() {
+        let (_tmp, dir) = root();
+        fs::create_dir_all(dir.join("modules/deep")).unwrap();
+        track(&dir, &["flake.nix", "modules/deep/a.nix"]);
+        let shell = Shell::new(project(&dir, false).location(), false, "");
+        let prepare = || {
+            let project = project(&dir, false);
+            record(&source(&project, reads(&["modules", "modules/deep"], &[])))
+        };
+        let file = dir.join("modules/deep/a.nix");
+        let with = prepare();
+        assert!(with.is_unchanged(&shell));
+        fs::remove_file(&file).unwrap();
+        write(&dir.join("modules/deep/untracked"), "");
+        assert_eq!(with.changed(), None);
+        assert!(!with.is_unchanged(&shell));
+
+        let without = prepare();
+        assert!(without.is_unchanged(&shell));
+        write(&file, "");
+        assert_eq!(without.changed(), None);
+        assert!(!without.is_unchanged(&shell) && with.is_unchanged(&shell));
+
+        // As mise saved it before, when the index alone counted: right or wrong.
+        let mut old = with.clone();
+        let mut sha = Sha256::new();
+        for read in &old.reads {
+            sha.update(read.path.as_bytes());
+            sha.update([0, u8::from(read.path != "flake.lock")]);
+        }
+        old.index = Some(hex::encode(sha.finalize()));
+        assert!(!old.is_unchanged(&shell));
+
+        // Without Git, the source has every directory, also an empty one.
+        let plain = dir.join("modules");
+        write(&plain.join("flake.nix"), "{ }");
+        let record = prepared(&plain, reads(&["deep"], &[]));
+        fs::remove_dir_all(plain.join("deep")).unwrap();
+        assert_eq!(record.changed(), Some("deep"));
+        fs::create_dir(plain.join("deep")).unwrap();
+        assert_eq!(record.changed(), None);
     }
 
     #[test]

@@ -1012,6 +1012,7 @@ impl Bootstrap {
                 !skip.contains(&BootstrapPart::Firewall),
                 !skip.contains(&BootstrapPart::Settings) && !in_user_part,
                 true,
+                false,
                 system::managed_files::PlannedPrincipals::CheckedByFilesStep,
             )
             .await?;

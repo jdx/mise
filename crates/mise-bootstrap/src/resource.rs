@@ -101,6 +101,10 @@ impl fmt::Display for ResourceId {
     }
 }
 
+/// The kind of a command that a changed file or directory asks for with
+/// `on_change`, planned with [`ResourceAction::Run`] only while it is due.
+pub const ON_CHANGE_KIND: &str = "on-change";
+
 /// The operation needed to converge a resource.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,7 +113,8 @@ pub enum ResourceAction {
     Update,
     Remove,
     Noop,
-    /// A command that runs on every bootstrap and cannot be diffed, such as a hook.
+    /// A command, which cannot be diffed: a hook, which runs on every bootstrap,
+    /// or an `on_change` command that is due.
     Run,
     Unknown,
 }
@@ -178,6 +183,13 @@ impl ResourcePlan {
             hook_phase: None,
             needs_sudo: false,
         }
+    }
+
+    /// Whether a bootstrap has something to do here that it does not do on
+    /// every run: a change to make, or an `on_change` command to run.
+    pub fn is_pending(&self) -> bool {
+        self.action.is_change()
+            || self.action == ResourceAction::Run && self.id.kind == ON_CHANGE_KIND
     }
 
     /// The action as a plan table shows it, with the changes that need sudo

@@ -50,7 +50,11 @@ impl Lsp {
         };
         // The server blocks on stdin, so keep it off the async runtime's worker threads.
         tokio::task::spawn_blocking(move || {
-            mise_lsp::serve(options, std::io::stdin().lock(), std::io::stdout().lock())
+            mise_lsp::serve(
+                options,
+                std::io::stdin().lock(),
+                mise_util::output::stdout(),
+            )
         })
         .await??;
         Ok(())

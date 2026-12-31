@@ -43,7 +43,7 @@ pub fn print(table: &mut Table, no_headers: bool) -> Result<()> {
         .map(str::trim_end)
         .collect::<Vec<_>>()
         .join("\n");
-    calm_io::stdoutln!("{trimmed}")?;
+    mise_util::stdoutln!("{trimmed}")?;
     Ok(())
 }
 
@@ -130,7 +130,7 @@ impl MiseTable {
             let line = line.strip_prefix(' ').unwrap_or(line);
             let line = re.replacen(line, 1, "$1");
             let line = line.trim_end();
-            calm_io::stdoutln!("{line}")?;
+            mise_util::stdoutln!("{line}")?;
         }
         Ok(())
     }

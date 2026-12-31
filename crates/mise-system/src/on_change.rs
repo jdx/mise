@@ -27,16 +27,29 @@ use mise_util::file;
 use crate::hooks;
 use crate::host::Config;
 use crate::managed_files::{
-    ApplyReport, ManagedDirectoryRequest, ManagedFileRequest, ManagedState, OnChange,
+    ApplyBatches, ApplyReport, ManagedDirectoryRequest, ManagedFilePhase, ManagedFileRequest,
+    ManagedState, OnChange, preview_on_change,
 };
+use crate::merge_records::config_identity;
+use crate::resources::{ON_CHANGE_KIND, ResourceAction, ResourceId, ResourceOrigin, ResourcePlan};
 
 const VERSION: u32 = 1;
 
-/// An entry with `on_change`: the config that declares it and its target.
+/// An entry with `on_change`: the config that declares it, by the name it has
+/// in every run (see [`config_identity`]), and its target.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Entry {
-    pub(crate) config: PathBuf,
-    pub(crate) path: PathBuf,
+    config: PathBuf,
+    path: PathBuf,
+}
+
+impl Entry {
+    pub(crate) fn new(config: &Path, path: &Path) -> Self {
+        Self {
+            config: config_identity(config),
+            path: path.to_path_buf(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -152,11 +165,7 @@ pub async fn run(
     }
     let mut pending = read_after_writes(&path, dry_run);
     // an unreadable record may hide pending commands, so do not report success
-    let declares = files.iter().any(|file| !file.on_change.commands.is_empty())
-        || directories
-            .iter()
-            .any(|directory| !directory.on_change.commands.is_empty());
-    if !dry_run && declares {
+    if !dry_run && declares(files, directories) {
         load(&path).wrap_err_with(|| {
             format!(
                 "on_change: cannot tell which commands are pending in {}",
@@ -184,27 +193,12 @@ pub async fn run(
     }
 
     // render everything first, so a broken template runs nothing
-    let mut rendered = vec![];
-    for due in &due {
-        let what = format!("[{}].\"{}\" on_change", due.table, due.entry.path.display());
-        let commands = due
-            .on_change
-            .commands
-            .iter()
-            .map(|command| {
-                if due.on_change.rendered {
-                    return Ok(command.clone());
-                }
-                hooks::render_command(config, command, &due.entry.config, dry_run, &what)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        rendered.push(commands);
-    }
+    let rendered = render(config, &due, dry_run)?;
     let shell = hooks::inline_shell()?;
     let order = merge(&rendered);
     if dry_run {
-        for command in order {
-            miseprintln!("{} {}", shell.join(" "), shell_words::quote(&command));
+        for Command { run, as_root } in order {
+            miseprintln!("{}", hooks::command_line(&shell, &run, as_root));
         }
         return Ok(());
     }
@@ -215,12 +209,12 @@ pub async fn run(
             "{}",
             hooks::hook_header(
                 None,
-                &command,
+                &command.run,
                 settings.verbose,
                 hooks::truncate_width(&settings)
             )
         );
-        hooks::execute(&shell, &command)
+        hooks::execute(&shell, &command.run, command.as_root)
             .await
             .wrap_err("on_change command failed; it runs again on the next apply")?;
         succeeded.insert(command);
@@ -237,9 +231,139 @@ pub async fn run(
     Ok(())
 }
 
+/// The commands [`run`] would run for `files` and `directories` as they are
+/// now, in order, as resources of the kind [`ON_CHANGE_KIND`]. There are none
+/// when nothing is due, or when `enabled` is false.
+pub fn plans(
+    config: &Config,
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+    batches: ApplyBatches,
+    enabled: bool,
+) -> Result<Vec<ResourcePlan>> {
+    if !enabled || !declares(files, directories) {
+        return Ok(vec![]);
+    }
+    let path = default_path();
+    let recorded = match load(&path) {
+        Ok(recorded) => recorded,
+        // the apply fails on it too
+        Err(err) => {
+            return Ok(vec![ResourcePlan::new(
+                ResourceId::new(ON_CHANGE_KIND, "pending"),
+                format!("unknown ({}: {err:#})", path.display()),
+                "no pending commands",
+                ResourceAction::Unknown,
+            )]);
+        }
+    };
+    let phases = match batches {
+        ApplyBatches::One => vec![None],
+        ApplyBatches::PerPhase => vec![
+            Some(ManagedFilePhase::PrePackages),
+            Some(ManagedFilePhase::PostPackages),
+        ],
+    };
+    let mut plans = vec![];
+    for phase in phases {
+        let in_batch = |entry: ManagedFilePhase| phase.is_none_or(|phase| phase == entry);
+        let files = files
+            .iter()
+            .filter(|file| in_batch(file.phase))
+            .cloned()
+            .collect::<Vec<_>>();
+        let directories = directories
+            .iter()
+            .filter(|directory| in_batch(directory.phase))
+            .cloned()
+            .collect::<Vec<_>>();
+        let report = preview_on_change(&files, &directories)?;
+        let mut pending = recorded.clone();
+        pending.retain(|entry, _| !report.skipped.contains(entry));
+        let due = due(&files, &directories, &report.changed, None, &pending);
+        let rendered = render(config, &due, true)?;
+        for (index, command) in merge(&rendered).into_iter().enumerate() {
+            let sources = due
+                .iter()
+                .zip(&rendered)
+                .filter(|(_, commands)| commands.contains(&command))
+                .map(|(due, _)| due)
+                .collect::<Vec<_>>();
+            let current = if sources
+                .iter()
+                .any(|due| report.changed.contains(&due.entry))
+            {
+                "not run"
+            } else {
+                "failed or not run earlier"
+            };
+            let name = match phase {
+                Some(phase) => format!("{}:{}", phase.as_str(), index + 1),
+                None => (index + 1).to_string(),
+            };
+            let mut plan = ResourcePlan::new(
+                ResourceId::new(ON_CHANGE_KIND, name),
+                current,
+                hooks::planned_command(&command.run, command.as_root),
+                ResourceAction::Run,
+            );
+            plan.phase = phase;
+            plan.origin = sources.first().map(|due| due.origin.clone());
+            plan.depends_on = sources
+                .iter()
+                .map(|due| ResourceId::new(due.kind, due.entry.path.to_string_lossy()))
+                .collect();
+            plans.push(plan);
+        }
+    }
+    Ok(plans)
+}
+
+/// Whether any entry has `on_change`.
+fn declares(files: &[ManagedFileRequest], directories: &[ManagedDirectoryRequest]) -> bool {
+    files.iter().any(|file| !file.on_change.commands.is_empty())
+        || directories
+            .iter()
+            .any(|directory| !directory.on_change.commands.is_empty())
+}
+
+/// A rendered command. The same one with and without root is two commands.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Command {
+    run: String,
+    as_root: bool,
+}
+
+/// The commands of each of `due`, with their templates rendered.
+fn render(config: &Config, due: &[Due<'_>], dry_run: bool) -> Result<Vec<Vec<Command>>> {
+    due.iter()
+        .map(|due| {
+            let what = format!("[{}].\"{}\" on_change", due.table, due.entry.path.display());
+            due.on_change
+                .commands
+                .iter()
+                .map(|command| {
+                    let run = if due.on_change.rendered {
+                        command.clone()
+                    } else {
+                        hooks::render_command(config, command, &due.origin.config, dry_run, &what)?
+                    };
+                    Ok(Command {
+                        run,
+                        as_root: due.on_change.as_root,
+                    })
+                })
+                .collect()
+        })
+        .collect()
+}
+
 struct Due<'a> {
     table: &'static str,
+    /// the resource kind of the entry
+    kind: &'static str,
     entry: Entry,
+    origin: &'a ResourceOrigin,
     on_change: &'a OnChange,
     /// the write to drop once the commands succeed: this apply's own for an
     /// entry it changed, so another apply's later write stays
@@ -267,8 +391,8 @@ fn due<'a>(
     absent.sort_by_key(|directory| std::cmp::Reverse(depth(directory)));
     let directory = |directory: &'a ManagedDirectoryRequest| {
         (
-            "bootstrap.directories",
-            &directory.origin.config,
+            ("bootstrap.directories", "directory"),
+            &directory.origin,
             &directory.path,
             &directory.on_change,
         )
@@ -278,19 +402,16 @@ fn due<'a>(
         .map(directory)
         .chain(files.iter().map(|file| {
             (
-                "bootstrap.files",
-                &file.origin.config,
+                ("bootstrap.files", "file"),
+                &file.origin,
                 &file.path,
                 &file.on_change,
             )
         }))
         .chain(absent.into_iter().map(directory))
         .filter(|(_, _, _, on_change)| !on_change.commands.is_empty())
-        .filter_map(|(table, config, path, on_change)| {
-            let entry = Entry {
-                config: config.clone(),
-                path: path.clone(),
-            };
+        .filter_map(|((table, kind), origin, path, on_change)| {
+            let entry = Entry::new(&origin.config, path);
             let changed = changed.contains(&entry);
             let id = recorded
                 .filter(|_| changed)
@@ -298,7 +419,9 @@ fn due<'a>(
                 .or_else(|| pending.get(&entry).cloned());
             (changed || pending.contains_key(&entry)).then_some(Due {
                 table,
+                kind,
                 entry,
+                origin,
                 on_change,
                 id,
             })
@@ -308,7 +431,7 @@ fn due<'a>(
 
 /// Each command of `lists` once, keeping the order within every list where the
 /// lists agree on one: `[a, reload]` and `[b, reload]` run `a`, `b`, `reload`.
-fn merge(lists: &[Vec<String>]) -> Vec<String> {
+fn merge<T: Clone + Ord>(lists: &[Vec<T>]) -> Vec<T> {
     let mut lists = lists
         .iter()
         .map(|list| {
@@ -320,7 +443,7 @@ fn merge(lists: &[Vec<String>]) -> Vec<String> {
                 .collect::<VecDeque<_>>()
         })
         .collect::<Vec<_>>();
-    let mut out: Vec<String> = vec![];
+    let mut out: Vec<T> = vec![];
     loop {
         for list in &mut lists {
             while list.front().is_some_and(|command| out.contains(command)) {
@@ -328,7 +451,7 @@ fn merge(lists: &[Vec<String>]) -> Vec<String> {
             }
         }
         let heads = || lists.iter().filter_map(|list| list.front().copied());
-        let waits = |head: &String| {
+        let waits = |head: &T| {
             lists
                 .iter()
                 .any(|list| list.iter().skip(1).any(|c| *c == head))
@@ -368,24 +491,21 @@ fn forget_undeclared(config: &Config, path: &Path, before: &Snapshot) {
                 let files = bootstrap
                     .files
                     .into_iter()
-                    .filter(|(_, file)| !file.on_change.is_empty())
+                    .filter(|(_, file)| !file.on_change.commands.is_empty())
                     .map(|(target, _)| target);
                 let directories = bootstrap
                     .directories
                     .into_iter()
-                    .filter(|(_, directory)| !directory.on_change.is_empty())
+                    .filter(|(_, directory)| !directory.on_change.commands.is_empty())
                     .map(|(target, _)| target);
                 for target in files.chain(directories) {
                     // a target this OS cannot resolve is one it never records
                     if let Ok(path) = crate::managed_files::absolute_target(&target) {
-                        declared.insert(Entry {
-                            config: config.clone(),
-                            path,
-                        });
+                        declared.insert(Entry::new(&config, &path));
                     }
                 }
             }
-            loaded.insert(config);
+            loaded.insert(config_identity(&config));
         }
     }
     update(path, |pending| {

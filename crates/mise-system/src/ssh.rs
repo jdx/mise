@@ -1355,7 +1355,7 @@ pub fn read_privileged_authorized_keys_from_stdin() -> Result<()> {
             read_ssh_file(&account.home.join(".ssh").join("authorized_keys"))
         })
         .collect::<Result<Vec<_>>>()?;
-    calm_io::stdoutln!("{}", serde_json::to_string(&contents)?)?;
+    mise_util::stdoutln!("{}", serde_json::to_string(&contents)?)?;
     Ok(())
 }
 
