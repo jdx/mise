@@ -462,6 +462,22 @@ impl OperationScope {
         Ok(writer.starting_head.as_deref() == expected)
     }
 
+    /// Takes the protective checkpoint again for a plan made inside this
+    /// operation, which [`Self::starting_head_is`] then judges like the first
+    /// one: against the head found before the checkpoint.
+    pub(crate) fn protect_again(&self) -> Result<()> {
+        if let Some(shared) = self.writer() {
+            let mut writer = lock_unpoisoned(&shared);
+            writer.starting_head = writer
+                .store
+                .repo()
+                .map(|repo| repo.ref_oid(super::shadow::HistoryRepo::HISTORY_REF))
+                .transpose()?
+                .flatten();
+        }
+        self.recapture_before(&[])
+    }
+
     /// Retakes the protective checkpoint, replacing the earlier one, when
     /// files changed between it and the verified plan.
     pub(crate) fn recapture_before(&self, paths: &[PathBuf]) -> Result<()> {

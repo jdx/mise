@@ -82,7 +82,7 @@ pub struct ApplyOutcome {
 
 /// One path of a pull's plan: a row of the `--dry-run` table, and an
 /// element of its `--json` form.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct PlanEntry {
     #[serde(serialize_with = "serialize_path")]
     pub path: PathBuf,
@@ -811,9 +811,11 @@ impl Applying<'_> {
         let scope = &self.scope;
         let ready = self.ready;
         if !scope.starting_head_is(planned_head.as_deref())? {
-            return Err(stale(
-                "local saved history changed since planning; nothing was applied; run pull again",
-            ));
+            let current = repo.ref_oid(HistoryRepo::HISTORY_REF)?;
+            return Err(match (planned_head, &current) {
+                (Some(planned), Some(current)) => stale_between(repo, planned, current)?,
+                _ => stale(vec![]),
+            });
         }
         if let (Some(tree), Some(local)) = (self.inventory_tree, planned_head) {
             let heads = super::graph::Heads::read(repo)?;
@@ -865,19 +867,14 @@ impl Applying<'_> {
                 restored = saved.write(repo, &restored)?;
             }
             if restored != planned_tree {
-                return Err(stale(
-                    "local files were saved after enrollment planning; retry pull",
-                ));
+                return Err(stale_between(repo, &planned_tree, &restored)?);
             }
             // Do not let a divergent text merge or a stale resolution differ
             // from the complete tree that will be adopted.
             for step in ready {
                 if repo.restored_object_at(tree, &step.pending.branch_path)? != step.pending.object
                 {
-                    return Err(stale(format!(
-                        "{} changed in the complete repository merge; reconcile again",
-                        display_path(&step.path)
-                    )));
+                    return Err(stale(vec![display_path(&step.path)]));
                 }
             }
             let candidate = heads
@@ -1097,19 +1094,49 @@ impl Applying<'_> {
     /// as a failure stopped the watcher's automatic applies until someone
     /// pulled by hand, though all it had hit was a save landing while it
     /// planned.
-    fn is_stale_before_first_write(&self, error: &jdx_err::Report) -> bool {
-        !self.fresh_adoption
-            && self.touched.is_empty()
-            && error.downcast_ref::<StalePlan>().is_some()
+    fn stale_before_first_write(&self, error: &jdx_err::Report) -> Option<StalePlan> {
+        if self.fresh_adoption || !self.touched.is_empty() {
+            return None;
+        }
+        error.downcast_ref::<StalePlan>().cloned()
     }
 
-    fn finish_planned_again(self, error: &jdx_err::Report) {
-        self.scope.finish(
-            Some(format!("{error:#}")),
-            Some(Summary {
-                message: Some("apply planned again: history changed while planning".into()),
-            }),
-        );
+    /// Hands the operation back for the next plan. Its lock stays held, so no
+    /// other operation saves in between.
+    ///
+    /// **A choice to take the repository's version survives this operation's
+    /// own checkpoint.** A choice is bound to the saved version it was made
+    /// against, and that checkpoint just saved the edits it replaces: the next
+    /// plan would drop the choice, and could then merge those edits with the
+    /// repository's version instead of taking it. Only a file that is still
+    /// exactly what the choice was made for keeps it, and only when nobody
+    /// else saved in between.
+    fn plan_again(self, status: &mut SyncStatus) -> Result<OperationScope> {
+        let pull = self.pull;
+        if self.scope.starting_head_is(pull.planned_head.as_deref())? {
+            let head = pull.repo.ref_oid(HistoryRepo::HISTORY_REF)?;
+            let report = super::share::current(pull.repo, pull.tracked)?;
+            let saved = report.objects();
+            for (branch_path, choice) in &mut status.resolutions {
+                let Some(path) = pull.roots.locate(branch_path).path().map(Path::to_path_buf)
+                else {
+                    continue;
+                };
+                if !choice.take_remote || saved.get(branch_path) != choice.live.as_ref() {
+                    continue;
+                }
+                choice.local = choice.live.clone();
+                choice.local_mode = saved_permissions(
+                    pull.repo,
+                    head.as_deref(),
+                    branch_path,
+                    choice.live.as_ref(),
+                    &path,
+                )?;
+            }
+            run::write_status(pull.state_dir, status)?;
+        }
+        Ok(self.scope)
     }
 
     /// Restores what was written and pauses sharing until the failure is looked at.
@@ -1330,12 +1357,83 @@ fn refuse_untracked_choices(
     Ok(())
 }
 
+/// How often one pull plans before it gives up on files that keep changing.
+const MAX_PLANS: usize = 3;
+
+/// How one plan of a pull ended.
+enum Attempt {
+    Done(ApplyOutcome),
+    /// Nothing was written: the plan no longer matched local history.
+    Stale(StalePlan),
+}
+
+/// Applies incoming changes, planning again when local history moved under the
+/// plan.
+///
+/// **A pull's own protective checkpoint can make its plan stale.** Starting
+/// the operation saves every unsaved edit, also those in files the pull does
+/// not write. A plan made before that would drop them from the merged history,
+/// so it is never applied. The file can change before every pull (a shell
+/// history that records the pull itself), so running the command again met the
+/// same refusal each time. The next plan is made on top of that checkpoint,
+/// under the same operation.
 pub(crate) async fn apply_locked_with_scope(
     store: &Store,
     tracked: &TrackedSet,
     req: &ApplyRequest,
     mut operation_scope: Option<OperationScope>,
 ) -> Result<ApplyOutcome> {
+    let mut shown = None;
+    for plan in 1..=MAX_PLANS {
+        let replanning = plan > 1;
+        let attempt = apply_once(
+            store,
+            tracked,
+            req,
+            &mut operation_scope,
+            replanning,
+            &mut shown,
+        )
+        .await;
+        let result = match attempt {
+            Ok(Attempt::Stale(stale)) if plan < MAX_PLANS => {
+                if !req.automatic {
+                    info!("history: {stale} changed while this pull was planned; planning again");
+                }
+                continue;
+            }
+            Ok(Attempt::Stale(stale)) => Err(jdx_err::err!(
+                "{stale} kept changing while this pull was planned; nothing was applied. Close the program that writes there, then run `mise dot pull` again"
+            )),
+            Ok(Attempt::Done(outcome)) => Ok(outcome),
+            Err(error) => Err(error),
+        };
+        // A later plan that ended without a transaction (a conflict, a held
+        // path, files that keep changing) leaves the operation of the first
+        // one open.
+        if replanning && let Some(scope) = operation_scope.take() {
+            scope.finish(
+                result.as_ref().err().map(|error| format!("{error:#}")),
+                Some(Summary {
+                    message: Some("history changed while planning; nothing was applied".into()),
+                }),
+            );
+        }
+        return result;
+    }
+    unreachable!("the last plan always returns")
+}
+
+/// Plans and applies once. A stale plan leaves its operation in
+/// `operation_scope` for the next one; `shown` is the plan printed last.
+async fn apply_once(
+    store: &Store,
+    tracked: &TrackedSet,
+    req: &ApplyRequest,
+    operation_scope: &mut Option<OperationScope>,
+    replanning: bool,
+    shown: &mut Option<Vec<PlanEntry>>,
+) -> Result<Attempt> {
     if !req.paths.is_empty() {
         bail!("partial pulls are not supported: apply the complete setup without PATH arguments");
     }
@@ -1364,10 +1462,10 @@ pub(crate) async fn apply_locked_with_scope(
     }
     refuse_untracked_choices(tracked, &status, req, &Roots::current())?;
     if req.automatic && status.application_failure.is_some() {
-        return Ok(ApplyOutcome {
+        return Ok(Attempt::Done(ApplyOutcome {
             held: status.pending_applications.len().max(1),
             ..Default::default()
-        });
+        }));
     }
     run::refresh_with_interaction(
         store,
@@ -1394,7 +1492,9 @@ pub(crate) async fn apply_locked_with_scope(
         run::write_status(state_dir, &status)?;
     }
     if !status.conflicts.is_empty() {
-        return pull.pause_for_conflicts(&status, &decisions);
+        return pull
+            .pause_for_conflicts(&status, &decisions)
+            .map(Attempt::Done);
     }
 
     if let Some(tree) = &inventory_tree {
@@ -1417,7 +1517,7 @@ pub(crate) async fn apply_locked_with_scope(
             }
             info!("history: nothing to apply");
         }
-        return Ok(ApplyOutcome {
+        return Ok(Attempt::Done(ApplyOutcome {
             plan: skipped
                 .iter()
                 .map(|(path, reason)| {
@@ -1425,7 +1525,7 @@ pub(crate) async fn apply_locked_with_scope(
                 })
                 .collect(),
             ..Default::default()
-        });
+        }));
     }
 
     let holds = pull.find_holds(&status, &steps)?;
@@ -1450,24 +1550,25 @@ pub(crate) async fn apply_locked_with_scope(
         skipped: &skipped,
     };
     let entries = plan.entries();
-    if !req.automatic && !req.json {
+    if !req.automatic && !req.json && shown.as_ref() != Some(&entries) {
         plan_table(&entries).print()?;
+        *shown = Some(entries.clone());
     }
     if req.dry_run {
         if !req.plan_only && !req.json {
             miseprintln!("history: dry run; nothing was changed");
         }
-        return Ok(ApplyOutcome {
+        return Ok(Attempt::Done(ApplyOutcome {
             plan: entries,
             ..Default::default()
-        });
+        }));
     }
     if ready.is_empty() && !((fresh_adoption || inventory_tree.is_some()) && held.is_empty()) {
         if req.automatic {
-            return Ok(ApplyOutcome {
+            return Ok(Attempt::Done(ApplyOutcome {
                 held: held.len(),
                 ..Default::default()
-            });
+            }));
         }
         bail!("nothing can be applied until the held paths are decided");
     }
@@ -1475,6 +1576,12 @@ pub(crate) async fn apply_locked_with_scope(
     // the transaction
     let reload = crate::history::config::reload_commands()?;
     let scope = if let Some(scope) = operation_scope.take() {
+        if replanning {
+            // The files this plan replaces may have changed since the first
+            // checkpoint: protect them as they are now, as a new operation
+            // would.
+            scope.protect_again()?;
+        }
         scope
     } else if req.automatic {
         OperationScope::begin_automatic_apply().await?
@@ -1503,12 +1610,12 @@ pub(crate) async fn apply_locked_with_scope(
         adopted_head: None,
     };
     match applying.run() {
-        Ok(()) => applying.record_success(&mut status),
-        Err(error) if applying.is_stale_before_first_write(&error) => {
-            applying.finish_planned_again(&error);
-            Err(error)
-        }
+        Ok(()) => applying.record_success(&mut status).map(Attempt::Done),
         Err(error) => {
+            if let Some(stale) = applying.stale_before_first_write(&error) {
+                *operation_scope = Some(applying.plan_again(&mut status)?);
+                return Ok(Attempt::Stale(stale));
+            }
             applying.record_failure(&error, &mut status)?;
             Err(error)
         }
@@ -1723,20 +1830,37 @@ impl std::fmt::Display for UnusableLive {
 impl std::error::Error for UnusableLive {}
 
 /// The plan no longer matches local history, found before anything was
-/// written: planning again is the whole remedy.
-#[derive(Debug)]
-pub(super) struct StalePlan(String);
+/// written: planning again is the whole remedy. Holds the files that changed.
+#[derive(Clone, Debug)]
+struct StalePlan(Vec<String>);
 
 impl std::fmt::Display for StalePlan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        const NAMED: usize = 3;
+        if self.0.is_empty() {
+            return f.write_str("the saved setup");
+        }
+        f.write_str(&self.0[..self.0.len().min(NAMED)].join(", "))?;
+        match self.0.len().saturating_sub(NAMED) {
+            0 => Ok(()),
+            more => write!(f, " and {more} more"),
+        }
     }
 }
 
 impl std::error::Error for StalePlan {}
 
-fn stale(reason: impl Into<String>) -> jdx_err::Report {
-    jdx_err::Report::new(StalePlan(reason.into()))
+fn stale(changed: Vec<String>) -> jdx_err::Report {
+    jdx_err::Report::new(StalePlan(changed))
+}
+
+/// A stale plan, naming what differs between the history it was made for and
+/// the one found.
+fn stale_between(repo: &HistoryRepo, planned: &str, found: &str) -> Result<jdx_err::Report> {
+    let changes = crate::history::checkpoint::changes_between(repo, planned, found)?;
+    Ok(stale(
+        [changes.added, changes.modified, changes.removed].concat(),
+    ))
 }
 
 /// Each of these names the path, because a blanket resolution repeats the

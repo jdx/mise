@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A pull whose plan goes stale before it writes anything is planned again; it
 # does not pause sharing. Here another operation saves while the pull waits
-# for it, and the watcher's automatic apply must still go through afterwards.
+# for it: the pull goes through and the saved edit stays.
 require_cmd git
 export MISE_HISTORY_NOTIFY=false
 # the assertions read info-level messages, whatever level the runner forwards
@@ -56,9 +56,8 @@ assert_contains "cat $pulled" "waiting for another history operation"
 wait "$capture"
 status=0
 wait "$pull" || status=$?
-assert_not "echo $status" "0"
-assert_contains "cat $pulled" "changed since planning"
+assert "echo $status" "0"
+assert_contains "cat $pulled" "~/.other changed while this pull was planned; planning again"
 
-assert "cat $second/.native" "v1"
-assert_succeed "b dot watch --once"
 assert "cat $second/.native" "v2"
+assert "cat $second/.other" "edited"
