@@ -485,11 +485,9 @@ fn runs_unchanged(in_system_store: bool) -> bool {
     #[cfg(target_os = "linux")]
     let possible = {
         let _ = in_system_store;
-        // Where jdix looks for it.
-        ["/usr/bin/bwrap", "/run/current-system/sw/bin/bwrap"]
-            .iter()
-            .find(|path| Path::new(path).exists())
-            .is_some_and(|path| mounts_project(std::process::Command::new(path)))
+        mounts_project(std::process::Command::new(
+            jdix_core::host_program::BUBBLEWRAP.path(),
+        ))
     };
     #[cfg(not(target_os = "linux"))]
     let possible = in_system_store;
@@ -656,6 +654,8 @@ mod tests {
             named(&format!("copying: {object}: {file}")).unwrap(),
             "demo-1.0"
         );
+        let single = format!("/m/{hash}-demo.bin");
+        assert_eq!(named(&format!("{single}: {single}")).unwrap(), "demo.bin");
         // Rather none than a wrong one.
         assert_eq!(named(&file), None);
         assert_eq!(named(&format!("/m/{hash}-de: {file}")), None);
