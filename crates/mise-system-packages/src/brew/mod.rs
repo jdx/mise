@@ -429,7 +429,7 @@ impl BrewManager {
         let mpr = MultiProgressReport::get();
         // overall [cur/total] header above the per-formula clx jobs, same as
         // tool installs (no-op when only one formula is being installed)
-        let batch = mpr.init_package_footer("brew", to_pour.len());
+        let batch = mpr.init_footer(Some("brew"), to_pour.len());
         let pkg_versions = to_pour
             .iter()
             .map(|rf| rf.formula.pkg_version())
@@ -575,7 +575,7 @@ impl BrewManager {
                 }
             };
             finish_package(&mpr, &**pr, version, completed.len() + 1, to_pour.len());
-            batch.advance();
+            batch.advance(1);
             completed.insert(index);
             caveats.add(
                 format!("brew:{}", rf.formula.name),
@@ -629,7 +629,7 @@ impl BrewManager {
             }
             return Err(err);
         }
-        batch.finish();
+        batch.finish(true);
         // a glibc poured in this run repoints <prefix>/lib/ld.so at it
         prefix::setup_linux_runtime()?;
         Ok(())

@@ -80,6 +80,8 @@ CLX_PROTOCOL_VERSION=1 CLX_PROGRESS_FD=9 CLX_PARENT_ID=root mise run stale 9>reg
 # the task name belongs to the task.
 MISE_CLX=ci MISE_CLX_EVENTS=naked mise -C . check --silent >out
 assert_contains "cat naked" '"label":"Tests"'
+MISE_CLX=ci MISE_CLX_EVENTS=separated mise check -- --silent >out
+assert_contains "cat separated" '"label":"Tests"'
 export MISE_CLX=ci MISE_CLX_EVENTS=unexpected
 mise run -S stale
 mise run -o silent stale

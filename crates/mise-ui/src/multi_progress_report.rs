@@ -23,25 +23,26 @@ pub struct MultiProgressReport {
 /// Only the outer batch owns the shared counter. A cask may install its
 /// formula dependencies through a nested Brew batch.
 #[must_use]
-pub struct PackageBatch<'a> {
+#[derive(Default)]
+pub struct InstallBatch<'a> {
     owner: Option<&'a MultiProgressReport>,
 }
 
-impl PackageBatch<'_> {
-    pub fn advance(&self) {
+impl InstallBatch<'_> {
+    pub fn advance(&self, n: usize) {
         if let Some(report) = self.owner {
-            report.footer_inc(1);
+            report.footer_inc(n);
         }
     }
 
-    pub fn finish(mut self) {
+    pub fn finish(mut self, success: bool) {
         if let Some(report) = self.owner.take() {
-            report.footer_finish(true);
+            report.footer_finish(success);
         }
     }
 }
 
-impl Drop for PackageBatch<'_> {
+impl Drop for InstallBatch<'_> {
     fn drop(&mut self) {
         if let Some(report) = self.owner {
             report.footer_finish(false);
@@ -380,36 +381,24 @@ impl MultiProgressReport {
         }
     }
 
-    pub fn init_footer(&self, dry_run: bool, _message: &str, total_count: usize) {
-        self.start_header(dry_run, None, total_count);
+    pub(crate) fn has_active_footer(&self) -> bool {
+        *self.total_count.lock().unwrap() != 0
     }
 
-    pub fn init_package_footer(&self, manager: &str, total_count: usize) -> PackageBatch<'_> {
-        PackageBatch {
-            owner: self
-                .start_header(false, Some(manager), total_count)
-                .then_some(self),
-        }
-    }
-
-    fn start_header(&self, dry_run: bool, manager: Option<&str>, total_count: usize) -> bool {
+    pub fn init_footer(&self, manager: Option<&str>, total_count: usize) -> InstallBatch<'_> {
         // Even a single cask without a visible header owns the display
         // until its dependencies and its own install have finished.
         let mut total = self.total_count.lock().unwrap();
         if *total != 0 || total_count == 0 {
-            return false;
+            return InstallBatch::default();
         }
         *total = total_count;
         drop(total);
         progress_trace!("init_footer: total_count={}", total_count);
 
-        if total_count <= 1 || self.quiet {
-            return true;
-        }
-
         // Create header job showing overall progress (only in progress UI mode)
         // Left-aligned, colored header with "mise VERSION by @jdx" and cur/total count
-        if self.use_progress_ui && !dry_run {
+        if total_count > 1 && self.use_progress_ui {
             use crate::style;
 
             // Build colored header text parts
@@ -439,10 +428,10 @@ impl MultiProgressReport {
                 .start();
             *self.header_job.lock().unwrap() = Some(job);
         }
-        true
+        InstallBatch { owner: Some(self) }
     }
 
-    pub fn footer_inc(&self, n: usize) {
+    fn footer_inc(&self, n: usize) {
         if n == 0 {
             return;
         }
@@ -461,7 +450,7 @@ impl MultiProgressReport {
         }
     }
 
-    pub fn footer_finish(&self, success: bool) {
+    fn footer_finish(&self, success: bool) {
         let total = *self.total_count.lock().unwrap();
         let completed = *self.completed_count.lock().unwrap();
 
@@ -508,21 +497,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nested_formula_batches_leave_cask_counts_alone() {
+    fn early_tool_error_releases_the_footer_for_the_next_install() {
         let report = MultiProgressReport::new();
+        {
+            let tools = report.init_footer(None, 1);
+            tools.advance(1);
+            // Return without finish(), as on a failed pre-install hook.
+        }
+        let packages = report.init_footer(Some("brew"), 3);
+        packages.advance(1);
+        assert_eq!(*report.total_count.lock().unwrap(), 3);
+        assert_eq!(*report.completed_count.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn nested_formula_batches_leave_cask_counts_alone() {
+        let report = Arc::new(MultiProgressReport::new());
         for count in [1, 2] {
-            let casks = report.init_package_footer("cask", count);
-            let deps = report.init_package_footer("brew", 2);
-            deps.advance();
-            deps.advance();
-            deps.finish();
+            let casks = report.init_footer(Some("cask"), count);
+            // A Brew source build can install Ruby through the toolset.
+            let tools = std::iter::once(("ruby".to_string(), "ruby".to_string()));
+            assert!(crate::install_progress::install_progress(&report, tools).is_none());
+            let ruby = report.init_footer(None, 1);
+            ruby.advance(1);
+            ruby.finish(true);
+            let deps = report.init_footer(Some("brew"), 2);
+            deps.advance(1);
+            deps.advance(1);
+            deps.finish(true);
             assert_eq!(*report.total_count.lock().unwrap(), count);
             assert_eq!(*report.completed_count.lock().unwrap(), 0);
             for _ in 0..count {
-                casks.advance();
+                casks.advance(1);
             }
             assert_eq!(*report.completed_count.lock().unwrap(), count);
-            casks.finish();
+            casks.finish(true);
             assert_eq!(*report.total_count.lock().unwrap(), 0);
         }
     }

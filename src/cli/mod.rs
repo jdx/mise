@@ -1202,6 +1202,14 @@ pub(crate) fn progress_label(args: &[String]) -> Option<&'static str> {
                 "bootstrap" => label = Some("mise bootstrap"),
                 _ => return None,
             },
+            // With a separator, `mise TASK -- ARGS` binds the task on
+            // the root command instead of inserting a run subcommand.
+            Event::Arg { value, .. } if label.is_none() => {
+                if parser.double_dash_seen() || matches!(value, b"help" | b"-h" | b"--help") {
+                    return None;
+                }
+                label = Some("mise run");
+            }
             Event::Flag { flag, value, .. } => {
                 let names = flag.longs();
                 // CLI values override environment defaults. Global logging

@@ -646,7 +646,7 @@ impl BrewCaskManager {
             return Ok(());
         }
         let mpr = MultiProgressReport::get();
-        let batch = mpr.init_package_footer(self.manager.label(), pkgs.len());
+        let batch = mpr.init_footer(Some(self.manager.label()), pkgs.len());
         let prestaged = prestage_archives(pkgs, mode, &mpr, self.manager, manager_options).await;
         for (index, pkg) in pkgs.iter().enumerate() {
             let pr: Box<dyn SingleReport> =
@@ -658,7 +658,7 @@ impl BrewCaskManager {
             {
                 Ok(version) => {
                     super::finish_package(&mpr, &*pr, version, index + 1, pkgs.len());
-                    batch.advance();
+                    batch.advance(1);
                 }
                 Err(err) => {
                     pr.finish_with_icon("failed".to_string(), ProgressIcon::Error);
@@ -666,7 +666,7 @@ impl BrewCaskManager {
                 }
             }
         }
-        batch.finish();
+        batch.finish(true);
         Ok(())
     }
 
