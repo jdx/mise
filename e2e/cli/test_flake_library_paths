@@ -62,7 +62,7 @@ reads = [
 ]
 record = dict(
     format=1, mise=version, conditions=os.environ.get('CONDITIONS', ''), drv=drv,
-    attribute='devShells.default', dir=project, root=project, slot=0, reads=reads, more=False,
+    attribute='devShells.default', dir=project, root=project, store=root, slot=0, reads=reads, more=False,
     index=None, variables=dict(PYTHONPATH=pythonpath, FLAKE_ONLY='flake', PYTHONSTARTUP='/x'))
 if os.environ.get('VARIABLE'):
     record['variables'][os.environ['VARIABLE']] = os.environ.get('VALUE', project + '/lib')
