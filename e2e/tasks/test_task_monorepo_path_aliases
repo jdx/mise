@@ -155,13 +155,17 @@ run = 'echo toml-ran'
 depends = ["//f:hello", "//f:hi"]
 run = 'echo caller-ran'
 
-# `taken` is also an alias of `other`: the name wins, as it does under the full path.
+# `taken` is also an alias of `other` and `unrelated`: the name wins, as it does under the full path.
 [tasks.other]
 alias = "taken"
 run = 'echo other-ran'
 
 [tasks.taken]
 run = 'echo taken-ran'
+
+[tasks.unrelated]
+alias = "//files:taken"
+run = 'echo unrelated-ran'
 
 [tasks."dotted.sh"]
 run = 'echo dotted-ran'

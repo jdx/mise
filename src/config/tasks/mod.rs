@@ -550,14 +550,12 @@ fn add_path_aliases(tasks: &mut BTreeMap<String, Task>, path_aliases: &BTreeMap<
     let mut added = Vec::new();
     for (key, task) in tasks.iter() {
         let task_path = split_monorepo_name(&task.name).map(|(path, _)| path);
-        // A bare alias belongs to the task's own project. Another task of that project may have
-        // it as its name, and a name wins over an alias (see `build_task_ref_map`).
+        // A bare alias belongs to the task's own project.
         let bare_aliases = task
             .aliases
             .iter()
             .filter(|alias| !alias.starts_with("//") && !is_workspace_project_task(alias))
-            .filter_map(|alias| Some((task_path?, alias.as_str())))
-            .filter(|(path, alias)| !tasks.contains_key(&format!("//{path}:{alias}")));
+            .filter_map(|alias| Some((task_path?, alias.as_str())));
         let own_names = split_monorepo_name(&task.name)
             .into_iter()
             .flat_map(shorten)
@@ -567,6 +565,9 @@ fn add_path_aliases(tasks: &mut BTreeMap<String, Task>, path_aliases: &BTreeMap<
             .iter()
             .filter_map(|alias| split_monorepo_name(alias))
             .chain(bare_aliases)
+            // Another task may have the alias as its name, and a name wins over an alias (see
+            // `build_task_ref_map`).
+            .filter(|(path, alias)| !tasks.contains_key(&format!("//{path}:{alias}")))
             .flat_map(shorten)
             .collect_vec();
         if !own_names.is_empty() || !aliases.is_empty() {
