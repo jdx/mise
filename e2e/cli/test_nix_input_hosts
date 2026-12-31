@@ -188,6 +188,57 @@ forget
 assert_fail_contains "MISE_OFFLINE=1 mise nix eval path:." "offline mode"
 assert_empty "$requests"
 
+# A large input is unpacked in the cache, or in memory if the cache can't be used for that.
+mkdir ../large ../elsewhere
+head -c 9000000 /dev/urandom >../src/data/value
+tar -C ../src -czf "$www/files.example.org/large.tar.gz" data
+cat >../large/flake.nix <<NIX
+{
+  inputs.large = { url = "https://files.example.org/large.tar.gz"; flake = false; };
+  outputs = { self, large }: { };
+}
+NIX
+inputs="$MISE_CACHE_DIR/nix-inputs"
+for state in "mkdir -m 700" "mkdir -m 500" "mkdir -m 755" "ln -s $PWD/../elsewhere"; do
+  forget
+  rm -f ../large/flake.lock
+  mkdir "$MISE_CACHE_DIR"
+  $state "$inputs"
+  assert_succeed "MISE_TRUSTED_CONFIG_PATHS=$PWD/../large mise nix lock path:../large"
+  assert_contains "cat ../large/flake.lock" "narHash"
+  assert_empty "ls -A $inputs/"
+done
+
+# The same if the disk would have too little space left, also for an evaluation.
+cat >../large/flake.nix <<NIX
+{
+  inputs.large = { url = "https://files.example.org/large.tar.gz"; flake = false; };
+  outputs = { self, large }: {
+    packages.$system.default = derivation {
+      name = "large"; system = "$system"; builder = "/none";
+      hash = builtins.hashFile "sha256" "\${large}/value";
+    };
+  };
+}
+NIX
+for free in 0 1000000000000000000; do
+  export MISE_NIX_TEST_KEEP_FREE=$free
+  forget
+  rm -f ../large/flake.lock
+  : >../proxy/requests
+  assert_succeed "MISE_TRUSTED_CONFIG_PATHS=$PWD/../large mise nix lock path:../large"
+  [ "$free" = 0 ] && lock=$(cat ../large/flake.lock)
+  assert "cat ../large/flake.lock" "$lock"
+  assert_empty "ls -A $inputs/"
+  drv=$(MISE_TRUSTED_CONFIG_PATHS="$PWD/../large" mise nix eval path:../large)
+  [ "$free" = 0 ] && expected=$drv
+  assert "echo '$drv'" "$expected"
+  assert "ls -A $inputs/ | grep -c ." "1"
+  # Once for each of the two, and again in memory.
+  assert "$requests | grep -c large.tar.gz" "$([ "$free" = 0 ] && echo 2 || echo 4)"
+done
+unset MISE_NIX_TEST_KEEP_FREE
+
 # The other commands go the same way. The builder does not exist.
 commands=("nix build path:." "exec --flake=path:. -- true")
 if [[ $MISE_PLATFORM_OS != linux ]] || bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then

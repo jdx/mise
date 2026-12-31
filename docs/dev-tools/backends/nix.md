@@ -739,6 +739,10 @@ else about you:
   If your computer can reach another host directly, add that host to `no_proxy`.
   `mise nix lock` does use the proxy, and the proxy then decides what it reaches.
 
+mise unpacks large archives in its cache folder and not in memory. While it does, one
+needs about twice its unpacked size there. If less than 1 GiB of the disk would stay
+free, or mise can't write there, it unpacks them in memory instead.
+
 #### Separate pins below a dependency {#separate-pins}
 
 A dependency can say in its `flake.nix` that an input of its own dependency

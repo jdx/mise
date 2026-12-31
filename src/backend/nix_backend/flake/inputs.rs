@@ -8,18 +8,35 @@ use std::io::{self, Read};
 
 pub(super) fn fetch_pinned(lock: &str, cache: &Cache, offline: bool) -> Result<FetchedSources> {
     use sha2::{Digest, Sha256};
-    let mut send = transport(offline);
-    Ok(FetchedSources::fetch_with(
-        lock,
-        Sha256::digest(lock).into(),
-        cache,
-        |request: &Request<'_>| {
-            if !offline {
-                resolve_progress::status("downloading nixpkgs (only the first time)");
-            }
-            send(request)
-        },
-    )?)
+    Ok(or_in_memory(cache, || {
+        let mut send = transport(offline);
+        FetchedSources::fetch_with(
+            lock,
+            Sha256::digest(lock).into(),
+            cache,
+            |request: &Request<'_>| {
+                if !offline {
+                    resolve_progress::status("downloading nixpkgs (only the first time)");
+                }
+                send(request)
+            },
+        )
+    })?)
+}
+
+/// Fetch large inputs through files in `cache`, or in memory if that fails. The files are
+/// gone by then, and what is in the cache already is not fetched again.
+fn or_in_memory<T>(
+    cache: &Cache,
+    mut fetch: impl FnMut() -> Result<T, BuildError>,
+) -> Result<T, BuildError> {
+    match fetch() {
+        Err(BuildError::Io(err)) if cache.use_memory() => {
+            debug!("fetching flake inputs again in memory: {err}");
+            fetch()
+        }
+        result => result,
+    }
 }
 
 pub(super) fn fetch(project: &LocalFlake, cache: &Cache, offline: bool) -> Result<FetchedSources> {
@@ -39,12 +56,13 @@ pub(super) fn fetch_for(
     let mut unchecked = sandboxed && !offline;
     let mut refused = None;
     let fetched = fetch_with(project, cache, |request| {
-        if std::mem::take(&mut unchecked)
+        if unchecked
             && let Err(error) = super::sandbox::check()
         {
             refused = Some(error);
             return Err(io::Error::other("the sandbox does not work here"));
         }
+        unchecked = false;
         send(request)
     });
     match refused {
@@ -56,9 +74,9 @@ pub(super) fn fetch_for(
 fn fetch_with(
     project: &LocalFlake,
     cache: &Cache,
-    send: impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>>,
+    mut send: impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>>,
 ) -> Result<FetchedSources> {
-    let fetched = project.fetch_with(cache, send);
+    let fetched = or_in_memory(cache, || project.fetch_with(cache, &mut send));
     fetched.map_err(|err| {
         let input = failed_input(project.lock(), &err);
         let err = jdx_err::Report::from(err);
