@@ -248,8 +248,9 @@ pub(crate) struct Bootstrap {
     /// would change and asks again, or stops there with `--dry-run`. A role is an
     /// environment or a set from `[env_sets]`. Without `-E`, `MISE_ENV` or a
     /// default in the repository or your global config, mise offers those the
-    /// repository has. One given with `-E` that it does not have is an error. `--yes` does not answer these questions, and
-    /// without a terminal nothing runs. See
+    /// repository has. One given with `-E` that neither it nor your own config
+    /// has is an error. `--yes` does not answer these questions, and without a
+    /// terminal nothing runs. See
     /// https://mise.jdx.dev/bootstrap/from-repository.html#review.
     #[usage(long, requires = "from")]
     review: bool,

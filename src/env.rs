@@ -492,8 +492,8 @@ fn split_env_names(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// The environments named by `-E`, `None` when there are none.
-/// The environments named by `-E`, before set names expand.
+/// The environments named by `-E`, before set names expand. `None` when there
+/// are none.
 pub fn arg_environment(args: &[String]) -> Option<Vec<String>> {
     let arg_defs = HashSet::from(["--profile", "-P", "--env", "-E"]);
 

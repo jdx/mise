@@ -97,6 +97,12 @@ output="$(answer n "$review -E mac,mine")" && fail "declining did not fail"
 assert_contains_text "$output" "mac, mine"
 rm ~/.config/mise/config.mine.toml
 
+# A default in a directory above the checkout counts, so there is no menu.
+mkdir above
+echo 'env = ["mac"]' >above/.miserc.toml
+output="$(answer n "mise bootstrap --from $source_repo --from-dir $PWD/above/checkout --review")" && fail "declining did not fail"
+grep -qE "role +mac" <<<"$output" || fail "the default above the checkout did not count"
+
 # Declining the second: it was previewed, and nothing was applied.
 output="$(answer yn "$review -E mac")" && fail "declining did not fail"
 assert_contains_text "$output" "none of these changes were made"
@@ -134,3 +140,24 @@ git -C "$source_repo" commit -q --allow-empty -m "dev setup"
 output="$(answer yy "$review -E mac")"
 assert_contains_text "$output" "dev setup"
 assert "git -C '$checkout' log -1 --format=%s" "dev setup"
+
+# A branch that is not checked out moves there without its older files, and
+# keeps commits of its own. Local edits stay, and are mentioned.
+echo mine >"$checkout/untracked"
+output="$(answer yy "mise bootstrap --from '$source_repo?ref=main' --from-dir $checkout --review -E mac")"
+assert_contains_text "$output" "third setup"
+assert_contains_text "$output" "has local edits"
+assert "git -C '$checkout' log -1 --format=%s" "third setup"
+assert "git -C '$checkout' symbolic-ref --short HEAD" "main"
+git -C "$checkout" -c user.name=me -c user.email=me@example.com commit -q --allow-empty -m "own commit"
+git -C "$checkout" switch -q dev
+output="$(answer y "mise bootstrap --from '$source_repo?ref=main' --from-dir $checkout --review -E mac")" && fail "a commit of the checkout was dropped"
+assert_contains_text "$output" "has commits of its own"
+assert "git -C '$checkout' log -1 --format=%s main" "own commit"
+
+# Git runs a filter to compare a changed file, so that waits for the yes too.
+printf '* filter=own\n' >"$checkout/.gitattributes"
+git -C "$checkout" config filter.own.clean "touch ~/filtered; cat"
+touch "$checkout/mise.toml"
+output="$(answer n "$review -E mac")" && fail "declining did not fail"
+assert_fail "test -e ~/filtered"

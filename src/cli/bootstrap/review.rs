@@ -43,15 +43,19 @@ pub(super) fn require_terminal() -> Result<()> {
 }
 
 /// Selects the role, shows what was checked out and asks whether to load it.
+/// `run_dir` is where the setup will run, which can differ from `checkout`.
 /// `None` when the answer was no.
 pub(super) async fn approve_source(
     url: &str,
     git_ref: Option<&str>,
     checkout: &Path,
     config_dir: Option<&Path>,
-    edited: bool,
+    run_dir: &Path,
 ) -> Result<Option<Role>> {
-    let machine = miserc::machine_environments(config_dir.is_some());
+    // as the run sees it: the files above it count too
+    let run_dir = std::path::absolute(run_dir)?;
+    let run_dir = dunce::canonicalize(&run_dir).unwrap_or(run_dir);
+    let machine = miserc::machine_environments(&run_dir, config_dir.is_some());
     let miserc = read_miserc(checkout, config_dir, &machine);
     let roles = find_roles(checkout, config_dir, &miserc);
     let args = crate::env::ARGS.read().unwrap().clone();
@@ -62,6 +66,8 @@ pub(super) async fn approve_source(
             if !miserc.unread
                 && !roles.contains_key(name)
                 && !machine.env_sets.contains_key(name)
+                && !machine.above.env_sets.contains_key(name)
+                && !has_config_above(&run_dir, name)
                 // the run loads the config of this machine too
                 && !crate::config::machine_has_environment_file(name, config_dir.is_some())
                 && !has_unlisted_config(checkout, config_dir, &miserc, name)
@@ -87,10 +93,20 @@ pub(super) async fn approve_source(
 
     let commit = Commit::read(checkout)?;
     let signature = match github_repository(url) {
-        Some(repo) => match fetch_commit(&repo, &commit.sha).await {
-            Ok(remote) => remote.signature(),
-            Err(err) => format!("could not be checked: {}", printable(&format!("{err:#}"))),
-        },
+        Some(repo) => {
+            let url = commit_api_url(&repo, &commit.sha);
+            // a mirror's answer is not GitHub's
+            if mise_util::versions_host::github_api_url_is_replaced(&url) {
+                "not checked: url_replacements sends GitHub's API elsewhere".to_string()
+            } else {
+                match fetch_commit(&url).await {
+                    Ok(remote) => remote.signature(),
+                    Err(err) => {
+                        format!("could not be checked: {}", printable(&format!("{err:#}")))
+                    }
+                }
+            }
+        }
         None => "not checked: the repository is not on github.com".to_string(),
     };
     let mut lines = vec![
@@ -113,12 +129,6 @@ pub(super) async fn approve_source(
         ),
         ("signature", signature),
     ];
-    if edited {
-        lines.push((
-            "local edits",
-            "yes: files in your checkout differ from its commit".to_string(),
-        ));
-    }
     lines.push((
         "role",
         match &role {
@@ -265,6 +275,8 @@ fn read_miserc(
 
     let global_env = global.env.or(machine.env.clone());
     let global_env_conf_d = global.env_conf_d.or(machine.env_conf_d);
+    let project_env = project.env.or(machine.above.env.clone());
+    let project_env_conf_d = project.env_conf_d.or(machine.above.env_conf_d);
     let mut env_sets = global.env_sets;
     for (name, members) in project.env_sets {
         let taken = machine.env_sets.contains_key(&name)
@@ -273,7 +285,7 @@ fn read_miserc(
             env_sets.entry(name).or_insert(members);
         }
     }
-    let env = match (global_env, project.env) {
+    let env = match (global_env, project_env) {
         (Some(global), Some(project)) => {
             let names: IndexSet<String> = global.into_iter().chain(project).collect();
             Some(names.into_iter().collect())
@@ -283,7 +295,7 @@ fn read_miserc(
     Miserc {
         env,
         env_sets,
-        env_conf_d: crate::env::env_conf_d_given(project.env_conf_d.or(global_env_conf_d)),
+        env_conf_d: crate::env::env_conf_d_given(project_env_conf_d.or(global_env_conf_d)),
         global_env_conf_d: crate::env::env_conf_d_given(global_env_conf_d),
         unread,
     }
@@ -333,7 +345,7 @@ fn environment_files(
 ) -> Vec<(String, String)> {
     let mut found = vec![];
     let mut scan = |dir: &Path, env_of: &dyn Fn(&str) -> Option<String>| {
-        for file_name in file_names(&checkout.join(dir)) {
+        for file_name in file_names(checkout, dir) {
             if let Some(env) = env_of(&file_name) {
                 found.push((env, dir.join(&file_name).display().to_string()));
             }
@@ -350,7 +362,7 @@ fn environment_files(
         }
         let conf_d = dir.join("conf.d");
         // the loader skips hidden folders and fragments
-        for name in file_names(&checkout.join(&conf_d)) {
+        for name in file_names(checkout, &conf_d) {
             if name.starts_with('.') {
                 continue;
             }
@@ -380,9 +392,41 @@ fn env_of_fragment(file_name: &str) -> Option<String> {
     (!any.is_empty() && !any.starts_with('.')).then(|| format!("{env}{local}"))
 }
 
-/// Empty for anything but a directory that can be read.
-fn file_names(dir: &Path) -> Vec<String> {
-    dir.read_dir()
+/// Whether a project directory above `run_dir`, which the run loads as well,
+/// has a config file for the environment `name`.
+fn has_config_above(run_dir: &Path, name: &str) -> bool {
+    let prefixes = [
+        "mise",
+        ".mise",
+        ".config/mise",
+        "mise/config",
+        ".mise/config",
+        ".config/mise/config",
+    ];
+    run_dir.ancestors().skip(1).any(|dir| {
+        prefixes.iter().any(|prefix| {
+            ["toml", "local.toml"]
+                .iter()
+                .any(|suffix| dir.join(format!("{prefix}.{name}.{suffix}")).is_file())
+        })
+    })
+}
+
+/// The names in the directory `dir` of the checkout. Empty for anything but a
+/// directory that can be read, and for one that a link puts outside the
+/// checkout, since its names are not the repository's.
+fn file_names(checkout: &Path, dir: &Path) -> Vec<String> {
+    let inside = |real: &PathBuf| {
+        checkout
+            .canonicalize()
+            .is_ok_and(|root| real.starts_with(root))
+    };
+    checkout
+        .join(dir)
+        .canonicalize()
+        .ok()
+        .filter(inside)
+        .and_then(|dir| dir.read_dir().ok())
         .into_iter()
         .flatten()
         .flatten()
@@ -433,7 +477,7 @@ fn has_unlisted_config(
         .iter()
         .any(|(env, _)| *env == local)
         || config_dirs(config_dir).iter().any(|(dir, _)| {
-            file_names(&checkout.join(dir).join("conf.d"))
+            file_names(checkout, &dir.join("conf.d"))
                 .iter()
                 .any(|file| {
                     !file.starts_with('.')
@@ -531,12 +575,14 @@ struct Account {
     login: String,
 }
 
-async fn fetch_commit(repo: &str, sha: &str) -> Result<RemoteCommit> {
-    let api_url = crate::github::API_URL;
-    let url = format!("{api_url}/repos/{repo}/commits/{sha}");
-    let headers = crate::github::get_headers(&url, api_url)?;
+fn commit_api_url(repo: &str, sha: &str) -> String {
+    format!("{}/repos/{repo}/commits/{sha}", crate::github::API_URL)
+}
+
+async fn fetch_commit(url: &str) -> Result<RemoteCommit> {
+    let headers = crate::github::get_headers(url, crate::github::API_URL)?;
     crate::http::HTTP_FETCH
-        .json_with_headers(&url, &headers)
+        .json_with_headers(url, &headers)
         .await
 }
 
@@ -705,6 +751,30 @@ mod tests {
         let miserc = read_miserc(dir.path(), None, &MachineEnvironments::default());
         assert!(miserc.unread);
         assert_eq!(miserc.env, None);
+
+        write(
+            outside.path(),
+            &["mise.secret.toml", "mise/config.secret.toml"],
+        );
+        let miserc = Miserc::default();
+        assert!(find_roles(dir.path(), None, &miserc).is_empty());
+        let config_dir = Some(Path::new(".config/mise"));
+        assert!(find_roles(dir.path(), config_dir, &miserc).is_empty());
+    }
+
+    #[test]
+    fn config_above_the_run_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            &["mise.mine.toml", "a/.config/mise/config.b.local.toml"],
+        );
+        let run_dir = dir.path().join("a/not-there-yet");
+        assert!(has_config_above(&run_dir, "mine"));
+        assert!(has_config_above(&run_dir, "b"));
+        assert!(!has_config_above(&run_dir, "mnie"));
+        // the run's own directory is the checkout, which is looked at apart
+        assert!(!has_config_above(dir.path(), "mine"));
     }
 
     #[test]
@@ -735,6 +805,18 @@ mod tests {
         assert_eq!(
             read_miserc(dir.path(), None, &machine).env,
             names(&["base", "mac"])
+        );
+
+        // a default above the checkout counts only if the repository has none
+        machine.above.env = names(&["above"]);
+        assert_eq!(
+            read_miserc(dir.path(), None, &machine).env,
+            names(&["base", "mac"])
+        );
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_miserc(empty.path(), None, &machine).env,
+            names(&["base", "above"])
         );
 
         // a config directory is the global one, with its own local file

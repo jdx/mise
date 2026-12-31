@@ -343,18 +343,28 @@ pub(crate) fn get_global_env_conf_d() -> Option<bool> {
     global()?.env_conf_d
 }
 
-/// The system and global miserc settings, without project files.
-/// What the miserc files outside any project say about environments.
+/// What the miserc files of the machine say about environments.
 #[derive(Debug, Default)]
 pub struct MachineEnvironments {
     pub env: Option<Vec<String>>,
     pub env_sets: indexmap::IndexMap<String, Vec<String>>,
     pub env_conf_d: Option<bool>,
+    /// What the project files above the directory of the run say. A file in the
+    /// directory itself wins over them.
+    pub above: EnvironmentsAbove,
 }
 
-/// [`MachineEnvironments`] of the system and global files, or of the system
-/// file alone for a run that gets another global config directory.
-pub fn machine_environments(system_only: bool) -> MachineEnvironments {
+#[derive(Debug, Default)]
+pub struct EnvironmentsAbove {
+    pub env: Option<Vec<String>>,
+    pub env_sets: indexmap::IndexMap<String, Vec<String>>,
+    pub env_conf_d: Option<bool>,
+}
+
+/// [`MachineEnvironments`] for a run in `dir`, which need not exist yet. With
+/// `system_only`, the run gets another global config directory, so the files of
+/// the current one are left out.
+pub fn machine_environments(dir: &Path, system_only: bool) -> MachineEnvironments {
     let settings = if super::Settings::no_config() {
         MisercSettings::default()
     } else if system_only {
@@ -363,14 +373,30 @@ pub fn machine_environments(system_only: bool) -> MachineEnvironments {
     } else {
         load_global_miserc_settings()
     };
+    let above = match dir.parent() {
+        Some(parent) if !super::Settings::no_config() => {
+            let files = find_miserc_files(Some(parent))
+                .into_iter()
+                .filter(|path| !path.parent().is_some_and(is_global_miserc_dir))
+                .collect();
+            load_miserc_files(files).unwrap_or_default()
+        }
+        _ => MisercSettings::default(),
+    };
     let _ = take_tera_accessed_files();
     MachineEnvironments {
         env: settings.env,
         env_sets: settings.env_sets.unwrap_or_default(),
         env_conf_d: settings.env_conf_d,
+        above: EnvironmentsAbove {
+            env: above.env,
+            env_sets: above.env_sets.unwrap_or_default(),
+            env_conf_d: above.env_conf_d,
+        },
     }
 }
 
+/// The system and global miserc settings, without project files.
 fn global() -> Option<&'static MisercSettings> {
     if super::Settings::no_config() {
         return None;

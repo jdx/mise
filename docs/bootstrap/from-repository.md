@@ -137,21 +137,23 @@ mise bootstrap --from you/workstation --review
 Only after a yes to the first question does mise create the checkout, or update
 the one from an earlier run. It moves only to the commit you reviewed: if the
 repository changed in between, mise stops. Without a ref, a checkout from an
-earlier run stays on the branch it is on. With `--dry-run`, mise asks only the
+earlier run stays on the branch it is on. If it has local edits, mise says so
+after the first question, because the setup uses them too. With `--dry-run`, mise asks only the
 first question, shows the changes, and leaves no checkout behind.
 
 A role is a [config environment](/configuration/environments.html) of the
 repository, such as `mac` for `mise.mac.toml`, or a set from `[env_sets]` in its
 `.miserc.toml`. If you don't select one with `-E` or `MISE_ENV`, and neither the
-repository nor your own global config has a default, mise offers a list. A name
-given with `-E` that the repository doesn't have is an error, so a typo can't
-quietly leave out part of the setup. If `.miserc.toml` uses templates, mise
+repository nor your own config has a default, mise offers a list. A name given
+with `-E` that neither of them has is an error, so a typo can't quietly leave
+out part of the setup. If `.miserc.toml` uses templates, mise
 can't read it before you approve, so it doesn't check the role and says so.
 
 The signature is what GitHub reports for the commit: whose key signed it, or
 that GitHub's own key did, as for commits made on the site or through its API.
 Anyone who can use the account's token can make those, so they say less about
-who wrote the commit. mise doesn't require a signature. To pin exactly
+who wrote the commit. mise doesn't check it if `url_replacements` sends GitHub's
+API to another server. mise doesn't require a signature. To pin exactly
 what you run, name a full commit hash after `@`.
 
 `--yes` skips the prompts of the bootstrap itself, but not these two questions.

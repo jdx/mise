@@ -498,15 +498,25 @@ impl Bootstrap {
                 None if reuse_checkout => Some(followed_branch(&checkout)?),
                 git_ref => git_ref.clone(),
             };
-            let edited = reuse_checkout && has_local_edits(&checkout);
             let temp_dir = tempfile::Builder::new()
                 .prefix("mise-bootstrap-review-")
                 .tempdir()?;
             let copy = temp_dir.path().join("repo");
             clone_unapproved(&url, review_ref.as_deref(), &copy)?;
+            let run_dir = if self.dry_run { &copy } else { &checkout };
             let role = self
-                .approve_source(&url, review_ref.as_deref(), &copy, edited)
+                .approve_source(&url, review_ref.as_deref(), &copy, run_dir)
                 .await?;
+            // Not before the yes: `git status` can run a filter or a file
+            // monitor, and with it a script of the checkout.
+            if reuse_checkout && has_local_edits(&checkout) {
+                let checkout = checkout.display_user();
+                if self.dry_run {
+                    warn!("this preview leaves out the local edits in {checkout}");
+                } else {
+                    warn!("{checkout} has local edits, which this setup uses too");
+                }
+            }
             if self.dry_run {
                 allow_git_code(&copy)?;
                 return self.run_child_bootstrap(&copy, ChildRun::with_role(&role));
@@ -570,6 +580,7 @@ impl Bootstrap {
         }
 
         if let Some((role, commit)) = reviewed {
+            require_reviewed(&checkout, "HEAD", None, &commit)?;
             self.run_child_bootstrap(
                 &checkout,
                 ChildRun {
@@ -594,10 +605,10 @@ impl Bootstrap {
         url: &str,
         git_ref: Option<&str>,
         checkout: &Path,
-        edited: bool,
+        run_dir: &Path,
     ) -> Result<review::Role> {
         let config_dir = self.config_dir.as_deref();
-        match review::approve_source(url, git_ref, checkout, config_dir, edited).await? {
+        match review::approve_source(url, git_ref, checkout, config_dir, run_dir).await? {
             Some(role) => Ok(role),
             None => bail!("not approved, so nothing from {url} was run"),
         }
@@ -964,15 +975,29 @@ fn update_bootstrap_ref(checkout: &Path, git_ref: &str, reviewed: Option<&str>) 
             let remote_branch = format!("refs/remotes/origin/{git_ref}");
             let local = has_local.then_some(branch.as_str());
             require_reviewed(checkout, &remote_branch, local, reviewed)?;
-            // In one step, so that the files of an older commit on the local
-            // branch are never checked out. It loses no commits: the reviewed
-            // one contains all of the branch.
-            run_bootstrap_git(checkout, ["switch", "--force-create", git_ref, reviewed])?;
-            if !has_local {
-                let upstream = format!("--set-upstream-to={remote_branch}");
-                run_bootstrap_git(checkout, ["branch", "--quiet", &upstream, git_ref])?;
+            // Each of these fails if something else commits to the branch in
+            // the meantime, so no commit gets lost.
+            let head = git_stdout(checkout, ["symbolic-ref", "--quiet", "HEAD"]);
+            if head.as_deref() == Some(branch.as_str()) {
+                return run_bootstrap_git(checkout, ["merge", "--ff-only", reviewed]);
             }
-            return Ok(());
+            if has_local {
+                // moves the branch before the switch, so that the files of its
+                // older commit are never checked out
+                let forward = format!("{remote_branch}:{branch}");
+                run_bootstrap_git(
+                    checkout,
+                    [
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-recurse-submodules",
+                        ".",
+                        &forward,
+                    ],
+                )?;
+            }
+            return switch_to_bootstrap_branch(checkout, git_ref);
         }
         switch_to_bootstrap_branch(checkout, git_ref)?;
         // from origin itself, whatever upstream the local branch tracks
