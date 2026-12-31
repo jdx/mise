@@ -1149,6 +1149,16 @@ mod tests {
         ] {
             assert!(suspicious_in_markdown(line, &allowed), "{line}");
         }
+        // the span ends at its own backtick, not at one in an allowed value
+        let crossing = ["host+tpm2`x".to_string()];
+        assert!(suspicious_in_markdown(
+            "`DB_PASSWORD=host+tpm2`x`!!!",
+            &crossing
+        ));
+        assert!(!suspicious_in_markdown(
+            "``DB_PASSWORD=host+tpm2`x``!!!",
+            &crossing
+        ));
         // an approved span hides nothing else on its line
         for line in [
             "`--with-key=host+tpm2`, then `DB_PASSWORD=hunter2hunter2`",
@@ -1210,6 +1220,13 @@ mod tests {
         audit("home/notes.md", &format!("- ```sh\n  ls\n\n{note}")).unwrap();
         audit("home/notes.md", &format!("> ```sh\n> ls\n\n{note}")).unwrap();
         audit("home/notes.md", &format!("> > ```sh\n> > ls\n> {note}")).unwrap();
+        // the end of a block can be indented, past the space after `>` or by a tab
+        audit(
+            "home/notes.md",
+            &format!(">```sh\n> ls\n>    ```\n> {note}"),
+        )
+        .unwrap();
+        audit("home/notes.md", &format!("- ```sh\n  ls\n\t```\n  {note}")).unwrap();
         // in a config file a backtick is part of the value
         for path in ["home/app.yaml", "home/.bashrc", "home/.md"] {
             assert!(audit(path, note).is_err(), "{path}");
