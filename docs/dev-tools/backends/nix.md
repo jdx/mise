@@ -1305,8 +1305,9 @@ at most once a day.
 
 On Linux, Ctrl+C, `SIGTERM` and `SIGHUP` end a build in order. mise then removes the file if it can
 confirm that everything has ended. Otherwise the file stays, and you clear it as described above. On
-macOS they end the builder and remove its folders in `/tmp`, but the file always stays, as a process
-that detached itself can't be found there. A second signal exits without waiting for the build.
+macOS this works for builds: they end, their folders in `/tmp` go, and mise looks for processes that
+are still in the sandbox of a build. The file stays if there is one, also of another mise. A second
+signal exits without waiting for the build.
 
 `mise nix run` passes `SIGTERM` and `SIGHUP` on to the program and waits until it has ended,
 however long that takes. So does `mise nix dev` on Linux. If the program ignores the signal, send
@@ -1314,12 +1315,13 @@ it again to make mise exit without waiting (`SIGHUP` only after a second). The f
 Closing the terminal ends both in order as well. If the program leaves something running in the
 background on Linux, mise removes the file once that has ended too.
 
-On macOS, the file always stays after such a signal or a closed terminal, because mise can't be sure
-there that everything the program started has ended. This is the case for `mise nix run`, and for
-`mise nix dev` with your own `/nix/store`. `mise nix run` prints the command that deletes the file,
-and `mise nix store gc` prints it too. After a restart, mise removes the file by itself as described
-above. The copy of the program that `mise nix run` made stays as well, in the folder that it names.
-mise doesn't remove that folder later, so delete it when nothing uses it any more.
+For programs and shells on macOS, the file always stays after such a signal or a closed terminal,
+because mise can't be sure there that everything the program started has ended. This is the case for
+`mise nix run`, and for `mise nix dev` with your own `/nix/store`. `mise nix run` prints the command
+that deletes the file, and `mise nix store gc` prints it too. After a restart, mise removes the file
+by itself as described above. The copy of the program that `mise nix run` made stays as well, in the
+folder that it names. mise doesn't remove that folder later, so delete it when nothing uses it any
+more.
 
 If the receipt of an installed tool is missing in mise's store, the cleanup keeps the tool and every
 package that it may need, removes the rest, and warns with the command that repairs it. If mise doesn't
