@@ -1010,8 +1010,10 @@ A flake written to use much memory can reach about 6 GiB before mise stops it, s
 [trust a project](/security.html#configuration-trust) that you would run code from.
 
 If several mise commands evaluate flakes at once, they wait for each other unless there is
-enough free memory: 6 GiB for each. This is per user. A flake that hasn't changed is not
-evaluated again.
+enough free memory: 2 GiB for each. This is per user. After a minute, a command stops waiting
+and evaluates too. A flake that hasn't changed is mostly not evaluated again, and then
+nothing waits. mise can't save an evaluation that downloads sources itself or needs a
+generated import, so that one runs each time.
 
 No option raises the limits. `--large-eval`, which did, is still accepted and has no effect.
 

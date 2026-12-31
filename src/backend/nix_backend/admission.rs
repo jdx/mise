@@ -16,9 +16,10 @@ struct Gate {
     finished: Condvar,
 }
 
-/// Bytes this process can still use without swapping, or `None` if the system doesn't say.
+/// Bytes this process can still use without swapping, or `None` if the system doesn't say. A
+/// container can hide whether it has a limit. This is what the system has then.
 pub(crate) fn available_memory() -> Option<u64> {
-    memory::available()
+    memory::available().or_else(memory::system)
 }
 
 /// The right to run one evaluation, until dropped.
