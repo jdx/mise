@@ -914,15 +914,15 @@ impl Applying<'_> {
     /// of it, so `mise dot undo` restores them.
     fn protect_replaced_files(&mut self) -> Result<()> {
         let repo = self.pull.repo;
+        if !self.fresh_adoption {
+            return self.protect_unsaved_edits();
+        }
         let replaced: Vec<&Step> = self
             .ready
             .iter()
             .copied()
             .filter(|step| step.before.is_some() && step.before != step.pending.object)
             .collect();
-        if !self.fresh_adoption {
-            return self.protect_unsaved_edits(&replaced);
-        }
         if !replaced.is_empty() {
             // Refuse a file history cannot save before anything changes,
             // so a retry plans from the same state.
@@ -967,27 +967,42 @@ impl Applying<'_> {
         Ok(())
     }
 
-    /// **An unsaved edit is saved before it is replaced.** The checkpoint this
-    /// operation started with leaves out manual-save files and ones history
-    /// cannot save, and `undo` restores from history alone. A file history
-    /// never saves is not replaced. A path that only other machines have saved
-    /// so far cannot be saved here before the pull, so that one is replaced
-    /// with a warning.
-    fn protect_unsaved_edits(&mut self, replaced: &[&Step]) -> Result<()> {
+    /// **An unsaved edit is saved before it is replaced**, an edited mode
+    /// included. The checkpoint this operation started with leaves out
+    /// manual-save files and ones history does not save, and `undo` restores
+    /// from history alone. A file history leaves out is not replaced. A path
+    /// that only other machines have saved so far cannot be saved here before
+    /// the pull, so that one is replaced with a warning.
+    fn protect_unsaved_edits(&mut self) -> Result<()> {
         let repo = self.pull.repo;
-        let is_saved = |head: Option<&str>, step: &Step| -> Result<bool> {
-            let Some(head) = head else {
-                return Ok(false);
-            };
-            let saved = repo.restored_object_at(head, &step.pending.branch_path)?;
-            Ok(same_object(&step.before, &saved))
+        let holds = |head: Option<&str>, step: &Step, saved: Option<Object>| -> Result<bool> {
+            Ok(same_object(&step.before, &saved)
+                && step.before_mode
+                    == saved_permissions(
+                        repo,
+                        head,
+                        &step.pending.branch_path,
+                        saved.as_ref(),
+                        &step.path,
+                    )?)
         };
+        let is_saved = |head: Option<&str>, step: &Step| -> Result<bool> {
+            let saved = head
+                .map(|head| repo.restored_object_at(head, &step.pending.branch_path))
+                .transpose()?
+                .flatten();
+            holds(head, step, saved)
+        };
+        let planned = self.application_head.as_deref();
         let mut unsaved = vec![];
-        for step in replaced {
-            if !same_object(&step.before, &step.pending.local)
-                && !is_saved(self.application_head.as_deref(), step)?
+        for step in self.ready.iter().copied() {
+            let replaced = step.before.is_some()
+                && (step.before != step.pending.object || step.before_mode != step.desired_mode);
+            if replaced
+                && !holds(planned, step, step.pending.local.clone())?
+                && !is_saved(planned, step)?
             {
-                unsaved.push(*step);
+                unsaved.push(step);
             }
         }
         if unsaved.is_empty() {
@@ -1001,8 +1016,21 @@ impl Applying<'_> {
             bail!("{COULD_NOT_SAVE}");
         }
         let head = repo.ref_oid(HistoryRepo::HISTORY_REF)?;
+        let mut missing = vec![];
         for step in unsaved {
             if !is_saved(head.as_deref(), step)? {
+                missing.push(step);
+            }
+        }
+        if !missing.is_empty() {
+            let omitted = self.pull.tracked.walk()?.omitted;
+            for step in missing {
+                if let Some(omission) = omitted.iter().find(|omission| {
+                    step.path
+                        .starts_with(mise_util::file::replace_path(&omission.path))
+                }) {
+                    return Err(unsavable(step, &omission.reason));
+                }
                 warn!(
                     "history: this machine's version of {} is not saved, so `mise dot undo` cannot bring it back",
                     display_path(&step.path)
@@ -1669,16 +1697,18 @@ async fn apply_once(
 
 /// Fails for a file history cannot save, which a pull therefore never replaces.
 fn refuse_unsavable(step: &Step) -> Result<()> {
-    if let Err(reason) = std::fs::symlink_metadata(&step.path)
+    std::fs::symlink_metadata(&step.path)
         .map_err(|err| err.to_string())
         .and_then(|meta| crate::history::tracked::classify_file(&meta))
-    {
-        bail!(
-            "could not save this machine's version of {} before replacing it ({reason}); nothing was written. Move it aside and pull again",
-            display_path(&step.path)
-        );
-    }
-    Ok(())
+        .map(drop)
+        .map_err(|reason| unsavable(step, &reason))
+}
+
+fn unsavable(step: &Step, reason: &str) -> jdx_err::Report {
+    jdx_err::err!(
+        "could not save this machine's version of {} before replacing it ({reason}); nothing was written. Move it aside and pull again",
+        display_path(&step.path)
+    )
 }
 
 fn audit_incoming_history(repo: &crate::history::shadow::HistoryRepo, head: &str) -> Result<()> {

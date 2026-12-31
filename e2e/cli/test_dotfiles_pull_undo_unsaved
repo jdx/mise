@@ -48,6 +48,22 @@ assert_succeed "b dot sync"
 assert_succeed "mise dot sync"
 assert_succeed "mise dot pull --yes"
 
+# an edited mode is an edit too
+echo v3 >~/.manual
+assert_succeed "mise dot save ~/.manual"
+assert_succeed "mise dot sync"
+assert_contains "b dot sync 2>&1" "1 incoming change(s) pending"
+chmod 600 "$second/.manual"
+assert_succeed "b dot pull --yes --take-remote $second/.manual"
+assert "cat $second/.manual" "v3"
+assert_not_contains "ls -l $second/.manual" "-rw-------"
+assert_succeed "b dot undo --yes"
+assert_contains "ls -l $second/.manual" "-rw-------"
+assert_succeed "b dot save"
+assert_succeed "b dot sync"
+assert_succeed "mise dot sync"
+assert_succeed "mise dot pull --yes"
+
 # a file larger than history saves is not replaced
 echo v2 >~/.large
 assert_succeed "mise dot save"
