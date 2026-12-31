@@ -1041,3 +1041,58 @@ fn a_file_put_in_the_place_of_the_checked_one_is_noticed() {
     let other = Sid::lookup(SYSTEM).unwrap();
     assert!(set_checked_security(&file, &list, other.as_ref()).is_err());
 }
+
+#[test]
+fn a_new_directory_is_predicted_to_open_as_windows_opens_it() {
+    if is_elevated() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("parent");
+    let child = parent.join("child");
+    fs::create_dir(&parent).unwrap();
+    let handle = open_no_follow(&parent, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+    let user = Sid::current_user().unwrap();
+    let set = |own: &str, passed_on: &str| {
+        let entries = format!("(A;OICIIO;{passed_on};;;{})", user.as_str());
+        let security = DesiredSecurity {
+            owner: None,
+            access: Some(AccessList::of_user_and(own, &entries)),
+        };
+        set_security(&handle, &security).unwrap();
+    };
+    let mut request = request(&child, None);
+    request.directory = true;
+    let mut outcomes = vec![];
+    // Full access, and the same without the right to list the directory
+    for own in ["0x1f01ff", "0x1f01fe"] {
+        // `SYNCHRONIZE`, also with `READ_ATTRIBUTES`, and the latter alone
+        for passed_on in ["0x100000", "0x100080", "0x80"] {
+            set(own, passed_on);
+            let predicted = change_needs_elevation(
+                &request,
+                &PathInspection::Missing,
+                &PlannedDirectories::default(),
+            )
+            .unwrap();
+            let refused = create_directory(&child, None, None, false).is_err();
+            outcomes.push((own, passed_on, predicted, refused));
+            set("FA", "FA");
+            fs::remove_dir(&child).unwrap();
+        }
+    }
+    // The same through a directory that the run creates on the way
+    set("0x1f01fe", "0x100000");
+    let mut below = request.clone();
+    below.path = child.join("below");
+    let planned = PlannedDirectories::default();
+    assert!(change_needs_elevation(&below, &PathInspection::Missing, &planned).unwrap());
+    set("FA", "FA");
+    assert!(!change_needs_elevation(&below, &PathInspection::Missing, &planned).unwrap());
+
+    for (own, passed_on, predicted, refused) in &outcomes {
+        assert_eq!(predicted, refused, "{own} {passed_on}: {outcomes:?}");
+    }
+    assert!(outcomes.iter().any(|outcome| outcome.3));
+    assert!(outcomes.iter().any(|outcome| !outcome.3));
+}

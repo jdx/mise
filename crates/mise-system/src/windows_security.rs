@@ -195,6 +195,11 @@ impl Sid {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     /// The account this process runs as.
     pub(crate) fn current_user() -> io::Result<Self> {
         let token = ProcessToken::open(TOKEN_QUERY)?;

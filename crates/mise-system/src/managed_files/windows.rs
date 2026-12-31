@@ -1048,8 +1048,10 @@ impl PlannedDirectories {
             return Ok(may_open(path, access));
         }
         match self.security(path) {
-            // Every open asks for `SYNCHRONIZE` too, which even an owner needs an entry for.
-            Ok(security) => security.allows(access | SYNCHRONIZE).map_err(Into::into),
+            Ok(security) => opens(&security, access, || {
+                path.parent()
+                    .map_or(Ok(false), |parent| self.allow(parent, READ_DATA))
+            }),
             Err(error) if is_permission_denied(&error) => Ok(false),
             Err(error) => Err(error),
         }
@@ -1086,6 +1088,18 @@ impl PlannedDirectories {
     }
 }
 
+/// Whether this user may open what `security` protects with `access`. Every open asks for
+/// `SYNCHRONIZE` and `READ_ATTRIBUTES` too. Even an owner needs an entry for the first, and
+/// listing the parent directory stands in for the second.
+fn opens(
+    security: &ExpectedSecurity,
+    access: u32,
+    lists_parent: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    let access = access | SYNCHRONIZE;
+    Ok(security.allows(access | READ_ATTRIBUTES)? || security.allows(access)? && lists_parent()?)
+}
+
 /// Whether a run that is not elevated would be refused this change after the `planned` ones. It
 /// asks Windows by opening what the change opens, or by checking the access lists that the
 /// planned changes lead to, and changes nothing.
@@ -1115,7 +1129,9 @@ pub(super) fn change_needs_elevation(
             return Ok(true);
         };
         match planned.security(parent) {
-            Ok(parent) => Ok(parent.inherited(None, true)?.allows(SYNCHRONIZE)?),
+            Ok(parent) => opens(&parent.inherited(None, true)?, READ_CONTROL, || {
+                Ok(parent.allows(READ_DATA)?)
+            }),
             // Not known, so creating it decides.
             Err(error) if is_permission_denied(&error) => Ok(true),
             Err(error) => Err(error),
