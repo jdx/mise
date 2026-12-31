@@ -442,20 +442,28 @@ pub fn request(selection: &Selection, prompt_trust: bool) -> crate::backend::nix
     }
 }
 
+/// What `mise install` was asked for.
+#[cfg(nix_store)]
+pub struct Install {
+    /// Build the shell's own packages again.
+    pub force: bool,
+}
+
 #[cfg(nix_store)]
 pub async fn prepare_and_record(
     config: &Arc<Config>,
     selection: &Selection,
     prompt_trust: bool,
-    install: bool,
+    install: Option<Install>,
 ) -> Result<FlakeLayer> {
     use crate::backend::nix_flake;
     let prepare = nix_flake::Prepare {
         hook: false,
         selection: selection.clone(),
         record: true,
-        reuse: !install,
-        repeat: install,
+        reuse: install.is_none(),
+        rebuild: install.as_ref().is_some_and(|install| install.force),
+        repeat: install.is_some(),
     };
     nix_flake::prepare_layer(config.clone(), request(selection, prompt_trust), prepare).await
 }
@@ -480,7 +488,7 @@ pub async fn selected_layer(
         let (layer, notices) = match last {
             Ok(last) if last.exact || !may_prepare => (Some(last.layer), last.notices),
             _ if may_prepare => {
-                return prepare_and_record(config, selection, false, false)
+                return prepare_and_record(config, selection, false, None)
                     .await
                     .map(Some)
                     .wrap_err_with(|| unusable(selection));

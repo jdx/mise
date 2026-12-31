@@ -933,15 +933,18 @@ have is evaluated by every command that compares the source.
 If a program of the shell stopped working, for example after a disk error, run
 `mise install`. It finds files that changed and gives the shell new copies. Changed
 files that shells share stay until no shell uses them. Those of a shell's own copy
-can be replaced right away, also under an open terminal. If the damage is in a package
-that mise built itself, it stops and says which file to delete so that the package is
-built again.
+can be replaced right away, also under an open terminal. A package that mise built
+itself is built again if its files are missing or not as they were after the build.
+Offline that isn't possible, so mise stops and says so.
 
 An edit that doesn't change the shell, such as one in a README, doesn't prepare
 it again. The shell is the same if the evaluation gives the same derivation, so
 this also covers everything that the shell takes from the project. `mise install`
-after such an edit does prepare it again, and also builds the packages again that
-are not in the cache.
+after such an edit checks all files, but doesn't build or download the packages again.
+If the edit does change the shell, it builds only the packages whose derivation is
+new. To build all packages again that are not in the cache, run
+`mise install --force`, which also reinstalls the project's tools. After an update of
+mise, the first edit builds them again, too.
 
 ### Add a flake dev shell to one command {#flake-layer}
 
@@ -1277,7 +1280,8 @@ mise cleans up unused store data automatically in the background:
     or moved yourself is not tracked.
   - It removes up to 8 old local builds. mise keeps the sources, tools and
     libraries of each local build, often several gigabytes, and every change
-    to a project makes another set. A set goes after 7 unused days if you have
+    to a project makes another set (for a development shell, every change of the
+    shell itself). A set goes after 7 unused days if you have
     since used a build of the same package or shell from other sources, or if
     the project's folder is gone. While the project is there, the build you used
     last stays, and so does one whose output has a tracked `--out-link`.

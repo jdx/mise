@@ -134,6 +134,7 @@ impl FlakeArgs {
                 selection,
                 record: false,
                 reuse: true,
+                rebuild: false,
                 repeat: true,
             };
             let layer = nix_flake::prepare_layer(config.clone(), request, prepare).await?;
@@ -165,7 +166,7 @@ impl FlakeArgs {
                 reference,
                 project: None,
             };
-            let layer = prepare_and_record(config, &selection, true, false).await?;
+            let layer = prepare_and_record(config, &selection, true, None).await?;
             let scheme = if selection.reference.starts_with("path:") {
                 "path:"
             } else {
@@ -188,7 +189,8 @@ impl FlakeArgs {
 
 /// Prepare the selected shell for `mise install`, checking everything it
 /// depends on again. Returns whether a `dry_run` left something to do.
-pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool> {
+/// With `force`, its packages that no cache has are built again.
+pub(crate) async fn install(config: &Arc<Config>, dry_run: bool, force: bool) -> Result<bool> {
     if let Some(ignored) = crate::flake::ignored(config) {
         warn!("{ignored}");
     }
@@ -204,16 +206,17 @@ pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool>
             Ok(Ok(last)) if last.unchanged
         );
         if dry_run {
-            if !prepared {
+            if !prepared || force {
                 info!(
                     "[dry-run] Would prepare flake shell {}",
                     selection.reference
                 );
             }
-            return Ok(!prepared);
+            return Ok(!prepared || force);
         }
         // Everything is checked here, so a prepared shell is not used as it is.
-        prepare_and_record(config, &selection, false, true)
+        let install = crate::flake::Install { force };
+        prepare_and_record(config, &selection, false, Some(install))
             .await
             .wrap_err_with(|| format!("preparing the flake shell {}", selection.reference))?;
         if !prepared {
@@ -224,7 +227,7 @@ pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool>
     }
     #[cfg(not(nix_store))]
     {
-        let _ = (dry_run, selection);
+        let _ = (dry_run, force, selection);
         Ok(false)
     }
 }

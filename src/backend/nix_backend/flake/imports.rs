@@ -192,7 +192,7 @@ impl<'a> Generator<'a> {
         }
         let (source, receipt) = executed?;
         let work = work.keep();
-        entry.publish(&work, &receipt)?;
+        entry.publish(&work, &receipt, false)?;
         Ok((logical.to_owned(), source))
     }
 }

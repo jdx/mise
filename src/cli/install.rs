@@ -70,6 +70,7 @@ pub(crate) struct Install {
     /// Reinstall even if already installed
     ///
     /// With no TOOL arguments, reinstalls every configured tool.
+    /// It also builds the packages of a `[flake]` shell again that the binary caches don't have.
     #[usage(long, short, verbatim_doc_comment)]
     force: bool,
 
@@ -342,7 +343,8 @@ impl Install {
                 let flake = !self.system && self.shared.is_none();
                 let mut pending = packages_pending;
                 if flake && self.is_dry_run() {
-                    pending |= Box::pin(super::flake_args::install(&config, true)).await?
+                    pending |= Box::pin(super::flake_args::install(&config, true, self.force))
+                        .await?
                         && self.dry_run_code;
                 }
                 let idle = self
@@ -352,7 +354,7 @@ impl Install {
                     // A postinstall hook can have changed the config, which was
                     // then read again.
                     let current = Config::get().await.unwrap_or_else(|_| config.clone());
-                    Box::pin(super::flake_args::install(&current, false)).await?;
+                    Box::pin(super::flake_args::install(&current, false, self.force)).await?;
                     if idle {
                         info!("{ALL_INSTALLED}");
                     }
