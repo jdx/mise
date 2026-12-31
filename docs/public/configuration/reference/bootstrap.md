@@ -390,7 +390,7 @@ Compose commands, each in the variable its `env` names.
 - `bootstrap.linux.systemd.units.<key>.wanted_by` (`string[]`): write WantedBy entries in the [Install] section and enable the unit; an empty array disables previous enablement.
 - `bootstrap.linux.systemd.units.<key>.state` (`string`): present writes and manages the unit; absent stops, disables, and removes both `dev.mise.<name>.service` and `dev.mise.<name>.timer`. Choices: `"present"`, `"absent"`. Default: `"present"`.
 - `bootstrap.user` (`table`): current-user bootstrap settings.
-- `bootstrap.user.login_shell` (`string`): current user's desired login shell, applied with `chsh -s`; an absolute path or a bare shell name resolved after packages are installed; may be a template.
+- `bootstrap.user.login_shell` (`string`): current user's desired login shell, applied with `chsh -s`, or in Termux by linking `~/.termux/shell` to it; an absolute path or a bare shell name resolved after packages are installed; may be a template.
 - `bootstrap.apt` (`table`): apt-specific bootstrap package config.
 - `bootstrap.apt.sources` (`table`): apt repositories added before apt packages are installed, keyed by a name used in the files mise writes.
 - `bootstrap.apt.sources.<key>` (`table`): apt source: a Launchpad PPA, or repository URIs with the key that signs them.

@@ -311,7 +311,8 @@ wins. mise changes the login shell only when you run `mise bootstrap` or
 `mise bootstrap user apply`. When mise itself runs under `sudo`, it checks and
 changes the shell of `SUDO_USER` rather than root, while a plain root session,
 such as a container, changes root's shell. On Windows, or where `chsh` is
-missing, mise skips the setting and `status` reports it as skipped.
+missing, mise skips the setting and `status` reports it as skipped. Android
+works [differently](#login-shell-in-termux).
 
 ```sh
 mise bootstrap user status            # show the login shell state
@@ -319,6 +320,37 @@ mise bootstrap user status --missing  # exit 1 if the shell differs or is not li
 mise bootstrap user apply --dry-run   # print the commands instead
 mise bootstrap user apply --yes       # apply without a prompt
 ```
+
+### Termux on Android {#login-shell-in-termux}
+
+Termux starts the shell that `~/.termux/shell` links to, so in Termux mise reads
+and updates that link instead. It needs no sudo, `chsh`, or `/etc/shells` there.
+The shell can be one from Termux or one that mise installed:
+
+```toml
+[bootstrap.packages]
+"apt:fish" = "latest"
+
+[bootstrap.user]
+login_shell = "fish"
+```
+
+```console
+$ mise bootstrap user apply --dry-run
+ln -sfn /data/data/com.termux/files/usr/bin/fish /data/data/com.termux/files/home/.termux/shell
+```
+
+- mise searches `PATH` for a shell name, and then `$PREFIX/bin`.
+- `status` shows the shell that a new session starts. Without a link, or with a
+  link to a file that you cannot execute, that is Termux's default: bash if it
+  is installed, otherwise sh.
+- `apply` fails and leaves the link as it is when the new shell is not a file
+  that you can execute. `mise bootstrap` installs [`[tools]`](/dev-tools/) after
+  it sets the login shell, so for a shell from there, run
+  `mise bootstrap --skip user` first, then `mise bootstrap user apply`.
+- If `~/.termux/shell` is a file or a directory instead of a link, `apply` fails
+  and does not replace it. Move it away first.
+- `shell_listed` in `status --json` is `null`.
 
 ## See also
 
