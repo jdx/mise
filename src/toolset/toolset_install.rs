@@ -445,12 +445,16 @@ impl Toolset {
         } else {
             opts.reason.clone()
         };
+        let lookup = std::mem::take(&mut *self.lookup.lock().unwrap());
         let mut install_progress = progress.or_else(|| {
-            (!opts.raw && !opts.dry_run)
+            let progress = (!opts.raw && !opts.dry_run)
                 .then(|| {
                     install_progress(&mpr, versions.iter().map(|tr| (tool_key(tr), tool_key(tr))))
                 })
-                .flatten()
+                .flatten()?;
+            // Without a session of the caller, the user waited for the lookup before this one.
+            progress.count_lookup(lookup);
+            Some(progress)
         });
         if opts.hide_success_summary
             && let Some(progress) = &mut install_progress

@@ -26,7 +26,8 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{Debug, Display, Formatter};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
@@ -120,6 +121,9 @@ pub struct Toolset {
     pub flake: Option<Arc<FlakeEnv>>,
     /// Tools that only global or system config declares were left out.
     pub project_tools_only: bool,
+    /// How long looking up the versions took, until an install counts it.
+    /// Shared by the copies, so that only one install does.
+    lookup: Arc<Mutex<Duration>>,
 }
 
 impl Toolset {
@@ -294,6 +298,7 @@ impl Toolset {
         opts: &ResolveOptions,
         show_progress: bool,
     ) -> jdx_err::Result<()> {
+        let started = Instant::now();
         let mut progress = show_progress
             .then(|| {
                 // A lazy tool left for its first run is not looked up, so listing
@@ -366,6 +371,7 @@ impl Toolset {
         )
         .await?;
         self.versions = tvls.into_iter().collect();
+        *self.lookup.lock().unwrap() += started.elapsed();
         if let Some(begun) = begun {
             crate::install_layout::snapshots::observe(config, &self.versions, begun);
         }
