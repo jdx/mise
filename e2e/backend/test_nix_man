@@ -102,4 +102,4 @@ assert "cat mise.lock" "$(cat with.lock)"
 # A lockfile cannot name other man pages.
 sed "s/^\(nix_man = .*sha256:\).*/\1$(printf %064d 0)\"/" with.lock >mise.lock
 assert_fail_contains "mise install --locked" "the man pages in mise.lock differ"
-assert_fail_contains "mise install --locked" "To correct it, run \`mise lock nix:"
+assert_fail_contains "mise install --locked" 'To correct it, run `mise lock nix:'
