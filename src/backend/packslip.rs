@@ -468,6 +468,22 @@ fn merge_listings(mut listing: Vec<VersionInfo>, catalog: Vec<VersionInfo>) -> V
     listing
 }
 
+/// `versions` without the ones the listing dates at or after `before`, and the
+/// names of those. A version without a date is kept, for its verified time to
+/// decide.
+fn split_by_listing_date(
+    versions: Vec<VersionInfo>,
+    before: jiff::Timestamp,
+) -> (Vec<VersionInfo>, Vec<String>) {
+    let all: Vec<String> = versions.iter().map(|v| v.version.clone()).collect();
+    let kept = VersionInfo::filter_by_date(versions, before);
+    let held_back = all
+        .into_iter()
+        .filter(|name| !kept.iter().any(|v| v.version == *name))
+        .collect();
+    (kept, held_back)
+}
+
 /// Why `latest` passes over the release its vendor recommends, when that is
 /// not among the candidates. `published` is the vendor's versions once the
 /// ones in `withdrawn` are gone, prereleases included.
@@ -1569,6 +1585,9 @@ fn check_list_still_missing(project: &str, located: &Located, check: Option<&Che
     }
 }
 
+/// Why a candidate is dropped, unverified, when its listed date is too new.
+const LISTED_AFTER_CUTOFF: &str = "listed release date is after the allowed cutoff";
+
 /// Why a candidate is dropped when its verified release time is too new.
 const AFTER_CUTOFF: &str = "verified release time is after the allowed cutoff";
 
@@ -2437,6 +2456,17 @@ impl PackslipBackend {
         let skip_reason = recommendation
             .as_deref()
             .map(|preferred| recommendation_skip_reason(preferred, &versions, &withdrawn));
+        // The listing's dates drop what is plainly too new without verifying
+        // it, as for a prefix: a release the cutoff rules out anyway must not
+        // fail the resolution with a bad signature. `admits` checks the logged
+        // time of what is left.
+        let (versions, held_back) = match before {
+            Some(before) => split_by_listing_date(versions, before),
+            None => (versions, Vec::new()),
+        };
+        for version in &held_back {
+            debug!("packslip:{project}: skipping {version}: {LISTED_AFTER_CUTOFF}");
+        }
         let candidates = latest_candidates(
             versions,
             recommendation.as_deref(),
@@ -2445,6 +2475,7 @@ impl PackslipBackend {
         );
         if let Some(preferred) = &recommendation
             && let Some(reason) = skip_reason
+            && !held_back.contains(preferred)
             && !candidates.iter().any(|v| v == preferred)
         {
             // Once per run: installing resolves `latest` more than once.
@@ -3354,11 +3385,29 @@ impl Backend for PackslipBackend {
         before_date: Option<jiff::Timestamp>,
         refresh: bool,
     ) -> Result<Vec<String>> {
-        let matches = self
+        let mut matches = self
             .matches_in_listing(config, query, selection_opts, before_date, refresh)
             .await?;
         let before =
             crate::backend::effective_latest_before_date(self, selection_opts, before_date)?;
+        // A caller that passes no cutoff still finds an exact version the
+        // configured one hides, since a pin is exempt. For any other query the
+        // listing's dates have to apply here, before anything is verified.
+        if before_date.is_none()
+            && let Some(before) = before
+            && !matches.is_empty()
+            && !ends_at_exact(&mut matches, query)
+        {
+            matches = self
+                .matches_in_listing(config, query, selection_opts, Some(before), false)
+                .await?;
+            if matches.is_empty() {
+                bail!(
+                    "every release of packslip:{} matching {query} is newer than minimum_release_age allows ({before})",
+                    self.project()?
+                );
+            }
+        }
         self.admitted_matches(query, matches, selection_opts, before)
             .await
     }
@@ -5665,6 +5714,25 @@ list_identity_prefix = "https://github.com/jdx/packslip/.github/workflows/packsl
             assert_eq!(merged.len(), 1);
             assert_eq!(merged[0].release_url.as_deref(), Some("asset listing"));
         }
+    }
+
+    #[test]
+    fn the_listing_date_holds_back_only_what_is_dated_too_new() {
+        let listed = |version: &str, date: Option<&str>| {
+            version_info(Some(version.into()), date.map(Into::into), None).unwrap()
+        };
+        let (kept, held_back) = split_by_listing_date(
+            vec![
+                listed("1.0.0", Some("2026-01-01T00:00:00Z")),
+                listed("1.1.0", None),
+                listed("1.2.0", Some("2026-03-01T00:00:00Z")),
+            ],
+            "2026-02-01T00:00:00Z".parse().unwrap(),
+        );
+        let kept: Vec<_> = kept.into_iter().map(|v| v.version).collect();
+        // Without a date, the verified time decides.
+        assert_eq!(kept, ["1.0.0", "1.1.0"]);
+        assert_eq!(held_back, ["1.2.0"]);
     }
 
     #[test]
