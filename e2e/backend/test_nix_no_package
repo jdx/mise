@@ -154,3 +154,10 @@ assert_fail_contains "cd 'a project' && $there MISE_ENV=ci mise install --locked
 hint=$(eval "$there mise -C 'a project' -E ci install --locked" 2>&1 | sed -n 's/.*Run `\(.*\)` to add it.*/\1/p' || true)
 assert_succeed "$there $hint"
 assert_contains "cat 'a project/mise.ci.lock'" "platforms.$other\"]"
+
+# No lockfile holds a tool that only the command line names.
+mkdir none
+only="cd none && $there mise install --locked nix:sample@1.0"
+assert_fail_contains "$only" "no lockfile ${no_entry/no entry/an entry}"
+assert_fail_contains "$only" "If a config or task asks for this version, run \`mise $args\`"
+assert_not_contains "$only 2>&1 || true" "mise.lock"

@@ -194,6 +194,12 @@ done
 : >"../a selected/mise.ci.lock"
 assert_fail_contains "cd '../a selected' && MISE_ENV=ci mise x -- dummy --version 2>&1" 'Run `mise lock` to add it'
 
+# A task's `mise_env` also replaces `-E` for a tool from the base file.
+printf '[tasks.base]\nmise_env = "ci"\nrun = "dummy --version"\n[tools]\ndummy = "2.0.0"\n' >"../a selected/mise.toml"
+rm "../a selected/mise.ci.toml" "../a selected/mise.ci.lock"
+: >"../a selected/mise.lock"
+assert_fail_contains "mise -C '../a selected' -E dev run base 2>&1" "Run \`mise -C '$selected' -E ci lock\` to add it"
+
 # A scope that locked_scopes leaves out.
 cd ../project
 cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
@@ -220,6 +226,12 @@ assert_fail_contains "mise x -- dummy --version 2>&1" 'Run `mise lock --global` 
 mise lock --global
 assert "mise x -- dummy --version 2>&1" "$good"
 rm "$MISE_CONFIG_DIR/config.toml" "$MISE_CONFIG_DIR/mise.lock"
+# `--global` also covers the system config.
+printf '[tools]\ntiny = "1.0.0"\n' >"$MISE_SYSTEM_DIR/config.toml"
+assert_fail_contains "mise x -- dummy --version 2>&1" 'Run `mise lock --global` to add it'
+mise lock --global
+assert "mise x -- dummy --version 2>&1" "$good"
+rm "$MISE_SYSTEM_DIR/config.toml" "$MISE_SYSTEM_DIR/mise.lock"
 
 # A monorepo project's lockfile: only the tasks that need the tool stop.
 mkdir -p ../monorepo/app

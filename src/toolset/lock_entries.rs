@@ -11,8 +11,7 @@ use itertools::Itertools;
 
 use crate::args::BackendArg;
 use crate::config::config_file::config_root::config_root;
-use crate::config::provenance::{ConfigFileScope, ConfigProvenance};
-use crate::config::{Config, is_conf_d_file, is_override_config};
+use crate::config::{Config, is_global_config};
 use crate::env;
 use crate::file::display_path;
 use crate::lockfile::{self, Lockfile};
@@ -97,7 +96,15 @@ fn why_and_hint(config: &Arc<Config>, request: &ToolRequest) -> (String, String)
             format!("Repair {path} or restore it from version control"),
         );
     }
-    let command = lock_command(config, source);
+    (
+        path.map(|path| format!(" {}", display_path(path)))
+            .unwrap_or_default(),
+        hint(request, &lock_command(config, source)),
+    )
+}
+
+/// How `command` adds an entry for `request`.
+fn hint(request: &ToolRequest, command: &str) -> String {
     // A version from the command line or the environment, or one a task's `tools` name. The
     // lockfile holds only what a config asks for.
     let when = match request.source() {
@@ -106,24 +113,22 @@ fn why_and_hint(config: &Arc<Config>, request: &ToolRequest) -> (String, String)
         }
         _ => "Run",
     };
-    (
-        path.map(|path| format!(" {}", display_path(path)))
-            .unwrap_or_default(),
-        format!("{when} `{command}` to add it"),
-    )
+    format!("{when} `{command}` to add it")
 }
 
-/// The lockfile that lacks an entry of `request` for `platform`, and the command that adds it.
-pub(crate) fn lock_platform_command(
+/// The lockfile that lacks an entry of `request` for `platform`, `None` if no config owns the
+/// request, and how to add one.
+pub(crate) fn missing_platform(
     config: &Config,
     request: &ToolRequest,
     platform: &str,
-) -> (String, String) {
+) -> (Option<String>, String) {
     let source = request.lockfile_source();
     let path = source.and_then(|source| lockfile::lockfile_path_for_tool_source(config, source));
+    let command = format!("{} --platform {platform}", lock_command(config, source));
     (
-        path.map_or_else(|| "mise.lock".to_string(), |(path, _)| display_path(path)),
-        format!("{} --platform {platform}", lock_command(config, source)),
+        path.map(|(path, _)| display_path(path)),
+        hint(request, &command),
     )
 }
 
@@ -131,23 +136,17 @@ pub(crate) fn lock_platform_command(
 /// with the directory and the environments that only its arguments, or a task, selected.
 fn lock_command(config: &Config, source: Option<&ToolSource>) -> String {
     let path = source.and_then(ToolSource::path);
-    let global = path.is_some_and(|path| {
-        is_override_config(path)
-            || ConfigProvenance::from_path(path).scope() == ConfigFileScope::User
-    });
+    let global = path.is_some_and(is_global_config);
     let root = path
         .map(config_root)
         .or_else(|| config.project_root.clone());
-    let elsewhere =
-        config.project_root != root || env::original_cwd() != std::env::current_dir().ok();
-    // Only a task's `mise_env` loads the file of an environment this mise doesn't run with.
-    let task_env = path
-        .and_then(lockfile::extract_env_from_config_path)
-        .filter(|name| !env::MISE_ENV_WITH_AUTO.contains(name));
-    let envs = match task_env {
-        // A `conf.d` file may load whatever it is called.
-        Some(name) if !path.is_some_and(is_conf_d_file) => vec![name],
-        _ => env::environments_only_in_args(&env::ARGS.read().unwrap()),
+    // The project of a view is not the one the user is in.
+    let elsewhere = config.is_dir_view()
+        || config.project_root != root
+        || env::original_cwd() != std::env::current_dir().ok();
+    let envs = match config.environment_names() {
+        Some(names) => env::unless_exported(names.to_vec()),
+        None => env::environments_only_in_args(&env::ARGS.read().unwrap()),
     };
     render_lock_command(
         root.as_deref().filter(|_| elsewhere && !global),

@@ -77,9 +77,8 @@ pub use discovery::{
     load_config_paths, project_config_files, register_reset_hook,
 };
 pub(crate) use discovery::{
-    config_dir_is_ignored, config_path_is_ignored, is_conf_d_file, is_tool_versions_file,
-    load_config_paths_from, project_glob, project_glob_in_dir, skip_workspace_glob_on_share,
-    watch_glob_off_shares,
+    config_dir_is_ignored, config_path_is_ignored, is_tool_versions_file, load_config_paths_from,
+    project_glob, project_glob_in_dir, skip_workspace_glob_on_share, watch_glob_off_shares,
 };
 use env_resolution::load_vars;
 pub(crate) use env_resolution::resolve_vars_from_config_files;

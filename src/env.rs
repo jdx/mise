@@ -526,9 +526,15 @@ fn arg_environment(args: &[String]) -> Option<Vec<String>> {
 /// The environments `-E` names, unless `MISE_ENV` selects the same ones: what a command mise
 /// tells the user to run has to repeat.
 pub(crate) fn environments_only_in_args(args: &[String]) -> Vec<String> {
-    arg_environment(args)
-        .filter(|names| env_var_environment().as_ref() != Some(names))
-        .unwrap_or_default()
+    unless_exported(arg_environment(args).unwrap_or_default())
+}
+
+/// `names`, or none if `MISE_ENV` selects the same ones.
+pub(crate) fn unless_exported(names: Vec<String>) -> Vec<String> {
+    match env_var_environment() {
+        Some(exported) if exported == names => vec![],
+        _ => names,
+    }
 }
 
 /// The `MISE_ENV` value mise gave a command it started, set next to it.
