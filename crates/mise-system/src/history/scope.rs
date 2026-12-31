@@ -465,6 +465,10 @@ impl OperationScope {
     /// Takes the protective checkpoint again for a plan made inside this
     /// operation, which [`Self::starting_head_is`] then judges like the first
     /// one: against the head found before the checkpoint.
+    ///
+    /// Fails when the checkpoint could not be taken. The earlier one may hold
+    /// older versions of the files the new plan replaces, and `undo` would
+    /// bring those back.
     pub(crate) fn protect_again(&self) -> Result<()> {
         if let Some(shared) = self.writer() {
             let mut writer = lock_unpoisoned(&shared);
@@ -475,14 +479,20 @@ impl OperationScope {
                 .transpose()?
                 .flatten();
         }
-        self.recapture_before(&[])
+        if !self.recapture_before(&[])? {
+            bail!(
+                "could not save the files here before writing incoming changes; nothing was applied. Fix the problem reported above, then run `mise dot pull` again"
+            );
+        }
+        Ok(())
     }
 
     /// Retakes the protective checkpoint, replacing the earlier one, when
-    /// files changed between it and the verified plan.
-    pub(crate) fn recapture_before(&self, paths: &[PathBuf]) -> Result<()> {
+    /// files changed between it and the verified plan. Returns whether it was
+    /// taken: a failure is warned about and keeps the earlier one.
+    pub(crate) fn recapture_before(&self, paths: &[PathBuf]) -> Result<bool> {
         let Some(shared) = self.writer() else {
-            return Ok(());
+            return Ok(false);
         };
         let mut writer = lock_unpoisoned(&shared);
         // held across the reservation, the capture, and the removal: the
@@ -492,7 +502,8 @@ impl OperationScope {
         let previous = writer.before.take();
         let id = writer.store.reserve_id()?;
         writer.capture_before(id, paths);
-        match (writer.before.is_some(), previous) {
+        let taken = writer.before.is_some();
+        match (taken, previous) {
             // Keep the earlier boundary as ordinary history.
             (true, Some(_)) => {}
             // it did not: keep the earlier protective checkpoint, which is
@@ -503,7 +514,7 @@ impl OperationScope {
             }
             (_, None) => {}
         }
-        Ok(())
+        Ok(taken)
     }
 
     /// Marks paths the outcome capture reads live and promotes.

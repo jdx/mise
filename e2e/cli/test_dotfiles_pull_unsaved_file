@@ -92,3 +92,39 @@ assert_contains "tail -n 1 $second/.shell_history" "take-remote"
 assert_succeed "b dot undo --yes"
 assert "cat $second/.native" "$(printf '%s\n' local b c d e f g)"
 assert_contains "tail -n 1 $second/.shell_history" "take-remote"
+
+# when a plan cannot save the files as they are now, nothing is written: here
+# the second plan meets a changed file and a history nothing can commit to
+assert_succeed "b dot sync"
+assert_succeed "mise dot sync"
+assert_succeed "mise dot pull --yes"
+echo v5 >~/.native
+assert_succeed "mise dot save"
+assert_succeed "mise dot sync"
+assert_contains "b dot sync 2>&1" "1 incoming change(s) pending"
+before="$(cat "$second/.native")"
+repo="$second/.local/state/mise/history/repo.git"
+ref=refs/heads/main
+planned="$(git --git-dir="$repo" rev-parse "$ref")"
+mkdir -p stuck
+cat >stuck/git <<GIT
+#!/bin/sh
+git="$(type -P git)"
+case " \$* " in *" merge-tree "*)
+  echo stuck >>"$second/.shell_history"
+  if [ "\$("\$git" --git-dir="$repo" rev-parse "$ref")" != "$planned" ]; then
+    touch "$repo/$ref.lock"
+  fi
+  ;;
+esac
+exec "\$git" "\$@"
+GIT
+chmod +x stuck/git
+status=0
+PATH="$PWD/stuck:$PATH" b dot pull --yes >stuck.out 2>&1 || status=$?
+assert_not "echo $status" "0"
+assert_contains "cat stuck.out" "could not save the files here before writing incoming changes; nothing was applied"
+assert "cat $second/.native" "$before"
+rm "$repo/$ref.lock"
+assert_succeed "b dot pull --yes"
+assert "cat $second/.native" "v5"

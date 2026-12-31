@@ -61,3 +61,36 @@ assert_contains "cat $pulled" "~/.other changed while this pull was planned; pla
 
 assert "cat $second/.native" "v2"
 assert "cat $second/.other" "edited"
+
+# the same with an edit that --take-remote replaces: the other operation saves
+# exactly that edit, which would then merge cleanly, and the choice stands
+printf '%s\n' a b c d e f g >~/.native
+assert_succeed "mise dot save"
+assert_succeed "mise dot sync"
+assert_succeed "b dot sync"
+assert_succeed "b dot pull --yes"
+printf '%s\n' a b c d e f remote >~/.native
+assert_succeed "mise dot save"
+assert_succeed "mise dot sync"
+assert_contains "b dot sync 2>&1" "1 incoming change(s) pending"
+rm "$go"
+b dot capture -- sh -c "while [ ! -e $go ]; do sleep 0.1; done" >/dev/null 2>&1 &
+capture=$!
+for _ in $(seq 100); do
+  [ -n "$(ls -A "$pending" 2>/dev/null)" ] && break
+  sleep 0.1
+done
+printf '%s\n' local b c d e f g >"$second/.native"
+b dot pull --yes --take-remote "$second/.native" >"$pulled" 2>&1 &
+pull=$!
+for _ in $(seq 300); do
+  grep -q "waiting for another history operation" "$pulled" && break
+  sleep 0.1
+done
+touch "$go"
+wait "$capture"
+status=0
+wait "$pull" || status=$?
+assert_contains "cat $pulled" "planning again"
+assert "echo $status" "0"
+assert "cat $second/.native" "$(printf '%s\n' a b c d e f remote)"

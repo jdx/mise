@@ -1104,38 +1104,36 @@ impl Applying<'_> {
     /// Hands the operation back for the next plan. Its lock stays held, so no
     /// other operation saves in between.
     ///
-    /// **A choice to take the repository's version survives this operation's
-    /// own checkpoint.** A choice is bound to the saved version it was made
-    /// against, and that checkpoint just saved the edits it replaces: the next
-    /// plan would drop the choice, and could then merge those edits with the
-    /// repository's version instead of taking it. Only a file that is still
-    /// exactly what the choice was made for keeps it, and only when nobody
-    /// else saved in between.
+    /// **A choice to take the repository's version survives a save of the edits
+    /// it replaces.** A choice is bound to the saved version it was made
+    /// against, and this operation's own checkpoint, or another operation
+    /// before it, just saved those edits: the next plan would drop the choice,
+    /// and could then merge the edits with the repository's version instead of
+    /// taking it. Only a save of exactly what the choice was made for keeps
+    /// it, and the next refresh still checks the live file and the
+    /// repository's version against it.
     fn plan_again(self, status: &mut SyncStatus) -> Result<OperationScope> {
         let pull = self.pull;
-        if self.scope.starting_head_is(pull.planned_head.as_deref())? {
-            let head = pull.repo.ref_oid(HistoryRepo::HISTORY_REF)?;
-            let report = super::share::current(pull.repo, pull.tracked)?;
-            let saved = report.objects();
-            for (branch_path, choice) in &mut status.resolutions {
-                let Some(path) = pull.roots.locate(branch_path).path().map(Path::to_path_buf)
-                else {
-                    continue;
-                };
-                if !choice.take_remote || saved.get(branch_path) != choice.live.as_ref() {
-                    continue;
-                }
-                choice.local = choice.live.clone();
-                choice.local_mode = saved_permissions(
-                    pull.repo,
-                    head.as_deref(),
-                    branch_path,
-                    choice.live.as_ref(),
-                    &path,
-                )?;
+        let head = pull.repo.ref_oid(HistoryRepo::HISTORY_REF)?;
+        let report = super::share::current(pull.repo, pull.tracked)?;
+        let saved = report.objects();
+        for (branch_path, choice) in &mut status.resolutions {
+            let Some(path) = pull.roots.locate(branch_path).path().map(Path::to_path_buf) else {
+                continue;
+            };
+            if !choice.take_remote || saved.get(branch_path) != choice.live.as_ref() {
+                continue;
             }
-            run::write_status(pull.state_dir, status)?;
+            choice.local = choice.live.clone();
+            choice.local_mode = saved_permissions(
+                pull.repo,
+                head.as_deref(),
+                branch_path,
+                choice.live.as_ref(),
+                &path,
+            )?;
         }
+        run::write_status(pull.state_dir, status)?;
         Ok(self.scope)
     }
 
@@ -1576,11 +1574,11 @@ async fn apply_once(
     // the transaction
     let reload = crate::history::config::reload_commands()?;
     let scope = if let Some(scope) = operation_scope.take() {
-        if replanning {
-            // The files this plan replaces may have changed since the first
-            // checkpoint: protect them as they are now, as a new operation
-            // would.
-            scope.protect_again()?;
+        // The files this plan replaces may have changed since the first
+        // checkpoint: protect them as they are now, as a new operation would.
+        if replanning && let Err(error) = scope.protect_again() {
+            *operation_scope = Some(scope);
+            return Err(error);
         }
         scope
     } else if req.automatic {
