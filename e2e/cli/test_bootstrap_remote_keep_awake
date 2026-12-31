@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+
+# `mise bootstrap remote` keeps a macOS host awake with caffeinate for as long
+# as the run lasts. `uname` and `caffeinate` are fakes, so this runs anywhere.
+
+mkdir -p fakebin source
+export LOG="$PWD/log"
+mise_bin=$(command -v mise)
+
+cat >fakebin/ssh <<'EOS'
+#!/bin/sh
+while test "$#" -gt 0; do
+  case "$1" in
+  -o | -p | -i | -S | -F) shift 2 ;;
+  -tt | -T) shift ;;
+  -O) exit 0 ;;
+  *)
+    export REMOTE_HOST_NAME=$1
+    exec sh -c "$2"
+    ;;
+  esac
+done
+EOS
+
+cat >fakebin/uname <<'EOS'
+#!/bin/sh
+if test "$1" = -s && test -n "${REMOTE_HOST_NAME:-}"; then
+  case "$REMOTE_HOST_NAME" in
+  mac.test) echo Darwin ;;
+  *) echo Linux ;;
+  esac
+else
+  PATH=/usr/bin:/bin command uname "$@"
+fi
+EOS
+
+cat >fakebin/caffeinate <<'EOS'
+#!/bin/sh
+echo "awake $*" >>"$LOG"
+shift 2
+# the fake ssh is this process, and mise kills it: only the end of the input
+# reaches the command, as over a real connection
+exec 3<&0
+(
+  "$@" <&3
+  echo released >>"$LOG"
+) &
+wait
+EOS
+chmod +x fakebin/*
+export PATH="$PWD/fakebin:$PATH"
+
+cat >source/mise.toml <<EOF2
+[bootstrap.remote]
+source = "."
+
+[bootstrap.remote.hosts.mac]
+host = "mac.test"
+remote_mise = "$mise_bin"
+
+[bootstrap.remote.hosts.linux]
+host = "linux.test"
+remote_mise = "$mise_bin"
+
+[bootstrap.hooks.pre-packages]
+run = "for _ in 1 2 3 4 5 6 7 8 9 10; do test -s '$LOG' && break; sleep 0.5; done; echo hook >>'$LOG'"
+EOF2
+cd source || exit 1
+
+wait_for_release() {
+  for _ in {1..40}; do
+    grep -q released "$LOG" && return
+    sleep 0.25
+  done
+  fail "the host is still kept awake after the run"
+}
+
+mise bootstrap remote mac --yes --skip tools
+wait_for_release
+# held before the bootstrap starts and let go only after it
+assert_contains "head -n1 '$LOG'" "awake -i -s /bin/bash"
+assert "sed -n 2,3p '$LOG'" "hook
+released"
+
+rm "$LOG"
+mise bootstrap remote mac --dry-run --yes --skip tools
+wait_for_release
+assert_contains "head -n1 '$LOG'" "awake -i -s"
+
+# nothing on a host that is not a Mac
+rm "$LOG"
+mise bootstrap remote linux --yes --skip tools
+assert "cat '$LOG'" "hook"
