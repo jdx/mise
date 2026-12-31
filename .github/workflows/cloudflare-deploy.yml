@@ -1,53 +1,44 @@
+---
 name: cloudflare-deploy
 
+# Deploys the Worker behind mise.run when its code changes. A release doesn't need this:
+# the Worker passes on the installer that publish-version puts in the bucket.
 on:
-  release:
-    types: [published]
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/cloudflare-deploy.yml
+      - cloudflare/workers/mise-run.js
+      - scripts/deploy-worker.sh
   workflow_dispatch:
-    inputs:
-      dry_run:
-        description: "Run in dry-run mode (no actual deployment)"
-        required: false
-        default: true
-        type: boolean
-permissions:
-  contents: read
 
+permissions: {}
+
+# A deploy can wait for days to be confirmed. A newer one replaces it.
 concurrency:
-  group: cloudflare-deploy-${{ github.event_name == 'release' && github.event.release.tag_name || github.ref_name }}
-
-env:
-  DRY_RUN: ${{ github.event_name == 'release' && '0' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.dry_run && '1' || '0')) || '1' }}
-  MISE_EXPERIMENTAL: 1
+  group: cloudflare-deploy
+  cancel-in-progress: true
 
 jobs:
   deploy-cloudflare:
+    if: github.repository == 'jdx/mise' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    if: |
-      (github.event_name == 'release' && 
-       startsWith(github.event.release.tag_name, 'v') && 
-       !github.event.release.prerelease) ||
-      github.event_name == 'workflow_dispatch'
+    timeout-minutes: 10
+    # Waits until the deploy is confirmed with a passkey. Only main can use this
+    # environment and its secret.
+    environment: mise-run
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: Install mise
-        run: |
-          set -o pipefail
-          curl -fsSL https://mise.run | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          ~/.local/bin/mise --version
-
-      - name: Install mise tools
-        run: mise install
-
+      # Needs only curl and jq from the runner, so no other code gets the token.
       - name: Deploy Cloudflare Worker
-        run: mise x -- scripts/deploy-worker.sh
+        run: scripts/deploy-worker.sh
         env:
-          CLOUDFLARE_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_ACCESS_KEY_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_TOKEN }}
-          CLOUDFLARE_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_SECRET_ACCESS_KEY }}
+          # Can edit this one Worker and nothing else. The name differs from the
+          # repository's CLOUDFLARE_TOKEN, so that one can never stand in for it.
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_WORKER_TOKEN }}
