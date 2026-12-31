@@ -27,9 +27,10 @@ use super::{
     content_matches_declared, is_permission_denied, validate_privileged_target,
 };
 use crate::windows_security::{
-    AccessList, BackupPrivileges, DELETE, DesiredSecurity, FileSecurity, READ_CONTROL, SHARE_ALL,
-    Sid, WRITE_DAC, WRITE_OWNER, check, create_private_directory, create_private_file, is_elevated,
-    link_is_untrusted, may_open, open_no_follow, resolve, set_security, verbatim,
+    AccessList, BackupPrivileges, DELETE, DesiredSecurity, ExpectedSecurity, FileSecurity,
+    READ_CONTROL, SHARE_ALL, Sid, WRITE_DAC, WRITE_OWNER, check, create_private_directory,
+    create_private_file, is_elevated, link_is_untrusted, may_open, open_no_follow, resolve,
+    set_security, verbatim,
 };
 
 /// `FILE_READ_DATA` on a file, `FILE_LIST_DIRECTORY` on a directory.
@@ -219,6 +220,7 @@ struct Parent {
     directory: PathBuf,
     _held: Vec<File>,
     _anchor: Option<File>,
+    anchor_name: Option<OsString>,
 }
 
 impl Parent {
@@ -236,6 +238,7 @@ impl Parent {
                 directory: directory.to_path_buf(),
                 _held: vec![],
                 _anchor: None,
+                anchor_name: None,
             });
         }
         let walk = walk(directory)?;
@@ -247,8 +250,9 @@ impl Parent {
     }
 
     fn anchored(walk: Walk) -> Result<Self> {
+        let anchor_name = OsString::from(temporary_name());
         let anchor = create_private_file(
-            &walk.directory.join(temporary_name()),
+            &walk.directory.join(&anchor_name),
             DELETE | READ_ATTRIBUTES,
             0,
             FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE,
@@ -263,6 +267,7 @@ impl Parent {
             directory: walk.directory,
             _held: walk.held,
             _anchor: Some(anchor),
+            anchor_name: Some(anchor_name),
         })
     }
 
@@ -700,12 +705,43 @@ fn remove_directory(path: &Path, recursive: bool) -> Result<()> {
     if recursive {
         drop(entry);
         let name = path.file_name().expect("the parent was just opened");
-        // It removes a link inside the tree without following it.
-        fs::remove_dir_all(parent.directory.join(name))
+        remove_tree(&parent.directory.join(name))
     } else {
-        entry.delete()
+        entry.delete().map_err(Into::into)
     }
     .wrap_err_with(|| format!("failed to remove directory {}", path.display()))
+}
+
+/// Remove a directory and what is in it, but not what its links point to. `fs::remove_dir_all`
+/// does not use the privileges of an elevated run, so a subdirectory that keeps administrators
+/// out would stop it halfway.
+fn remove_tree(directory: &Path) -> Result<()> {
+    let parent = Parent::open(directory)?;
+    for child in fs::read_dir(&parent.directory)? {
+        let child = child?;
+        if parent.anchor_name.as_deref() == Some(child.file_name().as_os_str()) {
+            continue;
+        }
+        let path = parent.directory.join(child.file_name());
+        if child.file_type()?.is_dir() {
+            remove_tree(&path)?;
+        } else {
+            remove_from_tree(&path)?;
+        }
+    }
+    let path = parent.directory.clone();
+    // Its anchor is in the directory.
+    drop(parent);
+    remove_from_tree(&path)
+}
+
+fn remove_from_tree(path: &Path) -> Result<()> {
+    let removed = open_no_follow(path, DELETE | READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL)
+        .and_then(|file| delete(&file));
+    match removed {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed.wrap_err_with(|| format!("failed to remove {}", path.display())),
+    }
 }
 
 pub(super) fn inspect_path(request: PrivilegedPathInspection) -> Result<PathInspection> {
@@ -764,31 +800,133 @@ pub(super) fn owner_needs_elevation(owner: Option<&str>) -> Result<bool> {
     Ok(!is_elevated() && Sid::lookup(owner)? != Some(Sid::current_user()?))
 }
 
-/// Whether a run that is not elevated would be refused this change. It asks Windows by opening
-/// what the change opens, and changes nothing.
+/// The directories that earlier changes of a batch create, or give an access list, which decide
+/// what the later ones may do inside them.
+#[derive(Default)]
+pub(super) struct PlannedDirectories(Vec<PlannedDirectory>);
+
+struct PlannedDirectory {
+    path: PathBuf,
+    created: bool,
+    acl: Option<Acl>,
+}
+
+impl PlannedDirectories {
+    /// Count on a change having been made. Only one to a present directory affects others.
+    pub(super) fn add(&mut self, request: &PrivilegedPathInspection, inspection: &PathInspection) {
+        let created = !matches!(
+            inspection,
+            PathInspection::Present {
+                kind: ManagedPathKind::Directory,
+                ..
+            }
+        );
+        if request.directory && request.check_metadata && (created || request.acl.is_some()) {
+            self.0.push(PlannedDirectory {
+                path: request.path.clone(),
+                created,
+                acl: request.acl.clone(),
+            });
+        }
+    }
+
+    fn get(&self, path: &Path) -> Option<&PlannedDirectory> {
+        self.0.iter().find(|planned| planned.path == path)
+    }
+
+    fn affect(&self, path: &Path) -> bool {
+        self.0.iter().any(|planned| path.starts_with(&planned.path))
+    }
+
+    /// Whether this user may open `path` with `access` once the changes are made.
+    fn allow(&self, path: &Path, access: u32) -> Result<bool> {
+        if !self.affect(path) {
+            return Ok(may_open(path, access));
+        }
+        match self.security(path) {
+            // Every open asks for `SYNCHRONIZE` too, which even an owner needs an entry for.
+            Ok(security) => security.allows(access | SYNCHRONIZE).map_err(Into::into),
+            Err(error) if is_permission_denied(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// What protects `path` once the changes are made. What does not exist is taken for a
+    /// directory that this user creates.
+    fn security(&self, path: &Path) -> Result<ExpectedSecurity> {
+        let planned = self.get(path);
+        let existing = if planned.is_some_and(|planned| planned.created) {
+            None
+        } else {
+            Entry::open(path, 0)?
+        };
+        if let Some(acl) = planned.and_then(|planned| planned.acl.as_ref()) {
+            let owner = existing.as_ref().and_then(|entry| entry.security.owner());
+            return ExpectedSecurity::declared(owner, acl);
+        }
+        let parent = path.parent().filter(|parent| {
+            // Without a change above it, what Windows reports is what it stays.
+            existing.is_none() || self.affect(parent)
+        });
+        match (parent, &existing) {
+            (Some(parent), None) => Ok(self.security(parent)?.inherited(None, true)?),
+            (Some(parent), Some(entry)) if !entry.security.is_protected() => {
+                let directory = entry.kind == ManagedPathKind::Directory;
+                Ok(self
+                    .security(parent)?
+                    .inherited(Some(&entry.security), directory)?)
+            }
+            (_, Some(entry)) => Ok(ExpectedSecurity::of(&entry.file)?),
+            (None, None) => Err(io::Error::from(io::ErrorKind::NotFound).into()),
+        }
+    }
+}
+
+/// Whether a run that is not elevated would be refused this change after the `planned` ones. It
+/// asks Windows by opening what the change opens, or by checking the access lists that the
+/// planned changes lead to, and changes nothing.
 pub(super) fn change_needs_elevation(
     request: &PrivilegedPathInspection,
     inspection: &PathInspection,
+    planned: &PlannedDirectories,
 ) -> Result<bool> {
     if is_elevated() {
         return Ok(false);
     }
     let path = &request.path;
-    let parent_allows = |access| path.parent().is_none_or(|parent| may_open(parent, access));
-    let removable = || may_open(path, DELETE) || parent_allows(DELETE_CHILD);
+    let allows = |path: &Path, access| planned.allow(path, access);
+    let parent_allows = |access| {
+        path.parent()
+            .map_or(Ok(true), |parent| allows(parent, access))
+    };
+    let removable =
+        || Ok::<_, jdx_err::Report>(allows(path, DELETE)? || parent_allows(DELETE_CHILD)?);
     let owner_refused = || owner_needs_elevation(request.owner.as_deref());
     Ok(match inspection {
         PathInspection::NeedsElevation => true,
         PathInspection::UntrustedParent { .. } => false,
         PathInspection::Missing if !request.check_metadata => false,
         PathInspection::Missing if request.directory => {
-            let nearest = path.ancestors().skip(1).find(|ancestor| ancestor.exists());
-            owner_refused()? || nearest.is_some_and(|nearest| !may_open(nearest, ADD_SUBDIRECTORY))
+            if owner_refused()? {
+                return Ok(true);
+            }
+            // What is missing on the way is created too, each inside the one above it.
+            for ancestor in path.ancestors().skip(1) {
+                if !allows(ancestor, ADD_SUBDIRECTORY)? {
+                    return Ok(true);
+                }
+                if planned.get(ancestor).is_some() || ancestor.exists() {
+                    break;
+                }
+            }
+            false
         }
         PathInspection::Missing => {
-            request.expected_content.is_some() && (owner_refused()? || !parent_allows(WRITE_DATA))
+            request.expected_content.is_some() && (owner_refused()? || !parent_allows(WRITE_DATA)?)
         }
-        PathInspection::Present { .. } if !request.check_metadata => !removable(),
+        PathInspection::Present { .. } if !request.check_metadata => {
+            !removable()? || request.recursive && !tree_is_removable(path, planned)?
+        }
         PathInspection::Present {
             kind,
             metadata_matches,
@@ -797,18 +935,42 @@ pub(super) fn change_needs_elevation(
         } => {
             let same_kind = (*kind == ManagedPathKind::Directory) == request.directory;
             if request.expected_content.is_some() {
+                // A block is put into the content that is there.
+                let read = READ_CONTROL | request.block.as_ref().map_or(0, |_| READ_DATA);
                 (!metadata_matches || *content_matches != Some(true))
-                    && (owner_refused()? || !parent_allows(WRITE_DATA) || !removable())
+                    && (owner_refused()?
+                        || !parent_allows(WRITE_DATA)?
+                        || !removable()?
+                        || !allows(path, read)?)
             } else if same_kind {
                 let access = request.owner.as_ref().map_or(0, |_| WRITE_OWNER)
                     | request.acl.as_ref().map_or(0, |_| WRITE_DAC);
-                !metadata_matches && (owner_refused()? || !may_open(path, access))
+                !metadata_matches && (owner_refused()? || !allows(path, access)?)
             } else {
                 // Replaced by a directory
-                owner_refused()? || !parent_allows(ADD_SUBDIRECTORY) || !removable()
+                owner_refused()? || !parent_allows(ADD_SUBDIRECTORY)? || !removable()?
             }
         }
     })
+}
+
+/// Whether this user may remove everything in `directory`.
+fn tree_is_removable(directory: &Path, planned: &PlannedDirectories) -> Result<bool> {
+    let children = match fs::read_dir(directory) {
+        Ok(children) => children,
+        Err(error) => return Ok(error.kind() != io::ErrorKind::PermissionDenied),
+    };
+    let any_child = planned.allow(directory, DELETE_CHILD)?;
+    for child in children {
+        let child = child?;
+        let path = child.path();
+        if !any_child && !planned.allow(&path, DELETE)?
+            || child.file_type()?.is_dir() && !tree_is_removable(&path, planned)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Say what to do about a change that was refused for lack of rights.

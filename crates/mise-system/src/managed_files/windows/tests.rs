@@ -288,6 +288,13 @@ fn an_elevated_run_refuses_links_others_can_change() {
     junction::create(&real, &link).unwrap();
     let path = link.join("file");
 
+    // Some processes, such as those of an SSH server, may not follow a link that a user without
+    // administrator rights made.
+    const ERROR_UNTRUSTED_MOUNT_POINT: i32 = 448;
+    if fs::read_dir(&link).is_err_and(|e| e.raw_os_error() == Some(ERROR_UNTRUSTED_MOUNT_POINT)) {
+        return;
+    }
+
     // The user's own link is followed.
     let trusted = Acl::from([(me(), AclAccess::Full)]);
     let set = |acl: &Acl| {
@@ -338,7 +345,12 @@ fn a_held_directory_cannot_be_moved() {
 #[test]
 fn refusals_are_predicted_without_changing_anything() {
     let predicts = |request: &PrivilegedPathInspection| {
-        change_needs_elevation(request, &inspect_path(request.clone()).unwrap()).unwrap()
+        change_needs_elevation(
+            request,
+            &inspect_path(request.clone()).unwrap(),
+            &PlannedDirectories::default(),
+        )
+        .unwrap()
     };
     let temp = tempfile::tempdir().unwrap();
     let own = request(&temp.path().join("file"), Some("content"));
@@ -425,4 +437,101 @@ fn an_applied_file_plans_as_unchanged() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn a_batch_is_judged_by_the_lists_it_sets() {
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().join("top");
+    fs::create_dir(&top).unwrap();
+    fs::write(top.join("old"), "old").unwrap();
+    let refused_after = |acl: &Acl, created: bool, later: &PrivilegedPathInspection| {
+        let mut change = request(&top, None);
+        change.directory = true;
+        change.acl = Some(acl.clone());
+        let before = if created {
+            PathInspection::Missing
+        } else {
+            inspect_path(change.clone()).unwrap()
+        };
+        let mut planned = PlannedDirectories::default();
+        planned.add(&change, &before);
+        let now = inspect_path(later.clone()).unwrap();
+        change_needs_elevation(later, &now, &planned).unwrap()
+    };
+    let read_only = Acl::from([(me(), AclAccess::Read)]);
+    let mut nested = request(&top.join("a").join("b"), None);
+    nested.directory = true;
+    let mut removal = request(&top.join("old"), None);
+    removal.check_metadata = false;
+    let refused = !is_elevated();
+    for later in [
+        request(&top.join("new"), Some("new")),
+        request(&top.join("old"), Some("new")),
+        nested,
+        removal,
+    ] {
+        assert!(!refused_after(&acl(), false, &later), "{later:?}");
+        assert_eq!(
+            refused_after(&read_only, false, &later),
+            refused,
+            "{later:?}"
+        );
+    }
+    let new = request(&top.join("new"), Some("new"));
+    assert!(!refused_after(&acl(), true, &new));
+    assert_eq!(refused_after(&read_only, true, &new), refused);
+
+    // The other way around: a list that the batch replaces no longer counts.
+    create_directory(&top, None, Some(&read_only), false).unwrap();
+    assert_eq!(
+        change_needs_elevation(
+            &new,
+            &inspect_path(new.clone()).unwrap(),
+            &PlannedDirectories::default()
+        )
+        .unwrap(),
+        refused
+    );
+    assert!(!refused_after(&acl(), false, &new));
+    create_directory(&top, None, Some(&acl()), false).unwrap();
+}
+
+#[test]
+fn a_tree_is_removed_whole_or_not_at_all() {
+    let temp = tempfile::tempdir().unwrap();
+    let tree = temp.path().join("tree");
+    let closed = tree.join("sub").join("closed");
+    fs::create_dir_all(&closed).unwrap();
+    for file in [tree.join("first"), closed.join("file")] {
+        fs::write(&file, "").unwrap();
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).unwrap();
+    }
+    let mut removal = request(&tree, None);
+    removal.directory = true;
+    removal.check_metadata = false;
+    removal.recursive = true;
+    let refused = || {
+        let now = inspect_path(removal.clone()).unwrap();
+        change_needs_elevation(&removal, &now, &PlannedDirectories::default()).unwrap()
+    };
+    assert!(!refused());
+
+    // Nobody but SYSTEM may list it, which stops a run that is not elevated.
+    let system_only = Acl::from([(SYSTEM.to_string(), AclAccess::Full)]);
+    // Once it applies, its owner cannot open the directory again to take it back.
+    let handle = open_no_follow(&closed, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+    let set = |acl: &Acl| set_security(&handle, &resolve(None, Some(acl), true).unwrap());
+    set(&system_only).unwrap();
+    assert_eq!(refused(), !is_elevated());
+    if !is_elevated() {
+        set(&acl()).unwrap();
+        assert!(!refused());
+    }
+    drop(handle);
+    let _privileges = BackupPrivileges::enable();
+    remove_directory(&tree, true).unwrap();
+    assert!(names(temp.path()).is_empty());
 }

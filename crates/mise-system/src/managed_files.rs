@@ -1018,6 +1018,7 @@ impl ManagedFileRequest {
             .with_needs_sudo(needs_sudo))
     }
 
+    #[cfg(unix)]
     fn batch_change(&self, plan: &ResourcePlan) -> Result<BatchChange> {
         let removes = plan.action == ResourceAction::Remove;
         Ok(BatchChange {
@@ -1075,9 +1076,13 @@ impl ManagedFileRequest {
         })
     }
 
-    #[cfg(not(unix))]
-    fn needs_sudo_in_own_directory(&self, _action: ResourceAction) -> Result<bool> {
-        self.needs_sudo()
+    #[cfg(windows)]
+    fn batch_change(&self, plan: &ResourcePlan) -> Result<BatchChange> {
+        Ok(BatchChange {
+            request: self.inspection_request(),
+            inspection: self.inspection.clone().unwrap_or(PathInspection::Missing),
+            needs_sudo: plan.needs_sudo,
+        })
     }
 
     fn inspection_request(&self) -> PrivilegedPathInspection {
@@ -1364,6 +1369,7 @@ impl ManagedDirectoryRequest {
             .with_needs_sudo(needs_sudo))
     }
 
+    #[cfg(unix)]
     fn batch_change(&self, plan: &ResourcePlan) -> Result<BatchChange> {
         let creates = plan.action == ResourceAction::Create;
         let present = self.state == ManagedState::Present;
@@ -1416,9 +1422,13 @@ impl ManagedDirectoryRequest {
             || entry.mode & 0o400 == 0)
     }
 
-    #[cfg(not(unix))]
-    fn needs_sudo_in_own_directory(&self) -> Result<bool> {
-        self.needs_sudo()
+    #[cfg(windows)]
+    fn batch_change(&self, plan: &ResourcePlan) -> Result<BatchChange> {
+        Ok(BatchChange {
+            request: self.inspection_request(),
+            inspection: self.inspection.clone().unwrap_or(PathInspection::Missing),
+            needs_sudo: plan.needs_sudo,
+        })
     }
 
     fn inspection_request(&self) -> PrivilegedPathInspection {
@@ -1520,6 +1530,7 @@ impl PrivilegedPlan {
     }
 }
 
+#[cfg(unix)]
 /// One change of a batch, as [`runs_with_sudo`] sees it.
 #[derive(Clone, Debug)]
 struct BatchChange {
@@ -1548,6 +1559,7 @@ struct BatchChange {
     needs_sudo_in_own_directory: bool,
 }
 
+#[cfg(unix)]
 /// Which of one batch's changes, in apply order, go through sudo: the first
 /// that needs it and every change after it, which
 /// [`PrivilegedPlan::apply_until_elevation_required`] sends to the privileged
@@ -1587,6 +1599,38 @@ fn runs_with_sudo(changes: &[BatchChange]) -> Vec<bool> {
         .collect()
 }
 
+/// One change of a batch, as [`runs_with_sudo`] sees it.
+#[cfg(windows)]
+struct BatchChange {
+    request: PrivilegedPathInspection,
+    inspection: PathInspection,
+    /// Whether this user is refused the change, judged by what is on disk now.
+    needs_sudo: bool,
+}
+
+/// Which of one batch's changes this user is refused, and every change after the first of them.
+/// Each is judged with the directories that earlier changes create, and with the access lists
+/// they set.
+#[cfg(windows)]
+fn runs_with_sudo(changes: &[BatchChange]) -> Vec<bool> {
+    let mut planned = windows::PlannedDirectories::default();
+    let mut refused = false;
+    changes
+        .iter()
+        .map(|change| {
+            refused |=
+                windows::change_needs_elevation(&change.request, &change.inspection, &planned)
+                    .unwrap_or_else(|error| {
+                        debug!("cannot predict a change in its batch: {error}");
+                        change.needs_sudo
+                    });
+            planned.add(&change.request, &change.inspection);
+            refused
+        })
+        .collect()
+}
+
+#[cfg(unix)]
 /// A directory an earlier change in the batch creates or changes as the
 /// user, as that change leaves it.
 #[derive(Clone, Copy, Debug)]
@@ -1597,6 +1641,7 @@ struct PlannedDirectory<P> {
     created: bool,
 }
 
+#[cfg(unix)]
 /// The deepest of `directories` above a path, from [`planned_parent`].
 #[derive(Clone, Copy, Debug)]
 struct PlannedParent {
@@ -1611,6 +1656,7 @@ struct PlannedParent {
     missing_below: bool,
 }
 
+#[cfg(unix)]
 impl PlannedParent {
     /// Whether its owner can make a change that needs `access` on the
     /// parent directory, for a directory when `directory`.
@@ -1630,6 +1676,7 @@ impl PlannedParent {
     }
 }
 
+#[cfg(unix)]
 /// The mode a directory gets when apply creates it along the way to another:
 /// `0777` less the umask. Linux reports the umask without changing it;
 /// elsewhere mise assumes it leaves the owner's bits, as nearly all do.
@@ -1646,6 +1693,7 @@ fn implicit_directory_mode() -> u32 {
     0o777 & !umask
 }
 
+#[cfg(unix)]
 /// The deepest of `directories` above `path`, if any.
 fn planned_parent<P: AsRef<Path>>(
     path: &Path,
@@ -1681,6 +1729,7 @@ fn planned_parent<P: AsRef<Path>>(
         })
 }
 
+#[cfg(unix)]
 /// The permission bits the owner needs on a parent directory for apply to
 /// change an entry in it: write to add or remove one, read too for a file
 /// write, which opens the parent to sync it, and search, plus what the
@@ -1692,6 +1741,7 @@ fn parent_access(directory: bool, write: bool, adds_or_removes: bool) -> u32 {
     search | write | add
 }
 
+#[cfg(unix)]
 /// The permission bits [`open_or_create_directory_tree`] needs on each
 /// directory it passes: search on Linux, where it opens them with `O_PATH`,
 /// and read too elsewhere, where it opens them for reading.
@@ -2778,16 +2828,7 @@ fn declared_ownership_needs_privilege(
     windows::owner_needs_elevation(owner)
 }
 
-#[cfg(windows)]
-fn declared_identity_needs_privilege(
-    owner: Option<&str>,
-    _group: Option<&str>,
-    _mode: Option<u32>,
-    _directory: bool,
-) -> Result<bool> {
-    windows::owner_needs_elevation(owner)
-}
-
+#[cfg(unix)]
 /// Whether `path`'s parent lists it, which a parent the user may read but
 /// not search still answers; `None` when the user cannot tell. A lookup may
 /// ignore case (as on macOS by default), so any listed name that differs
@@ -3585,7 +3626,7 @@ fn change_needs_sudo(
     request: &PrivilegedPathInspection,
     inspection: &PathInspection,
 ) -> Result<bool> {
-    windows::change_needs_elevation(request, inspection)
+    windows::change_needs_elevation(request, inspection, &windows::PlannedDirectories::default())
 }
 
 /// [`change_needs_sudo`] for a `[bootstrap.directories]` entry. A directory
@@ -5685,6 +5726,7 @@ mod tests {
     /// A change after one that goes through sudo goes with it, so plans
     /// mark it too. A change inside a directory created earlier as the user
     /// is judged with that directory in place.
+    #[cfg(unix)]
     #[test]
     fn changes_after_a_sudo_change_are_marked() {
         let change = |path: &str, needs_sudo: bool, in_new_directory: bool| BatchChange {

@@ -26,12 +26,16 @@ use windows_sys::Win32::Security::Authorization::{
     SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
-    ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-    GetTokenInformation, LUID_AND_ATTRIBUTES, LookupAccountNameW, LookupAccountSidW,
-    LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
-    SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, SidTypeAlias, SidTypeGroup, SidTypeUser,
-    SidTypeWellKnownGroup, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY,
-    TOKEN_USER, TokenElevation, TokenUser, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    ACL, AccessCheck, AdjustTokenPrivileges, CreatePrivateObjectSecurityEx,
+    DACL_SECURITY_INFORMATION, DestroyPrivateObjectSecurity, DuplicateToken, GENERIC_MAPPING,
+    GROUP_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+    LUID_AND_ATTRIBUTES, LookupAccountNameW, LookupAccountSidW, LookupPrivilegeValueW,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, SEF_AVOID_OWNER_CHECK, SEF_AVOID_PRIVILEGE_CHECK,
+    SEF_DACL_AUTO_INHERIT, SecurityIdentification, SidTypeAlias, SidTypeGroup, SidTypeUser,
+    SidTypeWellKnownGroup, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
@@ -452,6 +456,20 @@ impl AccessEntry {
             .any(|chunk| chunk == flag.as_bytes())
     }
 
+    /// The entry as one of the file's own, no longer marked as inherited.
+    fn as_own(&self) -> String {
+        let flags = self
+            .flags
+            .as_bytes()
+            .chunks(2)
+            .filter(|flag| flag != b"ID")
+            .flatten()
+            .map(|byte| char::from(*byte))
+            .collect::<String>();
+        self.sddl
+            .replacen(&format!(";{};", self.flags), &format!(";{flags};"), 1)
+    }
+
     fn describe(&self) -> String {
         let account = match &self.account {
             Some(sid) => sid.name(),
@@ -510,37 +528,7 @@ impl FileSecurity {
     /// Read them from a handle opened with `READ_CONTROL`.
     pub(crate) fn read(file: &File) -> io::Result<Self> {
         let information = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
-        let mut descriptor = null_mut();
-        // SAFETY: the handle is open; Windows allocates the descriptor
-        let error = unsafe {
-            GetSecurityInfo(
-                file.as_raw_handle(),
-                SE_FILE_OBJECT,
-                information,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                &mut descriptor,
-            )
-        };
-        if error != 0 {
-            return Err(io::Error::from_raw_os_error(error as i32));
-        }
-        let descriptor = Descriptor(descriptor);
-        let mut text = null_mut();
-        // SAFETY: the descriptor is valid; Windows allocates the text
-        check(unsafe {
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                descriptor.0,
-                SDDL_REVISION_1,
-                information,
-                &mut text,
-                null_mut(),
-            )
-        })?;
-        // SAFETY: a successful call returns a NUL-terminated string to free
-        Ok(Self::parse(&unsafe { take_string(text) }))
+        read_sddl(file, information).map(|sddl| Self::parse(&sddl))
     }
 
     /// Parse `O:<owner>D:<flags>(<entry>)...`.
@@ -573,6 +561,11 @@ impl FileSecurity {
             protected: !no_list && flags.contains('P'),
             entries: (!no_list).then_some(parsed),
         }
+    }
+
+    /// Whether it inherits nothing.
+    pub(crate) fn is_protected(&self) -> bool {
+        self.protected || self.entries.is_none()
     }
 
     pub(crate) fn owner(&self) -> Option<&Sid> {
@@ -619,6 +612,18 @@ impl FileSecurity {
             })
     }
 
+    /// The entries that the parent directory does not pass on again. A list that inherits nothing
+    /// can still hold entries marked as inherited, from before it was protected.
+    fn own_entries<'a>(
+        &self,
+        entries: &'a [AccessEntry],
+    ) -> impl Iterator<Item = &'a AccessEntry> + use<'a> {
+        let protected = self.protected;
+        entries
+            .iter()
+            .filter(move |entry| protected || !entry.has_flag("ID"))
+    }
+
     /// The access list to give a file that replaces this one: its own entries, with what the
     /// parent directory passes on unless this file inherits nothing.
     pub(crate) fn access(&self) -> AccessList {
@@ -629,10 +634,9 @@ impl FileSecurity {
             };
         };
         AccessList {
-            sddl: entries
-                .iter()
-                .filter(|entry| !entry.has_flag("ID"))
-                .fold("D:".to_string(), |sddl, entry| sddl + &entry.sddl),
+            sddl: self
+                .own_entries(entries)
+                .fold("D:".to_string(), |sddl, entry| sddl + &entry.as_own()),
             protected: self.protected,
         }
     }
@@ -666,9 +670,8 @@ impl FileSecurity {
         let Some(entries) = &self.entries else {
             return format!("owner {owner} acl everyone=full");
         };
-        let own = entries
-            .iter()
-            .filter(|entry| !entry.has_flag("ID"))
+        let own = self
+            .own_entries(entries)
             .map(AccessEntry::describe)
             .collect::<Vec<_>>();
         let acl = match (own.is_empty(), self.protected) {
@@ -678,6 +681,102 @@ impl FileSecurity {
             (false, false) => format!("inherited, {}", own.join(", ")),
         };
         format!("owner {owner} acl {acl}")
+    }
+}
+
+/// The security that a file is going to have, to check access against before it has it. It is
+/// SDDL with an owner, a group and an access list, all of which `AccessCheck` requires.
+pub(crate) struct ExpectedSecurity(String);
+
+const FILE_RIGHTS: GENERIC_MAPPING = GENERIC_MAPPING {
+    GenericRead: 0x0012_0089,
+    GenericWrite: 0x0012_0116,
+    GenericExecute: 0x0012_00a0,
+    GenericAll: 0x001f_01ff,
+};
+
+impl ExpectedSecurity {
+    /// What the file behind a handle has now. The handle needs `READ_CONTROL`.
+    pub(crate) fn of(file: &File) -> io::Result<Self> {
+        let information =
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        read_sddl(file, information).map(Self)
+    }
+
+    /// A directory with the declared list, owned by `owner` or else by this user.
+    pub(crate) fn declared(owner: Option<&Sid>, acl: &Acl) -> Result<Self> {
+        let list = AccessList::declared(&resolve_acl(acl)?, true);
+        Ok(Self(Self::with_owner(owner, &list.sddl)?))
+    }
+
+    fn with_owner(owner: Option<&Sid>, dacl: &str) -> io::Result<String> {
+        let user = Sid::current_user()?;
+        let Sid(owner) = owner.unwrap_or(&user);
+        Ok(format!("O:{owner}G:{owner}{dacl}"))
+    }
+
+    /// What something in this directory has: what it inherits, added to the entries of its own
+    /// that `existing` has. This user owns it when it does not exist yet.
+    pub(crate) fn inherited(
+        &self,
+        existing: Option<&FileSecurity>,
+        directory: bool,
+    ) -> io::Result<Self> {
+        let parent = Descriptor::from_sddl(&self.0)?;
+        let own = existing.map_or_else(AccessList::inherited, FileSecurity::access);
+        let owner = existing.and_then(FileSecurity::owner);
+        let own = Descriptor::from_sddl(&Self::with_owner(owner, &own.sddl)?)?;
+        let token = ProcessToken::open(TOKEN_QUERY)?;
+        let mut child = null_mut();
+        // SAFETY: the descriptors are valid, and Windows allocates the new one
+        check(unsafe {
+            CreatePrivateObjectSecurityEx(
+                parent.0,
+                own.0,
+                &mut child,
+                null(),
+                directory.into(),
+                // It is only looked at, so this user need not be allowed to set the owner.
+                SEF_DACL_AUTO_INHERIT | SEF_AVOID_OWNER_CHECK | SEF_AVOID_PRIVILEGE_CHECK,
+                token.0,
+                &FILE_RIGHTS,
+            )
+        })?;
+        let text = descriptor_sddl(
+            child,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        );
+        // SAFETY: allocated by CreatePrivateObjectSecurityEx and freed once
+        unsafe { DestroyPrivateObjectSecurity(&child) };
+        text.map(Self)
+    }
+
+    /// Whether this process gets all of `access`.
+    pub(crate) fn allows(&self, access: u32) -> io::Result<bool> {
+        let descriptor = Descriptor::from_sddl(&self.0)?;
+        let token = ProcessToken::open(TOKEN_QUERY | TOKEN_DUPLICATE)?;
+        let mut identity = null_mut();
+        // SAFETY: the token is open, and the new one is closed by its wrapper
+        check(unsafe { DuplicateToken(token.0, SecurityIdentification, &mut identity) })?;
+        let identity = ProcessToken(identity);
+        // Room for the few privileges a check can use
+        let mut privileges = [0u64; 32];
+        let mut length = size_of_val(&privileges) as u32;
+        let (mut granted, mut allowed) = (0, 0);
+        // SAFETY: the descriptor and token are valid, and `u64` aligns a PRIVILEGE_SET
+        check(unsafe {
+            AccessCheck(
+                descriptor.0,
+                identity.0,
+                access,
+                &FILE_RIGHTS,
+                privileges.as_mut_ptr().cast(),
+                &mut length,
+                &mut granted,
+                &mut allowed,
+            )
+        })?;
+        Ok(allowed != 0)
     }
 }
 
@@ -745,6 +844,45 @@ fn security_result(error: u32) -> io::Result<()> {
         }
         error => Err(io::Error::from_raw_os_error(error as i32)),
     }
+}
+
+/// The parts of a file's security that `information` names. The handle needs `READ_CONTROL`.
+fn read_sddl(file: &File, information: u32) -> io::Result<String> {
+    let mut descriptor = null_mut();
+    // SAFETY: the handle is open; Windows allocates the descriptor
+    let error = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            information,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    let descriptor = Descriptor(descriptor);
+    descriptor_sddl(descriptor.0, information)
+}
+
+fn descriptor_sddl(descriptor: PSECURITY_DESCRIPTOR, information: u32) -> io::Result<String> {
+    let mut text = null_mut();
+    // SAFETY: callers pass a valid descriptor; Windows allocates the text
+    check(unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            information,
+            &mut text,
+            null_mut(),
+        )
+    })?;
+    // SAFETY: a successful call returns a NUL-terminated string to free
+    Ok(unsafe { take_string(text) })
 }
 
 /// A security descriptor Windows allocated.
@@ -1001,6 +1139,44 @@ mod tests {
                 protected: true,
             }
         );
+    }
+
+    #[test]
+    fn a_protected_list_keeps_entries_that_were_inherited() {
+        let security = FileSecurity::parse("O:BAD:P(A;;FA;;;BA)(A;ID;FA;;;SY)(A;OICIID;FA;;;BU)");
+        assert_eq!(
+            security.access(),
+            AccessList {
+                sddl: "D:(A;;FA;;;BA)(A;;FA;;;SY)(A;OICI;FA;;;BU)".into(),
+                protected: true,
+            }
+        );
+        let system = sid("SY").name();
+        assert!(security.describe().contains(&format!("{system}=full")));
+    }
+
+    #[test]
+    fn access_is_checked_against_security_that_does_not_exist_yet() {
+        let me = Sid::current_user().unwrap();
+        let acl = |access| Acl::from([(me.0.clone(), access)]);
+        let read_only = ExpectedSecurity::declared(Some(&me), &acl(AclAccess::Read)).unwrap();
+        assert!(read_only.allows(0x1).unwrap());
+        assert!(!read_only.allows(0x2).unwrap());
+        // the owner can always change the list
+        assert!(read_only.allows(WRITE_DAC).unwrap());
+
+        // Inherited by what is new and what exists, unless that has an entry of its own
+        for directory in [true, false] {
+            let child = read_only.inherited(None, directory).unwrap();
+            assert!(child.allows(0x1).unwrap());
+            assert!(!child.allows(DELETE).unwrap());
+        }
+        let old = FileSecurity::parse(&format!("O:{0}D:AI(A;ID;FA;;;{0})", me.0));
+        let child = read_only.inherited(Some(&old), false).unwrap();
+        assert!(!child.allows(DELETE).unwrap());
+        let own = FileSecurity::parse(&format!("O:{0}D:AI(A;;FA;;;{0})", me.0));
+        let child = read_only.inherited(Some(&own), false).unwrap();
+        assert!(child.allows(DELETE).unwrap());
     }
 
     #[test]
