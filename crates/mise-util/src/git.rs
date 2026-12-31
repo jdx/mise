@@ -12,6 +12,7 @@ use path_absolutize::Absolutize;
 use xx::file;
 
 use crate::cmd::CmdLineRunner;
+use crate::env_diff::{EnvDiff, EnvMap};
 use crate::file::touch_dir;
 use crate::progress::SingleReport;
 use mise_settings::Settings;
@@ -941,14 +942,24 @@ const LD_LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
 /// What `git` gets as `LD_LIBRARY_PATH` instead of mise's own value, if that has libraries to
 /// leave out.
 fn library_path_for_git() -> Option<String> {
-    use crate::env::{HOME, MISE_DATA_DIR, PRISTINE_ENV};
+    use crate::env::{__MISE_DIFF, HOME, MISE_DATA_DIR, PRISTINE_ENV};
     let value = std::env::var(LD_LIBRARY_PATH).ok()?;
     let custom = std::env::var_os("MISE_NIX_ROOT").map(PathBuf::from);
     let mut roots = vec![HOME.join(".mpkg"), MISE_DATA_DIR.join("nix")];
     roots.extend(custom.filter(|root| root.is_absolute()));
     roots.extend(roots.clone().iter().filter_map(|r| r.canonicalize().ok()));
-    let before = PRISTINE_ENV.get(LD_LIBRARY_PATH).map_or("", String::as_str);
+    let before = library_path_before(&__MISE_DIFF, &PRISTINE_ENV);
     libraries_for_git(&value, before, &roots)
+}
+
+/// The value from before mise changed it. If the user added to it since, as with
+/// `export LD_LIBRARY_PATH=/opt/lib:$LD_LIBRARY_PATH`, `pristine` still has what mise set.
+fn library_path_before<'a>(diff: &'a EnvDiff, pristine: &'a EnvMap) -> &'a str {
+    let env = match diff.new.contains_key(LD_LIBRARY_PATH) {
+        true => diff.old.get(LD_LIBRARY_PATH),
+        false => pristine.get(LD_LIBRARY_PATH),
+    };
+    env.map_or("", String::as_str)
 }
 
 /// `value` without the folders of Nix packages that a flake shell or `[env]` added, or `None` if

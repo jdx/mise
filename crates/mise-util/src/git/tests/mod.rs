@@ -809,3 +809,20 @@ fn git_gets_no_libraries_that_a_flake_shell_or_env_added() {
     let kept = format!("/opt/oracle:{store}");
     assert_eq!(git(&mixed, &before).unwrap(), kept);
 }
+
+#[test]
+fn what_the_user_adds_to_a_flake_shells_libraries_does_not_hide_them() {
+    let store = "/nix/store/a-zlib/lib";
+    let value = |value: &str| (LD_LIBRARY_PATH.to_string(), value.to_string());
+    let mut diff = EnvDiff::default();
+    let pristine = EnvMap::from([value(&format!("/opt/lib:{store}"))]);
+    // mise didn't set it, so all of this is the user's.
+    assert_eq!(
+        library_path_before(&diff, &pristine),
+        pristine[LD_LIBRARY_PATH]
+    );
+    diff.new.extend([value(store)]);
+    assert_eq!(library_path_before(&diff, &pristine), "");
+    diff.old.extend([value("/opt/before")]);
+    assert_eq!(library_path_before(&diff, &pristine), "/opt/before");
+}
