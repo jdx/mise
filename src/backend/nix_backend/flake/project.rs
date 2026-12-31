@@ -282,14 +282,21 @@ fn is_tracked(root: &Path, index: &gix::index::State, path: &Path) -> Result<boo
         let at = entries.partition_point(|entry| name(entry) < start);
         &entries[at..]
     };
-    let is_there = |entry: &gix::index::Entry| {
+    let is_there = |entry: &gix::index::Entry| -> Result<bool> {
         let path = Path::new(OsStr::from_bytes(name(entry)));
         let gitlink = entry.mode == gix::index::entry::Mode::COMMIT;
         Ok(is_in_source(gitlink, worktree_kind(root, path)?))
     };
     let mut below = path.as_os_str().as_bytes().to_vec();
-    if let Some(entry) = from(&below).first().filter(|entry| name(entry) == below) {
-        return is_there(entry);
+    // In a merge conflict, the index can have a path several times, and also one
+    // below it. Any of them counts, as in [Project::tracked].
+    for entry in from(&below) {
+        if name(entry) != below {
+            break;
+        }
+        if is_there(entry)? {
+            return Ok(true);
+        }
     }
     // Without the directory itself, there is no need to look for each file.
     if !below.is_empty() {
@@ -428,6 +435,62 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         Ok(())
+    }
+
+    /// The index has a path once for each side of a merge conflict, and can have a file
+    /// and a directory of the same name.
+    #[test]
+    fn a_merge_conflict_does_not_change_what_a_record_compares() -> Result<()> {
+        use gix::index::entry::{Flags, Mode, Stage};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        git(&root, &["init", "-q"])?;
+        let hash = gix::hash::Kind::Sha1;
+        let mut state = gix::index::State::new(hash);
+        for (path, stage, mode) in [
+            ("both", Stage::Base, Mode::FILE),
+            ("both", Stage::Ours, Mode::FILE),
+            ("both", Stage::Theirs, Mode::FILE),
+            ("flake.nix", Stage::Unconflicted, Mode::FILE),
+            ("module", Stage::Ours, Mode::FILE),
+            ("module", Stage::Theirs, Mode::COMMIT),
+            ("p", Stage::Ours, Mode::FILE),
+            ("p/x", Stage::Theirs, Mode::FILE),
+        ] {
+            let flags = Flags::from_stage(stage);
+            let (stat, id) = (Default::default(), hash.empty_blob());
+            state.dangerously_push_entry(stat, id, flags, mode, path.into());
+        }
+        state.sort_entries();
+        gix::index::File::from_state(state, root.join(".git/index"))
+            .write(Default::default(), Default::default())?;
+        fs::write(root.join("flake.nix"), "{}")?;
+        fs::write(root.join("both"), "")?;
+        fs::create_dir(root.join("module"))?;
+        fs::create_dir(root.join("p"))?;
+        fs::write(root.join("p/x"), "")?;
+        let check = |there: &[&str]| -> Result<()> {
+            let project = discover(&root, false)?;
+            for path in ["", "both", "flake.nix", "module", "p", "p/x"] {
+                let one = || [path].into_iter();
+                let expected = path.is_empty() || there.contains(&path);
+                assert_eq!(project.includes(Path::new(path)), expected, "{path}");
+                let now = tracked_digest(&root, one());
+                assert!(
+                    now.is_some() && now == project.tracked_digest(one()),
+                    "{path}"
+                );
+            }
+            Ok(())
+        };
+        check(&["both", "flake.nix", "module", "p", "p/x"])?;
+        // The directory stays without its file, then the file takes its place.
+        fs::remove_file(root.join("p/x"))?;
+        fs::remove_file(root.join("both"))?;
+        check(&["flake.nix", "module"])?;
+        fs::remove_dir(root.join("p"))?;
+        fs::write(root.join("p"), "")?;
+        check(&["flake.nix", "module", "p"])
     }
 
     /// The source of a flake has a directory only for a tracked file in it. What a record
