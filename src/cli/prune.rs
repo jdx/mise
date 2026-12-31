@@ -401,7 +401,7 @@ async fn delete(
                 // No command for this version alone: its name and version may stand for
                 // several installs, and an unused tool may still run on it.
                 info!(
-                    "{} is kept: nobody was there to confirm its removal. `mise prune --tools` asks again about all versions that nothing uses",
+                    "{} is kept: nobody was there to confirm its removal. `mise prune --tools` removes all versions that nothing uses; add `--yes` if nobody can confirm that either",
                     tv.style()
                 );
                 declined.push(tv)
