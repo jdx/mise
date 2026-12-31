@@ -22,6 +22,7 @@ mod project;
 mod revision;
 mod run;
 mod runtime;
+mod sandbox;
 pub(super) use runtime::check_no_markers;
 mod separate;
 mod shallow;
@@ -29,6 +30,7 @@ mod turns;
 
 pub use super::status::share_terminal;
 pub(super) use build_output::visible;
+pub use sandbox::problem as sandbox_problem;
 
 pub use super::certificates::update as update_certificates;
 pub(super) use build::keep_tool;
@@ -38,7 +40,8 @@ pub use build::{
 };
 pub use develop::{
     DevelopOptions, FlakeLayer, GoApprovals, Inputs, Prepare, Record, develop,
-    forget_command_layers, last_command_layer, last_layer, prepare_layer,
+    forget_command_layers, forget_selected_command_layers, last_command_layer, last_layer,
+    prepare_layer,
 };
 pub(crate) use develop::{activate, watched_by};
 pub(super) use lock::shown;
@@ -175,6 +178,7 @@ pub async fn resolve(
         config,
         request,
         target,
+        false,
         allow_shallow_git,
         |_| Ok(()),
         |selection, system, _, _, _, ()| {
@@ -807,6 +811,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
     config: Arc<Config>,
     request: Request,
     target: Target,
+    sandboxed: bool,
     allow_shallow_git: Vec<String>,
     preflight: impl FnOnce(&LocalFlake) -> Result<A> + Send + 'static,
     finish: impl FnOnce(
@@ -848,6 +853,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                 profile: ClosureProfile::Nixpkgs,
                 build_import,
                 downloads,
+                sandboxed,
                 grants,
             },
             preflight,
@@ -865,6 +871,8 @@ struct Evaluation {
     profile: ClosureProfile,
     build_import: Vec<String>,
     downloads: bool,
+    /// Whether the result needs the sandbox. If that doesn't work here, no input is downloaded.
+    sandboxed: bool,
     grants: Option<shallow::Grants>,
 }
 
@@ -888,6 +896,7 @@ fn evaluate_project<T, A>(
         profile,
         build_import,
         downloads,
+        sandboxed,
         grants,
     } = options;
     let system = system()?;
@@ -916,10 +925,7 @@ fn evaluate_project<T, A>(
         "the flake input cache must be outside the project"
     );
     let cache = cache::Cache::new(cache_dir)?;
-    let verify_inputs = || {
-        inputs::fetch(&root, &cache, Settings::get().offline())
-            .wrap_err("verifying locked flake inputs")
-    };
+    let verify_inputs = || inputs::fetch_for(&root, &cache, Settings::get().offline(), sandboxed);
     // Sources the evaluated code locks itself (fetchTarball, fetchTree),
     // as pure Nix allows. Unlocked fetches stay refused. The same trees
     // are planned with any local build of this selection.

@@ -2,7 +2,7 @@
 //! independent pin published by this installation authorizes local replay.
 use super::super::{gc, roots};
 use super::runtime;
-use jdix_nix_build::LocalBuildReceipt;
+use jdix_nix_build::{EarlierBuilds, FinishedBuilds, LocalBuildReceipt};
 use jdx_err::{Result, WrapErr, ensure};
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
@@ -24,7 +24,11 @@ pub(super) const MAKER: &str = "mise";
 /// built again on request. Its builds of mise 2026.12.23 and older are not used any more. They
 /// have no [Maker] to remove, and those before 2026.12.22 don't say what they are of.
 const REBUILT: &str = "rebuilt";
-/// How many finished builds [Entry::finished_before] looks at, as each edit makes one.
+/// Beside the builds of a root, after [Origin::flake_key]: a random ID that each
+/// `mise install --force` in the flake replaces. See [Entry::forced].
+const FORCED: &str = "forced";
+/// How many finished builds [Entry::finished_before] looks at, as each edit makes one: so many
+/// of the same package or shell, and as many others of the project.
 const MAX_EARLIER: usize = 8;
 /// The folder below mise's data with the flakes that mise writes to build tools.
 pub(super) const TOOLS: &str = "nix-tools";
@@ -37,8 +41,9 @@ pub(super) const OFFLINE_MISS: &str =
 
 /// How to get rid of a finished build that `pin` refers to, unless `err` says
 /// that the system refused to read or write. Then nothing is known to be wrong
-/// with that build, and a new one needs the same access.
-pub(super) fn from_scratch(pin: &Path, err: &jdx_err::Report) -> String {
+/// with that build, and a new one needs the same access. The new one can take what is
+/// undamaged from the project's other builds.
+pub(super) fn replace_hint(pin: &Path, err: &jdx_err::Report) -> String {
     use nix::errno::Errno::*;
     let refused = err
         .chain()
@@ -54,7 +59,7 @@ pub(super) fn from_scratch(pin: &Path, err: &jdx_err::Report) -> String {
         return String::new();
     }
     format!(
-        ". To build it from scratch, delete {} and run this again with network access",
+        ". To replace it, delete {} and run this again with network access",
         pin.display()
     )
 }
@@ -63,7 +68,7 @@ pub(super) fn from_scratch(pin: &Path, err: &jdx_err::Report) -> String {
 // It names one immutable generation and authenticates the entire receipt.
 fn read_pin(path: &Path) -> Result<Option<(String, [u8; 32])>> {
     try_read_pin(path).map_err(|err| {
-        let hint = from_scratch(path, &err);
+        let hint = replace_hint(path, &err);
         err.wrap_err(format!(
             "cannot read the record of a finished local build in {}{hint}",
             path.display()
@@ -108,6 +113,9 @@ struct Maker {
     id: String,
     version: String,
     source: String,
+    /// [Entry::forced]. A mise that knew no such ID left it out.
+    #[serde(default)]
+    forced: Option<String>,
 }
 
 impl Maker {
@@ -384,6 +392,25 @@ pub(super) fn is_there(dir: &Path, device: Option<u64>) -> bool {
     })
 }
 
+/// Whether `path`, which was on the disk `device`, was certainly deleted, moved or renamed. Its
+/// disk may only be missing for now, unless what is left of the folders around it is on it. The
+/// number of a disk can change with a restart. Then this can't be told, as with any error. An
+/// equal number is no full proof either: what was missing can be a folder of the same disk that
+/// was mounted there, or two disks can have swapped their numbers. What goes can be made again.
+pub(super) fn is_deleted(path: &Path, device: Option<u64>) -> bool {
+    let is_not_found = |err: &io::Error| err.kind() == io::ErrorKind::NotFound;
+    let is_missing = || path.symlink_metadata().is_err_and(|err| is_not_found(&err));
+    if device.is_none() || !path.is_absolute() || !is_missing() {
+        return false;
+    }
+    let mut around = path.ancestors().skip(1).map(Path::metadata);
+    match around.find(|meta| !meta.as_ref().is_err_and(is_not_found)) {
+        // Again, as the disk can have come back in between.
+        Some(Ok(left)) => Some(left.dev()) == device && is_missing(),
+        _ => false,
+    }
+}
+
 /// What a local build was made from, for its cleanup only. The time of the file is that of
 /// the last use. See [super::output::builds]. It has a path of this computer, so nothing
 /// else may take it over, such as a lock or a receipt.
@@ -445,6 +472,21 @@ impl Origin {
         self
     }
 
+    /// The same for all packages and shells of one flake in one project.
+    fn flake_key(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let project = self.project.as_encoded_bytes();
+        let mut hash = Sha256::new_with_prefix((project.len() as u64).to_le_bytes());
+        hash.update(project);
+        hash.update(self.flake.as_encoded_bytes());
+        hex::encode(hash.finalize())
+    }
+
+    /// Where [FORCED] is, with `local` as the folder of all builds.
+    fn forced(&self, local: &Path) -> PathBuf {
+        local.join(self.flake_key()).with_extension(FORCED)
+    }
+
     /// Whether mise built this for a `nix:` tool, with a flake that nobody else uses.
     pub(super) fn is_tool(&self, data: &Path) -> bool {
         Path::new(&self.project).parent() == Some(&data.join(TOOLS))
@@ -453,15 +495,13 @@ impl Origin {
     /// Whether the project's folder was deleted, moved or renamed. If its disk may only be
     /// missing for now, it is not.
     pub(super) fn is_gone(&self) -> bool {
-        let project = Path::new(&self.project);
-        let (true, Some(parent)) = (project.is_absolute(), project.parent()) else {
-            return false;
-        };
-        // Any other error doesn't say so.
-        if !(project.symlink_metadata()).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
-            return false;
-        }
-        is_there(parent, self.device)
+        is_deleted(Path::new(&self.project), self.device)
+    }
+
+    /// Whether the project's folder isn't there, for whatever reason.
+    pub(super) fn is_missing(&self) -> bool {
+        let meta = Path::new(&self.project).symlink_metadata();
+        meta.is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
     }
 
     /// `None` without a record, as mise 2026.12.21 and older made none. A damaged one is an error.
@@ -532,15 +572,54 @@ pub(super) struct Entry {
     generations: PathBuf,
     pin: PathBuf,
     origin: Option<Origin>,
+    /// The ID of the last `mise install --force` in the flake when this build began, or `None`
+    /// if there was none. Builds are only taken from others with the same one: with another,
+    /// a build is older, or ran at the same time and can have taken from an older one.
+    forced: Option<String>,
 }
 
-/// A finished build of the same package or shell, maybe of other derivations.
+/// What is in [FORCED] at `path`. If that can't be read, an ID that no other build has.
+fn read_forced(path: &Path) -> Option<String> {
+    let read = || -> Result<Option<String>> {
+        let file = match File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)
+        {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let mut id = String::new();
+        file.take(ID as u64 + 1).read_to_string(&mut id)?;
+        ensure!(is_id(&id), "not an ID");
+        Ok(Some(id))
+    };
+    read().unwrap_or_else(|err| {
+        debug!(
+            "sharing no builds, as {} is damaged: {err:#}",
+            path.display()
+        );
+        Some(crate::rand::random_string(ID))
+    })
+}
+
+/// What a new build can take from finished ones instead of downloading or building it.
+#[derive(Default)]
+pub(super) struct Reusable {
+    /// Every byte is compared with the pinned hash.
+    pub(super) downloads: EarlierBuilds,
+    /// Every byte is compared with the hash in the authenticated receipt. Only builds that this
+    /// version of mise made since the last `mise install --force`.
+    pub(super) finished: FinishedBuilds,
+}
+
+/// A finished build of the same project, maybe of other derivations.
 pub(super) struct Earlier {
     /// Authenticated by its pin. It has the hash of every output.
     pub(super) receipt: LocalBuildReceipt,
     /// Where the outputs are. They have to be checked against the receipt.
     pub(super) builds: PathBuf,
-    /// Whether this version of mise made it.
+    /// Whether this version of mise made it, and since the last `mise install --force`.
     pub(super) is_ours: bool,
 }
 
@@ -613,11 +692,16 @@ impl Entry {
             generations,
             pin: pins.join(key),
             origin: None,
+            forced: None,
         })
     }
 
-    /// Let cleanup remove this build once one from other sources replaced it.
+    /// Let cleanup remove this build once one from other sources replaced it, and other builds
+    /// of the project take from it.
     pub(super) fn with_origin(mut self, origin: Origin) -> Self {
+        // Now, before anything looks for earlier builds.
+        let local = self.generations.parent();
+        self.forced = local.and_then(|local| read_forced(&origin.forced(local)));
         self.origin = Some(origin);
         self
     }
@@ -651,9 +735,9 @@ impl Entry {
         }
     }
 
-    /// The folders of all builds of the same package or shell in this root, with their last
-    /// use. One whose record can't be read is left out.
-    fn of_selection(&self) -> Vec<(SystemTime, PathBuf)> {
+    /// The folders of all builds in this root that `is_wanted` for the origin of this one, and
+    /// their origins, the last used first. One whose record can't be read is left out.
+    fn builds_where(&self, is_wanted: impl Fn(&Origin, &Origin) -> bool) -> Vec<(Origin, PathBuf)> {
         let (Some(origin), Some(local)) = (&self.origin, self.generations.parent()) else {
             return Vec::new();
         };
@@ -664,30 +748,48 @@ impl Entry {
                 continue;
             }
             match Origin::read(&dir) {
-                Ok(Some((other, used))) if other.selection == origin.selection => {
-                    found.push((used, dir));
+                Ok(Some((other, used))) if is_wanted(origin, &other) => {
+                    found.push((used, dir, other));
                 }
                 Ok(_) => {}
                 Err(err) => debug!("not looking at a finished build: {err:#}"),
             }
         }
+        found.sort_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
         found
+            .into_iter()
+            .map(|(_, dir, origin)| (origin, dir))
+            .collect()
     }
 
-    /// Everything of this package or shell is built again, so let the project's other states,
-    /// such as the one before an edit, not use what was built for them before. This removes
-    /// only the record that [Self::is_for] needs, and makes the mark for builds without one.
-    /// The builds stay for whatever runs from them, and an install that is running has read
-    /// the record, or makes a new one.
-    pub(super) fn retire_others(&self) -> Result<()> {
+    /// Everything of this shell is built again, so let the project's other states, such as the
+    /// one before an edit, not use what was built for them before. This removes only the record
+    /// that [Self::is_for] needs, and makes the mark for builds without one. The builds stay
+    /// for whatever runs from them, and an install that is running has read the record, or
+    /// makes a new one.
+    ///
+    /// Nor may anything of the flake take from builds that began before now, which
+    /// [Self::forced] shows. The other packages and shells keep their own finished builds.
+    pub(super) fn retire_others(&mut self) -> Result<()> {
         if let (Some(origin), Some(local)) = (&self.origin, self.generations.parent()) {
+            let id = crate::rand::random_string(ID);
+            let forced = origin.forced(local);
+            let write = || -> Result<()> {
+                let mut pending = tempfile::NamedTempFile::new_in(local)?;
+                pending.write_all(id.as_bytes())?;
+                pending.as_file().sync_all()?;
+                pending.persist(&forced)?;
+                Ok(())
+            };
+            write().wrap_err_with(|| format!("could not write {}", forced.display()))?;
+            self.forced = Some(id);
             let mark = origin.rebuilt(local);
             File::create(&mark)
                 .map_err(jdx_err::Report::from)
                 .and_then(|_| gc::sync_dir(local))
                 .wrap_err_with(|| format!("could not write {}", mark.display()))?;
         }
-        for (_, dir) in self.of_selection() {
+        for (_, dir) in self.builds_where(|own, other| own.selection == other.selection) {
             if dir == self.generations {
                 continue;
             }
@@ -708,12 +810,40 @@ impl Entry {
         Ok(())
     }
 
-    /// The finished builds of the same package or shell in this root, the last used first. The
-    /// caller holds the root, so that no cleanup removes them. One that can't be read is left
-    /// out: then more has to be built.
-    pub(super) fn finished_before(&self) -> Vec<Earlier> {
-        let mut found = self.of_selection();
-        found.sort_by(|a, b| b.cmp(a));
+    /// What the project's finished builds have. The caller holds the root, so that no cleanup
+    /// removes them.
+    pub(super) fn reusable(&self) -> Reusable {
+        let earlier = self.finished_before();
+        let places = || earlier.iter().map(|earlier| earlier.builds.clone());
+        let mut finished = FinishedBuilds::default();
+        for earlier in earlier.iter().filter(|earlier| earlier.is_ours) {
+            finished.add(&earlier.receipt, &earlier.builds);
+        }
+        Reusable {
+            downloads: EarlierBuilds::new(places()).with_finished(places()),
+            finished,
+        }
+    }
+
+    /// The finished builds of the same package or shell in this root, the last used first, and
+    /// then those of the project's other packages and shells, which can have derivations in
+    /// common with it. Never those of another project, as only the hash of a download would then
+    /// decide who gets it. One that can't be read is left out: then more has to be built.
+    fn finished_before(&self) -> Vec<Earlier> {
+        let own = self.builds_where(|own, other| own.selection == other.selection);
+        let others = self.builds_where(|own, other| {
+            own.selection != other.selection && own.flake_key() == other.flake_key()
+        });
+        // The newest of each before an older one of any.
+        let mut seen = std::collections::BTreeMap::<String, usize>::new();
+        let mut ranked = Vec::new();
+        for build in others {
+            let rank = seen.entry(build.0.selection.clone()).or_default();
+            ranked.push((*rank, build));
+            *rank += 1;
+        }
+        ranked.sort_by_key(|(rank, _)| *rank);
+        let others = ranked.into_iter().map(|(_, build)| build).collect();
         let read = |dir: PathBuf| match self.read_earlier(&dir) {
             Ok(earlier) => earlier,
             Err(err) => {
@@ -724,10 +854,13 @@ impl Entry {
                 None
             }
         };
-        (found.into_iter())
-            .filter_map(|(_, dir)| read(dir))
-            .take(MAX_EARLIER)
-            .collect()
+        let read_all = |found: Vec<(Origin, PathBuf)>| {
+            let builds = found.into_iter().filter_map(|(_, dir)| read(dir));
+            builds.take(MAX_EARLIER).collect::<Vec<_>>()
+        };
+        let mut earlier = read_all(own);
+        earlier.extend(read_all(others));
+        earlier
     }
 
     fn read_earlier(&self, generations: &Path) -> Result<Option<Earlier>> {
@@ -754,7 +887,8 @@ impl Entry {
         Ok(Some(Earlier {
             receipt: opened?,
             builds,
-            is_ours: Maker::read(&pin, &id).is_some_and(|maker| maker.is_ours()),
+            is_ours: Maker::read(&pin, &id)
+                .is_some_and(|maker| maker.is_ours() && maker.forced == self.forced),
         }))
     }
 
@@ -781,13 +915,13 @@ impl Entry {
         Ok(read_pin(&pin)?.is_some())
     }
 
-    /// [from_scratch] for the build that this entry pins.
+    /// [replace_hint] for the build that this entry pins.
     pub(super) fn rebuild_hint(&self, err: &jdx_err::Report) -> String {
-        from_scratch(&self.pin, err)
+        replace_hint(&self.pin, err)
     }
 
     pub(super) fn existing(&self) -> Result<Option<(LocalBuildReceipt, PathBuf, PathBuf)>> {
-        self.existing_with(|err| from_scratch(&self.pin, err))
+        self.existing_with(|err| replace_hint(&self.pin, err))
     }
 
     /// [Self::existing] for a caller that can build again itself.
@@ -887,6 +1021,7 @@ impl Entry {
                 id: id.to_string_lossy().into_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 source: origin.source.clone(),
+                forced: self.forced.clone(),
             };
             maker.write(&self.pin)?;
         }
@@ -1132,6 +1267,7 @@ mod tests {
             generations: dir.clone(),
             pin: dir.join("key"),
             origin: None,
+            forced: None,
         };
         let pin = |bytes: &[u8]| -> Result<()> {
             fs::write(&entry.pin, bytes)?;
@@ -1141,7 +1277,7 @@ mod tests {
             )?)
         };
         let error = || format!("{:#}", entry.existing().err().unwrap());
-        let hint = format!("To build it from scratch, delete {}", entry.pin.display());
+        let hint = format!("To replace it, delete {}", entry.pin.display());
         pin(&[b'a'; ID + 32])?;
         let work = dir.join("a".repeat(ID));
         let build = format!("the finished local build in {}", work.display());
@@ -1232,6 +1368,7 @@ mod tests {
             generations: dir.path().join("generations"),
             pin: dir.path().join("key"),
             origin: None,
+            forced: None,
         };
         assert_eq!(entry.retained_build()?, None);
         let build = |alias: Option<&str>| RetainedBuild {
@@ -1338,7 +1475,7 @@ mod tests {
         };
         let refused = |errno| {
             let err = jdx_err::Report::from(io::Error::from_raw_os_error(errno));
-            from_scratch(
+            replace_hint(
                 Path::new("/pin"),
                 &err.wrap_err("reading").wrap_err("a build"),
             )

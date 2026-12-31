@@ -767,24 +767,51 @@ fn a_project_that_may_only_be_out_of_reach_is_not_deleted() -> Result<()> {
         fs::set_permissions(&disk, fs::Permissions::from_mode(0o755))?;
         assert_eq!(removed?, 0);
     }
-    // The folder above is gone too, as with a disk that the system mounts by its name.
-    fs::remove_dir_all(&disk)?;
-    assert_eq!(fixture.collect()?, 0);
-    // An empty mount point, which is on another disk than the project was.
-    fs::create_dir(&disk)?;
     let record = build.join(".origin.json");
     let text = fs::read_to_string(&record)?;
     let mut origin: serde_json::Value = serde_json::from_str(&text)?;
     let device = origin["device"].as_u64().unwrap();
     origin["device"] = (device + 1).into();
     fs::write(&record, origin.to_string())?;
-    fixture.used(&build, 90)?;
+    fixture.used(&build, 20)?;
+    fs::remove_dir(&project)?;
+    // Other disks are beside it, as in /Volumes on a Mac.
+    fs::create_dir(disk.join("other"))?;
     assert_eq!(fixture.collect()?, 0);
+    // An empty mount point, which is on another disk than the project was.
+    fs::remove_dir(disk.join("other"))?;
+    assert_eq!(fixture.collect()?, 0);
+    // The folder above is gone too, as with a disk that the system mounts by its name.
+    fs::remove_dir(&disk)?;
+    assert_eq!(fixture.collect()?, 0);
+    // Not with --now either, which waits for nothing else.
+    let now = Pass::OnDemand {
+        dry_run: false,
+        now: true,
+    };
+    let collect_now = || {
+        let place = (&*fixture.root, &*fixture.data);
+        collect(place, fixture.now, None, now)
+    };
+    assert_eq!(collect_now()?, 0);
     assert!(build.exists());
-    // On the same disk, an empty folder is just empty.
+    // What is left is on its disk, so that isn't missing.
     origin["device"] = device.into();
     fs::write(&record, origin.to_string())?;
-    fixture.used(&build, 90)?;
+    fixture.used(&build, 20)?;
+    assert_eq!(fixture.collect()?, 1);
+    // One that stays out of reach goes after 30 days without use.
+    fs::create_dir_all(&project)?;
+    let build = fixture.build_in("disk/project", 2, "default", "one", 0)?;
+    let record = build.join(".origin.json");
+    fs::write(
+        &record,
+        origin.to_string().replace(&device.to_string(), "1"),
+    )?;
+    fs::remove_dir_all(&disk)?;
+    fixture.used(&build, 29)?;
+    assert_eq!((fixture.collect()?, collect_now()?), (0, 0));
+    fixture.used(&build, 30)?;
     assert_eq!(fixture.collect()?, 1);
     Ok(())
 }
@@ -997,7 +1024,7 @@ fn a_failed_output_cleanup_does_not_skip_the_local_builds() -> Result<()> {
     let place = (&*fixture.root, &*fixture.data);
     let run = super::super::remove_finished;
     let (count, errors) = run(place.0, place.1, later, None, Pass::Automatic);
-    assert_eq!((count, errors.len()), (1, 1), "{errors:?}");
+    assert_eq!((count.builds, errors.len()), (1, 1), "{errors:?}");
     Ok(())
 }
 
@@ -1020,7 +1047,7 @@ fn now_does_not_wait_but_keeps_what_is_in_use() -> Result<()> {
         let pass = Pass::OnDemand { dry_run, now };
         let (count, errors) = super::super::remove_finished(place.0, place.1, later, None, pass);
         assert!(errors.is_empty(), "{errors:?}");
-        count
+        count.builds
     };
     assert_eq!(run(false, false), 0);
     assert_eq!(run(true, true), 1);
@@ -1068,7 +1095,7 @@ fn a_dry_run_lists_a_tool_once() -> Result<()> {
     };
     let (count, errors) = super::super::remove_finished(place.0, place.1, later, None, pass);
     assert!(errors.is_empty(), "{errors:?}");
-    assert_eq!(count, 0);
+    assert_eq!(count.builds, 0);
     assert!(!output.exists() && !tool.exists());
     Ok(())
 }

@@ -791,6 +791,9 @@ impl Doctor {
         config: &Arc<Config>,
         ts: &Toolset,
     ) -> Vec<backend::nix_store_report::StoreReport> {
+        if crate::flake::wanted(config) {
+            self.warnings.extend(backend::nix_flake::sandbox_problem());
+        }
         let uses = backend::nix_store_report::Uses {
             tools: ts
                 .versions

@@ -240,7 +240,7 @@ done
 use true
 reused
 MISE_OFFLINE=1 mise install 2>../log && fail "damaged files were not found"
-assert_contains "cat ../log" "To build it from scratch, delete "
+assert_contains "cat ../log" "To replace it, delete "
 assert_contains "mise install 2>&1" "building 1 in the sandbox"
 assert "mise x -- sh -c '\$PROJ/bin/proj'" "proj"
 

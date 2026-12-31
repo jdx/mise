@@ -9,7 +9,7 @@ use super::{Settings, SettingsExt, dirs, output, runtime};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{
     BuildDirs, BuildError, FetchedSources, FlakeClosure, LocalFlake, PlanOptions, RecordedPlan,
-    SandboxCheck, ShallowGitSources, check_sandbox,
+    SandboxCheck, ShallowGitSources,
 };
 use jdix_store::source::SourceSnapshot;
 use jdx_err::{Result, ensure, err};
@@ -175,7 +175,7 @@ impl<'a> Generator<'a> {
             None
         } else {
             ensure!(
-                check_sandbox()? == SandboxCheck::Verified,
+                super::sandbox::check()? == SandboxCheck::Verified,
                 "could not verify the Linux build sandbox"
             );
             Some(lease.before_launch()?)

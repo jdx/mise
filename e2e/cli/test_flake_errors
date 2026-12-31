@@ -16,8 +16,10 @@ export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 
 # Remote flakes and registry names are not local directories.
 assert_fail_contains "mise nix run 'nixpkgs#hello'" "mise use nix:hello"
-assert_fail_contains "mise nix build 'github:example/tool#cli'" "Run \`git clone https://github.com/example/tool\`, review it, allow it with \`mise trust ./tool\`, then use its directory, as in \`mise nix run './tool#cli'\`"
+assert_fail_contains "mise nix build 'github:example/tool#cli'" "Run \`git clone https://github.com/example/tool\`, review it, allow it with \`mise trust ./tool\`, then use \`'./tool#cli'\` instead"
 assert_fail_contains "mise exec --flake=github:example/tool/v1.2 -- true" '`git clone https://github.com/example/tool && git -C tool checkout v1.2 --`'
+# This names no command, as a shell can't be used with `mise nix run`, for example.
+assert_fail_contains "mise exec --flake='github:example/tool#ci' -- true" "then use \`'./tool#ci'\` instead"
 assert_fail_contains "mise nix build 'gitlab:example/tool#cli'" "Clone the repository"
 assert_fail_contains "mise nix build 'tools#cli'" "Clone the repository"
 assert_fail_contains "mise nix run 'nixpkgs/nixos-unstable#hello'" "mise use nix:hello"

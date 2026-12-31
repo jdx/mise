@@ -1,7 +1,7 @@
 use super::*;
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
-use jdix_nix_build::Installable;
+use jdix_nix_build::{Installable, check_sandbox};
 use jdix_store::source::nar_from_files;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -706,7 +706,7 @@ const OWN_FLAKE: &str = r#"{
       shell = "${boot}/bin/sh";
       stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
       make = name: text: derivation {
-        inherit name system;
+        inherit name system stdenv;
         builder = shell;
         LD_LIBRARY_PATH = boot;
         args = [ "-ec" "read -r id </proc/sys/kernel/random/uuid; echo ${text} $id >$out" ];
@@ -718,6 +718,14 @@ const OWN_FLAKE: &str = r#"{
         one = make "own-one" "one";
         two = make "own-two" "two";
       };
+      devShells.SYSTEM.other = derivation {
+        name = "dev-other"; inherit system stdenv; builder = shell;
+        LD_LIBRARY_PATH = boot;
+        one = make "own-one" "one";
+        two = make "own-two" "two";
+      };
+      packages.SYSTEM.one = make "own-one" "one";
+      packages.SYSTEM.three = make "own-three" "three";
     };
 }"#;
 
@@ -731,9 +739,9 @@ struct Own {
     key: SigningKey,
     client: Client,
     input_cache: super::super::cache::Cache,
-    edits: std::cell::Cell<u32>,
+    edits: std::sync::atomic::AtomicU32,
     /// [Session::local_keys] of the last [Self::enter].
-    keys: std::cell::RefCell<[String; 2]>,
+    keys: std::sync::Mutex<[String; 2]>,
 }
 
 impl Own {
@@ -786,8 +794,8 @@ impl Own {
 
     /// Change a file that no derivation depends on.
     fn edit(&self) -> io::Result<()> {
-        self.edits.set(self.edits.get() + 1);
-        fs::write(self.checkout.join("notes"), self.edits.get().to_string())
+        let edit = (self.edits).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        fs::write(self.checkout.join("notes"), edit.to_string())
     }
 
     /// [OWN_FLAKE] with another derivation for `one`.
@@ -799,6 +807,19 @@ impl Own {
         changed
     }
 
+    /// The file with the ID of the last forced build.
+    fn forced(&self) -> Result<std::path::PathBuf> {
+        let local = self.root.join("runtime/local");
+        let mut found = fs::read_dir(local)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .filter(|path| {
+                !path
+                    .as_ref()
+                    .is_ok_and(|path| path.extension() != Some("forced".as_ref()))
+            });
+        Ok(found.next().unwrap()?)
+    }
+
     /// The pin of a build.
     fn pin(&self, key: &str) -> std::path::PathBuf {
         self.data.join("nix-local-pins").join(key)
@@ -806,40 +827,106 @@ impl Own {
 
     /// Change a field of the records of which mise made the builds.
     fn set_makers(&self, field: &str, value: &str) -> Result<()> {
+        self.edit_makers(|maker| {
+            maker.insert(field.to_owned(), value.into()).unwrap();
+        })
+    }
+
+    fn remove_from_makers(&self, field: &str) -> Result<()> {
+        self.edit_makers(|maker| {
+            maker.remove(field).unwrap();
+        })
+    }
+
+    fn edit_makers(
+        &self,
+        edit: impl Fn(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> Result<()> {
         for entry in fs::read_dir(self.data.join("nix-local-pins"))? {
             let path = entry?.path();
             if path.extension() == Some(super::super::generation::MAKER.as_ref()) {
                 let mut maker: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-                maker[field] = value.into();
+                edit(maker.as_object_mut().unwrap());
                 fs::write(&path, maker.to_string())?;
             }
         }
         Ok(())
     }
 
+    /// What the signed cache has: the shell and the setup script that `closure` needs.
+    fn signed(&self, closure: &jdix_nix_build::FlakeClosure) -> Result<BTreeMap<String, Vec<u8>>> {
+        let env = &closure.derivations[&closure.drv_path].json["env"];
+        let boot = env["LD_LIBRARY_PATH"].as_str().unwrap();
+        let mut files = BTreeMap::new();
+        sign(&mut files, &self.key, boot, bash(boot)?, boot);
+        let setup = nar_from_files([("setup", b"export READY=yes\n".as_slice(), false)])?;
+        let stdenv = env["stdenv"].as_str().unwrap();
+        sign(&mut files, &self.key, stdenv, setup, boot);
+        Ok(files)
+    }
+
+    /// What the package `name` has, with the project as it is now.
+    fn package(&self, name: &str) -> Result<String> {
+        self.package_while(name, || {})
+    }
+
+    /// [Self::package], with a call of `meanwhile` after mise looked for earlier builds.
+    fn package_while(&self, name: &str, meanwhile: impl Fn() + Sync) -> Result<String> {
+        let once = std::sync::Once::new();
+        let snapshot = LocalFlake::snapshot(&self.checkout, |_| true)?;
+        let resolved = snapshot.resolve_installable(
+            &snapshot.fetch(no_fetch)?,
+            super::super::system()?,
+            Installable::Package(name),
+        )?;
+        let files = self.signed(&resolved.closure)?;
+        let path = super::super::build::realize(
+            &resolved,
+            "out",
+            &self.root,
+            &self.client,
+            false,
+            Some(super::super::build::Local {
+                snapshot: &snapshot,
+                project: &self.checkout,
+                flake_dir: b"",
+                data: &self.data,
+                go: None,
+                trees: None,
+                fetched: super::super::fetches::none(),
+                cache: super::super::cache::none(),
+            }),
+            |key| {
+                let missing = || {
+                    let status = reqwest::StatusCode::NOT_FOUND;
+                    io::Error::other(super::super::super::install::HttpStatus(status))
+                };
+                let file = files.get(key).map(Vec::as_slice).ok_or_else(missing)?;
+                once.call_once(&meanwhile);
+                Ok(file)
+            },
+        )?;
+        Ok(fs::read_to_string(path)?)
+    }
+
     /// What the shell has in `one` and `two`, with the project as it is now.
     fn enter(&self, rebuild: bool, offline: bool) -> Result<[String; 2]> {
+        self.enter_shell(None, rebuild, offline)
+    }
+
+    /// [Self::enter] for the shell `name`.
+    fn enter_shell(&self, name: Option<&str>, rebuild: bool, offline: bool) -> Result<[String; 2]> {
         let project = Project::discover(&self.checkout, true, |_, _| Ok(()))?;
         let snapshot = LocalFlake::snapshot(&self.checkout, |_| true)?;
         let inputs = snapshot.fetch(no_fetch)?;
         let resolved = snapshot.resolve_installable(
             &inputs,
             super::super::system()?,
-            Installable::DevShell(None),
+            Installable::DevShell(name),
         )?;
         let closure = &resolved.closure;
         let env = &closure.derivations[&closure.drv_path].json["env"];
-        let boot = env["LD_LIBRARY_PATH"].as_str().unwrap();
-        let mut files = BTreeMap::new();
-        sign(&mut files, &self.key, boot, bash(boot)?, boot);
-        let setup = nar_from_files([("setup", b"export READY=yes\n".as_slice(), false)])?;
-        sign(
-            &mut files,
-            &self.key,
-            env["stdenv"].as_str().unwrap(),
-            setup,
-            boot,
-        );
+        let files = self.signed(closure)?;
         let mode = super::super::fetches::Mode::new(true, true);
         let fetched = super::super::fetches::locked(&self.input_cache, mode);
         let session = Session {
@@ -859,7 +946,7 @@ impl Own {
                 ..Default::default()
             },
         };
-        self.keys.replace(session.local_keys()?.map(hex::encode));
+        *self.keys.lock().unwrap() = session.local_keys()?.map(hex::encode);
         let cache = |k: &str| -> io::Result<&[u8]> {
             let file = files.get(k).map(Vec::as_slice);
             file.ok_or_else(|| io::ErrorKind::NotFound.into())
@@ -895,10 +982,7 @@ fn an_edit_builds_only_what_changed_or_is_damaged() -> Result<()> {
         &first[0].replace("one", "bad"),
     )?;
     let error = format!("{:?}", own.enter(false, true).unwrap_err());
-    assert!(
-        error.contains("To build it from scratch, delete "),
-        "{error}"
-    );
+    assert!(error.contains("To replace it, delete "), "{error}");
     let second = own.enter(false, false)?;
     assert!(second[0].starts_with("one ") && second[0] != first[0]);
     assert_eq!(second[1], first[1]);
@@ -951,6 +1035,155 @@ fn an_edit_builds_only_what_changed_or_is_damaged() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn packages_and_shells_of_a_project_take_over_each_others_builds() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    // The package first, then the shell.
+    let one = own.package("one")?;
+    assert!(one.starts_with("one "));
+    let shell = own.enter(false, false)?;
+    assert_eq!(shell[0], one);
+    // The package after an edit, and one that no shell needs.
+    let three = own.package("three")?;
+    own.edit()?;
+    assert_eq!(own.package("one")?, one);
+    assert_eq!(own.package("three")?, three);
+
+    // Another derivation is built.
+    own.write(&own.changed())?;
+    let changed = own.enter(false, false)?;
+    assert!(changed[0].starts_with("new ") && changed[1] == shell[1]);
+    // The shell first, then the package.
+    assert_eq!(own.package("one")?, changed[0]);
+    own.write(&own.flake)?;
+
+    // No copy that was altered is taken, and one of another version of mise isn't either.
+    for copy in built(&own.root, "own-one") {
+        overwrite(&copy, &fs::read_to_string(&copy)?.replace("one", "bad"))?;
+    }
+    own.edit()?;
+    let second = own.package("one")?;
+    assert!(second.starts_with("one ") && second != one);
+    own.set_makers("version", "2026.1.0")?;
+    own.edit()?;
+    let third = own.package("one")?;
+    assert!(third.starts_with("one ") && third != second);
+
+    // A shell that is built again takes nothing. A package keeps its build until the next
+    // edit, and then has the new one.
+    let forced = own.enter(true, false)?;
+    assert!(forced[0].starts_with("one ") && forced[0] != third);
+    assert_eq!(own.package("one")?, third);
+    own.edit()?;
+    assert_eq!(own.package("one")?, forced[0]);
+    Ok(())
+}
+
+#[test]
+fn shells_of_a_project_take_over_each_others_builds() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    let first = own.enter_shell(Some("other"), false, false)?;
+    assert_eq!(own.enter(false, false)?, first);
+    Ok(())
+}
+
+#[test]
+fn a_forced_build_is_not_undone_through_another_shell() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    let old = own.enter_shell(Some("other"), false, false)?;
+    own.enter(false, false)?;
+    // Another state of the shell is built again.
+    own.write(&own.changed())?;
+    let forced = own.enter(true, false)?;
+    own.write(&own.flake)?;
+    // The other shell keeps its own build, but nobody takes from it.
+    assert_eq!(own.enter_shell(Some("other"), false, true)?, old);
+    let package = own.package("one")?;
+    assert!(package.starts_with("one ") && package != old[0]);
+    assert_eq!(own.enter(false, false)?, [package, forced[1].clone()]);
+
+    // Nor does it take from its own old one when it changes, or others would have that from it.
+    own.write(&own.changed())?;
+    assert_eq!(own.enter_shell(Some("other"), false, false)?[1], forced[1]);
+    Ok(())
+}
+
+#[test]
+fn a_build_that_ran_during_a_forced_one_is_not_taken() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    let old = own.package("one")?;
+    own.edit()?;
+    let during = own.package_while("one", || {
+        own.enter(true, false).unwrap();
+    })?;
+    assert_eq!(during, old);
+    let forced = own.enter(false, false)?;
+    assert_ne!(forced[0], old);
+    own.edit()?;
+    assert_eq!(own.package("one")?, forced[0]);
+    Ok(())
+}
+
+/// Also after a kill before the forced build was published, and if the ID is damaged.
+#[test]
+fn builds_are_only_taken_with_the_id_of_the_last_forced_one() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    let old = own.enter(true, false)?;
+    let path = own.forced()?;
+    let id = fs::read_to_string(&path)?;
+    let mut last = own.package("one")?;
+    assert_eq!(last, old[0]);
+
+    // The kill, after the ID was written.
+    fs::write(&path, "a".repeat(id.len()))?;
+    own.edit()?;
+    // The shell keeps its build.
+    assert_eq!(own.enter(false, true)?, old);
+    let new = own.package("one")?;
+    assert!(new.starts_with("one ") && new != last);
+    last = new;
+    own.edit()?;
+    assert_eq!(own.package("one")?, last);
+
+    // With an ID that is damaged or can't be read, nothing is shared, also not between two
+    // builds that both found it so.
+    for damage in ["", "a", &"a".repeat(id.len() + 1), &"/".repeat(id.len())] {
+        fs::write(&path, damage)?;
+        for _ in 0..2 {
+            own.edit()?;
+            let new = own.package("one")?;
+            assert!(new.starts_with("one ") && new != last, "{damage:?}");
+            last = new;
+        }
+    }
+    fs::remove_file(&path)?;
+    fs::create_dir(&path)?;
+    own.edit()?;
+    assert_ne!(own.package("one")?, last);
+    fs::remove_dir(&path)?;
+
+    // The next forced build repairs it. A record without an ID is of a build before that.
+    fs::write(&path, "damaged")?;
+    let forced = own.enter(true, false)?;
+    own.edit()?;
+    assert_eq!(own.package("one")?, forced[0]);
+    own.remove_from_makers("forced")?;
+    own.edit()?;
+    let new = own.package("one")?;
+    assert!(new.starts_with("one ") && new != forced[0]);
+    Ok(())
+}
+
 /// mise 2026.12.23 and older put the sources in the key, and recorded no version.
 #[test]
 fn a_build_of_an_older_mise_is_used_until_the_next_edit() -> Result<()> {
@@ -960,7 +1193,7 @@ fn a_build_of_an_older_mise_is_used_until_the_next_edit() -> Result<()> {
     // A build stays where it was made. With a pin there, even of one that is gone, the old
     // key is used for the new one.
     assert!(own.enter(false, true).is_err());
-    let [pin, old_pin] = own.keys.borrow().clone().map(|key| own.pin(&key));
+    let [pin, old_pin] = own.keys.lock().unwrap().clone().map(|key| own.pin(&key));
     super::runtime::private_dir(old_pin.parent().unwrap())?;
     fs::write(&old_pin, [b'a'; 16 + 32])?;
     fs::set_permissions(&old_pin, fs::Permissions::from_mode(0o600))?;
@@ -991,7 +1224,7 @@ fn a_forced_build_also_replaces_those_of_an_older_mise() -> Result<()> {
             return Ok(());
         };
         assert!(own.enter(false, true).is_err());
-        let old_key = own.keys.borrow()[1].clone();
+        let old_key = own.keys.lock().unwrap()[1].clone();
         let old_pin = own.pin(&old_key);
         super::runtime::private_dir(old_pin.parent().unwrap())?;
         fs::write(&old_pin, [b'a'; 16 + 32])?;
@@ -1034,7 +1267,7 @@ fn a_build_without_its_record_is_made_again() -> Result<()> {
     assert!(second[0] != first[0] && second[1] != first[1]);
     assert_eq!(own.enter(false, true)?, second);
 
-    let pin = own.pin(&own.keys.borrow()[0]);
+    let pin = own.pin(&own.keys.lock().unwrap()[0]);
     fs::remove_file(pin.with_extension(super::super::generation::MAKER))?;
     own.edit()?;
     assert!(own.enter(false, true).is_err());
@@ -1049,11 +1282,11 @@ fn a_failed_build_does_not_make_the_cleanup_remove_the_one_in_use() -> Result<()
         return Ok(());
     };
     own.enter(false, false)?;
-    let unused = own.keys.borrow()[0].clone();
+    let unused = own.keys.lock().unwrap()[0].clone();
     let changed = own.changed();
     own.write(&changed)?;
     let current = own.enter(false, false)?;
-    let used = own.keys.borrow()[0].clone();
+    let used = own.keys.lock().unwrap()[0].clone();
     let dir = |key: &str| own.root.join("runtime/local").join(key);
     let hour = std::time::Duration::from_secs(60 * 60);
     for (key, ago) in [(&unused, 72 * hour), (&used, hour)] {
