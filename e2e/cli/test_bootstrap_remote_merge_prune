@@ -39,13 +39,14 @@ remote_mise = "$mise_bin"
 [dotfiles]
 "~/app/config.toml/shared" = { source = "app.toml", merge = true, prune = true }
 TOML
-  printf '%s\n%s\n' "$project = 1" "${project}_old = 1" >$project/app.toml
+  printf '%s\n' "$project = 1" "${project}_old = 1" "${project}_older = 1" >$project/app.toml
 done
 apply() {
   assert_succeed "mise --cd $1 bootstrap remote web --yes --only dotfiles"
 }
 
-# what a mise from before projects were told apart recorded is taken over
+# what a mise from before projects were told apart recorded is taken over, also
+# for a key that left the source since
 staging=$(mktemp -d /tmp/mise-bootstrap.XXXXXXXXXX)
 mkdir "$staging/project"
 cp one/* "$staging/project"
@@ -53,7 +54,11 @@ assert_succeed "MISE_TRUSTED_CONFIG_PATHS=$staging mise --cd $staging/project bo
 rm -r "$staging"
 assert_contains "cat $MISE_STATE_DIR/dotfiles/merges/*.toml" 'config = "mise-bootstrap-remote/project/mise.toml"'
 
+assert_contains "cat ~/app/config.toml" "one_older = 1"
+sed -i.bak '/_older/d' one/app.toml
+assert_contains "mise --cd one bootstrap remote web --yes --only dotfiles --dry-run 2>&1" "remove one_older"
 apply one
+assert_not_contains "cat ~/app/config.toml" "one_older"
 assert_not_contains "cat $MISE_STATE_DIR/dotfiles/merges/*.toml" 'config = "mise-bootstrap-remote/project/mise.toml"'
 apply two
 assert_contains "cat ~/app/config.toml" "one_old = 1"

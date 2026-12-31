@@ -57,10 +57,14 @@ pub(crate) const PROJECT_ENV: &str = "__MISE_BOOTSTRAP_PROJECT";
 
 /// What tells the project in `source` from others sent to the same host: a
 /// digest of its Git origin and its path in that repository, so that every
-/// clone of it counts as the same project, or of its path when it has no origin.
+/// clone of it counts as the same project, or of its path when it has no origin
+/// that names one repository everywhere.
 pub(crate) fn project_identity(source: &Path) -> String {
     let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
+        let mut command = std::process::Command::new("git");
+        // `GIT_DIR` would answer for another repository
+        mise_util::git::sanitize_git_command(&mut command);
+        let output = command
             .arg("-C")
             .arg(source)
             .args(args)
@@ -73,10 +77,11 @@ pub(crate) fn project_identity(source: &Path) -> String {
             .success()
             .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
     };
-    let origin = git(&["config", "--get", "remote.origin.url"]).filter(|url| !url.is_empty());
+    let origin = git(&["config", "--get", "remote.origin.url"])
+        .and_then(|url| crate::repos::origin_identity(&url));
     let project = match (origin, git(&["rev-parse", "--show-prefix"])) {
         (Some(origin), Some(prefix)) => {
-            format!("{}\n{prefix}", crate::repos::origin_identity(&origin))
+            format!("{origin}\n{prefix}")
         }
         _ => source
             .canonicalize()
@@ -150,20 +155,26 @@ fn config_identity_in(config: &Path, project: Option<&str>) -> PathBuf {
     config.to_path_buf()
 }
 
-/// Take over the record that a mise without [`PROJECT_ENV`] wrote for the entry
-/// `id` for `target` in `config`, which did not say which project it is of.
+/// The record that a mise without [`PROJECT_ENV`] wrote for the entry `id` for
+/// `target` in `config`, which did not say which project it is of, and its path.
 ///
-/// `remove_by!` in mise's `src/system/mod.rs` says when this goes:
-/// `merge-records-without-project`.
-pub(crate) fn adopt_unidentified(target: &Path, id: &str, config: &Path) -> Result<()> {
+/// `remove_by!` in mise's `src/system/mod.rs` says when this and
+/// [`adopt_unidentified`] go: `merge-records-without-project`.
+fn unidentified(target: &Path, id: &str, config: &Path) -> Option<(PathBuf, MergeRecord)> {
     let old = config_identity_in(config, None);
-    let new = config_identity(config);
-    if old == new {
-        return Ok(());
+    if old == config_identity(config) {
+        return None;
     }
     let key = (lexical_normalize(target), id, &old);
-    let old_path = records_dir().join(format!("{}.toml", hash_to_str(&key)));
-    let Some(record) = read(&old_path).filter(|record| record.config == old) else {
+    let path = records_dir().join(format!("{}.toml", hash_to_str(&key)));
+    let record = read(&path).filter(|record| record.config == old)?;
+    Some((path, record))
+}
+
+/// Take over the record that [`unidentified`] finds, unless there is one that
+/// says which project it is of.
+pub(crate) fn adopt_unidentified(target: &Path, id: &str, config: &Path) -> Result<()> {
+    let Some((old_path, record)) = unidentified(target, id, config) else {
         return Ok(());
     };
     let path = record_path(target, id, config);
@@ -171,7 +182,7 @@ pub(crate) fn adopt_unidentified(target: &Path, id: &str, config: &Path) -> Resu
         write(
             &path,
             &MergeRecord {
-                config: new,
+                config: config_identity(config),
                 ..record
             },
         )?;
@@ -188,7 +199,10 @@ fn record_path_of(req: &EditRequest) -> PathBuf {
 pub(crate) fn load(req: &EditRequest) -> Vec<OwnedKey> {
     let path = record_path_of(req);
     if !path.exists() {
-        return vec![];
+        return unidentified(&req.path, &req.id, &req.config_path)
+            .filter(|(_, record)| record.version == MERGE_RECORD_VERSION)
+            .map(|(_, record)| record.keys)
+            .unwrap_or_default();
     }
     let record = file::read_to_string(&path)
         .and_then(|contents| toml::from_str::<MergeRecord>(&contents).map_err(Into::into));
@@ -237,6 +251,7 @@ pub(crate) struct Staged {
 /// application wrote. A record that can be neither replaced nor removed is an
 /// error, while the target is still unchanged.
 pub(crate) fn stage(req: &EditRequest, keys: Vec<OwnedKey>) -> Result<Staged> {
+    adopt_unidentified(&req.path, &req.id, &req.config_path)?;
     let path = record_path_of(req);
     let new = MergeRecord {
         version: MERGE_RECORD_VERSION,
@@ -347,6 +362,9 @@ pub(crate) fn list() -> Result<Vec<(PathBuf, Option<MergeRecord>)>> {
 
 /// Drop the record of `req`: whatever it wrote so far stays in the target.
 pub(crate) fn forget(req: &EditRequest) -> Result<()> {
+    if let Some((path, _)) = unidentified(&req.path, &req.id, &req.config_path) {
+        remove(&path)?;
+    }
     remove(&record_path_of(req))
 }
 
@@ -453,6 +471,12 @@ mod tests {
         assert_eq!(project_identity(&ssh), project_identity(&https));
         assert_ne!(project_identity(&ssh), project_identity(&other));
         assert_ne!(project_identity(&local), project_identity(&second));
+        // a relative origin is another repository in another place
+        let (one, two) = (
+            project("one/project", Some("../upstream")),
+            project("two/project", Some("../upstream")),
+        );
+        assert_ne!(project_identity(&one), project_identity(&two));
         assert_eq!(project_identity(&local), project_identity(&local));
         // each directory that is sent on its own is a project
         assert_ne!(
