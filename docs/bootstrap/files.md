@@ -373,7 +373,8 @@ same everywhere:
 | Users               | `S-1-5-32-545` |
 | Authenticated Users | `S-1-5-11`     |
 
-An account that does not exist fails the step before it changes anything.
+A name that no account has fails the step before it changes anything. An
+identifier is used as given, even when no account has it.
 
 ### Run as administrator
 

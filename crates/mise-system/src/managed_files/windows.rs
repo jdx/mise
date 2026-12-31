@@ -5,12 +5,13 @@
 //! a directory it can write, such as `C:\ProgramData`, so it reaches every path through a
 //! [`Parent`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use jdx_err::{Result, WrapErr, bail, err};
 use mise_config::managed_files::Acl;
@@ -115,6 +116,31 @@ impl PrivilegedAction {
             Self::SetTimezone { timezone } => crate::host_settings::set_timezone(timezone),
         }
     }
+}
+
+/// The path as this process first spelled it and each directory above it. Windows ignores case in
+/// paths and `Path` does not, so declared paths go through here before they are compared.
+pub(super) fn one_spelling(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+
+    static SPELLINGS: LazyLock<Mutex<HashMap<Vec<u16>, PathBuf>>> = LazyLock::new(Mutex::default);
+
+    // Windows maps each UTF-16 unit on its own too, so nothing changes its length.
+    let upper = |unit: u16| {
+        let mut upper = char::from_u32(unit.into())
+            .into_iter()
+            .flat_map(char::to_uppercase);
+        match (upper.next(), upper.next()) {
+            (Some(only), None) => u16::try_from(u32::from(only)).unwrap_or(unit),
+            _ => unit,
+        }
+    };
+    let mut spellings = SPELLINGS.lock().unwrap_or_else(PoisonError::into_inner);
+    path.components().fold(PathBuf::new(), |parent, component| {
+        let path = parent.join(component);
+        let key = path.as_os_str().encode_wide().map(upper).collect();
+        spellings.entry(key).or_insert(path).clone()
+    })
 }
 
 /// A link on the way to a path that an elevated run does not follow.

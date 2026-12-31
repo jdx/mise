@@ -111,6 +111,7 @@ content = "shared"
 
         It 'repairs changed permissions and removes files' {
             icacls ($script:FilesDir + '/secret' -replace '/', '\') /grant '*S-1-5-32-545:(R)' | Out-Null
+            $LASTEXITCODE | Should -Be 0
             mise bootstrap files status --missing 2>&1 | Out-Null
             $LASTEXITCODE | Should -Be 1
             $out = mise bootstrap files apply --yes 2>&1 | Out-String

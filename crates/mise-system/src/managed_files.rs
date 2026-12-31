@@ -3799,7 +3799,10 @@ impl ManagedPathKind {
 
 pub(crate) fn absolute_target(path: &str) -> Result<PathBuf> {
     let path = mise_util::file::replace_path(Path::new(path));
-    validate_privileged_target(&path)
+    let path = validate_privileged_target(&path)?;
+    #[cfg(windows)]
+    let path = windows::one_spelling(&path);
+    Ok(path)
 }
 
 fn validate_privileged_target(path: &Path) -> Result<PathBuf> {
@@ -6193,6 +6196,21 @@ mod tests {
             let error = wrong_type.operation().unwrap_err().to_string();
             assert!(!error.contains("replace"), "unexpected error: {error}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paths_that_differ_in_case_are_the_same() {
+        let path = |path: &str| absolute_target(path).unwrap();
+        assert_eq!(path(r"C:\mise-Case\Ä"), path("c:/MISE-case/ä"));
+        assert_ne!(path(r"C:\mise-case\a"), path(r"C:\mise-case\b"));
+
+        let mut removed = directory("/unused", ManagedState::Absent);
+        removed.path = path(r"C:\mise-managed");
+        let mut kept = file("/unused", ManagedState::Present);
+        kept.path = path(r"C:\MISE-MANAGED\keep");
+        let error = validate_requests(&[kept], &[removed]).unwrap_err();
+        assert!(error.to_string().contains("cannot be present"), "{error}");
     }
 
     #[test]

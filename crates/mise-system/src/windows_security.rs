@@ -53,9 +53,9 @@ pub(crate) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHAR
 const OWNER_ONLY: &str = "D:P(A;;FA;;;OW)";
 
 /// The access that lets an account turn a directory into a link, or a link into another one:
-/// `FILE_WRITE_ATTRIBUTES`, `DELETE`, `WRITE_DAC`, `WRITE_OWNER`, and the generic rights that
-/// contain them.
-const RETARGETS: u32 = 0x100 | DELETE | WRITE_DAC | WRITE_OWNER | 0x1000_0000 | 0x4000_0000;
+/// `FILE_WRITE_DATA`, `FILE_WRITE_ATTRIBUTES`, `DELETE`, `WRITE_DAC`, `WRITE_OWNER`, and the
+/// generic rights that contain them.
+const RETARGETS: u32 = 0x2 | 0x100 | DELETE | WRITE_DAC | WRITE_OWNER | 0x1000_0000 | 0x4000_0000;
 
 const LOCAL_SYSTEM: &str = "S-1-5-18";
 const ADMINISTRATORS: &str = "S-1-5-32-544";
@@ -1193,6 +1193,7 @@ mod tests {
         // C:\ and C:\ProgramData pass such entries on to what administrators create there
         assert!(untrusted("O:BAD:(A;ID;0x1301bf;;;AU)"));
         assert!(untrusted("O:BAD:(A;;0x100;;;BU)"));
+        assert!(untrusted("O:BAD:(A;;0x2;;;BU)"));
         assert!(untrusted("O:BAD:NO_ACCESS_CONTROL"));
     }
 
