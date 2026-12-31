@@ -483,6 +483,7 @@ impl Doctor {
     }
 
     async fn doctor(mut self) -> jdx_err::Result<()> {
+        mise_util::output::ignore_closed();
         info::inline_section("version", &*VERSION)?;
         #[cfg(unix)]
         info::inline_section("activated", yn(env::is_activated()))?;

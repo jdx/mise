@@ -9,6 +9,7 @@ use crate::ui::progress_report::SingleReport;
 use crate::ui::style;
 use indexmap::IndexMap;
 use mise_util::output::print_line;
+use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -816,7 +817,7 @@ impl OutputHandler {
         task: &Task,
         prefix: &str,
         output: &[TaskCacheOutput],
-    ) {
+    ) -> std::io::Result<()> {
         let mode = self.output(Some(task));
         if mode == TaskOutput::Summary {
             // Its line says it passed from the cache, not what it printed.
@@ -885,12 +886,18 @@ impl OutputHandler {
                     self.summary_stderr(task, prefix, line);
                 }
                 (TaskOutput::Interleave | TaskOutput::Quiet, TaskCacheOutput::Stdout(line)) => {
-                    // As for a task that runs: a closed pipe is no reason to fail it.
-                    let _ = if console::colors_enabled() {
+                    let printed = if console::colors_enabled() {
                         print_line(format_args!("{line}\x1b[0m"))
                     } else {
                         print_line(format_args!("{line}"))
                     };
+                    // A reader that is gone is no reason to fail, but a full disk is: the
+                    // same task without a cache can't write its output either.
+                    if let Err(err) = printed
+                        && err.kind() != ErrorKind::BrokenPipe
+                    {
+                        return Err(err);
+                    }
                 }
                 (TaskOutput::Interleave | TaskOutput::Quiet, TaskCacheOutput::Stderr(line)) => {
                     if console::colors_enabled_stderr() {
@@ -901,6 +908,7 @@ impl OutputHandler {
                 }
             }
         }
+        Ok(())
     }
 
     fn silent_bool(&self) -> bool {
@@ -1066,14 +1074,16 @@ mod tests {
         });
         let task = Task::default();
 
-        handler.replay_cached_output(
-            &task,
-            "build",
-            &[
-                TaskCacheOutput::Stdout("first".into()),
-                TaskCacheOutput::Stdout("second".into()),
-            ],
-        );
+        handler
+            .replay_cached_output(
+                &task,
+                "build",
+                &[
+                    TaskCacheOutput::Stdout("first".into()),
+                    TaskCacheOutput::Stdout("second".into()),
+                ],
+            )
+            .unwrap();
 
         let outputs = handler.timed_outputs.lock().unwrap();
         assert_eq!(outputs.get("build").unwrap().1, ["first", "second"]);

@@ -12,6 +12,7 @@ use std::io::{Error, ErrorKind, Result, StderrLock, StdoutLock, Write};
 use std::os::fd::AsFd;
 #[cfg(windows)]
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Like `print!`, but returns an error instead of panicking.
 #[macro_export]
@@ -84,6 +85,23 @@ pub fn is_output_closed(err: &jdx_err::Report) -> bool {
             .any(|cause| cause.downcast_ref::<Error>().is_some_and(marked))
 }
 
+static IGNORE_CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// From now on, writes to mise's own stdout and stderr succeed after their
+/// reader went away. For a command whose exit code is an answer: ending
+/// quietly on the way to it would say that all is well.
+pub fn ignore_closed() {
+    IGNORE_CLOSED.store(true, Ordering::Relaxed);
+}
+
+/// The result of a write to stdout or stderr, where `done` says that it wrote all.
+fn written<T>(result: Result<T>, done: T, ignore_closed: bool) -> Result<T> {
+    match result {
+        Err(err) if ignore_closed && err.kind() == ErrorKind::BrokenPipe => Ok(done),
+        result => result.map_err(mark_closed),
+    }
+}
+
 /// Stdout or stderr, marking the errors with [`mark_closed`].
 pub struct Output<W>(W);
 
@@ -99,15 +117,18 @@ pub fn stderr() -> Output<StderrLock<'static>> {
 
 impl<W: Write> Write for Output<W> {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        self.0.write(buf).map_err(mark_closed)
+        let ignore = IGNORE_CLOSED.load(Ordering::Relaxed);
+        written(self.0.write(buf), buf.len(), ignore)
     }
 
     fn write_all(&mut self, buf: &[u8]) -> Result<()> {
-        self.0.write_all(buf).map_err(mark_closed)
+        let ignore = IGNORE_CLOSED.load(Ordering::Relaxed);
+        written(self.0.write_all(buf), (), ignore)
     }
 
     fn flush(&mut self) -> Result<()> {
-        self.0.flush().map_err(mark_closed)
+        let ignore = IGNORE_CLOSED.load(Ordering::Relaxed);
+        written(self.0.flush(), (), ignore)
     }
 }
 
@@ -246,6 +267,14 @@ mod tests {
         ));
         let nested = Error::other(other());
         assert!(!is_output_closed(&Report::from(nested)));
+    }
+
+    #[test]
+    fn only_a_closed_output_can_be_ignored() {
+        let failed = |kind: ErrorKind| Err(Error::from(kind));
+        assert_eq!(written(failed(ErrorKind::BrokenPipe), 3, true).unwrap(), 3);
+        assert!(written(failed(ErrorKind::BrokenPipe), 3, false).is_err());
+        assert!(written(failed(ErrorKind::StorageFull), 3, true).is_err());
     }
 
     /// Stdout is a `LineWriter`.

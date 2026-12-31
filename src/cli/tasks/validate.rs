@@ -93,6 +93,7 @@ struct ValidationResults {
 
 impl TasksValidate {
     pub(super) async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed();
         let config = Config::get().await?;
 
         // Resolve all remote task files before validation

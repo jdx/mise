@@ -34,10 +34,10 @@ MISE_TASK_LOGS=1 MISE_TASK_OUTPUT=prefix mise run log
 # mise starts only after the reader has closed its stdin (signalled through the
 # FIFO), so its first write always hits EPIPE. Under pipefail the pipeline's
 # status is mise's, since the reader succeeds.
-assert_quiet_on_closed_stdout() {
+run_on_closed_stdout() {
   rm -f reader_closed
   mkfifo reader_closed
-  local status=0
+  status=0
   {
     read -r _ <reader_closed
     exec mise "$@" 2>stderr.txt <mise.toml
@@ -45,6 +45,10 @@ assert_quiet_on_closed_stdout() {
     exec 0<&-
     echo >reader_closed
   } || status=$?
+}
+
+assert_quiet_on_closed_stdout() {
+  run_on_closed_stdout "$@"
   [[ $status == 0 ]] || fail "mise $* exited $status on a closed stdout: $(cat stderr.txt)"
   [[ ! -s stderr.txt ]] || fail "mise $* wrote to stderr on a closed stdout: $(cat stderr.txt)"
 }
@@ -56,12 +60,12 @@ while read -r args; do
   assert_quiet_on_closed_stdout "${args[@]}"
 done <<'EOF'
 alias ls
+asdf list
 backends ls
 bin-paths
 completion zsh
 config ls
 config ls --json
-doctor
 env
 env --json
 fmt --stdin
@@ -89,20 +93,32 @@ EOF
 export MISE_EXPERIMENTAL=1 MISE_TASK_OUTPUT=interleave
 assert "mise run --quiet cached" "out"
 assert "mise run --quiet cached" "out"
-rm -f reader_closed
-mkfifo reader_closed
-status=0
-{
-  read -r _ <reader_closed
-  exec mise run --quiet cached 2>stderr.txt
-} | {
-  exec 0<&-
-  echo >reader_closed
-} || status=$?
+run_on_closed_stdout run --quiet cached
 [[ $status == 0 ]] || fail "a cached task exited $status on a closed stdout: $(cat stderr.txt)"
 assert "cat stderr.txt" "err"
 assert "cat runs.txt" "ran"
+# A full disk is a failure, as it is for a task that runs.
+if [[ -e /dev/full ]]; then
+  status=0
+  mise run --quiet cached >/dev/full 2>stderr.txt || status=$?
+  [[ $status == 1 ]] || fail "a cached task exited $status on a full disk"
+  assert_contains "cat stderr.txt" "can't print the cached output"
+fi
 unset MISE_TASK_OUTPUT
+
+# A command that looks for problems still says that it found some.
+cat >>mise.toml <<'EOF'
+
+[tasks.broken]
+depends = ["missing"]
+EOF
+for args in "lock --check" "lock --check --json" "tasks validate" doctor; do
+  read -ra args <<<"$args"
+  mise "${args[@]}" >/dev/null 2>&1 && fail "mise ${args[*]} found no problem"
+  run_on_closed_stdout "${args[@]}"
+  [[ $status == 1 ]] || fail "mise ${args[*]} exited $status on a closed stdout: $(cat stderr.txt)"
+  assert_not_contains "cat stderr.txt" "Broken pipe"
+done
 
 # A reader that leaves in the middle: more than fits in a pipe.
 for args in registry "settings --all --json-extended"; do
