@@ -1631,12 +1631,14 @@ impl Run {
 
             // Help is for the first task. When its `raw_args`, true or false, is only a workspace
             // default, a remote script's own header decides, which is known once it is fetched.
+            // One that cannot be fetched leaves the default: help still works, a run fails later.
             task_list.truncate(1);
             if task_list.first().is_some_and(|task| {
                 task.raw_args_is_workspace_default()
                     && crate::task::task_fetcher::TaskFetcher::is_unfetched_remote_task(task)
             }) {
-                let fetcher = crate::task::task_fetcher::TaskFetcher::new(self.no_cache);
+                let fetcher = crate::task::task_fetcher::TaskFetcher::for_inspection(self.no_cache)
+                    .skipping_failures();
                 Box::pin(fetcher.fetch_tasks(&config, &mut task_list)).await?;
             }
 

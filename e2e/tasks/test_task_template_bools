@@ -108,3 +108,28 @@ assert_succeed "mise run //stacks/d:remote-help --help"
 assert_not_contains "mise run //stacks/d:remote-help --help" "script ran"
 assert_contains "mise run //stacks/d:remote-raw --help" "script ran: --help"
 assert_contains "mise run //stacks/d:remote-own-raw --help" "script ran: --help"
+
+# Help does not need a script it may not or cannot fetch; running the task does
+mkdir -p stacks/e
+cat <<'TOML' >>mise.toml
+
+[monorepo.task_defaults.gated]
+raw_args = false
+
+[monorepo.task_defaults.unreachable]
+raw_args = false
+TOML
+cat <<TOML >stacks/e/mise.toml
+[tasks.gated]
+description = "a gated script"
+file = "git::http://localhost:$HTTP_PORT/repo.git//script?ref=main"
+
+[tasks.unreachable]
+description = "a missing script"
+file = "http://localhost:$HTTP_PORT/no-such-script"
+TOML
+export MISE_EXPERIMENTAL=0
+assert_contains "mise run //stacks/e:gated --help" "a gated script"
+assert_fail "mise run //stacks/e:gated" "experimental"
+assert_contains "mise run //stacks/e:unreachable --help" "a missing script"
+assert_fail "mise run //stacks/e:unreachable"
