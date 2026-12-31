@@ -908,7 +908,8 @@ impl TaskExecutor {
                             self.output_handler.summary_up_to_date(task);
                         }
                         self.output_handler
-                            .replay_cached_output(task, &prefix, &output);
+                            .replay_cached_output(task, &prefix, &output)
+                            .wrap_err("can't print the cached output")?;
                         return Ok(TaskRunOutcome {
                             did_work: false,
                             cache_key: Some(cache.key().to_string()),
@@ -954,11 +955,9 @@ impl TaskExecutor {
                                             &format!("restored {kind} from cache {}", cache.key()),
                                         );
                                     }
-                                    self.output_handler.replay_cached_output(
-                                        task,
-                                        &prefix,
-                                        &hit.output,
-                                    );
+                                    self.output_handler
+                                        .replay_cached_output(task, &prefix, &hit.output)
+                                        .wrap_err("can't print the cached output")?;
                                     if let Err(err) =
                                         save_checksum(task, config, dependency_snapshot.as_deref())
                                             .await

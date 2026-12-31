@@ -65,7 +65,7 @@ pub struct Outcome {
 macro_rules! say {
     ($json:expr, $($arg:tt)*) => {
         if $json {
-            calm_io::stderrln!($($arg)*)?;
+            mise_util::stderrln!($($arg)*)?;
         } else {
             miseprintln!($($arg)*);
         }

@@ -1971,25 +1971,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "calm_io"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ea0608700fe42d90ec17ad0f86335cf229b67df2e34e7f463e8241ce7b8fa5f"
-dependencies = [
- "calmio_filters",
-]
-
-[[package]]
-name = "calmio_filters"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "846501f4575cd66766a40bb7ab6d8e960adc7eb49f753c8232bd8e0e09cf6ca2"
-dependencies = [
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
 name = "camellia"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7269,7 +7250,6 @@ dependencies = [
  "blake3",
  "built",
  "bytesize",
- "calm_io",
  "cfg_aliases",
  "chacha20poly1305 0.11.0",
  "color-print",
@@ -7677,7 +7657,6 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "bytesize",
- "calm_io",
  "cc",
  "console",
  "core-foundation",
@@ -7752,7 +7731,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "calm_io",
  "flate2",
  "fslock",
  "futures-util",
@@ -7806,7 +7784,6 @@ dependencies = [
 name = "mise-ui"
 version = "2026.9.0"
 dependencies = [
- "calm_io",
  "clx",
  "comfy-table",
  "console",

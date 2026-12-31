@@ -145,7 +145,7 @@ impl DotfilesCapture {
             .and_then(OperationScope::operation_id)
             .unwrap_or_default();
         {
-            let mut stdout = std::io::stdout().lock();
+            let mut stdout = mise_util::output::stdout();
             writeln!(stdout, "{READY} {operation}")?;
             stdout.flush()?;
         }

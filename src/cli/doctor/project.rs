@@ -67,6 +67,7 @@ struct Report {
 
 impl Project {
     pub(crate) async fn run(self, parent_json: bool) -> Result<()> {
+        mise_util::output::ignore_closed();
         // SIGINT already cancels the command future in Cli::run. Handle the
         // other normal supervisor shutdown signals here as well, so dropping
         // the bounded runner closes its owned group even under a nested task.
