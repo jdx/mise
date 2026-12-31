@@ -34,6 +34,7 @@ cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
 "https://raw.githubusercontent.com/fork/custom-tools/HEAD/api/formula" = "http://127.0.0.1:$HTTP_PORT/mirror"
 "https://raw.githubusercontent.com/example/homebrew-tools/HEAD" = "http://127.0.0.1:$HTTP_PORT/unconfigured-tap"
 "https://api.github.com/repos/example/" = "http://127.0.0.1:$HTTP_PORT/taps/"
+"https://api.github.com/repos/fork/" = "http://127.0.0.1:$HTTP_PORT/taps/"
 EOF
 
 cat >mise.toml <<'EOF'
