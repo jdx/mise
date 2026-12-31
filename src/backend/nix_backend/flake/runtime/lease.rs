@@ -49,16 +49,36 @@ pub(in super::super::super) fn check_no_markers(
     }
     ensure!(
         markers.is_empty(),
-        "{refusal}: {}. Then delete what marks it, and try again:\n  rm {}",
-        LEFT,
-        quoted(markers)
+        "{refusal}: {LEFT}. {}",
+        advice(markers, ", and try again")
     );
     Ok(())
 }
 
 const LEFT: &str = "mise was stopped while a Nix build, program or shell ran, and parts of it \
-     may still be running. Close every program that mise started from the Nix store, and \
-     let other mise commands finish. After a restart of the computer nothing of it is left";
+     may still be running";
+
+/// What to do about `markers`. `then` follows in the sentence that says to delete them.
+fn advice(markers: Vec<PathBuf>, then: &str) -> String {
+    let ends = |path: &PathBuf| {
+        let marker = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path);
+        marker.is_ok_and(|marker| super::boot::ends_with_restart(&marker))
+    };
+    let close =
+        "every program that mise started from the Nix store and let other mise commands finish";
+    let what = if markers.iter().all(ends) {
+        format!(
+            "Restart the computer, and mise goes on by itself. Or close {close}, and delete what \
+             marks it{then}"
+        )
+    } else {
+        format!("Restart the computer, or close {close}. After either, delete what marks it{then}")
+    };
+    format!("{what}:\n  rm {}", quoted(markers))
+}
 
 fn markers(store: &Path) -> io::Result<Vec<PathBuf>> {
     let mut markers = Vec::new();
@@ -181,8 +201,8 @@ pub(in super::super) fn old_markers(
         .set_modified(now)?;
     Ok((!found.is_empty()).then(|| {
         format!(
-            "mise no longer cleans up the Nix store: {LEFT}. Then delete what marks it:\n  rm {}",
-            quoted(found)
+            "mise no longer cleans up the Nix store: {LEFT}. {}",
+            advice(found, "")
         )
     }))
 }
@@ -356,11 +376,7 @@ impl Running<'_> {
         self,
         result: &std::result::Result<T, jdix_nix_build::BuildError>,
     ) -> Result<bool> {
-        if result.is_ok()
-            || result
-                .as_ref()
-                .is_err_and(|err| super::confirms_stopped(err) && nothing_left(err))
-        {
+        if result.is_ok() || result.as_ref().is_err_and(nothing_left) {
             self.finish()?;
             Ok(true)
         } else {
@@ -415,6 +431,9 @@ pub(in super::super) fn program_left(status: std::process::ExitStatus) -> bool {
 #[cfg(target_os = "linux")]
 fn nothing_left(err: &jdix_nix_build::BuildError) -> bool {
     use std::os::unix::process::ExitStatusExt;
+    if !super::confirms_stopped(err) {
+        return false;
+    }
     let killed = matches!(
         err,
         jdix_nix_build::BuildError::Failed(status) if status.signal().is_some()
@@ -427,11 +446,16 @@ fn nothing_left(err: &jdix_nix_build::BuildError) -> bool {
         .is_ok()
 }
 
-/// macOS can't show whether a process of the build detached itself. So the marker stays if
-/// mise ended the build.
-#[cfg(not(target_os = "linux"))]
-fn nothing_left(_: &jdix_nix_build::BuildError) -> bool {
-    !mise_util::wind_down::ending()
+/// A process can have left the group that jdix kills. So if mise ended the build, look for
+/// what is left, whatever the error is. Without that proof the marker stays.
+#[cfg(target_os = "macos")]
+fn nothing_left(err: &jdix_nix_build::BuildError) -> bool {
+    if !mise_util::wind_down::ending() {
+        return super::confirms_stopped(err);
+    }
+    super::interrupt::confirm_gone()
+        .inspect_err(|err| warn!("could not confirm that a stopped Nix build is gone: {err}"))
+        .is_ok()
 }
 
 fn cleanup_confirms_exit(err: &jdix_nix_build::BuildError) -> bool {

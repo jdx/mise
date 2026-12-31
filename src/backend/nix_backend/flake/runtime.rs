@@ -15,6 +15,8 @@ mod boot;
 #[cfg_attr(target_os = "macos", path = "runtime/interrupt_macos.rs")]
 pub(super) mod interrupt;
 mod lease;
+#[cfg(target_os = "macos")]
+mod sandboxed_macos;
 
 pub(super) use lease::Lease;
 pub(in super::super) use lease::check_no_markers;
