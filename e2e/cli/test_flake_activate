@@ -395,6 +395,26 @@ SH
   cp ../plain.toml mise.toml
 fi
 
+# Nor do they find the fonts of macOS, if the shell brings nixpkgs' Fontconfig.
+if [[ $MISE_PLATFORM == macos-* && ! -e /etc/fonts/fonts.conf ]]; then
+  cat >steps.sh <<'SH'
+unset FONTCONFIG_FILE FONTCONFIG_PATH
+fonts=$MISE_DATA_DIR/nix-fonts/fonts.conf
+packages=$MISE_NIX_ROOT/runtime/l/00/r
+cd ../outside; prompt; is "${FONTCONFIG_FILE-none}" none
+cd "$project"; prompt; is "${FONTCONFIG_FILE-none}" none
+cd ../outside; prompt
+mkdir -p "$packages/A-fontconfig-2.18.3-lib"
+cd "$project"; prompt; is "${FONTCONFIG_FILE-none}" "$fonts"
+is "$(MISE_STATE_DIR=$PWD/../fonts-state mise exec -- printenv FONTCONFIG_FILE)" "$fonts"
+export FONTCONFIG_PATH=/own; prompt; is "${FONTCONFIG_FILE-none}" none
+unset FONTCONFIG_PATH; prompt; is "${FONTCONFIG_FILE-none}" "$fonts"
+cd ../outside; prompt; is "${FONTCONFIG_FILE-none}" none
+rm -r "$packages"
+SH
+  in_shells
+fi
+
 if command -v fish >/dev/null; then
   cat >steps.fish <<'FISH'
 set -e PAGER

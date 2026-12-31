@@ -333,6 +333,44 @@ If you use Xcode, give its path instead, such as `/Applications/Xcode.app`.
 Without administrator rights, add `pkgs.git` to the shell's packages, or use
 `mkShellNoCC` if you don't need a compiler from nixpkgs.
 
+### Fonts on macOS {#macos-fonts}
+
+Programs from nixpkgs that find fonts with Fontconfig, such as ImageMagick,
+FFmpeg, and Inkscape, look for its configuration in `/etc/fonts`, which a Mac
+doesn't have. Without it they know a single font. So while a `nix:` tool or a
+flake shell with that library is active, mise sets `FONTCONFIG_FILE` to
+`nix-fonts/fonts.conf` in [mise's data directory](/directories.html).
+
+- That file names the font folders of the Mac: `/System/Library/Fonts`,
+  `/Library/Fonts`, and `~/Library/Fonts`. The font that nixpkgs uses otherwise,
+  DejaVu Sans, is there too. A program that asks for no font, or for
+  `sans-serif`, gets Helvetica.
+- Your rules in `~/.config/fontconfig/fonts.conf` and
+  `~/.config/fontconfig/conf.d` come first. Put changes there, since mise writes
+  its own file again.
+- The first program that uses it reads all fonts once, which takes a second or
+  two. Fontconfig keeps the result in `~/.cache/fontconfig`.
+
+**Other programs with Fontconfig read the variable too.** For example, Poppler
+from Homebrew, started in the same terminal, then uses mise's file and not the
+one in Homebrew's `etc/fonts`. It still finds the Mac's fonts by name. If a font
+is missing or none is named, it uses Helvetica or Menlo instead of Verdana or
+Andale Mono, and other fonts for Chinese and Japanese. What you changed in
+Homebrew's file has no effect then. Homebrew's ImageMagick doesn't use
+Fontconfig.
+
+mise leaves the variable alone if you set `FONTCONFIG_FILE` or `FONTCONFIG_PATH`
+yourself, in your shell, in `[env]`, or in the flake's shell, and if
+`/etc/fonts/fonts.conf` exists. To turn it off, set it to `false`:
+
+```toml
+[env]
+FONTCONFIG_FILE = false
+```
+
+`mise nix run` sets the variable too, but doesn't read `[env]`. `mise nix dev`
+never sets it.
+
 ### Packages that do not work {#unsupported-packages}
 
 <span id="tools-that-do-not-work"></span>

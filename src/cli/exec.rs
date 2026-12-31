@@ -564,10 +564,10 @@ impl Exec {
             }
         }
         // Run auto-enabled deps steps (unless --no-deps or deps.auto = false)
-        let mut certificates = ts.certificates(&config);
+        let mut fallbacks = ts.nixpkgs_fallbacks(&config);
         if !self.no_deps && Settings::get().deps.auto {
             let (mut env, mut env_remove) = (env.clone(), env_remove.clone());
-            { certificates }.decide(&mut env, &mut env_remove);
+            { fallbacks }.decide(&mut env, &mut env_remove);
             let engine = DepsEngine::new(&config)?;
             engine
                 .run(DepsOptions {
@@ -618,7 +618,7 @@ impl Exec {
             .filter_map(|(key, _)| env.remove_entry(*key))
             .collect();
         env.remove("__MISE_DIFF");
-        certificates.decide(&mut env, &mut env_remove);
+        fallbacks.decide(&mut env, &mut env_remove);
         // Not mise-managed env: a hook-env in the child would revert it from the diff and the
         // child's descendants would apply the running wrapper again.
         let active_wrappers_marker = env.remove(crate::shims::ACTIVE_WRAPPERS_ENV);
@@ -659,7 +659,7 @@ impl Exec {
             crate::secrets::ExecSecretsRequest {
                 keys: &self.secrets,
                 all: self.secrets_all,
-                base_env: &certificates.without(&env),
+                base_env: &fallbacks.without(&env),
                 sandbox: &sandbox,
             },
         )
@@ -695,7 +695,7 @@ impl Exec {
         // or diff. `mise x` keeps its inherited environment, so the marker names what this
         // command was handed and what it already held.
         let mut scrub_on_failure: Vec<String> = vec![];
-        certificates.retract(&mut env, &mut env_remove, sandbox.effective_deny_env());
+        fallbacks.retract(&mut env, &mut env_remove, sandbox.effective_deny_env());
         if let Some(secrets) = &secrets {
             secrets.apply(&mut env, &mut env_remove);
             env.insert(
@@ -704,7 +704,7 @@ impl Exec {
             );
             scrub_on_failure = secrets.scrub_keys();
         }
-        certificates.decide(&mut env, &mut env_remove);
+        fallbacks.decide(&mut env, &mut env_remove);
 
         // With --hook, fish starts after the hook, which may set what is
         // re-applied below: each value it leaves is copied into the
