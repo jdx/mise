@@ -53,16 +53,19 @@ echo v3 >~/.native
 assert_succeed "mise dot save"
 assert_succeed "mise dot sync"
 assert_contains "b dot sync 2>&1" "1 incoming change(s) pending"
-(while :; do
-  echo tick >>"$second/.shell_history"
-  sleep 0.01
-done) &
-writer=$!
+# git merges the two histories once per plan, before the pull's checkpoint: a
+# write right there makes every plan stale, whatever the timing
+mkdir -p busy
+cat >busy/git <<GIT
+#!/bin/sh
+case " \$* " in *" merge-tree "*) echo tick >>"$second/.shell_history" ;; esac
+exec "$(type -P git)" "\$@"
+GIT
+chmod +x busy/git
 status=0
-b dot pull --yes >pull.out 2>&1 || status=$?
-kill "$writer"
-wait "$writer" || true
+PATH="$PWD/busy:$PATH" b dot pull --yes >pull.out 2>&1 || status=$?
 assert_not "echo $status" "0"
+assert "grep -c 'planning again' pull.out" "2"
 assert_contains "cat pull.out" "~/.shell_history kept changing while this pull was planned; nothing was applied"
 assert "cat $second/.native" "v2"
 assert_succeed "b dot pull --yes"
