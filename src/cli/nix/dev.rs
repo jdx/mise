@@ -26,10 +26,10 @@ use jdx_err::Result;
 /// verify and reuse the result. Use --no-build or nix.local_builds = false to
 /// only substitute: a missing input then fails and is named.
 ///
-/// A missing input that Nix fetches from proxy.golang.org, such as a
-/// gomod2nix module, needs the same reviewed approval as mise nix build:
-/// --public-go-module for each exact module version, or --public-go-sum for
-/// every module in the reviewed root go.sum. Repeat the approval offline.
+/// Go modules that no cache has come from proxy.golang.org, which learns their
+/// names, unless GOPRIVATE, GONOPROXY or GOPROXY say otherwise. To allow only
+/// modules that you reviewed, use --public-go-module for each exact version, or
+/// --public-go-sum for all in the root go.sum. Repeat these options offline.
 ///
 /// On Linux, --shell-hook runs the flake's shellHook as Bash code after setup.
 /// Review it first. It can read project files and stdin, change the
@@ -79,7 +79,7 @@ use jdx_err::Result;
     ),
     example(
         "mise nix dev --snapshot --public-go-module github.com/pkg/errors@v0.9.1 -- go build",
-        help = "Allow one reviewed public Go module download"
+        help = "Allow only one reviewed public Go module download"
     )
 )]
 pub(super) struct Dev {
@@ -93,9 +93,10 @@ pub(super) struct Dev {
     #[usage(long)]
     no_build: bool,
 
-    /// For local builds, allow this exact public Go module and version
+    /// For local builds, allow only this exact public Go module and version
     /// to be sent to proxy.golang.org for a missing shell input, such as a
-    /// gomod2nix module (.zip file). Repeat for each public module and
+    /// gomod2nix module (.zip file). A buildGoModule package can't be built
+    /// with this option. Repeat for each public module and
     /// repeat the approvals offline. Never supply private names. The only
     /// redirect followed is the proxy's own HTTPS hop to its
     /// storage.googleapis.com bucket. No fallback to Go or Git

@@ -309,6 +309,11 @@ fn build_hook_command(
         // Empty is unmarked: set again after the hook, for the command.
         above.insert(marker.into(), std::ffi::OsString::new());
     }
+    // The hook can't change what the user keeps private.
+    let user_go = std::ffi::OsStr::new(mise_util::user_go::HANDED_ON);
+    if let Some(value) = env.get(user_go) {
+        above.insert(user_go.into(), value.clone());
+    }
     let launch = DevShellLaunch {
         env: &env,
         bash: &bash,
@@ -325,8 +330,8 @@ fn build_hook_command(
 
 /// Run the shell hook in bash on the host, with stdenv's functions defined,
 /// then replace bash with `argv`, in the complete environment `env`. The
-/// shell is the top layer, so nothing else is set again after its hook. As
-/// for mise's own hooks, a `mise run` the hook starts refuses task secrets;
+/// shell is the top layer, so only the user's Go settings are set again
+/// after its hook. As for mise's own hooks, a `mise run` the hook starts refuses task secrets;
 /// the command after it keeps its own, unless a launcher outside mise
 /// already refused them. mise
 /// waits for the command and exits with its status. The command inherits

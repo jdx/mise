@@ -2,7 +2,7 @@ use super::super::test_dir::TestDir;
 use super::*;
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
-use jdix_nix_build::{Installable, check_sandbox};
+use jdix_nix_build::{GoSettings, Installable, check_sandbox};
 use jdix_store::source::nar_from_files;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -623,6 +623,30 @@ fn local_shell_downloads_an_approved_go_module_and_replays_offline() -> Result<(
     assert!(wrong.run(&argv, &client, false, cache).is_err());
     assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 0);
 
+    // Nor if the user or the project calls it private, whatever the other one says.
+    let settings = |private: &str| GoSettings::new("", private, "");
+    let private = || settings("example.org/*");
+    let other_proxy = GoSettings::new("https://goproxy.example", "", "");
+    for (user, own, reason) in [
+        (private(), settings(""), "GOPRIVATE says that"),
+        (
+            settings("example.net"),
+            private(),
+            "GOPRIVATE in mise.toml says that",
+        ),
+        (settings(""), other_proxy, "GOPROXY in mise.toml names"),
+    ] {
+        let mut refused = go::Approvals::for_flake_with(user, own);
+        refused.fixture = Some(go_module_zip);
+        let refused = Session {
+            go: Some(&refused),
+            ..unapproved
+        };
+        let error = refused.run(&argv, &client, false, cache).unwrap_err();
+        assert!(format!("{error:?}").contains(reason), "{error:?}");
+    }
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 0);
+
     // Approved: download the module once, then run in the shell.
     assert!(session.run(&argv, &client, false, cache)?.success());
     assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -639,6 +663,25 @@ fn local_shell_downloads_an_approved_go_module_and_replays_offline() -> Result<(
         let error = other.run(&argv, &client, true, no_fetch).unwrap_err();
         assert!(format!("{error:?}").contains("offline"), "{error:?}");
     }
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // A public module needs no approval. The finished build is used offline, also after
+    // the module became private: nothing is sent for it.
+    let mut public = go::Approvals::for_flake_with(settings("example.net"), settings(""));
+    public.fixture = Some(go_module_zip);
+    let public = Session {
+        go: Some(&public),
+        ..unapproved
+    };
+    assert!(public.run(&argv, &client, false, cache)?.success());
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let now_private = go::Approvals::for_flake_with(private(), private());
+    let now_private = Session {
+        go: Some(&now_private),
+        ..unapproved
+    };
+    assert!(now_private.run(&argv, &client, true, no_fetch)?.success());
+    assert!(now_private.run(&argv, &client, false, unasked)?.success());
     assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     // After an edit, the last build is used, if the hash of its module is right.

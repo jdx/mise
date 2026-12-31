@@ -15,7 +15,9 @@ use jdix_nix_build::{
 use jdx_err::{Result, WrapErr, ensure, err};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
+use std::ffi::OsStr;
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub(super) struct Prepared<'a> {
@@ -138,7 +140,7 @@ impl Local<'_> {
             &closure.drv_path,
             name,
             &closure.outputs()[name],
-            self.go.map(go::Approvals::key),
+            go::Approvals::key(self.go),
         ))?);
         Ok(key.into())
     }
@@ -506,6 +508,8 @@ impl Local<'_> {
             .take_finished(&reusable.finished)
             .wrap_err("reusing earlier local builds of the project")?;
         super::super::runtime::announce(recorded.plan(), &resolved.ignored_nix_config);
+        let flake = self.project.join(OsStr::from_bytes(self.flake_dir));
+        go::check_builders(self.go, recorded.plan(), closure, &flake)?;
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         work.disable_cleanup(true);
@@ -514,10 +518,11 @@ impl Local<'_> {
         // fixed output is downloaded by its pinned hash.
         let realize = || match self.go.filter(|go| go.is_public()) {
             Some(go) => go.realize_public(
-                recorded,
+                (&flake, closure),
                 &builds,
                 &mut modules,
                 super::super::runtime::download,
+                |send, choose| recorded.realize_trusted_choosing(send, choose),
             ),
             None => recorded.realize_trusted_with_requests(go::upstream(
                 self.go.filter(|_| !has_vendor),

@@ -78,7 +78,7 @@ mise downloads from these servers:
 - `cache.nixos.org`, for the packages
 - GitHub, for nixpkgs
 - the servers that a package or a flake names, for [flake inputs](#input-hosts) and for sources if
-  mise [builds something](#local-builds), and `proxy.golang.org` for the modules of [Go tools](#build-tools)
+  mise [builds something](#local-builds), and `proxy.golang.org` for [Go modules](#go-modules)
 
 A prompt, and a flake shell that is ready and has not changed, downloads nothing.
 
@@ -455,9 +455,7 @@ nobody has signed the result. So:
 For tools written in Go, mise downloads the public modules from `proxy.golang.org`, which
 learns their names, and checks them against the hash in nixpkgs. It respects `GOPROXY`,
 `GOPRIVATE` and `GONOPROXY`: a private module or another Go proxy stops the build before
-any name is sent. [Flakes](#local-builds) still need your approval for modules, and a flake's
-shell can't use a package built with [`buildGoModule`](#unfree-packages) whose modules no cache
-has.
+any name is sent. [Flakes](#go-modules) get their modules the same way.
 
 `mise lock` never builds. `nix.local_builds = false` also forbids these builds.
 After the build, mise deletes its compilers and other inputs, unless
@@ -524,21 +522,6 @@ cache does not have it:
   };
 }
 ```
-
-This doesn't work yet for a package built with nixpkgs' `buildGoModule` if no cache has its Go
-modules, such as `terraform`: `[flake]`, `--flake` and `mise nix dev` can't download them for a
-shell. Leave it out of the shell and use a [tool with `build = true`](#build-tools) instead,
-which can:
-
-```toml
-[tools]
-"nix:terraform" = { version = "latest", build = true }
-```
-
-Terraform 1.17.2 took 8 minutes to install this way on Linux with 4 CPU cores, with 627 modules.
-
-Modules that a flake fetches one by one, as with gomod2nix, do work in `mise nix dev`
-[once you approve them](#local-builds).
 
 nixpkgs dropped Intel Macs in 26.11. On one, use the `nixpkgs-26.05-darwin`
 branch instead of `nixos-unstable` and add `"x86_64-darwin"` to `systems`.
@@ -1240,11 +1223,107 @@ inputs or fetch additional external sources:
 - `--allow-shallow-git <PIN>` authorizes a verified shallow Git tree for
   evaluation or local builds.
 - `--public-go-module`, `--public-go-sum`, `--go-vendor`, and `--go-toolchain`
-  authorize reviewed public Go module downloads from `proxy.golang.org` during
-  local builds (never pass private module names).
+  limit a build to a list of [Go modules](#go-modules) that you reviewed.
 
 See [`mise nix build`](/cli/nix/build.html) and
 [`mise nix dev`](/cli/nix/dev.html) for the exact flag syntax.
+
+#### Go modules {#go-modules}
+
+A package written in Go needs the source code of its modules. If the cache does not have
+them, mise downloads them from `proxy.golang.org`, the public Go proxy, when it builds a
+package or a shell of a flake in a project that you trust. It does not ask, but says so:
+
+```text
+getting 85 Go modules from proxy.golang.org, which learns their names. GOPRIVATE keeps names private
+```
+
+- **What is sent:** the name and version of each module, to `proxy.golang.org`. For large
+  modules it redirects mise to its storage at `storage.googleapis.com`, which learns them too.
+  mise sends no login and none of your code, and a flake can't choose another server.
+- **What is checked:** the modules have to match the hash in the flake. If they don't, the
+  build stops. If the hash is missing or empty, or `lib.fakeHash`, mise asks for no module. mise
+  can't tell you the right hash either. Get it with Nix, which prints it as `got:`, or commit the
+  folder that `go mod vendor` writes and set `vendorHash = null`. One module can have up to
+  500 MB, and those of one build 4 GB together.
+
+::: warning
+If your project uses private modules, tell mise their names with `GOPRIVATE`. Otherwise their
+names go to `proxy.golang.org` like all others.
+:::
+
+```toml
+[env]
+GOPRIVATE = "github.com/my-company/*,git.example.com"
+```
+
+If a build needs a module that is private, it stops before mise sends any name. mise can't
+download private modules itself. The build also stops if `GOPROXY` names another proxy first,
+or `off` or `direct`.
+
+mise reads `GOPRIVATE`, `GONOPROXY` and `GOPROXY` from your environment, from the file that
+`go env -w` writes, and from the `[env]` of every mise config that applies to the project or
+to the folder you are in, including your own. Each config and dotenv file counts by itself, and
+each has to allow a module. So a project can keep more names private than you do, and a folder
+more than its project, but neither can turn off what is set elsewhere. A `default` in `[env]`
+doesn't count if you have a value in your environment. Variables that the flake sets for its shell
+never count.
+
+If mise can't be sure, it downloads no module and says why:
+
+- **A setting that it finds but can't read,** for example since it can't be decrypted, stops the
+  build. In a dotenv file, that is also one next to a broken line or a value over several lines.
+  So does a URL or a clone address in `GOPRIVATE` or `GONOPROXY`. The message says what to
+  write instead.
+- **A place that could have a setting** stops it too, unless you set `GOPRIVATE` or `GONOPROXY`
+  yourself, in your environment or with `go env -w GOPRIVATE=<PATTERNS>`. Use `none` if no module
+  is private. Such places are:
+  - a dotenv file that can't be read
+  - a [plugin in `[env]`](/environments/#plugin-directives) that is not installed or needs tools
+    that are not installed
+  - a plugin or `_.source` script, if another entry or file has Go settings too
+  - `_.file`, `_.source` and plugins with `MISE_NO_ENV=1` or in safe mode
+  - the `[env]` of a mise config or a flake shell that sets any `MISE_*` or `XDG_*` variable except
+    `XDG_DATA_DIRS`, or changes `HOME`. That can hide your config from a mise in a task, a flake shell
+    or an activated shell. The same goes for removing one that decides which configs mise reads.
+  - a project's [`.miserc.toml`](/configuration.html#miserc) that can hide configs or gives another
+    meaning to an environment that you chose, and one that can't be read. Your own
+    `~/.config/mise/miserc.toml` may do that.
+  - a mise config, `.env` or `.env.*` file that mentions Go settings, but that nothing loads here:
+    in your mise config folder, the project or a folder above it. One example is
+    `mise.work.toml` without `MISE_ENV=work`.
+
+A mise that another mise starts, in a task, a hook or `mise x` for example, downloads no module if
+your own Go settings were changed or hidden for it, as by the `env` of a task or
+[`deny_env`](/sandboxing.html). It notices by a fingerprint of them in the variable
+`__MISE_USER_GO`. A task that you run on another machine with
+[`mise run --on`](/tasks/remote-execution.html) doesn't get it. A mise there has only the Go
+settings of that machine and of the config files that mise sends, so set `GOPRIVATE` there too.
+
+What mise can't notice, so keep these names private in your environment or with `go env -w`:
+
+- With `MISE_NO_CONFIG=1`, another `MISE_CONFIG_DIR` and the like, mise doesn't read what your mise
+  config has. It notices if the `[env]` of a mise config sets one of these, but not if a task or
+  `deny_env` changes it. All of this is against accidents: a project that you trust runs with your
+  rights and can always change your settings.
+- After `eval "$(mise env)"`, mise can't tell which variables were yours before. A project's
+  `GOPRIVATE` then replaces the one of your environment, but not the one of `go env -w`, unless
+  the project's has a value. Use `mise activate` or `mise x` instead.
+- With `age.strict` or `sops.strict` off, a value that can't be decrypted is missing without an
+  error in the `env` of a task, or if `GOPRIVATE` only refers to it in a template with a default.
+- Some packages download with [a builder that has network access](#local-builds). It doesn't
+  see your mise config. If only a mise config keeps names private, mise doesn't start one whose
+  name, script or inputs mention Go, but it can miss a Go that none of these mention.
+
+To allow only modules that you reviewed, name each with `--public-go-module` in `mise nix
+build`, `run` or `dev`. Then mise asks for no others, and stops if the build needs one. This
+is for modules that a flake fetches one by one, as gomod2nix does. nixpkgs' `buildGoModule`
+gets all modules of a package at once: leave the option out, or use `--go-vendor`.
+
+`--no-build`, `nix.local_builds = false` and offline mode download no modules, and neither
+does entering a folder with `mise activate`.
+
+#### Replay and offline use {#offline-replay}
 
 Every downloaded cache object, fixed output, and recorded receipt is verified
 fail-closed against its signature and hash. After one successful online run,

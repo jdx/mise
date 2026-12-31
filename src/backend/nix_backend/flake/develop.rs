@@ -77,8 +77,8 @@ pub struct DevelopOptions {
 }
 
 /// Explicit public Go module approvals for the shell's inputs, as
-/// `mise nix build` takes them. A missing input that Nix fetches from
-/// proxy.golang.org, such as a gomod2nix module, is only downloaded with one.
+/// `mise nix build` takes them. Without any, the Go settings decide what a missing
+/// input may get from proxy.golang.org. With them, only these modules are downloaded.
 /// Like the other options, they are never persisted: repeat them offline.
 #[derive(Clone, Debug, Default)]
 pub struct GoApprovals {
@@ -137,6 +137,7 @@ pub async fn develop(
             || (cfg!(target_os = "linux") && !options.shell_hook && !options.snapshot),
         "--with-packages requires Linux and cannot be combined with --shell-hook or --snapshot"
     );
+    let public = options.build_local.then(|| Arc::clone(&config));
     evaluate_with_trees(
         config.clone(),
         request,
@@ -145,7 +146,10 @@ pub async fn develop(
         Vec::new(),
         // Check the approvals against the snapshot before any fetch or
         // evaluation, as builds do.
-        move |root| go::Approvals::for_develop(root, &go),
+        move |root| {
+            let approvals = go::Approvals::for_develop(root, &go)?;
+            Ok(approvals.or_else(|| public.map(go::Approvals::for_flake)))
+        },
         move |selection, _, project, snapshot, (fetched, cache), go| {
             let resolved = selection.into_resolved();
             let cwd = if cfg!(target_os = "linux") || options.snapshot {
@@ -286,8 +290,7 @@ impl Session<'_> {
         };
         let preparing = status::phase("preparing the flake shell");
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-        let (plan, lease, in_system_store) = (self.plan(client, offline, fetch))
-            .map_err(|error| go::explain_shell(error).unwrap_or_else(|explained| explained))?;
+        let (plan, lease, in_system_store) = self.plan(client, offline, fetch)?;
         preparing.finish();
         // Linux children mount the verbatim store and can outlive mise.
         // Darwin runs from its own relocated scratch tree, keeping only the
@@ -544,7 +547,7 @@ impl Session<'_> {
         let project = self.project.root.as_os_str().as_encoded_bytes();
         let (attribute, drv) = (&closure.attribute, &closure.drv_path);
         // Bind replay to the independent host approvals, as packages do.
-        let go = self.go.map(go::Approvals::key);
+        let go = go::Approvals::key(self.go);
         let key = digest(&("local-dev-shell-v3", root, project, attribute, drv, &go))?;
         let source = self.snapshot.nar_hash();
         let old = "local-dev-shell-v2";
@@ -751,17 +754,28 @@ impl Session<'_> {
             plan.reused().len()
         );
         runtime::announce(plan, &self.resolved.ignored_nix_config);
+        let flake = self.project.root.join(&self.project.flake_dir);
+        go::check_builders(self.go, plan, closure, &flake)?;
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         work.disable_cleanup(true);
-        let realized = super::build_output::reported(|| {
-            recorded.realize_dev_shell_trusted_with_requests(
+        // Only allowed public modules reach the Go proxy. Every other fixed
+        // output is downloaded by its pinned hash.
+        let modules = go::transport(self.go);
+        let realize = || match self.go.filter(|go| go.is_public()) {
+            Some(go) => go.realize_public(
+                (&flake, closure),
+                &builds,
+                modules,
+                runtime::download,
+                |send, choose| recorded.realize_dev_shell_trusted_choosing(closure, send, choose),
+            ),
+            None => recorded.realize_dev_shell_trusted_with_requests(
                 closure,
-                // Only reviewed public modules reach the Go proxy. Every
-                // other fixed output is downloaded by its pinned hash.
-                go::upstream(self.go, &builds, go::get, runtime::download),
-            )
-        });
+                go::upstream(self.go, &builds, modules, runtime::download),
+            ),
+        };
+        let realized = super::build_output::reported(realize);
         if running.finish_if_stopped(&realized)? {
             work.disable_cleanup(false);
         }
