@@ -191,6 +191,8 @@ pub(super) fn note_use(runtime: &Path, n: usize, identity: &str, used: SystemTim
     let Some(root) = runtime.parent() else {
         return;
     };
+    // If the clock was set back since, a time in the future would keep it until then.
+    let used = used.min(SystemTime::now());
     super::super::runtime::note_shell(runtime, drv_path(identity), used);
     let id = Slot::new(&root.join(SLOTS), n).id;
     let note = || -> io::Result<()> {
@@ -209,13 +211,14 @@ fn touch(path: &Path) -> io::Result<()> {
     file.set_modified(SystemTime::now())
 }
 
-/// [touch], but at most once an hour, as open terminals watch the file.
-fn touch_hourly(path: &Path) -> io::Result<()> {
+/// [touch], but at most once an hour, as open terminals watch the file. Returns whether it did.
+fn touch_hourly(path: &Path) -> io::Result<bool> {
     let age = path.metadata()?.modified()?.elapsed();
-    if age.is_ok_and(|age| age > DAY / 24) {
+    let is_due = age.is_ok_and(|age| age > DAY / 24);
+    if is_due {
         touch(path)?;
     }
-    Ok(())
+    Ok(is_due)
 }
 
 /// Hold slot `n` as [acquire] left it for `identity`, unless it has other
@@ -228,6 +231,27 @@ pub(super) fn hold(root: &Path, n: usize, identity: &str) -> Option<Hold> {
     let lock = open_lock(&slot.lock).ok()?;
     lock.try_lock_shared().ok()?;
     is_filled(root, n, identity).then(|| slot.hold(lock))
+}
+
+/// [hold] for a command whose record of the shell can go at any time, and says only by the day when
+/// it was used. So the slot says it too, as terminals can use these inputs without a lock later.
+///
+/// The note comes under the shared lock. A cleanup looks at it once it has the lock exclusively:
+/// either it sees the note, or this finds the slot empty or being emptied. If the note can't be
+/// written, such as in a folder that is read-only, only the record says it.
+pub(super) fn reuse(root: &Path, n: usize, identity: &str) -> Option<Hold> {
+    let hold = hold(root, n, identity)?;
+    let id = Slot::new(&root.join(SLOTS), n).id;
+    match touch_hourly(&id) {
+        Ok(false) => {}
+        Ok(true) => {
+            let runtime = root.join("runtime");
+            super::super::runtime::note_shell(&runtime, drv_path(identity), SystemTime::now());
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => debug!("could not note the use of flake shell inputs {n:02}: {err}"),
+    }
+    Some(hold)
 }
 
 /// How to provide a slot's inputs.
@@ -1340,6 +1364,83 @@ mod tests {
         drop(used);
         assert_eq!(run(8, DAY * 7, false)?.slots.len(), 1);
         assert_eq!(left(), [true, false, false, false, false]);
+        Ok(())
+    }
+
+    /// `mise install` removes such a record, which notes a use only once a day.
+    #[test]
+    fn a_shell_that_a_command_uses_again_stays_without_its_record() -> jdx_err::Result<()> {
+        // A bit less than a day ago, so that the record doesn't note the use, or more.
+        for age in [DAY - DAY / 24, DAY * 3] {
+            // Whether the record goes before the command can note the use there.
+            for is_removed_first in [false, true] {
+                let root = root();
+                let record = records(root.path()).join("a.command.json");
+                let (hold, inputs) = acquire(root.path(), wanted("a"), shell("a"))?;
+                let n = hold.slot();
+                drop(hold);
+                save(&record, n, "a");
+                let id = root.path().join(SLOTS).join(format!("{n:02}.id"));
+                let used = SystemTime::now() - age;
+                for path in [&record, &id] {
+                    File::options().write(true).open(path)?.set_modified(used)?;
+                }
+                let install = || {
+                    let project = record.with_extension("d");
+                    super::super::prepared::forget_commands(root.path(), &project);
+                    assert!(!record.exists());
+                };
+                // As in [super::super::layer::last_command_layer].
+                let hold = reuse(root.path(), n, "a").unwrap();
+                if is_removed_first {
+                    install();
+                }
+                super::super::prepared::note_use(&record);
+                if !is_removed_first {
+                    install();
+                }
+                drop(hold);
+                // `mise nix store gc --now`, when the record would have been a day old.
+                let gc = |now| remove_unused(root.path(), now, Duration::ZERO, false, None);
+                let later = SystemTime::now() + DAY / 12;
+                assert_eq!(gc(later)?.recent, 1, "{age:?} {is_removed_first}");
+                assert!(inputs.exists());
+                assert_eq!(gc(later + DAY)?.slots.len(), 1);
+                assert!(reuse(root.path(), n, "a").is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_command_uses_a_slot_whose_use_it_can_not_note() -> jdx_err::Result<()> {
+        let root = root();
+        let (hold, _) = acquire(root.path(), wanted("a"), shell("a"))?;
+        let n = hold.slot();
+        drop(hold);
+        let id = root.path().join(SLOTS).join(format!("{n:02}.id"));
+        let old = SystemTime::now() - DAY;
+        File::options().write(true).open(&id)?.set_modified(old)?;
+        fs::set_permissions(&id, fs::Permissions::from_mode(0o400))?;
+        assert!(reuse(root.path(), n, "a").is_some());
+        // A cleanup has it.
+        let lock = open_lock(&root.path().join(SLOTS).join(format!("{n:02}.lock")))?;
+        lock.lock()?;
+        assert!(reuse(root.path(), n, "a").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_use_in_the_future_counts_as_now() -> jdx_err::Result<()> {
+        let root = root();
+        let (hold, _) = acquire(root.path(), wanted("a"), shell("a"))?;
+        let n = hold.slot();
+        drop(hold);
+        let runtime = root.path().join("runtime");
+        note_use(&runtime, n, "a", SystemTime::now() + DAY * 365);
+        let later = SystemTime::now() + DAY;
+        let unused = remove_unused(root.path(), later, Duration::ZERO, false, None)?;
+        assert_eq!(unused.slots.len(), 1);
         Ok(())
     }
 

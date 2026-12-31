@@ -173,7 +173,7 @@ fn layer_of(
         Record::No | Record::Project => shell.record(root.path()),
     };
     let found = prepared::Prepared::load_with(path, shell, |record| {
-        let hold = slots::hold(root.path(), record.slot(), &record.drv)?;
+        let hold = hold_last(kind, root.path(), record)?;
         Some((record.separate.is_empty() || separate::can_warn()).then_some(hold))
     });
     let (record, hold) = match found {
@@ -223,6 +223,16 @@ fn layer_of(
         unchanged,
         notices,
     }))
+}
+
+/// Hold the inputs of `last`, the record of an earlier command for `kind`. None if they are gone.
+fn hold_last(kind: Record, root: &Path, last: &prepared::Prepared) -> Option<slots::Hold> {
+    let hold = match kind {
+        Record::Command => slots::reuse,
+        // The record of a project stays, and the prompt should write nothing.
+        Record::No | Record::Project => slots::hold,
+    };
+    hold(root, last.slot(), &last.drv)
 }
 
 /// What the shells that [prepare_layer] makes depend on besides their derivation. A
@@ -337,7 +347,7 @@ pub async fn prepare_layer(
             let warnings = separate::warnings(project, snapshot);
             let needs_warning = !warnings.is_empty();
             if let Some(last) = last(root.path())
-                && let Some(hold) = slots::hold(root.path(), last.slot(), &last.drv)
+                && let Some(hold) = hold_last(record, root.path(), &last)
             {
                 debug!(
                     "flake shell {} is the one prepared before",
