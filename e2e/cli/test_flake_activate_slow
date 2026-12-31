@@ -194,7 +194,7 @@ is "$(mise env --json 2>../err | jq -r .FLAKE_ONLY)" overlay-old; says 0
 # An evaluation always says it. The shell is the same, so the prompt does not.
 mise install 2>../err; says 1
 prompt; says 0
-is "$(mise x --flake -- printenv FLAKE_ONLY 2>../err)" overlay-old; says 1
+is "$(mise x --flake -- printenv FLAKE_ONLY 2>../err)" overlay-old; says 0
 SH
 assert_succeed "bash ../steps.sh"
 assert_not_contains "mise hook-env -q -s bash" "FLAKE_ONLY"

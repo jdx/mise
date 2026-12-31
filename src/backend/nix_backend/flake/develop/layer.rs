@@ -76,16 +76,27 @@ pub struct Prepare {
     /// Run the shell's hook in the command, which applies every variable.
     pub hook: bool,
     pub selection: crate::flake::Selection,
-    /// Leave a record of the shell for `mise activate` and later commands.
-    pub record: bool,
+    pub record: Record,
     /// Use the shell as it was last prepared, without checking its packages, if the
     /// evaluation gives the same one.
     pub reuse: bool,
     /// Build the packages again that no cache has. See [DevelopOptions::rebuild].
     pub rebuild: bool,
-    /// For an install: list the variables that are left out even if the last command that
-    /// prepared this same shell did, and fail if the shell can't be recorded.
+    /// For an install or `--flake`: list the variables that are left out even if the last
+    /// command that prepared this same shell did. An install also fails if the shell can't
+    /// be recorded.
     pub repeat: bool,
+}
+
+/// Whether to leave a record of a shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Record {
+    /// Not of one with its hook, which a record lacks.
+    No,
+    /// For [last_command_layer]. The command works without it.
+    Command,
+    /// For [last_layer], as of `mise activate` and later commands.
+    Project,
 }
 
 /// A layer from the record of an earlier [prepare_layer].
@@ -111,18 +122,75 @@ pub fn last_layer(
         return Ok(Err(missing()));
     };
     let path = shell.record(root.path());
-    let found = prepared::Prepared::load_with(&path, &shell, |record| {
+    layer_of(&shell, &path, root, selection)
+}
+
+/// The shell of a `--flake` as it was last prepared for such a command or for the project,
+/// if preparing it again would certainly give the same one. Anything else, such as a
+/// project to trust first, is for [prepare_layer].
+pub fn last_command_layer(
+    config: &Config,
+    selection: &crate::flake::Selection,
+) -> Option<LastLayer> {
+    let last = |of: fn(&prepared::Shell, &Path) -> PathBuf| {
+        let shell = prepared::Shell::find(config, selection)?;
+        let Some(root) = NixRoot::existing()? else {
+            return Ok(Err(prepared::not_prepared(&shell)));
+        };
+        let path = of(&shell, root.path());
+        layer_of(&shell, &path, root, selection)
+    };
+    // `mise install` checks the files of the project's one.
+    let records = [prepared::Shell::record, prepared::Shell::command_record];
+    records.into_iter().find_map(|of| match last(of) {
+        Ok(Ok(mut last)) => {
+            // Each command says it, since no prompt does.
+            let left_out = prepared::left_out(&last.layer.attribute, &last.layer.env.variables);
+            last.notices.extend(left_out.map(Notice::from));
+            last.exact.then_some(last)
+        }
+        Ok(Err(missing)) => {
+            debug!("{missing}");
+            None
+        }
+        Err(err) => {
+            debug!(
+                "not using the last flake shell of {}: {err:#}",
+                selection.reference
+            );
+            None
+        }
+    })
+}
+
+/// Have the next `--flake` of the project at `dir` prepare its shell, which checks all files.
+pub fn forget_command_layers(dir: &Path) {
+    match NixRoot::existing() {
+        Ok(Some(root)) => prepared::forget_commands(root.path(), dir),
+        Ok(None) => {}
+        Err(err) => debug!("not looking for the shells of --flake: {err:#}"),
+    }
+}
+
+fn layer_of(
+    shell: &prepared::Shell,
+    path: &Path,
+    root: NixRoot,
+    selection: &crate::flake::Selection,
+) -> Result<Result<LastLayer, String>> {
+    let missing = || prepared::not_prepared(shell);
+    let found = prepared::Prepared::load_with(path, shell, |record| {
         let hold = slots::hold(root.path(), record.slot(), &record.drv)?;
         Some((record.separate.is_empty() || separate::can_warn()).then_some(hold))
     });
     let (record, hold) = match found {
         Some((record, Some(hold))) => (record, hold),
-        Some((_, None)) => return Ok(Err(prepared::not_shown(&shell))),
+        Some((_, None)) => return Ok(Err(prepared::not_shown(shell))),
         None => return Ok(Err(missing())),
     };
-    prepared::note_use(&path);
+    prepared::note_use(path);
     record.note_build(root.path());
-    let notices = record.notices(&shell);
+    let notices = record.notices(shell);
     let needs_warning = !record.separate.is_empty();
     // With `nix.local_builds` turned off, a shell that needed a local build is refused.
     let conditions = conditions(super::super::system()?, local_builds_enabled(false), None)?;
@@ -130,7 +198,7 @@ pub fn last_layer(
     if !same_conditions {
         debug!("flake shell {shell} was not prepared under the conditions {conditions}");
     }
-    let unchanged = record.is_unchanged(&shell) && same_conditions;
+    let unchanged = record.is_unchanged(shell) && same_conditions;
     let exact = unchanged && !record.needs_evaluation();
     let (attribute, dir) = (record.attribute.clone(), record.dir.clone());
     let env = record.env(shell.position(selection));
@@ -228,22 +296,31 @@ pub async fn prepare_layer(
                 .map_or("", |(_, name)| name);
             let shell = prepared::Shell::new(project.location(), project.explicit_path, name);
             let conditions = conditions(system, build_local, go.as_ref())?;
-            // The same shell as before, if it can be used without preparing it.
+            let path_in = |root: &Path| match record {
+                Record::Command => shell.command_record(root),
+                Record::No | Record::Project => shell.record(root),
+            };
+            // The same shell as before, if it can be used without preparing it. A command
+            // can use the project's, but not the other way round.
             let last = |root: &Path| {
-                prepared::Prepared::load_for(&shell.record(root), &shell).filter(|last| {
-                    let conditions = &conditions;
-                    reuse && !hook && last.is_of(&closure.drv_path, &closure.attribute, conditions)
-                })
+                let paths = [shell.record(root), path_in(root)];
+                let paths = paths.into_iter().filter(|_| reuse && !hook);
+                let mut found = paths.filter_map(|path| {
+                    let last = prepared::Prepared::load_for(&path, &shell)?;
+                    last.is_of(&closure.drv_path, &closure.attribute, &conditions)
+                        .then_some((path, last))
+                });
+                found.next()
             };
             // Before the cleanup, which removes what nothing used. It in turn needs a root
             // that this process does not hold yet.
             let peeked = NixRoot::peek()?;
-            if let Some(last) = last(&peeked) {
+            if let Some((_, last)) = last(&peeked) {
                 last.note_build(&peeked);
             }
             super::super::output::builds::clean(Some(snapshot.nar_hash()));
             let root = NixRoot::for_project(&project.root)?;
-            let path = shell.record(root.path());
+            let path = path_in(root.path());
             let source = |reads| -> Result<prepared::Source> {
                 let source = snapshot.source()?;
                 Ok(prepared::Source {
@@ -259,7 +336,7 @@ pub async fn prepare_layer(
             // The evaluation has shown these. Later uses of the record have to show them too.
             let warnings = separate::warnings(project, snapshot);
             let needs_warning = !warnings.is_empty();
-            if let Some(last) = last(root.path())
+            if let Some((found, last)) = last(root.path())
                 && let Some(hold) = slots::hold(root.path(), last.slot(), &last.drv)
             {
                 debug!(
@@ -271,7 +348,7 @@ pub async fn prepare_layer(
                     && !crate::flake::already_shown(&left_out)
                 {
                     // It was said when the shell was prepared.
-                    match record && !repeat {
+                    match record != Record::No && !repeat {
                         true => debug!("{}", left_out.text),
                         false => warn!("{}", left_out.text),
                     }
@@ -280,13 +357,14 @@ pub async fn prepare_layer(
                     && last.has_reads(&shell, &reads)
                     && last.separate == warnings
                 {
-                    prepared::note_use(&path);
-                } else if record {
+                    prepared::note_use(&found);
+                } else if record != Record::No {
                     // Another edit can have got the slot meanwhile. Then its record stays.
                     let is_ours = || Ok(slots::is_filled(root.path(), last.slot(), &last.drv));
-                    last.read_again(&shell, &source(reads)?, warnings)
-                        .save_with(&path, &shell, is_ours)
-                        .wrap_err("recording the flake development shell")?;
+                    let saved = last
+                        .read_again(&shell, &source(reads)?, warnings)
+                        .save_with(&path, &shell, is_ours);
+                    recorded(record, saved)?;
                 }
                 let dir = last.dir().to_owned();
                 let position = prepared::position(&dir, &selected);
@@ -345,13 +423,13 @@ pub async fn prepare_layer(
             let mut wanted = slots::Wanted {
                 identity: &closure.drv_path,
                 inputs: &digest,
-                record: record.then_some(&*path),
+                record: (record != Record::No).then_some(&*path),
                 shared: shared.is_some(),
             };
             if wanted.shared {
                 (wanted.identity, wanted.inputs) = (&shared_identity, &shared_digest);
             }
-            let made_before = record
+            let made_before = record != Record::No
                 && !repeat
                 && prepared::Prepared::load_for(&path, &shell)
                     .is_some_and(|last| last.is_of_derivation(&closure.drv_path));
@@ -376,7 +454,7 @@ pub async fn prepare_layer(
                     }
                     acquired => acquired.wrap_err("preparing the flake development shell")?,
                 };
-                if !record {
+                if record == Record::No {
                     break (hold, env);
                 }
                 let saved = prepared::Prepared::new(
@@ -387,12 +465,12 @@ pub async fn prepare_layer(
                     warnings.clone(),
                 )
                 .made_with(conditions.clone(), session.local_build()?)
-                .save_with(&path, &shell, || slots::claim(&hold, &wanted))
-                .wrap_err("recording the flake development shell")?;
+                .save_with(&path, &shell, || slots::claim(&hold, &wanted));
+                let saved = recorded(record, saved)?;
                 // Another project's shell can have got the slot meanwhile. The
                 // command can use it, but the record needs one of its own.
                 tries += 1;
-                if !saved && tries == 3 && repeat {
+                if !saved && tries == 3 && repeat && record == Record::Project {
                     bail!("other projects got its inputs meanwhile. Run the command again");
                 }
                 if saved || tries == 3 {
@@ -448,6 +526,17 @@ pub async fn prepare_layer(
         },
     )
     .await
+}
+
+/// Whether a record is saved, or is not worth another try.
+fn recorded(record: Record, saved: Result<bool>) -> Result<bool> {
+    match saved {
+        Err(err) if record == Record::Command => {
+            debug!("the next --flake prepares its shell again: {err:#}");
+            Ok(true)
+        }
+        saved => saved.wrap_err("recording the flake development shell"),
+    }
 }
 
 /// Whether a shell with its own copy of all inputs could do without this error of one that

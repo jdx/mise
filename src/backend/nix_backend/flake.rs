@@ -31,7 +31,8 @@ pub use build::{
     BuildOptions, build, clean_builds, keep_build, link_location, local_builds_enabled,
 };
 pub use develop::{
-    DevelopOptions, FlakeLayer, GoApprovals, Inputs, Prepare, develop, last_layer, prepare_layer,
+    DevelopOptions, FlakeLayer, GoApprovals, Inputs, Prepare, Record, develop,
+    forget_command_layers, last_command_layer, last_layer, prepare_layer,
 };
 pub(crate) use develop::{activate, watched_by};
 pub use lock::{InputChange, LockMode, LockRequest, LockedAt, Relock, lock, relock};

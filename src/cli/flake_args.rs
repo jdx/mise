@@ -111,9 +111,10 @@ impl FlakeArgs {
 
     /// Evaluate the selected shell, realize its inputs and capture its
     /// environment. An untrusted flake prompts on a terminal, if a flag names
-    /// it. A shell that `MISE_FLAKE` or `[flake]` selects is taken from its
-    /// last preparation if nothing changed since, and only prepared again with
-    /// `may_prepare`: without it a command does not install what it lacks.
+    /// it. A shell is taken from its last preparation if nothing changed since,
+    /// unless its hook is to run. One that `MISE_FLAKE` or `[flake]` selects is
+    /// only prepared again with `may_prepare`: without it a command does not
+    /// install what it lacks.
     pub(crate) async fn prepare(
         &self,
         config: &Arc<Config>,
@@ -128,11 +129,20 @@ impl FlakeArgs {
         #[cfg(nix_store)]
         {
             use crate::backend::nix_flake;
+            if !self.hook
+                && let Some(last) = nix_flake::last_command_layer(config, &selection)
+            {
+                last.notices.iter().for_each(crate::flake::show);
+                return Ok(Some(last.layer));
+            }
             let request = crate::flake::request(&selection, true);
             let prepare = nix_flake::Prepare {
                 hook: self.hook,
                 selection,
-                record: false,
+                record: match self.hook {
+                    true => nix_flake::Record::No,
+                    false => nix_flake::Record::Command,
+                },
                 reuse: true,
                 rebuild: false,
                 repeat: true,
@@ -193,6 +203,10 @@ impl FlakeArgs {
 pub(crate) async fn install(config: &Arc<Config>, dry_run: bool, force: bool) -> Result<bool> {
     if let Some(ignored) = crate::flake::ignored(config) {
         warn!("{ignored}");
+    }
+    #[cfg(nix_store)]
+    if !dry_run && let Ok(dir) = std::env::current_dir() {
+        crate::backend::nix_flake::forget_command_layers(&dir);
     }
     let Some(selection) = crate::flake::selection(config) else {
         return Ok(false);

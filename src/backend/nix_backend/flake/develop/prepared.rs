@@ -43,6 +43,10 @@ const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Uses closer together than this are not noted, so that the prompt writes
 /// nothing.
 const NOTE: Duration = Duration::from_secs(24 * 60 * 60);
+/// [KEEP] for a [Shell::command_record].
+const KEEP_COMMAND: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// The end of the name of a [Shell::command_record].
+const COMMAND: &str = ".command.json";
 
 /// A selected shell in a project the user trusts.
 pub(super) struct Shell {
@@ -79,13 +83,23 @@ impl Shell {
         Ok(Self::new(found, explicit_path, name))
     }
 
+    /// The record that `[flake]` and the prompt use.
     pub(super) fn record(&self, root: &Path) -> PathBuf {
+        root.join(SHELLS).join(format!("{}.json", self.key()))
+    }
+
+    /// The record of what `--flake` prepared for a command. Only the next such command uses
+    /// it, so that a flag changes nothing for the project's `[flake]`.
+    pub(super) fn command_record(&self, root: &Path) -> PathBuf {
+        root.join(SHELLS).join(format!("{}{COMMAND}", self.key()))
+    }
+
+    fn key(&self) -> String {
         let mut sha = Sha256::new();
         sha.update(self.dir.as_os_str().as_encoded_bytes());
         sha.update([0, u8::from(self.explicit_path)]);
         sha.update(self.name.as_bytes());
-        let key = hex::encode(sha.finalize());
-        root.join(SHELLS).join(format!("{}.json", &key[..32]))
+        hex::encode(&sha.finalize()[..16])
     }
 
     pub(super) fn position(&self, selection: &Selection) -> FlakePosition {
@@ -685,6 +699,36 @@ fn unused_for(path: &Path) -> io::Result<Duration> {
     Ok(used.elapsed().unwrap_or_default())
 }
 
+/// Remove each [Shell::command_record] of a flake that is around `dir` or below it.
+pub(super) fn forget_commands(root: &Path, dir: &Path) {
+    let shells = root.join(SHELLS);
+    let Ok(records) = shells.read_dir() else {
+        return;
+    };
+    let is_of_project = |path: &Path| {
+        KeptFor::of(path) == KeptFor::Command
+            && Prepared::load(path).is_some_and(|last| {
+                [&last.dir, &last.root]
+                    .iter()
+                    .any(|flake| dir.starts_with(flake) || flake.starts_with(dir))
+            })
+    };
+    let paths = records.flatten().map(|entry| entry.path());
+    let paths: Vec<_> = paths.filter(|path| is_of_project(path)).collect();
+    if paths.is_empty() {
+        return;
+    }
+    // A command that saves its record now has just checked the files.
+    let _lock = lock(&shells);
+    for path in paths {
+        if let Err(err) = fs::remove_file(&path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            warn!("could not remove {}: {err}", path.display());
+        }
+    }
+}
+
 /// Note that the record at `path` is in use, so that it keeps its slot.
 pub(super) fn note_use(path: &Path) {
     if unused_for(path).is_ok_and(|age| age > NOTE)
@@ -697,16 +741,39 @@ pub(super) fn note_use(path: &Path) {
     }
 }
 
+/// What a slot is kept for. The least comes first where slots run out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum KeptFor {
+    /// A [Shell::command_record].
+    Command,
+    /// A [Shell::record].
+    Project,
+}
+
+impl KeptFor {
+    fn of(record: &Path) -> Self {
+        let name = record.as_os_str().as_encoded_bytes();
+        match name.ends_with(COMMAND.as_bytes()) {
+            true => Self::Command,
+            false => Self::Project,
+        }
+    }
+}
+
 /// The slots below `runtime` that records keep, by number and derivation.
-/// Records that are unused for [KEEP], or whose flake is gone, are removed.
-pub(super) fn kept_slots(runtime: &Path) -> BTreeSet<(usize, String)> {
-    let mut kept = BTreeSet::new();
+/// Records that are unused for [KEEP] or [KEEP_COMMAND], or whose flake is gone, are removed.
+pub(super) fn kept_slots(runtime: &Path) -> BTreeMap<(usize, String), KeptFor> {
+    let mut kept = BTreeMap::new();
     let dir = runtime.join("shells");
     let Ok(records) = dir.read_dir() else {
         return kept;
     };
     let load = |path: &Path| {
-        let used = unused_for(path).is_ok_and(|age| age <= KEEP);
+        let keep = match KeptFor::of(path) {
+            KeptFor::Command => KEEP_COMMAND,
+            KeptFor::Project => KEEP,
+        };
+        let used = unused_for(path).is_ok_and(|age| age <= keep);
         Prepared::load(path).filter(|prepared| used && prepared.dir.join("flake.nix").exists())
     };
     for entry in records.flatten() {
@@ -724,18 +791,26 @@ pub(super) fn kept_slots(runtime: &Path) -> BTreeSet<(usize, String)> {
                 let _ = fs::remove_file(&path);
             }
         }
-        kept.extend(prepared.map(|prepared| (prepared.slot, prepared.drv)));
+        if let Some(prepared) = prepared {
+            let kept_for = KeptFor::of(&path);
+            let last = kept
+                .entry((prepared.slot, prepared.drv))
+                .or_insert(kept_for);
+            *last = kept_for.max(*last);
+        }
     }
     kept
 }
 
-/// Whether a record besides `ours` names slot `n` for a derivation that `is_its`.
+/// Whether a record besides `ours` names slot `n` for a derivation that `is_its`. The one of
+/// a project ignores those of commands, which then prepare their shell again.
 pub(super) fn is_named_by_another(ours: &Path, n: usize, is_its: impl Fn(&str) -> bool) -> bool {
     let records = ours.parent().and_then(|dir| dir.read_dir().ok());
     let records = records.into_iter().flatten().flatten();
     records
         .map(|entry| entry.path())
         .filter(|path| path != ours && path.extension().is_some_and(|ext| ext == "json"))
+        .filter(|path| KeptFor::of(path) >= KeptFor::of(ours))
         .filter_map(|path| Prepared::load(&path))
         .any(|prepared| prepared.slot == n && is_its(&prepared.drv))
 }
@@ -1109,6 +1184,67 @@ mod tests {
         assert!(!named(&other, 4, "b.drv") && !named(&other, 3, "a.drv"));
     }
 
+    #[test]
+    fn a_record_of_a_command_gives_way_to_one_of_a_project() {
+        let (_tmp, dir) = root();
+        let runtime = dir.join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        let project = dir.join("p");
+        fs::create_dir(&project).unwrap();
+        write(&project.join("flake.nix"), "{ }");
+        let shell = shell(&project, false, "");
+        let (ours, command) = (shell.record(&dir), shell.command_record(&dir));
+        assert_ne!(ours, command);
+        let prepared = prepared(&project, reads(&[], &[]));
+        prepared.save(&command, &shell).unwrap();
+        // `[flake]` and the prompt don't see it.
+        assert!(Prepared::load(&ours).is_none());
+        let other = ours.with_file_name("other.json");
+        let other_command = ours.with_file_name("other.command.json");
+        let named = |ours: &Path| is_named_by_another(ours, 3, |is| is == "a.drv");
+        assert!(!named(&other) && named(&other_command));
+        let kept = || kept_slots(&runtime).into_values().collect::<Vec<_>>();
+        assert_eq!(kept(), [KeptFor::Command]);
+        prepared.save(&ours, &shell).unwrap();
+        assert!(named(&other) && named(&other_command));
+        assert_eq!(kept(), [KeptFor::Project]);
+
+        // It is kept for less long.
+        for path in [&ours, &command] {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() - KEEP_COMMAND - NOTE)
+                .unwrap();
+        }
+        assert_eq!(kept(), [KeptFor::Project]);
+        assert!(ours.exists() && !command.exists());
+    }
+
+    #[test]
+    fn an_install_forgets_the_commands_of_its_project_only() {
+        let (_tmp, dir) = root();
+        fs::create_dir(dir.join("runtime")).unwrap();
+        let mut records = vec![];
+        for name in ["p", "p/nix", "q"] {
+            let project = dir.join(name);
+            fs::create_dir(&project).unwrap();
+            write(&project.join("flake.nix"), "{ }");
+            let shell = shell(&project, false, "");
+            let prepared = prepared(&project, reads(&[], &[]));
+            for path in [shell.record(&dir), shell.command_record(&dir)] {
+                prepared.save(&path, &shell).unwrap();
+                records.push(path);
+            }
+        }
+        let left = || records.iter().map(|path| path.exists()).collect::<Vec<_>>();
+        fs::create_dir(dir.join("other")).unwrap();
+        forget_commands(&dir, &dir.join("other"));
+        assert_eq!(left(), [true; 6]);
+        forget_commands(&dir, &dir.join("p"));
+        assert_eq!(left(), [true, false, true, false, true, true]);
+        forget_commands(&dir, &dir.join("q/src"));
+        assert_eq!(left(), [true, false, true, false, true, false]);
+    }
+
     /// The same shell gets another slot too: see
     /// [super::super::slots::acquire].
     #[test]
@@ -1148,7 +1284,7 @@ mod tests {
         prepared(&project, reads(&[], &[]))
             .save(&path, &shell)
             .unwrap();
-        let kept = |drv: &str| kept_slots(&runtime).contains(&(3, drv.to_string()));
+        let kept = |drv: &str| kept_slots(&runtime).contains_key(&(3, drv.to_string()));
         assert!(kept("a.drv"));
         // Another shell's record can name the slot it had before.
         let mut other = prepared(&project, reads(&[], &[]));

@@ -583,7 +583,8 @@ If your own `flake.nix` has the `follows`, a lock that differs from it is always
 an error.
 
 mise does not save an evaluation with such a pin, so commands evaluate the flake
-again each time, except for a [`[flake]`](#project-flake) shell that has not changed.
+again each time, except for a [`[flake]`](#project-flake) or
+[`--flake`](#flake-layer) shell that has not changed.
 
 ### Use a flake dev shell in a project {#project-flake}
 
@@ -747,6 +748,15 @@ command, pass `--hook` to `mise exec`:
 ```sh
 mise exec --flake --hook -- mise run test
 ```
+
+The next command with the same `--flake` uses the shell again if nothing that it
+depends on changed. As with [`[flake]`](#project-flake), it then evaluates,
+downloads, and checks nothing except that you trust the project. With `--hook`,
+every command prepares the shell. What `--flake` prepares changes nothing for the
+project's `[flake]` or your prompt. It is kept until its flake is gone or no command
+used it for 7 days, and it makes room for the shells of `[flake]` first. If a
+program of it stopped working, run `mise install` in the project. The next command
+then checks all of the shell's files.
 
 Only `mise exec` accepts `--hook`. The hook runs in Bash on the host with your
 permissions and files, and trusting the project is enough to run it (in
