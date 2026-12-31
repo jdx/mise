@@ -1347,7 +1347,7 @@ tool that you uninstalled: their programs can stop working.
 
 - every output of `mise nix build` without an `--out-link`, even one that you just built
 - old local builds, except the last one of each project
-- what `mise nix dev` and `mise nix run` downloaded, so their next start needs the network
+- what `mise nix dev` and `mise nix run` downloaded, so their next start may need the network
 
 These stay:
 
