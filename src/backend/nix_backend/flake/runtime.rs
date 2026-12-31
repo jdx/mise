@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
 mod boot;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -94,15 +94,14 @@ pub(super) fn plan_options<'a>(
     }
 }
 
-/// So many entries of the list are too many to show without `--verbose`.
-const LONG_LIST: usize = 20;
+/// So many downloads are too many to show without `--verbose`.
+const MANY_DOWNLOADS: usize = 20;
 /// So many builds can take hours.
 const MANY_BUILDS: usize = 100;
 
 /// Say what a local plan downloads and builds before anything runs, so a
 /// long build is no surprise. `ignored` is what mise doesn't use of the flake's `nixConfig`.
 pub(super) fn announce(plan: &jdix_nix_build::ClosurePlan, ignored: &[&str]) {
-    static WARNED: Once = Once::new();
     let work = LocalWork {
         fetches: plan.fetches(),
         builds: plan.builds(),
@@ -112,21 +111,15 @@ pub(super) fn announce(plan: &jdix_nix_build::ClosurePlan, ignored: &[&str]) {
         return;
     };
     info!("{summary}");
-    for line in work.list() {
-        if work.is_long() {
-            debug!("  {line}");
-        } else {
-            info!("  {line}");
-        }
+    let (shown, verbose) = work.lines();
+    for line in shown {
+        info!("  {line}");
     }
-    for drv in work.builds {
-        if !work.network.contains(drv) {
-            // Each says so when it starts.
-            debug!("  build {drv}");
-        }
+    for line in verbose {
+        debug!("  {line}");
     }
-    if let Some(warning) = work.warning(super::has_own_cache(ignored)) {
-        WARNED.call_once(|| warn!("{warning}"));
+    if let Some(warning) = work.warning(super::names_caches(ignored)) {
+        warn!("{warning}");
     }
 }
 
@@ -152,7 +145,7 @@ impl LocalWork<'_> {
         if work.is_empty() {
             return None;
         }
-        let hint = if self.is_long() {
+        let hint = if self.has_many_downloads() {
             ". `--verbose` lists them"
         } else {
             ""
@@ -163,25 +156,40 @@ impl LocalWork<'_> {
         ))
     }
 
-    /// What uses the network.
-    fn list(&self) -> impl Iterator<Item = String> {
-        let fetches = self.fetches.iter().map(|drv| format!("download {drv}"));
-        let builds = (self.network.iter())
-            .map(|drv| format!("build {drv} with network access, to download by pinned hash"));
-        fetches.chain(builds)
+    /// The lines to show, and those that only `--verbose` shows.
+    fn lines(&self) -> (Vec<String>, Vec<String>) {
+        let (mut shown, mut verbose) = (Vec::new(), Vec::new());
+        let downloads = self.fetches.iter().map(|drv| format!("download {drv}"));
+        if self.has_many_downloads() {
+            verbose.extend(downloads);
+        } else {
+            shown.extend(downloads);
+        }
+        for drv in self.builds {
+            if self.network.contains(drv) {
+                // Always shown: nothing else says that this one isn't cut off from the network.
+                shown.push(format!(
+                    "build {drv} with network access, to download by pinned hash"
+                ));
+            } else {
+                // Each says so when it starts.
+                verbose.push(format!("build {drv}"));
+            }
+        }
+        (shown, verbose)
     }
 
-    fn is_long(&self) -> bool {
-        self.fetches.len() + self.network.len() >= LONG_LIST
+    fn has_many_downloads(&self) -> bool {
+        self.fetches.len() >= MANY_DOWNLOADS
     }
 
-    fn warning(&self, own_cache: bool) -> Option<String> {
+    fn warning(&self, names_caches: bool) -> Option<String> {
         if self.builds.len() < MANY_BUILDS {
             return None;
         }
         let count = with_commas(self.builds.len());
-        let reason = if own_cache {
-            "The flake names a cache of its own, which may have them, but mise only uses cache.nixos.org"
+        let reason = if names_caches {
+            "mise only uses cache.nixos.org, which doesn't have them, and no other cache that the flake may name"
         } else {
             "cache.nixos.org doesn't have them"
         };
@@ -212,32 +220,36 @@ mod announce_tests {
         (0..count).map(|i| format!("{i}.drv")).collect()
     }
 
-    /// The summary, whether the list is short enough to show, and the warning.
-    fn said(fetches: usize, builds: usize, network: usize) -> (String, bool, Option<String>) {
+    /// The summary, how many lines are shown, and the warning.
+    fn said(fetches: usize, builds: usize, network: usize) -> (String, usize, Option<String>) {
         let (fetches, builds) = (drvs(fetches), drvs(builds));
         let work = LocalWork {
             fetches: &fetches,
             builds: &builds,
             network: &builds[..network],
         };
-        assert_eq!(work.list().count(), fetches.len() + network);
+        let (shown, verbose) = work.lines();
+        assert_eq!(shown.len() + verbose.len(), fetches.len() + builds.len());
+        let named = shown.iter().filter(|line| line.contains("network access"));
+        assert_eq!(named.count(), network);
         (
             work.summary().unwrap_or_default(),
-            !work.is_long(),
+            shown.len(),
             work.warning(false),
         )
     }
 
     #[test]
     fn a_long_list_becomes_two_numbers() {
-        assert_eq!(said(0, 0, 0), (String::new(), true, None));
+        assert_eq!(said(0, 0, 0), (String::new(), 0, None));
         let short = "not in the signed Nix cache: downloading 19 by pinned hash and building 99 in the sandbox";
-        assert_eq!(said(19, 99, 0), (short.into(), true, None));
+        assert_eq!(said(19, 99, 0), (short.into(), 19, None));
         let long =
             "not in the signed Nix cache: downloading 20 by pinned hash. `--verbose` lists them";
-        assert_eq!(said(20, 0, 0), (long.into(), false, None));
-        // Builds with network access are in the list too.
-        assert!(!said(10, 10, 10).1);
+        assert_eq!(said(20, 0, 0), (long.into(), 0, None));
+        // Builds with network access stay, however many there are.
+        assert_eq!(said(10, 10, 10).1, 20);
+        assert_eq!(said(20, 30, 25).1, 25);
         let (summary, _, warning) = said(975, 1876, 0);
         assert!(
             summary.contains("downloading 975 by pinned hash and building 1,876 in the sandbox")
@@ -258,7 +270,7 @@ mod announce_tests {
                 .unwrap()
                 .contains("cache.nixos.org doesn't have them")
         );
-        assert!(work.warning(true).unwrap().contains("a cache of its own"));
+        assert!(work.warning(true).unwrap().contains("no other cache"));
         work.builds = &builds[1..];
         assert_eq!(work.warning(true), None);
     }

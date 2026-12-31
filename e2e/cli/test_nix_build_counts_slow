@@ -65,8 +65,19 @@ cat >plain/flake.nix <<'NIX'
           outputHash = builtins.hashString "sha256" (toString n);
         }) count;
       });
+      # Like npm dependencies: a builder with network access, for a pinned hash.
+      online = count: derivation (make "mise-e2e-online" "echo > $out" // {
+        inherit stdenv;
+        parts = builtins.genList (n: derivation (make "mise-e2e-online-${toString n}" "echo ${toString n} > $out" // {
+          inherit stdenv;
+          outputHashMode = "flat";
+          outputHashAlgo = "sha256";
+          outputHash = builtins.hashString "sha256" "${toString n}\n";
+        })) count;
+      });
     in {
       packages.${system} = {
+        online = online 20;
         # With the package itself and its stdenv.
         some = all 97;
         lots = all 98;
@@ -114,7 +125,7 @@ if [[ $system == *-linux ]]; then
 else
   said mise -C own nix build .#lots
 fi
-assert_contains "cat log" "$warning. The flake names a cache of its own"
+assert_contains "cat log" "$warning. mise only uses cache.nixos.org, which doesn't have them, and no other cache"
 assert "grep -c '$warning' log" "1"
 
 # Nobody reads a long list of downloads, unless they ask for it.
@@ -126,3 +137,10 @@ assert_contains "cat log" 'downloading 20 by pinned hash and building 2 in the s
 assert_not_contains "cat log" "  download /nix/store/"
 assert_fail "mise --verbose -C plain nix build .#sources >log 2>&1"
 assert "grep -c '  download /nix/store/' log" "20"
+
+# What has network access is always named. On Linux it needs more than the sandbox.
+if [[ $system != *-linux ]] || { [[ -c /dev/net/tun ]] && [[ $(ip -V 2>/dev/null) == *iproute2* ]]; }; then
+  said mise -C plain nix build .#online
+  assert_contains "cat log" "building 22 in the sandbox"
+  assert "grep -c '  build /nix/store/.*mise-e2e-online-.* with network access' log" "20"
+fi

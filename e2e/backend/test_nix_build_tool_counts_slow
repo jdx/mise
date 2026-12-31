@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Each nix: tool that needs many builds gets its own warning, not only the first.
+# shellcheck source=e2e/fixtures/nix_build_tool.sh
+source "$ROOT/e2e/fixtures/nix_build_tool.sh"
+nixpkgs 1.0
+cat >mise.toml <<'TOML'
+[tools]
+"nix:hundred" = { version = "1", build = true }
+"nix:more" = { version = "1", build = true }
+TOML
+
+mise install >out 2>log || fail "mise install failed: $(<log)"
+for count in 100 120; do
+  assert "grep -c '$count builds have to run on this machine' log" "1"
+done
+assert "cat out" ""
+assert_contains "mise x nix:hundred -- sample" "hundred"
