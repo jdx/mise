@@ -42,6 +42,10 @@ assert_succeed "b -E work dot sync"
 assert_succeed "b dot save"
 assert_succeed "mise -E work dot sync"
 assert_succeed "mise -E work dot pull --yes"
+# it also saves the same contents with another mode, which is not the mode the
+# second machine saved
+chmod 600 ~/.work
+assert_succeed "mise -E work dot save"
 echo work-v3 >~/.work
 assert_succeed "mise -E work dot save"
 assert_succeed "mise -E work dot sync"

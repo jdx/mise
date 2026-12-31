@@ -1583,12 +1583,25 @@ fn observe_held(
     streams: super::held::Streams,
     parent: Option<&str>,
 ) -> Result<()> {
-    held.observe(streams.held, |stream| {
-        Ok(parent
-            .map(|head| repo.object_at(head, stream))
-            .transpose()?
-            .flatten())
-    })?;
+    held.observe(
+        streams.held,
+        |stream| {
+            Ok(parent
+                .map(|head| repo.object_at(head, stream))
+                .transpose()?
+                .flatten())
+        },
+        |stream| {
+            let mut permissions = parent
+                .map(|head| super::manifest::Manifest::read(repo, head))
+                .transpose()?
+                .flatten()
+                .unwrap_or_default()
+                .permissions;
+            permissions.retain(|path, _| under_entry(path, stream));
+            Ok(permissions)
+        },
+    )?;
     held.save(repo)
 }
 

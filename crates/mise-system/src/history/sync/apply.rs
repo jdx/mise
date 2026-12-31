@@ -1011,7 +1011,7 @@ impl Applying<'_> {
         for step in unsaved {
             let untouched = match unheld.get(&step.pending.branch_path) {
                 Some(base @ Some(_)) if same_object(&step.before, base) => {
-                    self.has_last_saved_mode(step, planned)?
+                    self.has_last_saved_mode(step)?
                 }
                 _ => false,
             };
@@ -1090,30 +1090,19 @@ impl Applying<'_> {
         self.check_planning_still_holds()
     }
 
-    /// Whether a file that has the contents this machine last saved also has
-    /// the mode it saved with them. Object ids do not carry permissions, so
-    /// they come from the newest save that holds those contents.
-    fn has_last_saved_mode(&self, step: &Step, head: Option<&str>) -> Result<bool> {
-        let Some(head) = head.filter(|_| step.before_mode.is_some()) else {
+    /// Whether a file that has the contents this machine last held also has
+    /// the mode it had then. Object ids do not carry permissions, and another
+    /// machine may have saved the same contents with other ones since.
+    fn has_last_saved_mode(&self, step: &Step) -> Result<bool> {
+        let (Some(mode), Some(object)) = (step.before_mode, &step.before) else {
             return Ok(true);
         };
-        let repo = self.pull.repo;
-        let branch_path = &step.pending.branch_path;
-        for commit in repo.rev_list(head, usize::MAX)? {
-            // a version that cannot be read here is not the one to compare
-            let saved = repo.restored_object_at(&commit, branch_path).ok().flatten();
-            if saved.is_some() && same_object(&step.before, &saved) {
-                let mode = saved_permissions(
-                    repo,
-                    Some(&commit),
-                    branch_path,
-                    saved.as_ref(),
-                    &step.path,
-                )?;
-                return Ok(mode == step.before_mode);
-            }
-        }
-        Ok(false)
+        let Some(entry) = self.pull.tracked.entry_for(&step.path) else {
+            return Ok(false);
+        };
+        let held = crate::history::held::Held::load(self.pull.repo)?;
+        let stream = entry.tree_path(&entry.path)?;
+        Ok(held.frozen_permissions(&stream, &step.pending.branch_path, object) == Some(mode))
     }
 
     fn write_batch(&mut self) -> Result<()> {
