@@ -46,7 +46,9 @@ pub(super) struct Receipts {
     pub(super) objects: Vec<Object>,
     /// The installation folders whose install was interrupted. Nothing uses their copies.
     pub(super) unfinished: Vec<PathBuf>,
-    /// Copies without a receipt that may be in use.
+    /// Copies, with their installation folders, whose tools use other ones.
+    pub(super) replaced: Vec<(PathBuf, PathBuf)>,
+    /// Copies without a receipt or an owner that may be in use.
     pub(super) unclear: Vec<unregistered::Unclear>,
 }
 
@@ -136,6 +138,18 @@ pub(super) fn scan(
                 marker_file(&owner)?;
                 continue;
             }
+            if !present(&owner)? {
+                let context = || format!("cannot find out what uses the copy {}", path.display());
+                let unclear = unregistered::without_owner(&path).wrap_err_with(context)?;
+                let objects = match gc::Retirement::load(&path, client) {
+                    Ok(Some(receipt)) => receipt.objects().collect(),
+                    _ => unregistered::objects(&path, registry, unclear.is_unused())
+                        .wrap_err_with(context)?,
+                };
+                found.objects.extend(objects);
+                found.unclear.push(unclear);
+                continue;
+            }
             marker(&owner)?;
         } else {
             marker(&path.join(".mise-package"))?;
@@ -153,11 +167,18 @@ pub(super) fn scan(
         }
         ensure!(tool, "missing Nix GC receipt of {}", whose());
         let slot = unregistered::slot(&path)?;
-        let Some(unclear) = unregistered::check(&path, &slot) else {
-            found.unfinished.push(slot);
-            continue;
+        let unclear = match unregistered::check(&path, &slot) {
+            unregistered::Copy::Unfinished(slot) => {
+                found.unfinished.push(slot);
+                continue;
+            }
+            unregistered::Copy::Replaced { prefix, slot } => {
+                found.replaced.push((prefix, slot));
+                continue;
+            }
+            unregistered::Copy::Unclear(unclear) => unclear,
         };
-        let objects = unregistered::objects(&path, registry)
+        let objects = unregistered::objects(&path, registry, false)
             .wrap_err_with(|| format!("missing Nix GC receipt of {}", whose()))?;
         found.objects.extend(objects);
         found.unclear.push(unclear);
