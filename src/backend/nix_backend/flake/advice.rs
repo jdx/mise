@@ -29,7 +29,8 @@ pub(super) fn clone(path: &str, output: &str) -> Option<String> {
     // As git names it.
     let folder = repo.strip_suffix(".git").unwrap_or(repo);
     let checkout = git_ref.map_or(String::new(), |git_ref| {
-        format!(" && git -C {folder} checkout {}", quoted(git_ref))
+        // With the dashes, Git doesn't mind a file of the same name.
+        format!(" && git -C {folder} checkout {} --", quoted(git_ref))
     });
     let output = match output {
         "" => String::new(),
@@ -154,10 +155,14 @@ impl<'a> Changed<'a> {
 }
 
 /// The address that `text` starts with, without its quotes, or `follows "input"` as it is. What
-/// comes after it doesn't matter.
+/// comes after it doesn't matter. None for one with an escaped character, which is as good as never
+/// there: then jdix's own error stays.
 fn source(text: &str) -> Option<&str> {
     let (before, rest) = text.split_once('"')?;
     let (address, _) = rest.split_once('"')?;
+    if address.contains('\\') {
+        return None;
+    }
     if before.is_empty() {
         return Some(address);
     }
@@ -219,7 +224,7 @@ mod tests {
         let said = clone("GitHub:example/tool/feature/a b", "cli").unwrap();
         assert!(
             said.contains(
-                "`git clone https://github.com/example/tool && git -C tool checkout 'feature/a b'`"
+                "`git clone https://github.com/example/tool && git -C tool checkout 'feature/a b' --`"
             ),
             "{said}"
         );
@@ -228,7 +233,7 @@ mod tests {
         let said = clone("github:example/tool.git/main", "").unwrap();
         assert!(
             said.contains(
-                "`git clone https://github.com/example/tool.git && git -C tool checkout main`"
+                "`git clone https://github.com/example/tool.git && git -C tool checkout main --`"
             ),
             "{said}"
         );
@@ -294,6 +299,15 @@ mod tests {
         );
         let generic = "input \"dep\" does not match its lock declaration";
         assert!(Changed::find(generic).is_none());
+        for odd in [r#"path:./a\"b"#, r"path:./a\\b"] {
+            for (declared, locked) in [(odd, "path:./c"), ("path:./c", odd)] {
+                let error = format!(
+                    "input \"dep\" does not match its lock declaration: flake.nix has \
+                     \"{declared}\", but flake.lock has \"{locked}\""
+                );
+                assert!(Changed::find(&error).is_none(), "{error}");
+            }
+        }
     }
 
     #[test]
