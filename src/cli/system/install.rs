@@ -351,7 +351,7 @@ pub(crate) async fn apply_login_items(
 }
 
 /// Apply `[bootstrap.user].login_shell` when it differs for `mise bootstrap`.
-/// Inert off-Unix or when `chsh` is missing.
+/// Inert off-Unix or when `chsh` is missing, which Termux does not need.
 pub(crate) fn apply_login_shell(
     request: Option<system::login_shell::LoginShellRequest>,
     dry_run: bool,
@@ -389,7 +389,7 @@ pub(crate) fn apply_login_shell_with_report(
     // an unresolved name skips the prompt so `apply` reports the error
     if !dry_run && crate::ui::prompt::should_ask(yes) && status.state != LoginShellState::Unresolved
     {
-        let msg = format!("login_shell: run `chsh -s {shell}`?");
+        let msg = login_shell::prompt(&shell);
         if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
             info!("login_shell: skipped");
             return Ok(BootstrapApplyReport::default());

@@ -4,6 +4,8 @@ set -euo pipefail
 # The index publishes no upload times (PEP 700 makes them optional). Version
 # selection allows a release it cannot date, so the dependency-graph lock must
 # too, for the tool being locked. Its dependencies keep the release-age cutoff.
+# Every `mise lock` here would download uv for all platforms to verify it.
+export MISE_GITHUB_ATTESTATIONS=0
 mise install uv@0.12.10 python@3.12.11
 python3 "$ROOT/e2e/fixtures/pypi/server.py" "$PWD/index" &
 server_pid=$!
