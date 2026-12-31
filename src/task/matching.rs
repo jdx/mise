@@ -49,7 +49,25 @@ impl Task {
             strip(&self.name) == strip(pat)
         };
 
-        matches || self.aliases.iter().any(|i| i == pat)
+        matches || self.is_project_alias(pat) || self.is_path_alias_name(pat)
+    }
+
+    /// Whether `pat` is one of the task's aliases behind its project path, like `//pkg:b`.
+    fn is_project_alias(&self, pat: &str) -> bool {
+        split_monorepo_name(&self.name)
+            .zip(split_monorepo_name(pat))
+            .is_some_and(|((path, _), (pat_path, alias))| {
+                path == pat_path && self.aliases.iter().any(|a| a == alias)
+            })
+    }
+
+    /// Whether `pat` is a file task's name under a path alias, without its script extension.
+    fn is_path_alias_name(&self, pat: &str) -> bool {
+        self.name_from_file
+            && self
+                .path_alias_names
+                .iter()
+                .any(|name| strip_task_name_extension(name) == pat)
     }
 }
 
@@ -62,6 +80,12 @@ pub fn extract_monorepo_path(name: &str) -> Option<String> {
         // Find the FIRST colon after "//" prefix to handle task names with colons like "do:item-1"
         stripped.find(':').map(|idx| stripped[..idx].to_string())
     })
+}
+
+/// Split a monorepo task name into its project path and task part
+/// e.g., "//projects/frontend:test:nested" -> Some(("projects/frontend", "test:nested"))
+pub(crate) fn split_monorepo_name(name: &str) -> Option<(&str, &str)> {
+    name.strip_prefix("//")?.split_once(':')
 }
 
 /// Build a map of task names and aliases to task references
@@ -293,14 +317,16 @@ pub trait GetMatchingExt<T> {
 pub trait TaskMapEntry {
     /// Whether a pattern may give `key` without its script extension ([`strip_extension`]).
     ///
-    /// Only a file task's own name qualifies, so `build` finds `mise-tasks/build.sh`. A
-    /// TOML task's name and any alias are matched only as written.
+    /// Only a file task's own name qualifies, so `build` finds `mise-tasks/build.sh`, also
+    /// when `[monorepo.path_aliases]` shortens the project path in front of it. A TOML task's
+    /// name and any other alias are matched only as written.
     fn drops_script_extension(&self, key: &str) -> bool;
 }
 
 impl TaskMapEntry for Task {
     fn drops_script_extension(&self, key: &str) -> bool {
-        self.name_from_file && key == self.name
+        self.name_from_file
+            && (key == self.name || self.path_alias_names.iter().any(|name| name == key))
     }
 }
 
@@ -1018,6 +1044,35 @@ mod tests {
         assert_eq!(names(&pkg, "//pkg:lint.sh"), vec!["//pkg:lint.sh"]);
         assert_eq!(names(&pkg, "//pkg:build"), vec!["//pkg:build.sh"]);
         assert_eq!(names(&pkg, "//pkg:buil?"), vec!["//pkg:build.sh"]);
+
+        // Under a path alias (`p` for `pkg`) the same task answers to the same names. An alias
+        // that is not the task's own name keeps its extension.
+        let under_p = |task: &Task, name: &str| Task {
+            path_alias_names: [name.to_string()].into(),
+            ..task.clone()
+        };
+        let toml_pkg_lint = under_p(&toml_pkg_lint, "//p:lint.sh");
+        let file_pkg_build = Task {
+            aliases: vec!["b".to_string()],
+            ..under_p(&file_pkg_build, "//p:build.sh")
+        };
+        let mut aliased = pkg.clone();
+        aliased.insert("//p:lint.sh".into(), toml_pkg_lint.clone());
+        aliased.insert("//p:build.sh".into(), file_pkg_build.clone());
+        aliased.insert("//p:other.sh".into(), file_pkg_build.clone());
+        aliased.insert("//written:build.sh".into(), file_pkg_build.clone());
+        assert_eq!(names(&aliased, "//p:build"), vec!["//pkg:build.sh"]);
+        assert_eq!(names(&aliased, "//p:buil?"), vec!["//pkg:build.sh"]);
+        assert!(names(&aliased, "//p:lint").is_empty());
+        assert!(names(&aliased, "//p:other").is_empty());
+        assert!(names(&aliased, "//written:build").is_empty());
+
+        // `is_match` decides whether `mise <task>` is a task at all.
+        assert!(file_pkg_build.is_match("//p:build"));
+        assert!(file_pkg_build.is_match("//pkg:b"));
+        assert!(!file_pkg_build.is_match("//written:build"));
+        assert!(!file_pkg_build.is_match("//other:b"));
+        assert!(!toml_pkg_lint.is_match("//p:lint"));
     }
 
     #[test]
