@@ -1367,17 +1367,24 @@ The command stops with an error while another mise command or a program in a fla
 
 This keeps mise and your other tools:
 
-1. Uninstall every `nix:` tool that `mise ls` shows, for example with `mise uninstall --all nix:jq`,
-   and remove them and `[flake]` from your `mise.toml` files. Otherwise mise installs them again.
-2. Close the programs and shells that came from them, and let other mise commands finish.
-3. Delete mise's [Nix folders](#private-store) and its cache. You may have only one of the folders.
-   Their files are read-only, so `rm` alone fails:
+1. Run [`mise doctor`](/cli/doctor.html) in a project that uses Nix. It shows which
+   [Nix folder](#private-store) mise uses.
+2. Uninstall every `nix:` tool that `mise ls` shows, for example with `mise uninstall --all nix:jq`.
+   Remove them, `[flake]`, and the `nix:` entries of `[packages]` and of `packages` in tasks from your
+   config files. Otherwise mise installs them again.
+3. Close the programs and shells that came from them, and let other mise commands finish.
+4. Delete the folder and mise's cache. The files are read-only, so `rm` alone fails. By default, it is
+   one of these two, or both:
 
    ```sh
    chmod -R u+w ~/.local/share/mise/nix ~/.mpkg
    rm -rf ~/.local/share/mise/nix ~/.mpkg
    mise cache clear
    ```
+
+   If you set `MISE_NIX_ROOT` or `MISE_DATA_DIR`, delete the folder that `mise doctor` showed instead.
+   If you use more than one mise data directory, look at `~/.mpkg/.mise-data` first: it names the one
+   that `~/.mpkg` belongs to.
 
 If you ran `mise nix store setup`, also run [`mise nix store teardown`](#system-store). To remove mise
 itself with everything that it installed, use [`mise implode`](/cli/implode.html).
