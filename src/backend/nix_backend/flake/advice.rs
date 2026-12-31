@@ -7,7 +7,8 @@ use super::{Target, quoted};
 use std::path::Path;
 
 /// How to get a flake that `path`, the part of a reference before the `#`, has on GitHub.
-/// `output` is the part after it. None if this can't tell.
+/// `output` is the part after it. None if this can't tell. The reference can be from the command,
+/// an option or `MISE_FLAKE`, so this names no command.
 pub(super) fn clone(path: &str, output: &str) -> Option<String> {
     let (scheme, rest) = path.split_once(':')?;
     if !scheme.eq_ignore_ascii_case("github") {
@@ -39,7 +40,7 @@ pub(super) fn clone(path: &str, output: &str) -> Option<String> {
     let flake = quoted(&format!("./{folder}{output}"));
     Some(format!(
         "Run `git clone https://github.com/{owner}/{repo}{checkout}`, review it, allow it with \
-         `mise trust ./{folder}`, then run your command again with `{flake}` instead"
+         `mise trust ./{folder}`, then use `{flake}` instead"
     ))
 }
 
@@ -214,9 +215,7 @@ mod tests {
 
     #[test]
     fn a_flake_on_github_has_commands_to_get_it() {
-        let run = |flake: &str| {
-            format!("`mise trust ./tool`, then run your command again with `{flake}` instead")
-        };
+        let run = |flake: &str| format!("`mise trust ./tool`, then use `{flake}` instead");
         let said = clone("github:example/tool", "").unwrap();
         assert!(
             said.starts_with("Run `git clone https://github.com/example/tool`, "),
