@@ -343,6 +343,9 @@ enum AccountStep {
         program: &'static str,
         args: Vec<String>,
     },
+    /// Remove a group with `groupdel`, unless it is already gone: `userdel`
+    /// can remove the group named after its user, too. Linux only.
+    RemoveGroup { name: String },
     /// Refuse to go on unless `user` has `uid`. Linux only.
     CheckUid { user: String, uid: u32 },
     /// Create a macOS home directory owned by the new user. `useradd` does
@@ -2177,7 +2180,7 @@ impl AccountAction {
             Self::UpdateGroup { name, gid } => {
                 ("groupmod", vec!["--gid".to_string(), gid.to_string(), name])
             }
-            Self::RemoveGroup { name } => ("groupdel", vec![name]),
+            Self::RemoveGroup { name } => return AccountStep::RemoveGroup { name },
             Self::CreateUser {
                 name,
                 uid,
@@ -2610,6 +2613,7 @@ impl AccountStep {
     fn command_line(&self) -> String {
         match self {
             Self::Run { program, args } => format!("{program} {}", args.join(" ")),
+            Self::RemoveGroup { name } => format!("groupdel {name}"),
             Self::CreateHome { path, .. } => format!("creating home {}", path.display()),
             Self::CheckUid { user, uid } => format!("checking that {user} has UID {uid}"),
             Self::Linger { user, enable } => format!(
@@ -2644,6 +2648,15 @@ impl AccountStep {
     fn run_tracking_home(self) -> Result<Option<CreatedHome>> {
         match self {
             Self::Run { program, args } => run_account_command(program, &args).map(|()| None),
+            Self::RemoveGroup { name } => {
+                // Look now and not when planning, since an earlier step may
+                // have removed it. Any failure of `groupdel` is still an error.
+                if mise_util::unix_accounts::group_by_name(&name)?.is_none() {
+                    info!("group {name} is already gone");
+                    return Ok(None);
+                }
+                run_account_command("groupdel", &[name]).map(|()| None)
+            }
             Self::CreateHome { path, uid, gid } => create_home(&path, uid, gid),
             Self::CheckUid { user, uid } => {
                 let actual = mise_util::unix_accounts::user_by_name(&user)?
@@ -4241,6 +4254,18 @@ mod tests {
                 ]
             )
         );
+    }
+
+    #[test]
+    fn removing_a_group_that_userdel_took_along_is_not_an_error() {
+        let name = "mise-no-such-group".to_string();
+        // Never run `groupdel` on a group this host really has.
+        assert_eq!(
+            mise_util::unix_accounts::group_by_name(&name).unwrap(),
+            None
+        );
+        let action = AccountAction::RemoveGroup { name };
+        action.linux_step().run().unwrap();
     }
 
     #[test]
