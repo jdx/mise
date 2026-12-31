@@ -12,7 +12,7 @@ use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use jdix_nix_build::{LockedFetchPolicy, LockedFetches, Request};
 use std::collections::HashMap;
 use std::io::{self, Read};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::OnceLock;
 
 /// A boxed sender, so every caller names one [LockedFetches] type.
@@ -310,7 +310,7 @@ fn fetch(
 fn behind_proxy(url: &reqwest::Url) -> String {
     let host = url.host_str().unwrap_or_default();
     format!(
-        "mise does not download flake inputs from {host} through a proxy, because it cannot \
+        "mise does not download this flake input from {host} through a proxy, because it cannot \
          check which address the proxy connects to. If {host} can be reached without the \
          proxy, add it to no_proxy"
     )
@@ -482,8 +482,8 @@ fn check_proxied(url: &reqwest::Url, proxy: Option<&str>) -> Result<(), String> 
     }
 }
 
-/// Refuse non-HTTPS URLs, credentials and private address literals. Names
-/// are checked when they resolve.
+/// Refuse non-HTTPS URLs, credentials and addresses that are private or in the
+/// user's own network. Names are checked when they resolve.
 pub(super) fn check_destination(url: &reqwest::Url) -> Result<(), String> {
     if url.scheme() != "https" {
         return Err(format!("{url} is not an HTTPS URL"));
@@ -499,14 +499,15 @@ pub(super) fn check_destination(url: &reqwest::Url) -> Result<(), String> {
     };
     match literal {
         Some(ip) if !is_public(ip) => Err(format!("{url} is a private network destination")),
-        _ => Ok(()),
+        Some(ip) => reachable(&ip.to_string(), std::iter::once(ip), own_networks()).map(drop),
+        None => Ok(()),
     }
 }
 
-/// Resolves names to public addresses only. In a client that sends through
-/// a proxy, the proxy's own name is the exception: a proxy is often on the
-/// local network, and through it no other name is resolved here. A direct
-/// client has no exception.
+/// Resolves names only to public addresses outside the user's own network. In a
+/// client that sends through a proxy, the proxy's own name is the exception: a
+/// proxy is often on the local network, and through it no other name is resolved
+/// here. A direct client has no exception.
 #[derive(Clone, Default)]
 struct PublicOnly {
     proxy: Option<String>,
@@ -517,16 +518,14 @@ impl reqwest::dns::Resolve for PublicOnly {
         let proxy = self.proxy.as_deref() == Some(host_name(name.as_str()).as_str());
         Box::pin(async move {
             let host = name.as_str().to_owned();
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .filter(|addr| proxy || is_public(addr.ip()))
-                .collect();
-            if addrs.is_empty() {
-                return Err(
-                    io::Error::other(format!("{host} has no public network address")).into(),
-                );
+            let found = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let mut addrs: Vec<IpAddr> = found.map(|addr| addr.ip()).collect();
+            if !proxy {
+                addrs = reachable(&host, addrs.into_iter(), own_networks())
+                    .map_err(io::Error::other)?;
             }
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+            let addrs = addrs.into_iter().map(|ip| SocketAddr::new(ip, 0));
+            Ok(Box::new(addrs) as reqwest::dns::Addrs)
         })
     }
 }
@@ -537,38 +536,11 @@ pub(super) fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => public_v4(ip),
         IpAddr::V6(ip) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                return public_v4(v4);
+            let embedded = embedded_v4(ip);
+            if !embedded.is_empty() {
+                return embedded.into_iter().all(public_v4);
             }
             let s = ip.segments();
-            // Well-known NAT64 (64:ff9b::/96) embeds an IPv4 address.
-            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                let [a, b] = s[6].to_be_bytes();
-                let [c, d] = s[7].to_be_bytes();
-                return public_v4(Ipv4Addr::new(a, b, c, d));
-            }
-            // IPv4-translated (::ffff:0:0:0/96) embeds an IPv4 address.
-            if s[..6] == [0, 0, 0, 0, 0xffff, 0] {
-                let [a, b] = s[6].to_be_bytes();
-                let [c, d] = s[7].to_be_bytes();
-                return public_v4(Ipv4Addr::new(a, b, c, d));
-            }
-            // 6to4 (2002::/16) embeds an IPv4 address in segments 1..3.
-            if s[0] == 0x2002 {
-                let [a, b] = s[1].to_be_bytes();
-                let [c, d] = s[2].to_be_bytes();
-                return public_v4(Ipv4Addr::new(a, b, c, d));
-            }
-            // Teredo (2001:0000::/32) embeds server IPv4 in segments 2..4 and
-            // bitwise-inverted client IPv4 in segments 6..8.
-            if s[0] == 0x2001 && s[1] == 0x0000 {
-                let [sa, sb] = s[2].to_be_bytes();
-                let [sc, sd] = s[3].to_be_bytes();
-                let [ca, cb] = (!s[6]).to_be_bytes();
-                let [cc, cd] = (!s[7]).to_be_bytes();
-                return public_v4(Ipv4Addr::new(sa, sb, sc, sd))
-                    && public_v4(Ipv4Addr::new(ca, cb, cc, cd));
-            }
             !(ip.is_unspecified()
                 || ip.is_loopback()
                 || ip.is_multicast()
@@ -583,6 +555,121 @@ pub(super) fn is_public(ip: IpAddr) -> bool {
                 || s[..6] == [0, 0, 0, 0, 0, 0]) // IPv4-compatible
         }
     }
+}
+
+/// The IPv4 addresses that a gateway or tunnel takes from `ip`.
+fn embedded_v4(ip: Ipv6Addr) -> Vec<Ipv4Addr> {
+    let s = ip.segments();
+    let v4 = |high: u16, low: u16| Ipv4Addr::from(u32::from(high) << 16 | u32::from(low));
+    match s {
+        // Mapped (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96) and
+        // well-known NAT64 (64:ff9b::/96).
+        [0, 0, 0, 0, 0, 0xffff, a, b]
+        | [0, 0, 0, 0, 0xffff, 0, a, b]
+        | [0x64, 0xff9b, 0, 0, 0, 0, a, b] => vec![v4(a, b)],
+        // 6to4 (2002::/16).
+        [0x2002, a, b, ..] => vec![v4(a, b)],
+        // Teredo (2001:0000::/32): the server, and the client with its bits inverted.
+        [0x2001, 0, a, b, _, _, c, d] => vec![v4(a, b), v4(!c, !d)],
+        _ => Vec::new(),
+    }
+}
+
+/// The addresses that one of this computer's interfaces reaches directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OwnNetwork {
+    ip: IpAddr,
+    /// Only the bits of the network, or all of them for just [Self::ip].
+    mask: u128,
+}
+
+impl OwnNetwork {
+    fn new(ip: IpAddr, mask: Option<IpAddr>, point_to_point: bool) -> io::Result<Self> {
+        let mask = if point_to_point {
+            // Its mask can be made up, so it says nothing about the other end.
+            u128::MAX
+        } else {
+            match mask {
+                Some(mask) if mask.is_ipv4() == ip.is_ipv4() => bits(mask),
+                _ => return Err(io::Error::other(format!("{ip} has no readable netmask"))),
+            }
+        };
+        // Every address is in a network without any bits.
+        let mask = if mask == 0 { u128::MAX } else { mask };
+        Ok(Self { ip, mask })
+    }
+
+    fn has(self, ip: IpAddr) -> bool {
+        self.ip.is_ipv4() == ip.is_ipv4() && bits(self.ip) & self.mask == bits(ip) & self.mask
+    }
+}
+
+fn bits(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(ip) => u128::from(ip.to_bits()),
+        IpAddr::V6(ip) => ip.to_bits(),
+    }
+}
+
+/// The networks of this computer as they are now: one can come and go while mise
+/// runs, so nothing keeps them.
+fn own_networks() -> io::Result<Vec<OwnNetwork>> {
+    use nix::{ifaddrs::getifaddrs, net::if_::InterfaceFlags, sys::socket::SockaddrStorage};
+    let ip = |addr: &SockaddrStorage| {
+        let v4 = addr.as_sockaddr_in().map(|addr| IpAddr::V4(addr.ip()));
+        v4.or_else(|| addr.as_sockaddr_in6().map(|addr| IpAddr::V6(addr.ip())))
+    };
+    let mut found = Vec::new();
+    for interface in getifaddrs()? {
+        // Others, such as hardware addresses, are no destination.
+        let Some(address) = interface.address.as_ref().and_then(ip) else {
+            continue;
+        };
+        let mask = interface.netmask.as_ref().and_then(ip);
+        let point_to_point = interface.flags.contains(InterfaceFlags::IFF_POINTOPOINT);
+        found.push(OwnNetwork::new(address, mask, point_to_point)?);
+    }
+    if found.is_empty() {
+        return Err(io::Error::other("no interface has an address"));
+    }
+    Ok(found)
+}
+
+/// Whether `ip`, or an IPv4 address in it, is in one of `own`.
+fn is_own(ip: IpAddr, own: &[OwnNetwork]) -> bool {
+    let embedded = match ip {
+        IpAddr::V4(_) => Vec::new(),
+        IpAddr::V6(ip) => embedded_v4(ip),
+    };
+    let mut all = embedded
+        .into_iter()
+        .map(IpAddr::V4)
+        .chain(std::iter::once(ip));
+    all.any(|ip| own.iter().any(|network| network.has(ip)))
+}
+
+/// Those of `addrs`, the addresses of `host`, that a direct connection may go
+/// to, or why there is none. Nothing is allowed if `own` could not be read.
+fn reachable(
+    host: &str,
+    addrs: impl Iterator<Item = IpAddr>,
+    own: io::Result<Vec<OwnNetwork>>,
+) -> Result<Vec<IpAddr>, String> {
+    let mut found: Vec<IpAddr> = addrs.filter(|ip| is_public(*ip)).collect();
+    if found.is_empty() {
+        return Err(format!("{host} has no public network address"));
+    }
+    let own = own.map_err(|err| {
+        format!(
+            "cannot tell whether {host} is in your own network, because the network \
+             interfaces cannot be read: {err}"
+        )
+    })?;
+    found.retain(|ip| !is_own(*ip, &own));
+    if found.is_empty() {
+        return Err(format!("the address of {host} is in your own network"));
+    }
+    Ok(found)
 }
 
 fn public_v4(ip: Ipv4Addr) -> bool {
@@ -760,6 +847,102 @@ mod tests {
         ] {
             assert!(check(url).is_err(), "{url}");
         }
+    }
+
+    fn ips(ips: &[&str]) -> Vec<IpAddr> {
+        ips.iter().map(|ip| ip.parse().unwrap()).collect()
+    }
+
+    fn network(ip: &str, mask: &str, point_to_point: bool) -> OwnNetwork {
+        let (ip, mask) = (ip.parse().unwrap(), mask.parse().unwrap());
+        OwnNetwork::new(ip, Some(mask), point_to_point).unwrap()
+    }
+
+    #[test]
+    fn only_the_public_addresses_of_a_name_are_used() {
+        let find = |found: &[&str]| reachable("h.example", ips(found).into_iter(), Ok(vec![]));
+        for (found, used) in [
+            (&["10.0.0.1", "8.8.8.8"][..], &["8.8.8.8"][..]),
+            (&["8.8.8.8", "127.0.0.1", "::1"], &["8.8.8.8"]),
+            (
+                &[
+                    "::ffff:192.168.0.1",
+                    "2606:4700::1111",
+                    "fd00::1",
+                    "1.1.1.1",
+                ],
+                &["2606:4700::1111", "1.1.1.1"],
+            ),
+        ] {
+            assert_eq!(find(found).unwrap(), ips(used), "{found:?}");
+        }
+        for found in [&["10.0.0.1", "::1"][..], &["::ffff:127.0.0.1"], &[]] {
+            let err = find(found).unwrap_err();
+            assert_eq!(err, "h.example has no public network address");
+        }
+    }
+
+    #[test]
+    fn an_address_in_the_users_own_network_is_not_used() {
+        let own = vec![
+            network("93.184.216.20", "255.255.255.0", false),
+            network("2a02:1234:5678:1::5", "ffff:ffff:ffff:ffff::", false),
+            // Only the address itself.
+            network("8.8.4.4", "255.0.0.0", true),
+            network("9.9.9.9", "0.0.0.0", false),
+            network("1.0.0.1", "255.255.255.255", false),
+            network("2606:4700::1", "::", false),
+        ];
+        let find = |found: &[&str]| reachable("h.example", ips(found).into_iter(), Ok(own.clone()));
+        for ip in [
+            "93.184.216.20",
+            "93.184.216.255",
+            "2a02:1234:5678:1::10",
+            "8.8.4.4",
+            "9.9.9.9",
+            "1.0.0.1",
+            "2606:4700::1",
+            // Other spellings of 93.184.216.34.
+            "::ffff:93.184.216.34",
+            "64:ff9b::5db8:d822",
+            "2002:5db8:d822::1",
+        ] {
+            let err = find(&[ip]).unwrap_err();
+            assert_eq!(
+                err, "the address of h.example is in your own network",
+                "{ip}"
+            );
+            assert_eq!(find(&[ip, "1.1.1.1"]).unwrap(), ips(&["1.1.1.1"]), "{ip}");
+        }
+        for ip in [
+            "93.184.217.1",
+            "2a02:1234:5678:2::10",
+            "8.8.8.8",
+            "9.9.9.8",
+            "2606:4700::2",
+        ] {
+            assert_eq!(find(&[ip]).unwrap(), ips(&[ip]));
+        }
+    }
+
+    #[test]
+    fn unreadable_interfaces_allow_nothing() {
+        let own = Err(io::Error::other("denied"));
+        let err = reachable("h.example", ips(&["1.1.1.1"]).into_iter(), own).unwrap_err();
+        assert!(err.contains("cannot be read: denied"), "{err}");
+        let ip = "1.1.1.1".parse().unwrap();
+        assert!(OwnNetwork::new(ip, None, false).is_err());
+        assert!(OwnNetwork::new(ip, Some("ffff::".parse().unwrap()), false).is_err());
+        assert!(OwnNetwork::new(ip, None, true).is_ok());
+    }
+
+    #[test]
+    fn the_interfaces_of_this_computer_are_read() {
+        let own = own_networks().unwrap();
+        assert!(
+            own.contains(&network("127.0.0.1", "255.0.0.0", false)),
+            "{own:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

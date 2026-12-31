@@ -228,10 +228,14 @@ mise install
 Nix flakes use the same proxy, including macOS and Windows system proxy
 settings, for the sources their evaluation or local builds download, such as
 `fetchTarball` URLs and Go modules. Because the flake chooses those URLs, mise connects
-directly only to public addresses, and refuses a URL that names a private IP
-address or the proxy itself. Through a proxy, the proxy resolves the name and
-decides where the request goes. Either way, mise checks each download against
-the hash the flake pins.
+directly only to public addresses outside your own network, and refuses a URL that
+names a private IP address or the proxy itself. Through a proxy, the proxy resolves
+the name and decides where the request goes. Either way, mise checks each download
+against the hash the flake pins.
+
+Flake inputs are an exception. Through a proxy, mise downloads only those that are
+archives of a GitHub commit or releases from `releases.nixos.org`. Other inputs
+[need a direct connection](/dev-tools/backends/nix.html#input-hosts).
 
 To route downloads through an internal mirror instead, use
 [URL replacements](/url-replacements.html). Package managers and plugins that
