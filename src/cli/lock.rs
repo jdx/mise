@@ -242,16 +242,16 @@ async fn keep_locked_when_release_age_holds(
     resolved
 }
 
-/// The Pythons `tools` select on `platforms`, other than `locked`, those this run locks.
-fn other_selected_pythons(
-    tools: &[LockTool],
+/// The Pythons `requests` select on `platforms`, other than `locked`, those this run locks.
+fn other_selected_pythons<'a>(
+    requests: impl IntoIterator<Item = &'a ToolRequest>,
     platforms: &[Platform],
     locked: &BTreeSet<String>,
 ) -> Vec<ToolRequest> {
-    tools
-        .iter()
-        .flat_map(|(_, tv)| {
-            crate::backend::pipx::valid_selected_python_dependencies(&tv.request, platforms)
+    requests
+        .into_iter()
+        .flat_map(|request| {
+            crate::backend::pipx::valid_selected_python_dependencies(request, platforms)
         })
         .filter(|python| !locked.contains(&python.version()))
         .collect()
@@ -4406,8 +4406,9 @@ impl Lock {
         // Third pass: tool stubs that read their entries from this lockfile.
         // They are not part of any config, so nothing above sees them.
         let python_named = self.tool.iter().any(|t| t.ba.short == "python");
-        // The Pythons that stubs not named by a filtered `mise lock` select.
-        let mut stub_python_requests = Vec::new();
+        // The tools of stubs and tasks that a filtered `mise lock` does not name. It keeps the
+        // Pythons they select.
+        let mut unnamed_requests = Vec::new();
         for (path, stub) in live_tool_stubs(target_lockfile_path, config_paths, merged)? {
             // The error of a file that does not parse quotes its content, and the
             // file is one the lockfile names, so only the debug log carries it.
@@ -4449,12 +4450,7 @@ impl Lock {
                     .iter()
                     .any(|tool| tool.ba.as_ref() == request.ba().as_ref())
             {
-                match crate::backend::pipx::selected_python_dependency(&request) {
-                    Ok(dependency) => stub_python_requests.extend(dependency),
-                    Err(err) => {
-                        debug!("skipping selected python of {}: {err:#}", request.ba())
-                    }
-                }
+                unnamed_requests.push(request);
                 continue;
             }
             let mut resolve_options = request.resolve_options(context.resolve_options)?;
@@ -4471,16 +4467,16 @@ impl Lock {
         }
 
         let platforms = self.target_platforms(target_lockfile_path, context.after_install)?;
-        let task_python_requests = self
-            .add_task_tools_to_lock(
+        unnamed_requests.extend(
+            self.add_task_tools_to_lock(
                 config,
                 target_lockfile_path,
                 config_paths,
                 context,
-                &platforms,
                 &mut all_tools,
             )
-            .await?;
+            .await?,
+        );
 
         // Version arguments change what a tool is locked at, so those settle below.
         if let Some(projects) = context.projects.filter(|_| self.tool.is_empty()) {
@@ -4499,7 +4495,7 @@ impl Lock {
             let requests = selected_python_requests(&all_tools, &platforms)?;
             // The entries of a platform this run does not lock stay, and so do their Pythons.
             let kept = other_selected_pythons(
-                &all_tools,
+                all_tools.iter().map(|(_, tv)| &tv.request),
                 &target_lockfile.known_platforms(&platforms),
                 &requests.iter().map(|python| python.version()).collect(),
             );
@@ -4537,10 +4533,20 @@ impl Lock {
                     .filter(|(ba, _)| specified_request(ba).is_none()),
                 &platforms,
             )?;
-            other_python_requests.extend(stub_python_requests);
-            other_python_requests.extend(task_python_requests);
+            other_python_requests.extend(other_selected_pythons(
+                &unnamed_requests,
+                &platforms,
+                &BTreeSet::new(),
+            ));
             let known = target_lockfile.known_platforms(&platforms);
-            let other_pythons = other_selected_pythons(&all_tools, &known, &BTreeSet::new());
+            let other_pythons = other_selected_pythons(
+                all_tools
+                    .iter()
+                    .map(|(_, tv)| &tv.request)
+                    .chain(&unnamed_requests),
+                &known,
+                &BTreeSet::new(),
+            );
             let project_python: Vec<LockTool> = all_tools
                 .iter()
                 .filter(|(ba, _)| ba.short == "python" && specified_request(ba).is_none())
@@ -4674,7 +4680,11 @@ impl Lock {
                 kept_python_requests.extend(
                     other_pythons
                         .into_iter()
-                        .chain(other_selected_pythons(&unique_tools, &known, &locked))
+                        .chain(other_selected_pythons(
+                            unique_tools.iter().map(|(_, tv)| &tv.request),
+                            &known,
+                            &locked,
+                        ))
                         .filter(|python| !locked.contains(&python.version())),
                 );
             }
@@ -4729,10 +4739,9 @@ impl Lock {
         target_lockfile_path: &Path,
         config_paths: &[PathBuf],
         context: &LockCollectionContext<'_>,
-        platforms: &[Platform],
         all_tools: &mut Vec<LockTool>,
     ) -> Result<Vec<ToolRequest>> {
-        let mut unnamed_python_requests = Vec::new();
+        let mut unnamed_requests = Vec::new();
         for task in context.tasks.values() {
             let Some(config_path) =
                 task.tool_lock_config_path(config, context.config_files, config_paths)
@@ -4757,15 +4766,10 @@ impl Lock {
                     // tools it does not name select.
                     if let Some(request) = &tool.tvr {
                         // Read the task's own lockfile, as the named branch does.
-                        let request = request.declared_in(
+                        unnamed_requests.push(request.declared_in(
                             tool.ba.clone(),
                             ToolSource::MiseToml(config_path.clone()),
-                        )?;
-                        unnamed_python_requests.extend(
-                            crate::backend::pipx::valid_selected_python_dependencies(
-                                &request, platforms,
-                            ),
-                        );
+                        )?);
                     }
                     continue;
                 }
@@ -4819,7 +4823,7 @@ impl Lock {
                 push_unique_lock_tool(all_tools, (tool.ba.as_ref().clone(), tv));
             }
         }
-        Ok(unnamed_python_requests)
+        Ok(unnamed_requests)
     }
 
     fn platform_selection(&self, settings: &Settings) -> Result<PlatformSelection> {

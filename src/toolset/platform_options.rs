@@ -51,8 +51,9 @@ pub(crate) fn written_for_platform<'a>(
         .collect()
 }
 
-/// The options rendered for a platform.
-type ForTarget = dyn Fn(&PlatformTarget) -> Result<IndexMap<String, toml::Value>> + Send + Sync;
+/// Renders the options that the keys name for a platform. The result can have others too.
+type ForTarget =
+    dyn Fn(&PlatformTarget, &[String]) -> Result<IndexMap<String, toml::Value>> + Send + Sync;
 
 /// The options of one tool in a config whose templates call `os()`, `arch()` or another
 /// function that depends on the platform. The config is rendered for this machine, so
@@ -104,25 +105,25 @@ impl PlatformOptions {
         let templates = written.clone();
         let context = Arc::new(context);
         let read = context.clone();
-        // Each platform is rendered once, since a template can run a command.
+        // Each option is rendered once for a platform, since a template can run a command.
         let by_target: Mutex<BTreeMap<String, IndexMap<String, toml::Value>>> = Default::default();
-        let for_target = move |target: &PlatformTarget| {
+        let for_target = move |target: &PlatformTarget, keys: &[String]| {
             let mut by_target = by_target.lock().unwrap();
-            let platform = target.to_key();
-            if let Some(options) = by_target.get(&platform) {
-                return Ok(options.clone());
-            }
-            let mut options = IndexMap::new();
+            let options = by_target.entry(target.to_key()).or_default();
+            let mut rendered = false;
             for (key, written) in templates.iter() {
+                if options.contains_key(key) || !keys.contains(key) {
+                    continue;
+                }
                 let mut value = written.clone();
                 render(&read, key, &mut value, target)?;
                 options.insert(key.clone(), value);
+                rendered = true;
             }
-            if Settings::safe_mode() {
-                record_safe_mode_credential_hosts(&options, project);
+            if rendered && Settings::safe_mode() {
+                record_safe_mode_credential_hosts(options, project);
             }
-            by_target.insert(platform, options.clone());
-            Ok(options)
+            Ok(options.clone())
         };
         Some(Arc::new(Self {
             rendered,
@@ -161,17 +162,26 @@ impl PlatformOptions {
     }
 
     /// Replace the options in `options` that this config rendered with their values for
-    /// `target`. One that something else set since, such as the command line, is left alone.
+    /// `target`. One that something else set since, such as the command line, is left alone, and
+    /// its template is not rendered: it may fail there, or run a command.
     pub(crate) fn apply(
         &self,
         options: &mut ToolVersionOptions,
         target: &PlatformTarget,
     ) -> Result<()> {
-        for (key, value) in (self.for_target)(target)? {
-            if let Some(current) = options.opts.get_mut(&key)
-                && self.rendered.get(&key) == Some(&*current)
-            {
-                *current = value;
+        let keys: Vec<String> = self
+            .rendered
+            .iter()
+            .filter(|(key, rendered)| options.opts.get(*key) == Some(*rendered))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut values = (self.for_target)(target, &keys)?;
+        for key in keys {
+            if let Some(value) = values.swap_remove(&key) {
+                options.opts.insert(key, value);
             }
         }
         Ok(())
@@ -181,6 +191,53 @@ impl PlatformOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_apply_renders_only_options_in_use() {
+        let text = |s: &str| toml::Value::String(s.to_string());
+        let host = [
+            ("asset_pattern".to_string(), text("host-asset")),
+            ("bin".to_string(), text("host-bin")),
+        ];
+        let written = host
+            .iter()
+            .map(|(key, _)| (key.clone(), text("{{ os() }}")))
+            .collect();
+        let platform_options = PlatformOptions::new(
+            written,
+            |key| host.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            false,
+            tera::Context::new(),
+            |_, key, value, _| {
+                if key == "asset_pattern" {
+                    jdx_err::bail!("variable not found");
+                }
+                *value = toml::Value::String("target-bin".to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let target = PlatformTarget::from_current();
+        let mut options = ToolVersionOptions::default();
+        options.opts.extend(host.clone());
+        assert!(platform_options.apply(&mut options, &target).is_err());
+
+        // Replaced by another value, or by the same one from somewhere else.
+        for (replacement, platform_options) in [
+            ("other", (*platform_options).clone()),
+            (
+                "host-asset",
+                platform_options.without(|key| key == "asset_pattern"),
+            ),
+        ] {
+            let mut options = ToolVersionOptions::default();
+            options.opts.extend(host.clone());
+            (options.opts).insert("asset_pattern".to_string(), text(replacement));
+            platform_options.apply(&mut options, &target).unwrap();
+            assert_eq!(options.opts["asset_pattern"], text(replacement));
+            assert_eq!(options.opts["bin"], text("target-bin"));
+        }
+    }
 
     #[test]
     fn test_only_prints_platform() {
