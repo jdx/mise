@@ -840,6 +840,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         )
     })
     .await?
+    .map_err(super::nixpkgs::suggest_free_space)
 }
 
 /// How to evaluate a project that may be evaluated.

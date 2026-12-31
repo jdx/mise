@@ -6519,7 +6519,8 @@ Only the flake's shell applies. A mise.toml next to the flake does not
 change it: its [tools] and [env] are not added, even when mise starts from
 a mise environment, and its locked [packages] are added only with
 --with-packages. The other way round, mise exec, mise run and mise env
-use the flake only when given --flake, and activation never does.
+use the flake only when given --flake or if mise.toml selects it with [flake],
+which activation uses too.
 mise.lock and flake.lock are separate, and updating one never rewrites
 the other.
 
