@@ -323,23 +323,24 @@ mod tests {
     /// a CI Mac, can have builds of their own.
     #[test]
     fn a_detached_process_of_a_build_is_found_until_it_ends() -> Result<()> {
-        const LONG: Duration = Duration::from_secs(20);
+        // For all of it, as nextest ends the test after 10 seconds without an error.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let left = || deadline.saturating_duration_since(Instant::now());
         let detached = Detached::start()?;
         let detached_pid = detached.0;
         let is_it = |pid| pid == detached_pid;
         let seatbelt = Seatbelt::find().ok_or_else(|| err!("no sandbox_check"))?;
         assert!(seatbelt.is_builder(detached_pid)?);
         // However busy the computer is, this is never `Ok`. It can take a few tries to see it.
-        let start = Instant::now();
         loop {
             let err = confirm_none_of(Duration::from_millis(100), is_it).unwrap_err();
             if err.to_string().contains("is still running") {
                 break;
             }
-            assert!(start.elapsed() < LONG, "{err}");
+            assert!(!left().is_zero(), "{err}");
         }
         drop(detached);
-        confirm_none_of(LONG, is_it)?;
+        confirm_none_of(left(), is_it)?;
 
         // One that ended, but that nobody asks for its result, is no reason to be unsure.
         let mut child = Command::new("/usr/bin/true").spawn()?;
@@ -347,7 +348,7 @@ mod tests {
         while !started(pid)?.is_some_and(|process| process.has_ended) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        confirm_none_of(LONG, is_it)?;
+        confirm_none_of(left(), is_it)?;
         child.wait()?;
         assert!(started(pid)?.is_none());
         assert!(started(1)?.is_some_and(|process| process.time.is_none()));
