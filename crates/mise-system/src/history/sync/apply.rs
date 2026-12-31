@@ -905,6 +905,8 @@ impl Applying<'_> {
         Ok(())
     }
 
+    /// Makes sure that `mise dot undo` can bring back what this pull replaces.
+    ///
     /// A fresh adoption has no history of its own, so its operation took
     /// no protective checkpoint, and taking the repository's version of
     /// a file that exists here would leave the replaced contents nowhere.
@@ -918,19 +920,14 @@ impl Applying<'_> {
             .copied()
             .filter(|step| step.before.is_some() && step.before != step.pending.object)
             .collect();
-        if self.fresh_adoption && !replaced.is_empty() {
+        if !self.fresh_adoption {
+            return self.protect_unsaved_edits(&replaced);
+        }
+        if !replaced.is_empty() {
             // Refuse a file history cannot save before anything changes,
             // so a retry plans from the same state.
             for step in &replaced {
-                if let Err(reason) = std::fs::symlink_metadata(&step.path)
-                    .map_err(|err| err.to_string())
-                    .and_then(|meta| crate::history::tracked::classify_file(&meta))
-                {
-                    bail!(
-                        "could not save this machine's version of {} before replacing it ({reason}); nothing was written. Move it aside and pull again",
-                        display_path(&step.path)
-                    );
-                }
+                refuse_unsavable(step)?;
             }
             let heads = super::graph::Heads::read(repo)?;
             if heads.local != self.application_head || heads.remote != self.upstream_commit {
@@ -968,6 +965,53 @@ impl Applying<'_> {
             }
         }
         Ok(())
+    }
+
+    /// **An unsaved edit is saved before it is replaced.** The checkpoint this
+    /// operation started with leaves out manual-save files and ones history
+    /// cannot save, and `undo` restores from history alone. A file history
+    /// never saves is not replaced. A path that only other machines have saved
+    /// so far cannot be saved here before the pull, so that one is replaced
+    /// with a warning.
+    fn protect_unsaved_edits(&mut self, replaced: &[&Step]) -> Result<()> {
+        let repo = self.pull.repo;
+        let is_saved = |head: Option<&str>, step: &Step| -> Result<bool> {
+            let Some(head) = head else {
+                return Ok(false);
+            };
+            let saved = repo.restored_object_at(head, &step.pending.branch_path)?;
+            Ok(same_object(&step.before, &saved))
+        };
+        let mut unsaved = vec![];
+        for step in replaced {
+            if !same_object(&step.before, &step.pending.local)
+                && !is_saved(self.application_head.as_deref(), step)?
+            {
+                unsaved.push(*step);
+            }
+        }
+        if unsaved.is_empty() {
+            return Ok(());
+        }
+        for step in &unsaved {
+            refuse_unsavable(step)?;
+        }
+        let paths: Vec<PathBuf> = unsaved.iter().map(|step| step.path.clone()).collect();
+        if !self.scope.recapture_before(&paths)? {
+            bail!("{COULD_NOT_SAVE}");
+        }
+        let head = repo.ref_oid(HistoryRepo::HISTORY_REF)?;
+        for step in unsaved {
+            if !is_saved(head.as_deref(), step)? {
+                warn!(
+                    "history: this machine's version of {} is not saved, so `mise dot undo` cannot bring it back",
+                    display_path(&step.path)
+                );
+            }
+        }
+        self.application_head = head;
+        // that checkpoint saved whatever else changed meanwhile, too
+        self.check_planning_still_holds()
     }
 
     fn write_batch(&mut self) -> Result<()> {
@@ -1355,6 +1399,9 @@ fn refuse_untracked_choices(
     Ok(())
 }
 
+/// The checkpoint that protects what a pull replaces could not be taken.
+pub(crate) const COULD_NOT_SAVE: &str = "could not save the files here before writing incoming changes; nothing was applied. Fix the problem reported above, then run `mise dot pull` again";
+
 /// How often one pull plans before it gives up on files that keep changing.
 const MAX_PLANS: usize = 3;
 
@@ -1618,6 +1665,20 @@ async fn apply_once(
             Err(error)
         }
     }
+}
+
+/// Fails for a file history cannot save, which a pull therefore never replaces.
+fn refuse_unsavable(step: &Step) -> Result<()> {
+    if let Err(reason) = std::fs::symlink_metadata(&step.path)
+        .map_err(|err| err.to_string())
+        .and_then(|meta| crate::history::tracked::classify_file(&meta))
+    {
+        bail!(
+            "could not save this machine's version of {} before replacing it ({reason}); nothing was written. Move it aside and pull again",
+            display_path(&step.path)
+        );
+    }
+    Ok(())
 }
 
 fn audit_incoming_history(repo: &crate::history::shadow::HistoryRepo, head: &str) -> Result<()> {

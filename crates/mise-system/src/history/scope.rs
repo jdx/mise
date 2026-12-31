@@ -480,9 +480,7 @@ impl OperationScope {
                 .flatten();
         }
         if !self.recapture_before(&[])? {
-            bail!(
-                "could not save the files here before writing incoming changes; nothing was applied. Fix the problem reported above, then run `mise dot pull` again"
-            );
+            bail!("{}", super::sync::apply::COULD_NOT_SAVE);
         }
         Ok(())
     }

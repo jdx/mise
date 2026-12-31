@@ -73,6 +73,8 @@ printf '%s\n' a b c d e f remote >~/.native
 assert_succeed "mise dot save"
 assert_succeed "mise dot sync"
 assert_contains "b dot sync 2>&1" "1 incoming change(s) pending"
+# its own output file: the first one already says that a pull waited
+pulled="$PWD/pull-take-remote.out"
 rm "$go"
 b dot capture -- sh -c "while [ ! -e $go ]; do sleep 0.1; done" >/dev/null 2>&1 &
 capture=$!
