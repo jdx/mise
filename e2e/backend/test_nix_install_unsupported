@@ -77,7 +77,7 @@ keeps() {
 }
 
 # `mise lock` writes no note and uses none.
-assert "note" ""
+assert_empty "note"
 evaluates "mise install"
 assert_succeed "mise install"
 assert_succeed "test -f \"$(note)\""
@@ -122,7 +122,7 @@ rm "$MISE_CACHE_DIR/nix-one"
 assert_succeed "mise install"
 keeps "mise install"
 assert_succeed "mise cache clear"
-assert "note" ""
+assert_empty "note"
 evaluates "mise install"
 assert_succeed "mise install"
 
@@ -169,6 +169,6 @@ for command in "mise x -- sample" "mise install" "MISE_JOBS=1 mise install"; do
   if [[ $command == *"mise install" ]]; then
     keeps "mise install"
   else
-    assert "note" ""
+    assert_empty "note"
   fi
 done
