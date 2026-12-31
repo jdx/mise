@@ -2851,7 +2851,7 @@
             },
             "system_store": {
               "default": false,
-              "description": "Use a /nix/store set up for you with `mise nix store setup` for flake commands, with no relocation.",
+              "description": "Use a /nix/store set up for you with `mise nix store setup` for `mise nix dev` and, on Linux, `mise nix run --sandbox`, with no relocation.",
               "type": "boolean"
             }
           }
@@ -10702,6 +10702,13 @@
                   "type": "string"
                 }
               },
+              "secrets": {
+                "type": "array",
+                "description": "names of [bootstrap.secrets] inputs that mise sets in the environment of this project's\nCompose commands, each in the variable its `env` names",
+                "items": {
+                  "type": "string"
+                }
+              },
               "project_name": {
                 "type": "string",
                 "description": "optional Compose project name"
@@ -12644,11 +12651,16 @@
                   },
                   "fnox": {
                     "type": "string",
-                    "description": "name of a fnox secret to fetch with `fnox get` when the environment variable is unset, or is\nempty without `allow_empty`; fnox runs only when a template needs the value"
+                    "description": "name of a fnox secret to fetch with `fnox get` when the environment variable is unset, or is\nempty without `allow_empty`; fnox runs only when a template or Compose project needs the value"
                   },
                   "fnox_profile": {
                     "type": "string",
                     "description": "fnox profile for `fnox`; defaults to FNOX_PROFILE, then \"default\""
+                  },
+                  "fnox_dir": {
+                    "type": "string",
+                    "description": "directory where fnox looks for `fnox.toml`, relative to the config root unless absolute or\nunder `~/`; defaults to the config root",
+                    "minLength": 1
                   }
                 },
                 "required": ["env"],

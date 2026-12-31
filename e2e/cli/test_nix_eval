@@ -238,9 +238,11 @@ NIX
 sed "s/HOST_SYSTEM/$system/g" nested/flake.nix >../hinted-flake
 cp ../hinted-flake nested/flake.nix
 assert_succeed "mise nix eval ./nested --json >../result.json 2>../ignored"
-assert_contains "cat ../ignored" "Ignored untrusted flake settings extra-substituters, extra-trusted-public-keys"
+assert_contains "cat ../ignored" "mise ignores the flake's \`nixConfig\` settings extra-substituters, extra-trusted-public-keys. Only cache.nixos.org is used"
 assert_fail "grep -E 'untrusted-(cache|key)\.invalid' ../ignored ../result.json"
 assert_contains "cat ../result.json" "local-only"
-assert_fail "grep 'Ignored untrusted' ../result.json"
+assert_fail "grep 'mise ignores' ../result.json"
+# Only a new evaluation says it.
+assert_not_contains "mise nix eval ./nested 2>&1" "mise ignores"
 assert_succeed "cmp ../pins nested/flake.lock"
 assert_succeed "cmp ../mise-pins mise.lock"

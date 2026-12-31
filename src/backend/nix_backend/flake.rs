@@ -39,7 +39,10 @@ pub use lock::{InputChange, LockMode, LockRequest, LockedAt, Relock, lock, reloc
 pub use run::cleanup::maybe_reap_workers;
 pub use run::run;
 pub(in crate::backend::nix_backend) use runtime::system_store;
-pub use runtime::{close_system_store, forget_receipt, reopen_system_store, system_store_closed};
+pub use runtime::{
+    close_system_store, forget_lost_receipts, forget_receipt, forget_system_receipts,
+    reopen_system_store, system_store_closed,
+};
 pub(crate) use separate::can_warn;
 
 pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources> {
@@ -595,7 +598,7 @@ fn nixpkgs_attribute(output: &str) -> &str {
 }
 
 /// Quote a word in a command to copy into a shell.
-fn quoted(word: &str) -> String {
+pub(super) fn quoted(word: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || "/._-+@%,:".contains(c);
     if word.chars().all(plain) {
         word.to_string()
@@ -642,19 +645,32 @@ fn explain(
         let shell_dir = quoted(&dir.to_string_lossy());
         let write = lock::command(project, &dir);
         let lock_name = display_path(&lock);
-        return error.wrap_err(if !lock.exists() {
-            format!("{lock_name} is missing. Run {write} to create it")
-        } else if !lock_is_used {
-            format!(
+        // Without a lock, the first input that it lacks says nothing more.
+        if !lock.exists() {
+            debug!("{error:#}");
+            return err!("{lock_name} is missing. Run {write} to create it");
+        }
+        if !lock_is_used {
+            debug!("{error:#}");
+            return err!(
                 "{lock_name} is not in the Git index, so the flake cannot use it. Run \
                  `git -C {shell_dir} add -f flake.lock`"
-            )
-        } else {
-            format!(
-                "flake.nix uses an input that {lock_name} does not have. Check that `inputs` \
-                 in flake.nix declares every input that `outputs` takes, then run {write}"
-            )
-        });
+            );
+        }
+        return error.wrap_err(format!(
+            "flake.nix uses an input that {lock_name} does not have. Check that `inputs` \
+             in flake.nix declares every input that `outputs` takes, then run {write}"
+        ));
+    }
+    if cfg!(target_os = "macos")
+        && let Some(built) = built_import(&text)
+    {
+        debug!("{error:#}");
+        return err!(
+            "the flake in {} needs {built} to be built while the flake is evaluated. mise can't \
+             do that on macOS",
+            display_path(&dir)
+        );
     }
     if can_raise_limits && text.contains("evaluator limits") {
         return error.wrap_err(format!(
@@ -675,6 +691,28 @@ fn explain(
         "cannot evaluate the flake in {}{suggestion}",
         display_path(&dir)
     ))
+}
+
+/// The name of what an evaluation needs to have built, if `text` is jdix's error for that. The
+/// error names an option of Nix that mise doesn't have.
+fn built_import(text: &str) -> Option<&str> {
+    let (before, _) = text.split_once("' during evaluation because the option")?;
+    let (_, path) = before.rsplit_once("cannot build '")?;
+    let (drv, _) = path.split_once(".drv^")?;
+    let (_, name) = drv.strip_prefix("/nix/store/")?.split_once('-')?;
+    Some(name)
+}
+
+#[cfg(test)]
+#[test]
+fn an_import_that_needs_a_build_is_named() {
+    let error = jdix_nix_eval::Error::UnrealizedOutput {
+        drv_path: "/nix/store/00000000000000000000000000000000-rust-1.2.toml.drv".into(),
+        output: "out".into(),
+    };
+    let text = format!("cannot evaluate: {error}");
+    assert_eq!(built_import(&text), Some("rust-1.2.toml"));
+    assert_eq!(built_import("cannot build '/nix/store/a-b.drv^out'"), None);
 }
 
 /// Refuse to read a flake where the user or the environment has not allowed it.
@@ -723,6 +761,16 @@ fn authorize(
         config_file::project_dir_trust_hint(root)
     );
     refuse_trust_across_ignored(root)
+}
+
+/// The root of the flake project around the current directory, if it is not trusted. None if the
+/// user decided to ignore it. This doesn't read the flake.
+pub fn untrusted_project() -> Option<PathBuf> {
+    let here = Path::new(".");
+    let project::Location { root, flake, .. } = project::Location::find(here, false).ok()?;
+    let ignored = refuse_ignored_flake(here, &root, &flake).is_err()
+        || refuse_trust_across_ignored(&root).is_err();
+    (!ignored && !config_file::is_trusted(&root)).then_some(root)
 }
 
 /// Find the local flake that `reference` names, in a project the user trusts,
@@ -873,7 +921,10 @@ fn evaluate_project<T, A>(
         Target::App => Installable::App((!output.is_empty()).then_some(output)),
         Target::DevShell => Installable::DevShell((!output.is_empty()).then_some(output)),
     };
+    // A saved evaluation repeats no warning.
+    let fresh = std::cell::Cell::new(false);
     let resolved = if let Some(grants) = grants {
+        fresh.set(true);
         let offline = Settings::get().offline();
         let inputs = verify_inputs()?;
         let resolved = root.resolve_with_sources_trusted_with_fetches(
@@ -903,6 +954,7 @@ fn evaluate_project<T, A>(
         Selection::Git(resolved.map_err(failed)?)
     } else {
         let evaluate = || {
+            fresh.set(true);
             let inputs = verify_inputs()?;
             #[cfg(target_os = "linux")]
             let traced = root.resolve_with_imports_traced(
@@ -943,8 +995,8 @@ fn evaluate_project<T, A>(
     };
     show_separate();
     let ignored = &resolved.resolved().ignored_nix_config;
-    if !ignored.is_empty() {
-        warn!("Ignored untrusted flake settings {}", ignored.join(", "));
+    if fresh.get() && !ignored.is_empty() {
+        warn!("{}", ignored_settings(ignored));
     }
     finish(
         resolved,
@@ -954,6 +1006,39 @@ fn evaluate_project<T, A>(
         (&fetched, &cache),
         approvals,
     )
+}
+
+/// What it means that mise does not use the settings `names` of a flake's `nixConfig`.
+fn ignored_settings(names: &[&str]) -> String {
+    let caches = (names.iter()).any(|name| name.ends_with("substituters"));
+    let effect = if caches {
+        ". Only cache.nixos.org is used, so mise has to build what only the flake's own cache has"
+    } else {
+        ""
+    };
+    format!(
+        "mise ignores the flake's `nixConfig` settings {}{effect}",
+        names.join(", ")
+    )
+}
+
+#[cfg(test)]
+mod ignored_settings_tests {
+    use super::ignored_settings;
+
+    #[test]
+    fn a_cache_that_is_not_used_says_what_that_means() {
+        assert_eq!(
+            ignored_settings(&["extra-substituters", "extra-trusted-public-keys"]),
+            "mise ignores the flake's `nixConfig` settings extra-substituters, \
+             extra-trusted-public-keys. Only cache.nixos.org is used, so mise has to build what \
+             only the flake's own cache has"
+        );
+        assert_eq!(
+            ignored_settings(&["sandbox"]),
+            "mise ignores the flake's `nixConfig` settings sandbox"
+        );
+    }
 }
 
 #[cfg(test)]

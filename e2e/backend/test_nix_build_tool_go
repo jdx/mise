@@ -47,12 +47,12 @@ cat >flake/flake.nix <<'NIX'
 NIX
 assert_succeed "mise trust flake"
 assert_fail_contains "cd flake && mise nix build" "public Go proxy fetch requires host approval"
-# A shell in the mise environment can't have it, and the error says what can.
-approve="mise nix dev --public-go-module <MODULE>@<VERSION>"
-assert_fail_contains "cd flake && mise env --flake" "\`$approve $(cd flake && pwd -P) -- <COMMAND>\`"
-# Also for another flake than the nearest one, and another shell than the default.
-assert_fail_contains "mise env --flake=./flake#go" "\`$approve '$(cd flake && pwd -P)#go' -- <COMMAND>\`"
-assert_fail_contains "mise env --flake=path:flake#go" "\`$approve 'path:$(cd flake && pwd -P)#go' -- <COMMAND>\`"
+# A flake's shell can't have them at all, also with `mise nix dev`. The error says what can.
+instead="Go modules that no cache has, and a flake's shell can't download them yet."
+for command in "mise env --flake=./flake" "mise env --flake=path:flake#go" "mise nix dev ./flake -- true"; do
+  assert_fail_contains "$command" "$instead"
+  assert_not_contains "$command 2>&1 || true" "public-go-module"
+done
 
 # The hash of the modules is still checked.
 nixpkgs 0.9 sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=

@@ -2,7 +2,7 @@
 //! `GOPROXY` or fixed-output URL cannot add a destination. An HTTP proxy of the user
 //! only carries the connections, as for other downloads.
 //! A package of mise's own nixpkgs needs no approval ([Approvals::public]).
-use super::super::super::install;
+use super::super::super::{hosted, install};
 use super::super::{fetches, project::Project, quoted};
 use super::{Settings, SettingsExt};
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
@@ -24,10 +24,36 @@ use std::sync::Arc;
 /// What jdix says, too, about a module that nobody approved.
 const UNAPPROVED: &str = "public Go proxy fetch requires host approval";
 
-/// `error` with how to approve Go modules, if it is that they are not approved. A shell
+/// The package whose folder of Go modules is missing, as `terraform-1.17.3`, if `error` is about
+/// one. Each other module that Nix fetches has a derivation of its own.
+fn modules_of(error: &Report) -> Option<String> {
+    let text = format!("{error:#}");
+    let (before, _) = text.split_once("-go-modules.drv")?;
+    let name = before.rsplit(['/', ' ']).next()?;
+    let (_, package) = name.split_once('-')?;
+    (!package.is_empty()).then(|| super::super::lock::shown(package))
+}
+
+/// The whole message, as an error, if a shell needs the folder of Go modules of a package. A
+/// shell can't have it, whatever modules are approved.
+pub(in super::super) fn explain_shell(error: Report) -> Result<Report> {
+    // With or without the name of the first module.
+    let unapproved = format!("{error:#}").contains("requires host approval");
+    let Some(package) = modules_of(&error).filter(|_| unapproved) else {
+        return Ok(error);
+    };
+    debug!("{error:#}");
+    Err(needs_vendored(&package))
+}
+
+/// `error` with what to do about Go modules, if it is that they are not approved. A shell
 /// from `[flake]` or `--flake` has no options for that. `project` and `name` are the flake
 /// and the shell that were selected.
 pub(in super::super) fn explain_layer(error: Report, project: &Project, name: &str) -> Report {
+    let error = match explain_shell(error) {
+        Ok(error) => error,
+        Err(explained) => return explained,
+    };
     let unapproved = (error.chain()).any(|cause| cause.to_string().contains(UNAPPROVED));
     if !unapproved {
         return error;
@@ -36,9 +62,17 @@ pub(in super::super) fn explain_layer(error: Report, project: &Project, name: &s
     let command = dev_command(&dir.to_string_lossy(), project.explicit_path, name);
     error.wrap_err(format!(
         "the flake's shell needs Go modules that no cache has. [flake] and --flake can't \
-         approve them yet. Use `{command}` for modules whose names may be sent to \
-         proxy.golang.org"
+         approve them yet. Use `{command}`, with one --public-go-module for each module, if their \
+         names may be sent to proxy.golang.org"
     ))
+}
+
+fn needs_vendored(package: &str) -> Report {
+    err!(
+        "{package} needs Go modules that no cache has, and a flake's shell can't download them \
+         yet. Take it out of the shell. If nixpkgs has it, use it as a `nix:` tool with \
+         `build = true` instead"
+    )
 }
 
 /// The command that approves Go modules for the shell `name` of the flake in `dir`, from any
@@ -621,13 +655,7 @@ fn unreachable_host(host: &str, route: Option<&Intercept>, error: reqwest::Error
         }
         None => String::new(),
     };
-    let error = error.without_url();
-    let causes = std::iter::successors(std::error::Error::source(&error), |e| e.source());
-    let mut reason = causes.last().map_or(error.to_string(), ToString::to_string);
-    if reason == "tunnel error: unsuccessful" {
-        // Any answer but 200 and 407.
-        reason = "the proxy did not connect to it".into();
-    }
+    let reason = hosted::root_cause(&error.without_url());
     io::Error::other(format!("can't reach {host}{through}: {reason}"))
 }
 
@@ -707,6 +735,34 @@ mod tests {
         let mut bytes = Vec::new();
         archive.read_to_end(&mut bytes).unwrap();
         bytes
+    }
+
+    #[test]
+    fn a_package_with_missing_modules_is_named() {
+        let error = |text: &str| {
+            let error = BuildError::Unsupported(text.into());
+            Report::new(error).wrap_err("planning local builds")
+        };
+        let drv = "jb5irbkx6lsrn7l5xjvmsdygs6hbgm3s-terraform-1.17.3-go-modules.drv";
+        let vendored = error(&format!(
+            "/nix/store/{drv} is not in the binary cache: {drv}: {UNAPPROVED}"
+        ));
+        assert_eq!(modules_of(&vendored).unwrap(), "terraform-1.17.3");
+        let explained = explain_shell(vendored).unwrap_err();
+        assert!(explained.to_string().starts_with("terraform-1.17.3 needs"));
+        // With an approval, the error names the next module.
+        let next = error(&format!(
+            "fixed-output derivation {drv}: buildGoModule requires host approval to get \
+             example.org/a@v1.0.0 from the public Go proxy"
+        ));
+        assert!(explain_shell(next).is_err());
+        assert!(explain_shell(error(&format!("{drv}: hash mismatch"))).is_ok());
+        let message = needs_vendored("terraform-1.17.3").to_string();
+        assert!(message.starts_with("terraform-1.17.3 needs Go modules that no cache has"));
+        assert!(!message.contains("mise nix dev"));
+        // One module of gomod2nix, which can be approved.
+        let single = "jb5irbkx6lsrn7l5xjvmsdygs6hbgm3s-errors-v0.9.1.drv";
+        assert_eq!(modules_of(&error(&format!("{single}: {UNAPPROVED}"))), None);
     }
 
     #[test]

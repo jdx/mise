@@ -37,11 +37,14 @@ fn is_skipped_resource(config: &Config, id: &ResourceId) -> Result<bool> {
 /// so a run that skips it never inspects it (which needs elevation).
 /// `include_host = false` leaves out `[bootstrap.settings.host]`, which a run
 /// that skips settings never reads.
+/// `inspect_compose = false` leaves Compose projects uninspected, so a run
+/// that skips them neither calls Compose nor reads their secrets.
 pub async fn plan(
     config: &Config,
     secrets: &super::secrets::SecretValues,
     include_firewall: bool,
     include_host: bool,
+    inspect_compose: bool,
     principals: super::managed_files::PlannedPrincipals,
 ) -> Result<BootstrapPlan> {
     let mut plan = BootstrapPlan::default();
@@ -305,7 +308,9 @@ pub async fn plan(
         }
     }
     let mut compose = super::compose::prepare_requests_from_config(config)?;
-    super::compose::inspect_requests(&mut compose);
+    if inspect_compose {
+        super::compose::inspect_requests(config, secrets, &mut compose);
+    }
     for request in &compose {
         let mut dependencies = request
             .path_dependencies()

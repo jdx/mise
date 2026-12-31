@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+
+# What mise says about a name that nixpkgs knows as something else, or only for another system.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64) system=x86_64-linux other=darwin only=macOS ;;
+  linux-arm64) system=aarch64-linux other=darwin only=macOS ;;
+  macos-arm64) system=aarch64-darwin other=linux only=Linux ;;
+  *) exit 0 ;;
+esac
+require_cmd python3
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_NIX_INDEX=nixpkgs
+export MISE_NIXPKGS_NAR="$PWD/source.nar"
+MISE_NIXPKGS_NAR_HASH="$(
+  python3 - "$system" "$other" <<'PY'
+import base64, hashlib, sys
+from pathlib import Path
+
+store = "/nix/store/" + "0" * 32 + "-source/pkgs/default.nix:67"
+module = """{ system, ... }:
+let
+  mk = name: derivation {
+    inherit name system;
+    builder = "/unused";
+  } // { version = "1.0.0"; meta.mainProgram = name; };
+  refuse = name: reason: throw "Refusing to evaluate package '${name}' in STORE because it ${reason}";
+in rec {
+  helm = mk "helm";
+  kubernetes-helm = mk "helm";
+  mysql84 = mk "mysql";
+  _7zz = mk "7zz";
+  rust.packages = throw "not evaluated";
+  rustc = mk "rustc";
+  cargo = mk "cargo";
+  claude-code = mk "claude";
+  wrapper = mk "wrapper" // { inherit (mas) type; };
+  mas = refuse "mas-1.0.0" ''is not available on the requested hostPlatform:
+  hostPlatform.system = "SYSTEM"
+  package.meta.platforms = [
+    "x86_64-OTHER"
+    "aarch64-OTHER"
+  ]
+  package.meta.badPlatforms = [ ]'';
+  old = refuse "old-1.0.0" "is marked as insecure";
+}"""
+module = module.replace("STORE", store).replace("SYSTEM", sys.argv[1]).replace("OTHER", sys.argv[2])
+nar = bytearray()
+for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
+              "default.nix", "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
+    data = token.encode()
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+Path("source.nar").write_bytes(nar)
+print("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+)"
+export MISE_NIXPKGS_NAR_HASH
+
+assert_fail_contains "mise use nix:mysql" "nixpkgs has no package mysql. Use nix:mysql84 instead"
+assert_fail_contains "mise use nix:claude" "nixpkgs has no package claude. Use nix:claude-code instead"
+assert_fail_contains "mise use nix:7zip" "nixpkgs has no package 7zip. Use nix:_7zz instead"
+assert_fail_contains "mise use nix:rust" "nix:rust is not a package in nixpkgs. Use nix:rustc and nix:cargo instead"
+
+assert_fail_contains "mise use nix:mas" "nix:mas is only for $only"
+assert_fail_contains "mise use nix:wrapper" "cannot use nix:wrapper: mas-1.0.0 is only for $only"
+assert_fail_contains "mise use nix:old" "package 'old-1.0.0' because it is marked as insecure"
+for tool in mas old; do
+  assert_not_contains "mise use nix:$tool 2>&1 || true" "/nix/store"
+done
+
+# It is a package, but hardly the one that is meant. A locked one is left alone.
+echo '[tools]
+"nix:helm" = "1.0.0"' >mise.toml
+lock="MISE_LOCKFILE=1 mise lock --platform $MISE_PLATFORM 2>&1"
+assert_contains "$lock" "The package manager for Kubernetes is nix:kubernetes-helm"
+assert_not_contains "$lock" "kubernetes-helm"

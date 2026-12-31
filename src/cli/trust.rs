@@ -154,7 +154,10 @@ impl Trust {
             let config = self.trust_next_config()?;
             let env_files = Self::trust_env_files().await?;
             if !config && env_files == 0 {
-                warn!("No untrusted config or environment files found.");
+                match untrusted_flake() {
+                    Some(hint) => warn!("No untrusted config or environment files found. {hint}"),
+                    None => warn!("No untrusted config or environment files found."),
+                }
             }
             Ok(())
         }
@@ -384,6 +387,21 @@ fn nearest_local_config_file(filenames: &[String]) -> Option<PathBuf> {
     config::load_config_paths(filenames, false)
         .into_iter()
         .find(|p| !is_global_config(p))
+}
+
+/// How to trust the flake project around the current directory, if it has no trust yet. Plain
+/// `mise trust` only trusts files that mise loads, and a flake is used only by commands for it.
+fn untrusted_flake() -> Option<String> {
+    #[cfg(nix_store)]
+    if Settings::get().experimental && !Settings::get().paranoid.config() {
+        let root = backend::nix_flake::untrusted_project()?;
+        return Some(format!(
+            "The flake project at {} is not trusted either. Review it, then {}",
+            display_path_escaped(&root),
+            config_file::project_dir_trust_hint(&root)
+        ));
+    }
+    None
 }
 
 /// The trust roots `--ignore` and `--untrust` act on for `path`, whose own trust root is `cfr`.

@@ -12,7 +12,7 @@ slot="$MISE_DATA_DIR/installs/nix-licensed/1"
 tool licensed
 assert_fail_contains "mise install" "$license, and $driver"
 assert_fail_contains "mise install" 'set `"nix:licensed" = { version = "1", build = true }`'
-assert_fail_contains "mise install" "can take long and needs several GB"
+assert_fail_contains "mise install" "can take hours and several GB"
 assert_contains "mise lock --platform linux-x64 2>&1 || true" "$license"
 assert_not_contains "cat mise.lock" "nix_record"
 # The versions are no secret.
