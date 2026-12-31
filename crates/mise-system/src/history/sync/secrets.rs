@@ -642,8 +642,18 @@ impl ScanMode {
 struct MarkdownText {
     started: bool,
     front_matter: bool,
-    /// The character and length of the fence that opened the code block.
-    fence: Option<(char, usize)>,
+    /// The fence that opened the code block.
+    fence: Option<Fence>,
+}
+
+/// The start of a line that opens a code block, or could close one.
+struct Fence {
+    marker: char,
+    length: usize,
+    /// How many quotes it is in.
+    quotes: usize,
+    /// Its column in the innermost quote.
+    column: usize,
 }
 
 impl MarkdownText {
@@ -659,23 +669,46 @@ impl MarkdownText {
             return false;
         }
         // a fence can be in a quote or a list
-        let line = line.trim_start_matches([' ', '\t', '>', '-', '*', '+']);
-        let marker = line.chars().next().filter(|c| matches!(c, '`' | '~'));
-        let length = marker.map_or(0, |c| line.len() - line.trim_start_matches(c).len());
-        let info = &line[length..];
-        match (self.fence, marker) {
-            (Some((open, least)), marker) => {
-                if marker == Some(open) && length >= least && info.trim().is_empty() {
-                    self.fence = None;
-                }
-                false
+        let rest = line.trim_start_matches([' ', '\t', '>', '-', '*', '+']);
+        let prefix = &line[..line.len() - rest.len()];
+        let quotes = prefix.matches('>').count();
+        let indent = prefix.rsplit('>').next().unwrap_or_default();
+        let column = indent.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum();
+        let marker = rest.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let length = marker.map_or(0, |c| rest.len() - rest.trim_start_matches(c).len());
+        let info = &rest[length..];
+
+        // a block that is not closed ends with the quote it is in
+        if self.fence.as_ref().is_some_and(|open| quotes < open.quotes) {
+            self.fence = None;
+        }
+        if let Some(open) = &self.fence {
+            // The end is in the same quote, not in a list of its own, and not
+            // indented to be code. When in doubt the block goes on: code is
+            // checked more strictly than text.
+            if marker == Some(open.marker)
+                && length >= open.length
+                && info.trim().is_empty()
+                && quotes == open.quotes
+                && indent.trim().is_empty()
+                && column <= open.column + 3
+            {
+                self.fence = None;
             }
+            return false;
+        }
+        match marker {
             // "```code```" is a span, not a fence
-            (None, Some(marker)) if length >= 3 && !(marker == '`' && info.contains('`')) => {
-                self.fence = Some((marker, length));
+            Some(marker) if length >= 3 && !(marker == '`' && info.contains('`')) => {
+                self.fence = Some(Fence {
+                    marker,
+                    length,
+                    quotes,
+                    column,
+                });
                 false
             }
-            (None, _) => true,
+            _ => true,
         }
     }
 }
@@ -1229,6 +1262,9 @@ mod tests {
         audit("home/notes.md", &format!("---\na: b\n---\n{note}")).unwrap();
         audit("home/notes.md", &format!("```sh\nls\n```\n{note}")).unwrap();
         audit("home/notes.md", &format!("```inline``` code\n{note}")).unwrap();
+        // a fence ends with the quote it is in
+        audit("home/notes.md", &format!("> ```sh\n> ls\n\n{note}")).unwrap();
+        audit("home/notes.md", &format!("> > ```sh\n> > ls\n> {note}")).unwrap();
         // in a config file a backtick is part of the value
         for path in ["home/app.yaml", "home/.bashrc", "home/.md"] {
             assert!(audit(path, note).is_err(), "{path}");
@@ -1240,6 +1276,13 @@ mod tests {
             format!("```yaml\n{yaml}```\n"),
             format!("````\n```\n{yaml}````\n"),
             format!("- ~~~\n  {yaml}  ~~~\n"),
+            format!("> ```\n> {yaml}> ```\n"),
+            // these look like the end of the block, and are part of it
+            format!("```\n> ```\n{yaml}```\n"),
+            format!("```\n- ```\n{yaml}```\n"),
+            format!("```\n    ```\n{yaml}```\n"),
+            format!("```\n\t```\n{yaml}```\n"),
+            format!("> ```\n> > ```\n> {yaml}> ```\n"),
         ] {
             assert!(audit("home/notes.md", &body).is_err(), "{body}");
         }
