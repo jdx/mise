@@ -202,6 +202,7 @@ pub(super) async fn with_selection<T: Send + 'static>(
         config,
         request,
         target,
+        false,
         grants,
         move |root| go::Approvals::for_snapshot(root, options),
         move |selection, _, project, flake, (fetched, cache), go| {

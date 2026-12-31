@@ -48,8 +48,9 @@ a NixOS module, use the [`nix` package manager](/bootstrap/packages/nix.html) of
 
 Windows is not supported. On Linux, install Bubblewrap from your distribution's
 package manager (for example, `sudo apt install bubblewrap`) before running
-flake development shells, sandboxed flake apps, or local builds. On macOS, mise
-uses the built-in Seatbelt sandbox and needs no extra tools.
+flake development shells, sandboxed flake apps, or local builds. In a project
+that selects a flake shell, `mise doctor` warns if it is missing or can't start.
+On macOS, mise uses the built-in Seatbelt sandbox and needs no extra tools.
 
 Standard Linux and macOS release builds of mise, including static musl builds,
 include the `nix` feature. Custom builds compiled without the `nix` feature do
@@ -1564,7 +1565,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | Missing or stale `flake.lock`                 | Run `mise nix lock` (or `mise nix update` to refresh pinned inputs) and stage it with `git add flake.lock`.                                                                    |
 | Flake cannot find a newly created file        | Inside a Git repository, flakes see only tracked files; run `git add` on `flake.nix`, `flake.lock`, and imported files.                                                        |
 | Flake rejected as untrusted                   | Review the flake and run `mise trust .` (in paranoid `config` mode, add and trust a `mise.toml` instead).                                                                      |
-| Linux dev shell or local build fails to start | Install [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) via your distribution's package manager.                                                              |
+| Linux dev shell or local build fails to start | Install Bubblewrap: see [requirements](#requirements). If it doesn't work here, `mise doctor` warns about it, but only in a project that selects a flake shell.                |
 | Unfree or uncached `nix:` package             | Let mise [build it](#build-tools) with `build = true`, or use another [backend](/dev-tools/backends/).                                                                         |
 | Broken or insecure `nix:` package             | Use another [backend](/dev-tools/backends/).                                                                                                                                   |
 | Path too long / `prefix cannot fit`           | Set `MISE_NIX_ROOT` to a short private directory you own outside `/nix` and mise's directories (for example `/mise`).                                                          |

@@ -90,6 +90,14 @@ pub struct Prepare {
     pub repeat: bool,
 }
 
+impl Prepare {
+    /// Whether this starts the sandbox in any case. Otherwise only the evaluation shows whether
+    /// the shell prepared before can be used, which needs none.
+    fn needs_sandbox(&self) -> bool {
+        self.hook || !self.reuse
+    }
+}
+
 /// Whether to leave a record of a shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Record {
@@ -291,6 +299,7 @@ pub async fn prepare_layer(
     request: Request,
     prepare: Prepare,
 ) -> Result<FlakeLayer> {
+    let needs_sandbox = prepare.needs_sandbox();
     let Prepare {
         hook,
         selection: selected,
@@ -306,6 +315,7 @@ pub async fn prepare_layer(
         config,
         request,
         Target::Layer,
+        needs_sandbox,
         Vec::new(),
         move |root| go::Approvals::for_develop(root, &approvals),
         move |selection, system, project, snapshot, (fetched, cache), go| {
@@ -739,6 +749,29 @@ mod tests {
     use super::*;
     use jdix_nix_build::SandboxError;
     use std::io;
+
+    #[test]
+    fn a_shell_that_may_be_used_as_it_is_is_not_refused_before_that_is_known() {
+        let needs_sandbox = |hook, reuse| {
+            Prepare {
+                hook,
+                selection: crate::flake::Selection {
+                    reference: ".".into(),
+                    project: None,
+                },
+                record: Record::Command,
+                reuse,
+                rebuild: false,
+                repeat: false,
+            }
+            .needs_sandbox()
+        };
+        // `mise x` and `--flake`.
+        assert!(!needs_sandbox(false, true));
+        // `mise install`, which checks the packages, and `--hook`.
+        assert!(needs_sandbox(false, false));
+        assert!(needs_sandbox(true, true));
+    }
 
     #[test]
     fn a_file_that_cannot_be_adapted_is_named_once() {

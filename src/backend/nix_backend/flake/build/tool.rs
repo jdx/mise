@@ -74,6 +74,7 @@ fn build_blocking(package: &Package, go_env: &BTreeMap<String, String>) -> Resul
         profile: ClosureProfile::Standard,
         build_import: Vec::new(),
         local_builds: true,
+        sandboxed: false,
         grants: None,
     };
     let permit = admit();

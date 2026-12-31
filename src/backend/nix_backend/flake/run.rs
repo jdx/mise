@@ -46,14 +46,19 @@ pub async fn run(
             let preparing = status::phase("preparing the app");
             #[cfg(target_os = "linux")]
             if sandbox {
+                let offline = Settings::get().offline();
+                if !offline {
+                    super::sandbox::check()?;
+                }
                 let (program, lease) = sandbox_program(
                     resolved,
                     root,
                     &Client::default(),
-                    Settings::get().offline(),
+                    offline,
                     local,
                     runtime::transport(),
                 )?;
+                super::sandbox::check()?;
                 preparing.finish();
                 return launch_sandboxed(program, lease, args);
             }

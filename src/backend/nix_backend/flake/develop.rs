@@ -4,11 +4,10 @@ use super::super::{roots::NixRoot, status};
 use super::build::go;
 use super::project::Project;
 use super::runtime::{self, Runtime};
-use super::{Config, Settings, SettingsExt, Target, evaluate_with_trees};
+use super::{Config, Settings, SettingsExt, Target, evaluate_with_trees, sandbox};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{
     BuildDirs, DevShellReceipt, FetchedSources, LocalFlake, PlanOptions, ResolvedInstallable,
-    check_sandbox,
 };
 use jdx_err::{Result, WrapErr, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -142,6 +141,7 @@ pub async fn develop(
         config.clone(),
         request,
         Target::DevShell,
+        true,
         Vec::new(),
         // Check the approvals against the snapshot before any fetch or
         // evaluation, as builds do.
@@ -375,7 +375,24 @@ impl Session<'_> {
     /// keeps its inputs, and whether the plan is over the user's /nix/store.
     /// Only plans over the runtime store can run in place in the user's
     /// /nix/store. Local builds keep their own generation stores.
+    ///
+    /// Whoever has a plan starts the sandbox, so this fails if that doesn't work here. Offline, a
+    /// shell that lacks something is that error instead, as no sandbox would help.
     fn plan<R: Read>(
+        &self,
+        client: &Client,
+        offline: bool,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
+    ) -> Result<(jdix_nix_build::DevShellPlan, Arc<runtime::Lease>, bool)> {
+        if !offline {
+            sandbox::check()?;
+        }
+        let plan = self.find_plan(client, offline, fetch)?;
+        sandbox::check()?;
+        Ok(plan)
+    }
+
+    fn find_plan<R: Read>(
         &self,
         client: &Client,
         offline: bool,
@@ -442,7 +459,6 @@ impl Session<'_> {
                     } else {
                         cache
                     };
-                check_sandbox().wrap_err("checking development shell sandbox")?;
                 // Substitute first, as Nix does: a fully signed shell needs
                 // no local pin. Fall back to local builds only after the
                 // signed cache definitely lacks an input.
@@ -702,7 +718,7 @@ impl Session<'_> {
         );
         ensure!(!offline, OFFLINE_LOCAL_MISS);
         ensure!(
-            check_sandbox()? == SandboxCheck::Verified,
+            sandbox::check()? == SandboxCheck::Verified,
             "could not verify the build sandbox"
         );
         let inputs = super::inputs::for_plan(self.snapshot, self.cache, closure, offline)?;

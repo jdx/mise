@@ -55,6 +55,21 @@ echo 'throw "evaluated"' >flake.nix
 mise doctor --json >doctor.json 2>stderr || true
 assert "jq -r '.nix_store[0].path' doctor.json" "$short"
 assert_not_contains "cat doctor.json stderr" "evaluated"
+# On Linux it also needs a sandbox. Doctor warns if that doesn't work here, also if the tools fail
+# to load, but not without a flake shell.
+warned() { doctor "$@" | grep -c "flake shells and local builds on Linux need Bubblewrap" || true; }
+export -f warned
+expected=1
+if [[ $(uname -s) != Linux ]] || bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  expected=0
+fi
+for mode in "" --json; do
+  assert "warned $mode" "$expected"
+  assert "MISE_DUMMY_VERSION=-x warned $mode" "$expected"
+  assert "MISE_NO_ENV=1 warned $mode" "0"
+  assert "MISE_FLAKE=false warned $mode" "0"
+done
+assert_contains "MISE_DUMMY_VERSION=-x doctor --json" "failed to load toolset"
 cd .. || exit 1
 
 # Rights that mise refuses.
