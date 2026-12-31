@@ -646,6 +646,7 @@ impl BootstrapSshApply {
 
 impl BootstrapSshStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let requests = system::ssh::requests_from_config(&config)?;
         system::ssh::warn_about_current(&requests);
@@ -708,6 +709,7 @@ impl BootstrapAccountsApply {
 
 impl BootstrapAccountsStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let requests = system::accounts::requests_from_config(&config)?;
         let resources = system::accounts::plans(&requests);
@@ -856,6 +858,7 @@ impl BootstrapFilesApply {
 
 impl BootstrapFilesStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         let (files, directories, mut unavailable) =
@@ -1069,6 +1072,7 @@ pub(super) async fn apply_user_services(
 
 impl BootstrapServicesStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let requests = system::services::requests_from_config(&config)?;
         let mut resources = system::services::plans_with_notifications(
@@ -1134,6 +1138,7 @@ impl BootstrapFirewallApply {
 
 impl BootstrapFirewallStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         // without a firewall section, a firewall still on record gets a row
         let resources = match system::firewall::status_request_from_config(&config)? {
@@ -1196,6 +1201,7 @@ impl BootstrapComposeApply {
 
 impl BootstrapComposeStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         let requests = system::compose::requests_from_config(&config, &secrets)?;
@@ -1236,6 +1242,7 @@ impl BootstrapSecrets {
 
 impl BootstrapSecretsStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let statuses = system::secrets::statuses(&config)?;
         let unavailable = statuses.iter().any(|status| !status.state.is_usable());

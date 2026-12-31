@@ -94,6 +94,13 @@ pub fn ignore_closed() {
     IGNORE_CLOSED.store(true, Ordering::Relaxed);
 }
 
+/// [`ignore_closed`] if an option such as `--missing` makes the exit code the answer.
+pub fn ignore_closed_if(answers: bool) {
+    if answers {
+        ignore_closed();
+    }
+}
+
 /// The result of a write to stdout or stderr, where `done` says that it wrote all.
 fn written<T>(result: Result<T>, done: T, ignore_closed: bool) -> Result<T> {
     match result {

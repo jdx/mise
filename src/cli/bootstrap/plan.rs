@@ -155,6 +155,7 @@ fn unapply_child_args(environments: &str, args: &[String]) -> Vec<OsString> {
 
 impl BootstrapPlan {
     pub(super) async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.detailed_exitcode);
         if self.unprivileged {
             crate::ui::sudo::set_inspection_without_prompt(true);
         }
