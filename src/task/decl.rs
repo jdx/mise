@@ -82,6 +82,12 @@ pub(crate) struct TaskBoolSources {
 }
 
 impl Task {
+    /// Whether `raw_args` only comes from `[monorepo.task_defaults]`. The `#MISE` header of a
+    /// script that is not fetched yet can still change it.
+    pub fn raw_args_is_workspace_default(&self) -> bool {
+        self.bool_sources.raw_args == BoolSource::WorkspaceDefault
+    }
+
     pub fn is_toml_include(&self) -> bool {
         self.is_toml_include
     }

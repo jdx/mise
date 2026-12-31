@@ -64,3 +64,35 @@ assert_not_contains "mise run //stacks/b:compose --help" "compose --help"
 
 assert_not_contains "mise tasks ls --all" "helper"
 assert_contains "mise tasks ls --all --hidden" "helper"
+
+# A remote script's own header decides over a default raw_args, also for --help,
+# which is handled before the script is otherwise fetched
+start_http_server
+cat <<'TOML' >>mise.toml
+
+[monorepo.task_defaults.remote-help]
+raw_args = true
+
+[monorepo.task_defaults.remote-raw]
+raw_args = true
+TOML
+cat <<'SH' >remote-help
+#!/usr/bin/env bash
+#MISE raw_args=false
+echo "script ran: $*"
+SH
+cat <<'SH' >remote-raw
+#!/usr/bin/env bash
+echo "script ran: $*"
+SH
+mkdir -p stacks/d
+cat <<TOML >stacks/d/mise.toml
+[tasks.remote-help]
+file = "http://localhost:$HTTP_PORT/remote-help"
+
+[tasks.remote-raw]
+file = "http://localhost:$HTTP_PORT/remote-raw"
+TOML
+assert_succeed "mise run //stacks/d:remote-help --help"
+assert_not_contains "mise run //stacks/d:remote-help --help" "script ran"
+assert_contains "mise run //stacks/d:remote-raw --help" "script ran: --help"

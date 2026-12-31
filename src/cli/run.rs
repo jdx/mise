@@ -1629,6 +1629,18 @@ impl Run {
             // Help is for the task `--tag` would run.
             retain_tagged(&config, &mut task_list, &self.tag, &args, self.no_cache).await?;
 
+            // Help is for the first task. When only a workspace default makes it `raw_args`, a
+            // remote script's own header decides, and it is known once the script is fetched.
+            task_list.truncate(1);
+            if task_list.first().is_some_and(|task| {
+                task.raw_args
+                    && task.raw_args_is_workspace_default()
+                    && crate::task::task_fetcher::TaskFetcher::is_unfetched_remote_task(task)
+            }) {
+                let fetcher = crate::task::task_fetcher::TaskFetcher::new(self.no_cache);
+                Box::pin(fetcher.fetch_tasks(&config, &mut task_list)).await?;
+            }
+
             if let Some(task) = task_list.first() {
                 // raw_args tasks act as proxies for tools that handle their
                 // own --help — fall through to normal execution so the flag
