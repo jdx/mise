@@ -96,6 +96,35 @@ When the checkout already exists:
 `--dry-run` with no checkout yet prints the clone command and stops, because
 there is no configuration to preview until the checkout exists.
 
+### From a new machine (mise.run/gh) {#mise-run-gh}
+
+A machine without mise can install it and start a bootstrap project from GitHub
+with one short command. The last part of the address is the role to set up, such
+as `mac` for `mise.mac.toml` or a set from `[env_sets]`:
+
+```sh
+curl -fsSL https://mise.run/gh/you/workstation/mac | sh
+```
+
+It is short for this:
+
+```sh
+curl -fsSL https://mise.run | sh -s -- bootstrap --review --prompt-vars --from you/workstation -E mac
+```
+
+mise.run only returns mise's installer. mise itself clones the repository, shows
+its commit, who signed it and what would change, and asks before it runs
+anything, so the command needs a terminal.
+
+- Leave out the role to choose from a list.
+- Name a branch, tag, or commit after the repository, as in
+  `/gh/you/workstation@v1/mac`. For a ref with a `/` in its name, use the long
+  form.
+- Add more flags after `sh -s --`, for example `| sh -s -- --dry-run`.
+
+The repository must be public, unless Git on the machine can already read it.
+There is no such address for PowerShell.
+
 ## Global configuration (`--adopt`) {#global-mise-configuration}
 
 Use `--adopt` when the repository is your global mise config, with files such as

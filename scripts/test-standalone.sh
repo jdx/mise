@@ -2,6 +2,7 @@
 set -euxo pipefail
 
 python3 scripts/test-install-release-age.py
+mise x -- node --test cloudflare/workers/mise-run.test.mjs
 
 BASE_DIR="$(pwd)"
 RELEASE_DIR="$(pwd)/tmp"
