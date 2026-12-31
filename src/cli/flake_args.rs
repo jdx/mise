@@ -213,12 +213,17 @@ pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool>
             return Ok(!prepared);
         }
         // Everything is checked here, so a prepared shell is not used as it is.
-        prepare_and_record(config, &selection, false, true)
+        let layer = prepare_and_record(config, &selection, false, true)
             .await
             .wrap_err_with(|| format!("preparing the flake shell {}", selection.reference))?;
         if !prepared {
             info!("prepared flake shell {}", selection.reference);
         }
+        #[cfg(target_os = "macos")]
+        if let Err(err) = hint_apple_git(config, &layer).await {
+            debug!("cannot check Apple's git in the flake shell: {err:#}");
+        }
+        drop(layer);
         crate::backend::nix_flake::update_certificates();
         Ok(false)
     }
@@ -227,6 +232,25 @@ pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool>
         let _ = (dry_run, selection);
         Ok(false)
     }
+}
+
+/// [crate::toolset::apple_git] for the environment that the project's shell and tools get.
+#[cfg(all(nix_store, target_os = "macos"))]
+async fn hint_apple_git(config: &Arc<Config>, layer: &FlakeLayer) -> Result<()> {
+    use crate::toolset::{ToolsetBuilder, apple_git};
+    if !apple_git::may_hint(&layer.env) {
+        return Ok(());
+    }
+    let mut ts = ToolsetBuilder::new().build(config).await?;
+    apply(layer, &mut ts);
+    let env = ts.full_env(config).await?;
+    let path = env.get("PATH").map(std::env::split_paths);
+    apple_git::hint(
+        &layer.env,
+        path.into_iter().flatten(),
+        env.get("DEVELOPER_DIR").map(String::as_str),
+    );
+    Ok(())
 }
 
 /// Put the layer's environment into `ts`, above everything else in it.

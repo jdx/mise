@@ -59,6 +59,8 @@ pub(crate) use toolset_env::FullEnv;
 pub use toolset_env::SplitEnv;
 pub(crate) use toolset_env::path_without_tools;
 
+#[cfg(any(all(nix_store, target_os = "macos"), all(test, unix)))]
+pub mod apple_git;
 mod builder;
 pub mod certificates;
 pub mod env_cache;
