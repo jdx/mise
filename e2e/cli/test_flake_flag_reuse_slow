@@ -180,3 +180,23 @@ for note in one two; do
   grep -q "is the one prepared before" ../log || fail "prepared again: $(<../log)"
   assert "head -1 ../out" "all"
 done
+
+# `self.rev` exists only without changes, so a commit or an edit of any file gives another shell.
+commit() { git -c user.name=e2e -c user.email=e2e@example.invalid commit -qam "$1"; }
+# says VALUE: the shell has it, also when the same command runs again.
+says() {
+  for _ in first again; do
+    flag
+    assert "head -1 ../out" "$1"
+    assert_contains "tail -1 ../out" "$MISE_NIX_ROOT/runtime/"
+  done
+}
+sed -i.bak 's/MIXED = "all"; LOCK = .*"flake.lock"; };/MIXED = self.rev or "dirty";/' flake.nix && rm flake.nix.bak
+assert_contains "cat flake.nix" 'MIXED = self.rev or "dirty";'
+says dirty
+commit revision
+says "$(git rev-parse HEAD)"
+echo edited >notes
+says dirty
+commit edited
+says "$(git rev-parse HEAD)"
