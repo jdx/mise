@@ -34,6 +34,9 @@ const NIXPKGS: &str = "loading nixpkgs";
 
 const OTHER_MISE: &str = "waiting for another mise process";
 
+/// What the row of a tool says before and after the work that is shown in it.
+const INSTALL: &str = "install";
+
 /// Whether a status is on the screen, or prints lines. Lookups of several tools run at the same
 /// time, and one of them is enough.
 static IS_SHOWN: AtomicBool = AtomicBool::new(false);
@@ -110,10 +113,13 @@ pub(super) fn loading_nixpkgs() -> Task {
     phase(NIXPKGS)
 }
 
-/// Waiting until another mise is done with the Nix packages, as a [phase]. For example, one that
-/// asks whether to remove them.
-pub(super) fn waiting_for_other_mise() -> Task {
-    phase(OTHER_MISE)
+/// Run `wait`, which waits until another mise is done with the Nix packages. For example, one that
+/// asks whether to remove them. This is shown as a [phase], or alone if no status is shown yet.
+pub(super) fn waiting_for_other_mise<T>(wait: impl FnOnce() -> T) -> T {
+    shown(|| {
+        let _waiting = phase(OTHER_MISE);
+        wait()
+    })
 }
 
 /// Run `work`, which installs a tool, on this thread and show what it does in `row`.
@@ -366,11 +372,25 @@ impl State {
         self.busy_since = None;
         match &mut self.view {
             View::Line(line) => *line = None,
-            View::Row { row, detail, .. } if !detail.is_empty() => {
-                detail.clear();
-                row.set_detail(String::new());
+            View::Row {
+                row,
+                lines,
+                message,
+                detail,
+            } => {
+                if !detail.is_empty() {
+                    detail.clear();
+                    row.set_detail(String::new());
+                }
+                // What comes next can have no message of its own. Waiting is over at once, and the
+                // rest once all work is done. A line that was printed can stay.
+                let is_over = !message.is_empty() && (self.is_done || message == OTHER_MISE);
+                if is_over && lines.is_none() {
+                    message.clear();
+                    row.set_message(INSTALL.to_string());
+                }
             }
-            View::None | View::Text(..) | View::Row { .. } => {}
+            View::None | View::Text(..) => {}
         }
         if std::mem::take(&mut self.is_shown) {
             IS_SHOWN.store(false, Ordering::Relaxed);
@@ -426,8 +446,15 @@ impl State {
                 detail,
             } => {
                 if *message != what {
-                    row.set_message(what.clone());
-                    *message = what;
+                    let mut show = || {
+                        row.set_message(what.clone());
+                        *message = what.clone();
+                    };
+                    match lines {
+                        // As below. The next tick tries again.
+                        Some(_) => MultiProgressReport::get().with_progress_unpaused(show),
+                        None => show(),
+                    }
                 }
                 match lines {
                     // The row leaves out a message that it has just shown, so say how long it is.
@@ -727,6 +754,19 @@ mod tests {
         state.tick(started + FIRST_WAIT * 2);
         assert_eq!(next(&state), FIRST_WAIT * 4);
         state.clear();
+
+        // The same for the row of a tool with --verbose. It shows only what is still going on.
+        let (row, mut state) = row(false);
+        let question = report.pause_progress();
+        state.event(&start(1, OTHER_MISE, None), started);
+        state.tick(started);
+        state.event(&finish(1), started);
+        state.event(&start(2, "relocating store paths", None), started);
+        state.tick(started + FIRST_WAIT);
+        assert!(row.0.lock().unwrap().is_empty());
+        drop(question);
+        state.tick(started + INTERVAL);
+        assert_eq!(*row.0.lock().unwrap(), ["preparing packages"]);
     }
 
     #[test]
@@ -749,8 +789,42 @@ mod tests {
             text
         });
         assert_eq!(result, "abc");
-        assert_eq!(*row.0.lock().unwrap(), ["reading the flake"]);
+        assert_eq!(*row.0.lock().unwrap(), ["reading the flake", INSTALL]);
         assert!(current().is_none());
+    }
+
+    #[test]
+    fn a_row_does_not_keep_a_message_that_is_over() {
+        // Waiting is over before the rest of the work goes on.
+        let events = [
+            start(1, OTHER_MISE, None),
+            finish(1),
+            start(2, "relocating store paths", None),
+            finish(2),
+        ];
+        let expected = [OTHER_MISE, INSTALL, "preparing packages"];
+        assert_eq!(seen(true, &events), expected);
+        // An ordinary line can't be taken back, and another one would only be noise.
+        assert_eq!(seen(false, &events), [OTHER_MISE, "preparing packages"]);
+
+        let shown = |has_counts, events: &[Event]| {
+            let (row, state) = row(has_counts);
+            let status = Arc::new(Status {
+                state: Mutex::new(state),
+                changed: Condvar::new(),
+            });
+            for event in events {
+                status.event(event);
+                status.lock().tick(Instant::now());
+            }
+            drop(End(status));
+            std::mem::take(&mut *row.0.lock().unwrap())
+        };
+        let events = [start(1, "relocating store paths", None), finish(1)];
+        assert_eq!(shown(true, &events), ["preparing packages", INSTALL]);
+        assert_eq!(shown(false, &events), ["preparing packages"]);
+        // Nothing was shown, so the row still says what it did before.
+        assert!(shown(true, &[]).is_empty());
     }
 
     #[test]
@@ -795,7 +869,7 @@ mod tests {
         assert!(lookup.await.unwrap_err().is_cancelled());
         go_on.send(()).unwrap();
         is_done.await.unwrap();
-        assert_eq!(*row.0.lock().unwrap(), [NIXPKGS]);
+        assert_eq!(*row.0.lock().unwrap(), [NIXPKGS, INSTALL]);
     }
 
     #[test]

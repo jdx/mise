@@ -488,11 +488,12 @@ fn link_short_root(data: &Path, root: &Path) -> Result<()> {
 /// if one is going on.
 fn share(directory: &File) -> io::Result<()> {
     match directory.try_lock_shared() {
+        #[cfg(nix_store)]
         Err(std::fs::TryLockError::WouldBlock) => {
-            #[cfg(nix_store)]
-            let _waiting = super::status::waiting_for_other_mise();
-            directory.lock_shared()
+            super::status::waiting_for_other_mise(|| directory.lock_shared())
         }
+        #[cfg(not(nix_store))]
+        Err(std::fs::TryLockError::WouldBlock) => directory.lock_shared(),
         locked => Ok(locked?),
     }
 }
