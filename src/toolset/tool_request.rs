@@ -511,6 +511,16 @@ impl ToolRequest {
         self.for_target(target)
     }
 
+    /// The options with the config's templates in place of what they rendered to on this machine,
+    /// to see what they call.
+    pub(crate) fn options_as_written(&self) -> ToolVersionOptions {
+        let mut options = self.options();
+        if let Some(platform_options) = self.resolved_options().platform_options() {
+            platform_options.restore_written(&mut options);
+        }
+        options
+    }
+
     /// Whether both ask for the same options on every platform, and not only on this one.
     pub fn same_options_everywhere(&self, other: &Self) -> bool {
         self.options() == other.options()
@@ -518,7 +528,7 @@ impl ToolRequest {
                 self.resolved_options().platform_options(),
                 other.resolved_options().platform_options(),
             ) {
-                (Some(a), Some(b)) => a.written_like(b),
+                (Some(a), Some(b)) => a.renders_like(b),
                 (None, None) => true,
                 _ => false,
             }

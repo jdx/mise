@@ -173,19 +173,19 @@ impl TaskToolValueExt for TaskToolValue {
             return None;
         }
         let dir = dir.to_path_buf();
-        let context = context.clone();
         PlatformOptions::new(
             written,
             |key| map.opts.get(key),
             !operators,
-            move |key, value, target| {
+            context.clone(),
+            move |context, key, value, target| {
                 let mut tera = tera_for(Some(&dir), target);
                 render_option(key, value, &mut |template| {
                     // The task's own trust, whatever the work this render happens in.
                     Ok(if operators {
-                        render_str_with_env(&mut tera, template, &context)?
+                        render_str_with_env(&mut tera, template, context)?
                     } else {
-                        render_untrusted_str(&mut tera, template, &context)?
+                        render_untrusted_str(&mut tera, template, context)?
                     })
                 })
             },

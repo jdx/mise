@@ -19,7 +19,7 @@ use crate::env_diff::EnvMap;
 use crate::file::display_path;
 use crate::tera::{contains_template_syntax, get_tera, render_config_str};
 use crate::toolset::platform_options::{
-    PlatformOptions, printed_platform_fns, written_for_platform,
+    PlatformOptions, only_prints_platform, written_for_platform,
 };
 use crate::toolset::{ToolRequest, ToolRequestSet, ToolSource, ToolVersionOptions};
 
@@ -189,15 +189,9 @@ impl MiseToml {
             written,
             |key| options.opts.get(key),
             !is_global_config(&self.path),
-            move |key, value, target| {
-                render_option_value(
-                    &path,
-                    &opts_context,
-                    Some(key),
-                    value,
-                    defer_os_arch,
-                    target,
-                )
+            opts_context.clone(),
+            move |context, key, value, target| {
+                render_option_value(&path, context, Some(key), value, defer_os_arch, target)
             },
         ))
     }
@@ -423,13 +417,16 @@ fn render_option_value(
     match value {
         toml::Value::String(s) => {
             // A deferred `os()` is text, which a condition would compare as such.
-            let deferred = if defer_os_arch && matches!(key, Some("url" | "checksum_url")) {
-                printed_platform_fns(s)
+            let deferred: &[_] = if defer_os_arch
+                && matches!(key, Some("url" | "checksum_url"))
+                && only_prints_platform(s)
+            {
+                &crate::tera::PLATFORM_FNS
             } else {
-                vec![]
+                &[]
             };
             *s = render_option_for_backend(shield_version_expressions(s), |shielded| {
-                render_option_template(path, context, shielded, &deferred, target)
+                render_option_template(path, context, shielded, deferred, target)
             })
             .wrap_err_with(|| format!("in tool option {}", key.unwrap_or("value")))?;
         }

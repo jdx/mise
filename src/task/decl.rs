@@ -603,7 +603,8 @@ mod tests {
                 vec![("asset_pattern".to_string(), "tool-{{ os() }}".into())],
                 |_| Some(&value),
                 true,
-                |_, _, _| Ok(()),
+                tera::Context::new(),
+                |_, _, _, _| Ok(()),
             )
             .unwrap()
         };

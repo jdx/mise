@@ -2549,7 +2549,7 @@ impl Lock {
                         return false;
                     };
                     let Ok(options) = tv.backend().and_then(|backend| {
-                        backend.lockfile_options(
+                        backend.locked_options(
                             &tv.request,
                             &crate::backend::platform_target::PlatformTarget::from_current(),
                         )
@@ -3215,7 +3215,7 @@ impl Lock {
                     continue;
                 }
                 for variant in backend.platform_variants_for(tv, platform) {
-                    let Ok(options) = backend.lockfile_options(
+                    let Ok(options) = backend.locked_options(
                         &tv.request,
                         &crate::backend::platform_target::PlatformTarget::new(variant),
                     ) else {
@@ -3332,7 +3332,7 @@ impl Lock {
                         crate::toolset::install_state::state_short(&ba.short).into_owned(),
                         ba.stored_full(),
                         tv.version.clone(),
-                        tv.backend()?.lockfile_options(
+                        tv.backend()?.locked_options(
                             &tv.request,
                             &crate::backend::platform_target::PlatformTarget::from_current(),
                         )?,
@@ -3485,7 +3485,7 @@ impl Lock {
             .flat_map(|platform| backend.platform_variants_for(tv, platform))
             .map(|variant| {
                 let target = crate::backend::platform_target::PlatformTarget::new(variant);
-                let options = backend.lockfile_options(&tv.request, &target).ok();
+                let options = backend.locked_options(&tv.request, &target).ok();
                 (specifier.clone(), options)
             })
             .collect()
@@ -3633,7 +3633,7 @@ impl Lock {
                 let key = variant.to_key();
                 let target = crate::backend::platform_target::PlatformTarget::new(variant);
                 let options = crate::backend::get(&ba)
-                    .and_then(|backend| backend.lockfile_options(&tv.request, &target).ok());
+                    .and_then(|backend| backend.locked_options(&tv.request, &target).ok());
                 let backend = locked_backend(&ba);
                 let locked = generated.tools_for(short).is_some_and(|entries| {
                     entries.iter().any(|tool| {
@@ -4817,7 +4817,7 @@ impl Lock {
             let target = crate::backend::platform_target::PlatformTarget::new(platform.clone());
             let options = backend
                 .as_ref()
-                .and_then(|backend| backend.lockfile_options(&tv.request, &target).ok());
+                .and_then(|backend| backend.locked_options(&tv.request, &target).ok());
             if let Some(options) = &options {
                 lockfile::generate::use_locked_nixpkgs(lockfile, &ba, &mut tv, options);
             }

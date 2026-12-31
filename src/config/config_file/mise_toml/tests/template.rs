@@ -84,17 +84,17 @@ async fn test_templated_tool_version_rendering_to_bad_selector() {
     assert!(err.contains("rendered to \"bogus:1.0\""), "{err}");
 }
 
-/// A filter that changes a deferred `os()` call fails without quoting the call, whose
-/// arguments can hold a secret the filter changed past its redaction, and names the file,
-/// the tool and the option instead.
+/// A filter that changes the deferred `version` fails without quoting the text, which can
+/// hold a secret the filter changed past its redaction, and names the file, the tool and
+/// the option instead.
 #[tokio::test]
-async fn test_changed_deferred_call_error_does_not_quote_its_arguments() {
+async fn test_changed_deferred_version_error_does_not_quote_the_text() {
     let _config = Config::get().await.unwrap();
     let p = CWD.as_ref().unwrap().join(".test.mise.toml");
     file::write(
         &p,
         r#"[tools]
-"http:hello" = { version = "1.0.0", url = "{% set token = 'hunter2-secret' %}{% filter upper %}https://example.com/{{ os(windows=token) }}{% endfilter %}" }
+"http:hello" = { version = "1.0.0", url = "{% set token = 'hunter2-secret' %}{% filter upper %}https://example.com/{{ token }}/{{ version }}{% endfilter %}" }
 "#,
     )
     .unwrap();
@@ -106,6 +106,25 @@ async fn test_changed_deferred_call_error_does_not_quote_its_arguments() {
     assert!(err.contains("in the options of tool http:hello"), "{err}");
     assert!(err.contains(".test.mise.toml"), "{err}");
     assert!(!err.to_lowercase().contains("hunter2"), "{err}");
+}
+
+/// `os()` in a block that changes text is not deferred, so the block gets its value.
+#[tokio::test]
+async fn test_url_filter_block_changes_the_platform() {
+    let _config = Config::get().await.unwrap();
+    let p = CWD.as_ref().unwrap().join(".test.mise.toml");
+    file::write(
+        &p,
+        r#"[tools]
+"http:hello" = { version = "1.0.0", url = "https://example.com/{% filter upper %}{{ os(linux='a', macos='a', windows='a') }}{% endfilter %}" }
+"#,
+    )
+    .unwrap();
+    let cf = MiseToml::from_file(&p).unwrap();
+    let trs = cf.to_tool_request_set().unwrap();
+    file::remove_file(&p).unwrap();
+    let request = &trs.tools.values().next().unwrap()[0];
+    assert_eq!(request.options().get("url"), Some("https://example.com/A"));
 }
 
 #[tokio::test]

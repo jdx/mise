@@ -22,18 +22,11 @@ static PLAIN_CALL: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"\{\{-?\s*(os|arch|os_family|libc|avx2)\s*\([^(){}]*\)\s*-?\}\}").unwrap()
 });
 
-/// The platform functions that `template` calls only as a plain `{{ os() }}`, which can be left
-/// for a later render. One in a condition, a comparison or a filter has to be known at once.
-pub(crate) fn printed_platform_fns(template: &str) -> Vec<&'static str> {
-    let rest = PLAIN_CALL.replace_all(template, "");
-    let evaluated: Vec<_> = PLATFORM_FN
-        .captures_iter(&rest)
-        .map(|call| call.get(1).unwrap().as_str())
-        .collect();
-    crate::tera::PLATFORM_FNS
-        .into_iter()
-        .filter(|name| !evaluated.contains(name))
-        .collect()
+/// Whether every use `template` makes of the platform is a plain `{{ os() }}`, which can be left
+/// for a later render. One in a condition, a comparison or a filter has to be known at once, and
+/// a tag such as `{% filter upper %}` can work on the text of any call.
+pub(crate) fn only_prints_platform(template: &str) -> bool {
+    !template.contains("{%") && !PLATFORM_FN.is_match(&PLAIN_CALL.replace_all(template, ""))
 }
 
 /// Whether a template in `value`, at any depth, may depend on the platform.
@@ -73,6 +66,8 @@ pub(crate) struct PlatformOptions {
     /// Rendered as the config loaded, as the tool's request has them.
     rendered: BTreeMap<String, toml::Value>,
     for_target: Arc<ForTarget>,
+    /// What the templates can read.
+    context: Arc<tera::Context>,
 }
 
 impl std::fmt::Debug for PlatformOptions {
@@ -92,7 +87,11 @@ impl PlatformOptions {
         written: Vec<(String, toml::Value)>,
         rendered: impl Fn(&str) -> Option<&'a toml::Value>,
         project: bool,
-        render: impl Fn(&str, &mut toml::Value, &PlatformTarget) -> Result<()> + Send + Sync + 'static,
+        context: tera::Context,
+        render: impl Fn(&tera::Context, &str, &mut toml::Value, &PlatformTarget) -> Result<()>
+        + Send
+        + Sync
+        + 'static,
     ) -> Option<Arc<Self>> {
         if written.is_empty() {
             return None;
@@ -103,6 +102,8 @@ impl PlatformOptions {
             .collect();
         let written = Arc::new(written);
         let templates = written.clone();
+        let context = Arc::new(context);
+        let read = context.clone();
         // Each platform is rendered once, since a template can run a command.
         let by_target: Mutex<BTreeMap<String, IndexMap<String, toml::Value>>> = Default::default();
         let for_target = move |target: &PlatformTarget| {
@@ -114,7 +115,7 @@ impl PlatformOptions {
             let mut options = IndexMap::new();
             for (key, written) in templates.iter() {
                 let mut value = written.clone();
-                render(key, &mut value, target)?;
+                render(&read, key, &mut value, target)?;
                 options.insert(key.clone(), value);
             }
             if Settings::safe_mode() {
@@ -127,6 +128,7 @@ impl PlatformOptions {
             rendered,
             written,
             for_target: Arc::new(for_target),
+            context,
         }))
     }
 
@@ -137,9 +139,25 @@ impl PlatformOptions {
         options
     }
 
-    /// Whether the config writes the options of both the same way.
-    pub(crate) fn written_like(&self, other: &Self) -> bool {
-        self.written == other.written && self.rendered == other.rendered
+    /// Whether both render the same way everywhere: the same templates, with the same `vars` and
+    /// `env`, which each task can set.
+    pub(crate) fn renders_like(&self, other: &Self) -> bool {
+        self.written == other.written
+            && self.rendered == other.rendered
+            && ["vars", "env"]
+                .into_iter()
+                .all(|name| self.context.get(name) == other.context.get(name))
+    }
+
+    /// Put the templates of the config back in `options` for what they rendered to.
+    pub(crate) fn restore_written(&self, options: &mut ToolVersionOptions) {
+        for (key, written) in self.written.iter() {
+            if let Some(current) = options.opts.get_mut(key)
+                && self.rendered.get(key) == Some(&*current)
+            {
+                *current = written.clone();
+            }
+        }
     }
 
     /// Replace the options in `options` that this config rendered with their values for
@@ -165,27 +183,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_printed_platform_fns() {
-        for (template, evaluated) in [
-            ("{{ os() }}-{{- arch(x64='amd64') -}}{{ libc() }}", vec![]),
+    fn test_only_prints_platform() {
+        for (template, only_prints) in [
+            ("{{ os() }}-{{- arch(x64='amd64') -}}{{ libc() }}", true),
             (
                 "{{ libc() }}{% if os() == 'windows' %}.exe{% endif %}",
-                vec!["os"],
+                false,
             ),
-            (
-                "{{ os() }}{% if os() == 'windows' %}.exe{% endif %}",
-                vec!["os"],
-            ),
-            ("{{ arch() | upper }}{{ avx2() }}", vec!["arch"]),
+            ("{% filter upper %}{{ arch() }}{% endfilter %}", false),
+            ("{{ arch() | upper }}{{ avx2() }}", false),
         ] {
-            let printed = printed_platform_fns(template);
-            for name in crate::tera::PLATFORM_FNS {
-                assert_eq!(
-                    printed.contains(&name),
-                    !evaluated.contains(&name),
-                    "{template}"
-                );
-            }
+            assert_eq!(only_prints_platform(template), only_prints, "{template}");
         }
     }
 }

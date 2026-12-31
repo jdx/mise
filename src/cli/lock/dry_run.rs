@@ -99,7 +99,7 @@ pub(super) fn entry_changes(
             .map(|(ba, tv, platform)| {
                 let options = crate::backend::get(ba).and_then(|backend| {
                     backend
-                        .lockfile_options(&tv.request, &PlatformTarget::new(platform.clone()))
+                        .locked_options(&tv.request, &PlatformTarget::new(platform.clone()))
                         .ok()
                 });
                 (tv.version.clone(), options, platform.to_key())

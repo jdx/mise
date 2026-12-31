@@ -328,12 +328,16 @@ async fn resolve(
     tv: ToolVersion,
     platform: Platform,
 ) -> Result<LockResolutionResult> {
-    // Two configs can agree on the options here and not on `platform`. Options that do not
-    // render there fail when they are resolved.
+    // Two configs can agree on the options here and not on `platform`.
     let target = PlatformTarget::new(platform.clone());
-    let on_target = tv
-        .for_target(&target)
-        .map_or_else(|_| tv.clone(), Cow::into_owned);
+    let on_target = match tv.for_target(&target) {
+        Ok(on_target) => on_target.into_owned(),
+        Err(_) => {
+            // This reports it, and no other request can share it.
+            let backend = tv.backend().ok();
+            return Ok(resolve_tool_lock_info(ba, tv, platform, backend).await);
+        }
+    };
     let key = resolution_key(&ba, &on_target, &platform);
     let cell = RESOLUTIONS.lock().unwrap().entry(key).or_default().clone();
     Ok(cell
@@ -2982,7 +2986,10 @@ fn validate_provenance_settings(
     {
         return Ok(());
     }
-    let mut tv = tv.clone();
+    let mut tv = match Platform::parse(platform) {
+        Ok(platform) => tv.for_target(&PlatformTarget::new(platform))?.into_owned(),
+        Err(_) => tv.clone(),
+    };
     tv.lock_platforms.insert(platform.to_owned(), info.clone());
     let validate = |tv: &ToolVersion| -> Result<()> {
         match tv.backend()?.get_type() {

@@ -1361,7 +1361,7 @@ impl HttpBackend {
         let filename = file_path.file_name().unwrap().to_string_lossy();
         let lockfile_enabled = settings.lockfile_enabled();
 
-        let platform_key = self.platform_key_for(Some(&tv.request.options()));
+        let platform_key = self.get_platform_key_for(tv);
         let platform_info = tv.lock_platforms.entry(platform_key).or_default();
 
         // Verify or generate checksum
@@ -1753,7 +1753,7 @@ impl Backend for HttpBackend {
     }
 
     fn get_platform_key_for_request(&self, request: &ToolRequest) -> String {
-        self.platform_key_for(Some(&request.options()))
+        self.platform_key_for(Some(&request.options_as_written()))
     }
 
     fn platform_variants(&self, platform: &Platform) -> Vec<Platform> {
@@ -1761,7 +1761,7 @@ impl Backend for HttpBackend {
     }
 
     fn platform_variants_for(&self, tv: &ToolVersion, platform: &Platform) -> Vec<Platform> {
-        self.variants_for(Some(&tv.request.options()), platform)
+        self.variants_for(Some(&tv.request.options_as_written()), platform)
     }
 
     fn ba(&self) -> &Arc<BackendArg> {
@@ -1813,7 +1813,7 @@ impl Backend for HttpBackend {
         let opts = HttpOptions::new(&raw_opts);
         super::http_install_operation_count(
             opts.checksum().is_some(),
-            &self.platform_key_for(Some(&tv.request.options())),
+            &self.get_platform_key_for(tv),
             tv,
         )
     }
@@ -2041,7 +2041,7 @@ impl Backend for HttpBackend {
         let file_path = tv.download_path().join(&filename);
 
         // Record URL in lock platforms, without the credentials that fetch it
-        let platform_key = self.platform_key_for(Some(&raw_opts));
+        let platform_key = self.get_platform_key_for(&tv);
         tv.lock_platforms
             .entry(platform_key.clone())
             .or_default()

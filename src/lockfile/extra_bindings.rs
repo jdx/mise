@@ -108,7 +108,7 @@ pub(super) fn for_install(
                 let options = dependency
                     .backend()
                     .and_then(|backend| {
-                        backend.lockfile_options(&dependency, &PlatformTarget::new(platform))
+                        backend.locked_options(&dependency, &PlatformTarget::new(platform))
                     })
                     .unwrap_or_default();
                 bindings
@@ -306,7 +306,7 @@ fn matches_options(entry: &LockfileTool, request: &ToolRequest) -> bool {
     let current = platforms.peek().is_none().then(Platform::current);
     platforms.chain(current).any(|platform| {
         backend
-            .lockfile_options(request, &PlatformTarget::new(platform))
+            .locked_options(request, &PlatformTarget::new(platform))
             .is_ok_and(|options| options == entry.options)
     })
 }
