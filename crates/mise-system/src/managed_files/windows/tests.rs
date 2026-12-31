@@ -535,3 +535,19 @@ fn a_tree_is_removed_whole_or_not_at_all() {
     remove_directory(&tree, true).unwrap();
     assert!(names(temp.path()).is_empty());
 }
+
+#[test]
+fn a_removal_stays_in_the_directory_it_opened() {
+    let temp = tempfile::tempdir().unwrap();
+    let (tree, outside) = (temp.path().join("tree"), temp.path().join("outside"));
+    for directory in [&tree, &outside] {
+        fs::create_dir(directory).unwrap();
+        fs::write(directory.join("file"), "").unwrap();
+    }
+    let opened = open_to_remove(&tree).unwrap();
+    assert!(open_child(&opened, &tree.join("file")).unwrap().is_some());
+    assert!(open_child(&opened, &tree.join("gone")).unwrap().is_none());
+    // Where a path in the tree leads once a directory of it has become a link
+    assert!(open_child(&opened, &outside.join("file")).is_err());
+    assert!(fs::rename(&tree, temp.path().join("moved")).is_err());
+}

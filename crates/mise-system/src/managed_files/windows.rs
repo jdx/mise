@@ -246,7 +246,6 @@ struct Parent {
     directory: PathBuf,
     _held: Vec<File>,
     _anchor: Option<File>,
-    anchor_name: Option<OsString>,
 }
 
 impl Parent {
@@ -264,7 +263,6 @@ impl Parent {
                 directory: directory.to_path_buf(),
                 _held: vec![],
                 _anchor: None,
-                anchor_name: None,
             });
         }
         let walk = walk(directory)?;
@@ -276,9 +274,8 @@ impl Parent {
     }
 
     fn anchored(walk: Walk) -> Result<Self> {
-        let anchor_name = OsString::from(temporary_name());
         let anchor = create_private_file(
-            &walk.directory.join(&anchor_name),
+            &walk.directory.join(temporary_name()),
             DELETE | READ_ATTRIBUTES,
             0,
             FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE,
@@ -293,7 +290,6 @@ impl Parent {
             directory: walk.directory,
             _held: walk.held,
             _anchor: Some(anchor),
-            anchor_name: Some(anchor_name),
         })
     }
 
@@ -741,33 +737,49 @@ fn remove_directory(path: &Path, recursive: bool) -> Result<()> {
 /// Remove a directory and what is in it, but not what its links point to. `fs::remove_dir_all`
 /// does not use the privileges of an elevated run, so a subdirectory that keeps administrators
 /// out would stop it halfway.
-fn remove_tree(directory: &Path) -> Result<()> {
-    let parent = Parent::open(directory)?;
-    for child in fs::read_dir(&parent.directory)? {
-        let child = child?;
-        if parent.anchor_name.as_deref() == Some(child.file_name().as_os_str()) {
-            continue;
-        }
-        let path = parent.directory.join(child.file_name());
-        if child.file_type()?.is_dir() {
-            remove_tree(&path)?;
-        } else {
-            remove_from_tree(&path)?;
-        }
+fn remove_tree(path: &Path) -> Result<()> {
+    let directory = open_to_remove(path)?;
+    if !directory.metadata()?.is_dir() {
+        bail!("{} changed while it was being removed", path.display());
     }
-    let path = parent.directory.clone();
-    // Its anchor is in the directory.
-    drop(parent);
-    remove_from_tree(&path)
+    remove_contents(&directory, path)?;
+    delete(&directory).wrap_err_with(|| format!("failed to remove {}", path.display()))
 }
 
-fn remove_from_tree(path: &Path) -> Result<()> {
-    let removed = open_no_follow(path, DELETE | READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL)
-        .and_then(|file| delete(&file));
-    match removed {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        removed => removed.wrap_err_with(|| format!("failed to remove {}", path.display())),
+/// Empty the directory at `path`, whose handle keeps it from being moved.
+fn remove_contents(directory: &File, path: &Path) -> Result<()> {
+    for child in fs::read_dir(path)? {
+        let path = path.join(child?.file_name());
+        let Some(child) = open_child(directory, &path)? else {
+            continue;
+        };
+        // A link to a directory is not a directory here.
+        if child.metadata()?.is_dir() {
+            remove_contents(&child, &path)?;
+        }
+        delete(&child).wrap_err_with(|| format!("failed to remove {}", path.display()))?;
     }
+    Ok(())
+}
+
+/// Open what `path` names in `directory`, or `None` when it is gone. An empty directory can
+/// become a link while it is open, and `path` would then lead out of it, so where the child
+/// really is decides.
+fn open_child(directory: &File, path: &Path) -> Result<Option<File>> {
+    let child = match open_to_remove(path) {
+        Err(error) if is_not_found(&error) => return Ok(None),
+        child => child?,
+    };
+    if final_path(&child)?.parent() != Some(final_path(directory)?.as_path()) {
+        bail!("{} changed while it was being removed", path.display());
+    }
+    Ok(Some(child))
+}
+
+fn open_to_remove(path: &Path) -> Result<File> {
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    open_no_follow(path, DELETE | READ_ATTRIBUTES | SYNCHRONIZE, share)
+        .wrap_err_with(|| format!("failed to open {}", path.display()))
 }
 
 pub(super) fn inspect_path(request: PrivilegedPathInspection) -> Result<PathInspection> {
