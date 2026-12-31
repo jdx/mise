@@ -61,6 +61,7 @@ include = [
   "/zipsign.pub",
   "/src/**/*.rs",
   "/src/backend/nix_backend/flake/develop/fhs-start.txt",
+  "/src/cli/deps/upgrade/gemfile.rb",
   "/src/enclave/macos.swift",
   "/src/enclave/macos.plist",
   "/src/assets/**",

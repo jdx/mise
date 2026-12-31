@@ -1,0 +1,82 @@
+"""Tests for scripts/check-crate-includes.py."""
+
+import importlib.util
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent / "check-crate-includes.py"
+SPEC = importlib.util.spec_from_file_location("check_crate_includes", SCRIPT)
+check = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(check)
+
+
+class CheckCrateTests(unittest.TestCase):
+    def problems(self, files, packaged=()):
+        """Check a crate whose package holds its Rust files and `packaged`."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, content in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(content)
+            found = check.check_crate(root, {*files, *packaged})
+            return [
+                (file.relative_to(root).as_posix(), line) for file, line, _ in found
+            ]
+
+    def test_missing_file(self):
+        files = {"src/a/b.rs": '\nconst A: &str = include_str!("b.rb");\n'}
+        self.assertEqual(self.problems(files), [("src/a/b.rs", 2)])
+        self.assertEqual(self.problems(files, ["src/a/b.rb"]), [])
+
+    def test_path_forms(self):
+        files = {
+            "src/lib.rs": """
+                include_bytes!(
+                    "../key.pub",
+                );
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/lua/x.lua"));
+                include!(concat!(env!("OUT_DIR"), "/built.rs"));
+            """
+        }
+        self.assertEqual(self.problems(files, ["key.pub", "lua/x.lua"]), [])
+        self.assertEqual(
+            self.problems(files), [("src/lib.rs", 2), ("src/lib.rs", 5)]
+        )
+
+    def test_unreadable_path_is_a_problem(self):
+        self.assertEqual(
+            self.problems({"src/lib.rs": "include_str!($path);"}), [("src/lib.rs", 1)]
+        )
+
+    def test_code_after_a_test_module_is_checked(self):
+        # The brace and quote in the literals must not move the module's end.
+        source = """
+#[cfg(test)]
+mod tests {
+    const A: &str = r#"
+}
+"}"#;
+    const B: char = '"';
+    const C: &str = include_str!("fixture.json");
+}
+// include_str!("comment")
+fn f<'a>(x: &'a str) { include_str!("missing.txt"); }
+"""
+        self.assertEqual(self.problems({"src/lib.rs": source}), [("src/lib.rs", 11)])
+
+    def test_test_modules_in_other_files(self):
+        include = 'include_str!("missing.txt");'
+        files = {
+            "src/lib.rs": "#[cfg(test)]\nmod tests;\nmod real;",
+            "src/tests.rs": include,
+            "src/tests/deep.rs": include,
+            "src/real.rs": '#[cfg(test)]\n#[path = "real_checks.rs"]\nmod t;' + include,
+            "src/real_checks.rs": include,
+            "tests/integration.rs": include,
+        }
+        self.assertEqual(self.problems(files), [("src/real.rs", 3)])
+
+
+if __name__ == "__main__":
+    unittest.main()
