@@ -140,10 +140,11 @@ To go back to an earlier version, restore both files from Git and run
 `mise install`, for example after `git checkout HEAD~1 -- mise.toml mise.lock`.
 
 One `nixpkgs` revision can give a package a different version on each platform, such as
-`openjdk` 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. `mise lock` then locks the platforms
-that have the version of the entry. It warns about the others and leaves them out, so the
-tool does not install there from this lockfile. A new entry gets the version of the
-platform that runs `mise lock`. Later runs keep it, also on the other platform.
+`openjdk` 21.0.13.1+2 on Linux and 21.0.13.1 on macOS, or lack it on one, such as `fuse2fs`
+on macOS. `mise lock` then locks the platforms that have the version of the entry. It warns
+about the others and leaves them out, so the tool does not install there from this lockfile.
+A new entry gets the version of the platform that runs `mise lock`. Later runs keep it, also
+on the other platform.
 
 A tool from the pinned `nixpkgs` keeps its locked build while its version stays the same,
 also after a newer mise release pins another `nixpkgs` revision. So one lockfile can name
@@ -666,7 +667,8 @@ refuses all three. Every other flake command leaves the checkout untouched. Keep
 these limits in mind when locking with mise:
 
 - Give each input an explicit URL such as `github:NixOS/nixpkgs/nixos-unstable`.
-  mise does not look up short names like `nixpkgs` in the flake registry.
+  mise does not look up short names in the flake registry. For `nixpkgs/nixos-26.05`,
+  write `github:NixOS/nixpkgs/nixos-26.05`.
 - There is no `--override-input` flag yet; pin a specific revision directly in
   its URL in `flake.nix`.
 - Requests use HTTPS without credentials and, unless a proxy is configured,
@@ -1113,7 +1115,8 @@ Some flakes require explicit opt-in flags because they build generated evaluatio
 inputs or fetch additional external sources:
 
 - `--build-import <DRV^OUTPUT>` allows building one generated import during
-  evaluation on Linux.
+  evaluation on Linux, for this command only. `[flake]` and `--flake` can't use a
+  flake that needs one yet. Use `mise nix dev` with this option instead.
 - `--allow-shallow-git <PIN>` authorizes a verified shallow Git tree for
   evaluation or local builds.
 - `--public-go-module`, `--public-go-sum`, `--go-vendor`, and `--go-toolchain`

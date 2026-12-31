@@ -66,14 +66,21 @@ pub(super) struct Unusable(String);
 /// platform. Anything else only stopped the evaluation, such as a feature of Nix that mise
 /// does not have. Then nothing is known about the tool.
 fn is_absence(error: &jdx_err::Report) -> bool {
-    use jdix_nix_eval::Error::{Abort, AssertionFailed, Missing, MissingAttribute, Throw};
+    use jdix_nix_eval::Error::{
+        Abort, AssertionFailed, Missing, MissingAttribute, NoPackage, Throw,
+    };
     if error.is::<Refused>() {
         return true;
     }
     // Such as `throw "unsupported system"`, or no source for the system in a set of them.
     matches!(error.downcast_ref(), Some(SelectError::Evaluation(cause)) if matches!(
         cause.root(),
-        Throw(_) | Abort(_) | AssertionFailed | Missing(_) | MissingAttribute(_)
+        Throw(_)
+            | Abort(_)
+            | AssertionFailed
+            | Missing(_)
+            | MissingAttribute(_)
+            | NoPackage { .. }
     ))
 }
 
@@ -165,6 +172,8 @@ fn explain(
         format!(
             "nix:{attr} is not a nixpkgs attribute path, such as nix:jq or nix:python3Packages.pip"
         )
+    } else if let Some(not_for) = null_for(&error).and_then(not_for) {
+        format!("nix:{attr} is {not_for}")
     } else if let Some(at) = attr.split('.').position(missing) {
         let instead = instead()
             .or_else(|| similar_tools(attr, at, similar))
@@ -215,7 +224,28 @@ fn explain(
     Refused(message).into()
 }
 
+/// The system for which nixpkgs has `null` instead of the package, if that is the error.
+fn null_for(error: &SelectError) -> Option<&str> {
+    match error {
+        SelectError::Evaluation(cause) => match cause.root() {
+            jdix_nix_eval::Error::NoPackage { system, .. } => Some(system),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 const FIND_NAME: &str = "Find its name at https://search.nixos.org/packages";
+
+/// That a package is not there for `system`, if nixpkgs has packages for that.
+fn not_for(system: &str) -> Option<&'static str> {
+    Some(match system {
+        "x86_64-linux" => "not available for Linux on x64",
+        "aarch64-linux" => "not available for Linux on arm64",
+        "aarch64-darwin" => "not available for macOS",
+        _ => return None,
+    })
+}
 
 /// What to say if nixpkgs refuses a package because it is for other systems. `refusal` starts with
 /// the package, which can also be one that `attr` needs.
@@ -242,12 +272,7 @@ fn other_system(attr: &str, refusal: &str) -> Option<String> {
     } else if only("-linux") {
         "only for Linux"
     } else {
-        match own {
-            "x86_64-linux" => "not available for Linux on x64",
-            "aarch64-linux" => "not available for Linux on arm64",
-            "aarch64-darwin" => "not available for macOS",
-            _ => return None,
-        }
+        not_for(own)?
     };
     let tool = attr.rsplit('.').next().unwrap_or(attr);
     let is_tool = (name.strip_prefix(tool))
@@ -1750,7 +1775,9 @@ mod tests {
           other = throw "some other failure";
           asserted = assert system == "aarch64-darwin"; { };
           sourceless = { aarch64-darwin = { }; }.${system};
+          fuse = null;
           failed = "1" + 1;
+          nulls = ripgrep // { type = null; };
           large = builtins.genList (n: n) 1000000000;
           unversioned = derivation { inherit system; name = "x"; builder = "/unused"; };
           nested = { ripgrep = throw "not evaluated"; };
@@ -1822,6 +1849,12 @@ mod tests {
             mac.to_string(),
             "cannot use nix:mac: mas-7.0.0 is only for macOS"
         );
+        let fuse = error("fuse");
+        assert!(fuse.is::<Refused>());
+        assert_eq!(
+            fuse.to_string(),
+            "nix:fuse is not available for Linux on x64"
+        );
         let insecure = error("insecure").to_string();
         assert!(
             insecure.ends_with("nixpkgs says: package 'z-1' because it is marked as insecure"),
@@ -1860,6 +1893,8 @@ mod tests {
             ("asserted", true),
             ("sourceless", true),
             ("mac", true),
+            ("fuse", true),
+            ("nulls", false),
             ("failed", false),
             ("large", false),
             ("unversioned", false),
@@ -1910,6 +1945,7 @@ mod tests {
           newer = netcat // { version = if system == "aarch64-darwin" then "4.5" else "4.4"; };
           unsupported = throw "unsupported system";
           sourceless = { riscv64-linux = { }; }.${system};
+          none = null;
           failed = "1" + 1;
           large = builtins.genList (n: n) 1000000000;
         }"#;
@@ -1962,6 +1998,7 @@ mod tests {
             ("missing", true),
             ("unsupported", true),
             ("sourceless", true),
+            ("none", true),
             ("failed", false),
             ("large", false),
         ] {

@@ -3,7 +3,7 @@
 //! leaves the checkout alone. `mise.lock` plays no part.
 
 use super::super::status;
-use super::{ensure_enabled, fetches, open_project, project::Project, quoted};
+use super::{advice, ensure_enabled, fetches, open_project, project::Project, quoted};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
 use jdix_nix_build::{
@@ -259,7 +259,8 @@ fn resolve(
         Err(error) => {
             // With every cause, since a failed request names its URL there.
             let text = format!("{:#}", jdx_err::Report::from(error));
-            Err(err!(shown(reason(&text))))
+            let short = advice::unlockable(&text);
+            Err(err!(short.unwrap_or_else(|| shown(reason(&text)))))
         }
         Ok(outcome) => Ok(Some(outcome)),
     }

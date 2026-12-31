@@ -207,7 +207,7 @@ pub async fn prepare_layer(
     evaluate_with_trees(
         config,
         request,
-        Target::DevShell,
+        Target::Layer,
         Vec::new(),
         move |root| go::Approvals::for_develop(root, &approvals),
         move |selection, system, project, snapshot, (fetched, cache), go| {
@@ -484,7 +484,7 @@ fn can_avoid(err: &jdx_err::Report) -> bool {
 /// Whether `mise nix dev` runs a command with the inputs as they are here, where no file has to
 /// be adapted. On macOS that needs them in the user's own /nix/store, and on Linux a Bubblewrap
 /// that can mount the project.
-fn runs_unchanged(in_system_store: bool) -> bool {
+pub(in super::super) fn runs_unchanged(in_system_store: bool) -> bool {
     #[cfg(target_os = "linux")]
     let possible = {
         let _ = in_system_store;

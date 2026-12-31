@@ -19,6 +19,7 @@ use std::sync::Arc;
 #[cfg(target_os = "macos")]
 mod darwin;
 mod layer;
+pub(super) use layer::runs_unchanged;
 #[cfg(target_os = "linux")]
 mod nested;
 mod prepared;

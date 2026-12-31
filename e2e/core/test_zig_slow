@@ -16,3 +16,30 @@ fi
 assert "printf '%s' \"$resolved_version\"" "$master_version"
 [ ! -d "$MISE_DATA_DIR/installs/zig/master" ] || fail "zig@master must not create a frozen installs/zig/master dir"
 [ -d "$MISE_DATA_DIR/installs/zig/$master_version" ] || fail "zig@master should install the concrete indexed version"
+
+# A mirror that accepts connections and never answers gets one short attempt,
+# not the full retries, before mise moves on.
+python3 -c '
+import socket, time
+s = socket.create_server(("127.0.0.1", 0))
+open("port", "w").write(str(s.getsockname()[1]))
+time.sleep(600)
+' &
+mirror_pid=$!
+trap 'kill $mirror_pid 2>/dev/null || true' EXIT
+wait_for() {
+  for _ in $(seq 50); do
+    [ -s "$1" ] && return 0
+    sleep 0.1
+  done
+  fail "$1 was not written"
+}
+wait_for port
+mkdir -p "$MISE_CACHE_DIR/zig"
+echo "http://127.0.0.1:$(cat port)" >"$MISE_CACHE_DIR/zig/community-mirrors.txt"
+output=$(MISE_DEBUG=1 mise install zig@0.14.1 2>&1) || fail "$output"
+[[ $output == *"gave up on http://127.0.0.1"* ]] || fail "the dead mirror was not given up on: $output"
+if grep -E 'HTTP GET http://127\.0\.0\.1:.* attempt [0-9]+ failed' <<<"$output"; then
+  fail "the dead mirror was retried"
+fi
+assert "mise x zig@0.14.1 -- zig version" "0.14.1"
