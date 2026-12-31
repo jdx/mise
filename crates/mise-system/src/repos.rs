@@ -895,6 +895,15 @@ fn origin_matches_config(origin: Option<&str>, config_url: &str) -> bool {
     }
 }
 
+/// What names the repository at `origin` whichever transport and credentials
+/// reach it.
+pub(crate) fn origin_identity(origin: &str) -> String {
+    let url = mise_util::redactions::strip_url_credentials(origin);
+    repo_identity(&url)
+        .or_else(|| repo_identity(origin))
+        .unwrap_or_else(|| normalize_remote_url(&url))
+}
+
 /// Reduces a network remote URL to a host/path identity so the same repo is
 /// recognized across transports — exactly the forms agreed in #10997:
 /// `git@host:path`, `ssh://git@host/path`, and `https://host/path` compare

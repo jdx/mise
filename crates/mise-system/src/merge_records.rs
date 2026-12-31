@@ -51,22 +51,89 @@ pub(crate) fn record_path(target: &Path, id: &str, config: &Path) -> PathBuf {
     records_dir().join(format!("{}.toml", hash_to_str(&key)))
 }
 
+/// The environment variable in which `mise bootstrap remote` sends the
+/// [`project_identity`] of the project it copies to a host.
+pub(crate) const PROJECT_ENV: &str = "__MISE_BOOTSTRAP_PROJECT";
+
+/// What tells the project in `source` from others sent to the same host: a
+/// digest of its Git origin and its path in that repository, so that every
+/// clone of it counts as the same project, or of its path when it has no origin.
+pub(crate) fn project_identity(source: &Path) -> String {
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(source)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    let origin = git(&["config", "--get", "remote.origin.url"]).filter(|url| !url.is_empty());
+    let project = match (origin, git(&["rev-parse", "--show-prefix"])) {
+        (Some(origin), Some(prefix)) => {
+            format!("{}\n{prefix}", crate::repos::origin_identity(&origin))
+        }
+        _ => source
+            .canonicalize()
+            .unwrap_or_else(|_| source.to_path_buf())
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let mut digest = mise_util::hash::hash_sha256_to_str(&project);
+    digest.truncate(16);
+    digest
+}
+
+/// The [`project_identity`] that the controlling machine sent, if this run
+/// applies a project copied from one. An older mise there sends none.
+fn sent_project() -> Option<String> {
+    std::env::var(PROJECT_ENV)
+        .ok()
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// What names a config file from one run to the next: its path, except that
 /// `mise bootstrap remote` runs from a new staging directory each time, which
-/// is left out, and that a dry run for an account reads a temporary copy of the
-/// configuration, `.config-*/config`, instead of the `config` a real run keeps
-/// in the account's state.
+/// is replaced by the identity of the project it sent, and that a dry run for
+/// an account reads a temporary copy of the configuration, `.config-*/config`,
+/// instead of the `config` a real run keeps in the account's state.
 pub(crate) fn config_identity(config: &Path) -> PathBuf {
+    config_identity_in(config, sent_project().as_deref())
+}
+
+fn config_identity_in(config: &Path, project: Option<&str>) -> PathBuf {
+    let remote = || {
+        let remote = PathBuf::from("mise-bootstrap-remote");
+        match project {
+            Some(project) => remote.join(project),
+            None => remote,
+        }
+    };
     let account = dirs::STATE.join("bootstrap-user");
     let is_account =
         |dir: &Path| dir == account || account.canonicalize().is_ok_and(|account| dir == account);
     for dir in config.ancestors() {
         if let (Some(name), Some(parent)) = (dir.file_name(), dir.parent())
-            && name.to_string_lossy().starts_with(".config-")
             && is_account(parent)
-            && let Ok(rest) = config.strip_prefix(dir)
         {
-            return parent.join(rest);
+            // the copy is of whichever project was applied last
+            let base = match project {
+                Some(_) => remote(),
+                None => parent.to_path_buf(),
+            };
+            let kept = if name.to_string_lossy().starts_with(".config-") {
+                dir
+            } else {
+                parent
+            };
+            if let Ok(rest) = config.strip_prefix(kept) {
+                return base.join(rest);
+            }
         }
         let staging = dir
             .file_name()
@@ -77,10 +144,39 @@ pub(crate) fn config_identity(config: &Path) -> PathBuf {
             && [Path::new("/tmp"), Path::new("/private/tmp")].contains(&parent)
             && let Ok(rest) = config.strip_prefix(dir)
         {
-            return Path::new("mise-bootstrap-remote").join(rest);
+            return remote().join(rest);
         }
     }
     config.to_path_buf()
+}
+
+/// Take over the record that a mise without [`PROJECT_ENV`] wrote for the entry
+/// `id` for `target` in `config`, which did not say which project it is of.
+///
+/// `remove_by!` in mise's `src/system/mod.rs` says when this goes:
+/// `merge-records-without-project`.
+pub(crate) fn adopt_unidentified(target: &Path, id: &str, config: &Path) -> Result<()> {
+    let old = config_identity_in(config, None);
+    let new = config_identity(config);
+    if old == new {
+        return Ok(());
+    }
+    let key = (lexical_normalize(target), id, &old);
+    let old_path = records_dir().join(format!("{}.toml", hash_to_str(&key)));
+    let Some(record) = read(&old_path).filter(|record| record.config == old) else {
+        return Ok(());
+    };
+    let path = record_path(target, id, config);
+    if !path.exists() {
+        write(
+            &path,
+            &MergeRecord {
+                config: new,
+                ..record
+            },
+        )?;
+    }
+    remove(&old_path)
 }
 
 fn record_path_of(req: &EditRequest) -> PathBuf {
@@ -324,6 +420,49 @@ mod tests {
         assert_eq!(config_identity(&kept), kept);
         let elsewhere = Path::new("/home/me/bootstrap-user/.config-a1/config/mise.toml");
         assert_eq!(config_identity(elsewhere), elsewhere);
+        // for a project that was sent, both are of that project
+        let sent = Path::new("mise-bootstrap-remote/a1/config/sub/mise.toml");
+        assert_eq!(config_identity_in(&staged, Some("a1")), sent);
+        assert_eq!(config_identity_in(&kept, Some("a1")), sent);
+    }
+
+    #[test]
+    fn clones_of_a_repository_are_one_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = |name: &str, origin: Option<&str>| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.join("hosts/web")).unwrap();
+            let git = |args: &[&str]| {
+                let status = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&path)
+                    .args(args)
+                    .status();
+                assert!(status.unwrap().success());
+            };
+            git(&["init", "-q"]);
+            if let Some(origin) = origin {
+                git(&["remote", "add", "origin", origin]);
+            }
+            path
+        };
+        let ssh = project("ssh", Some("git@example.com:fleet/infra.git"));
+        let https = project("https", Some("https://token@example.com/fleet/infra"));
+        let other = project("other", Some("https://example.com/fleet/other"));
+        let (local, second) = (project("local", None), project("second", None));
+        assert_eq!(project_identity(&ssh), project_identity(&https));
+        assert_ne!(project_identity(&ssh), project_identity(&other));
+        assert_ne!(project_identity(&local), project_identity(&second));
+        assert_eq!(project_identity(&local), project_identity(&local));
+        // each directory that is sent on its own is a project
+        assert_ne!(
+            project_identity(&ssh),
+            project_identity(&ssh.join("hosts/web"))
+        );
+        assert_eq!(
+            project_identity(&ssh.join("hosts/web")),
+            project_identity(&https.join("hosts/web"))
+        );
     }
 
     #[test]
@@ -334,6 +473,10 @@ mod tests {
             "/private/tmp/mise-bootstrap.B2/project/sub/mise.toml",
         ] {
             assert_eq!(config_identity(Path::new(staged)), remote);
+            assert_eq!(
+                config_identity_in(Path::new(staged), Some("a1")),
+                Path::new("mise-bootstrap-remote/a1/project/sub/mise.toml")
+            );
         }
         for path in [
             "/tmp/project/mise.toml",

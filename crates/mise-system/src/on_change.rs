@@ -30,15 +30,13 @@ use crate::managed_files::{
     ApplyBatches, ApplyReport, ManagedDirectoryRequest, ManagedFilePhase, ManagedFileRequest,
     ManagedState, OnChange, preview_on_change,
 };
+use crate::merge_records::config_identity;
 use crate::resources::{ON_CHANGE_KIND, ResourceAction, ResourceId, ResourceOrigin, ResourcePlan};
 
 const VERSION: u32 = 1;
 
-/// An entry with `on_change`: the config that declares it and its target.
-///
-/// `config` is relative for a project that `mise bootstrap remote` sent: each
-/// run unpacks it into a new directory, and an entry recorded under that
-/// directory would never be found again.
+/// An entry with `on_change`: the config that declares it, by the name it has
+/// in every run (see [`config_identity`]), and its target.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Entry {
     config: PathBuf,
@@ -47,16 +45,10 @@ pub(crate) struct Entry {
 
 impl Entry {
     pub(crate) fn new(config: &Path, path: &Path) -> Self {
-        let config = crate::remote::path_in_staged_project(config).unwrap_or(config);
         Self {
-            config: config.to_path_buf(),
+            config: config_identity(config),
             path: path.to_path_buf(),
         }
-    }
-
-    /// Whether a project that `mise bootstrap remote` sent declares it.
-    fn is_from_remote_project(&self) -> bool {
-        self.config.is_relative()
     }
 }
 
@@ -462,8 +454,7 @@ fn merge(lists: &[Vec<String>]) -> Vec<String> {
 
 /// Drop the entries of loaded configs that no longer declare `on_change` for
 /// them. Entries of configs this run did not load, or whose `[bootstrap]` safe
-/// mode hides, are kept. So are those of a project that `mise bootstrap remote`
-/// sent, since another project can have a config at the same relative path.
+/// mode hides, are kept.
 ///
 /// [`run`] does this, and `mise bootstrap` also does it when neither files
 /// phase has an entry left to apply.
@@ -502,13 +493,12 @@ fn forget_undeclared(config: &Config, path: &Path, before: &Snapshot) {
                     }
                 }
             }
-            loaded.insert(config);
+            loaded.insert(config_identity(&config));
         }
     }
     update(path, |pending| {
         pending.retain(|entry, id| {
             before.0.get(entry) != Some(id)
-                || entry.is_from_remote_project()
                 || !loaded.contains(&entry.config)
                 || declared.contains(entry)
         });
@@ -545,8 +535,11 @@ fn load(path: &Path) -> Result<Pending> {
         .pending
         .into_iter()
         .map(|stored| {
-            // an older mise recorded the directory a remote run was unpacked in
-            (Entry::new(&stored.config, &stored.path), stored.id)
+            let entry = Entry {
+                config: stored.config,
+                path: stored.path,
+            };
+            (entry, stored.id)
         })
         .collect())
 }
@@ -646,46 +639,6 @@ mod tests {
         );
         update(&path, |pending| pending.clear());
         assert!(!path.exists());
-    }
-
-    #[test]
-    fn a_project_sent_to_this_host_is_the_same_in_every_run() {
-        let entry = |config: &str| Entry::new(Path::new(config), Path::new("/etc/a"));
-        let sent = entry("/tmp/mise-bootstrap.aaaaaaaaaa/project/sub/mise.toml");
-        assert!(sent.is_from_remote_project());
-        assert_eq!(sent.config, Path::new("sub/mise.toml"));
-        // another run, and one on macOS
-        for staging in ["/tmp/mise-bootstrap.b", "/private/tmp/mise-bootstrap.c"] {
-            assert_eq!(entry(&format!("{staging}/project/sub/mise.toml")), sent);
-        }
-        for local in [
-            "/c/mise.toml",
-            "/tmp/project/mise.toml",
-            "/tmp/mise-bootstrap.a/mise.toml",
-            "/srv/mise-bootstrap.a/project/mise.toml",
-        ] {
-            assert_eq!(entry(local).config, Path::new(local));
-        }
-
-        // what an older mise recorded for two runs is one entry
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pending.toml");
-        std::fs::write(
-            &path,
-            ["a", "b"]
-                .map(|run| {
-                    format!(
-                        "[[pending]]\nconfig = \"/tmp/mise-bootstrap.{run}/project/mise.toml\"\n\
-                         path = \"/etc/a\"\nid = \"{run}\"\n"
-                    )
-                })
-                .concat(),
-        )
-        .unwrap();
-        assert_eq!(
-            load(&path).unwrap().into_keys().collect::<Vec<_>>(),
-            [Entry::new(Path::new("mise.toml"), Path::new("/etc/a"))]
-        );
     }
 
     #[test]

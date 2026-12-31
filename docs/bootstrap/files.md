@@ -457,10 +457,10 @@ uses the command the config declares then, so you can correct a command that
 failed, and removing `on_change` or the entry drops it.
 
 Retries also work with [`mise bootstrap remote`](/bootstrap/remote.html), which
-unpacks the project into a new directory on each run: mise records such a config
-by its path within the project. Because another project sent to the host can have
-a config at the same path, removing `on_change` there stops the command but keeps
-the record, so adding `on_change` to that entry again runs it once. In
+unpacks the project into a new directory on each run: mise tells projects apart
+by their Git origin and their path in that repository, or by their path on the
+machine you run it from when there is no origin. If that changes, a command that
+was still pending is not retried. In
 [pull mode](/bootstrap/pull.html), a failed command fails the commit, and the
 retry of that commit runs it.
 

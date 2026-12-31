@@ -24,6 +24,19 @@ EOF
 
 write_config one "test -e $PWD/ok && echo two >>$runs"
 
+# a plan lists user services and Compose projects after the commands, as they run
+cat <<EOF >>mise.toml
+
+[bootstrap.services.agent]
+scope = "user"
+command = "true"
+
+[bootstrap.compose.app]
+project_dir = "$PWD"
+EOF
+assert "mise bootstrap plan --json | jq -r '[.resources[].id.kind | select(. == \"on-change\" or . == \"user-service\" or . == \"compose\")] | .[0:4] + (.[4:] | sort) | join(\" \")'" "on-change on-change on-change on-change compose user-service"
+write_config one "test -e $PWD/ok && echo two >>$runs"
+
 # neither a dry run, status, nor a plan runs anything
 assert_contains "mise bootstrap files apply --dry-run" "echo one >>$runs"
 assert_succeed "mise bootstrap files status"

@@ -12,8 +12,9 @@ description: "Show the state of the configured system files and directories"
 Show the state of the configured system files and directories
 
 Also lists each `on_change` command that is due with the action `run`:
-its file or directory would change, or an earlier apply changed it and the
-command has not succeeded since.
+its file or directory would change, or an earlier apply changed it and not
+all of its commands have succeeded since. They all run again then, also the
+ones that did succeed.
 
 ## Flags
 - **`-J --json`** — Output in JSON format

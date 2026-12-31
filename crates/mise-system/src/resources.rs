@@ -280,7 +280,12 @@ pub async fn plan(
     }
     let user_service_requests = super::user_services::requests_from_config(config)?;
     for status in super::user_services::status(&user_service_requests).await? {
-        plan.insert(status.plan())?;
+        let resource = status.plan();
+        let id = resource.id.clone();
+        plan.insert(resource)?;
+        for command in &on_change {
+            plan.add_ordering(&id, command.clone())?;
+        }
     }
     let firewall = if include_firewall {
         super::firewall::prepare_request_from_config(config)?
@@ -370,6 +375,9 @@ pub async fn plan(
         plan.insert(resource)?;
         for dependency in dependencies {
             plan.add_dependency(&id, dependency)?;
+        }
+        for command in &on_change {
+            plan.add_ordering(&id, command.clone())?;
         }
     }
     // macOS power settings, and the host checks bootstrap cannot converge,
