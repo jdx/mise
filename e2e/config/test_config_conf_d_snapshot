@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Model a helper publishing Git snapshots as global conf.d folders. Only the
+# selected snapshot should contribute tasks, dotfiles and bootstrap hooks.
+repo="$PWD/source"
+folders="$MISE_CONFIG_DIR/conf.d"
+mkdir -p "$repo/editor" "$folders/10-base"
+git -C "$repo" init -q -b main
+git -C "$repo" config user.email test@example.com
+git -C "$repo" config user.name "mise test"
+
+cat >"$folders/10-base/mise.work.toml" <<'TOML'
+[env]
+EDITOR_ORDER = "base"
+
+[bootstrap.hooks.final]
+run = 'echo base >> "$HOME/base-runs"'
+TOML
+echo first >"$repo/editor/profile"
+cat >"$repo/editor/mise.work.toml" <<'TOML'
+[env]
+EDITOR_ORDER = "editor"
+EDITOR_ROOT = "{{ config_root }}"
+
+[tasks.read-profile]
+run = "cat profile"
+
+[dotfiles]
+"~/.editor-profile" = { source = "profile", mode = "copy" }
+
+[bootstrap.hooks.post-packages]
+run = 'echo first >> "$HOME/hook-runs"'
+TOML
+git -C "$repo" add editor
+git -C "$repo" commit -qm first
+
+snapshot() {
+  local revision dest
+  revision=$(git -C "$repo" rev-parse HEAD)
+  dest="$MISE_DATA_DIR/snapshots/$revision"
+  mkdir -p "$dest"
+  git -C "$repo" archive "$revision:editor" | tar -x -C "$dest"
+  ln -s "$dest" "$folders/20-editor"
+}
+snapshot
+assert_not_contains "mise config ls" "mise.work.toml"
+assert "mise -E work env --json | jq -r .EDITOR_ROOT" "$folders/20-editor"
+assert "mise -E work env --json | jq -r .EDITOR_ORDER" "editor"
+assert_succeed "mise -E work bootstrap --yes"
+assert "cat ~/.editor-profile" "first"
+assert "cat ~/hook-runs" "first"
+assert "cat ~/base-runs" "base"
+
+# Moving the upstream branch has no effect until the helper changes the link.
+echo second >"$repo/editor/profile"
+sed '/^\[bootstrap/,$d' "$repo/editor/mise.work.toml" >"$repo/next"
+mv "$repo/next" "$repo/editor/mise.work.toml"
+git -C "$repo" commit -qam second
+assert "mise -E work run --skip-tools read-profile" "first"
+unlink "$folders/20-editor"
+snapshot
+assert "mise -E work run --skip-tools read-profile" "second"
+assert_succeed "mise -E work bootstrap --yes"
+assert "cat ~/.editor-profile" "second"
+assert "cat ~/hook-runs" "first"
+assert "cat ~/base-runs" "base
+base"
+
+unlink "$folders/20-editor"
+assert "mise -E work env --json | jq -r .EDITOR_ORDER" "base"
+assert_not_contains "mise -E work tasks ls" "read-profile"
