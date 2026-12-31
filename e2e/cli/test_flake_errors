@@ -125,15 +125,28 @@ export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 assert_fail_contains "mise nix eval" "cd '$(pwd -P)' && mise nix lock"
 assert_fail_contains "mise nix eval path:." "&& mise nix lock path:."
 
-# A flake.nix over the default limits fails while the project is read.
+# A trusted flake gets larger limits than jdix's default ones, which this flake.nix exceeds.
 mkdir ../large
 cd ../large || exit
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
-{
+# large TIMES: a flake.nix with a multiple of 1.1 million tokens.
+large() {
   echo '{ outputs = { self }: let unused = ['
-  printf '((((((((1)))))))) %.0s' {1..65536}
-  echo "]; in { packages.$system.default = derivation {"
-  echo "name = \"large\"; system = \"$system\"; builder = \"/never-built\"; }; }; }"
-} >flake.nix
-assert_fail_contains "mise nix eval" "Retry with --large-eval"
+  for ((n = 0; n < $1; n++)); do printf '((((((((1)))))))) %.0s' {1..65536}; done
+  echo "]; drv = derivation { name = \"large\"; system = \"$system\"; builder = \"/never-built\"; };"
+  echo "in { packages.$system.default = drv; devShells.$system.default = drv; }; }"
+}
+large 1 >flake.nix
+assert_fail_contains "env -u CI -u GITHUB_ACTIONS -u GITHUB_ACTION MISE_TRUSTED_CONFIG_PATHS=/nonexistent MISE_YES=0 mise nix eval" "untrusted flake project"
+assert_contains "mise nix eval" "large"
+# The option that used to raise the limits is still accepted.
 assert_contains "mise nix eval --large-eval" "large"
+printf '[flake]\nshell = "default"\n' >mise.toml
+for command in "mise nix build" "mise nix dev -- true" "mise exec --flake -- true" "mise install" "mise exec -- true"; do
+  assert_fail "$command"
+  assert_not_contains "$command 2>&1 || true" "too large"
+done
+large 6 >flake.nix
+for command in "mise nix eval --large-eval" "mise exec --flake -- true" "mise install"; do
+  assert_fail_contains "$command" "is too large for mise to evaluate. No option raises this limit"
+done

@@ -11,6 +11,7 @@ pub(crate) mod develop;
 mod evaluations;
 mod fetches;
 mod generation;
+mod git_source;
 #[cfg(target_os = "linux")]
 mod imports;
 mod inputs;
@@ -24,6 +25,7 @@ mod runtime;
 pub(super) use runtime::check_no_markers;
 mod separate;
 mod shallow;
+mod turns;
 
 pub use super::certificates::update as update_certificates;
 pub(super) use build::keep_tool;
@@ -74,7 +76,6 @@ use std::sync::Arc;
 /// Command-line selection and the only allowed generated inputs.
 pub struct Request {
     pub reference: String,
-    pub large_eval: bool,
     pub build_import: Vec<String>,
     /// Download sources the evaluated code locks itself. Off with
     /// --no-build or `nix.local_builds = false`: recorded fetches still
@@ -630,7 +631,6 @@ fn root_node(lock: &Path) -> String {
 fn explain(
     error: jdx_err::Report,
     project: &project::Project,
-    can_raise_limits: bool,
     (target, output): (Target, &str),
     suggestion: Option<Suggestion>,
 ) -> jdx_err::Report {
@@ -688,10 +688,9 @@ fn explain(
         debug!("{error:#}");
         return err!("{}", advice::import(import, project, &dir, target, output));
     }
-    if can_raise_limits && text.contains("evaluator limits") {
+    if text.contains("evaluator limits") {
         return error.wrap_err(format!(
-            "the flake in {} needs a larger evaluation. Retry with --large-eval, which can use \
-             over 4 GiB of memory",
+            "the flake in {} is too large for mise to evaluate. No option raises this limit",
             display_path(&dir)
         ));
     }
@@ -824,7 +823,6 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
     tokio::task::spawn_blocking(move || {
         let Request {
             reference,
-            large_eval,
             build_import,
             downloads,
             prompt_trust,
@@ -845,10 +843,10 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             (&project, output),
             target,
             Evaluation {
-                large_eval,
+                // The user trusts the project, so it may use the memory that a large one needs.
+                profile: ClosureProfile::Nixpkgs,
                 build_import,
                 downloads,
-                prompt_trust,
                 grants,
             },
             preflight,
@@ -861,10 +859,11 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
 
 /// How to evaluate a project that may be evaluated.
 struct Evaluation {
-    large_eval: bool,
+    /// The limits. Those of [ClosureProfile::Nixpkgs] are for a project that the user trusts,
+    /// and such evaluations take turns.
+    profile: ClosureProfile,
     build_import: Vec<String>,
     downloads: bool,
-    prompt_trust: bool,
     grants: Option<shallow::Grants>,
 }
 
@@ -885,21 +884,14 @@ fn evaluate_project<T, A>(
     ) -> Result<T>,
 ) -> Result<T> {
     let Evaluation {
-        large_eval,
+        profile,
         build_import,
         downloads,
-        prompt_trust,
         grants,
     } = options;
     let system = system()?;
-    let profile = if large_eval {
-        ClosureProfile::Nixpkgs
-    } else {
-        ClosureProfile::Standard
-    };
-    // `--flake` has no --large-eval, and it alone prompts for trust.
-    let can_raise_limits = !large_eval && !prompt_trust;
-    let explained = |error| explain(error, project, can_raise_limits, (target, output), None);
+    let turn = || (profile == ClosureProfile::Nixpkgs).then(turns::take);
+    let explained = |error| explain(error, project, (target, output), None);
     let mut root = project.snapshot(profile).map_err(explained)?;
     separate::accept(&mut root);
     let root = root;
@@ -908,13 +900,7 @@ fn evaluate_project<T, A>(
     let failed = |error: jdix_nix_build::BuildError| {
         show_separate();
         let suggestion = root.suggestion(&error);
-        explain(
-            error.into(),
-            project,
-            can_raise_limits,
-            (target, output),
-            suggestion,
-        )
+        explain(error.into(), project, (target, output), suggestion)
     };
     if let Some(grants) = &grants {
         grants.check_root(&root)?;
@@ -951,6 +937,7 @@ fn evaluate_project<T, A>(
     let resolved = if let Some(grants) = grants {
         fresh.set(true);
         let offline = Settings::get().offline();
+        let _turn = turn();
         let inputs = verify_inputs()?;
         let resolved = root.resolve_with_sources_trusted_with_fetches(
             &inputs,
@@ -1008,10 +995,12 @@ fn evaluate_project<T, A>(
                 &root,
                 (system, selection),
                 downloads,
+                turn,
                 evaluate,
             )?
         } else {
             // The approvals are for this run only.
+            let _turn = turn();
             let traced = evaluate()?;
             let reads = evaluations::Reads::new(traced.reads());
             (traced.into_resolved(), reads)
@@ -1033,11 +1022,16 @@ fn evaluate_project<T, A>(
     )
 }
 
+/// Whether the ignored `nixConfig` settings `names` include binary caches. Which ones isn't
+/// known here, and it can be cache.nixos.org alone.
+fn names_caches(names: &[&str]) -> bool {
+    names.iter().any(|name| name.ends_with("substituters"))
+}
+
 /// What it means that mise does not use the settings `names` of a flake's `nixConfig`.
 fn ignored_settings(names: &[&str]) -> String {
-    let caches = (names.iter()).any(|name| name.ends_with("substituters"));
-    let effect = if caches {
-        ". Only cache.nixos.org is used, so mise has to build what only the flake's own cache has"
+    let effect = if names_caches(names) {
+        ". Only cache.nixos.org is used, so mise has to build what only another cache has"
     } else {
         ""
     };
@@ -1057,7 +1051,7 @@ mod ignored_settings_tests {
             ignored_settings(&["extra-substituters", "extra-trusted-public-keys"]),
             "mise ignores the flake's `nixConfig` settings extra-substituters, \
              extra-trusted-public-keys. Only cache.nixos.org is used, so mise has to build what \
-             only the flake's own cache has"
+             only another cache has"
         );
         assert_eq!(
             ignored_settings(&["sandbox"]),

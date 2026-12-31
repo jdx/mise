@@ -99,6 +99,14 @@ pub fn hint_enabled(id: &str) -> bool {
         .any(|hint| hint == id || hint == "*")
 }
 
+/// Show a hint again that was shown before: what it named was solved since.
+#[cfg(all(nix_store, target_os = "macos"))]
+pub fn forget(id: &str) {
+    if DISPLAYED_HINTS.lock().unwrap().remove(id) {
+        let _ = std::fs::remove_file(HINTS_DIR.join(id));
+    }
+}
+
 pub fn should_display_hint(id: &str) -> bool {
     if !hint_enabled(id) {
         return false;
