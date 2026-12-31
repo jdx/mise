@@ -53,7 +53,9 @@ echo "=== the others never end ==="
 hold 600
 # A saved evaluation needs no turn, and neither does the prompt.
 assert_not_contains "mise nix eval 2>&1" "$said"
-assert_contains "MISE_FLAKE=. timeout 10 mise hook-env -s bash 2>&1" "is not prepared"
+# Not in an assertion's own shell, which lacks the timeout function for macOS.
+out=$(MISE_FLAKE=. timeout 10 mise hook-env -s bash 2>&1) || fail "the prompt failed: $out"
+assert_contains_text "$out" "is not prepared"
 flake second
 export MISE_NIX_TEST_TURN_LIMIT=4
 SECONDS=0
