@@ -12,14 +12,16 @@ SPEC.loader.exec_module(check)
 
 
 class CheckCrateTests(unittest.TestCase):
-    def problems(self, files, packaged=()):
+    def problems(self, files, packaged=(), root_file="src/lib.rs"):
         """Check a crate whose package holds its Rust files and `packaged`."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for name, content in files.items():
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text(content)
-            found = check.check_crate(root, {*files, *packaged})
+            found = check.check_crate(
+                root, {*files, *packaged}, [root / root_file]
+            )
             return [
                 (file.relative_to(root).as_posix(), line) for file, line, _ in found
             ]
@@ -69,7 +71,7 @@ fn f<'a>(x: &'a str) { include_str!("missing.txt"); }
         include = 'include_str!("missing.txt");'
         files = {
             "src/lib.rs": "#[cfg(test)]\nmod tests;\nmod real;",
-            "src/tests.rs": include,
+            "src/tests.rs": "mod deep;" + include,
             "src/tests/deep.rs": include,
             "src/real.rs": '#[cfg(test)]\n#[path = "real_checks.rs"]\nmod t;' + include,
             "src/real_checks.rs": include,
@@ -87,6 +89,40 @@ fn f<'a>(x: &'a str) { include_str!("missing.txt"); }
         self.assertEqual(
             self.problems(files), [("src/shared.rs", 1), ("src/shared/child.rs", 1)]
         )
+
+    def test_nested_block_comment(self):
+        source = '/* outer /* inner */ " */\ninclude_str!("missing.txt");'
+        self.assertEqual(self.problems({"src/lib.rs": source}), [("src/lib.rs", 2)])
+
+    def test_shared_module_of_a_custom_crate_root(self):
+        files = {
+            "src/tool.rs": 'mod shared;\n#[cfg(test)]\n#[path = "shared.rs"]\nmod copy;',
+            "src/shared.rs": 'include_str!("missing.txt");',
+        }
+        self.assertEqual(
+            self.problems(files, root_file="src/tool.rs"), [("src/shared.rs", 1)]
+        )
+
+    def test_shared_module_inside_an_inline_module(self):
+        files = {
+            "src/lib.rs": """
+mod outer { mod shared; }
+#[cfg(test)]
+#[path = "outer/shared.rs"]
+mod copy;
+""",
+            "src/outer/shared.rs": 'include_str!("missing.txt");',
+        }
+        self.assertEqual(self.problems(files), [("src/outer/shared.rs", 1)])
+
+    def test_test_module_of_a_platform_module(self):
+        files = {
+            "src/lib.rs": '#[cfg_attr(windows, path = "sys_windows.rs")]\nmod sys;',
+            "src/sys.rs": "",
+            "src/sys_windows.rs": "#[cfg(test)]\nmod tests;",
+            "src/tests.rs": 'include_str!("missing.txt");',
+        }
+        self.assertEqual(self.problems(files), [])
 
 
 if __name__ == "__main__":

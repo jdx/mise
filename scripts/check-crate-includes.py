@@ -20,12 +20,11 @@ import sys
 from pathlib import Path
 
 # Comments and literals, so that braces and macro names in them are not code.
-# Block comments nest in Rust; none here do, and one that did would only leave
-# extra text to scan.
+# Of a block comment this matches only the start, since they nest.
 TOKEN = re.compile(
     r"""
     //[^\n]*
-    | /\*.*?\*/
+    | (?P<block>/\*)
     | \b[bc]?r(?P<hashes>\#*)".*?"(?P=hashes)
     | \b[bc]?"(?:\\.|[^"\\])*"
     | "(?:\\.|[^"\\])*"
@@ -39,7 +38,9 @@ MODULE = re.compile(
     r"(?P<attributes>(?:#\[[^\]]*\]\s*)*)"
     r"(?:\bpub(?:\([^)]*\))?\s+)?\bmod\s+(?:r#)?(?P<name>\w+)\s*;"
 )
+INLINE_MODULE = re.compile(r"\bmod\s+(?:r#)?(\w+)\s*(?=\{)")
 PATH = re.compile(r'#\[path\s*=\s*"([^"]+)"\]')
+CFG_PATH = re.compile(r'#\[cfg_attr\([^\]]*\bpath\s*=\s*"([^"]+)"')
 MACRO = re.compile(r"\binclude(?:_str|_bytes)?!\s*[(\[{]")
 LITERAL = re.compile(r'\s*"([^"\\]*)"\s*,?\s*[)\]}]')
 MANIFEST_DIR = re.compile(
@@ -50,7 +51,21 @@ OUT_DIR = re.compile(r'\s*concat!\(\s*env!\(\s*"OUT_DIR"\s*\)')
 
 def mask(source):
     """Blank out comments and literals, keeping every offset."""
-    return TOKEN.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+    parts = []
+    at = 0
+    while match := TOKEN.search(source, at):
+        end = match.end()
+        if match["block"]:
+            depth = 1
+            while depth and (edge := re.compile(r"/\*|\*/").search(source, end)):
+                depth += 1 if edge[0] == "/*" else -1
+                end = edge.end()
+            if depth:
+                end = len(source)
+        parts.append(source[at : match.start()])
+        parts.append(re.sub(r"[^\n]", " ", source[match.start() : end]))
+        at = end
+    return "".join(parts) + source[at:]
 
 
 def item_end(code, start):
@@ -76,7 +91,8 @@ def scan(source):
 
     An include is (line, kind, path) where kind is "file" for a path relative to
     the source file, "manifest" for one relative to the crate, or "unknown". A
-    module is (name, `#[path]` or None, whether it is only for tests) for each
+    module is (enclosing inline modules, name, `path` attributes, whether the
+    name's own file can be used too, whether it is only for tests) for each
     `mod name;`.
     """
     code = mask(source)
@@ -90,10 +106,24 @@ def scan(source):
     def in_test(at):
         return any(start <= at < end for start, end in skipped)
 
+    inline = [
+        (match.end(), item_end(code, match.end()), match[1])
+        for match in INLINE_MODULE.finditer(code)
+    ]
     modules = []
     for match in MODULE.finditer(code):
-        path = PATH.search(source[slice(*match.span("attributes"))])
-        modules.append((match["name"], path and path[1], in_test(match.start("name"))))
+        at = match.start("name")
+        attributes = source[slice(*match.span("attributes"))]
+        fixed = PATH.findall(attributes)
+        modules.append(
+            (
+                [name for start, end, name in inline if start < at < end],
+                match["name"],
+                fixed or CFG_PATH.findall(attributes),
+                not fixed,
+                in_test(at),
+            )
+        )
 
     includes = []
     for match in MACRO.finditer(code):
@@ -109,48 +139,49 @@ def scan(source):
     return includes, modules
 
 
-def module_paths(file, name, path):
-    """Where the module `name` declared in `file` can live, and its children."""
-    if path:
-        target = file.parent / path
-        return [target, target.with_suffix("")]
-    parent = file.parent
-    if file.name not in ("mod.rs", "lib.rs", "main.rs"):
-        parent = parent / file.stem
-    return [parent / f"{name}.rs", parent / name]
+def reach(roots, modules, tests):
+    """Return the files that the crate roots pull in with `mod name;`.
+
+    With `tests`, this includes the modules that only tests use.
+    """
+    # Whether a file's modules are next to it, as for `mod.rs`, or in a directory
+    # named after it. Which one depends on how the file itself is declared.
+    pending = [(root, True) for root in roots]
+    seen = set()
+    while pending:
+        file, beside = item = pending.pop()
+        if item in seen or file not in modules:
+            continue
+        seen.add(item)
+        children = file.parent if beside else file.with_suffix("")
+        for inline, name, paths, by_name, test in modules[file]:
+            if test and not tests:
+                continue
+            directory = children.joinpath(*inline)
+            for path in paths:
+                base = directory if inline else file.parent
+                pending.append((Path(os.path.normpath(base / path)), True))
+            if by_name:
+                pending.append((directory / f"{name}.rs", False))
+                pending.append((directory / name / "mod.rs", True))
+    return {file for file, _ in seen}
 
 
-def check_crate(root, packaged):
-    """Return a problem for each embedded file that `packaged` lacks."""
+def check_crate(root, packaged, roots):
+    """Return a problem for each embedded file that `packaged` lacks.
+
+    `roots` are the files Cargo compiles for the library, binaries and build
+    script.
+    """
     scanned = {}
-    children = {}
-    tests = set()
+    modules = {}
     for name in sorted(packaged):
         if name.endswith(".rs") and (root / name).is_file():
             file = root / name
-            includes, modules = scan(file.read_text(encoding="utf-8"))
-            scanned[file] = includes
-            children[file] = []
-            for module, path, test in modules:
-                paths = module_paths(file, module, path)
-                if test:
-                    tests.update(paths)
-                else:
-                    children[file] += [paths[0], paths[1] / "mod.rs"]
+            scanned[file], modules[file] = scan(file.read_text(encoding="utf-8"))
 
-    # A file can be a test module in one place and a normal one in another, so
-    # follow the normal declarations from the files that are not tests.
-    shipped = {
-        file
-        for file in scanned
-        if file not in tests and tests.isdisjoint(file.parents)
-    }
-    pending = list(shipped)
-    while pending:
-        for child in children[pending.pop()]:
-            if child in scanned and child not in shipped:
-                shipped.add(child)
-                pending.append(child)
+    # A file that neither finds is checked too, in case a macro declares it.
+    only_tests = reach(roots, modules, True) - reach(roots, modules, False)
 
     problems = []
     for file, includes in scanned.items():
@@ -158,7 +189,7 @@ def check_crate(root, packaged):
         # Cargo builds these directories only for tests and benchmarks.
         if relative.parts[0] in ("tests", "benches", "examples"):
             continue
-        if file not in shipped:
+        if file in only_tests:
             continue
         for line, kind, path in includes:
             if kind == "unknown":
@@ -193,9 +224,13 @@ def main():
         )
         checked += 1
         manifest = Path(package["manifest_path"])
-        for file, line, problem in check_crate(
-            manifest.parent, set(listing.replace("\\", "/").splitlines())
-        ):
+        roots = [
+            Path(target["src_path"])
+            for target in package["targets"]
+            if not {"test", "bench", "example"} & set(target["kind"])
+        ]
+        files = set(listing.replace("\\", "/").splitlines())
+        for file, line, problem in check_crate(manifest.parent, files, roots):
             failed = True
             print(
                 f"{file.relative_to(workspace)}:{line}: {package['name']} {problem}",
