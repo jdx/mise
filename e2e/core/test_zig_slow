@@ -39,5 +39,7 @@ mkdir -p "$MISE_CACHE_DIR/zig"
 echo "http://127.0.0.1:$(cat port)" >"$MISE_CACHE_DIR/zig/community-mirrors.txt"
 output=$(MISE_DEBUG=1 mise install zig@0.14.1 2>&1) || fail "$output"
 [[ $output == *"gave up on http://127.0.0.1"* ]] || fail "the dead mirror was not given up on: $output"
-[[ $output != *"attempt 1 failed"* ]] || fail "the dead mirror was retried: $output"
+if grep -E 'HTTP GET http://127\.0\.0\.1:.* attempt [0-9]+ failed' <<<"$output"; then
+  fail "the dead mirror was retried"
+fi
 assert "mise x zig@0.14.1 -- zig version" "0.14.1"

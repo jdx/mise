@@ -5973,7 +5973,8 @@ Every download is verified against the Zig Software Foundation's signing key,
 so a mirror cannot alter it.
 
 mise tries the mirrors in random order, each one once, and moves on when one
-fails or sends almost nothing for a third of [`http_timeout`](#http_timeout)
+fails or sends almost nothing for a third of
+[`http_timeout`](/configuration/settings.html#http_timeout)
 (10 seconds by default). When every mirror fails, mise downloads from
 ziglang.org.
 
