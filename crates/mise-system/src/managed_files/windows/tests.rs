@@ -5,6 +5,7 @@ use mise_config::managed_files::AclAccess;
 use super::*;
 use crate::managed_files::{ManagedDirectoryRequest, ManagedFileRequest, ManagedState};
 use crate::resources::{ResourceAction, ResourceOrigin};
+use crate::windows_security::AccessList;
 
 const SYSTEM: &str = "S-1-5-18";
 const ADMINISTRATORS: &str = "S-1-5-32-544";
@@ -1196,4 +1197,110 @@ fn a_replaced_file_that_cannot_be_opened_does_not_stop_the_plan() {
         assert!(error.contains("Run as administrator"), "{error}");
         assert!(fs::symlink_metadata(&top).unwrap().is_file());
     }
+}
+
+#[test]
+fn a_directory_that_became_a_link_is_not_walked_through() {
+    let temp = tempfile::tempdir().unwrap();
+    let (real, other) = (temp.path().join("real"), temp.path().join("other"));
+    fs::create_dir_all(real.join("sub")).unwrap();
+    fs::create_dir_all(other.join("sub")).unwrap();
+    let held = hold(&real).unwrap();
+    assert!(hold_in(&held, &real.join("sub")).unwrap().is_some());
+    assert!(hold_in(&held, &real.join("missing")).unwrap().is_none());
+    // As if `real` led to `other` since it was held
+    let error = hold_in(&held, &other.join("sub")).unwrap_err();
+    assert!(error.downcast_ref::<UntrustedLink>().is_some(), "{error:?}");
+}
+
+#[test]
+fn a_new_file_is_protected_like_any_other() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    let handle = open_no_follow(&parent, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+    // The parent passes nothing on, or full access for everyone.
+    for entries in ["", "(A;OICIIO;FA;;;WD)"] {
+        let list = DesiredSecurity {
+            owner: None,
+            access: Some(AccessList::of_user_and("FA", entries)),
+        };
+        set_security(&handle, &list).unwrap();
+        let (ours, plain) = (parent.join("ours"), parent.join("plain"));
+        write_file(&ours, b"content", None, None, false).unwrap();
+        fs::write(&plain, "content").unwrap();
+        // Writing it again keeps the list.
+        for content in ["content", "new"] {
+            write_file(&ours, content.as_bytes(), None, None, false).unwrap();
+            assert_eq!(
+                format!("{:?}", security(&ours)),
+                format!("{:?}", security(&plain))
+            );
+            assert_eq!(fs::read_to_string(&ours).unwrap(), content);
+        }
+        fs::remove_file(&ours).unwrap();
+        fs::remove_file(&plain).unwrap();
+    }
+}
+
+#[test]
+fn a_tree_that_an_earlier_change_hides_is_not_removable() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("parent");
+    let tree = parent.join("tree");
+    fs::create_dir_all(&tree).unwrap();
+    let user = Sid::current_user().unwrap();
+    let everything = DesiredSecurity {
+        owner: None,
+        access: Some(AccessList::of_user_and(
+            "FA",
+            &format!("(A;OICIIO;FA;;;{})", user.as_str()),
+        )),
+    };
+    let handle = open_no_follow(&parent, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+    set_security(&handle, &everything).unwrap();
+    // Its own entry allows removing it, but not listing it. The rest it inherits.
+    let own = DesiredSecurity {
+        owner: None,
+        access: Some(AccessList::inherited_and("0x130080")),
+    };
+    let tree_handle = open_no_follow(&tree, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+    set_security(&tree_handle, &own).unwrap();
+    drop(tree_handle);
+    assert!(fs::read_dir(&tree).is_ok());
+
+    let mut removal = request(&tree, None);
+    removal.directory = true;
+    removal.check_metadata = false;
+    removal.recursive = true;
+    let now = inspect_path(removal.clone()).unwrap();
+    let mut planned = PlannedDirectories::default();
+    assert!(!change_needs_elevation(&removal, &now, &planned).unwrap());
+
+    let system_only = Acl::from([(SYSTEM.to_string(), AclAccess::Full)]);
+    let mut above = request(&parent, None);
+    above.directory = true;
+    above.acl = Some(system_only.clone());
+    planned.add(&above, &inspect_path(above.clone()).unwrap());
+    assert_eq!(
+        change_needs_elevation(&removal, &now, &planned).unwrap(),
+        !is_elevated()
+    );
+    if is_elevated() {
+        return;
+    }
+
+    let before = format!("{:?}", security(&parent));
+    let mut remove = declared_directory(&tree, None);
+    remove.state = ManagedState::Absent;
+    remove.recursive = true;
+    let mut directories = [declared_directory(&parent, Some(system_only)), remove];
+    crate::managed_files::inspect_requests(&mut [], &mut directories).unwrap();
+    let error =
+        crate::managed_files::apply_labeled(&[], &directories, "test", &[], false, true, true)
+            .unwrap_err()
+            .to_string();
+    assert!(error.contains("Run as administrator"), "{error}");
+    assert_eq!(format!("{:?}", security(&parent)), before);
+    assert!(tree.exists());
 }

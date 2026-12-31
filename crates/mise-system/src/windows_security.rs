@@ -373,6 +373,7 @@ pub(crate) struct AccessList {
 
 impl AccessList {
     /// Only what the parent directory passes on.
+    #[cfg(test)]
     pub(crate) fn inherited() -> Self {
         Self {
             sddl: "D:".into(),
@@ -390,6 +391,16 @@ impl AccessList {
                     format!("{sddl}(A;{flags};{:#x};;;{sid})", access_mask(*access))
                 }),
             protected: true,
+        }
+    }
+
+    /// The rights for this user, next to what the directory passes on.
+    #[cfg(test)]
+    pub(crate) fn inherited_and(rights: &str) -> Self {
+        let Sid(user) = Sid::current_user().unwrap();
+        Self {
+            sddl: format!("D:(A;;{rights};;;{user})"),
+            protected: false,
         }
     }
 
@@ -966,14 +977,27 @@ pub(crate) fn create_private_file(
     flags: u32,
 ) -> io::Result<File> {
     let descriptor = Descriptor::from_sddl(OWNER_ONLY)?;
+    create_new_file(path, access, share, flags, Some(&descriptor))
+}
+
+/// Create a file, protected as given, or else as Windows protects any new file: with what the
+/// directory passes on, or with this user's default list if that is nothing.
+fn create_new_file(
+    path: &Path,
+    access: u32,
+    share: u32,
+    flags: u32,
+    descriptor: Option<&Descriptor>,
+) -> io::Result<File> {
     let path = verbatim(path)?;
+    let attributes = descriptor.map(Descriptor::attributes);
     // SAFETY: the path is NUL-terminated and the attributes live for the call
     let handle = unsafe {
         CreateFileW(
             path.as_ptr(),
             access,
             share,
-            &descriptor.attributes(),
+            attributes.as_ref().map_or(null(), std::ptr::from_ref),
             CREATE_NEW,
             flags | FILE_FLAG_BACKUP_SEMANTICS,
             null_mut(),
@@ -984,6 +1008,11 @@ pub(crate) fn create_private_file(
     }
     // SAFETY: the handle is new, open, and owned by nothing else
     Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// Create a file that is protected as any other new file in its directory.
+pub(crate) fn create_ordinary_file(path: &Path, access: u32, share: u32) -> io::Result<File> {
+    create_new_file(path, access, share, 0, None)
 }
 
 /// Create a directory that only its owner can open.

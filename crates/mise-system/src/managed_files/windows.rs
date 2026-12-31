@@ -30,8 +30,8 @@ use super::{
     content_matches_declared, is_permission_denied, validate_privileged_target,
 };
 use crate::windows_security::{
-    AccessList, BackupPrivileges, DELETE, DesiredSecurity, ExpectedSecurity, FileSecurity,
-    READ_CONTROL, SHARE_ALL, Sid, WRITE_DAC, WRITE_OWNER, check, create_private_directory,
+    BackupPrivileges, DELETE, DesiredSecurity, ExpectedSecurity, FileSecurity, READ_CONTROL,
+    SHARE_ALL, Sid, WRITE_DAC, WRITE_OWNER, check, create_ordinary_file, create_private_directory,
     create_private_file, is_elevated, link_is_untrusted, may_open, open_no_follow, resolve,
     set_security, verbatim,
 };
@@ -258,13 +258,8 @@ fn walk(path: &Path) -> Result<Walk> {
     held.push(hold(&directory)?);
     while let Some(name) = missing.front() {
         let next = directory.join(name);
-        let handle = match hold(&next) {
-            Ok(handle) => handle,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-            Err(error) => {
-                return Err(error)
-                    .wrap_err_with(|| format!("failed to open directory {}", next.display()));
-            }
+        let Some(handle) = hold_in(held.last().expect("the root is held"), &next)? else {
+            break;
         };
         missing.pop_front();
         let file_type = handle.metadata()?.file_type();
@@ -296,6 +291,23 @@ fn walk(path: &Path) -> Result<Walk> {
         directory,
         missing,
     })
+}
+
+/// Hold what `path` names in the held `directory`, or `None` when there is nothing. While it was
+/// empty, `directory` could become a link, and `path` would then lead out of it. It is not empty
+/// any more once this is held.
+fn hold_in(directory: &File, path: &Path) -> Result<Option<File>> {
+    let handle = match hold(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        handle => {
+            handle.wrap_err_with(|| format!("failed to open directory {}", path.display()))?
+        }
+    };
+    if !is_in(&handle, directory)? {
+        let link = path.parent().unwrap_or(path);
+        return Err(UntrustedLink(link.to_path_buf()).into());
+    }
+    Ok(Some(handle))
 }
 
 fn hold(directory: &Path) -> io::Result<File> {
@@ -363,7 +375,7 @@ impl Parent {
         .wrap_err_with(|| format!("failed to write in {}", walk.directory.display()))?;
         // The directory was still empty and could become a link until the anchor existed.
         let held = walk.held.last().expect("a walk opens the root");
-        if final_path(&anchor)?.parent() != Some(final_path(held)?.as_path()) {
+        if !is_in(&anchor, held)? {
             return Err(UntrustedLink(walk.directory).into());
         }
         Ok(Self {
@@ -396,6 +408,11 @@ impl Parent {
 
 fn temporary_name() -> String {
     format!(".mise-{:016x}.tmp", rand::random::<u64>())
+}
+
+/// Whether the entry behind `child` really is in the directory behind `directory`.
+fn is_in(child: &File, directory: &File) -> io::Result<bool> {
+    Ok(final_path(child)?.parent() == Some(final_path(directory)?.as_path()))
 }
 
 /// Where the file behind a handle really is.
@@ -512,16 +529,21 @@ struct TemporaryFile {
 }
 
 impl TemporaryFile {
-    fn create(parent: &Path, set_owner: bool) -> io::Result<Self> {
+    /// Only its owner can open it if it is to get another access list.
+    fn create(parent: &Path, security: &DesiredSecurity) -> io::Result<Self> {
         let access = WRITE_DATA
             | READ_ATTRIBUTES
             | READ_CONTROL
             | DELETE
             | WRITE_DAC
             | SYNCHRONIZE
-            | if set_owner { WRITE_OWNER } else { 0 };
+            | security.owner.as_ref().map_or(0, |_| WRITE_OWNER);
+        let path = parent.join(temporary_name());
         Ok(Self {
-            file: create_private_file(&parent.join(temporary_name()), access, SHARE_ALL, 0)?,
+            file: match &security.access {
+                Some(_) => create_private_file(&path, access, SHARE_ALL, 0)?,
+                None => create_ordinary_file(&path, access, SHARE_ALL)?,
+            },
             renamed: false,
         })
     }
@@ -640,8 +662,7 @@ fn replace_file(
         Some(_) if !replace => bail!("refusing to replace non-file path: {}", path.display()),
         other => other,
     };
-    security.access.get_or_insert_with(AccessList::inherited);
-    let mut temporary = TemporaryFile::create(&parent.directory, security.owner.is_some())?;
+    let mut temporary = TemporaryFile::create(&parent.directory, &security)?;
     set_security(&temporary.file, &security)
         .wrap_err_with(|| format!("failed to set permissions on {}", path.display()))?;
     temporary.file.write_all(content)?;
@@ -904,7 +925,7 @@ fn open_child(directory: &File, path: &Path) -> Result<Option<File>> {
         Err(error) if is_not_found(&error) => return Ok(None),
         child => child?,
     };
-    if final_path(&child)?.parent() != Some(final_path(directory)?.as_path()) {
+    if !is_in(&child, directory)? {
         bail!("{} changed while it was being removed", path.display());
     }
     Ok(Some(child))
@@ -955,7 +976,7 @@ pub(super) fn inspect_path(request: PrivilegedPathInspection) -> Result<PathInsp
     if let Some(walk) = &held {
         // An empty directory can become a link while it is held.
         let directory = walk.held.last().expect("a walk opens the root");
-        if final_path(&entry.file)?.parent() != Some(final_path(directory)?.as_path()) {
+        if !is_in(&entry.file, directory)? {
             return Ok(PathInspection::UntrustedParent {
                 symlink: walk.directory.clone(),
             });
@@ -1249,6 +1270,10 @@ pub(super) fn change_needs_elevation(
 
 /// Whether this user may remove everything in `directory`.
 fn tree_is_removable(directory: &Path, planned: &PlannedDirectories) -> Result<bool> {
+    // An earlier change may take away the right to list it, which it still gives now.
+    if !planned.allow(directory, READ_DATA)? {
+        return Ok(false);
+    }
     let children = match fs::read_dir(directory) {
         Ok(children) => children,
         Err(error) => return Ok(error.kind() != io::ErrorKind::PermissionDenied),
