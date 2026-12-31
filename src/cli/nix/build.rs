@@ -86,8 +86,8 @@ pub(super) struct Build {
 pub(super) struct Approvals {
     /// Never build: use the signed cache, and fail, naming what is missing. Like
     /// nix.local_builds = false. To evaluate the flake, mise still downloads
-    /// sources that its code pins by hash or Git commit, from hosts that the code
-    /// chooses
+    /// pinned sources if it can check their contents, from hosts that the
+    /// flake's code chooses
     #[usage(long)]
     pub(super) no_build: bool,
 

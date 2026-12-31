@@ -111,7 +111,7 @@ cat >flake.nix <<NIX
       git-folder = git "folder" "$commit";
       git-commit = git "commit" "$commit";
       git-missing = git "missing" "$commit";
-      git-pointer = git "lfs" "$commit";
+      git-pointer = git "pointer" "$commit";
       git-submodule = git "badsub" "$badsub";
       git-lfs = package "e2e-\${read (builtins.fetchGit { url = "https://github.com/o/good"; rev = "$commit"; lfs = true; })}";
       git-branch = package "e2e-\${read (builtins.fetchGit { url = "https://github.com/o/good"; ref = "main"; })}";
@@ -123,14 +123,24 @@ cat >flake.nix <<NIX
 NIX
 printf '{"nodes":{"root":{}},"root":"root","version":7}' >flake.lock
 
-# requests COMMAND TEXT PATH...: the command fails with the text, after exactly these requests,
-# or "none". An empty text wouldn't be compared.
+# requests COMMAND TEXT REQUEST...: the command fails with the text, after exactly these
+# requests in any order, each as often as it is named here, or after "none". An empty text
+# wouldn't be compared. Only the hash in the name of a narinfo is left out.
 requests() {
   local command=$1 text=$2
   shift 2
   : >../proxy/requests
   assert_fail_contains "$command" "$text"
-  assert "sed 's| HTTP.*||; s|^[A-Z]* .*/||; s|.*narinfo|narinfo|' ../proxy/requests | sort -u | xargs | sed 's/^$/none/'" "$*"
+  assert "sed 's| HTTP/.*||; s|/[a-z0-9]*[.]narinfo|/narinfo|' ../proxy/requests | sort | paste -sd, - | sed 's/^$/none/'" \
+    "$(printf '%s\n' "$@" | sort | paste -sd, -)"
+}
+# git_requests NAME...: set $git to what downloading each repository o/NAME once requests.
+git_requests() {
+  local name
+  git=()
+  for name in "$@"; do
+    git+=("GET /o/$name/info/refs?service=git-upload-pack" "POST /o/$name/git-upload-pack")
+  done
 }
 no_build=("mise nix build --no-build path:.#" "MISE_NIX_LOCAL_BUILDS=0 mise nix build path:.#")
 
@@ -146,38 +156,41 @@ done
 
 for build in "${no_build[@]}"; do
   rm -rf "$MISE_CACHE_DIR"
-  requests "$build""tarball" "e2e-one is missing from the signed Nix cache" narinfo tarball.tar.gz
-  requests "$build""tree" "e2e-two is missing from the signed Nix cache" narinfo tree.tar.gz
+  requests "$build""tarball" "e2e-one is missing from the signed Nix cache" "GET /narinfo" "GET /tarball.tar.gz"
+  requests "$build""tree" "e2e-two is missing from the signed Nix cache" "GET /narinfo" "GET /tree.tar.gz"
   # They are recorded now.
-  requests "$build""tree" "e2e-two is missing from the signed Nix cache" narinfo
-  requests "$build""wrong" "SHA-256 mismatch" other.tar.gz
+  requests "$build""tree" "e2e-two is missing from the signed Nix cache" "GET /narinfo"
+  requests "$build""wrong" "SHA-256 mismatch" "GET /other.tar.gz"
   requests "$build""unpinned" "doesn't fetch unlocked input" none
   requests "$build""address" "127.0.0.1" none
   requests "$build""http" "HTTPS" none
-  requests "$build""redirect-http" "HTTPS" to-http.tar.gz
-  requests "$build""redirect-private" "10.0.0.1" to-private.tar.gz
-  requests "$build""file" "e2e-fixed is missing from the signed Nix cache" fixed narinfo
-  requests "$build""file-wrong" "SHA-256 mismatch" tree.tar.gz
+  requests "$build""redirect-http" "HTTPS" "GET /to-http.tar.gz"
+  requests "$build""redirect-private" "10.0.0.1" "GET /to-private.tar.gz"
+  requests "$build""file" "e2e-fixed is missing from the signed Nix cache" "GET /fixed" "GET /narinfo"
+  requests "$build""file-wrong" "SHA-256 mismatch" "GET /tree.tar.gz"
   requests "$build""file-unpinned" "requires a 'sha256' argument" none
   # The code can put into the URL what it reads from the project.
-  requests "$build""project" "404" "x?private"
+  requests "$build""project" "404" "GET /x?private"
   # HTTPS alone vouches for the archive of a GitHub commit.
   requests "$build""github" "github:o/r/$rev has no content hash" none
   requests "$build""github-flake" "?narHash=" none
-  requests "$build""github-hash" "e2e-one is missing from the signed Nix cache" "$rev.tar.gz" narinfo
-  requests "$build""github-wrong" "SHA-256 mismatch" "$rev.tar.gz"
+  requests "$build""github-hash" "e2e-one is missing from the signed Nix cache" "GET /o/r/archive/$rev.tar.gz" "GET /narinfo"
+  requests "$build""github-wrong" "SHA-256 mismatch" "GET /o/r/archive/$rev.tar.gz"
   # The ID of a Git commit covers all that is in it.
-  git=(git-upload-pack "refs?service=git-upload-pack")
-  requests "$build""git" "e2e-git-sub-version is missing from the signed Nix cache" git-upload-pack narinfo "refs?service=git-upload-pack"
+  git_requests good sub
+  requests "$build""git" "e2e-git-sub-version is missing from the signed Nix cache" "${git[@]}" "GET /narinfo"
   for changed in file folder missing pointer; do
+    git_requests "$changed"
     requests "$build""git-$changed" "git pack is missing a tree object" "${git[@]}"
   done
+  git_requests commit
   requests "$build""git-commit" "git pack does not contain the locked rev" "${git[@]}"
+  git_requests badsub other
   requests "$build""git-submodule" "git pack is missing a tree object" "${git[@]}"
   requests "$build""git-lfs" "lfs" none
   requests "$build""git-branch" "doesn't fetch unlocked input" none
   # A fixed output is a build, also for evaluation.
-  requests "$build""fixed" "fixed is missing from the signed Nix cache" narinfo
+  requests "$build""fixed" "fixed is missing from the signed Nix cache" "GET /narinfo"
   requests "$build""import" "--build-import" none
 done
 rm -rf "$MISE_CACHE_DIR"
@@ -188,7 +201,7 @@ assert_contains "MISE_NIX_LOCAL_BUILDS=0 mise nix eval path:.#tree" "e2e-two"
 rm -rf "$MISE_CACHE_DIR"
 assert_contains "mise nix eval path:.#github" "e2e-one"
 for build in "${no_build[@]}"; do
-  requests "$build""github" "e2e-one is missing from the signed Nix cache" narinfo
+  requests "$build""github" "e2e-one is missing from the signed Nix cache" "GET /narinfo"
 done
 chmod -R u+w "$MISE_CACHE_DIR/nix-inputs"
 rm -rf "$MISE_CACHE_DIR/nix-inputs"
@@ -205,5 +218,5 @@ MISE_STATE_DIR="$PWD/../state-env" requests "$shell mise env </dev/null" "not tr
 MISE_STATE_DIR="$PWD/../state-install" requests "$shell MISE_PARANOID=1 mise install </dev/null" "not trusted" none
 for command in install "exec -- true"; do
   rm -rf "$MISE_CACHE_DIR"
-  MISE_STATE_DIR="$PWD/../state-${command%% *}" requests "$shell mise $command </dev/null" "flake shell" tarball.tar.gz
+  MISE_STATE_DIR="$PWD/../state-${command%% *}" requests "$shell mise $command </dev/null" "flake shell" "GET /tarball.tar.gz"
 done

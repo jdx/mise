@@ -3,7 +3,7 @@
 Usage: git_snapshots.py FILES. FILES is the proxy's folder of files. It gets
 the repositories o/good, with a file in a folder, a Git LFS pointer and the
 submodule o/sub, and copies of it that answer for the same commit, but with one
-object changed or left out: o/file, o/folder, o/commit, o/missing and o/lfs. o/badsub
+object changed or left out: o/file, o/folder, o/commit, o/missing and o/pointer. o/badsub
 is a good repository whose submodule o/other has changed contents. Prints the
 commits of o/good and o/badsub.
 """
@@ -109,7 +109,7 @@ serve(
     ],
 )
 serve("missing", [data for name, data in good.items() if name != "file"])
-serve("lfs", list({**good, "lfs": ("blob", b"other")}.values()))
+serve("pointer", list({**good, "lfs": ("blob", b"other")}.values()))
 bad_submodule = repository(oid(*sub[0]), "other")
 serve("badsub", list(bad_submodule.values()))
 print(oid(*good["commit"]).hex(), oid(*bad_submodule["commit"]).hex())

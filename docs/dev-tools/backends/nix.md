@@ -1114,12 +1114,13 @@ tarballs that the cache lacks. It still downloads what it needs to evaluate a
   `builtins.fetchTree`, `builtins.fetchTarball` or `builtins.fetchurl`.
 - Git repositories on github.com, gitlab.com, codeberg.org and git.sr.ht that it pins by a full
   commit, with `builtins.fetchGit`. The commit ID, a SHA-1 hash, covers every file and submodule.
-  Git LFS files stay pointers.
+  Git LFS files stay pointers. With `lfs = true`, mise refuses the source without a request.
 
-Unlike Nix, mise then refuses a GitHub commit without a `narHash`, as in
-`builtins.getFlake "github:owner/repo/<commit>"`, because GitHub's archive can't be
-checked against the commit. If an earlier run without this limit, in any project, has
-recorded the commit, mise uses that copy.
+Unlike Nix, mise then refuses GitHub's archive of a commit without a `narHash`, as in
+`builtins.getFlake "github:owner/repo/<commit>"` or `builtins.fetchTree` with
+`type = "github"`, because it can't be checked against the commit. If an earlier run without
+this limit, in any project, has recorded the archive, mise uses that copy. To get the same
+commit from GitHub without a hash, use `builtins.fetchGit`.
 
 The flake's code chooses the hosts for these downloads, and its URLs can contain what it
 reads from the project. mise can check a source only after the download.

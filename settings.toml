@@ -2716,10 +2716,11 @@ from the cache then fails and is named. Much like Nix with `--max-jobs 0`, mise
 still downloads what it needs to evaluate a trusted flake: its locked inputs, and
 sources that the flake's code pins by hash or Git commit. The code chooses their
 hosts, the URLs can contain what it reads from the project, and mise can check a
-source only after the download. A GitHub commit without a `narHash` can't be
-checked, so it is refused unless an earlier run recorded it. Some commands,
-such as `mise exec`, `mise run` and `mise install`, trust a project with
-`[flake]` themselves.
+source only after the download. GitHub's archive of a commit, as in
+`builtins.getFlake "github:..."`, can't be checked without a `narHash`, so it is
+refused unless an earlier run recorded it. `builtins.fetchGit` works for the
+same commit. Some commands, such as `mise exec`, `mise run` and `mise install`,
+trust a project with `[flake]` themselves.
 Offline, mise reuses earlier local builds but cannot plan new ones, since
 planning needs the signed cache's metadata.
 """
