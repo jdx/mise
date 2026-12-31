@@ -1012,9 +1012,9 @@ A flake written to use much memory can reach about 6 GiB before mise stops it, s
 If several mise commands evaluate flakes at once, they wait for each other unless there is
 enough free memory: 2 GiB for each. A container without a memory limit of its own evaluates
 one at a time, because it can't see whether a limit around it applies. This is per user.
-After a minute, a command stops waiting and evaluates too. A flake that hasn't changed is mostly not evaluated again, and then
-nothing waits. mise can't save an evaluation that downloads sources itself or needs a
-generated import, so that one runs each time.
+After a minute, a command stops waiting and evaluates too. A flake that hasn't changed is
+mostly not evaluated again, and then nothing waits. mise can't save an evaluation that
+downloads sources itself or needs a generated import, so that one runs each time.
 
 No option raises the limits. `--large-eval`, which did, is still accepted and has no effect.
 
