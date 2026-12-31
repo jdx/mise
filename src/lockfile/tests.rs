@@ -7292,7 +7292,8 @@ fn restore_missing_versions_keeps_platform_results_of_another_backend_out() {
 
 #[test]
 fn restore_missing_versions_brings_back_conda_package_records() {
-    let path = std::env::temp_dir().join("test_restore_conda_records.lock");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mise.lock");
     std::fs::write(
         &path,
         r#"

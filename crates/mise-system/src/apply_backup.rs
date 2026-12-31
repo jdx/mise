@@ -399,6 +399,17 @@ fn discard(path: &Path) {
     }
 }
 
+/// Deletes the backups that this test process made, at the end of a test.
+#[cfg(test)]
+pub(crate) struct RemoveBackups;
+
+#[cfg(test)]
+impl Drop for RemoveBackups {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(root());
+    }
+}
+
 /// The backups made of `path` by this test process, oldest first.
 #[cfg(test)]
 pub(crate) fn backups_of(path: &Path) -> Vec<PathBuf> {
