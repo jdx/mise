@@ -114,9 +114,12 @@ built 3
 forced=$(in_shell first)
 [[ $(sed -n 1p <<<"$forced") != $(sed -n 1p <<<"$new") ]] || fail "not built again: $forced"
 [[ $(sed -n 2p <<<"$forced") != $(sed -n 2p <<<"$new") ]] || fail "not built again: $forced"
-# And that is used from then on.
+# A package keeps its own finished build until the next edit, and then has the new one.
+prints "$new" mise nix run .#first
+not_built
 echo forced >notes
 prints "$forced" mise nix run .#first
+not_built
 
 # Another derivation.
 sed -i.bak 's/echo library /echo changed /' flake.nix

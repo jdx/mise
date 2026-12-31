@@ -97,6 +97,8 @@ rm plain/flake.nix.bak
 sed -e 's/mise-e2e-/mise-own-/' -e '1a\
   nixConfig.extra-substituters = [ "https://mise-e2e.invalid" ];
 ' plain/flake.nix >own/flake.nix
+# A project doesn't build again what another of its packages needed.
+for project in some lots sources online; do cp -R plain "$project"; done
 
 warning="builds have to run on this machine, which can take hours"
 # What a command writes to stderr. What it prints must not have a word of it.
@@ -105,17 +107,20 @@ said() {
   [[ $(<out) != *"in the sandbox"* && $(<out) != *"$warning"* ]] || fail "$* printed: $(<out)"
 }
 
-said mise -C plain nix build .#some
+said mise -C some nix build .#some
 assert_contains "cat log" "building 99 in the sandbox"
 assert_not_contains "cat log" "$warning"
 
-said mise -C plain nix build .#lots
+said mise -C lots nix build .#lots
 assert_contains "cat log" "building 100 in the sandbox"
 assert_contains "cat log" "100 $warning. cache.nixos.org doesn't have them. Ctrl+C stops them"
 assert "grep -c '$warning' log" "1"
 assert "cat '$(<out)'" "built"
+# Only what is new.
+said mise -C lots nix build .#some
+assert_contains "cat log" "building 1 in the sandbox"
 # Nothing is left to build.
-said mise -C plain nix build .#lots
+said mise -C lots nix build .#lots
 assert_not_contains "cat log" "$warning"
 
 # A flake that names a cache that mise doesn't use. On Linux also a shell. BusyBox is not the
@@ -129,18 +134,18 @@ assert_contains "cat log" "$warning. mise only uses cache.nixos.org, which doesn
 assert "grep -c '$warning' log" "1"
 
 # Nobody reads a long list of downloads, unless they ask for it.
-assert_fail "mise -C plain nix build .#few-sources >log 2>&1"
+assert_fail "mise -C sources nix build .#few-sources >log 2>&1"
 assert_contains "cat log" "downloading 19 by pinned hash and building 2 in the sandbox"
 assert "grep -c '  download /nix/store/' log" "19"
-assert_fail "mise -C plain nix build .#sources >log 2>&1"
+assert_fail "mise -C sources nix build .#sources >log 2>&1"
 assert_contains "cat log" 'downloading 20 by pinned hash and building 2 in the sandbox. `--verbose` lists them'
 assert_not_contains "cat log" "  download /nix/store/"
-assert_fail "mise --verbose -C plain nix build .#sources >log 2>&1"
+assert_fail "mise --verbose -C sources nix build .#sources >log 2>&1"
 assert "grep -c '  download /nix/store/' log" "20"
 
 # What has network access is always named. On Linux it needs more than the sandbox.
 if [[ $system != *-linux ]] || { [[ -c /dev/net/tun ]] && [[ $(ip -V 2>/dev/null) == *iproute2* ]]; }; then
-  said mise -C plain nix build .#online
+  said mise -C online nix build .#online
   assert_contains "cat log" "building 22 in the sandbox"
   assert "grep -c '  build /nix/store/.*mise-e2e-online-.* with network access' log" "20"
 fi

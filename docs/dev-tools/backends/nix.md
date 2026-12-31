@@ -940,10 +940,16 @@ new. To build all packages again that are not in the cache, run
 `mise install --force`, which also reinstalls the project's tools. After an update of
 mise, the first edit builds them again, too.
 
-What `mise nix run` or `mise nix build` built in the same project isn't built again for
-the shell, and the other way round. mise checks every file against its hash from the
-build first, and takes nothing that another version of mise built. Other projects and
-`nix:` tools with `build = true` build for themselves.
+Packages that `mise nix run` or `mise nix build` built in the same project aren't built
+again for the shell, and the other way round. The same goes for the project's other
+shells. mise checks every file against its hash from the build first, and takes nothing
+that another version of mise built. Other projects and `nix:` tools with `build = true`
+build for themselves.
+
+`mise install --force` builds only the shell in `[flake]` again. A package that you run
+with `mise nix run` keeps its own finished build until you next change the project, and
+another shell until you change that shell. After that, they take what the shell has, and
+mise builds the rest of their packages again once if no cache has them.
 
 ### Add a flake dev shell to one command {#flake-layer}
 

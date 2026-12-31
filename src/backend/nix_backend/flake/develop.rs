@@ -614,11 +614,12 @@ impl Session<'_> {
     /// macOS), once. Later runs restore the pinned
     /// receipt and recheck every object offline without running a builder.
     ///
-    /// An edit that changes the shell takes over what its earlier builds have, and a new shell
-    /// what the project's packages have: outputs of the same derivations, if this version of mise built them and every byte is as the
-    /// pinned receipt says, and downloads with the pinned hash. The same goes for what is
-    /// left of a damaged build. What is missing or changed is built or downloaded again,
-    /// and with [DevelopOptions::rebuild] everything is.
+    /// An edit that changes the shell takes over what its earlier builds have, and those of the
+    /// project's packages and other shells: outputs of the same derivations, if this version of
+    /// mise built them since the last forced build and every byte is as the pinned receipt
+    /// says, and downloads with the pinned hash. The same goes for what is left of a damaged
+    /// build. What is missing or changed is built or downloaded again, and with
+    /// [DevelopOptions::rebuild] everything is.
     fn local_plan<R: Read>(
         &self,
         client: &Client,
@@ -632,7 +633,7 @@ impl Session<'_> {
         let closure = &self.resolved.closure;
         let rebuild = self.options.rebuild;
         let key = self.local_key()?;
-        let entry = Entry::lock(
+        let mut entry = Entry::lock(
             self.data,
             &self.project.root,
             self.root,

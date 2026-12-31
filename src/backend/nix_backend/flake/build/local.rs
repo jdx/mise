@@ -1,6 +1,6 @@
 use super::super::asked;
 use super::super::generation::{
-    Entry, OFFLINE_MISS, Origin, RetainedBuild, Reusable, from_scratch,
+    Entry, OFFLINE_MISS, Origin, RetainedBuild, Reusable, replace_hint,
 };
 use super::super::inputs;
 use super::super::runtime::Lease;
@@ -32,7 +32,7 @@ struct Earlier {
     digest: [u8; 32],
     /// Whether this version of [jdix_relocate] made it.
     current: bool,
-    /// The record without which the package is built from scratch.
+    /// The record without which the package is built again.
     pin: PathBuf,
 }
 
@@ -51,7 +51,7 @@ impl Earlier {
         if !err.is::<Unavailable>() {
             let hint = match inputs::is_wrong(&err) {
                 true => String::new(),
-                false => from_scratch(&self.pin, &err),
+                false => replace_hint(&self.pin, &err),
             };
             return Err(err.wrap_err(format!(
                 "could not relocate {logical} again{hint}. The earlier output is {}",
@@ -424,7 +424,8 @@ impl Local<'_> {
         // Until the last statement, so that an interrupted mise also cleans up.
         let _build = super::super::runtime::interrupt::build()?;
         // The project's shells and the state before an edit can have the same derivations.
-        // Vendoring makes some of them in its own way.
+        // Vendoring takes nothing, as it plans in its own way. Others can take from its builds:
+        // the vendored modules have a pinned hash, and the derivations are the same.
         #[cfg(target_os = "linux")]
         let has_vendor = vendor.is_some();
         #[cfg(not(target_os = "linux"))]
