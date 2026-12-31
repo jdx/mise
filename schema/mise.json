@@ -9906,6 +9906,7 @@
                   },
                   {
                     "type": "object",
+                    "additionalProperties": false,
                     "properties": {
                       "run": {
                         "description": "shell command or commands to run in order, with the default inline shell; Tera templates are rendered first",
@@ -9932,8 +9933,7 @@
                         ]
                       }
                     },
-                    "required": ["run"],
-                    "additionalProperties": false
+                    "required": ["run"]
                   }
                 ]
               },
@@ -10134,6 +10134,7 @@
                   },
                   {
                     "type": "object",
+                    "additionalProperties": false,
                     "properties": {
                       "run": {
                         "description": "shell command or commands to run in order, with the default inline shell; Tera templates are rendered first",
@@ -10160,8 +10161,7 @@
                         ]
                       }
                     },
-                    "required": ["run"],
-                    "additionalProperties": false
+                    "required": ["run"]
                   }
                 ]
               },

@@ -172,8 +172,9 @@ pub enum OnChangeDecl {
     Table(OnChangeTable),
 }
 
+// An unknown key is refused: a misspelled `run_as` would run the command without root.
 #[derive(Deserialize, JsonSchema)]
-#[schemars(extend("additionalProperties" = false))]
+#[serde(deny_unknown_fields)]
 pub struct OnChangeTable {
     /// shell command or commands to run in order, with the default inline shell; Tera templates are rendered first
     run: OnChangeRun,
@@ -299,6 +300,7 @@ mod tests {
         );
         // never ignored: the command would run without root
         assert!(parse("{ run = 'a', run_as = 'admin' }").is_err());
+        assert!(parse("{ run = 'a', run-as = 'root' }").is_err());
         assert!(parse("{ run_as = 'root' }").is_err());
         assert!(parse("1").is_err());
     }

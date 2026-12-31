@@ -523,8 +523,12 @@ not need `sudo`. That is the difference from writing `sudo` in the command.
 
 The whole command runs as root, with the environment that `sudo` gives it.
 [`on_change`](/bootstrap/files.html#run-a-command-after-a-change) takes the same
-key. On Windows the key does nothing. mise versions without `run_as = "root"`
-stop with an error, or ignore the key if they have no `run_as` at all.
+key. On Windows the key does nothing.
+
+mise versions without `run_as = "root"` warn and leave the hook out, and the rest
+of the bootstrap goes on. Versions from before `run_as` warn and run the command
+without root. Set [`min_version`](/configuration.html#minimum-mise-version) so
+that they stop instead.
 
 ### Run a hook as the bootstrap user {#run-as}
 

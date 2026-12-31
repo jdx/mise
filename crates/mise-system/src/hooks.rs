@@ -360,18 +360,37 @@ fn elevates(as_root: bool) -> bool {
     as_root && cfg!(unix) && !crate::sudo::is_root()
 }
 
-/// The command line [`execute`] runs, for a dry run.
-pub(crate) fn command_line(shell: &[String], command: &str, as_root: bool) -> String {
-    let shell = match shell.split_first() {
-        Some((program, args)) if elevates(as_root) => crate::sudo::argv(program, args),
-        _ => shell.to_vec(),
-    };
-    format!("{} {}", shell.join(" "), shell_words::quote(command))
+/// The variables an elevated command gets, as `sudo` resets the environment.
+fn elevated_env() -> Vec<(String, String)> {
+    crate::host::mise_env_for_child()
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect()
 }
 
-/// What a plan shows for `command`.
+/// The command line [`execute`] runs, for a dry run.
+pub(crate) fn command_line(shell: &[String], command: &str, as_root: bool) -> String {
+    let command = shell_words::quote(command);
+    match shell.split_first() {
+        Some((program, args)) if elevates(as_root) => {
+            let shell = crate::sudo::argv_with_env(program, args, &elevated_env()).join(" ");
+            let settings = Settings::get();
+            let packages = &settings.system_packages;
+            // an empty `elevate_with` runs it as the current user
+            let unelevated = packages.elevate_with.as_deref().map(str::trim) == Some("");
+            if packages.sudo || unelevated {
+                format!("{shell} {command}")
+            } else {
+                format!("{shell} {command} # fails: needs root, and system_packages.sudo is false")
+            }
+        }
+        _ => format!("{} {command}", shell.join(" ")),
+    }
+}
+
+/// What a plan shows for `command`. Windows ignores `as_root`.
 pub(crate) fn planned_command(command: &str, as_root: bool) -> String {
-    if as_root {
+    if as_root && cfg!(unix) {
         format!("{command} (as root)")
     } else {
         command.to_string()
@@ -389,11 +408,7 @@ pub(crate) async fn execute(shell: &[String], command: &str, as_root: bool) -> R
             .cloned()
             .chain([command.to_string()])
             .collect::<Vec<_>>();
-        let env = crate::host::mise_env_for_child()
-            .into_iter()
-            .map(|(name, value)| (name.to_string(), value))
-            .collect::<Vec<_>>();
-        return crate::sudo::run(program, &args, &env);
+        return crate::sudo::run(program, &args, &elevated_env());
     }
     mise_util::cmd::CmdLineRunner::new(program)
         .cmd_body_args(shell_args, command)
