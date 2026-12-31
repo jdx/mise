@@ -51,6 +51,22 @@ const CACHE: &str = "https://cache.nixos.org";
 /// cleanup. It goes with the folder, and then a later cleanup removes the build.
 const BUILT_LINK: &str = ".mise-nix-build";
 
+/// The packages of the tool installed at `slot`, its own and those that it needs.
+pub(crate) fn tool_packages(
+    slot: &std::path::Path,
+) -> impl Iterator<Item = std::path::PathBuf> + use<> {
+    [".mise-nix", BUILT_LINK]
+        .map(|link| slot.join(link).join("r"))
+        .into_iter()
+        .flat_map(packages_in)
+}
+
+/// What is in `dir`, which holds packages. Nothing if it can't be read.
+pub(crate) fn packages_in(dir: std::path::PathBuf) -> impl Iterator<Item = std::path::PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten();
+    entries.filter_map(|entry| Some(entry.ok()?.path()))
+}
+
 /// Ask whether the user meant one of `names`, which is not empty.
 #[cfg(nix_store)]
 fn did_you_mean(names: &[String]) -> String {
