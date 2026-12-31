@@ -1324,6 +1324,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     const CONFIG: &str = r#"[tasks.build]
 description = "compile it"
@@ -1392,7 +1393,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn disk_files_add_definitions() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-tasks-{}", std::process::id()));
+        let root = TestDir::new("tasks");
         std::fs::create_dir_all(root.join("sub/tasks")).unwrap();
         std::fs::write(
             root.join("mise.toml"),
@@ -1445,8 +1446,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn the_includes_of_the_open_document_are_read() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-open-incl-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = TestDir::new("open-incl");
         std::fs::write(root.join("tasks.toml"), "[lint]\nrun = \"x\"\n").unwrap();
         std::fs::write(root.join("mise.toml"), "").unwrap();
         let text = "[task_config]\nincludes = [\"tasks.toml\"]\n[tasks.ci]\ndepends = [\"lint\"]\n";
@@ -1456,7 +1456,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn a_directory_include_does_not_take_configs_for_task_files() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-dir-incl-{}", std::process::id()));
+        let root = TestDir::new("dir-incl");
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(
             root.join("mise.toml"),
@@ -1480,8 +1480,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn references_in_included_task_files_are_remembered() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-incl-refs-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = TestDir::new("incl-refs");
         std::fs::write(root.join("ci.toml"), "[ci]\ndepends = [\"build\"]\n").unwrap();
         let text = "[task_config]\nincludes = [\"ci.toml\"]\n[tasks.build]\n";
         let index = Index::build(text, Some(&root.join("mise.toml")), &Roots::default());
@@ -1490,7 +1489,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn other_files_references_are_remembered() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-elsewhere-{}", std::process::id()));
+        let root = TestDir::new("elsewhere");
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("mise.toml"), "[tasks.x]\ndepends = [\"build\"]\n").unwrap();
         let index = Index::build(
@@ -1619,7 +1618,7 @@ wait_for = [["build", "arg"]]
     fn what_the_index_cannot_see_is_not_called_unknown() {
         let text = "[task_config]\ndir = \"scripts\"\n[tasks.a]\ndepends = [\"x\"]\n";
         assert!(problems(text).is_empty());
-        let root = std::env::temp_dir().join(format!("mise-lsp-unseen-{}", std::process::id()));
+        let root = TestDir::new("unseen");
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(
             root.join("mise.toml"),
@@ -1636,7 +1635,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn file_tasks_are_known_with_or_without_their_extension() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-scripts-{}", std::process::id()));
+        let root = TestDir::new("scripts");
         std::fs::create_dir_all(root.join("mise-tasks/test")).unwrap();
         std::fs::write(root.join("mise-tasks/deploy.sh"), "#!/bin/sh\n").unwrap();
         std::fs::write(root.join("mise-tasks/test/unit"), "#!/bin/sh\n").unwrap();
@@ -1657,7 +1656,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn toml_files_in_a_task_directory_define_tasks() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-tomldir-{}", std::process::id()));
+        let root = TestDir::new("tomldir");
         std::fs::create_dir_all(root.join("mise-tasks")).unwrap();
         std::fs::write(root.join("mise-tasks/checks.toml"), "[lint]\nrun = \"x\"\n").unwrap();
         let index = Index::build("", Some(&root.join("mise.toml")), &Roots::default());
@@ -1667,7 +1666,7 @@ wait_for = [["build", "arg"]]
     #[cfg(unix)]
     #[test]
     fn links_to_scripts_count_and_links_to_directories_hide_names() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-links-{}", std::process::id()));
+        let root = TestDir::new("links");
         std::fs::create_dir_all(root.join("mise-tasks")).unwrap();
         std::fs::create_dir_all(root.join("shared")).unwrap();
         std::fs::write(root.join("shared/deploy.sh"), "").unwrap();
@@ -1690,7 +1689,7 @@ wait_for = [["build", "arg"]]
     #[test]
     fn an_included_directory_only_contributes_its_executables() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("mise-lsp-exec-{}", std::process::id()));
+        let root = TestDir::new("exec");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
         std::fs::write(root.join("src/build.rs"), "").unwrap();
@@ -1713,7 +1712,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn references_in_toml_files_of_included_directories_are_remembered() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-dirrefs-{}", std::process::id()));
+        let root = TestDir::new("dirrefs");
         std::fs::create_dir_all(root.join("tasks")).unwrap();
         std::fs::write(root.join("tasks/ci.toml"), "[ci]\ndepends = [\"build\"]\n").unwrap();
         let text = "[task_config]\nincludes = [\"tasks\"]\n[tasks.build]\n";
@@ -1724,7 +1723,7 @@ wait_for = [["build", "arg"]]
     #[cfg(unix)]
     #[test]
     fn a_colon_in_a_file_name_is_an_underscore() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-colon-{}", std::process::id()));
+        let root = TestDir::new("colon");
         std::fs::create_dir_all(root.join("mise-tasks")).unwrap();
         std::fs::write(root.join("mise-tasks/a:b"), "").unwrap();
         let index = Index::build("", Some(&root.join("mise.toml")), &Roots::default());
@@ -1734,7 +1733,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn a_default_script_is_its_directorys_task() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-default-{}", std::process::id()));
+        let root = TestDir::new("default");
         std::fs::create_dir_all(root.join("mise-tasks/test")).unwrap();
         std::fs::write(root.join("mise-tasks/test/_default"), "").unwrap();
         let index = Index::build("", Some(&root.join("mise.toml")), &Roots::default());
@@ -1743,7 +1742,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn configs_in_a_task_directory_are_not_task_files() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-stdcfg-{}", std::process::id()));
+        let root = TestDir::new("stdcfg");
         std::fs::create_dir_all(root.join("mise-tasks")).unwrap();
         std::fs::write(
             root.join("mise-tasks/mise.toml"),
@@ -1757,7 +1756,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn only_known_script_extensions_are_dropped_from_a_name() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-ext-{}", std::process::id()));
+        let root = TestDir::new("ext");
         std::fs::create_dir_all(root.join("mise-tasks")).unwrap();
         std::fs::write(root.join("mise-tasks/gen.proto"), "").unwrap();
         std::fs::write(root.join("mise-tasks/run.sh"), "").unwrap();
@@ -1776,7 +1775,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn a_script_alias_is_a_name() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-alias-{}", std::process::id()));
+        let root = TestDir::new("alias");
         std::fs::create_dir_all(root.join(".mise/tasks")).unwrap();
         std::fs::write(
             root.join(".mise/tasks/filetask"),
@@ -1796,7 +1795,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn a_scan_that_hits_its_limit_is_not_complete() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-limit-{}", std::process::id()));
+        let root = TestDir::new("limit");
         std::fs::create_dir_all(root.join("mise-tasks")).unwrap();
         std::fs::write(root.join("mise-tasks/a"), "").unwrap();
         let mut index = Index::build("", None, &Roots::default());
@@ -1807,7 +1806,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn a_config_dir_reads_local_variants_and_conf_d_folders() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-confvar-{}", std::process::id()));
+        let root = TestDir::new("confvar");
         std::fs::create_dir_all(root.join("cfg/conf.d/group")).unwrap();
         std::fs::write(root.join("cfg/mise.toml"), "[tasks.plain]\nrun = \"x\"\n").unwrap();
         std::fs::write(root.join("cfg/.mise.toml"), "[tasks.dotted]\nrun = \"x\"\n").unwrap();
@@ -1852,7 +1851,7 @@ wait_for = [["build", "arg"]]
         assert_eq!(env_of("mise.tasks.toml"), None);
         assert_eq!(env_of("config.tasks.toml").as_deref(), Some("tasks"));
         assert_eq!(env_of("config.toml"), None);
-        let root = std::env::temp_dir().join(format!("mise-lsp-envsel-{}", std::process::id()));
+        let root = TestDir::new("envsel");
         std::fs::create_dir_all(root.join("proj")).unwrap();
         std::fs::write(
             root.join("mise.production.toml"),
@@ -1874,7 +1873,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn what_a_skipped_environment_config_refers_to_still_blocks_a_rename() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-envref-{}", std::process::id()));
+        let root = TestDir::new("envref");
         std::fs::create_dir_all(root.join("proj")).unwrap();
         std::fs::write(
             root.join("mise.dev.toml"),
@@ -1891,7 +1890,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn what_a_skipped_environment_configs_includes_refer_to_blocks_a_rename_too() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-envinc-{}", std::process::id()));
+        let root = TestDir::new("envinc");
         std::fs::create_dir_all(root.join("proj")).unwrap();
         std::fs::write(
             root.join("mise.dev.toml"),
@@ -1911,7 +1910,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn a_file_that_cannot_be_read_leaves_the_references_unknown() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-bad-{}", std::process::id()));
+        let root = TestDir::new("bad");
         std::fs::create_dir_all(root.join("proj")).unwrap();
         std::fs::write(root.join("mise.dev.toml"), "this is = not [toml\n").unwrap();
         let index = Index::build("", Some(&root.join("proj/mise.toml")), &Roots::default());
@@ -1920,8 +1919,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn a_script_named_in_includes_does_not_block_a_rename() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-scriptinc-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = TestDir::new("scriptinc");
         std::fs::write(root.join("deploy.sh"), "#!/bin/sh\n").unwrap();
         let text = "[task_config]\nincludes = [\"deploy.sh\"]\n";
         let index = Index::build(text, Some(&root.join("mise.toml")), &Roots::default());
@@ -1930,7 +1928,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn hitting_the_file_limit_leaves_the_references_unknown() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-cut-{}", std::process::id()));
+        let root = TestDir::new("cut");
         std::fs::create_dir_all(root.join("cfg/tasks")).unwrap();
         std::fs::write(
             root.join("cfg/config.dev.toml"),
@@ -1952,7 +1950,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn a_file_several_skipped_configs_include_is_read_once() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-once-{}", std::process::id()));
+        let root = TestDir::new("once");
         std::fs::create_dir_all(root.join("cfg")).unwrap();
         for env in ["a", "b", "c"] {
             std::fs::write(
@@ -1972,7 +1970,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn a_file_included_by_a_skipped_and_an_active_config_still_defines_tasks() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-shared-{}", std::process::id()));
+        let root = TestDir::new("shared");
         std::fs::create_dir_all(root.join("cfg")).unwrap();
         std::fs::write(
             root.join("cfg/config.dev.toml"),
@@ -1995,7 +1993,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn an_environment_named_file_in_conf_d_is_not_read_without_the_environment() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-fragment-{}", std::process::id()));
+        let root = TestDir::new("fragment");
         std::fs::create_dir_all(root.join("cfg/conf.d/group")).unwrap();
         std::fs::write(
             root.join("cfg/conf.d/group/mise.dev.toml"),
@@ -2025,7 +2023,7 @@ wait_for = [["build", "arg"]]
 
     #[test]
     fn a_config_dir_outside_the_project_counts() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-confdir-{}", std::process::id()));
+        let root = TestDir::new("confdir");
         std::fs::create_dir_all(root.join("cfg/tasks")).unwrap();
         std::fs::write(
             root.join("cfg/config.toml"),

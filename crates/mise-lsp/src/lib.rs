@@ -19,6 +19,8 @@ mod schema;
 mod semantic;
 mod server;
 mod tasks;
+#[cfg(test)]
+mod test_dir;
 mod text;
 
 use std::io::{self, BufRead, Write};
