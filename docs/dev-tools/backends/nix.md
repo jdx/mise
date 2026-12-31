@@ -927,8 +927,9 @@ mise shell --unset --flake  # back to what the project selects
   that can't share the unchanged files between them, such as ext4, a shell takes about twice the
   size of its packages, which is often several gigabytes.
 - A prepared shell keeps its inputs on disk until its flake is gone or nothing
-  used it for 30 days. If you prepare more shells than mise has room for, the
-  ones that were prepared earlier can need another `mise install`.
+  used it for 30 days. The [cleanup](#cleanup) then removes them. If the flake is
+  only out of reach, such as on a disk that isn't connected, they stay for those 30 days. If you prepare
+  more shells than mise has room for, the ones that were prepared earlier can need another `mise install`.
 - If you move mise's Nix folder or remove packages from it, commands prepare the shell again,
   and the prompt says that it is not prepared.
 - Some flakes read or list a whole directory, such as `src = ./.`, or read their
@@ -1327,10 +1328,23 @@ mise cleans up unused store data automatically in the background:
     since used a build of the same package or shell from other sources, or if
     the project's folder is gone. While the project is there, the build you used
     last stays, and so does one whose output has a tracked `--out-link`.
+  - At most once a day, it removes the [flake shells](#flake-layer) of deleted projects, and those
+    without a project, such as of `mise nix dev`, once nothing has used them for 7 days.
+  - It also removes packages that mise downloaded for flakes. mise keeps
+    each as the binary cache sent it, beside the copy that a shell, program or build output uses,
+    to set that up again without a network. They go once every shell, program and output that
+    needs them has gone unused for 7 days. To keep commands fast, mise deletes shells and these
+    packages for only about 0.2 seconds a day. On a busy disk that can be a single package, so after
+    a large project this can take months. `mise nix store gc` does it all at once. Those of prepared shells and of outputs that are
+    still there stay.
+  - If mise can't read its record of a flake shell, because the file is damaged or a newer mise
+    wrote it, mise warns at most once a day and says what to do. What the record may be for stays.
 
 If you go back to sources whose set is gone, mise downloads and builds them
 again. The same happens after you move or rename a project. If the folder may only be
-missing because its disk isn't connected, mise keeps the build as far as it can tell. Sets that
+missing because its disk isn't connected, mise keeps the build until nothing has used it for 30
+days, also with `--now`. The same goes for a deleted project if a restart changed the numbers of your
+disks. But if you mounted a folder of the same disk there, mise takes the project for deleted. Sets that
 mise 2026.12.21 or older made stay until a newer mise uses them again.
 
 So the first cleanup after you remove a tool usually frees nothing. It only notes which
@@ -1345,7 +1359,7 @@ and `~/.mpkg` on a volume.
 [`mise nix store gc`](/cli/nix/store/gc.html) runs store cleanup on demand with
 the same 7-day grace period, removing up to 32 objects per store per run. It also removes and
 lists everything else that the automatic cleanup would remove over time: unused build outputs,
-old local builds and the inputs of [built tools](#build-tools).
+old local builds, flake shells and their downloads, and the inputs of [built tools](#build-tools).
 `--dry-run` only counts the objects and lists the builds, without deleting anything or advancing
 the grace timer. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
 
@@ -1365,6 +1379,19 @@ running. Exit programs that you started from a tool before you uninstalled it, a
 can stop working. It also removes old local builds without the 7 days, but keeps the last one of each project.
 Every output of `mise nix build` without an `--out-link` goes too, even one that you just built.
 Outputs from mise versions that kept no record of them stay.
+
+The shells of deleted projects go, and so does what `mise nix dev` and `mise nix run` downloaded:
+their next start needs the network. What a command used with `--flake` in the last 7 days stays while
+its flake is there. A shell of `--hook`, and one that a new version of the flake replaced, stay for a
+day after their last use, as open terminals can still use them. First close terminals, editors and daemons that you started from the shell of a project
+that you have deleted: their programs can stop working.
+
+After you delete a project, this frees all that only its flake used, unless mise can't tell for sure
+that it was deleted. Then it goes after 30 days without use. That is also so if only mise 2026.12.23
+or older used the project. On a Mac that is often 2.5 GB or
+more, even for a shell with a single small tool, as nixpkgs adds a compiler and Apple's SDK. What
+stays are the sources of nixpkgs (about 210 MB for each version) and saved evaluations in mise's
+[cache folder](/cache-behavior.html).
 
 If mise is killed, or the computer loses power, while a Nix build, program or shell runs, mise
 can't know whether parts of it still run and use the store. Cleanup then stops until you delete

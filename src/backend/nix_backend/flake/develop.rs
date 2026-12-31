@@ -11,10 +11,12 @@ use jdix_nix_build::{
     check_sandbox,
 };
 use jdx_err::{Result, WrapErr, ensure};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 #[cfg(target_os = "macos")]
 mod darwin;
@@ -35,6 +37,30 @@ pub use layer::{
 };
 pub(crate) use prepared::{activate, watched_by};
 pub use slots::Inputs;
+pub(super) use slots::remove_unused as remove_unused_shells;
+
+/// What to say, at most once a day, if the record of a shell in `root` can't be read.
+pub(super) fn record_warning(root: &Path, now: SystemTime) -> Option<String> {
+    prepared::warning(&root.join("runtime"), now)
+}
+
+/// The derivations of the shells that records in `root` keep, and when those were last used that
+/// only other records name. With `clean`, the receipts have these times, and records that are out
+/// of use are removed. An error if one can't be read.
+pub(super) fn recorded_shells(
+    root: &Path,
+    clean: bool,
+) -> io::Result<(BTreeSet<String>, BTreeMap<String, SystemTime>)> {
+    let records = prepared::records(&root.join("runtime"), clean).complete()?;
+    let drv = |identity: &str| slots::drv_path(identity).to_owned();
+    let kept = records.kept.keys().map(|(_, identity)| drv(identity));
+    let mut last_used = BTreeMap::new();
+    for ((_, identity), used) in &records.last_used {
+        let latest = last_used.entry(drv(identity)).or_insert(*used);
+        *latest = *used.max(latest);
+    }
+    Ok((kept.collect(), last_used))
+}
 
 /// Per-invocation opt-ins. None are persisted in the shell receipt.
 #[derive(Clone, Copy, Default)]
@@ -128,6 +154,7 @@ pub async fn develop(
                 // A detached macOS command has no dependency on the host cwd.
                 project.root.clone()
             };
+            runtime::note_uses(&NixRoot::peek()?, &resolved.closure);
             super::output::builds::clean(Some(snapshot.nar_hash()));
             let root = NixRoot::for_project(&project.root)?;
             let client = Client::default();
