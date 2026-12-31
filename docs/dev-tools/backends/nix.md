@@ -136,8 +136,9 @@ To go back to an earlier version, restore both files from Git and run
 One `nixpkgs` revision can give a package a different version on each platform, such as
 `openjdk` 21.0.13.1+2 on Linux and 21.0.13.1 on macOS, or lack it on one, such as `fuse2fs`
 on macOS. `mise lock` then locks the platforms that have the version of the entry. It warns
-about the others and leaves them out, so the tool does not install there from this lockfile. A new entry gets the version of the
-platform that runs `mise lock`. Later runs keep it, also on the other platform.
+about the others and leaves them out, so the tool does not install there from this lockfile.
+A new entry gets the version of the platform that runs `mise lock`. Later runs keep it, also
+on the other platform.
 
 A tool from the pinned `nixpkgs` keeps its locked build while its version stays the same,
 also after a newer mise release pins another `nixpkgs` revision. So one lockfile can name
