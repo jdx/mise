@@ -133,7 +133,8 @@ def run(name, *flags, tty=True, answer=content, interrupt=False, lookup=False, l
                 errors += chunk
             if answered:
                 continue
-            if opened is None and lookup:
+            # An update doesn't read the file.
+            if opened is None and (lookup or "update" in command):
                 opened = time.monotonic()
             elif opened is None:
                 try:
@@ -182,6 +183,14 @@ os.makedirs(data, exist_ok=True)
 other = os.open(data, os.O_RDONLY)
 fcntl.flock(other, fcntl.LOCK_EX)
 code, out, errors = run("other", interrupt=True, label=WAITING, command=("nix", "build", "path:."))
+os.close(other)
+assert code == 130 and WAITING in errors, (code, errors)
+assert screen(errors) == "", screen(errors)
+
+# So does one that changes the flake.lock.
+other = os.open(".", os.O_RDONLY)
+fcntl.flock(other, fcntl.LOCK_EX)
+code, out, errors = run("lock", interrupt=True, label=WAITING, command=("nix", "update"))
 os.close(other)
 assert code == 130 and WAITING in errors, (code, errors)
 assert screen(errors) == "", screen(errors)

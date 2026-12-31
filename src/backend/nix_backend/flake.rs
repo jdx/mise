@@ -38,7 +38,8 @@ pub use build::{
 };
 pub use develop::{
     DevelopOptions, FlakeLayer, GoApprovals, Inputs, Prepare, Record, develop,
-    forget_command_layers, last_command_layer, last_layer, prepare_layer,
+    forget_command_layers, forget_selected_command_layers, last_command_layer, last_layer,
+    prepare_layer,
 };
 pub(crate) use develop::{activate, watched_by};
 pub(super) use lock::shown;

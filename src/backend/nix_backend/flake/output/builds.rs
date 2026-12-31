@@ -499,7 +499,7 @@ fn remove_shells(
 }
 
 /// What `mise nix store gc --now` does with the builds in `root`.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
 pub(in super::super) fn remove_finished_now(root: &Path, data: &Path) -> Result<usize> {
     let pass = Pass::OnDemand {
         dry_run: false,

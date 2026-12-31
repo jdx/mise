@@ -97,3 +97,20 @@ assert_not_contains "mise nix store gc 2>&1" "flake shell"
 assert "stored hello" "1"
 assert "used hello" "1"
 assert "MISE_OFFLINE=1 mise x --flake=.#ci -- hello" "Hello, world!"
+
+# So does one that a terminal got from `mise env` when its record was almost a day old, and did not
+# note that use.
+MISE_OFFLINE=1 mise x --flake=.#ci -- hello >/dev/null
+record=$(find "$runtime/shells" -name "*.command.json" -exec ls -t {} + | head -n 1)
+long_ago
+almost=$(date -d '1430 minutes ago' +%Y%m%d%H%M 2>/dev/null || date -v-1430M +%Y%m%d%H%M)
+touch -t "$almost" "$record"
+slot=$(grep -Eo '"slot": *[0-9]+' "$record" | grep -Eo '[0-9]+')
+id=$(printf '%s/l/%02d.id' "$runtime" "$slot")
+mise env -s bash --flake=.#ci >"$nix_tmp/env.sh"
+assert_empty "find '$record' -mmin -1000"
+assert_succeed "mise install"
+assert_fail "test -e '$record'"
+assert "find '$id' -mmin -1000" "$id"
+assert_succeed "mise nix store gc --now"
+assert "(. '$nix_tmp/env.sh' && command hello)" "Hello, world!"

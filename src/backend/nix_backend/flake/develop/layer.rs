@@ -6,8 +6,10 @@
 use super::super::super::{catalog::Immovable, certificates, roots::NixRoot, status};
 use super::super::build::{go, local_builds_enabled};
 use super::super::evaluations::Reads;
+use super::super::project::Location;
 use super::super::{
-    Request, Selection, Settings, SettingsExt, Target, evaluate_with_trees, separate,
+    Request, Selection, Settings, SettingsExt, Target, evaluate_with_trees, parse_reference,
+    separate,
 };
 use super::{DevelopOptions, GoApprovals, Session, prepared, shared, signed_transport, slots};
 use crate::config::Config;
@@ -152,6 +154,21 @@ pub fn last_command_layer(
     }
 }
 
+/// [forget_command_layers] for the project of the flake that `selection` names, which can be
+/// elsewhere. This reads nothing of it.
+pub fn forget_selected_command_layers(selection: &crate::flake::Selection) {
+    let found = parse_reference(&selection.reference)
+        .and_then(|(named, explicit_path, _)| Location::find(named, explicit_path));
+    match found {
+        Ok(found) => forget_command_layers(&found.flake),
+        // The command says so when it prepares the shell.
+        Err(err) => debug!(
+            "not looking for the shells of {}: {err:#}",
+            selection.reference
+        ),
+    }
+}
+
 /// Have the next `--flake` of the project at `dir` prepare its shell, which checks all files.
 pub fn forget_command_layers(dir: &Path) {
     match NixRoot::existing() {
@@ -173,7 +190,7 @@ fn layer_of(
         Record::No | Record::Project => shell.record(root.path()),
     };
     let found = prepared::Prepared::load_with(path, shell, |record| {
-        let hold = slots::hold(root.path(), record.slot(), &record.drv)?;
+        let hold = hold_last(kind, root.path(), record)?;
         Some((record.separate.is_empty() || separate::can_warn()).then_some(hold))
     });
     let (record, hold) = match found {
@@ -223,6 +240,16 @@ fn layer_of(
         unchanged,
         notices,
     }))
+}
+
+/// Hold the inputs of `last`, the record of an earlier command for `kind`. None if they are gone.
+fn hold_last(kind: Record, root: &Path, last: &prepared::Prepared) -> Option<slots::Hold> {
+    let hold = match kind {
+        Record::Command => slots::reuse,
+        // The record of a project stays, and the prompt should write nothing.
+        Record::No | Record::Project => slots::hold,
+    };
+    hold(root, last.slot(), &last.drv)
 }
 
 /// What the shells that [prepare_layer] makes depend on besides their derivation. A
@@ -337,7 +364,7 @@ pub async fn prepare_layer(
             let warnings = separate::warnings(project, snapshot);
             let needs_warning = !warnings.is_empty();
             if let Some(last) = last(root.path())
-                && let Some(hold) = slots::hold(root.path(), last.slot(), &last.drv)
+                && let Some(hold) = hold_last(record, root.path(), &last)
             {
                 debug!(
                     "flake shell {} is the one prepared before",
