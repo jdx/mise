@@ -62,6 +62,11 @@ pub(super) fn provide(root: &Path, shared: &SharedObjects, slot: &Path) -> io::R
     Ok(own)
 }
 
+/// The directories that can have the packages of the shell whose slot is at `slot`.
+pub(super) fn places(root: &Path, slot: &Path) -> [PathBuf; 3] {
+    [root.join(DIR), slot.join(OWN), slot.to_owned()]
+}
+
 /// Where the packages of one shell are: in its slot, or shared and in the slot's list.
 pub(crate) struct Packages {
     slot: PathBuf,

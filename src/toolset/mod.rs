@@ -34,6 +34,7 @@ use std::{
 use tokio::sync::OnceCell;
 
 pub use install_options::{InstallOptions, SettledVersions};
+pub(crate) use lock_entries::lock_platform_command;
 pub use running::RunningProcess;
 pub(crate) use running::{hides_processes, processes_running_in};
 pub use tool_deps::{ensure_compatible_install_requests, tool_key};
@@ -59,6 +60,8 @@ pub(crate) use toolset_env::FullEnv;
 pub use toolset_env::SplitEnv;
 pub(crate) use toolset_env::path_without_tools;
 
+#[cfg(any(all(nix_store, target_os = "macos"), all(test, unix)))]
+pub mod apple_git;
 mod builder;
 pub mod certificates;
 pub mod env_cache;

@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+
+# What mise says before it builds many packages of a flake. Needs a network for the static
+# BusyBox that nixpkgs starts from (89 kB).
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64) system=x86_64-linux ;;
+  macos-arm64) system=aarch64-darwin ;;
+  *) exit 0 ;;
+esac
+if [[ $system == *-linux ]] &&
+  ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: local Nix builds need a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="$PWD"
+# The parent of the store must not be writable for others, and its path is short.
+nix_tmp=$(cd -P /tmp && mktemp -d "$PWD/mn.XXXXXX")
+trap 'chmod -R u+w "$nix_tmp" && rm -rf "$nix_tmp"' EXIT
+export HOME="$nix_tmp/h" MISE_DATA_DIR="$nix_tmp/h/data"
+unset MISE_NIX_ROOT
+mkdir -p "$MISE_DATA_DIR"
+chmod 700 "$HOME" "$MISE_DATA_DIR"
+
+mkdir plain own
+cat >plain/flake.nix <<'NIX'
+{
+  outputs = { self }:
+    let
+      system = "SYSTEM";
+      linux = system == "x86_64-linux";
+      busybox = derivation {
+        inherit system;
+        name = "busybox";
+        builder = "/unused";
+        outputHashMode = "recursive";
+        outputHashAlgo = "sha256";
+        outputHash = "1m08r8mq0k8fv7nccf3f7x4116dd4appcs2zm4zmccy10jfw9d22";
+        shell = "/nix/store/p9wzypb84a60ymqnhqza17ws0dvlyprg-busybox";
+      };
+      sh = if linux then busybox else "/bin/sh";
+      make = name: script: {
+        inherit name system;
+        builder = sh;
+        args = (if linux then [ "sh" ] else [ ]) ++ [ "-c" script ];
+      };
+      stdenv = derivation (make "mise-e2e-stdenv" "echo > $out" // { shell = busybox; });
+      # `count` packages that need nothing from each other, for one that needs them all.
+      many = count: builtins.genList (n: derivation (make "mise-e2e-part-${toString n}" "echo > $out" // {
+        inherit stdenv;
+      })) count;
+      all = count: derivation (make "mise-e2e-all-${toString count}" "echo built > $out" // {
+        inherit stdenv;
+        parts = many count;
+      });
+      sources = count: derivation (make "mise-e2e-sources" "echo > $out" // {
+        inherit stdenv;
+        srcs = builtins.genList (n: derivation {
+          name = "mise-e2e-source-${toString n}";
+          system = "builtin";
+          builder = "builtin:fetchurl";
+          url = "https://mise-e2e.invalid/${toString n}";
+          outputHashMode = "flat";
+          outputHashAlgo = "sha256";
+          outputHash = builtins.hashString "sha256" (toString n);
+        }) count;
+      });
+      # Like npm dependencies: a builder with network access, for a pinned hash.
+      online = count: derivation (make "mise-e2e-online" "echo > $out" // {
+        inherit stdenv;
+        parts = builtins.genList (n: derivation (make "mise-e2e-online-${toString n}" "echo ${toString n} > $out" // {
+          inherit stdenv;
+          outputHashMode = "flat";
+          outputHashAlgo = "sha256";
+          outputHash = builtins.hashString "sha256" "${toString n}\n";
+        })) count;
+      });
+    in {
+      packages.${system} = {
+        online = online 20;
+        # With the package itself and its stdenv.
+        some = all 97;
+        lots = all 98;
+        few-sources = sources 19;
+        sources = sources 20;
+      };
+      devShells.${system}.default = derivation (make "mise-e2e-shell" "" // {
+        inherit stdenv;
+        buildInputs = [ (all 98) ];
+      });
+    };
+}
+NIX
+sed -i.bak "s/SYSTEM/$system/" plain/flake.nix
+rm plain/flake.nix.bak
+# With other names, so that nothing of it is there yet.
+sed -e 's/mise-e2e-/mise-own-/' -e '1a\
+  nixConfig.extra-substituters = [ "https://mise-e2e.invalid" ];
+' plain/flake.nix >own/flake.nix
+
+warning="builds have to run on this machine, which can take hours"
+# What a command writes to stderr. What it prints must not have a word of it.
+said() {
+  "$@" 2>log >out || fail "$* failed: $(<log)"
+  [[ $(<out) != *"in the sandbox"* && $(<out) != *"$warning"* ]] || fail "$* printed: $(<out)"
+}
+
+said mise -C plain nix build .#some
+assert_contains "cat log" "building 99 in the sandbox"
+assert_not_contains "cat log" "$warning"
+
+said mise -C plain nix build .#lots
+assert_contains "cat log" "building 100 in the sandbox"
+assert_contains "cat log" "100 $warning. cache.nixos.org doesn't have them. Ctrl+C stops them"
+assert "grep -c '$warning' log" "1"
+assert "cat '$(<out)'" "built"
+# Nothing is left to build.
+said mise -C plain nix build .#lots
+assert_not_contains "cat log" "$warning"
+
+# A flake that names a cache that mise doesn't use. On Linux also a shell. BusyBox is not the
+# Bash that it needs, which only matters after the builds.
+if [[ $system == *-linux ]]; then
+  assert_fail "mise -C own nix dev -- true >log 2>&1"
+else
+  said mise -C own nix build .#lots
+fi
+assert_contains "cat log" "$warning. mise only uses cache.nixos.org, which doesn't have them, and no other cache"
+assert "grep -c '$warning' log" "1"
+
+# Nobody reads a long list of downloads, unless they ask for it.
+assert_fail "mise -C plain nix build .#few-sources >log 2>&1"
+assert_contains "cat log" "downloading 19 by pinned hash and building 2 in the sandbox"
+assert "grep -c '  download /nix/store/' log" "19"
+assert_fail "mise -C plain nix build .#sources >log 2>&1"
+assert_contains "cat log" 'downloading 20 by pinned hash and building 2 in the sandbox. `--verbose` lists them'
+assert_not_contains "cat log" "  download /nix/store/"
+assert_fail "mise --verbose -C plain nix build .#sources >log 2>&1"
+assert "grep -c '  download /nix/store/' log" "20"
+
+# What has network access is always named. On Linux it needs more than the sandbox.
+if [[ $system != *-linux ]] || { [[ -c /dev/net/tun ]] && [[ $(ip -V 2>/dev/null) == *iproute2* ]]; }; then
+  said mise -C plain nix build .#online
+  assert_contains "cat log" "building 22 in the sandbox"
+  assert "grep -c '  build /nix/store/.*mise-e2e-online-.* with network access' log" "20"
+fi
