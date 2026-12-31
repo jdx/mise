@@ -39,7 +39,7 @@ pub(super) fn clone(path: &str, output: &str) -> Option<String> {
     let flake = quoted(&format!("./{folder}{output}"));
     Some(format!(
         "Run `git clone https://github.com/{owner}/{repo}{checkout}`, review it, allow it with \
-         `mise trust ./{folder}`, then use its directory, as in `mise nix run {flake}`"
+         `mise trust ./{folder}`, then run your command again with `{flake}` instead"
     ))
 }
 
@@ -214,13 +214,15 @@ mod tests {
 
     #[test]
     fn a_flake_on_github_has_commands_to_get_it() {
-        let run = |dir: &str| format!("`mise trust ./tool`, then use its directory, as in `{dir}`");
+        let run = |flake: &str| {
+            format!("`mise trust ./tool`, then run your command again with `{flake}` instead")
+        };
         let said = clone("github:example/tool", "").unwrap();
         assert!(
             said.starts_with("Run `git clone https://github.com/example/tool`, "),
             "{said}"
         );
-        assert!(said.ends_with(&run("mise nix run ./tool")), "{said}");
+        assert!(said.ends_with(&run("./tool")), "{said}");
         let said = clone("GitHub:example/tool/feature/a b", "cli").unwrap();
         assert!(
             said.contains(
@@ -228,7 +230,7 @@ mod tests {
             ),
             "{said}"
         );
-        assert!(said.ends_with(&run("mise nix run './tool#cli'")), "{said}");
+        assert!(said.ends_with(&run("'./tool#cli'")), "{said}");
         // Git leaves the ending out of the name of the folder.
         let said = clone("github:example/tool.git/main", "").unwrap();
         assert!(
@@ -237,7 +239,7 @@ mod tests {
             ),
             "{said}"
         );
-        assert!(said.ends_with(&run("mise nix run ./tool")), "{said}");
+        assert!(said.ends_with(&run("./tool")), "{said}");
         for other in [
             "github:example",
             "github:example/",
