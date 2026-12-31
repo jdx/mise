@@ -529,13 +529,26 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      # A rerun for a published release wouldn't use new notes.
+      - name: Check for a published release
+        id: published
+        if: inputs.force != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          draft="$(gh release view "$(./scripts/get-version.sh)" --json isDraft --jq .isDraft || true)"
+          if [[ "$draft" == false ]]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.published.outputs.exists != 'true'
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           min_version: 2026.12.15
           install_args: communique
           cache: false
           github_token: ${{ github.token }}
       - name: Generate release notes
+        if: steps.published.outputs.exists != 'true'
         run: |
           mkdir notes
           communique generate "$(./scripts/get-version.sh)" --tag-pattern 'v[0-9]*' \
@@ -545,7 +558,8 @@ jobs:
           ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
           ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           GITHUB_TOKEN: ${{ github.token }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: steps.published.outputs.exists != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-notes
           path: notes
@@ -700,7 +714,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Download the release notes
-        if: needs.release-notes.result == 'success'
+        if: needs.release-notes.result == 'success' && steps.check-release.outputs.exists != 'true'
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
