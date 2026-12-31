@@ -694,7 +694,7 @@ impl Install {
                     ts,
                     &versions,
                     &targeted_dirs,
-                    crate::lockfile::LockfileUpdateMode::Normal,
+                    crate::lockfile::LockfileUpdateMode::Install,
                     self.locked_projects(LockedProjects::Using(named_tools)),
                 )
                 .await
@@ -1133,7 +1133,7 @@ impl Install {
                         ts,
                         &versions,
                         &self.targeted_tool_dirs(trs.tools.keys().map(|ba| &**ba))?,
-                        crate::lockfile::LockfileUpdateMode::Normal,
+                        crate::lockfile::LockfileUpdateMode::Install,
                         self.locked_projects(LockedProjects::All),
                     )
                     .await

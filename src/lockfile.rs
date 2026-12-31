@@ -5537,6 +5537,8 @@ pub(crate) fn environment_in_name(path: &Path) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockfileUpdateMode {
     Normal,
+    /// Like `Normal`, for `mise install`, which changes no tool.
+    Install,
     AllowLocked,
 }
 

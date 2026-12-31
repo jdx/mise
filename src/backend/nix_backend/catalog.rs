@@ -4,7 +4,7 @@ use jdix_lib::nix::catalog::{self, InstallRecord, Shard};
 use jdx_err::{Result, ensure, err};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
     Automatic,
     Hosted,
@@ -40,7 +40,11 @@ impl Source {
 }
 
 #[cfg(nix_store)]
+mod absence;
+#[cfg(nix_store)]
 mod native;
+#[cfg(nix_store)]
+pub(super) use absence::{Absence, Noted};
 #[cfg(all(test, nix_store))]
 pub(super) use native::fallback_error;
 #[cfg(nix_store)]
@@ -294,9 +298,25 @@ impl Output {
         locked: Option<&PlatformInfo>,
         _suggest: bool,
     ) -> Result<Self> {
+        Self::fetch_unless(name, platform, version, locked, _suggest, None).await
+    }
+
+    /// Like [Self::fetch], but fail with [Noted] instead of evaluating nixpkgs if `_absent` is
+    /// the message that it does not have the tool. The hosted index is asked as usual.
+    pub(super) async fn fetch_unless(
+        name: &str,
+        platform: &str,
+        version: &str,
+        locked: Option<&PlatformInfo>,
+        _suggest: bool,
+        _absent: Option<String>,
+    ) -> Result<Self> {
         let source = Source::configured()?;
         #[cfg(nix_store)]
         if native::replay(source, locked)? {
+            if let Some(message) = _absent {
+                return Err(Noted(message).into());
+            }
             let output = native::evaluate(name, platform, Some(version), locked, _suggest).await?;
             return Ok(output.with_build(is_build(locked)));
         }
@@ -313,6 +333,11 @@ impl Output {
         let result = Self::fetch_with(name, platform, automatic, locked, select).await;
         #[cfg(nix_store)]
         if automatic && native::fallback(&result) {
+            if let Some(message) = _absent
+                && !(result.as_ref()).is_err_and(|e| e.is::<super::hosted::Unavailable>())
+            {
+                return Err(Noted(message).into());
+            }
             let output = native::evaluate(name, platform, Some(version), None, _suggest)
                 .await
                 .map_err(native::fallback_error);

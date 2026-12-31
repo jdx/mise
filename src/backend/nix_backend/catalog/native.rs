@@ -305,7 +305,7 @@ fn similar_tools(attr: &str, at: usize, similar: Option<Suggestion>) -> Option<S
     (!tools.is_empty()).then(|| did_you_mean(&tools))
 }
 
-fn locked_source(info: &PlatformInfo) -> Result<nixpkgs::Source> {
+pub(super) fn locked_source(info: &PlatformInfo) -> Result<nixpkgs::Source> {
     let hex = info
         .checksum
         .as_deref()
