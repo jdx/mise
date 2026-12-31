@@ -184,8 +184,7 @@ while read -r name value; do
   assert_not_contains "mise hook-env -s bash 2>&1 >/dev/null" "$name"
   # Where the user is, or in the project. PYTHONPATH doesn't suffer.
   other "$name" "${value//$shared/lib}"
-  assert "$(value_of "$name PYTHONPATH")" "user
-$own"
+  assert "mise x -- sh -c 'echo \$$name \$PYTHONPATH' 2>/dev/null" "user $own"
   other "$name" "${value//$shared/$project/lib}"
   assert "$(value_of "$name")" "user"
   assert_contains "mise hook-env -s bash 2>&1 >/dev/null | grep 'only with --hook: '" " $name"
