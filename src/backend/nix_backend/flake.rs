@@ -1,5 +1,6 @@
 //! Explicit resolution of a local flake. The project is its own source of
 //! truth. Only verified external inputs go into the shared cache.
+mod advice;
 mod asked;
 mod build;
 mod build_output;
@@ -102,6 +103,8 @@ pub struct Resolution {
 pub enum Target {
     Package,
     DevShell,
+    /// The shell of `[flake]` or `--flake`, for which no option approves anything.
+    Layer,
     App,
 }
 
@@ -582,6 +585,9 @@ fn check_local(reference: &str, path: &str, output: &str, explicit: bool) -> Res
     let url = path
         .split_once(':')
         .is_some_and(|(scheme, _)| !scheme.contains('/'));
+    if let Some(clone) = advice::clone(path, output) {
+        bail!("mise takes flakes from local directories, not {reference}. {clone}");
+    }
     ensure!(
         !url && !registry_name,
         "mise takes flakes from local directories, not {reference}. Clone the repository and \
@@ -626,6 +632,7 @@ fn root_node(lock: &Path) -> String {
 fn explain(
     error: jdx_err::Report,
     project: &project::Project,
+    (target, output): (Target, &str),
     suggestion: Option<Suggestion>,
 ) -> jdx_err::Report {
     // Collected again, since joining an empty directory adds a slash.
@@ -659,6 +666,10 @@ fn explain(
                  `git -C {shell_dir} add -f flake.lock`"
             );
         }
+        if let Some(changed) = advice::Changed::find(&text) {
+            debug!("{error:#}");
+            return err!("{}", changed.message(&lock_name, &write));
+        }
         return error.wrap_err(format!(
             "flake.nix uses an input that {lock_name} does not have. Check that `inputs` \
              in flake.nix declares every input that `outputs` takes, then run {write}"
@@ -673,6 +684,10 @@ fn explain(
              do that on macOS",
             display_path(&dir)
         );
+    }
+    if let Some(import) = advice::unapproved_import(&text) {
+        debug!("{error:#}");
+        return err!("{}", advice::import(import, project, &dir, target, output));
     }
     if text.contains("evaluator limits") {
         return error.wrap_err(format!(
@@ -877,7 +892,7 @@ fn evaluate_project<T, A>(
     } = options;
     let system = system()?;
     let turn = || (profile == ClosureProfile::Nixpkgs).then(turns::take);
-    let explained = |error| explain(error, project, None);
+    let explained = |error| explain(error, project, (target, output), None);
     let mut root = project.snapshot(profile).map_err(explained)?;
     separate::accept(&mut root);
     let root = root;
@@ -886,7 +901,7 @@ fn evaluate_project<T, A>(
     let failed = |error: jdix_nix_build::BuildError| {
         show_separate();
         let suggestion = root.suggestion(&error);
-        explain(error.into(), project, suggestion)
+        explain(error.into(), project, (target, output), suggestion)
     };
     if let Some(grants) = &grants {
         grants.check_root(&root)?;
@@ -914,7 +929,9 @@ fn evaluate_project<T, A>(
     let selection = match target {
         Target::Package => Installable::Package(output),
         Target::App => Installable::App((!output.is_empty()).then_some(output)),
-        Target::DevShell => Installable::DevShell((!output.is_empty()).then_some(output)),
+        Target::DevShell | Target::Layer => {
+            Installable::DevShell((!output.is_empty()).then_some(output))
+        }
     };
     // A saved evaluation repeats no warning.
     let fresh = std::cell::Cell::new(false);

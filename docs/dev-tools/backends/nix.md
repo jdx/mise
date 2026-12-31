@@ -667,7 +667,8 @@ refuses all three. Every other flake command leaves the checkout untouched. Keep
 these limits in mind when locking with mise:
 
 - Give each input an explicit URL such as `github:NixOS/nixpkgs/nixos-unstable`.
-  mise does not look up short names like `nixpkgs` in the flake registry.
+  mise does not look up short names in the flake registry. For `nixpkgs/nixos-26.05`,
+  write `github:NixOS/nixpkgs/nixos-26.05`.
 - There is no `--override-input` flag yet; pin a specific revision directly in
   its URL in `flake.nix`.
 - Requests use HTTPS without credentials and, unless a proxy is configured,
@@ -1134,7 +1135,8 @@ Some flakes require explicit opt-in flags because they build generated evaluatio
 inputs or fetch additional external sources:
 
 - `--build-import <DRV^OUTPUT>` allows building one generated import during
-  evaluation on Linux.
+  evaluation on Linux, for this command only. `[flake]` and `--flake` can't use a
+  flake that needs one yet. Use `mise nix dev` with this option instead.
 - `--allow-shallow-git <PIN>` authorizes a verified shallow Git tree for
   evaluation or local builds.
 - `--public-go-module`, `--public-go-sum`, `--go-vendor`, and `--go-toolchain`
