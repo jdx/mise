@@ -71,9 +71,11 @@ impl Fixture {
 
 #[test]
 fn an_error_of_the_builds_and_one_of_the_store_are_both_returned() {
-    let text = |result: Result<()>| result.unwrap_err().to_string();
+    let text = |result: Result<()>| format!("{:#}", result.unwrap_err());
     let (builds, store) = (|| Err(err!("builds")), || Err(err!("store")));
     assert_eq!(text(both(builds(), store())), "builds\nstore");
+    let same = store().map_err(|err| err.wrap_err("builds"));
+    assert_eq!(text(both(same, store())), "builds: store");
     assert_eq!(text(both(builds(), Ok(()))), "builds");
     assert_eq!(text(both(Ok(()), store())), "store");
     assert!(both(Ok(()), Ok(())).is_ok());

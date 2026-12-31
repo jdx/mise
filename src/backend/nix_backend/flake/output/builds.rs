@@ -2,10 +2,12 @@
 //!
 //! Only a prefix recorded here when it was created is ever a candidate, so
 //! outputs built before this record existed, whose links mise never saw, stay.
+use super::super::develop;
 use super::super::generation::{self, TRANSFORM};
 use super::retained::MARKER;
 use crate::backend::nix_backend::install::installs_of;
 use crate::backend::nix_backend::{BUILT_LINK, gc, roots};
+use crate::daemons::prune::{dir_size, human_size};
 use jdx_err::{Result, WrapErr, ensure, err};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
@@ -14,9 +16,10 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 mod generations;
+mod originals;
 
 const GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -25,6 +28,11 @@ const BATCH: usize = 8;
 /// Links followed before giving up, as the kernel does.
 const MAX_HOPS: usize = 40;
 const STAMP: &str = ".last-gc";
+/// When the automatic cleanup last looked for unused flake shells, in the folder above.
+const SHELLS_STAMP: &str = ".last-shells-gc";
+/// How long the automatic cleanup deletes flake shells and packages, which can be thousands of
+/// large trees. It looks at the time after each, and a pass on another day goes on.
+const LIMIT: Duration = Duration::from_millis(200);
 const REMOVING: &str = ".removing-";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -339,6 +347,9 @@ pub(in super::super::super) fn clean(using: Option<&str>) {
         warn!("{message}");
     }
     for root in roots {
+        if let Some(message) = develop::record_warning(&root, now) {
+            warn!("{message}");
+        }
         let mut errors = match remove_unfinished(&root, false) {
             Ok((_, errors)) => errors,
             Err(err) => vec![err],
@@ -400,31 +411,102 @@ fn old_markers(
 }
 
 /// All cleanups of `root` but [remove_unfinished]. If one of them fails, the others still run.
-/// Returns how many local builds went, and the errors.
+/// Returns what went, and the errors.
 fn remove_finished(
     root: &Path,
     data: &Path,
     now: SystemTime,
     using: Option<&str>,
     pass: Pass,
-) -> (usize, Vec<jdx_err::Report>) {
+) -> (Finished, Vec<jdx_err::Report>) {
     let inputs = remove_inputs(root, data, pass);
     let outputs = collect(root, data, now, pass);
     let builds = generations::collect((root, data), now, using, pass);
-    let count = *builds.as_ref().unwrap_or(&0);
-    let errors = [inputs, outputs, builds].into_iter();
-    (count, errors.filter_map(Result::err).collect())
+    // After the others, as what they removed needs no packages any more.
+    let until = (pass == Pass::Automatic).then(|| Instant::now() + LIMIT);
+    let shells = remove_shells(root, now, pass, until);
+    let packages = originals::collect((root, data), now, pass, until);
+    let mut finished = Finished {
+        builds: *builds.as_ref().unwrap_or(&0),
+        ..Default::default()
+    };
+    let shells = shells.map(|(count, size)| (finished.shells, finished.size) = (count, size));
+    let packages = packages.map(|removed| {
+        finished.packages = removed.packages;
+        finished.size += removed.size;
+    });
+    let errors = [inputs.map(drop), outputs.map(drop), builds.map(drop)].into_iter();
+    let errors = errors.chain([shells, packages]);
+    (finished, errors.filter_map(Result::err).collect())
+}
+
+/// How many went, or would go.
+#[derive(Default)]
+struct Finished {
+    builds: usize,
+    shells: usize,
+    packages: usize,
+    /// Of the shells and packages. The automatic cleanup doesn't look.
+    size: u64,
+}
+
+/// Remove flake shells that no project uses any more. Each has a lock of its own, so this
+/// works while others are in use. Returns how many, and their size.
+fn remove_shells(
+    root: &Path,
+    now: SystemTime,
+    pass: Pass,
+    until: Option<Instant>,
+) -> Result<(usize, u64)> {
+    let mut size = 0;
+    if pass == Pass::Automatic {
+        let stamp = root.join("runtime").join(SHELLS_STAMP);
+        if is_missing(&root.join("runtime/l")) || !is_stamp_due(&stamp, now)? {
+            return Ok((0, 0));
+        }
+        File::create(stamp)?.set_modified(now)?;
+    } else {
+        // Before anything goes.
+        let unused = develop::remove_unused_shells(root, now, pass.grace(), true, None)?;
+        for (slot, is_gone) in &unused.slots {
+            let why = match (is_gone, pass.grace()) {
+                (true, _) => "as its flake is gone",
+                (_, Duration::ZERO) => {
+                    "as no project has prepared it, and nothing used it for a day"
+                }
+                _ => "as nothing used it for 7 days",
+            };
+            pass.log(
+                root,
+                format!("the flake shell in {}, {why}", slot.display()),
+            );
+        }
+        if unused.recent > 0 {
+            info!(
+                "{} {} flake shells without a project stay until a day after their last use, as open terminals may use them",
+                root.display(),
+                unused.recent
+            );
+        }
+        let slots = unused.slots.iter().map(|(slot, _)| slot);
+        size = slots.chain(&unused.shared).map(|path| dir_size(path)).sum();
+        if pass.is_dry_run() {
+            return Ok((unused.slots.len(), size));
+        }
+    }
+    let unused = develop::remove_unused_shells(root, now, pass.grace(), false, until)?;
+    Ok((unused.slots.len(), size))
 }
 
 /// What `mise nix store gc --now` does with the builds in `root`.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
 pub(in super::super) fn remove_finished_now(root: &Path, data: &Path) -> Result<usize> {
     let pass = Pass::OnDemand {
         dry_run: false,
         now: true,
     };
-    let (count, errors) = remove_finished(root, data, SystemTime::now(), None, pass);
-    all_done(errors).map(|()| count)
+    let (finished, errors) = remove_finished(root, data, SystemTime::now(), None, pass);
+    all_done(errors).map(|()| finished.builds)
 }
 
 /// `Ok` without errors, otherwise one with all of them, as warnings are not shown with --quiet.
@@ -468,14 +550,23 @@ pub(in super::super::super) fn collect_local_builds(dry_run: bool, now: bool) ->
     let mut found = false;
     for root in &roots {
         let has = |name| root.join("runtime").join(name).is_dir();
-        if !has("local") && !has("builds") {
+        if !["local", "builds", "l", "store"].into_iter().any(has) {
             continue;
         }
         found = true;
         let pass = Pass::OnDemand { dry_run, now };
-        let (count, errs) = remove_finished(root, &data, SystemTime::now(), None, pass);
-        if errs.is_empty() || count > 0 {
-            info!("{} {done} {count} old local builds", root.display());
+        let (went, errs) = remove_finished(root, &data, SystemTime::now(), None, pass);
+        if errs.is_empty() || went.builds > 0 {
+            info!("{} {done} {} old local builds", root.display(), went.builds);
+        }
+        if went.shells + went.packages > 0 {
+            info!(
+                "{} {done} {} flake shells and {} packages that only flakes used, up to {}",
+                root.display(),
+                went.shells,
+                went.packages,
+                human_size(went.size)
+            );
         }
         errors.extend(errs.into_iter().map(|err| failed(root, err)));
     }
@@ -549,13 +640,27 @@ fn remove_inputs(root: &Path, data: &Path, pass: Pass) -> Result<usize> {
 /// takes over if not, and what is more than `limit`. Those that fail don't count, or they would
 /// keep the others forever.
 fn delete(guard: &File, doomed: Vec<PathBuf>, limit: usize, errors: &mut Errors) -> Result<()> {
+    delete_until(guard, doomed, (limit, None), errors)
+}
+
+/// [delete], but also stop at a time, if there is one, once one tree is gone.
+fn delete_until(
+    guard: &File,
+    doomed: Vec<PathBuf>,
+    (limit, until): (usize, Option<Instant>),
+    errors: &mut Errors,
+) -> Result<()> {
     guard.unlock()?;
     if guard.try_lock_shared().is_ok() {
+        let is_late = || until.is_some_and(|until| Instant::now() >= until);
         let mut trees = doomed.iter();
         let removed = trees
             .by_ref()
             .filter_map(|path| errors.note(path, remove_tree(path)));
-        removed.take(limit).for_each(drop);
+        removed
+            .take(limit)
+            .take_while(|_| !is_late())
+            .for_each(drop);
     }
     Ok(())
 }
@@ -573,7 +678,12 @@ fn is_due(root: &Path, now: SystemTime) -> Result<bool> {
     if !records.is_dir() {
         return Ok(false);
     }
-    match older(&records.join(STAMP), now, INTERVAL) {
+    is_stamp_due(&records.join(STAMP), now)
+}
+
+/// Whether the file `stamp` was not written for [INTERVAL].
+fn is_stamp_due(stamp: &Path, now: SystemTime) -> Result<bool> {
+    match older(stamp, now, INTERVAL) {
         Err(err) if is_not_found(&err) => Ok(true),
         due => due,
     }

@@ -19,17 +19,17 @@ pub(in super::super) mod tool;
 
 #[derive(Clone, Copy)]
 pub(super) struct Local<'a> {
-    snapshot: &'a LocalFlake,
-    project: &'a Path,
+    pub(super) snapshot: &'a LocalFlake,
+    pub(super) project: &'a Path,
     // Below `project`.
-    flake_dir: &'a [u8],
-    data: &'a Path,
-    go: Option<&'a go::Approvals>,
-    trees: Option<&'a jdix_nix_build::ShallowGitSources<'a>>,
+    pub(super) flake_dir: &'a [u8],
+    pub(super) data: &'a Path,
+    pub(super) go: Option<&'a go::Approvals>,
+    pub(super) trees: Option<&'a jdix_nix_build::ShallowGitSources<'a>>,
     // Trees the evaluation fetched for this selection, planned with it.
-    fetched: &'a super::fetches::Fetches<'a>,
+    pub(super) fetched: &'a super::fetches::Fetches<'a>,
     // Where the locked inputs are, for a build that uses one.
-    cache: &'a super::cache::Cache,
+    pub(super) cache: &'a super::cache::Cache,
 }
 
 /// Whether a missing output may be fetched or built locally, as Nix does by
@@ -208,6 +208,7 @@ pub(super) async fn with_selection<T: Send + 'static>(
         move |selection, _, project, flake, (fetched, cache), go| {
             let trees = selection.build_trees(grant_count)?;
             if matches!(target, Target::App) {
+                runtime::note_uses(&NixRoot::peek()?, &selection.resolved().closure);
                 output::builds::clean(Some(flake.nar_hash()));
             }
             let root = NixRoot::for_project(&project.root)?;

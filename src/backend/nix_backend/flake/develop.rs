@@ -10,6 +10,7 @@ use jdix_nix_build::{
     BuildDirs, DevShellReceipt, FetchedSources, LocalFlake, PlanOptions, ResolvedInstallable,
 };
 use jdx_err::{Result, WrapErr, ensure};
+use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitStatus;
@@ -29,11 +30,27 @@ pub(crate) use shared::Packages;
 pub(crate) mod slots;
 
 pub use layer::{
-    FlakeLayer, Prepare, Record, forget_command_layers, last_command_layer, last_layer,
-    prepare_layer,
+    FlakeLayer, Prepare, Record, forget_command_layers, forget_selected_command_layers,
+    last_command_layer, last_layer, prepare_layer,
 };
 pub(crate) use prepared::{activate, watched_by};
 pub use slots::Inputs;
+pub(super) use slots::remove_unused as remove_unused_shells;
+
+/// What to say, at most once a day, if the record of a shell in `root` can't be read.
+pub(super) fn record_warning(root: &Path, now: std::time::SystemTime) -> Option<String> {
+    prepared::warning(&root.join("runtime"), now)
+}
+
+/// The derivations of the shells that a record in `root` has. Without `clean`, no record that
+/// is out of use is removed. An error if one can't be read.
+pub(super) fn recorded_shells(root: &Path, clean: bool) -> io::Result<BTreeSet<String>> {
+    let kept = prepared::records(&root.join("runtime"), clean)
+        .complete()?
+        .kept;
+    let drvs = kept.keys().map(|(_, identity)| slots::drv_path(identity));
+    Ok(drvs.map(str::to_owned).collect())
+}
 
 /// Per-invocation opt-ins. None are persisted in the shell receipt.
 #[derive(Clone, Copy, Default)]
@@ -128,6 +145,7 @@ pub async fn develop(
                 // A detached macOS command has no dependency on the host cwd.
                 project.root.clone()
             };
+            runtime::note_uses(&NixRoot::peek()?, &resolved.closure);
             super::output::builds::clean(Some(snapshot.nar_hash()));
             let root = NixRoot::for_project(&project.root)?;
             let client = Client::default();
@@ -620,11 +638,12 @@ impl Session<'_> {
     /// macOS), once. Later runs restore the pinned
     /// receipt and recheck every object offline without running a builder.
     ///
-    /// An edit that changes the shell takes over what its earlier builds have: outputs of
-    /// the same derivations, if this version of mise built them and every byte is as the
-    /// pinned receipt says, and downloads with the pinned hash. The same goes for what is
-    /// left of a damaged build. What is missing or changed is built or downloaded again,
-    /// and with [DevelopOptions::rebuild] everything is.
+    /// An edit that changes the shell takes over what its earlier builds have, and those of the
+    /// project's packages and other shells: outputs of the same derivations, if this version of
+    /// mise built them since the last forced build and every byte is as the pinned receipt
+    /// says, and downloads with the pinned hash. The same goes for what is left of a damaged
+    /// build. What is missing or changed is built or downloaded again, and with
+    /// [DevelopOptions::rebuild] everything is.
     fn local_plan<R: Read>(
         &self,
         client: &Client,
@@ -632,13 +651,13 @@ impl Session<'_> {
         lease: &runtime::Lease,
         fetch: impl Fn(&str) -> io::Result<R> + Sync,
     ) -> Result<jdix_nix_build::DevShellPlan> {
-        use super::generation::Entry;
-        use jdix_nix_build::{EarlierBuilds, FinishedBuilds, SandboxCheck};
+        use super::generation::{Entry, Reusable};
+        use jdix_nix_build::SandboxCheck;
 
         let closure = &self.resolved.closure;
         let rebuild = self.options.rebuild;
         let key = self.local_key()?;
-        let entry = Entry::lock(
+        let mut entry = Entry::lock(
             self.data,
             &self.project.root,
             self.root,
@@ -678,16 +697,10 @@ impl Session<'_> {
             "could not verify the build sandbox"
         );
         let inputs = super::inputs::for_plan(self.snapshot, self.cache, closure, offline)?;
-        let earlier = match rebuild {
-            true => Vec::new(),
-            false => entry.finished_before(),
+        let reusable = match rebuild {
+            true => Reusable::default(),
+            false => entry.reusable(),
         };
-        let places = || earlier.iter().map(|earlier| earlier.builds.clone());
-        let downloads = EarlierBuilds::new(places()).with_finished(places());
-        let mut finished = FinishedBuilds::default();
-        for earlier in earlier.iter().filter(|earlier| earlier.is_ours) {
-            finished.add(&earlier.receipt, &earlier.builds);
-        }
         // Until the last statement, so that an interrupted mise also cleans up.
         let _build = runtime::interrupt::build()?;
         let (mut work, store, builds) = entry.stage()?;
@@ -698,13 +711,13 @@ impl Session<'_> {
                 client,
                 BuildDirs::new(&store, &builds),
                 self.plan_options(inputs.as_ref())
-                    .with_earlier_builds(&downloads),
+                    .with_earlier_builds(&reusable.downloads),
                 fetch,
             )
             .wrap_err("planning local builds for the development shell inputs")?;
         let planned = recorded.plan().builds().len();
         recorded
-            .take_finished(&finished)
+            .take_finished(&reusable.finished)
             .wrap_err("reusing earlier builds of the development shell inputs")?;
         let plan = recorded.plan();
         debug!(
