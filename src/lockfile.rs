@@ -7739,6 +7739,9 @@ pub enum LockResolutionStatus {
     Unreachable,
     /// The answer of the source could not be used, see [`crate::errors::NotKnown`].
     NotKnown,
+    /// What the tool needs can't be installed together there, see
+    /// [`crate::errors::Unsolvable`]. An error for `mise lock`, a warning after an install.
+    Unsolvable,
 }
 
 /// Tools with no build for a platform the user asked for by name
@@ -8014,7 +8017,9 @@ pub async fn resolve_tool_lock_info(
                 (Err(e.to_string()), options, BTreeMap::new())
             }
             Err(e) => {
-                if error_is_fatal == LockResolutionStatus::Optional {
+                if e.is::<crate::errors::Unsolvable>() {
+                    error_is_fatal = LockResolutionStatus::Unsolvable;
+                } else if error_is_fatal == LockResolutionStatus::Optional {
                     if e.is::<crate::errors::Unreachable>() {
                         error_is_fatal = LockResolutionStatus::Unreachable;
                     } else if e.is::<crate::errors::NotKnown>() {
