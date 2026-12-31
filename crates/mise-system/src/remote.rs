@@ -853,8 +853,9 @@ pub(crate) async fn create_staging(session: &SshSession<'_>) -> Result<Staging> 
         staging_creation_script()
     );
     let output = session.output_async(&["sh", "-c", &script]).await?;
-    let (os, path) = output.split_once('\n').unwrap_or(("", &output));
-    let path = path.trim().to_string();
+    let output = output.trim();
+    let (os, path) = output.rsplit_once('\n').unwrap_or(("", output));
+    let path = path.to_string();
     validate_staging_path(&path)?;
     let awake = (os.trim() == "Darwin")
         .then(|| session.keep_awake())
@@ -3373,7 +3374,7 @@ impl SshSession<'_> {
             }
         };
         Some(KeepAwake(tokio::spawn(async move {
-            match hold(child).await {
+            match hold(child, KEEP_AWAKE_INTERVAL).await {
                 Ok(status) => debug!("{name}: keeping the Mac awake ended early: {status}"),
                 Err(error) => debug!("{name}: could not keep the Mac awake: {error}"),
             }
@@ -3692,14 +3693,17 @@ impl SshSession<'_> {
     }
 }
 
-/// Write a line to `child` every [`KEEP_AWAKE_INTERVAL`], until it exits.
-async fn hold(mut child: tokio::process::Child) -> std::io::Result<std::process::ExitStatus> {
+/// Write a line to `child` every `interval`, until it exits.
+async fn hold(
+    mut child: tokio::process::Child,
+    interval: std::time::Duration,
+) -> std::io::Result<std::process::ExitStatus> {
     use tokio::io::AsyncWriteExt as _;
     let mut stdin = child.stdin.take().expect("piped stdin");
     loop {
         tokio::select! {
             status = child.wait() => return status,
-            () = tokio::time::sleep(KEEP_AWAKE_INTERVAL) => {
+            () = tokio::time::sleep(interval) => {
                 // a failed write means it is exiting, which the next wait sees
                 let _ = stdin.write_all(b"\n").await;
             }
@@ -4539,6 +4543,38 @@ mod tests {
         // the shell holds stdout too, so its end means neither is left
         let output = child.wait_with_output()?;
         assert!(output.status.success());
+        Ok(())
+    }
+
+    /// An input that stays open but sends nothing, as after a connection broke
+    /// unnoticed, ends it too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keeping_a_mac_awake_ends_without_lines() -> Result<()> {
+        let mut argv = KEEP_AWAKE_ARGV.to_vec();
+        let script = argv.pop().unwrap().replace("-t 120", "-t 1");
+        let mut child = std::process::Command::new(argv[0])
+            .args(&argv[1..])
+            .arg(&script)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let stdin = child.stdin.take();
+        assert!(child.wait()?.success());
+        drop(stdin);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hold_keeps_sending_lines() -> Result<()> {
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", "read -r a && read -r b && read -r c"])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        // it exits by itself only after three lines
+        let status = hold(child, std::time::Duration::from_millis(10)).await?;
+        assert!(status.success());
         Ok(())
     }
 
