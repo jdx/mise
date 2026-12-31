@@ -6,9 +6,11 @@
 //! see that before the versions leave the machine.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use jdx_err::{Result, bail};
+use pulldown_cmark::{Event, Options, Parser};
 use regex::Regex;
 
 use crate::history::shadow::HistoryRepo;
@@ -153,20 +155,24 @@ fn is_structural_key(line: &str, key_start: usize, key_end: usize) -> bool {
 /// values still cover embedded tokens and unapproved provider token formats and
 /// private key blocks are still flagged.
 ///
-/// `markdown` is whether backticks on the line are Markdown code spans, which
-/// end an approved value. Elsewhere a backtick can be part of a longer secret.
+/// `code_spans` are what the Markdown code spans of the line hold, in order. The
+/// end of one ends an approved value. Any other backtick can be part of a secret.
 fn find_suspicious(
     line: &str,
     allowed: &[String],
     flag_assignments: bool,
-    markdown: bool,
+    code_spans: &[Range<usize>],
 ) -> Option<Finding> {
-    let mut code_spans = markdown.then(|| CodeSpans::new(line));
     // a shell line is several commands; judge each in turn, without nesting
     let mut offset = 0;
     loop {
-        let spans = code_spans.as_mut().map(|spans| (spans, offset));
-        match scan(&line[offset..], allowed, flag_assignments, spans) {
+        match scan(
+            &line[offset..],
+            allowed,
+            flag_assignments,
+            code_spans,
+            offset,
+        ) {
             Scan::Flagged(finding) => {
                 let mut finding = finding.shift(offset);
                 if let Some(key_len) = finding.assignment_key_len
@@ -184,12 +190,12 @@ fn find_suspicious(
 
 #[cfg(test)]
 fn suspicious(line: &str, allowed: &[String]) -> bool {
-    find_suspicious(line, allowed, true, false).is_some()
+    find_suspicious(line, allowed, true, &[]).is_some()
 }
 
 #[cfg(test)]
 fn suspicious_in_markdown(line: &str, allowed: &[String]) -> bool {
-    find_suspicious(line, allowed, true, true).is_some()
+    find_suspicious(line, allowed, true, &code_spans(line)).is_some()
 }
 
 /// Whether what follows a captured value ends it: nothing, or whitespace.
@@ -197,61 +203,60 @@ fn ends_value(rest: &str) -> bool {
     rest.chars().next().is_none_or(char::is_whitespace)
 }
 
-/// The Markdown code spans of a line, read from left to right. It is always the
-/// whole line: from the middle, a closing backtick would look like an opening one.
-struct CodeSpans<'a> {
-    line: &'a str,
-    /// How far the line was read.
-    at: usize,
-    /// How many backticks opened the span that is not closed at `at`.
-    open: Option<usize>,
+/// What each code span of a Markdown file holds, without its backticks, in order.
+/// Code blocks, HTML and front matter have none: they hold code and config, where
+/// a backtick means something else. Neither does a span over several lines count.
+fn code_spans(text: &str) -> Vec<Range<usize>> {
+    let body = front_matter_end(text);
+    let mut spans: Vec<_> = Parser::new_ext(&text[body..], Options::ENABLE_TABLES)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            let span = &text[body..][range.clone()];
+            if !matches!(event, Event::Code(_)) || span.contains(['\n', '\r']) {
+                return None;
+            }
+            let backticks = leading_backticks(span);
+            let held = body + range.start + backticks..body + range.end.checked_sub(backticks)?;
+            (backticks > 0 && held.start <= held.end).then_some(held)
+        })
+        .collect();
+    spans.sort_by_key(|span| span.end);
+    spans
 }
 
-impl<'a> CodeSpans<'a> {
-    fn new(line: &'a str) -> Self {
-        Self {
-            line,
-            at: 0,
-            open: None,
+/// Where the YAML or TOML front matter of a Markdown file ends, 0 without any. It
+/// goes on to the end of the file when nothing closes it.
+fn front_matter_end(text: &str) -> usize {
+    let mut lines = text.split_inclusive('\n');
+    let first = lines.next().unwrap_or_default();
+    let fence = first.trim_start_matches('\u{feff}').trim_end();
+    if !matches!(fence, "---" | "+++") {
+        return 0;
+    }
+    let mut end = first.len();
+    for line in lines {
+        end += line.len();
+        let line = line.trim_end();
+        if line == fence || (fence == "---" && line == "...") {
+            break;
         }
     }
-
-    /// The number of backticks that close the span `at` is in, if it is in one.
-    /// Calls must not go back in the line, so that a long one is read once.
-    fn closing_at(&mut self, at: usize) -> Option<usize> {
-        let line = self.line;
-        while let Some(start) = line
-            .get(self.at..at)
-            .and_then(|rest| rest.find('`'))
-            .map(|start| self.at + start)
-        {
-            let run = leading_backticks(&line[start..at]);
-            self.at = start + run;
-            match self.open {
-                None => self.open = Some(run),
-                // a run of another length is part of what the span holds
-                Some(open) if open == run => self.open = None,
-                Some(_) => {}
-            }
-        }
-        self.at = self.at.max(at);
-        self.open
-    }
+    end
 }
 
 fn leading_backticks(text: &str) -> usize {
     text.len() - text.trim_start_matches('`').len()
 }
 
-/// Whether `after`, what follows a value, closes a code span of `backticks`
-/// backticks, with only punctuation up to the next space: "`--key=value`, and".
-/// More of a word after the backtick can be the rest of a secret.
-fn closes_code_span(after: &str, backticks: usize) -> bool {
-    leading_backticks(after) == backticks
-        && after[backticks..]
-            .chars()
-            .take_while(|c| !c.is_whitespace())
-            .all(|c| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '|' | '*'))
+/// Whether `after`, what follows what a code span holds, has only punctuation
+/// between the closing backticks and the next space: "`--key=value`, and". More of
+/// a word there can be the rest of a secret.
+fn ends_with_code_span(after: &str) -> bool {
+    after
+        .trim_start_matches('`')
+        .chars()
+        .take_while(|c| !c.is_whitespace())
+        .all(|c| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '|' | '*'))
 }
 
 /// Where a quoted value that opens with a template expression followed directly
@@ -354,13 +359,13 @@ enum Scan {
     Next(usize),
 }
 
-/// Scans `line`. `code_spans` are those of the whole line it is part of, if that is
-/// Markdown, and where in it `line` starts.
+/// Scans `line`, which starts at `offset` of the line that `code_spans` are in.
 fn scan(
     line: &str,
     allowed: &[String],
     flag_assignments: bool,
-    mut code_spans: Option<(&mut CodeSpans<'_>, usize)>,
+    code_spans: &[Range<usize>],
+    offset: usize,
 ) -> Scan {
     let approved = |found: &str| allowed.iter().any(|value| value == found);
     // When assignments are not flagged and nothing is allowlisted, no covered
@@ -390,12 +395,9 @@ fn scan(
         let whole = found.get(0).map_or(0..0, |whole| whole.range());
         let key = found.name("key").map_or("", |key| key.as_str());
         let flag = || Scan::Flagged(Finding::assignment(whole.start, key));
-        if covered
-            .last()
-            .is_some_and(|range: &std::ops::Range<usize>| {
-                range.start <= whole.start && whole.end <= range.end
-            })
-        {
+        if covered.last().is_some_and(|range: &Range<usize>| {
+            range.start <= whole.start && whole.end <= range.end
+        }) {
             continue;
         }
         let text = value.as_str();
@@ -418,20 +420,20 @@ fn scan(
         let quote = line[..value.start()].chars().next_back().unwrap_or('"');
         // An approved value stands where it is all that a code span has left. This
         // only approves: what is flagged is still judged with the backtick and all.
-        if let Some((spans, offset)) = &mut code_spans
-            && let Some(backticks) = spans.closing_at(*offset + whole.start)
-        {
-            let rest = &line[value.start()..];
-            let in_span = allowed.iter().find(|value| {
-                rest.strip_prefix(value.as_str())
-                    .and_then(|after| match bare {
-                        true => Some(after),
-                        false => after.strip_prefix(quote),
-                    })
-                    .is_some_and(|after| closes_code_span(after, backticks))
-            });
-            if let Some(in_span) = in_span {
-                covered.push(value.start()..value.start() + in_span.len());
+        let in_span = code_spans
+            .get(code_spans.partition_point(|span| span.end <= offset + whole.start))
+            .filter(|span| span.start <= offset + whole.start)
+            .and_then(|span| line.get(value.start()..span.end - offset))
+            .and_then(|held| match bare {
+                true => Some(held),
+                false => held.strip_suffix(quote),
+            })
+            .filter(|held| approved(held));
+        if let Some(held) = in_span {
+            let end = value.start() + held.len();
+            let after = &line[end + if bare { 0 } else { quote.len_utf8() }..];
+            if ends_with_code_span(after) {
+                covered.push(value.start()..end);
                 continue;
             }
         }
@@ -479,7 +481,7 @@ fn scan(
             // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. The
             // match may have been cut short, so judge what is inside it.
             if let Some(inner) =
-                find_suspicious(&line[path.clone()], allowed, flag_assignments, false)
+                find_suspicious(&line[path.clone()], allowed, flag_assignments, &[])
             {
                 return Scan::Flagged(inner.shift(path.start));
             }
@@ -636,83 +638,6 @@ impl ScanMode {
     }
 }
 
-/// Which lines of a Markdown file are text, where backticks make code spans. Front
-/// matter and fenced code blocks hold config and code, which are read as such.
-#[derive(Default)]
-struct MarkdownText {
-    started: bool,
-    front_matter: bool,
-    /// The fence that opened the code block.
-    fence: Option<Fence>,
-}
-
-/// The start of a line that opens a code block, or could close one.
-struct Fence {
-    marker: char,
-    length: usize,
-    /// How many quotes it is in.
-    quotes: usize,
-    /// Its column in the innermost quote.
-    column: usize,
-}
-
-impl MarkdownText {
-    /// Whether `line`, the next of the file, is text.
-    fn next_is_text(&mut self, line: &str) -> bool {
-        let first = !std::mem::replace(&mut self.started, true);
-        if first && line.trim_end() == "---" {
-            self.front_matter = true;
-            return false;
-        }
-        if self.front_matter {
-            self.front_matter = !matches!(line.trim_end(), "---" | "...");
-            return false;
-        }
-        // a fence can be in a quote or a list
-        let rest = line.trim_start_matches([' ', '\t', '>', '-', '*', '+']);
-        let prefix = &line[..line.len() - rest.len()];
-        let quotes = prefix.matches('>').count();
-        let indent = prefix.rsplit('>').next().unwrap_or_default();
-        let column = indent.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum();
-        let marker = rest.chars().next().filter(|c| matches!(c, '`' | '~'));
-        let length = marker.map_or(0, |c| rest.len() - rest.trim_start_matches(c).len());
-        let info = &rest[length..];
-
-        // a block that is not closed ends with the quote it is in
-        if self.fence.as_ref().is_some_and(|open| quotes < open.quotes) {
-            self.fence = None;
-        }
-        if let Some(open) = &self.fence {
-            // The end is in the same quote, not in a list of its own, and not
-            // indented to be code. When in doubt the block goes on: code is
-            // checked more strictly than text.
-            if marker == Some(open.marker)
-                && length >= open.length
-                && info.trim().is_empty()
-                && quotes == open.quotes
-                && indent.trim().is_empty()
-                && column <= open.column + 3
-            {
-                self.fence = None;
-            }
-            return false;
-        }
-        match marker {
-            // "```code```" is a span, not a fence
-            Some(marker) if length >= 3 && !(marker == '`' && info.contains('`')) => {
-                self.fence = Some(Fence {
-                    marker,
-                    length,
-                    quotes,
-                    column,
-                });
-                false
-            }
-            _ => true,
-        }
-    }
-}
-
 struct AllowedPaths {
     branch: Vec<globset::GlobMatcher>,
     home: Vec<globset::GlobMatcher>,
@@ -824,13 +749,26 @@ pub(crate) fn audit_unpublished(
                 continue;
             }
             let text = String::from_utf8_lossy(&bytes);
-            let mut markdown = MarkdownText::default();
+            let code_spans = match mode {
+                ScanMode::Markdown => code_spans(&text),
+                ScanMode::Full | ScanMode::Minified => Vec::new(),
+            };
+            let mut line_start = 0;
             if let Some((line_idx, column, reason)) =
-                text.lines().enumerate().find_map(|(i, line)| {
+                text.split_inclusive('\n').enumerate().find_map(|(i, raw)| {
+                    let start = line_start;
+                    line_start += raw.len();
+                    let line = raw.strip_suffix('\n').unwrap_or(raw);
+                    let line = line.strip_suffix('\r').unwrap_or(line);
                     let flag_assignments =
                         !(mode == ScanMode::Minified && line.len() > MINIFIED_LINE_BYTES);
-                    let spans = mode == ScanMode::Markdown && markdown.next_is_text(line);
-                    find_suspicious(line, allowed_values, flag_assignments, spans).map(|finding| {
+                    let first = code_spans.partition_point(|span| span.start < start);
+                    let spans: Vec<_> = code_spans[first..]
+                        .iter()
+                        .take_while(|span| span.end <= start + line.len())
+                        .map(|span| span.start - start..span.end - start)
+                        .collect();
+                    find_suspicious(line, allowed_values, flag_assignments, &spans).map(|finding| {
                         let column = line[..finding.offset].chars().count() + 1;
                         (i, column, finding.reason)
                     })
@@ -1186,6 +1124,8 @@ mod tests {
             "`--with-key=host+tpm2`; and `--other-key=host+tpm2`.",
             // the span goes on after the `;` that splits two commands
             "`API_KEY=a;systemd-creds --with-key=host+tpm2`",
+            // a backtick that opens nothing
+            "see ` then ``--with-key=host+tpm2``.",
         ] {
             assert!(!suspicious_in_markdown(line, &allowed), "{line}");
         }
@@ -1218,6 +1158,8 @@ mod tests {
             "`with-key: host+tpm2`, password: hunter2hunter2",
             // the span is closed by the time the second command starts
             "`API_KEY=test;echo ready` DB_PASSWORD=host+tpm2`!!!",
+            // an escaped backtick opens nothing
+            "\\` DB_PASSWORD=host+tpm2`!!!",
         ] {
             assert!(suspicious_in_markdown(line, &allowed), "{line}");
         }
@@ -1262,7 +1204,10 @@ mod tests {
         audit("home/notes.md", &format!("---\na: b\n---\n{note}")).unwrap();
         audit("home/notes.md", &format!("```sh\nls\n```\n{note}")).unwrap();
         audit("home/notes.md", &format!("```inline``` code\n{note}")).unwrap();
-        // a fence ends with the quote it is in
+        audit("home/notes.md", &format!("+++\na = 1\n+++\n{note}")).unwrap();
+        audit("home/notes.md", &format!("caf\u{e9}\r\n\r\n- {note}")).unwrap();
+        // a fence ends with the quote or list it is in
+        audit("home/notes.md", &format!("- ```sh\n  ls\n\n{note}")).unwrap();
         audit("home/notes.md", &format!("> ```sh\n> ls\n\n{note}")).unwrap();
         audit("home/notes.md", &format!("> > ```sh\n> > ls\n> {note}")).unwrap();
         // in a config file a backtick is part of the value
@@ -1271,6 +1216,7 @@ mod tests {
             assert!(audit(path, yaml).is_err(), "{path}");
         }
         // and in the config a Markdown file holds
+        let mut missed = vec![];
         for body in [
             format!("---\n{yaml}---\n"),
             format!("```yaml\n{yaml}```\n"),
@@ -1283,9 +1229,20 @@ mod tests {
             format!("```\n    ```\n{yaml}```\n"),
             format!("```\n\t```\n{yaml}```\n"),
             format!("> ```\n> > ```\n> {yaml}> ```\n"),
+            format!("1. ```\n   {yaml}   ```\n"),
+            format!("text\n\n    {yaml}"),
+            format!("<pre>\n{yaml}</pre>\n"),
+            format!("\u{feff}---\n{yaml}---\n"),
+            format!("---\n\n{yaml}\n---\n"),
+            format!("---\r\n{yaml}\r\n---\r\n"),
+            format!("+++\n{yaml}+++\n"),
+            format!("---\n{yaml}"),
         ] {
-            assert!(audit("home/notes.md", &body).is_err(), "{body}");
+            if audit("home/notes.md", &body).is_ok() {
+                missed.push(body);
+            }
         }
+        assert!(missed.is_empty(), "{missed:#?}");
 
         // a copy of a note under another name is still read in full
         let oid = repo.hash_blob(note.as_bytes()).unwrap();
@@ -1416,8 +1373,7 @@ mod tests {
             ),
         ];
         for (line, expected_col, expected_reason, secret) in cases {
-            let finding =
-                find_suspicious(line, &[], true, false).unwrap_or_else(|| panic!("{line}"));
+            let finding = find_suspicious(line, &[], true, &[]).unwrap_or_else(|| panic!("{line}"));
             let col = line[..finding.offset].chars().count() + 1;
             assert_eq!(col, expected_col, "{line}");
             assert_eq!(finding.reason, expected_reason, "{line}");
