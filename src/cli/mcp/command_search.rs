@@ -228,14 +228,19 @@ fn names<'a>(name: &'a str, cmd: &'a usage::SpecCommand) -> impl Iterator<Item =
 /// a command line. One that starts with `mise` is, and the words after the command are its
 /// arguments. Without that they make the query a description, such as `run tests in ci`.
 fn spelled_command<'a>(root: &'a usage::SpecCommand, query: &str) -> Option<(Vec<&'a str>, bool)> {
-    let mut words = query
-        .split_whitespace()
-        .filter(|w| !w.starts_with('-'))
-        .peekable();
+    let mut words = query.split_whitespace().peekable();
     let is_command_line = words.next_if_eq(&"mise").is_some();
     let mut cmd = root;
     let mut path = vec![];
     while let Some(word) = words.peek() {
+        if word.starts_with('-') {
+            // The value of a flag can look like a command, as in `mise -C ls uninstall node`.
+            if takes_next_word(root, cmd, word) {
+                words.next();
+            }
+            words.next();
+            continue;
+        }
         let Some((name, sub)) = cmd.subcommands.get_key_value(*word).or_else(|| {
             let mut subcommands = cmd.subcommands.iter();
             subcommands.find(|(name, sub)| names(name, sub).contains(word))
@@ -248,6 +253,26 @@ fn spelled_command<'a>(root: &'a usage::SpecCommand, query: &str) -> Option<(Vec
     }
     let complete = is_command_line || words.peek().is_none();
     (complete && !path.is_empty()).then_some((path, is_command_line))
+}
+
+/// Whether `word`, a flag of `cmd` or a global one, has its value in the word after it.
+fn takes_next_word(root: &usage::SpecCommand, cmd: &usage::SpecCommand, word: &str) -> bool {
+    let flags = || cmd.flags.iter().chain(&root.flags);
+    if let Some(long) = word.strip_prefix("--") {
+        return flags()
+            .find(|f| f.long.iter().chain(&f.hidden_aliases).any(|l| l == long))
+            .is_some_and(|f| f.arg.is_some());
+    }
+    // In `-qC` the value of `-C` is the next word, and in `-Cdir` it is the rest of this one.
+    let shorts = word.trim_start_matches('-');
+    shorts
+        .char_indices()
+        .find(|(_, c)| {
+            flags().any(|f| {
+                f.arg.is_some() && f.short.iter().chain(&f.hidden_short_aliases).contains(c)
+            })
+        })
+        .is_some_and(|(i, c)| i + c.len_utf8() == shorts.len())
 }
 
 /// The words of `query` to look for, without flags and filler unless there is nothing else.
@@ -350,6 +375,23 @@ mod tests {
         assert!(paths(&answer).contains(&"config get"));
         assert!(paths(&answer).iter().all(|p| p.starts_with("config")));
         assert!(answer["note"].is_null(), "{answer}");
+    }
+
+    #[test]
+    fn a_flags_value_is_not_the_command() {
+        for query in [
+            "mise -C ls uninstall node",
+            "mise --cd ls uninstall node",
+            "mise -qC ls uninstall node",
+            "mise -Cls uninstall node",
+            "mise --cd=ls uninstall node",
+            "mise -q uninstall --cd ls node",
+        ] {
+            let answer = answer(query);
+            assert_eq!(paths(&answer), ["uninstall"], "{query:?}");
+            assert_eq!(answer["commands"][0]["effect"], "destructive");
+        }
+        assert_eq!(first("mise tasks -C ls ls"), "tasks ls");
     }
 
     #[test]

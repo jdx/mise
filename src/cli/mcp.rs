@@ -1,5 +1,9 @@
 use crate::Result;
 use crate::args::ToolArg;
+#[cfg(windows)]
+use crate::cmd::kill_child_tree;
+#[cfg(unix)]
+use crate::cmd::signal_child_tree;
 use crate::cmd::{RunningPidGuard, prepare_noninteractive_child};
 use crate::config::config_file::{
     REQUIRE_EXPLICIT_TRUST_ENV, config_trust_root, is_path_trusted, vouches_for_project,
@@ -162,13 +166,16 @@ fn server_config_args() -> Vec<std::ffi::OsString> {
 }
 
 async fn run_mise(args: &[&str]) -> std::result::Result<std::process::Output, ErrorData> {
-    run_child(mise_child(args)?, args).await
+    let output = run_child(mise_child(args)?, args, None).await?;
+    Ok(output.expect("no time limit"))
 }
 
+/// `None` if it took longer than `limit`.
 async fn run_child(
     mut command: tokio::process::Command,
     args: &[&str],
-) -> std::result::Result<std::process::Output, ErrorData> {
+    limit: Option<Duration>,
+) -> std::result::Result<Option<std::process::Output>, ErrorData> {
     let error = |e: std::io::Error| ErrorData {
         code: ErrorCode::INTERNAL_ERROR,
         message: Cow::Owned(format!("Failed to execute mise {}: {e}", args.join(" "))),
@@ -178,7 +185,34 @@ async fn run_child(
     // The child runs in its own process group; registering it lets Ctrl-C
     // stop an install's compilers and plugins, not just the child.
     let _running_pid = RunningPidGuard::new(child.id());
-    child.wait_with_output().await.map_err(error)
+    wait_with_limit(child, limit)
+        .await
+        .transpose()
+        .map_err(error)
+}
+
+/// The output of `child`, or `None` if it took longer than `limit`. Then it is killed with
+/// everything it started, such as a `git` that waits for a server.
+async fn wait_with_limit(
+    child: tokio::process::Child,
+    limit: Option<Duration>,
+) -> Option<std::io::Result<std::process::Output>> {
+    let pid = child.id();
+    let mut output = std::pin::pin!(child.wait_with_output());
+    let Some(limit) = limit else {
+        return Some(output.await);
+    };
+    if let Ok(output) = tokio::time::timeout(limit, &mut output).await {
+        return Some(output);
+    }
+    // `output` still holds the child, so its pid is not another process's yet.
+    if let Some(pid) = pid {
+        #[cfg(unix)]
+        signal_child_tree(pid, nix::sys::signal::Signal::SIGKILL);
+        #[cfg(windows)]
+        kill_child_tree(pid);
+    }
+    None
 }
 
 /// The version `mise ls` reports for the installation at `install_path`. An
@@ -297,15 +331,16 @@ async fn project_task_names() -> std::result::Result<Vec<String>, String> {
     let args = ["tasks", "ls", "--no-global", "--json"];
     let mut command = mise_child(&args).map_err(|e| e.message.to_string())?;
     command.env("MISE_SAFE", "1");
-    let output = tokio::time::timeout(TASK_NAMES_TIMEOUT, run_child(command, &args))
+    let output = run_child(command, &args, Some(TASK_NAMES_TIMEOUT))
         .await
-        .map_err(|_| format!("timed out after {TASK_NAMES_TIMEOUT:?}"))?
-        .map_err(|e| e.message.to_string())?;
+        .map_err(|e| e.message.to_string())?
+        .ok_or_else(|| format!("timed out after {TASK_NAMES_TIMEOUT:?}"))?;
     if !output.status.success() {
         return Err(combined_output(&output));
     }
     let tasks: Vec<ListedTask> =
         serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+    let cwd = crate::dirs::CWD.clone().unwrap_or_default();
     let trusted_roots = project_config_paths()
         .iter()
         .filter(|path| vouches_for_project(path))
@@ -321,27 +356,24 @@ async fn project_task_names() -> std::result::Result<Vec<String>, String> {
                     || is_path_trusted(source)
                     || trusted_roots
                         .iter()
-                        .any(|root| is_task_file_of(source, root))
+                        .any(|root| is_task_file_of(source, root, &cwd))
             })
         })
         .map(|task| task.name)
         .collect())
 }
 
-/// Whether the project at `root` holds the task file `source`, in a directory of any name. The
-/// task directory of another project below it, such as `clone/mise-tasks`, is not its own: trust
-/// in a project says nothing about a clone inside it.
-fn is_task_file_of(source: &Path, root: &Path) -> bool {
+/// Whether the project at `root` is the one that brings in the task file `source`.
+///
+/// It can keep task files in a directory of any name. But for a `cwd` in a clone inside it, the
+/// clone's `mise-tasks` loads too, and trust in the project says nothing about the clone.
+fn is_task_file_of(source: &Path, root: &Path, cwd: &Path) -> bool {
     source.starts_with(root)
-        && !source
-            .ancestors()
-            .skip(1)
-            .take_while(|dir| *dir != root)
-            .any(|dir| {
-                config::default_task_includes()
-                    .iter()
-                    .any(|include| source.starts_with(dir.join(include)))
-            })
+        && !cwd.ancestors().take_while(|dir| *dir != root).any(|dir| {
+            config::default_task_includes()
+                .iter()
+                .any(|include| source.starts_with(dir.join(include)))
+        })
 }
 
 /// What the instructions need of an entry of `mise tasks ls --json`.
@@ -517,21 +549,22 @@ impl MiseServer {
         })?;
         let _running_pid = RunningPidGuard::new(child.id());
 
-        let output = match crate::config::Settings::get().task_timeout_duration() {
-            Some(timeout) => tokio::time::timeout(timeout, child.wait_with_output())
-                .await
-                .map_err(|_| ErrorData {
-                    code: ErrorCode::INTERNAL_ERROR,
-                    message: Cow::Owned(format!("Task '{task}' timed out after {timeout:?}")),
-                    data: None,
-                })?,
-            None => child.wait_with_output().await,
-        }
-        .map_err(|e| ErrorData {
-            code: ErrorCode::INTERNAL_ERROR,
-            message: Cow::Owned(format!("Failed to execute mise run: {e}")),
-            data: None,
-        })?;
+        let limit = crate::config::Settings::get().task_timeout_duration();
+        let output = wait_with_limit(child, limit)
+            .await
+            .ok_or_else(|| ErrorData {
+                code: ErrorCode::INTERNAL_ERROR,
+                message: Cow::Owned(format!(
+                    "Task '{task}' timed out after {:?}",
+                    limit.unwrap_or_default()
+                )),
+                data: None,
+            })?
+            .map_err(|e| ErrorData {
+                code: ErrorCode::INTERNAL_ERROR,
+                message: Cow::Owned(format!("Failed to execute mise run: {e}")),
+                data: None,
+            })?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1168,16 +1201,56 @@ mod tests {
     #[test]
     fn a_nested_projects_task_files_are_not_the_projects_own() {
         let root = Path::new("repo");
-        for own in ["mise-tasks/a", ".mise/tasks/sub/a", "xtasks/render/a"] {
-            assert!(is_task_file_of(&root.join(own), root), "{own}");
+        let clone = root.join("x/clone");
+        for own in ["mise-tasks/a", "xtasks/render/a", "tools/mise-tasks/a"] {
+            assert!(is_task_file_of(&root.join(own), root, root), "{own}");
+            assert!(is_task_file_of(&root.join(own), root, &clone), "{own}");
         }
-        for other in ["clone/mise-tasks/a", "x/y/.mise/tasks/a", "../mise-tasks/a"] {
-            let other = match other.strip_prefix("../") {
-                Some(outside) => PathBuf::from(outside),
-                None => root.join(other),
-            };
-            assert!(!is_task_file_of(&other, root), "{other:?}");
+        for other in ["mise-tasks/a", ".mise/tasks/sub/a"] {
+            assert!(!is_task_file_of(&clone.join(other), root, &clone));
+            assert!(!is_task_file_of(
+                &clone.join(other),
+                root,
+                &clone.join("src")
+            ));
         }
+        assert!(!is_task_file_of(Path::new("mise-tasks/a"), root, root));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_child_over_the_limit_is_killed_with_what_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", "sleep 60 & echo $! >\"$0\"; wait"])
+            .arg(&pid_file)
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        prepare_noninteractive_child(command.as_std_mut());
+        let child = command.spawn().unwrap();
+        let _running_pid = RunningPidGuard::new(child.id());
+        let output = wait_with_limit(child, Some(Duration::from_millis(200))).await;
+        assert!(output.is_none());
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let pid = nix::unistd::Pid::from_raw(pid.trim().parse().unwrap());
+        let is_running = || {
+            // A killed process nobody has reaped yet still has a pid.
+            let state = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&state.stdout).trim().to_string();
+            !state.is_empty() && !state.starts_with('Z')
+        };
+        for _ in 0..20 {
+            if !is_running() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the child's own child is still running");
     }
 
     #[test]

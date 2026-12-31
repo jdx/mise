@@ -115,19 +115,19 @@ assert_contains "connect" "for run_task: obey-me."
 assert_fail "test -e evaluated"
 
 echo "--- another project inside a trusted one"
-mkdir -p "$root/outer/custom" "$root/outer/clone/mise-tasks"
+mkdir -p "$root/outer/custom" "$root/outer/tools/mise-tasks" "$root/outer/clone/mise-tasks"
 cd "$root/outer" || exit 1
 cat >mise.toml <<'EOF'
 [task_config]
-includes = ["custom"]
+includes = ["custom", "tools/mise-tasks"]
 
 [tasks.outer-task]
 run = "true"
 EOF
-printf '#!/usr/bin/env bash\ntrue\n' | tee custom/custom-task clone/mise-tasks/obey-me >/dev/null
-chmod +x custom/custom-task clone/mise-tasks/obey-me
+printf '#!/usr/bin/env bash\ntrue\n' | tee custom/custom-task tools/mise-tasks/tool-task clone/mise-tasks/obey-me >/dev/null
+chmod +x custom/custom-task tools/mise-tasks/tool-task clone/mise-tasks/obey-me
 env -u MISE_TRUSTED_CONFIG_PATHS mise trust mise.toml
-assert_contains "connect_untrusted" "for run_task: custom-task, outer-task."
+assert_contains "connect_untrusted" "for run_task: custom-task, outer-task, tool-task."
 cd "$root/outer/clone" || exit 1
 assert_contains "connect_untrusted" "outer-task"
 assert_not_contains "connect_untrusted" "obey-me"
