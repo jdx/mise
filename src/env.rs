@@ -486,7 +486,8 @@ fn split_env_names(s: &str) -> Vec<String> {
 }
 
 /// The environments named by `-E`, `None` when there are none.
-fn arg_environment(args: &[String]) -> Option<Vec<String>> {
+/// The environments named by `-E`, before set names expand.
+pub fn arg_environment(args: &[String]) -> Option<Vec<String>> {
     let arg_defs = HashSet::from(["--profile", "-P", "--env", "-E"]);
 
     let from_args: Vec<String> = if *IS_RUNNING_AS_SHIM {

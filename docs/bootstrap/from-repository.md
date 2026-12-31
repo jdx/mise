@@ -46,7 +46,8 @@ and `--adopt` cannot be combined.
 
 Either way, the bootstrap runs from the repository's configuration, and mise
 trusts that configuration for this run. Review the repository before you run
-the command. Add `--dry-run` to preview, and `-E <env>` to select a
+the command, or let [`--review`](#review) show a `--from` project and ask first.
+Add `--dry-run` to preview, and `-E <env>` to select a
 [config environment](/configuration/environments.html), such as `-E work` for
 `mise.work.toml` in a bootstrap project or `config.work.toml` in global config.
 
@@ -102,6 +103,54 @@ When the checkout already exists:
 
 `--dry-run` with no checkout yet prints the clone command and stops, because
 there is no configuration to preview until the checkout exists.
+
+### Review it first (`--review`) {#review}
+
+`--review` shows what you are about to run and asks before each step. Use it for
+a repository you don't know, or on a new machine where you can't look at it
+first:
+
+```sh
+mise bootstrap --from you/workstation --review
+```
+
+1. mise clones the repository, or updates the checkout, and shows the commit it
+   got:
+
+   ```text
+   This runs the setup of another repository on this machine, as you:
+
+     repository  https://github.com/you/workstation.git
+     commit      016ecdfd6b380fe49b955572b635fc96546a1f73
+                 feat: set up a Mac, by You on 2026-12-31
+     signature   verified by GitHub: signed by you
+     role        mac
+   ```
+
+   Up to here, nothing from the repository has run and none of its
+   configuration is loaded. mise asks before it goes on, because loading it can
+   already run code, such as a template that calls `exec()`.
+
+2. mise shows what would change, as `--dry-run` does, and asks again before it
+   changes anything.
+
+A role is a [config environment](/configuration/environments.html) of the
+repository, such as `mac` for `mise.mac.toml`, or a set from `[env_sets]` in its
+`.miserc.toml`. If you don't select one with `-E` or `MISE_ENV`, and the
+repository has no default, mise offers a list. A name given with `-E` that the
+repository doesn't have is an error, so a typo can't quietly leave out part of
+the setup.
+
+The signature is what GitHub reports for the commit: whose key signed it, or
+that GitHub's own key did, as for commits made on the site or through its API.
+Anyone who can use the account's token can make those, so they say less about
+who wrote the commit. mise doesn't require a signature. To pin exactly
+what you run, name a full commit hash after `@`.
+
+`--yes` skips the prompts of the bootstrap itself, but not these two questions.
+Without a terminal, in CI, or under an AI agent, `--review` stops before it
+clones anything. If you decline, mise removes a checkout that it cloned for this
+run.
 
 ## Global configuration (`--adopt`) {#global-mise-configuration}
 

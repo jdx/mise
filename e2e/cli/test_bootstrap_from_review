@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+
+# `--from --review` shows a repository and asks before loading any of its
+# configuration, then previews and asks again before changing anything.
+
+source_repo="$PWD/source"
+checkout="$PWD/checkout"
+mkdir -p "$source_repo"
+git -C "$source_repo" init -q -b main
+git -C "$source_repo" config user.email test@example.com
+git -C "$source_repo" config user.name "mise test"
+cat <<'EOT' >"$source_repo/mise.toml"
+[env]
+LOADED = "{{ exec(command='touch ~/loaded') }}"
+EOT
+cat <<'EOT' >"$source_repo/mise.mac.toml"
+[tasks.bootstrap]
+run = "touch ~/applied"
+EOT
+cat <<'EOT' >"$source_repo/.miserc.toml"
+[env_sets]
+mac-ci = ["mac"]
+EOT
+git -C "$source_repo" add .
+git -C "$source_repo" commit -qm "first setup"
+
+export MISE_TRUSTED_CONFIG_PATHS=""
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+review="mise bootstrap --from $source_repo --from-dir $checkout --review --yes"
+
+# Nobody can answer without a terminal, and --yes is no answer.
+assert_fail "$review </dev/null" "needs a person at a terminal"
+assert_directory_not_exists "$checkout"
+assert_fail "mise bootstrap --review" "--from"
+
+require_cmd script
+
+# script(1) gives mise a pty. macOS's script(1) also wants a terminal on its own
+# stdin, which the harness does not have.
+if ! script -qec true /dev/null >/dev/null 2>&1; then
+  echo "skipping: script(1) cannot allocate a pty here" >&2
+  exit 0
+fi
+
+# Runs $2 on a pty and types the characters of $1, each once another question
+# is on the screen.
+answer() {
+  local keys="$1" out="$PWD/pty.log" i shown
+  : >"$out"
+  {
+    for ((i = 0; i < ${#keys}; i++)); do
+      for _ in $(seq 300); do
+        shown="$(grep -aoE 'show what it would change\?|Apply these changes\?' "$out" | sort -u | wc -l)"
+        ((shown > i)) && break
+        sleep 0.1
+      done
+      sleep 0.5
+      printf '%s' "${keys:i:1}"
+    done
+  } | timeout 90 script -qefc "$2" "$out" 2>&1
+}
+
+# An unknown role is an error, not a setup with a part missing.
+output="$(answer "" "$review -E mca")" && fail "an unknown role was accepted"
+assert_contains_text "$output" 'no role "mca"; it has: mac, mac-ci'
+assert_directory_not_exists "$checkout"
+
+# Declining the first question: nothing was loaded and no clone stays behind.
+output="$(answer n "$review -E mac")" && fail "declining did not fail"
+assert_contains_text "$output" "first setup, by mise test"
+assert_contains_text "$output" "not on github.com"
+assert_contains_text "$output" "nothing from"
+assert_fail "test -e ~/loaded"
+assert_directory_not_exists "$checkout"
+
+# Declining the second: it was previewed, and nothing was applied.
+output="$(answer yn "$review -E mac")" && fail "declining did not fail"
+assert_contains_text "$output" "none of these changes were made"
+assert_fail "test -e ~/applied"
+
+# A review shows the newest commit, also with a checkout from an earlier run,
+# and a set is a role.
+git -C "$source_repo" commit -q --allow-empty -m "second setup"
+output="$(answer yy "$review -E mac-ci")"
+assert_contains_text "$output" "second setup"
+assert_succeed "test -e ~/applied"

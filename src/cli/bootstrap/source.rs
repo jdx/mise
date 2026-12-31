@@ -10,7 +10,7 @@ use jdx_err::{Result, WrapErr, bail};
 use mise_util::remote_source::RemoteSource;
 use serde_json::json;
 
-use super::{Bootstrap, CONFIG_UPDATED_ENV};
+use super::{Bootstrap, CONFIG_UPDATED_ENV, review};
 
 use crate::dirs;
 use crate::path::PathExt;
@@ -77,7 +77,7 @@ fn has_upstream(top: &Path) -> bool {
 }
 
 /// A git command's trimmed output, or `None` when it fails.
-fn git_stdout<const N: usize>(dir: &Path, args: [&str; N]) -> Option<String> {
+pub(super) fn git_stdout<const N: usize>(dir: &Path, args: [&str; N]) -> Option<String> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -235,6 +235,15 @@ fn require_checkout_on_branch(checkout: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// How `--review` runs the bootstrap in the checkout.
+#[derive(Default)]
+struct ChildRun<'a> {
+    /// The role picked from the menu; one given with `-E` is in the arguments.
+    role: Option<&'a str>,
+    /// Only show what would change.
+    preview: bool,
+}
+
 impl Bootstrap {
     pub(super) async fn run_from(&self) -> Result<()> {
         let (expanded, adopt_branch) = match self.adopt.as_deref() {
@@ -246,6 +255,9 @@ impl Bootstrap {
         };
         if let Some(dir) = self.config_dir.as_deref() {
             validate_config_dir_arg(dir)?;
+        }
+        if self.review {
+            review::require_terminal()?;
         }
         if let Some(url) = expanded.as_deref() {
             system::git_prerequisites::ensure(url, self.yes, self.dry_run).await?;
@@ -288,8 +300,7 @@ impl Bootstrap {
             }
             if self.dry_run {
                 if let Some(preview) = outcome.preview_config.as_ref() {
-                    self.run_child_bootstrap(preview.path().to_path_buf())
-                        .await?;
+                    self.run_child_bootstrap(preview.path(), ChildRun::default())?;
                 }
                 return Ok(());
             }
@@ -302,7 +313,7 @@ impl Bootstrap {
                 );
             }
             let config_dir = system::history::tracked::global_config_dir();
-            self.run_child_bootstrap(config_dir).await?;
+            self.run_child_bootstrap(&config_dir, ChildRun::default())?;
             if !outcome.durable_access {
                 warn!("ongoing synchronization still needs credentials on this host (see above)");
             }
@@ -353,7 +364,10 @@ impl Bootstrap {
         // The clone or pull changes the config checkout before the child
         // process records the bootstrap itself, so it is a generation of its
         // own. A checkout reused as-is changes nothing and records nothing.
-        let mutates_checkout = !reuse_checkout || self.update;
+        // A review shows what the repository holds now, not what an earlier run
+        // left in the checkout.
+        let update = self.update || self.review;
+        let mutates_checkout = !reuse_checkout || update;
         // Opening the scope reads the config the existing checkout holds,
         // which a broken commit stops from loading; the pull is how the fix
         // arrives. So when only that config fails to load, pull without the
@@ -378,7 +392,7 @@ impl Bootstrap {
             git_ref.as_deref(),
             &checkout,
             reuse_checkout,
-            self.update,
+            update,
             self.dry_run,
         );
         // the record says why a pull or clone failed, not just that it did
@@ -400,7 +414,58 @@ impl Bootstrap {
             return Ok(());
         }
 
-        self.run_child_bootstrap(checkout).await
+        if self.review {
+            return self
+                .run_reviewed(&url, git_ref.as_deref(), &checkout, reuse_checkout)
+                .await;
+        }
+        self.run_child_bootstrap(&checkout, ChildRun::default())
+    }
+
+    /// `--review`: asks before the configuration in `checkout` is loaded, and
+    /// again, after a preview, before it is applied.
+    async fn run_reviewed(
+        &self,
+        url: &str,
+        git_ref: Option<&str>,
+        checkout: &Path,
+        reused: bool,
+    ) -> Result<()> {
+        let approved =
+            review::approve_source(url, git_ref, checkout, self.config_dir.as_deref()).await;
+        let role = match approved {
+            Ok(Some(role)) => role,
+            // a later `--from` without --review reuses the checkout, so a clone
+            // nobody approved must not stay behind
+            declined => {
+                if !reused {
+                    std::fs::remove_dir_all(checkout)?;
+                }
+                declined?;
+                if reused {
+                    bail!(
+                        "not approved, so nothing from {url} was run; its checkout in {} stays at this commit",
+                        checkout.display_user()
+                    );
+                }
+                bail!("not approved, so nothing from {url} was run");
+            }
+        };
+        let picked = match &role {
+            review::Role::Picked(name) => Some(name.as_str()),
+            _ => None,
+        };
+        let run = |preview| ChildRun {
+            role: picked,
+            preview,
+        };
+        if !self.dry_run {
+            self.run_child_bootstrap(checkout, run(true))?;
+            if !review::approve_changes()? {
+                bail!("not approved, so none of these changes were made");
+            }
+        }
+        self.run_child_bootstrap(checkout, run(false))
     }
 
     /// Fast-forwards the Git checkout of the global config. Returns whether
@@ -461,8 +526,9 @@ impl Bootstrap {
 
     /// Runs the bootstrap itself as a child process from `checkout` (the
     /// global configuration directory for `--adopt`), trusted for it.
-    async fn run_child_bootstrap(&self, checkout: PathBuf) -> Result<()> {
-        let checkout = dunce::canonicalize(&checkout)?;
+    fn run_child_bootstrap(&self, checkout: &Path, run: ChildRun) -> Result<()> {
+        let dry_run = self.dry_run || run.preview;
+        let checkout = dunce::canonicalize(checkout)?;
         let mut command = Command::new(std::env::current_exe()?);
         // the checkout, and with it any config directory inside it, is
         // already where `--update` wanted it
@@ -471,10 +537,16 @@ impl Bootstrap {
             &checkout,
             &crate::env::ARGS.read().unwrap(),
         ));
+        if let Some(role) = run.role {
+            command.args(["--env", role]);
+        }
+        if run.preview {
+            command.arg("--dry-run");
+        }
         if let Some(dir) = self.config_dir.as_deref() {
             let selected = checkout_config_dir(&checkout, dir)?;
             // a dry run changes nothing, so it previews from the directory itself
-            let config_dir = if self.dry_run {
+            let config_dir = if dry_run {
                 selected
             } else {
                 link_config_dir(&selected)?
@@ -489,7 +561,7 @@ impl Bootstrap {
         if self.adopt.is_some() {
             // a dry run previews from `checkout` itself, which may be a staged
             // copy of a setup repository's configuration
-            let config_dir = if self.dry_run {
+            let config_dir = if dry_run {
                 checkout.clone()
             } else {
                 let config_dir = crate::env::MISE_CONFIG_DIR.as_path();
@@ -533,7 +605,7 @@ fn bootstrap_from_child_args(checkout: &Path, args: &[String]) -> Vec<OsString> 
     let mut args = args.iter().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--replace-history" | "--take-remote-all" | "--json" => {}
+            "--replace-history" | "--take-remote-all" | "--json" | "--review" => {}
             "--from" | "--adopt" | "--from-dir" | "--config-dir" | "--keep-local" | "--cd"
             | "-C" => {
                 args.next();
@@ -955,6 +1027,7 @@ mod tests {
             "--config-dir",
             "mise",
             "--config-dir=other",
+            "--review",
             "--yes",
             "--only",
             "dotfiles",

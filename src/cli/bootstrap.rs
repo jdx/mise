@@ -36,6 +36,7 @@ mod pull;
 mod remote;
 mod repos;
 mod resources;
+mod review;
 mod settings;
 mod shell;
 mod source;
@@ -238,6 +239,19 @@ pub(crate) struct Bootstrap {
     /// https://mise.jdx.dev/bootstrap/from-repository.html#global-config-elsewhere.
     #[usage(long, value_name = "DIR", requires = "from")]
     config_dir: Option<PathBuf>,
+
+    /// Show the `--from` repository and what it would change, and ask before each step
+    ///
+    /// mise first updates the checkout, then shows the repository, its commit,
+    /// who signed the commit according to GitHub, and the role, and asks before
+    /// it loads any configuration from it. It then shows what would change and
+    /// asks again. A role is an environment or a set from `[env_sets]`: without
+    /// `-E` or `MISE_ENV`, mise offers those the repository has, and one it does
+    /// not have is an error. `--yes` does not answer these questions, and
+    /// without a terminal nothing runs. See
+    /// https://mise.jdx.dev/bootstrap/from-repository.html#review.
+    #[usage(long, requires = "from")]
+    review: bool,
 
     /// Show what would change without changing anything
     ///
