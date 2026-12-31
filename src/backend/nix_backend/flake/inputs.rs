@@ -50,7 +50,7 @@ fn failed_input(lock: &str, err: &BuildError) -> Option<String> {
 /// redirect led to.
 fn is_request_for(locked: &serde_json::Value, url: &str) -> bool {
     let text = |key: &str| locked[key].as_str();
-    let default = match text("type") {
+    let kind = match text("type") {
         Some("git") => {
             let Some(base) = text("url").and_then(|url| url.split('?').next()) else {
                 return false;
@@ -63,19 +63,25 @@ fn is_request_for(locked: &serde_json::Value, url: &str) -> bool {
                 )
             });
         }
-        Some("github") => "github.com",
-        Some("gitlab") => "gitlab.com",
-        Some("sourcehut") => "git.sr.ht",
+        Some(kind @ ("github" | "gitlab" | "sourcehut")) => kind,
         _ => return text("url").is_some_and(|locked| url == jdix_core::redact::url(locked)),
     };
     let (Some(owner), Some(repo), Some(rev)) = (text("owner"), text("repo"), text("rev")) else {
         return false;
     };
-    let host = text("host").unwrap_or(default);
-    let separator = if default == "gitlab.com" { "%2F" } else { "/" };
-    url.starts_with(&format!("https://{host}/"))
-        && url.contains(&format!("/{owner}{separator}{repo}/"))
-        && url.contains(rev)
+    let archive = match (kind, text("host")) {
+        ("gitlab", host) => format!(
+            "https://{}/api/v4/projects/{owner}%2F{repo}/repository/archive.tar.gz?sha={rev}",
+            host.unwrap_or("gitlab.com")
+        ),
+        ("sourcehut", host) => format!(
+            "https://{}/{owner}/{repo}/archive/{rev}.tar.gz",
+            host.unwrap_or("git.sr.ht")
+        ),
+        (_, Some(host)) => format!("https://{host}/api/v3/repos/{owner}/{repo}/tarball/{rev}"),
+        (_, None) => format!("https://github.com/{owner}/{repo}/archive/{rev}.tar.gz"),
+    };
+    url == jdix_core::redact::url(&archive)
 }
 
 /// The locked inputs to plan a local build of `closure` with, if it uses the
@@ -413,6 +419,18 @@ mod tests {
             ("hub-other", forge("github", "foo", "lib2")),
             ("lab", forge("gitlab", "o", "lib")),
             ("hut", forge("sourcehut", "~o", "lib")),
+            // The revision of the first is in the name of both.
+            ("named", forge("github", "o", "lib-abc")),
+            ("named-newer", {
+                let mut locked = forge("github", "o", "lib-abc");
+                locked["rev"] = "def".into();
+                locked
+            }),
+            ("enterprise", {
+                let mut locked = forge("github", "o", "lib");
+                locked["host"] = "git.example".into();
+                locked
+            }),
         ];
         let locked =
             |(name, locked): (&str, _)| (name.to_owned(), serde_json::json!({"locked": locked}));
@@ -443,6 +461,18 @@ mod tests {
                 Some("lab"),
             ),
             ("https://git.sr.ht/~o/lib/archive/abc.tar.gz", Some("hut")),
+            (
+                "https://github.com/o/lib-abc/archive/abc.tar.gz",
+                Some("named"),
+            ),
+            (
+                "https://github.com/o/lib-abc/archive/def.tar.gz",
+                Some("named-newer"),
+            ),
+            (
+                "https://git.example/api/v3/repos/o/lib/tarball/abc",
+                Some("enterprise"),
+            ),
         ] {
             let source = io::Error::other("failed");
             // As jdix makes the error.

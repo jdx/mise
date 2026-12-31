@@ -243,11 +243,32 @@ redirected "https://files.example.org/data.tar.gz" "too many redirects"
 rm "$moved"
 
 # Without the variable for tests, a proxy gets no such request, as mise can't see
-# what it connects to. GitHub stays as it was.
+# what it connects to.
 unset MISE_NIX_TEST_PROXIED_INPUTS
 forget
 assert_fail_contains "mise nix eval path:. 2>&1" "through a proxy"
 assert_not_contains "$requests" "files.example.org"
+
+# GitHub still works through one.
+mkdir ../github
+cat >../github/flake.nix <<NIX
+{
+  inputs.github = { url = "github:demo/data/$rev"; flake = false; };
+  outputs = { self, github }: {
+    packages.$system.default = derivation {
+      name = "from-\${builtins.replaceStrings [ "\n" ] [ "" ] (builtins.readFile "\${github}/value")}";
+      system = "$system";
+      builder = "/never-built";
+    };
+  };
+}
+NIX
+jq '.nodes |= {github, root: {inputs: {github: "github"}}}' ../good.lock >../github/flake.lock
+cd ../github || exit
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+forget
+assert_contains "mise nix eval path:." "from-github"
+assert_contains "$requests" "codeload.github.com"
 
 # What the flake's own code fetches fails with the reason too.
 mkdir ../fetching
