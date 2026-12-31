@@ -163,7 +163,7 @@ fn expand_with(
 }
 
 /// Get the MISE_ENV value from the system and global miserc files only.
-pub(crate) fn get_global_env() -> Option<&'static Vec<String>> {
+pub fn get_global_env() -> Option<&'static Vec<String>> {
     global()?.env.as_ref()
 }
 
@@ -344,6 +344,11 @@ pub(crate) fn get_global_env_conf_d() -> Option<bool> {
 }
 
 /// The system and global miserc settings, without project files.
+/// The `[env_sets]` the system and global files define.
+pub fn get_global_env_sets() -> Option<&'static indexmap::IndexMap<String, Vec<String>>> {
+    global()?.env_sets.as_ref()
+}
+
 fn global() -> Option<&'static MisercSettings> {
     if super::Settings::no_config() {
         return None;

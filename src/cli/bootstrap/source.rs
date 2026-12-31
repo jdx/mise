@@ -244,6 +244,47 @@ struct ChildRun<'a> {
     preview: bool,
 }
 
+impl<'a> ChildRun<'a> {
+    fn with_role(role: &'a review::Role) -> Self {
+        Self {
+            role: match role {
+                review::Role::Picked(name) => Some(name),
+                _ => None,
+            },
+            preview: false,
+        }
+    }
+}
+
+/// Clones what `--review` shows. Nobody has approved it yet, so no hook may run:
+/// with a relative `core.hooksPath`, Git takes hooks from the repository itself.
+fn clone_for_review(url: &str, git_ref: Option<&str>, copy: &Path) -> Result<()> {
+    let mut command = Command::new("git");
+    // stays in the config of the clone, so it holds for the checkout of a ref too
+    command
+        .args(["clone", "--config", "core.hooksPath=/dev/null"])
+        .arg(url)
+        .arg(copy);
+    crate::git::sanitize_git_command(&mut command);
+    let status = command.status()?;
+    if !status.success() {
+        bail!("git clone failed with {status}");
+    }
+    if let Some(git_ref) = git_ref {
+        checkout_bootstrap_ref(copy, git_ref)
+            .wrap_err_with(|| format!("could not check out {git_ref:?} from {url}"))?;
+    }
+    Ok(())
+}
+
+fn is_on_branch(checkout: &Path) -> bool {
+    git_stdout(checkout, ["symbolic-ref", "--quiet", "HEAD"]).is_some()
+}
+
+fn has_local_edits(checkout: &Path) -> bool {
+    git_stdout(checkout, ["status", "--porcelain"]).is_none_or(|out| !out.is_empty())
+}
+
 impl Bootstrap {
     pub(super) async fn run_from(&self) -> Result<()> {
         let (expanded, adopt_branch) = match self.adopt.as_deref() {
@@ -361,6 +402,32 @@ impl Bootstrap {
                 require_checkout_on_branch(&checkout, branch)?;
             }
         }
+        // The review is of a copy. An existing checkout can be in use, as the
+        // global config that `--config-dir` links to, and a new one would be
+        // reused by a later run without --review. So the checkout changes only
+        // after a yes. A dry run needs no more than the copy.
+        let mut reviewed = None;
+        if self.review {
+            if reuse_checkout && git_ref.is_none() && !is_on_branch(&checkout) {
+                bail!(
+                    "{} is on no branch, so mise cannot tell what to update it to; name a branch, tag or commit in --from",
+                    checkout.display_user()
+                );
+            }
+            let edited = reuse_checkout && has_local_edits(&checkout);
+            let temp_dir = tempfile::Builder::new()
+                .prefix("mise-bootstrap-review-")
+                .tempdir()?;
+            let copy = temp_dir.path().join("repo");
+            clone_for_review(&url, git_ref.as_deref(), &copy)?;
+            let role = self
+                .approve_source(&url, git_ref.as_deref(), &copy, edited)
+                .await?;
+            if self.dry_run {
+                return self.run_child_bootstrap(&copy, ChildRun::with_role(&role));
+            }
+            reviewed = Some((role, git_stdout(&copy, ["rev-parse", "HEAD"])));
+        }
         // The clone or pull changes the config checkout before the child
         // process records the bootstrap itself, so it is a generation of its
         // own. A checkout reused as-is changes nothing and records nothing.
@@ -414,58 +481,45 @@ impl Bootstrap {
             return Ok(());
         }
 
-        if self.review {
-            return self
-                .run_reviewed(&url, git_ref.as_deref(), &checkout, reuse_checkout)
-                .await;
+        if let Some((role, commit)) = reviewed {
+            if commit.is_none() || git_stdout(&checkout, ["rev-parse", "HEAD"]) != commit {
+                if !reuse_checkout {
+                    std::fs::remove_dir_all(&checkout)?;
+                }
+                bail!(
+                    "{} is not at the commit you reviewed, so mise ran nothing from it; it has commits of its own, or the repository changed meanwhile",
+                    checkout.display_user()
+                );
+            }
+            self.run_child_bootstrap(
+                &checkout,
+                ChildRun {
+                    preview: true,
+                    ..ChildRun::with_role(&role)
+                },
+            )?;
+            if !review::approve_changes()? {
+                bail!("not approved, so none of these changes were made");
+            }
+            return self.run_child_bootstrap(&checkout, ChildRun::with_role(&role));
         }
         self.run_child_bootstrap(&checkout, ChildRun::default())
     }
 
-    /// `--review`: asks before the configuration in `checkout` is loaded, and
-    /// again, after a preview, before it is applied.
-    async fn run_reviewed(
+    /// `--review`'s first question, about what `checkout` holds. An error when
+    /// the answer is no.
+    async fn approve_source(
         &self,
         url: &str,
         git_ref: Option<&str>,
         checkout: &Path,
-        reused: bool,
-    ) -> Result<()> {
-        let approved =
-            review::approve_source(url, git_ref, checkout, self.config_dir.as_deref()).await;
-        let role = match approved {
-            Ok(Some(role)) => role,
-            // a later `--from` without --review reuses the checkout, so a clone
-            // nobody approved must not stay behind
-            declined => {
-                if !reused {
-                    std::fs::remove_dir_all(checkout)?;
-                }
-                declined?;
-                if reused {
-                    bail!(
-                        "not approved, so nothing from {url} was run; its checkout in {} stays at this commit",
-                        checkout.display_user()
-                    );
-                }
-                bail!("not approved, so nothing from {url} was run");
-            }
-        };
-        let picked = match &role {
-            review::Role::Picked(name) => Some(name.as_str()),
-            _ => None,
-        };
-        let run = |preview| ChildRun {
-            role: picked,
-            preview,
-        };
-        if !self.dry_run {
-            self.run_child_bootstrap(checkout, run(true))?;
-            if !review::approve_changes()? {
-                bail!("not approved, so none of these changes were made");
-            }
+        edited: bool,
+    ) -> Result<review::Role> {
+        let config_dir = self.config_dir.as_deref();
+        match review::approve_source(url, git_ref, checkout, config_dir, edited).await? {
+            Some(role) => Ok(role),
+            None => bail!("not approved, so nothing from {url} was run"),
         }
-        self.run_child_bootstrap(checkout, run(false))
     }
 
     /// Fast-forwards the Git checkout of the global config. Returns whether

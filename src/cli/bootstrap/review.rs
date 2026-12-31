@@ -6,14 +6,16 @@
 //! template's `exec()`, so even the preview waits for that answer.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 
 use demand::{DemandOption, Select};
-use indexmap::IndexMap;
-use jdx_err::{Result, WrapErr, bail, err};
+use indexmap::{IndexMap, IndexSet};
+use jdx_err::{Result, bail, err};
 use serde::Deserialize;
 
 use super::source::git_stdout;
+use crate::config::miserc;
 use crate::ui::{ctrlc, prompt, theme};
 
 /// The environments a repository offers, each with where it comes from.
@@ -26,7 +28,6 @@ pub(super) enum Role {
     Selected(Vec<String>),
     /// One picked from the menu, which the child has to be told about.
     Picked(String),
-    None,
 }
 
 /// Stops before anything is cloned when nobody can answer the questions.
@@ -46,26 +47,38 @@ pub(super) async fn approve_source(
     git_ref: Option<&str>,
     checkout: &Path,
     config_dir: Option<&Path>,
+    edited: bool,
 ) -> Result<Option<Role>> {
-    let miserc = read_miserc(checkout, config_dir)?;
+    let global = Global::load(config_dir);
+    let miserc = read_miserc(checkout, config_dir, &global.sets);
     let roles = find_roles(checkout, config_dir, &miserc.env_sets);
     let args = crate::env::ARGS.read().unwrap().clone();
     let role = if let Some(names) = crate::env::arg_environment(&args) {
         // `-E mca` would otherwise apply only the parts that need no role
         for name in &names {
-            if !roles.contains_key(name) && !has_flat_fragment(checkout, config_dir, name) {
+            // a miserc that is not read yet may declare the name as a set
+            if !miserc.unread
+                && !roles.contains_key(name)
+                && !global.sets.contains_key(name)
+                && !has_unlisted_config(checkout, config_dir, name)
+            {
                 bail!("{}", unknown_role(name, &roles));
             }
         }
         Role::Selected(names)
     } else if let Some(names) = crate::env::explicit_environment(&args) {
         Role::Selected(names)
-    } else if !miserc.env.is_empty() {
-        Role::Selected(miserc.env)
-    } else if roles.is_empty() {
-        Role::None
+    } else if let Some(names) = miserc.env {
+        // as the loader does: a project adds to what the machine selects
+        let names: IndexSet<String> = global.env.into_iter().chain(names).collect();
+        Role::Selected(names.into_iter().collect())
+    } else if roles.is_empty() || miserc.unread {
+        Role::Selected(global.env)
     } else {
-        pick_role(&roles)?
+        match pick_role(&roles)? {
+            Some(name) => Role::Picked(name),
+            None => Role::Selected(global.env),
+        }
     };
 
     let commit = Commit::read(checkout)?;
@@ -76,8 +89,6 @@ pub(super) async fn approve_source(
         },
         None => "not checked: the repository is not on github.com".to_string(),
     };
-    let edited = git_stdout(checkout, ["status", "--porcelain"]).is_none_or(|out| !out.is_empty());
-
     let mut lines = vec![
         ("repository", printable(url)),
         (
@@ -101,7 +112,7 @@ pub(super) async fn approve_source(
     if edited {
         lines.push((
             "local edits",
-            "yes: files in the checkout differ from this commit".to_string(),
+            "yes: files in your checkout differ from its commit".to_string(),
         ));
     }
     lines.push((
@@ -113,9 +124,16 @@ pub(super) async fn approve_source(
                 .collect::<Vec<_>>()
                 .join(", "),
             Role::Picked(name) => name.clone(),
+            _ if miserc.unread => "whatever the repository selects".to_string(),
             _ => "none".to_string(),
         },
     ));
+    if miserc.unread {
+        lines.push((
+            "",
+            "not checked: .miserc.toml needs a template or can't be read".to_string(),
+        ));
+    }
     safe_eprintln!("This runs the setup of another repository on this machine, as you:\n");
     for (label, value) in lines {
         safe_eprintln!("  {label:<12}{value}");
@@ -133,7 +151,8 @@ pub(super) fn approve_changes() -> Result<bool> {
     Ok(prompt::confirm_on_terminal("Apply these changes?", false)?.is_yes())
 }
 
-fn pick_role(roles: &Roles) -> Result<Role> {
+/// `None` for no role.
+fn pick_role(roles: &Roles) -> Result<Option<String>> {
     let theme = theme::get_theme();
     let mut select = Select::new("Role")
         .description("Which part of the repository to set up")
@@ -149,12 +168,12 @@ fn pick_role(roles: &Roles) -> Result<Role> {
     select = select.option(
         DemandOption::new("")
             .label("no role")
-            .description("only what applies to every machine"),
+            .description("only what needs no role"),
     );
     ctrlc::show_cursor_after_ctrl_c();
     match select.run() {
-        Ok("") => Ok(Role::None),
-        Ok(name) => Ok(Role::Picked(name.to_string())),
+        Ok("") => Ok(None),
+        Ok(name) => Ok(Some(name.to_string())),
         Err(err) => {
             let _ = console::Term::stderr().show_cursor();
             Err(err!(err))
@@ -171,17 +190,50 @@ fn unknown_role(name: &str, roles: &Roles) -> String {
     format!("the repository has no role {name:?}; it has: {known}")
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct Miserc {
-    #[serde(default)]
+/// What this machine's own miserc files select. A repository cannot drop these
+/// environments or redefine these sets.
+#[derive(Default)]
+struct Global {
     env: Vec<String>,
-    #[serde(default)]
-    env_sets: IndexMap<String, Vec<String>>,
+    sets: IndexMap<String, Vec<String>>,
 }
 
+impl Global {
+    /// Nothing with `--config-dir`, which puts the checkout's own directory in
+    /// the place of the global one.
+    fn load(config_dir: Option<&Path>) -> Self {
+        if config_dir.is_some() {
+            return Self::default();
+        }
+        Self {
+            env: miserc::get_global_env().cloned().unwrap_or_default(),
+            sets: miserc::get_global_env_sets().cloned().unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Miserc {
+    /// An empty list is a selection as well: no environment.
+    env: Option<Vec<String>>,
+    #[serde(default)]
+    env_sets: IndexMap<String, Vec<String>>,
+    /// A file was left for the normal loader, after the approval.
+    #[serde(skip)]
+    unread: bool,
+}
+
+/// More than any real miserc file; the normal loader has limits of its own.
+const MISERC_MAX_BYTES: u64 = 64 * 1024;
+
 /// The project miserc files of the checkout, read as plain TOML: rendering
-/// their templates is loading configuration, which nobody has approved yet.
-fn read_miserc(checkout: &Path, config_dir: Option<&Path>) -> Result<Miserc> {
+/// their templates is loading configuration, which nobody has approved yet. A
+/// file that needs it is left unread.
+fn read_miserc(
+    checkout: &Path,
+    config_dir: Option<&Path>,
+    global_sets: &IndexMap<String, Vec<String>>,
+) -> Miserc {
     let paths = match config_dir {
         Some(dir) => vec![checkout.join(dir).join("miserc.toml")],
         None => [".miserc.local.toml", ".miserc.toml", ".config/miserc.toml"]
@@ -190,18 +242,47 @@ fn read_miserc(checkout: &Path, config_dir: Option<&Path>) -> Result<Miserc> {
             .collect(),
     };
     let mut merged = Miserc::default();
-    for path in paths.iter().filter(|path| path.is_file()) {
-        let text = std::fs::read_to_string(path)?;
-        let miserc: Miserc =
-            toml::from_str(&text).wrap_err_with(|| format!("could not read {}", path.display()))?;
-        if merged.env.is_empty() {
-            merged.env = miserc.env;
-        }
+    for path in paths.iter().filter(|path| path.symlink_metadata().is_ok()) {
+        let Some(miserc) = parse_miserc(checkout, path) else {
+            merged.unread = true;
+            continue;
+        };
+        // the first file has the highest precedence
+        merged.env = merged.env.or(miserc.env);
         for (name, members) in miserc.env_sets {
-            merged.env_sets.entry(name).or_insert(members);
+            if !global_sets.contains_key(&name) {
+                merged.env_sets.entry(name).or_insert(members);
+            }
         }
     }
-    Ok(merged)
+    merged
+}
+
+/// `None` for a file that is not plain TOML of the repository's own. A link out
+/// of the checkout could show a private file, so it is not followed, and no
+/// error from here quotes what a file holds.
+fn parse_miserc(checkout: &Path, path: &Path) -> Option<Miserc> {
+    let real = path.canonicalize().ok()?;
+    if !real.starts_with(checkout.canonicalize().ok()?) || !real.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(real)
+        .ok()?
+        .take(MISERC_MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > MISERC_MAX_BYTES {
+        return None;
+    }
+    let miserc: Miserc = toml::from_str(&text).ok()?;
+    let templated = |name: &String| name.contains("{{") || name.contains("{%");
+    let mut names = miserc
+        .env
+        .iter()
+        .flatten()
+        .chain(miserc.env_sets.values().flatten());
+    (!names.any(templated)).then_some(miserc)
 }
 
 /// The directories that hold `config.<env>.toml` and `conf.d/`, and the
@@ -216,36 +297,19 @@ fn config_locations(config_dir: Option<&Path>) -> (Vec<std::path::PathBuf>, Vec<
     }
 }
 
-/// Every name `-E` can select in the checkout: sets, and environments with a
-/// config file of their own.
-fn find_roles(
-    checkout: &Path,
-    config_dir: Option<&Path>,
-    env_sets: &IndexMap<String, Vec<String>>,
-) -> Roles {
-    let mut roles = Roles::new();
-    let mut add = |name: &str, source: String| {
-        if is_role_name(name) {
-            roles.entry(name.to_string()).or_insert(source);
-        }
-    };
-    for (name, members) in env_sets {
-        add(name, printable(&members.join(" + ")));
-    }
-    let (dirs, prefixes) = config_locations(config_dir);
+/// The `<env>` part of the config files in the checkout that have one, and the
+/// file. It still ends in `.local` for a file of one machine.
+fn environment_files(checkout: &Path, config_dir: Option<&Path>) -> Vec<(String, String)> {
+    let mut found = vec![];
     let mut scan = |dir: &Path, prefix: &str| {
-        let Ok(entries) = checkout.join(dir).read_dir() else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str().and_then(|name| env_of(name, prefix)) else {
-                continue;
-            };
-            let source = dir.join(&file_name).display().to_string();
-            add(name, printable(source.trim_start_matches("./")));
+        for file_name in file_names(&checkout.join(dir)) {
+            if let Some(env) = env_of(&file_name, prefix) {
+                let file = dir.join(&file_name).display().to_string();
+                found.push((env.to_string(), file));
+            }
         }
     };
+    let (dirs, prefixes) = config_locations(config_dir);
     for prefix in prefixes {
         let path = Path::new(prefix);
         let dir = path.parent().unwrap_or(Path::new(""));
@@ -253,52 +317,77 @@ fn find_roles(
     }
     for dir in &dirs {
         scan(dir, "config");
+        if config_dir.is_some() {
+            // the global config directory takes this name as well
+            scan(dir, "mise");
+        }
         let conf_d = dir.join("conf.d");
-        for entry in checkout
-            .join(&conf_d)
-            .read_dir()
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            if entry.path().is_dir() {
-                scan(&conf_d.join(entry.file_name()), "mise");
-            }
+        for name in file_names(&checkout.join(&conf_d)) {
+            scan(&conf_d.join(name), "mise");
+        }
+    }
+    found
+}
+
+/// Empty for anything but a directory that can be read.
+fn file_names(dir: &Path) -> Vec<String> {
+    dir.read_dir()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect()
+}
+
+/// `<env>` in `<prefix>.<env>.toml`.
+fn env_of<'a>(file_name: &'a str, prefix: &str) -> Option<&'a str> {
+    file_name
+        .strip_prefix(prefix)?
+        .strip_prefix('.')?
+        .strip_suffix(".toml")
+}
+
+/// What the menu offers: sets, and environments with a config file of their
+/// own. A `.local` file belongs to one machine, so it offers nothing.
+fn find_roles(
+    checkout: &Path,
+    config_dir: Option<&Path>,
+    env_sets: &IndexMap<String, Vec<String>>,
+) -> Roles {
+    let sets = env_sets
+        .iter()
+        .map(|(name, members)| (name.clone(), members.join(" + ")));
+    let files = environment_files(checkout, config_dir)
+        .into_iter()
+        .filter(|(env, _)| env != "local" && !env.ends_with(".local"));
+    let mut roles = Roles::new();
+    for (name, source) in sets.chain(files) {
+        if is_role_name(&name) {
+            roles.entry(name).or_insert_with(|| printable(&source));
         }
     }
     roles
 }
 
-/// `<env>` in `<prefix>.<env>.toml`. A `.local` file belongs to one machine, so
-/// it offers nothing.
-fn env_of<'a>(file_name: &'a str, prefix: &str) -> Option<&'a str> {
-    let env = file_name
-        .strip_prefix(prefix)?
-        .strip_prefix('.')?
-        .strip_suffix(".toml")?;
-    (env != "local" && !env.ends_with(".local")).then_some(env)
-}
-
-/// Whether `conf.d/<any>.<name>.toml` exists. Those fragments select an
-/// environment only with `env_conf_d`, and a name such as `tools.v2.toml` is
-/// not a role, so the menu leaves them out and `-E` accepts them.
-fn has_flat_fragment(checkout: &Path, config_dir: Option<&Path>, name: &str) -> bool {
-    let suffix = format!(".{name}.toml");
-    config_locations(config_dir).0.iter().any(|dir| {
-        checkout
-            .join(dir)
-            .join("conf.d")
-            .read_dir()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|file| file.len() > suffix.len() && file.ends_with(&suffix))
-            })
-    })
+/// Whether `-E <name>` selects a file that the menu leaves out: one that ends
+/// in `.local.toml`, or a fragment `conf.d/<any>.<name>.toml`. Those fragments
+/// select an environment only with `env_conf_d`, and a name such as
+/// `tools.v2.toml` is not a role.
+fn has_unlisted_config(checkout: &Path, config_dir: Option<&Path>, name: &str) -> bool {
+    let local = format!("{name}.local");
+    let suffixes = [format!(".{name}.toml"), format!(".{local}.toml")];
+    environment_files(checkout, config_dir)
+        .iter()
+        .any(|(env, _)| *env == local)
+        || config_locations(config_dir).0.iter().any(|dir| {
+            file_names(&checkout.join(dir).join("conf.d"))
+                .iter()
+                .any(|file| {
+                    suffixes
+                        .iter()
+                        .any(|suffix| file.len() > suffix.len() && file.ends_with(suffix))
+                })
+        })
 }
 
 /// Names the menu can show and `-E` can take as one name.
@@ -398,7 +487,8 @@ async fn fetch_commit(repo: &str, sha: &str) -> Result<RemoteCommit> {
 }
 
 impl RemoteCommit {
-    /// Whose key signed the commit, as GitHub verified it. GitHub's own key
+    /// Whose key signed the commit, as GitHub verified it: a commit is verified
+    /// only with a key of its committer's account. GitHub's own key
     /// signs what is committed on the site or through the API, which anybody
     /// holding a token of the account can do, so that is told apart.
     fn signature(&self) -> String {
@@ -417,7 +507,10 @@ impl RemoteCommit {
             Some("web-flow") => {
                 "GitHub's own, for a commit made on the site or through its API".to_string()
             }
-            Some(login) => format!("verified by GitHub: signed by {}", printable(login)),
+            Some(login) => format!(
+                "verified by GitHub: a key of the account {}",
+                printable(login)
+            ),
             None => "verified by GitHub".to_string(),
         }
     }
@@ -445,6 +538,7 @@ mod tests {
                 "mise.mac.toml",
                 "mise.local.toml",
                 "mise.mac.local.toml",
+                "mise.desk.local.toml",
                 "mise.a b.toml",
                 "mise.lock",
                 ".mise.linux.toml",
@@ -464,8 +558,10 @@ mod tests {
         );
         assert_eq!(roles["mac-ci"], "mac + unattended");
         assert_eq!(roles["mac"], "mise.mac.toml");
-        assert!(has_flat_fragment(dir.path(), None, "v2"));
-        assert!(!has_flat_fragment(dir.path(), None, "mca"));
+        for name in ["v2", "desk"] {
+            assert!(has_unlisted_config(dir.path(), None, name), "{name}");
+        }
+        assert!(!has_unlisted_config(dir.path(), None, "mca"));
         assert_eq!(
             unknown_role("mca", &roles),
             r#"the repository has no role "mca"; it has: ci, linux, mac, mac-ci, work"#
@@ -477,23 +573,61 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write(
             dir.path(),
-            &["mise.other.toml", "dot/mise/config.work.toml"],
+            &[
+                "mise.other.toml",
+                "dot/mise/config.work.toml",
+                "dot/mise/mise.home.toml",
+            ],
         );
         let roles = find_roles(dir.path(), Some(Path::new("dot/mise")), &IndexMap::new());
-        assert_eq!(roles.keys().collect::<Vec<_>>(), ["work"]);
+        assert_eq!(roles.keys().collect::<Vec<_>>(), ["home", "work"]);
     }
 
     #[test]
-    fn miserc_is_read_without_rendering_it() {
+    fn miserc_is_read_only_as_plain_toml() {
         let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".miserc.toml");
+        let read = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            read_miserc(dir.path(), None, &IndexMap::new())
+        };
+        let miserc = read("env = ['x']\n[env_sets]\na = ['b']\n");
+        assert_eq!(miserc.env.unwrap(), ["x"]);
+        assert_eq!(miserc.env_sets["a"], ["b"]);
+        assert!(!miserc.unread);
+        assert_eq!(read("").env, None);
+
+        // left for the normal loader: it renders templates and has the limits
+        assert!(read("env = [\"{{ exec(command='touch ran') }}\"]").unread);
+        assert!(read("{% if true %}env = ['a']{% endif %}").unread);
+        assert!(read(&"#".repeat(MISERC_MAX_BYTES as usize + 1)).unread);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn miserc_is_not_read_through_a_link_out_of_the_checkout() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("miserc.toml"), "env = ['secret']").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join(".config")).unwrap();
+        let miserc = read_miserc(dir.path(), None, &IndexMap::new());
+        assert!(miserc.unread);
+        assert_eq!(miserc.env, None);
+    }
+
+    #[test]
+    fn miserc_files_have_the_precedence_of_the_loader() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".miserc.local.toml"), "env = []").unwrap();
         std::fs::write(
             dir.path().join(".miserc.toml"),
-            "env = [\"{{ exec(command='touch ran') }}\"]\n[env_sets]\na = [\"b\"]\n",
+            "env = ['mac']\n[env_sets]\na = ['b']\nmine = ['c']\n",
         )
         .unwrap();
-        let miserc = read_miserc(dir.path(), None).unwrap();
-        assert_eq!(miserc.env, ["{{ exec(command='touch ran') }}"]);
-        assert_eq!(miserc.env_sets["a"], ["b"]);
+        let global = IndexMap::from([("mine".to_string(), vec!["other".to_string()])]);
+        let miserc = read_miserc(dir.path(), None, &global);
+        assert_eq!(miserc.env, Some(vec![]));
+        assert_eq!(miserc.env_sets.keys().collect::<Vec<_>>(), ["a"]);
     }
 
     #[test]
@@ -515,7 +649,7 @@ mod tests {
             signature(
                 r#"{"commit":{"verification":{"verified":true,"reason":"valid"}},"committer":{"login":"you"}}"#
             ),
-            "verified by GitHub: signed by you"
+            "verified by GitHub: a key of the account you"
         );
         assert!(
             signature(

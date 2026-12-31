@@ -21,6 +21,9 @@ cat <<'EOT' >"$source_repo/.miserc.toml"
 [env_sets]
 mac-ci = ["mac"]
 EOT
+mkdir "$source_repo/.githooks"
+printf '#!/bin/sh\ntouch ~/hooked\n' >"$source_repo/.githooks/post-checkout"
+chmod +x "$source_repo/.githooks/post-checkout"
 git -C "$source_repo" add .
 git -C "$source_repo" commit -qm "first setup"
 
@@ -66,8 +69,12 @@ assert_contains_text "$output" 'no role "mca"; it has: mac, mac-ci'
 assert_directory_not_exists "$checkout"
 
 # Declining the first question: nothing was loaded and no clone stays behind.
+# Not even a hook of the repository ran, though Git is told to look for them there.
+git config --global core.hooksPath .githooks
 output="$(answer n "$review -E mac")" && fail "declining did not fail"
-assert_contains_text "$output" "first setup, by mise test"
+git config --global --unset core.hooksPath
+assert_fail "test -e ~/hooked"
+assert_contains_text "$output" "first setup, by test on"
 assert_contains_text "$output" "not on github.com"
 assert_contains_text "$output" "nothing from"
 assert_fail "test -e ~/loaded"
@@ -79,8 +86,22 @@ assert_contains_text "$output" "none of these changes were made"
 assert_fail "test -e ~/applied"
 
 # A review shows the newest commit, also with a checkout from an earlier run,
-# and a set is a role.
+# which stays where it is until the first yes.
 git -C "$source_repo" commit -q --allow-empty -m "second setup"
+rm -f ~/loaded
+before="$(git -C "$checkout" rev-parse HEAD)"
+output="$(answer n "$review -E mac")" && fail "declining did not fail"
+assert_contains_text "$output" "second setup"
+assert "git -C '$checkout' rev-parse HEAD" "$before"
+assert_fail "test -e ~/loaded"
+
+# A dry run previews that commit without moving the checkout either.
+output="$(answer y "$review -E mac --dry-run")"
+assert_contains_text "$output" "touch ~/applied"
+assert "git -C '$checkout' rev-parse HEAD" "$before"
+assert_fail "test -e ~/applied"
+
+# A set is a role.
 output="$(answer yy "$review -E mac-ci")"
 assert_contains_text "$output" "second setup"
 assert_succeed "test -e ~/applied"

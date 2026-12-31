@@ -242,11 +242,12 @@ pub(crate) struct Bootstrap {
 
     /// Show the `--from` repository and what it would change, and ask before each step
     ///
-    /// mise first updates the checkout, then shows the repository, its commit,
-    /// who signed the commit according to GitHub, and the role, and asks before
-    /// it loads any configuration from it. It then shows what would change and
-    /// asks again. A role is an environment or a set from `[env_sets]`: without
-    /// `-E` or `MISE_ENV`, mise offers those the repository has, and one it does
+    /// mise clones the repository, then shows it, its commit, who signed the
+    /// commit according to GitHub, and the role, and asks before it loads any
+    /// configuration from it or updates an existing checkout. It then shows what
+    /// would change and asks again. A role is an environment or a set from
+    /// `[env_sets]`. Without `-E`, `MISE_ENV` or a default in the repository,
+    /// mise offers those the repository has. One given with `-E` that it does
     /// not have is an error. `--yes` does not answer these questions, and
     /// without a terminal nothing runs. See
     /// https://mise.jdx.dev/bootstrap/from-repository.html#review.

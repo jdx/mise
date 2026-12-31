@@ -114,7 +114,7 @@ first:
 mise bootstrap --from you/workstation --review
 ```
 
-1. mise clones the repository, or updates the checkout, and shows the commit it
+1. mise clones the repository into a temporary directory and shows the commit it
    got:
 
    ```text
@@ -123,7 +123,7 @@ mise bootstrap --from you/workstation --review
      repository  https://github.com/you/workstation.git
      commit      016ecdfd6b380fe49b955572b635fc96546a1f73
                  feat: set up a Mac, by You on 2026-12-31
-     signature   verified by GitHub: signed by you
+     signature   verified by GitHub: a key of the account you
      role        mac
    ```
 
@@ -134,12 +134,17 @@ mise bootstrap --from you/workstation --review
 2. mise shows what would change, as `--dry-run` does, and asks again before it
    changes anything.
 
+Only after a yes to the first question does mise create the checkout, or update
+the one from an earlier run, at the commit you reviewed. With `--dry-run`, mise
+asks only the first question, shows the changes, and leaves no checkout behind.
+
 A role is a [config environment](/configuration/environments.html) of the
 repository, such as `mac` for `mise.mac.toml`, or a set from `[env_sets]` in its
 `.miserc.toml`. If you don't select one with `-E` or `MISE_ENV`, and the
 repository has no default, mise offers a list. A name given with `-E` that the
 repository doesn't have is an error, so a typo can't quietly leave out part of
-the setup.
+the setup. If `.miserc.toml` uses templates, mise can't read it before you
+approve, so it doesn't check the role and says so.
 
 The signature is what GitHub reports for the commit: whose key signed it, or
 that GitHub's own key did, as for commits made on the site or through its API.
@@ -149,8 +154,7 @@ what you run, name a full commit hash after `@`.
 
 `--yes` skips the prompts of the bootstrap itself, but not these two questions.
 Without a terminal, in CI, or under an AI agent, `--review` stops before it
-clones anything. If you decline, mise removes a checkout that it cloned for this
-run.
+clones anything.
 
 ## Global configuration (`--adopt`) {#global-mise-configuration}
 
