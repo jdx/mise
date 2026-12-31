@@ -2,7 +2,7 @@
 //! after that is what `mise nix build` does with a flake of the user.
 use super::super::super::{admission::admit, nixpkgs::Source};
 use super::super::{Evaluation, cache::Cache, dirs, ensure_enabled, project::Project};
-use super::super::{Target, evaluate_project, generation, runtime};
+use super::super::{LargeEval, Target, evaluate_project, generation, runtime};
 use super::{Local, go, realize_held};
 use crate::backend::nix_backend::roots::{self, NixRoot};
 use jdix_lib::nix::nixpkgs::Record;
@@ -66,10 +66,9 @@ fn build_blocking(package: &Package, go_env: &BTreeMap<String, String>) -> Resul
     })?);
     let project = write_flake(package)?;
     let options = Evaluation {
-        large_eval: false,
+        large_eval: LargeEval::Never,
         build_import: Vec::new(),
         downloads: true,
-        prompt_trust: false,
         grants: None,
     };
     let permit = admit();

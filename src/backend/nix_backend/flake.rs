@@ -69,10 +69,43 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Whether an evaluation has the higher limits, and else how the user can get them.
+#[derive(Clone, Debug)]
+pub enum LargeEval {
+    On,
+    /// With the command's own `--large-eval`.
+    Option,
+    /// `--flake` and `[flake]` have no such option. `mise nix dev` has it, and takes
+    /// this same reference.
+    Dev(String),
+    /// Not at all, as for a tool of the nix backend.
+    Never,
+}
+
+impl LargeEval {
+    /// What to do when an evaluation reached the limits.
+    fn way(&self) -> Option<String> {
+        match self {
+            Self::Option => Some("Retry with --large-eval".to_owned()),
+            Self::Dev(reference) => {
+                let reference = match reference.as_str() {
+                    "" => String::new(),
+                    reference => format!("{} ", quoted(reference)),
+                };
+                Some(format!(
+                    "--flake and [flake] cannot do that yet. Instead, run `mise nix dev \
+                     --large-eval {reference}-- COMMAND`"
+                ))
+            }
+            Self::On | Self::Never => None,
+        }
+    }
+}
+
 /// Command-line selection and the only allowed generated inputs.
 pub struct Request {
     pub reference: String,
-    pub large_eval: bool,
+    pub large_eval: LargeEval,
     pub build_import: Vec<String>,
     /// Download sources the evaluated code locks itself. Off with
     /// --no-build or `nix.local_builds = false`: recorded fetches still
@@ -623,7 +656,7 @@ fn root_node(lock: &Path) -> String {
 fn explain(
     error: jdx_err::Report,
     project: &project::Project,
-    can_raise_limits: bool,
+    large_eval: &LargeEval,
     suggestion: Option<Suggestion>,
 ) -> jdx_err::Report {
     // Collected again, since joining an empty directory adds a slash.
@@ -672,10 +705,11 @@ fn explain(
             display_path(&dir)
         );
     }
-    if can_raise_limits && text.contains("evaluator limits") {
+    if text.contains("evaluator limits")
+        && let Some(way) = large_eval.way()
+    {
         return error.wrap_err(format!(
-            "the flake in {} needs a larger evaluation. Retry with --large-eval, which can use \
-             over 4 GiB of memory",
+            "the flake in {} needs a larger evaluation. {way}, which can use over 4 GiB of memory",
             display_path(&dir)
         ));
     }
@@ -832,7 +866,6 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                 large_eval,
                 build_import,
                 downloads,
-                prompt_trust,
                 grants,
             },
             preflight,
@@ -844,10 +877,9 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
 
 /// How to evaluate a project that may be evaluated.
 struct Evaluation {
-    large_eval: bool,
+    large_eval: LargeEval,
     build_import: Vec<String>,
     downloads: bool,
-    prompt_trust: bool,
     grants: Option<shallow::Grants>,
 }
 
@@ -871,18 +903,14 @@ fn evaluate_project<T, A>(
         large_eval,
         build_import,
         downloads,
-        prompt_trust,
         grants,
     } = options;
     let system = system()?;
-    let profile = if large_eval {
-        ClosureProfile::Nixpkgs
-    } else {
-        ClosureProfile::Standard
+    let profile = match large_eval {
+        LargeEval::On => ClosureProfile::Nixpkgs,
+        _ => ClosureProfile::Standard,
     };
-    // `--flake` has no --large-eval, and it alone prompts for trust.
-    let can_raise_limits = !large_eval && !prompt_trust;
-    let explained = |error| explain(error, project, can_raise_limits, None);
+    let explained = |error| explain(error, project, &large_eval, None);
     let mut root = project.snapshot(profile).map_err(explained)?;
     separate::accept(&mut root);
     let root = root;
@@ -891,7 +919,7 @@ fn evaluate_project<T, A>(
     let failed = |error: jdix_nix_build::BuildError| {
         show_separate();
         let suggestion = root.suggestion(&error);
-        explain(error.into(), project, can_raise_limits, suggestion)
+        explain(error.into(), project, &large_eval, suggestion)
     };
     if let Some(grants) = &grants {
         grants.check_root(&root)?;

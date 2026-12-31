@@ -114,3 +114,10 @@ export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 } >flake.nix
 assert_fail_contains "mise nix eval" "Retry with --large-eval"
 assert_contains "mise nix eval --large-eval" "large"
+# The other ways into a shell have no such option, so they name a command that has it.
+way='run `mise nix dev --large-eval'
+assert_fail_contains "mise exec --flake -- true" "$way . -- COMMAND\`"
+assert_fail_contains "mise exec '--flake=.#ci' -- true" "$way '.#ci' -- COMMAND\`"
+printf '[flake]\nshell = "default"\n' >mise.toml
+assert_fail_contains "mise install" "$way $(pwd -P) -- COMMAND\`"
+assert_fail_contains "mise exec -- true" "$way $(pwd -P) -- COMMAND\`"
