@@ -744,9 +744,12 @@ impl Output {
     }
 
     /// Say that the name of a new selection asks for another output than the one that mise
-    /// installs, as `openssl.dev` does.
+    /// installs, as `openssl.dev` does, or that the user surely means another package.
     #[cfg(nix_store)]
     pub(super) fn warn_ignored_output(&self, dry_run: bool) {
+        if let Some(message) = native::unlikely(self.name()) {
+            warn_once!("{message}");
+        }
         if let Some(message) = self.ignored_output(dry_run) {
             match &self.not_named {
                 Some(reason) => warn_once!("{message}: {reason}"),

@@ -116,39 +116,151 @@ struct Page {
     next: Option<String>,
 }
 
+/// A tag whose format says which others are newer versions of it.
+struct Series<'a> {
+    /// The codename before a date, or the `v` before a version.
+    prefix: &'a str,
+    parts: Vec<u64>,
+    /// The variant after a version, such as `alpine3.24`, or nothing.
+    suffix: &'a str,
+}
+
 // Only advance tags whose format explicitly identifies a numeric series.
-// A date suffix stays with its codename, and a tag that starts with v with
-// others that do. Ubuntu LTS stays on LTS releases.
-fn series(tag: &str) -> Option<(&str, Vec<u64>)> {
-    let (prefix, numbers) = match tag.rsplit_once('-') {
-        Some((name, date)) if date.len() == 8 && !name.is_empty() => (name, date),
-        None => match tag.strip_prefix('v') {
-            Some(numbers) => ("v", numbers),
-            None => ("", tag),
-        },
-        _ => return None,
+// A date suffix stays with its codename, a tag that starts with v with others
+// that do, and a variant with the same variant. Ubuntu LTS stays on LTS releases.
+fn series(tag: &str) -> Option<Series<'_>> {
+    if let Some((name, date)) = tag.rsplit_once('-')
+        && !name.is_empty()
+        && date.len() == 8
+        && let Some(parts) = numbers(date)
+    {
+        return Some(Series {
+            prefix: name,
+            parts,
+            suffix: "",
+        });
+    }
+    let (prefix, rest) = match tag.strip_prefix('v') {
+        Some(rest) => ("v", rest),
+        None => ("", tag),
     };
-    let parts = numbers
-        .split('.')
+    let (version, suffix) = match rest.split_once('-') {
+        Some((version, suffix)) if is_variant(suffix) => (version, suffix),
+        Some(_) => return None,
+        None => (rest, ""),
+    };
+    Some(Series {
+        prefix,
+        parts: numbers(version)?,
+        suffix,
+    })
+}
+
+fn numbers(text: &str) -> Option<Vec<u64>> {
+    text.split('.')
         .map(|part| {
             if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             part.parse().ok()
         })
-        .collect::<Option<Vec<_>>>()?;
-    Some((prefix, parts))
+        .collect()
+}
+
+/// Whether what follows a version names a variant of the image. A number can be
+/// the rest of a date, as in `2026-01-15`, and a pre-release is a version of its
+/// own: `1.2.0-rc.1` does not lead to `2.0.0-rc.1`. `dev` is a variant, since
+/// some publishers call the images with a shell and a package manager that, but
+/// with a number, as in `dev.1`, it is a pre-release.
+fn is_variant(suffix: &str) -> bool {
+    let is_digit = |c: char| c.is_ascii_digit();
+    let parts = suffix.split(['-', '.', '_']).collect::<Vec<_>>();
+    let numbered_dev = parts.iter().enumerate().any(|(i, part)| {
+        let number = match part.get(..3) {
+            Some(dev) if dev.eq_ignore_ascii_case("dev") => &part[3..],
+            _ => return false,
+        };
+        let number = match number {
+            "" => parts.get(i + 1).copied().unwrap_or_default(),
+            number => number,
+        };
+        !number.is_empty() && number.chars().all(is_digit)
+    });
+    suffix.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !numbered_dev
+        && !parts.iter().any(|part| {
+            let word = part.trim_end_matches(is_digit);
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "a" | "alpha"
+                    | "b"
+                    | "beta"
+                    | "canary"
+                    | "cr"
+                    | "ea"
+                    | "m"
+                    | "nightly"
+                    | "pre"
+                    | "preview"
+                    | "rc"
+                    | "snapshot"
+            )
+        })
+}
+
+/// Whether `new` is a later version than `old`, of any variant.
+fn later(name: &str, old: &Series, new: &Series) -> bool {
+    let lts = |v: &[u64]| matches!(v, [year, 4] if year % 2 == 0);
+    old.prefix == new.prefix
+        && old.parts.len() == new.parts.len()
+        && new.parts > old.parts
+        && !(name.rsplit('/').next() == Some("ubuntu") && lts(&old.parts) && !lts(&new.parts))
 }
 
 fn newer(name: &str, current: &str, candidate: &str) -> bool {
-    let (Some((prefix, old)), Some((other, new))) = (series(current), series(candidate)) else {
+    let (Some(old), Some(new)) = (series(current), series(candidate)) else {
         return false;
     };
-    let lts = |v: &[u64]| matches!(v, [year, 4] if year % 2 == 0);
-    prefix == other
-        && old.len() == new.len()
-        && new > old
-        && !(name.rsplit('/').next() == Some("ubuntu") && lts(&old) && !lts(&new))
+    old.suffix == new.suffix && later(name, &old, &new)
+}
+
+/// The newest of `tags` that would be an update of `current` but for its
+/// suffix. Of several, the one with the suffix most like it.
+fn other_variant<'a>(
+    name: &str,
+    current: &str,
+    tags: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let old = series(current).filter(|old| !old.suffix.is_empty())?;
+    let alike = |suffix: &str| {
+        let pairs = suffix.bytes().zip(old.suffix.bytes());
+        pairs.take_while(|(a, b)| a == b).count()
+    };
+    tags.filter_map(|tag| Some((tag, series(tag)?)))
+        .filter(|(_, new)| new.suffix != old.suffix && later(name, &old, new))
+        .max_by_key(|(_, new)| (new.parts.clone(), alike(new.suffix)))
+        .map(|(tag, _)| tag)
+}
+
+/// Says that `--bump` keeps `tag` because of its suffix, when one of `tags`
+/// shows that there is a newer version.
+fn say_other_variant<'a>(name: &str, tag: &str, tags: impl Iterator<Item = &'a str>) {
+    if let Some(other) = other_variant(name, tag, tags)
+        && let Some(Series { suffix, .. }) = series(tag)
+    {
+        info!(
+            "keeping the tag of {name}:{tag}: {other} is newer, but --bump only moves to tags that end in -{suffix}"
+        );
+    }
+}
+
+/// Whether `tag` looks like a version, but one `--bump` finds no newer ones of.
+fn unordered(tag: &str) -> bool {
+    tag.strip_prefix('v')
+        .unwrap_or(tag)
+        .starts_with(|c: char| c.is_ascii_digit())
+        && tag.contains(['.', '-', '_'])
+        && series(tag).is_none()
 }
 
 fn eligible(tag: &Tag, deadline: Option<Timestamp>) -> bool {
@@ -185,11 +297,17 @@ async fn hub(
     // A young tag already pinned to this digest requires no change.
     let unchanged = pinned.is_some() && exact.digest.as_deref() == pinned;
     let mut best = (unchanged || eligible(&exact, deadline)).then_some(exact);
-    if bump && let Some((prefix, _)) = series(tag) {
+    if bump && let Some(Series { prefix, suffix, .. }) = series(tag) {
+        // The part of the name that all candidates share.
+        let filter = match suffix {
+            "" => prefix.to_owned(),
+            suffix => format!("-{suffix}"),
+        };
+        let mut found = false;
         for page in 1.. {
             // Follow pagination on the same host. Do not fetch a URL supplied by a tag listing.
             let response = HTTP
-                .json(format!("{base}?page_size=100&page={page}&name={prefix}"))
+                .json(format!("{base}?page_size=100&page={page}&name={filter}"))
                 .await;
             let response: Page = match response {
                 // Without a login, Docker Hub shows the 1000 tags pushed last.
@@ -203,6 +321,7 @@ async fn hub(
                 response => response?,
             };
             for candidate in response.results {
+                found |= newer(&repo, tag, &candidate.name);
                 let previous = best.as_ref().map_or(tag, |t| t.name.as_str());
                 if eligible(&candidate, deadline) && newer(&repo, previous, &candidate.name) {
                     best = Some(candidate);
@@ -210,6 +329,15 @@ async fn hub(
             }
             if response.next.is_none() {
                 break;
+            }
+        }
+        // The tags pushed last show whether other variants have moved on.
+        if !found && !suffix.is_empty() {
+            match HTTP.json::<Page, _>(format!("{base}?page_size=100")).await {
+                Ok(page) => {
+                    say_other_variant(name, tag, page.results.iter().map(|t| t.name.as_str()));
+                }
+                Err(err) => debug!("cannot list the other tags of {repo}: {err:#}"),
             }
         }
     }
@@ -499,7 +627,11 @@ async fn oci(
         .map(String::as_str)
         .filter(|name| bump && newer(repo, tag, name))
         .collect();
-    candidates.sort_by_key(|name| std::cmp::Reverse(series(name).map(|(_, parts)| parts)));
+    candidates.sort_by_key(|name| std::cmp::Reverse(series(name).map(|new| new.parts)));
+    if bump && candidates.is_empty() {
+        let shown = format!("{host}/{repo}");
+        say_other_variant(&shown, tag, names.iter().map(String::as_str));
+    }
     candidates.push(tag);
     for name in candidates {
         let digest = match registry.digest(name).await {
@@ -1124,6 +1256,7 @@ pub(in super::super) fn unavailable(err: &jdx_err::Report) -> bool {
 async fn plan(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<Plan> {
     let mut plan = Plan::default();
     let mut cache = BTreeMap::<Reference, Resolution>::new();
+    let mut kept = BTreeSet::new();
     let cutoff = cutoff(opts)?;
     let files = image_files(root, &opts.exclude_path, kind)?;
     let compose = compose_files(root, &files)?;
@@ -1141,8 +1274,19 @@ async fn plan(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<Plan> {
             let keep_tag = opts.keep_tags || image.split.is_some();
             if (!opts.package.is_empty() && !r.matches(&opts.package))
                 || r.matches(&opts.exclude_package)
-                || (keep_tag && !r.moves())
             {
+                continue;
+            }
+            if opts.bump
+                && let Some(tag) = r.tag.as_deref().filter(|tag| unordered(tag))
+                && kept.insert((r.name.clone(), tag.to_owned()))
+            {
+                info!(
+                    "keeping the tag of {}:{tag}: --bump moves versions such as 1.27 or 1.27-alpine, and no pre-releases",
+                    r.name
+                );
+            }
+            if keep_tag && !r.moves() {
                 continue;
             }
             let deadline = cutoff.filter(|_| !r.matches(&opts.age_exclude));
@@ -1192,8 +1336,8 @@ async fn plan(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<Plan> {
                     .as_deref()
                     .and_then(series)
                     .zip(series(tag))
-                    .is_some_and(|((prefix, old), (_, new))| {
-                        matches!(prefix, "" | "v") && old[0] != new[0]
+                    .is_some_and(|(old, new)| {
+                        matches!(old.prefix, "" | "v") && old.parts[0] != new.parts[0]
                     });
                 image.replace(&mut next, &to, tag, digest);
                 (to, breaking, false)
@@ -1533,5 +1677,47 @@ mod tests {
         assert!(newer("pause", "v1.9.2", "v1.10.0"));
         assert!(!newer("pause", "v1.9.2", "1.10.0"));
         assert!(!newer("pause", "v1.9.2", "v1.10.0-rc.1"));
+    }
+
+    #[test]
+    fn a_variant_moves_to_the_same_variant_only() {
+        let app = |current, candidate| newer("team/app", current, candidate);
+        assert!(app("26.10.0-alpine", "26.12.0-alpine"));
+        assert!(!app("26.10.0-alpine", "26.12.0"));
+        assert!(!app("26.10.0", "26.12.0-alpine"));
+        assert!(!app("26.10.0-alpine", "26.12.0-alpine3.24"));
+        assert!(!app("26.10.0-alpine", "26.12-alpine"));
+        assert!(!app("26.10.0-alpine", "v26.12.0-alpine"));
+        assert!(app("v1.9-slim-trixie", "v1.10-slim-trixie"));
+        // As long as a date.
+        assert!(app("3.13-bookworm", "3.14-bookworm"));
+        assert!(app("3.13-dev", "3.14-dev"));
+        assert!(app("3.13-dev-alpine3", "3.14-dev-alpine3"));
+        assert!(!newer("library/ubuntu", "24.04-slim", "25.04-slim"));
+        for (current, candidate) in [
+            ("1.2.0-rc.1", "2.0.0-rc.1"),
+            ("19-beta1", "20-beta1"),
+            ("3.16-rc-alpine", "3.17-rc-alpine"),
+            ("1.2.0-dev.1", "1.3.0-dev.1"),
+            ("1.2.0-dev1", "1.3.0-dev1"),
+            ("2026-01-15", "2027-01-15"),
+        ] {
+            assert!(!app(current, candidate), "{current}");
+            assert!(unordered(current), "{current}");
+        }
+        for tag in ["latest", "alpine", "3.14", "3.14-slim", "noble-20260101"] {
+            assert!(!unordered(tag), "{tag}");
+        }
+    }
+
+    #[test]
+    fn finds_a_newer_version_of_another_variant() {
+        let other = |current: &str, tags: &[&'static str]| {
+            other_variant("team/app", current, tags.iter().copied())
+        };
+        let tags = ["18-alpine3.24", "19", "19-alpine3.24", "19-trixie", "20-rc"];
+        assert_eq!(other("18-alpine3.23", &tags), Some("19-alpine3.24"));
+        assert_eq!(other("19-alpine3.23", &tags), None);
+        assert_eq!(other("18", &tags), None);
     }
 }

@@ -277,6 +277,8 @@ export const values: Record<string, string> = {
     '["123456+relock-bot[bot]@users.noreply.github.com"]',
   "upgrade_prs.groups.<key>.commit_message": '"fix(deps): {{ summary }}"',
   "upgrade_prs.groups.<key>.bump_when": `'semver(rust_version, ">1.97")'`,
+  "upgrade_prs.schedule": '"tuesday"',
+  "upgrade_prs.groups.<key>.schedule": '"daily"',
   "upgrade_prs.groups.<key>.tools": '["node", "python"]',
   "upgrade_prs.groups.<key>.exclude_tools": '["node"]',
   "upgrade_prs.groups.<key>.minimum_release_age": '"0s"',

@@ -96,14 +96,17 @@ cp kept.lock mise.lock
 
 # Neither is an installation that is not the locked one.
 printf '%s\n%s' "$(record 4)" "$checksum" >"$slot/.mise-nix-record"
-assert_fail_contains "mise install" "fetching pinned nixpkgs"
-assert_fail_contains "mise install --locked" "fetching pinned nixpkgs"
+for command in "mise install" "mise install --locked"; do
+  assert_fail_contains "$command" "can't reach "
+  assert_fail_contains "$command" "Check the network connection"
+  assert_not_contains "$command 2>&1 || true" "pinned nixpkgs"
+done
 assert_succeed "cmp kept.lock mise.lock"
 rm -r "$slot"
 
-# Reinstalling a tool from the index needs the saved index, which is not here.
+# Reinstalling a tool from the index needs an index, and none is saved here.
 sed "s|$url|https://cache.nixos.org/00000000000000000000000000000000.narinfo|; s/nixpkgs-v1-/v1-/" kept.lock >mise.lock
-assert_fail_contains "mise install --locked 2>&1" "and the saved one can't be used"
+assert_fail_contains "mise install --locked 2>&1" "can't reach nix.jdx.dev: "
 cp kept.lock mise.lock
 
 # What `rm -rf` leaves of a store has no marker any more. mise names the command to remove it
