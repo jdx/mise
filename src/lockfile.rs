@@ -5058,7 +5058,10 @@ pub fn lockfile_path_for_config(
         .unwrap_or_default();
 
     // For conf.d files, place lockfile at parent of conf.d so all conf.d files share one lockfile
-    let lockfile_dir = if parent_name == "conf.d" {
+    let owner = crate::config::conf_d::owner(config_path);
+    let lockfile_dir = if let Some(owner) = owner.as_deref() {
+        owner
+    } else if parent_name == "conf.d" {
         parent.parent().unwrap_or(parent)
     } else if crate::config::is_conf_d_folder_file(config_path) {
         parent.parent().and_then(Path::parent).unwrap_or(parent)
@@ -5068,7 +5071,7 @@ pub fn lockfile_path_for_config(
 
     let monorepo_dir_holder;
     let lockfile_dir = if let Some(root) = monorepo_root
-        && config_path.starts_with(root)
+        && owner.as_deref().unwrap_or(config_path).starts_with(root)
         && lockfile_dir != crate::config::monorepo_lockfile_dir(root)
     {
         // Held in a local so the borrow outlives the match arm.

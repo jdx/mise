@@ -1,0 +1,495 @@
+//! Resolve imports before bootstrap reads packages or schedules hooks. Only
+//! bootstrap mutates the index. A preview uses temporary copies, and review
+//! carries those exact bytes across the second confirmation.
+mod git;
+mod remote;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::config::{
+    Config, Settings, SettingsExt,
+    conf_d::{self, Folder, Folders, Index},
+    config_file,
+};
+use crate::{dirs, file, hash, ui::prompt};
+pub(super) use conf_d::REVIEW;
+use jdx_err::{Result, WrapErr, bail, err};
+pub(super) use remote::archives;
+use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Entry {
+    Short(String),
+    Long(Declaration),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Declaration {
+    source: String,
+    #[serde(default)]
+    env: Vec<String>,
+}
+type Declarations = BTreeMap<String, Declaration>;
+
+#[derive(Default, Deserialize)]
+struct Manifest {
+    #[serde(default)]
+    conf: Conf,
+    env: Option<Vec<String>>,
+    #[serde(default)]
+    env_sets: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct Conf {
+    #[serde(default)]
+    d: BTreeMap<String, Entry>,
+}
+
+impl Conf {
+    pub(super) fn roles(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.d.iter().flat_map(|(name, entry)| {
+            let envs: &[String] = match entry {
+                Entry::Short(_) => &[],
+                Entry::Long(d) => &d.env,
+            };
+            envs.iter()
+                .map(move |env| (env.clone(), format!("conf.d/{name}")))
+        })
+    }
+}
+
+fn declarations(
+    dir: &Path,
+    global: bool,
+    names: Option<&[String]>,
+) -> Result<(Declarations, Vec<String>)> {
+    let mut result = Declarations::new();
+    let mut defaults = vec![];
+    let mut sets = BTreeMap::new();
+    let files = if global {
+        ["miserc.toml", "miserc.local.toml"]
+    } else {
+        [".miserc.toml", ".miserc.local.toml"]
+    };
+    for filename in files {
+        let path = dir.join(filename);
+        let Some(text) = file::read_config_to_string_if_exists(&path)? else {
+            continue;
+        };
+        let manifest = match toml::from_str::<Manifest>(&text) {
+            Ok(m) => m,
+            Err(_) if !text.contains("conf.d") && !text.contains("[conf") => {
+                continue;
+            }
+            Err(_) => bail!(
+                "{}: expected static [conf.d] entries with a Git source and optional env list",
+                path.display()
+            ),
+        };
+        if !manifest.conf.d.is_empty()
+            && (path.is_symlink() || crate::tera::contains_template_syntax(&text))
+        {
+            bail!(
+                "{}: conf.d declarations require a plain, untemplated file",
+                path.display()
+            );
+        }
+        if let Some(env) = manifest.env {
+            defaults = env;
+        }
+        sets.extend(manifest.env_sets);
+        for (name, entry) in manifest.conf.d {
+            let declaration = match entry {
+                Entry::Short(source) => Declaration {
+                    source,
+                    env: vec![],
+                },
+                Entry::Long(d) => d,
+            };
+            if !conf_d::valid_name(&name)
+                || result.keys().any(|other| other.eq_ignore_ascii_case(&name))
+            {
+                bail!("invalid or duplicate conf.d folder name {name:?}");
+            }
+            if declaration
+                .env
+                .iter()
+                .any(|s| s.is_empty() || s.contains(['/', '\\']) || s.chars().any(char::is_control))
+            {
+                bail!("invalid environment name for conf.d.{name}");
+            }
+            git::parse(&declaration.source)
+                .wrap_err_with(|| format!("{}: conf.d.{name}", path.display()))?;
+            result.insert(name, declaration);
+        }
+    }
+    let envs = names
+        .unwrap_or(&defaults)
+        .iter()
+        .flat_map(|n| sets.get(n).cloned().unwrap_or_else(|| vec![n.clone()]))
+        .collect();
+    Ok((result, envs))
+}
+
+fn digest(dir: &Path) -> Result<String> {
+    let mut hash = blake3::Hasher::new();
+    let mut config = false;
+    for item in walkdir::WalkDir::new(dir)
+        .follow_root_links(false)
+        .sort_by_file_name()
+    {
+        let item = item?;
+        if item.file_type().is_dir() {
+            continue;
+        }
+        if !item.file_type().is_file() {
+            bail!("unexpected link or special file in {}", dir.display())
+        }
+        let relative = item.path().strip_prefix(dir)?;
+        let name = relative
+            .to_str()
+            .ok_or_else(|| err!("non-UTF-8 path in conf.d folder"))?
+            .replace('\\', "/");
+        if matches!(
+            name.as_str(),
+            ".miserc.toml" | ".miserc.local.toml" | "miserc.toml" | "miserc.local.toml"
+        ) {
+            bail!("nested miserc files are unsupported in a Git conf.d folder");
+        }
+        if !name.contains('/') && name.starts_with("mise.") && name.ends_with(".toml") {
+            let text = file::read_config_to_string(item.path())?;
+            toml::from_str::<toml::Table>(&text)
+                .wrap_err_with(|| format!("invalid conf.d config {name}"))?;
+            config = true;
+        }
+        hash.update(name.as_bytes()).update(&[0]);
+        #[cfg(unix)]
+        {
+            use walkdir::os::unix::PermissionsExt;
+            hash.update(&[u8::from(item.metadata()?.permissions().mode() & 0o111 != 0)]);
+        }
+        hash.update(hash::file_hash_blake3(item.path(), None)?.as_bytes());
+    }
+    if !config {
+        bail!(
+            "no mise.toml or mise.<environment>.toml in conf.d folder {}",
+            dir.display()
+        );
+    }
+    Ok(hash.finalize().to_hex().to_string())
+}
+
+fn verify(dir: &Path, expected: &str) -> Result<()> {
+    if digest(dir).ok().as_deref() != Some(expected) {
+        bail!(
+            "conf.d snapshot {} is missing or locally modified; save the edits and restore it before continuing",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Pin {
+    commit: String,
+    digest: String,
+}
+
+/// Also the wire format for bootstrap remote. Only the selected subtrees
+/// travel, without Git metadata, the source checkout or credential config.
+struct Package {
+    dir: PathBuf,
+    pins: BTreeMap<String, Pin>,
+    sealed: bool,
+}
+
+impl Package {
+    fn new(dir: PathBuf, sealed: bool) -> Result<Self> {
+        let pins = if sealed {
+            serde_json::from_str(&file::read_config_to_string(dir.join("pins.json"))?)?
+        } else {
+            BTreeMap::new()
+        };
+        Ok(Self { dir, pins, sealed })
+    }
+
+    fn save(&self) -> Result<()> {
+        file::write_atomic(self.dir.join("pins.json"), serde_json::to_vec(&self.pins)?)?;
+        Ok(())
+    }
+
+    fn tree(&self, source: &str) -> PathBuf {
+        self.dir.join(hash::hash_sha256_to_str(source))
+    }
+
+    async fn resolve(
+        &mut self,
+        fetches: &mut git::Fetches,
+        source: &str,
+        yes: bool,
+        review: bool,
+    ) -> Result<Pin> {
+        if let Some(pin) = self.pins.get(source) {
+            git::validate_commit(&git::parse(source)?, &pin.commit)?;
+            verify(&self.tree(source), &pin.digest)?;
+            return Ok(pin.clone());
+        }
+        if self.sealed {
+            bail!("conf.d source was not prepared or reviewed: {source}")
+        }
+        let git = git::parse(source)?;
+        if !yes
+            && !prompt::confirm_on_terminal(format!("Fetch conf.d source {source:?}?"), false)?
+                .is_yes()
+        {
+            bail!("conf.d source was not approved; use --yes for trusted sources");
+        }
+        let (repo, commit) = fetches
+            .resolve(&git)
+            .wrap_err_with(|| format!("fetching {source}"))?;
+        let dest = self.tree(source);
+        git::export(repo, commit, &git.path, &dest)
+            .wrap_err_with(|| format!("exporting {source}"))?;
+        let pin = Pin {
+            commit: commit.to_owned(),
+            digest: digest(&dest)?,
+        };
+        if review {
+            let signature = super::review::signature(&git.url, commit).await;
+            if !prompt::confirm_on_terminal(
+                format!("Load conf.d source {source:?} at {commit} ({signature})?"),
+                false,
+            )?
+            .is_yes()
+            {
+                bail!("conf.d source not approved")
+            }
+        }
+        self.pins.insert(source.to_string(), pin.clone());
+        Ok(pin)
+    }
+
+    fn materialize(&self, owner: &Path, name: &str, f: &Folder) -> Result<()> {
+        let dest = f.path(owner, name);
+        if !dest.try_exists()? {
+            let parent = dest.parent().unwrap();
+            fs::create_dir_all(parent)?;
+            let temp = tempfile::tempdir_in(parent)?;
+            file::copy_dir_all_preserve_symlinks(&self.tree(&f.source), temp.path())?;
+            verify(temp.path(), &f.digest)?;
+            fs::rename(temp.path(), &dest)?;
+        }
+        verify(&dest, &f.digest)
+    }
+}
+
+struct Request {
+    owner: PathBuf,
+    declarations: Declarations,
+    global: bool,
+}
+
+impl Request {
+    fn read(dir: &Path, global: bool) -> Result<Self> {
+        let (declarations, _) = declarations(dir, global, None)?;
+        let owner = if global {
+            dir.to_owned()
+        } else {
+            dir.join(".mise")
+        };
+        Ok(Self {
+            owner,
+            declarations,
+            global,
+        })
+    }
+    fn validate(&self, old: &Folders) -> Result<()> {
+        if !self.global && !config_file::is_trusted(self.owner.parent().unwrap()) {
+            bail!("trust the project before preparing its conf.d sources")
+        }
+        for (name, f) in old {
+            if !conf_d::valid_name(name) {
+                bail!("invalid conf.d folder in installed index")
+            }
+            verify(&f.path(&self.owner, name), &f.digest)?;
+        }
+        for name in self.declarations.keys() {
+            let path = self.owner.join("conf.d").join(name);
+            if path.try_exists()? || path.is_symlink() {
+                bail!(
+                    "conf.d folder conflicts with existing path {}",
+                    path.display()
+                )
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Preparation {
+    package: Package,
+    fetches: git::Fetches,
+    yes: bool,
+    review: bool,
+    update: bool,
+    dry_run: bool,
+    scratch: TempDir,
+}
+
+impl Preparation {
+    async fn reconcile(&mut self, request: &Request, old: &Folders) -> Result<Folders> {
+        let mut next = Folders::new();
+        for (name, d) in &request.declarations {
+            let matches = old.get(name).filter(|f| f.source == d.source);
+            let selected = d.env.is_empty()
+                || d.env
+                    .iter()
+                    .any(|e| crate::env::MISE_ENV_WITH_AUTO.contains(e));
+            if !selected || (!self.update && !self.review && matches.is_some()) {
+                if let Some(prev) = matches {
+                    if selected {
+                        git::validate_commit(&git::parse(&d.source)?, &prev.commit)?;
+                    }
+                    next.insert(
+                        name.clone(),
+                        Folder {
+                            env: d.env.clone(),
+                            ..prev.clone()
+                        },
+                    );
+                }
+                continue;
+            }
+            let pin = self
+                .package
+                .resolve(&mut self.fetches, &d.source, self.yes, self.review)
+                .await?;
+            let f = Folder {
+                source: d.source.clone(),
+                env: d.env.clone(),
+                commit: pin.commit,
+                digest: pin.digest,
+                preview: self.dry_run.then(|| self.scratch.path().join("preview")),
+            };
+            info!("conf.d/{name}: {} at {}", f.source, f.commit);
+            self.package.materialize(&request.owner, name, &f)?;
+            next.insert(name.clone(), f);
+        }
+        for name in old.keys().filter(|name| !next.contains_key(*name)) {
+            info!("retiring conf.d/{name}");
+        }
+        Ok(next)
+    }
+}
+
+pub(super) struct Prepared {
+    _scratch: TempDir,
+    _lock: fslock::LockFile,
+    pub(super) selected: Index,
+}
+
+/// Keep the lock through apply. A second bootstrap must not swap generations
+/// between the package and hook phases.
+pub(super) async fn prepare(dry_run: bool, update: bool, yes: bool) -> Result<Option<Prepared>> {
+    if Settings::no_config() {
+        return Ok(None);
+    }
+    let cwd = std::env::current_dir()?;
+    let received = std::env::var_os(crate::system::remote::CONF_D_PACKAGE).map(PathBuf::from);
+    let review = std::env::var_os(REVIEW).map(PathBuf::from);
+    let mut requests = vec![];
+    if crate::env::MISE_GLOBAL_CONFIG_FILE.is_none() {
+        requests.push(Request::read(&dirs::CONFIG, true)?);
+    }
+    if cwd != *dirs::CONFIG {
+        requests.push(Request::read(&cwd, false)?);
+    }
+    let mut index = conf_d::read()?;
+    requests.retain(|r| !r.declarations.is_empty() || index.contains_key(&r.owner));
+    // Even removing every source, changing a folder's position or moving
+    // it between scopes must invalidate the preview.
+    if let Some(dir) = &review {
+        let selection = serde_json::to_vec(&(
+            &*crate::env::MISE_ENV_WITH_AUTO,
+            requests
+                .iter()
+                .map(|r| (r.global, &r.declarations))
+                .collect::<Vec<_>>(),
+        ))?;
+        let path = dir.join("selection.json");
+        if dry_run {
+            file::write_atomic(path, selection)?;
+        } else if fs::read(path)? != selection {
+            bail!("the conf.d selection changed after review; run bootstrap again")
+        }
+    }
+    if requests.is_empty() {
+        return Ok(None);
+    }
+    if std::env::var_os(conf_d::PULL).is_some() {
+        bail!("Git conf.d folders are not supported by signed bootstrap pull")
+    }
+    if Settings::safe_mode() {
+        bail!("cannot prepare Git conf.d folders in safe mode")
+    }
+    Settings::get().ensure_experimental(mise_config::experimental::GIT_CONF_D.what)?;
+    let root = conf_d::directory();
+    fs::create_dir_all(&root)?;
+    let mut lock = fslock::LockFile::open(&root.join("prepare.lock"))?;
+    if !lock.try_lock()? {
+        bail!("another bootstrap is preparing conf.d folders")
+    }
+    index = conf_d::read()?;
+    for r in &requests {
+        r.validate(index.get(&r.owner).unwrap_or(&Folders::new()))?;
+    }
+    let scratch = tempfile::tempdir()?;
+    let sealed = received.is_some() || (review.is_some() && !dry_run);
+    let dir = received
+        .or_else(|| review.clone())
+        .unwrap_or_else(|| scratch.path().to_owned());
+    let mut prep = Preparation {
+        package: Package::new(dir, sealed)?,
+        fetches: git::Fetches::default(),
+        yes: yes && review.is_none(),
+        review: review.is_some(),
+        update,
+        dry_run,
+        scratch,
+    };
+    let mut selected = Index::new();
+    for r in &requests {
+        let old = index.remove(&r.owner).unwrap_or_default();
+        let next = prep.reconcile(r, &old).await?;
+        if !next.is_empty() {
+            index.insert(r.owner.clone(), next.clone());
+            let active: Folders = next
+                .into_iter()
+                .filter(|(_, f)| f.selected(&crate::env::MISE_ENV_WITH_AUTO))
+                .collect();
+            if !active.is_empty() {
+                selected.insert(r.owner.clone(), active);
+            }
+        }
+    }
+    if review.is_some() && dry_run {
+        prep.package.save()?;
+    }
+    conf_d::preview(index.clone());
+    let config = Config::reset().await?;
+    super::checked(config)?;
+    if !dry_run {
+        conf_d::publish(index)?;
+    }
+    Ok(Some(Prepared {
+        _scratch: prep.scratch,
+        _lock: lock,
+        selected,
+    }))
+}

@@ -160,6 +160,13 @@ what you run, name a full commit hash after `@`.
 Without a terminal, in CI, or under an AI agent, `--review` stops before it
 clones anything.
 
+For [Git-backed conf.d folders](/bootstrap/modules.html#git-folders), mise
+also asks before contacting a source, then shows its commit and signature
+status and asks before loading it. The combined preview and apply use the
+same exported files, even if a branch moves. These approvals cover the
+selected Git folders. They do not pin remote file includes or downloads
+that a task makes.
+
 ## Global configuration (`--adopt`) {#global-mise-configuration}
 
 Use `--adopt` when the repository is your global mise config, with files such as

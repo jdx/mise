@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Shared and personal folders are part of the first plan and apply.
+require_cmd git
+export MISE_EXPERIMENTAL=1
+unset MISE_GLOBAL_CONFIG_FILE
+mkdir -p "$MISE_CONFIG_DIR/conf.d/00-base"
+for repo in shared.git personal.git; do
+  git init -q -b main "$repo"
+  git -C "$repo" config user.name Test
+  git -C "$repo" config user.email test@example.invalid
+done
+mkdir shared.git/editor personal.git/shell
+cat >"$MISE_CONFIG_DIR/conf.d/00-base/mise.toml" <<'EOF'
+[env]
+LAYER = "base"
+
+[bootstrap.hooks]
+post-packages = 'echo base >> "$HOME/hooks"'
+EOF
+cat >shared.git/editor/mise.toml <<'EOF'
+[env]
+LAYER = "editor"
+EDITOR_PATH = "{{ config_root }}"
+
+[bootstrap.hooks]
+post-packages = 'echo editor >> "$HOME/hooks"'
+
+[dotfiles]
+"~/.profile-test" = { source = "profile", mode = "copy" }
+
+[tasks.profile]
+run = "cat profile"
+EOF
+# Only plan this environment, never install anything on the test runner.
+echo '[bootstrap.packages]
+"apt:mise-shared-example" = "latest"' >shared.git/editor/mise.preview.toml
+echo '[bootstrap.packages]
+"apt:mise-personal-example" = "latest"' >personal.git/shell/mise.preview.toml
+echo first >shared.git/editor/profile
+echo 'not selected' >shared.git/private
+cat >personal.git/shell/mise.work.toml <<'EOF'
+[env]
+TEAM = "work"
+
+[bootstrap.hooks]
+post-packages = 'echo work >> "$HOME/hooks"'
+EOF
+for repo in shared.git personal.git; do
+  git -C "$repo" add .
+  git -C "$repo" commit -qm initial
+done
+pin=$(git -C personal.git rev-parse HEAD)
+cat >"$MISE_CONFIG_DIR/miserc.toml" <<EOF
+[env_sets]
+laptop = ["work"]
+
+[conf.d]
+editor = "git::file://$PWD/shared.git//editor?ref=main"
+EOF
+cat >"$MISE_CONFIG_DIR/miserc.local.toml" <<EOF
+[conf.d]
+team = { source = "git::file://$PWD/personal.git//shell?ref=$pin", env = ["work"] }
+EOF
+run="mise -E laptop bootstrap --yes --only packages,dotfiles"
+assert_succeed "$run --dry-run"
+assert_fail 'test -e "$HOME/hooks"'
+assert_not_contains "mise config ls" "editor/mise.toml"
+plan=$(MISE_YES=1 mise -E laptop,preview bootstrap plan --json)
+assert_contains_text "$plan" "$pin"
+if [[ $(uname -s) == Linux ]] && command -v apt-get >/dev/null; then
+  assert_contains_text "$plan" "mise-shared-example"
+  assert_contains_text "$plan" "mise-personal-example"
+fi
+assert_fail 'test -e "$MISE_DATA_DIR/conf-d/installed.json"'
+assert_succeed "$run"
+assert "sort ~/hooks" "base
+editor
+work"
+assert "cat ~/.profile-test" "first"
+assert "mise run --skip-tools profile" "first"
+assert_contains "mise env -s bash" "LAYER=editor"
+assert_not_contains "mise env -s bash" "TEAM=work"
+assert_contains "mise -E work env -s bash" "TEAM=work"
+folder=$(mise exec -- sh -c 'echo "$EDITOR_PATH"')
+assert "cat '$folder/profile'" "first"
+assert_fail "test -e '$folder/private'"
+assert_fail "test -e '$MISE_CONFIG_DIR/conf.d/editor'"
+
+# Moving a development branch has no effect until --update. A failed
+# second import leaves the previous set of folders active as a unit.
+echo second >shared.git/editor/profile
+printf '[tasks.profile]\nrun = "cat profile"\n' >shared.git/editor/mise.toml
+git -C shared.git commit -qam second
+mv shared.git away.git
+assert_succeed "MISE_OFFLINE=1 $run"
+assert "mise run --skip-tools profile" "first"
+mv away.git shared.git
+echo "zzz = 'git::file://$PWD/shared.git//absent?ref=main'" >>"$MISE_CONFIG_DIR/miserc.toml"
+assert_fail "$run --update" "exporting"
+assert "mise run --skip-tools profile" "first"
+sed -i.bak '/^zzz/d' "$MISE_CONFIG_DIR/miserc.toml"
+assert_succeed "$run --update --dry-run"
+assert "mise run --skip-tools profile" "first"
+: >~/hooks
+assert_succeed "$run --update"
+assert "sort ~/hooks" "base
+work"
+assert "mise run --skip-tools profile" "second"
+assert "cat '$folder/profile'" "first"
+
+# Retire the old hooks before computing the next plan. Keep a modified
+# snapshot intact even when the declaration has been deleted.
+mkdir "$MISE_CONFIG_DIR/conf.d/editor"
+assert_fail "$run" "conflicts with existing path"
+rmdir "$MISE_CONFIG_DIR/conf.d/editor"
+team=$(find "$MISE_DATA_DIR/conf-d" -name mise.work.toml | head -1)
+rm "$MISE_CONFIG_DIR/miserc.local.toml"
+echo '# mine' >>"$team"
+assert_fail "$run" "locally modified"
+assert_contains "cat '$team'" "# mine"
+git -C personal.git show HEAD:shell/mise.work.toml >"$team"
+: >~/hooks
+assert_succeed "$run"
+assert "cat ~/hooks" "base"
+assert_not_contains "mise -E work config ls" "team/mise.work.toml"
+assert_fail "__MISE_SIGNED_PULL=1 $run" "signed bootstrap pull"

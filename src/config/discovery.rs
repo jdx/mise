@@ -494,7 +494,30 @@ fn load_config_glob_for_envs(dir: &Path, pattern: &str, environments: &[String])
     if !env_conf_d && (is_environment_conf_d_pattern(pattern) || is_local_conf_d_pattern(pattern)) {
         return vec![];
     }
-    let paths = config_glob(dir, pattern);
+    let mut paths = config_glob(dir, pattern);
+    // A walk up through $HOME can reach the global conf.d before the
+    // global pass. Merge the same folders here so deduplication keeps
+    // their alphabetical position in either pass.
+    if let Some((prefix, filename)) = pattern.split_once("/conf.d/*/")
+        && !is_glob_pattern(filename)
+        && !super::conf_d::empty()
+    {
+        let owner = dir.join(prefix);
+        if owner == *dirs::CONFIG && env::MISE_GLOBAL_CONFIG_FILE.is_some() {
+            return paths;
+        }
+        paths.extend(
+            super::conf_d::folders(&owner, environments)
+                .into_iter()
+                .map(|folder| folder.join(filename))
+                .filter(|path| path.is_file()),
+        );
+        paths.sort_by(|a, b| {
+            a.parent()
+                .and_then(Path::file_name)
+                .cmp(&b.parent().and_then(Path::file_name))
+        });
+    }
     if !env_conf_d {
         for path in &paths {
             warn_on_dotted_conf_d_file(path);

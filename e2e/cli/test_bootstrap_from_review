@@ -53,10 +53,14 @@ answer() {
   {
     for ((i = 0; i < ${#keys}; i++)); do
       for _ in $(seq 300); do
-        shown="$(grep -aoE 'show what it would change\?|Apply these changes\?' "$out" | sort -u | wc -l)"
+        shown="$(grep -aoE 'show what it would change\?|Apply these changes\?|Fetch conf.d source|Load conf.d source' "$out" | sort -u | wc -l)"
         ((shown > i)) && break
         sleep 0.1
       done
+      if [[ $i == 3 && -n ${move_branch:-} ]]; then
+        git -C "$move_branch" switch -q newer
+        git -C "$move_branch" branch -f main newer
+      fi
       sleep 0.5
       printf '%s' "${keys:i:1}"
     done
@@ -168,3 +172,41 @@ git -C "$checkout" config filter.own.clean "touch ~/filtered; cat"
 touch "$checkout/mise.toml"
 output="$(answer n "$review -E mac")" && fail "declining did not fail"
 assert_fail "test -e ~/filtered"
+rm "$checkout/.gitattributes"
+git -C "$checkout" config --unset filter.own.clean
+
+# An environment declared only in a Git folder is a role too. Declining
+# either fetch or evaluation leaves that folder out of the live config.
+export MISE_EXPERIMENTAL=1
+repo="$PWD/module.git"
+git init -q -b main "$repo"
+git -C "$repo" config user.email test@example.com
+git -C "$repo" config user.name Test
+mkdir "$repo/editor"
+echo '[tasks.version-test]' >"$repo/editor/mise.toml"
+echo 'run = "cat version"' >>"$repo/editor/mise.toml"
+echo first >"$repo/editor/version"
+git -C "$repo" add .
+git -C "$repo" commit -qm first
+sha=$(git -C "$repo" rev-parse HEAD)
+git -C "$repo" switch -qc newer
+echo second >"$repo/editor/version"
+git -C "$repo" commit -qam second
+git -C "$repo" switch -q main
+cat >>"$source_repo/.miserc.toml" <<EOT
+
+[conf.d]
+editor = { source = "git::file://$repo//editor?ref=main", env = ["team"] }
+EOT
+git -C "$source_repo" commit -qam import
+output="$(answer yn "$review -E team")" && fail "declining fetch did not fail"
+assert_contains_text "$output" 'Fetch conf.d source'
+output="$(answer yyn "$review -E team")" && fail "declining load did not fail"
+assert_contains_text "$output" "$sha"
+output="$(answer yyyn "$review -E team")" && fail "declining apply did not fail"
+assert_fail 'test -e "$MISE_DATA_DIR/conf-d/installed.json"'
+move_branch="$repo"
+output="$(answer yyyy "$review -E team")"
+assert_contains_text "$output" "$sha"
+assert "git -C '$repo' show main:editor/version" "second"
+assert "mise --cd '$checkout' -E team run --skip-tools version-test" "first"

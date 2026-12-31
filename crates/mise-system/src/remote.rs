@@ -68,8 +68,16 @@ pub struct RemoteOverrides {
     pub bootstrap_command: Option<String>,
 }
 
+pub fn staged_project_id() -> Option<String> {
+    crate::merge_records::sent_project()
+}
+
+pub const CONF_D_PACKAGE: &str = "__MISE_CONF_D_PACKAGE";
+
 #[derive(Clone, Debug, Default)]
 pub struct RemoteRunOptions {
+    /// One archive of selected conf.d trees per inventory host.
+    pub conf_d: IndexMap<String, std::sync::Arc<tempfile::NamedTempFile>>,
     pub relay: Option<mise_util::github_relay::Scope>,
     pub dry_run: bool,
     pub yes: bool,
@@ -940,6 +948,14 @@ async fn run_staged(
         let after = super::last_applied::Source::local(&session.host.source);
         before.unless_changed(&after)
     });
+    let folders = options.conf_d.get(&session.host.name);
+    let imports = format!("{staging}/imports");
+    if let Some(archive) = folders {
+        session.output_async(&["mkdir", &imports]).await?;
+        session
+            .status_with_stdin_async(&["tar", "-xzf", "-", "-C", &imports], archive.reopen()?)
+            .await?;
+    }
     let provisioned =
         provision_mise(session, staging, &project, options.dry_run, artifacts).await?;
     let mise = provisioned.path.clone();
@@ -1052,6 +1068,9 @@ async fn run_staged(
         repository.is_none() || preview_setup,
         sudo_env,
     )?;
+    if folders.is_some() {
+        argv.push(format!("{CONF_D_PACKAGE}={imports}"));
+    }
     argv.extend(provisioned.durable_env());
     #[cfg(unix)]
     let progress = if !options.dry_run {
@@ -1084,7 +1103,9 @@ async fn run_staged(
     }
     if preview_setup {
         argv.push(format!("MISE_CONFIG_DIR={project}"));
-        argv.push(format!("MISE_GLOBAL_CONFIG_FILE={project}/config.toml"));
+        if folders.is_none() {
+            argv.push(format!("MISE_GLOBAL_CONFIG_FILE={project}/config.toml"));
+        }
     }
     #[cfg(unix)]
     if relay.is_some() {

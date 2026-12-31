@@ -134,6 +134,12 @@ These rules decide each host's final settings:
   `MISE_ENVIRONMENT` on the host and the host's own
   [miserc](/configuration/environments.html) chooses the environments. An
   explicit `mise_env = []` selects no environments instead.
+- For [Git-backed conf.d folders](/bootstrap/modules.html#git-folders), enable
+  experimental features on both ends. The controller reads the source's
+  static miserc files and exports only the folders selected for each host.
+  Set `mise_env` or `--remote-env` explicitly for roles known only to the host.
+  The target receives the selected files and revisions without the Git
+  checkout or the controller's credentials.
 - mise checks only the hosts you select, and it checks all of them, with
   command-line overrides applied, before it opens any connection. A stale entry
   you did not select does not block a run, and an invalid selected one cannot

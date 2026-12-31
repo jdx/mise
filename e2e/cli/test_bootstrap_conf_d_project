@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+require_cmd git
+export MISE_EXPERIMENTAL=1
+mkdir -p project folder.git/tools
+git init -q -b main folder.git
+git -C folder.git config user.name Test
+git -C folder.git config user.email test@example.invalid
+echo hello >folder.git/tools/message
+cat >folder.git/tools/mise.toml <<'EOF'
+[tasks.greet]
+run = "cat message"
+
+[env]
+TOOLS_ROOT = "{{ config_root }}"
+EOF
+git -C folder.git add .
+git -C folder.git commit -qm initial
+echo '[env]' >project/mise.toml
+cat >project/.miserc.toml <<EOF
+[conf.d]
+tools = "git::file://$PWD/folder.git//tools?ref=main"
+EOF
+run="mise --cd project bootstrap --yes --only packages"
+assert_fail "MISE_EXPERIMENTAL=0 $run" "experimental"
+assert_fail "MISE_TRUSTED_CONFIG_PATHS='' CI= GITHUB_ACTIONS= MISE_YES=0 mise --cd project bootstrap --only packages </dev/null"
+assert_fail "MISE_YES=0 mise --cd project bootstrap --only packages </dev/null" "not approved"
+assert_fail 'test -e "$MISE_DATA_DIR/conf-d/installed.json"'
+assert_fail "MISE_SAFE=1 $run" "safe mode"
+assert_fail "MISE_PARANOID=1 $run" "full commit SHA"
+assert_succeed "$run"
+assert "mise --cd project run --skip-tools greet" "hello"
+assert_contains "mise --cd project env -s bash" "/conf.d/tools"
+assert_not_contains "mise config ls" "/conf.d/tools"
+mkdir -p project/child
+assert "mise --cd project/child run --skip-tools greet" "hello"
+echo "Tools = 'git::file://$PWD/folder.git//tools'" >>project/.miserc.toml
+assert_fail "$run" "duplicate"
+sed -i.bak '/^Tools/d' project/.miserc.toml
+
+# Keep a running bootstrap's view stable until the last hook finishes.
+cat >project/mise.toml <<'EOF'
+[bootstrap.hooks]
+post-packages = 'test -e "$HOME/nested" || mise bootstrap --yes --only packages > "$HOME/nested" 2>&1 || true'
+EOF
+assert_succeed "$run"
+assert_contains "cat ~/nested" "another bootstrap"
+echo '[env]' >project/mise.toml
+
+# A tree containing a link or broken configuration cannot replace the original.
+ln -s ../outside folder.git/tools/link
+git -C folder.git add .
+git -C folder.git commit -qm link
+assert_fail "$run --update" "regular files"
+git -C folder.git rm -q tools/link
+echo '[broken' >folder.git/tools/mise.toml
+git -C folder.git commit -qam invalid
+assert_fail "$run --update"
+assert "mise --cd project run --skip-tools greet" "hello"
+rm project/.miserc.toml
+assert_succeed "$run"
+assert_not_contains "mise --cd project config ls" "/conf.d/tools"

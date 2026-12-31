@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# The host has neither access to the controller's repositories nor a Git login.
+require_cmd git
+export MISE_EXPERIMENTAL=1
+binary=$(command -v mise)
+export HOST_HOME="$PWD/remote"
+mkdir -p fakebin remote/bin source shared.git/editor
+cat >fakebin/ssh <<'EOF'
+#!/bin/sh
+while test "$#" -gt 0; do
+  case "$1" in
+  -o|-p|-i|-S) shift 2 ;;
+  -tt|-T) shift ;;
+  -O) exit 0 ;;
+  *)
+    shift
+    export HOME="$HOST_HOME" PATH="$HOST_HOME/bin:$PATH"
+    export MISE_CONFIG_DIR="$HOME/.config/mise" MISE_DATA_DIR="$HOME/.local/share/mise"
+    export MISE_CACHE_DIR="$HOME/.cache/mise" MISE_STATE_DIR="$HOME/.local/state/mise"
+    unset MISE_GLOBAL_CONFIG_FILE MISE_GITHUB_TOKEN GITHUB_TOKEN GH_TOKEN
+    cd "$HOME" || exit 1
+    exec sh -c "$1"
+    ;;
+  esac
+done
+EOF
+cat >remote/bin/git <<'EOF'
+#!/bin/sh
+case " $* " in
+*" fetch "*|*" clone "*) touch "$HOME/fetched"; exit 1 ;;
+*) exit 1 ;;
+esac
+EOF
+chmod +x fakebin/ssh remote/bin/git
+export PATH="$PWD/fakebin:$PATH"
+git init -q -b main shared.git
+echo hello >shared.git/editor/profile
+echo unrelated >shared.git/secret
+cat >shared.git/editor/mise.toml <<'EOF'
+[dotfiles]
+"~/.profile-test" = { source = "profile", mode = "symlink" }
+EOF
+git -C shared.git add .
+git -C shared.git -c user.name=Test -c user.email=test@example.invalid commit -qm first
+echo '[env]' >source/mise.toml
+cat >source/.miserc.toml <<EOF
+[env_sets]
+laptop = ["work"]
+
+[conf.d]
+editor = { source = "git::file://$PWD/shared.git//editor?ref=main", env = ["work"] }
+never = { source = "git::file://$PWD/missing.git//unused", env = ["other"] }
+EOF
+run="mise bootstrap remote --host test --source source --remote-env laptop --remote-mise '$binary' --only dotfiles --yes"
+assert_succeed "$run --dry-run"
+assert_fail "test -e remote/.profile-test"
+assert_succeed "$run"
+assert "cat remote/.profile-test" "hello"
+first=$(readlink remote/.profile-test)
+assert_succeed "$run"
+assert "readlink remote/.profile-test" "$first"
+assert_fail "test -e remote/fetched"
+assert_empty 'find remote -name .git -o -name secret'

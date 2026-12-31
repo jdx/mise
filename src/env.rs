@@ -261,7 +261,7 @@ pub(crate) static AUTO_ENV_NAMES: Lazy<Vec<String>> = Lazy::new(|| {
 
 /// Auto platform envs followed by explicit MISE_ENV entries, for "later wins"
 /// consumers like config filename enumeration.
-pub(crate) static MISE_ENV_WITH_AUTO: Lazy<Vec<String>> = Lazy::new(|| {
+pub static MISE_ENV_WITH_AUTO: Lazy<Vec<String>> = Lazy::new(|| {
     AUTO_ENV_NAMES
         .iter()
         .chain(MISE_ENV.iter())
