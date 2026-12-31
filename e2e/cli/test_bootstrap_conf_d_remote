@@ -47,10 +47,18 @@ EOF
 cat >shared.git/editor/mise.toml <<'EOF'
 [dotfiles]
 "~/.profile-test" = { source = "profile", mode = "symlink" }
+
+[tasks.read-profile]
+run = "cat profile"
 EOF
 git -C shared.git add .
 git -C shared.git -c user.name=Test -c user.email=test@example.invalid commit -qm first
-echo '[env]' >source/mise.toml
+mkdir source/child
+touch source/child/file
+cat >source/mise.toml <<'EOF'
+[bootstrap.hooks]
+pre-dotfiles = 'cd child && mise run --skip-tools read-profile > "$HOME/nested"'
+EOF
 cat >source/.miserc.toml <<EOF
 auto_env = true
 
@@ -68,15 +76,30 @@ assert_fail "test -e remote/.profile-test"
 assert_succeed "$run"
 assert "cat remote/.profile-test" "hello"
 assert "remote/.platform-test" "executable"
+assert "cat remote/nested" "hello"
 first=$(readlink remote/.profile-test)
+# Matching folders still work offline. An explicit refresh needs the source.
+mv shared.git offline
 assert_succeed "$run"
 assert "readlink remote/.profile-test" "$first"
+assert_fail "$run --update"
+mv offline shared.git
 assert_fail "test -e remote/fetched"
 assert_empty 'find remote -name .git -o -name secret'
 
+# The target's global set wins. Do not fetch the missing source for "other".
+mkdir -p remote/.config/mise
+printf '[env_sets]\nlaptop = ["work"]\n' >remote/.config/mise/miserc.toml
+sed -i.bak 's/^laptop = .*/laptop = ["work", "other"]/' source/.miserc.toml
+assert_succeed "$run --update --dry-run"
+# A target cannot request an extra private folder in the same way.
+printf '[env_sets]\nlaptop = ["personal"]\n' >remote/.config/mise/miserc.toml
+echo "extra = { source = 'git::file://$PWD/shared.git//personal', env = ['personal'] }" >>source/.miserc.toml
+assert_fail_contains "$run --update --dry-run" "name the role explicitly"
+mv source/.miserc.toml.bak source/.miserc.toml
+
 # A transferred project leaves the account's own source on the host.
 rm remote/bin/git
-mkdir -p remote/.config/mise
 cat >remote/.config/mise/miserc.toml <<EOF
 [conf.d]
 personal = "git::file://$PWD/shared.git//personal?ref=main"

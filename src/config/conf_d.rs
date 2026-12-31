@@ -59,10 +59,20 @@ pub fn read() -> Result<Index> {
 // Use that for storage, but always use the current trust root for discovery.
 fn staged_owner() -> Option<(PathBuf, PathBuf)> {
     let id = crate::system::remote::staged_project_id()?;
-    // --cd has taken effect by the time bootstrap loads the project.
-    // dirs::CWD can have been initialized before then.
-    let cwd = std::env::current_dir().ok()?;
-    Some((cwd.join(".mise"), directory().join("remote").join(id)))
+    // Hooks and tasks can change directory before invoking mise again.
+    let root = std::env::var_os(crate::system::remote::CONF_D_PROJECT)?;
+    let project = std::fs::canonicalize(root).ok()?;
+    Some((project.join(".mise"), directory().join("remote").join(id)))
+}
+
+/// current_dir() resolves symlinked parents, while discovery keeps the
+/// user's spelling of the config directory as the global index key.
+pub fn is_global_dir(cwd: &Path) -> bool {
+    cwd == *dirs::CONFIG || dunce::canonicalize(*dirs::CONFIG).is_ok_and(|dir| dir == cwd)
+}
+
+pub fn source_id(name: &str, source: &str) -> String {
+    crate::hash::hash_sha256_to_str(&format!("{name}\0{source}"))
 }
 
 pub fn publish(mut index: Index) -> Result<()> {

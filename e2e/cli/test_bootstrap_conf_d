@@ -124,3 +124,11 @@ assert_succeed "$run"
 assert "cat ~/hooks" "base"
 assert_not_contains "mise -E work config ls" "team/mise.work.toml"
 assert_fail "__MISE_SIGNED_PULL=1 $run" "signed bootstrap pull"
+
+# A remote adoption under a symlinked XDG directory must use the sealed
+# package. An empty package must not fall back to the accessible local repo.
+mkdir package
+echo '{}' >package/pins.json
+ln -s "$(dirname "$MISE_CONFIG_DIR")" config-link
+linked="$PWD/config-link/$(basename "$MISE_CONFIG_DIR")"
+assert_fail_contains "MISE_CONFIG_DIR='$linked' __MISE_CONF_D_PACKAGE='$PWD/package' mise --cd '$linked' bootstrap --update --yes --dry-run" 'source was not prepared'

@@ -2,8 +2,8 @@
 //! unselected team folders off the target, including during a dry run.
 use super::{Declarations, Package, declarations, git};
 use crate::config::Settings;
-use crate::system::remote::FolderSource;
-use crate::system::{remote::RemoteHost, remote_repository::Source};
+use crate::system::remote::{FolderSource, FolderState, RemoteHost};
+use crate::system::remote_repository::Source;
 use indexmap::IndexMap;
 use jdx_err::{Result, bail};
 use std::sync::Arc;
@@ -16,12 +16,14 @@ struct HostFolders {
     envs: Vec<String>,
     fetches: Arc<Mutex<git::Fetches>>,
     yes: bool,
+    update: bool,
 }
 
 pub(in crate::cli::bootstrap) fn archives(
     hosts: &[&RemoteHost],
     repository: Option<&Source>,
     yes: bool,
+    update: bool,
 ) -> Result<IndexMap<String, Arc<dyn FolderSource>>> {
     let mut archives: IndexMap<String, Arc<dyn FolderSource>> = IndexMap::new();
     let fetches = Arc::new(Mutex::new(git::Fetches::default()));
@@ -49,6 +51,7 @@ pub(in crate::cli::bootstrap) fn archives(
                 sources,
                 envs,
                 yes,
+                update,
                 fetches: fetches.clone(),
             }),
         );
@@ -81,20 +84,39 @@ fn platform_name(name: &str) -> bool {
 
 #[async_trait::async_trait]
 impl FolderSource for HostFolders {
-    async fn archive(&self, platforms: Vec<String>) -> Result<NamedTempFile> {
+    async fn archive(&self, state: FolderState) -> Result<NamedTempFile> {
         let temp = tempfile::tempdir()?;
         let mut package = Package::new(temp.path().to_owned(), false)?;
         let mut fetches = self.fetches.lock().await;
-        for d in self.sources.values() {
-            if d.env.is_empty()
-                || d.env
-                    .iter()
-                    .any(|s| self.envs.contains(s) || (platform_name(s) && platforms.contains(s)))
+        for (name, d) in &self.sources {
+            if !self.update
+                && state
+                    .installed
+                    .contains(&crate::config::conf_d::source_id(name, &d.source))
             {
-                package
-                    .resolve(&mut fetches, &d.source, self.yes, false)
-                    .await?;
+                continue;
             }
+            // Global environment sets on the target take precedence over
+            // project sets. The host can narrow the selection, but cannot
+            // cause a new private role to be sent without authorization.
+            let platform = d
+                .env
+                .iter()
+                .any(|s| platform_name(s) && state.platforms.contains(s));
+            if !d.env.is_empty() && !platform {
+                let mut active = d.env.iter().filter(|s| state.envs.contains(s)).peekable();
+                let Some(role) = active.peek().copied() else {
+                    continue;
+                };
+                if !active.any(|s| self.envs.contains(s)) {
+                    bail!(
+                        "the host selected conf.d/{name} through {role:?} outside the controller's selection; name the role explicitly with --remote-env {role}"
+                    );
+                }
+            }
+            package
+                .resolve(&mut fetches, &d.source, self.yes, false)
+                .await?;
         }
         drop(fetches);
         package.save()?;

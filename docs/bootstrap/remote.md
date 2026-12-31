@@ -137,10 +137,14 @@ These rules decide each host's final settings:
 - For [Git-backed conf.d folders](/bootstrap/modules.html#git-folders), enable
   experimental features on both ends. The controller reads the source's
   static miserc files and exports only the folders selected for each host.
-  Set `mise_env` or `--remote-env` explicitly for roles known only to the host.
-  The target reports its automatic platform environments. The controller
+  The target reports its active environments, including platform names.
+  Its global environment sets take precedence over project sets. If this
+  would add a role the controller did not select, name the role explicitly
+  in `mise_env` or `--remote-env` before sending its folders. The controller
   sends the selected files and revisions without the Git checkout or its
-  credentials. With `--initial-user`, the account and authorized key steps
+  credentials. Repeat runs reuse matching snapshots on the target without
+  fetching them again. Pass `--update` to refresh selected folders.
+  With `--initial-user`, the account and authorized key steps
   can also use those folders. The target account handles its own global
   sources separately when you send a project.
 - mise checks only the hosts you select, and it checks all of them, with

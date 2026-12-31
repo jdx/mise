@@ -447,7 +447,8 @@ pub(super) async fn prepare(dry_run: bool, update: bool, yes: bool) -> Result<Op
     if crate::env::MISE_GLOBAL_CONFIG_FILE.is_none() {
         requests.push(Request::read(&dirs::CONFIG, true)?);
     }
-    if cwd != *dirs::CONFIG {
+    let in_global_dir = conf_d::is_global_dir(&cwd);
+    if !in_global_dir {
         requests.push(Request::read(&cwd, false)?);
     }
     let mut index = conf_d::read()?;
@@ -490,7 +491,7 @@ pub(super) async fn prepare(dry_run: bool, update: bool, yes: bool) -> Result<Op
         r.validate(index.get(&r.owner).unwrap_or(&Folders::new()))?;
     }
     let scratch = tempfile::tempdir()?;
-    let target_global = if received.is_some() && cwd != *dirs::CONFIG {
+    let target_global = if received.is_some() && !in_global_dir {
         Some(Package::new(scratch.path().join("global"), false)?)
     } else {
         None

@@ -74,10 +74,21 @@ pub fn staged_project_id() -> Option<String> {
 
 pub const CONF_D_PACKAGE: &str = "__MISE_CONF_D_PACKAGE";
 
+pub const CONF_D_PROJECT: &str = "__MISE_CONF_D_PROJECT";
+
+/// Only identifiers for the current project's installed folders are needed.
+/// Repository URLs and credentials never have to come back from the host.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct FolderState {
+    pub platforms: Vec<String>,
+    pub envs: Vec<String>,
+    pub installed: std::collections::BTreeSet<String>,
+}
+
 /// Prepared by the controller once the target reports its platform.
 #[async_trait::async_trait]
 pub trait FolderSource: Send + Sync + std::fmt::Debug {
-    async fn archive(&self, platforms: Vec<String>) -> Result<tempfile::NamedTempFile>;
+    async fn archive(&self, state: FolderState) -> Result<tempfile::NamedTempFile>;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -933,14 +944,14 @@ pub(crate) async fn stage_folders(
         "--cd".into(),
         project.into(),
         "ssh".into(),
-        "--conf-d-platforms".into(),
+        "--conf-d-state".into(),
     ]);
     let args = probe.iter().map(String::as_str).collect::<Vec<_>>();
-    let platforms = session
+    let state = session
         .output_async(&args)
         .await
         .wrap_err("the remote mise needs Git conf.d support")?;
-    let archive = folders.archive(serde_json::from_str(&platforms)?).await?;
+    let archive = folders.archive(serde_json::from_str(&state)?).await?;
     session.output_async(&["mkdir", &imports]).await?;
     session
         .status_with_stdin_async(&["tar", "-xzf", "-", "-C", &imports], archive.reopen()?)
@@ -1351,6 +1362,7 @@ pub(crate) fn bootstrap_env(
             crate::merge_records::PROJECT_ENV,
             crate::merge_records::project_identity(&session.host.source)
         ));
+        argv.push(format!("{CONF_D_PROJECT}={project}"));
     }
     // One `env` word, quoted with the rest of the command, so no value in the
     // inventory entry is ever read by the host's shell.

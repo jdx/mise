@@ -86,7 +86,7 @@ pub(crate) struct Ssh {
     #[usage(long, hide = true)]
     global_config_directory: bool,
     #[usage(long, hide = true)]
-    conf_d_platforms: bool,
+    conf_d_state: bool,
     /// Internal `SUDO_ASKPASS` helper of `mise bootstrap remote`: print the
     /// password the controlling mise serves on this socket
     #[usage(long, hide = true, value_name = "SOCKET")]
@@ -108,8 +108,25 @@ impl Ssh {
         if let Some(socket) = self.sudo_askpass {
             return crate::system::remote_sudo::askpass(&socket).await;
         }
-        if self.conf_d_platforms {
-            miseprintln!("{}", serde_json::to_string(&*crate::env::AUTO_ENV_NAMES)?);
+        if self.conf_d_state {
+            use crate::config::conf_d;
+            let cwd = std::env::current_dir()?;
+            let owner = if conf_d::is_global_dir(&cwd) {
+                crate::dirs::CONFIG.to_path_buf()
+            } else {
+                cwd.join(".mise")
+            };
+            let state = crate::system::remote::FolderState {
+                platforms: crate::env::AUTO_ENV_NAMES.clone(),
+                envs: crate::env::MISE_ENV.clone(),
+                installed: conf_d::read()?
+                    .get(&owner)
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, f)| conf_d::source_id(name, &f.source))
+                    .collect(),
+            };
+            miseprintln!("{}", serde_json::to_string(&state)?);
             return Ok(());
         }
         if self.global_config_directory {
