@@ -8,7 +8,9 @@
 //!
 //! Only a definite "not found" is remembered, never a failed lookup, and only
 //! in memory for [`REMEMBER_FOR`]: `mise mcp` and other long-lived processes
-//! must see a release that is published while they run.
+//! must see a release that is published while they run. An answer is kept for
+//! the token it was given to: GitHub also says "not found" for a private
+//! repository the token cannot read, and a tool can bring its own token.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -30,22 +32,34 @@ pub(crate) struct RememberedNotFound(String);
 static RELEASES: LazyLock<Mutex<HashMap<String, (Instant, RememberedNotFound)>>> =
     LazyLock::new(Default::default);
 
-pub(super) fn remembered_release(key: &str) -> Option<RememberedNotFound> {
+/// `key` for lookups at `api_url` with the token that applies there now. A
+/// hash, to keep no copy of the token.
+fn key_with_token(api_url: &str, key: &str) -> String {
+    let token = super::resolve_token_for_api_url(api_url);
+    crate::hash::hash_to_str(&(api_url, key, token))
+}
+
+pub(super) fn remembered_release(api_url: &str, key: &str) -> Option<RememberedNotFound> {
+    let key = key_with_token(api_url, key);
     let releases = RELEASES.lock().unwrap();
-    let (since, not_found) = releases.get(key)?;
+    let (since, not_found) = releases.get(&key)?;
     (since.elapsed() < REMEMBER_FOR).then(|| not_found.clone())
 }
 
 /// Remembers `err` if it says that the release does not exist. Both ways
 /// callers recognise a 404 have to agree, so that the repeated error reads the
-/// same to all of them.
-pub(super) fn remember_release(key: &str, err: &jdx_err::Report) {
-    if crate::http::error_code(err) == Some(404) && crate::versions_host::is_not_found(err) {
+/// same to all of them. A 404 from GitHub after mise-versions failed is not
+/// remembered: a cached release stands in for that error, not for this one.
+pub(super) fn remember_release(api_url: &str, key: &str, err: &jdx_err::Report) {
+    if crate::http::error_code(err) == Some(404)
+        && crate::versions_host::is_not_found(err)
+        && !crate::versions_host::is_temporarily_unavailable(err)
+    {
         let not_found = RememberedNotFound(format!("{err:#}"));
         RELEASES
             .lock()
             .unwrap()
-            .insert(key.to_string(), (Instant::now(), not_found));
+            .insert(key_with_token(api_url, key), (Instant::now(), not_found));
     }
 }
 
@@ -82,12 +96,8 @@ impl AttestationLookup {
         }
         let api_url = api_url.unwrap_or(super::API_URL).trim_end_matches('/');
         let digest = digest.strip_prefix("sha256:").unwrap_or(digest);
-        let key = crate::hash::hash_to_str(&(
-            api_url,
-            format!("{owner}/{repo}").to_ascii_lowercase(),
-            digest.to_ascii_lowercase(),
-            predicate_type,
-        ));
+        let question = format!("{owner}/{repo}:{digest}").to_ascii_lowercase();
+        let key = key_with_token(api_url, &format!("{question}:{predicate_type:?}"));
         let cell = ATTESTATIONS.lock().unwrap().entry(key).or_default().clone();
         Self { cell: Some(cell) }
     }
@@ -107,21 +117,22 @@ impl AttestationLookup {
         let Some(cell) = self.cell else {
             return ask.await;
         };
-        let mut asked = cell.lock().await;
-        match *asked {
-            Asked::None(since) if since.elapsed() < REMEMBER_FOR => return none(),
-            Asked::Other => {
-                drop(asked);
-                return ask.await;
-            }
-            Asked::None(_) | Asked::NotYet => {}
+        let mut first = Some(cell.lock().await);
+        match first.as_deref() {
+            Some(Asked::None(since)) if since.elapsed() < REMEMBER_FOR => return none(),
+            Some(Asked::Other) => first = None,
+            _ => {}
         }
         let answer = ask.await;
-        *asked = if is_none(&answer) {
-            Asked::None(Instant::now())
-        } else {
-            Asked::Other
+        let mut asked = match first {
+            Some(asked) => asked,
+            None => cell.lock().await,
         };
+        if is_none(&answer) {
+            *asked = Asked::None(Instant::now());
+        } else if !matches!(*asked, Asked::None(since) if since.elapsed() < REMEMBER_FOR) {
+            *asked = Asked::Other;
+        }
         answer
     }
 
@@ -234,11 +245,11 @@ mod tests {
             return; // the machine has just started
         };
         let not_found = RememberedNotFound("404".into());
-        RELEASES
-            .lock()
-            .unwrap()
-            .insert("forgotten".into(), (long_ago, not_found));
-        assert!(remembered_release("forgotten").is_none());
+        RELEASES.lock().unwrap().insert(
+            key_with_token(super::super::API_URL, "forgotten"),
+            (long_ago, not_found),
+        );
+        assert!(remembered_release(super::super::API_URL, "forgotten").is_none());
     }
 
     #[tokio::test]
@@ -289,5 +300,56 @@ mod tests {
         assert!(lookup().detect(async { Ok(true) }).await.unwrap());
         assert!(lookup().verify(async { Ok(true) }).await.unwrap());
         assert!(!lookup().detect(async { Ok(false) }).await.unwrap());
+        // That last answer is one to remember.
+        assert!(!lookup().detect(async { panic!("again") }).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn none_is_remembered_after_a_failure() {
+        let lookup = || AttestationLookup::new(None, "owner", "failed", DIGEST, None);
+        let failed = || AttestationError::Api("503".into());
+        lookup()
+            .detect(async { Err(DetectError::Fetch(failed())) })
+            .await
+            .unwrap_err();
+        assert!(!lookup().detect(async { Ok(false) }).await.unwrap());
+        assert!(!lookup().detect(async { panic!("again") }).await.unwrap());
+    }
+
+    #[test]
+    fn a_404_that_a_cached_release_can_stand_in_for_is_not_remembered() {
+        let missing = || jdx_err::err!("HTTP status client error (404 Not Found)");
+        let after_mirror_failed: jdx_err::Report = crate::versions_host::GithubRetryFailed::new(
+            "release v1 of owner/tool404",
+            &jdx_err::err!("503"),
+            missing(),
+        )
+        .into();
+        let url = super::super::API_URL;
+        remember_release(url, "tool404", &after_mirror_failed);
+        assert!(remembered_release(url, "tool404").is_none());
+        remember_release(url, "tool404", &missing());
+        assert!(remembered_release(url, "tool404").is_some());
+    }
+
+    #[tokio::test]
+    async fn another_token_asks_for_itself() {
+        let env = |token: &str| {
+            indexmap::IndexMap::from([(
+                "MISE_GITHUB_TOKEN".to_string(),
+                crate::env_value::EnvValue::from(token.to_string()),
+            )])
+        };
+        let url = super::super::API_URL;
+        let missing = jdx_err::err!("HTTP status client error (404 Not Found)");
+        crate::env::with_install_env(env("one"), async {
+            remember_release(url, "private", &missing);
+            assert!(remembered_release(url, "private").is_some());
+        })
+        .await;
+        crate::env::with_install_env(env("two"), async {
+            assert!(remembered_release(url, "private").is_none());
+        })
+        .await;
     }
 }

@@ -2205,7 +2205,7 @@ pub async fn get_release_for_url_with_versions_host(
             // One caller at a time gets here, so those that waited for a
             // lookup which found nothing see what it remembered.
             async || {
-                if let Some(not_found) = not_found::remembered_release(&key) {
+                if let Some(not_found) = not_found::remembered_release(api_url, &key) {
                     return Err(not_found.into());
                 }
                 Box::pin(get_release_with_options(
@@ -2215,7 +2215,7 @@ pub async fn get_release_for_url_with_versions_host(
                     use_versions_host,
                 ))
                 .await
-                .inspect_err(|err| not_found::remember_release(&key, err))
+                .inspect_err(|err| not_found::remember_release(api_url, &key, err))
             },
             should_cache_release,
         )
