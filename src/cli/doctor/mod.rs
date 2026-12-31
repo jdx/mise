@@ -113,7 +113,8 @@ struct DotfilesDiagnosis {
     /// Paths held by a sync conflict, with the reason.
     sync_conflicts: Vec<(String, String)>,
     /// The last sync error, and how long syncs have been failing when that
-    /// is longer than a few fetch intervals (a transient error is not).
+    /// is longer than a few fetch intervals (a transient error is not) or
+    /// publishing is refused.
     sync_error: Option<String>,
     sync_failing_for_secs: Option<u64>,
     /// Failed syncs in a row, since the last success.
@@ -1195,7 +1196,17 @@ impl Doctor {
                 let failing_for = sync_failure_duration(&status, jiff::Timestamp::now());
                 // a single failed attempt is transient; a repository that has
                 // not answered for a few fetch intervals is a problem
-                if failing_for.is_some_and(|secs| secs > fetch_interval.saturating_mul(3)) {
+                // a refusal to publish does not pass with time
+                let refused = status
+                    .publish_refusal
+                    .as_ref()
+                    .is_some_and(|refusal| &refusal.error == error);
+                if refused {
+                    diagnosis.sync_failing_for_secs = failing_for;
+                    self.warnings.push(format!(
+                        "dotfiles: this machine {error}.\n     Local checkpoints continue; nothing is published until this is resolved.\n     Inspect with: mise dot status"
+                    ));
+                } else if failing_for.is_some_and(|secs| secs > fetch_interval.saturating_mul(3)) {
                     diagnosis.sync_failing_for_secs = failing_for;
                     self.warnings.push(format!(
                         "dotfiles: syncing with the setup repository keeps failing ({error}; {} attempt(s)).\n     Local checkpoints continue; nothing is published or pulled until it succeeds.\n     Inspect with: mise dot status",

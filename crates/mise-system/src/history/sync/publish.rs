@@ -7,6 +7,12 @@ use super::graph::Heads;
 use super::network::{PushOutcome, Remote};
 use crate::history::shadow::HistoryRepo;
 
+/// The saved versions hold something that must not be published. Trying
+/// again gives the same answer until the user changes something.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot publish: {0}")]
+pub(crate) struct Refused(pub String);
+
 /// Reconciliation and complete live application must precede publication.
 /// A merge that still changes this machine's saved tree needs another pull.
 pub(crate) fn build(

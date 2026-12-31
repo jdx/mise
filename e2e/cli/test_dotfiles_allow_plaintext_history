@@ -46,8 +46,12 @@ TOML
 assert_succeed 'mise dot save'
 assert_fail 'mise dot sync 2>&1' 'unencrypted or invalid version'
 assert "git --git-dir=$origin rev-parse main" "$initial"
-assert_succeed 'mise dot sync --fetch-only'
+# Fetching works, but does not make the refusal go away.
+assert_contains 'mise dot sync --fetch-only 2>&1' 'still cannot publish'
+assert_contains 'mise dot status' 'last error: cannot publish'
+assert_fail 'mise doctor 2>&1' 'this machine cannot publish'
 assert_succeed 'mise dot sync --allow-plaintext-history'
+assert_not_contains 'mise dot status' 'cannot publish'
 assert "git --git-dir=$origin show $plaintext:home/.private-value" 'old-secret'
 assert_contains "git --git-dir=$origin show main:home/.private-value | head -1" 'mise-encrypted-file-v1'
 
