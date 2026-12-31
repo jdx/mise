@@ -963,7 +963,7 @@ impl Doctor {
                 Ok(statuses) => {
                     let differs = statuses
                         .iter()
-                        .filter(|status| status.state != power::PowerState::Set)
+                        .filter(|status| status.needs_apply())
                         .count();
                     if differs > 0 {
                         self.warnings.push(format!(
