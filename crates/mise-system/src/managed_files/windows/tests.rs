@@ -1304,3 +1304,36 @@ fn a_tree_that_an_earlier_change_hides_is_not_removable() {
     assert_eq!(format!("{:?}", security(&parent)), before);
     assert!(tree.exists());
 }
+
+#[test]
+fn a_new_file_can_be_written_without_the_rights_it_inherits() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    let user = Sid::current_user().unwrap();
+    // Files in it may be read, and not deleted or given another owner. The directory itself does
+    // not allow deleting them either.
+    let entries = format!("(D;OICIIO;SDWO;;;{0})(A;OICIIO;FR;;;{0})", user.as_str());
+    let list = |rights| DesiredSecurity {
+        owner: None,
+        access: Some(AccessList::of_user_and(rights, &entries)),
+    };
+    let handle = open_no_follow(&parent, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+    set_security(&handle, &list("0x1301bf")).unwrap();
+    for (name, owner) in [("file", None), ("owned", Some(me()))] {
+        let path = parent.join(name);
+        write_file(&path, b"content", owner.as_deref(), None, false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "content");
+        if !is_elevated() {
+            // The rights really are missing once the file is there.
+            for right in [WRITE_DATA, WRITE_OWNER, DELETE] {
+                assert!(
+                    open_no_follow(&path, right, SHARE_ALL).is_err(),
+                    "{right:x}"
+                );
+            }
+        }
+    }
+    // So that the temporary directory can go
+    set_security(&handle, &list("FA")).unwrap();
+}
