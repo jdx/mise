@@ -207,7 +207,7 @@ pub async fn verify_attestation(
     use_versions_host: bool,
 ) -> AttestationResult<bool> {
     if !mise_settings::Settings::get().generate_lockfiles() {
-        return verify_attestation_uncached(
+        return Box::pin(verify_attestation_uncached(
             artifact_path,
             owner,
             repo,
@@ -215,16 +215,18 @@ pub async fn verify_attestation(
             expected_workflow,
             api_url,
             use_versions_host,
-        )
+        ))
         .await;
     }
     let digest = mise_sigstore::calculate_file_digest(artifact_path).await?;
     let key = format!(
         "github:{owner}/{repo}:{tags:?}:{digest}:{expected_workflow:?}:{api_url:?}:{use_versions_host}"
     );
+    // Boxed: every caller up to the install holds this large future inline,
+    // which overflows a debug build's stack.
     shared_verification(
         key,
-        verify_attestation_uncached(
+        Box::pin(verify_attestation_uncached(
             artifact_path,
             owner,
             repo,
@@ -232,7 +234,7 @@ pub async fn verify_attestation(
             expected_workflow,
             api_url,
             use_versions_host,
-        ),
+        )),
     )
     .await
 }
@@ -288,7 +290,8 @@ async fn verify_attestation_uncached(
         api_url.unwrap_or(crate::github::API_URL),
         resolve_token_for_wrapper(api_url),
     )?;
-    let ask = verify_with_tuf_mirror(
+    // Boxed, as below, so that the lookup does not hold copies of it inline.
+    let ask = Box::pin(verify_with_tuf_mirror(
         mise_sigstore::verify_github_attestation_with_base_url_and_digest(
             mise_sigstore::GithubAttestationRequest {
                 artifact_path,
@@ -302,7 +305,7 @@ async fn verify_attestation_uncached(
                 retry_config: mise_retry_config(),
             },
         ),
-    );
+    ));
     // An answer from before mise-versions' set was rejected cannot confirm
     // the rejection, so that is always asked.
     let result = if rejected.is_some() {
@@ -422,7 +425,7 @@ pub async fn verify_attestation_with_predicate_type(
         }
     }
     let client = attestation_client(api_url.unwrap_or(crate::github::API_URL))?;
-    let ask = async {
+    let ask = Box::pin(async {
         let attestations = client
             .fetch_attestations(FetchParams {
                 owner: owner.to_string(),
@@ -434,7 +437,7 @@ pub async fn verify_attestation_with_predicate_type(
             .await
             .map_err(|err| after_mirror_failure(err, owner, repo, mirror_err.as_ref()))?;
         Ok(attestations)
-    };
+    });
     // As in `verify_attestation_uncached`, a rejection is always confirmed anew.
     let fetched = if rejected.is_some() {
         ask.await
@@ -522,7 +525,7 @@ pub async fn detect_attestations(
         }
     }
 
-    let ask = async {
+    let ask = Box::pin(async {
         let (base_url, token) = routed_api_url(api_url, resolve_token_for_wrapper(Some(api_url)))
             .map_err(DetectError::SourceCreation)?;
         let source = GitHubSource::with_base_url(owner, repo, token.as_deref(), &base_url)
@@ -535,7 +538,7 @@ pub async fn detect_attestations(
                 DetectError::Fetch(after_mirror_failure(err, owner, repo, mirror_err.as_ref()))
             })?;
         Ok(!attestations.is_empty())
-    };
+    });
     let found = if rejected.is_some() {
         ask.await
     } else {
@@ -622,7 +625,7 @@ pub async fn detect_attestations_with_predicate_type(
         }
     }
 
-    let ask = async {
+    let ask = Box::pin(async {
         let client = attestation_client(api_url).map_err(DetectError::SourceCreation)?;
         let attestations = client
             .fetch_attestations(FetchParams {
@@ -637,7 +640,7 @@ pub async fn detect_attestations_with_predicate_type(
                 DetectError::Fetch(after_mirror_failure(err, owner, repo, mirror_err.as_ref()))
             })?;
         Ok(!attestations.is_empty())
-    };
+    });
     let found = if rejected.is_some() {
         ask.await
     } else {
