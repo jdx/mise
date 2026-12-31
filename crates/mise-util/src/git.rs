@@ -899,20 +899,65 @@ fn get_git_version() -> Result<String> {
 }
 
 fn sanitize_git_env(cmd: Expression) -> Expression {
-    GIT_CONTEXT_ENV
+    let cmd = GIT_CONTEXT_ENV
         .iter()
-        .fold(cmd, |cmd, env| cmd.env_remove(env))
+        .fold(cmd, |cmd, env| cmd.env_remove(env));
+    match &*LIBRARY_PATH {
+        Some(value) => cmd.env(LD_LIBRARY_PATH, value),
+        None => cmd,
+    }
 }
 
 fn sanitize_git_cmd_runner<'a>(cmd: CmdLineRunner<'a>) -> CmdLineRunner<'a> {
-    GIT_CONTEXT_ENV
+    let cmd = GIT_CONTEXT_ENV
         .iter()
-        .fold(cmd, |cmd, env| cmd.env_remove(env))
+        .fold(cmd, |cmd, env| cmd.env_remove(env));
+    match &*LIBRARY_PATH {
+        Some(value) => cmd.env(LD_LIBRARY_PATH, value),
+        None => cmd,
+    }
 }
 
 pub fn sanitize_git_command(cmd: &mut std::process::Command) {
     for env in GIT_CONTEXT_ENV {
         cmd.env_remove(env);
+    }
+    without_nix_libraries(cmd);
+}
+
+const LD_LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
+
+/// What `git` gets as `LD_LIBRARY_PATH` instead of mise's own value, if that has libraries to
+/// leave out.
+static LIBRARY_PATH: LazyLock<Option<String>> = LazyLock::new(|| {
+    use crate::env::{HOME, MISE_DATA_DIR, PRISTINE_ENV};
+    let custom = std::env::var_os("MISE_NIX_ROOT").map(PathBuf::from);
+    let mut roots = vec![HOME.join(".mpkg"), MISE_DATA_DIR.join("nix")];
+    roots.extend(custom.filter(|root| root.is_absolute()));
+    roots.extend(roots.clone().iter().filter_map(|r| r.canonicalize().ok()));
+    let before = PRISTINE_ENV.get(LD_LIBRARY_PATH).map_or("", String::as_str);
+    libraries_for_git(&std::env::var(LD_LIBRARY_PATH).ok()?, before, &roots)
+});
+
+/// `value` without the folders of Nix packages that a flake shell or `[env]` added, or `None` if
+/// it has none. The system's `git` can fail with their libraries. Those in `roots` are mise's own.
+/// Others stay if they are in `before`, the value from before mise changed the environment.
+fn libraries_for_git(value: &str, before: &str, roots: &[PathBuf]) -> Option<String> {
+    let is_added = |entry: &&str| {
+        roots.iter().any(|root| Path::new(entry).starts_with(root))
+            || (Path::new(entry).starts_with("/nix/store")
+                && !before.split(':').any(|b| b == *entry))
+    };
+    value.split(':').find(is_added)?;
+    // An empty entry is the current folder. A shell can leave one behind.
+    let kept = value.split(':').filter(|e| !e.is_empty() && !is_added(e));
+    Some(kept.collect::<Vec<_>>().join(":"))
+}
+
+/// Start `git` without the libraries of a flake shell. [sanitize_git_command] does this, too.
+pub fn without_nix_libraries(cmd: &mut std::process::Command) {
+    if let Some(value) = &*LIBRARY_PATH {
+        cmd.env(LD_LIBRARY_PATH, value);
     }
 }
 

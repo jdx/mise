@@ -775,3 +775,30 @@ fn a_sparse_checkout_is_told_from_the_config_files_and_the_index() {
     assert!(may_be_sparse_checkout(&worktree));
     assert!(!may_be_sparse_checkout(root));
 }
+
+#[test]
+fn git_gets_no_libraries_that_a_flake_shell_or_env_added() {
+    let roots = [PathBuf::from("/home/me/.mpkg")];
+    let git = |value, before| libraries_for_git(value, before, &roots);
+    let own = "/home/me/.mpkg/runtime/l/00/r/A-zlib/lib";
+    let store = "/nix/store/a-zlib/lib";
+    // Nothing of a Nix package: mise doesn't touch the value, not even an empty entry.
+    for value in [
+        "",
+        "/opt/oracle",
+        "/opt/oracle::rel",
+        "/home/me/.mpkg-other",
+        "/nix/storex",
+    ] {
+        assert_eq!(git(value, ""), None, "{value}");
+    }
+    assert_eq!(git(own, "").unwrap(), "");
+    // An explicit shell is in the value from before, too.
+    assert_eq!(git(own, own).unwrap(), "");
+    // `[env]` can add other folders by hand. An empty entry would be the current folder.
+    let mixed = format!("{own}:/opt/oracle:{store}:");
+    assert_eq!(git(&mixed, "/opt/oracle").unwrap(), "/opt/oracle");
+    // The user had this one before.
+    assert_eq!(git(store, store), None);
+    assert_eq!(git(&format!("{own}:{store}"), store).unwrap(), store);
+}
