@@ -33,7 +33,7 @@ use crate::backend::github::resolve_release_tag;
 use crate::config::config_file::config_root::{config_root, spelled_project};
 use crate::config::config_file::{self, ConfigFile};
 use crate::config::settings::SettingsExt;
-use crate::config::{Config, ConfigMap, Settings, is_global_config};
+use crate::config::{Config, ConfigMap, Settings, describe_include, is_global_config};
 use crate::file::{self, display_path};
 use crate::install_before::resolve_before_date_for_tool;
 use crate::lock_file::LockFile;
@@ -95,13 +95,20 @@ pub(super) fn store_dir() -> PathBuf {
 /// What a skill linked where it is shows where a fetched one shows its commit.
 const LOCAL_VERSION: &str = "local";
 
+/// A file a skill is declared in: a config file, with the file of the `include`
+/// that declares it there, if one does. An include ranks below its config file.
+type Layer = (PathBuf, Option<PathBuf>);
+
 /// One entry of `[skills]`, by the name it is linked under.
 #[derive(Clone)]
 struct Declaration {
     name: String,
     decl: SkillDecl,
-    /// The config file that declares it.
+    /// The config file that declares it, also through an `include`, which is part
+    /// of that file: paths, scope and lockfile are the config file's.
     config: PathBuf,
+    /// The file of the `include` that declares it, if one does.
+    include: Option<PathBuf>,
     /// The lockfile it is pinned in, unless lockfiles are off.
     lockfile: Option<PathBuf>,
     /// The entry of that lockfile that answers this declaration.
@@ -205,6 +212,7 @@ impl Declaration {
             name,
             decl,
             config: path.to_path_buf(),
+            include: None,
             lockfile,
             locked,
             in_locked_scope: config
@@ -216,6 +224,25 @@ impl Declaration {
             package: OnceLock::new(),
             was: None,
         }
+    }
+
+    fn layer(&self) -> Layer {
+        (self.config.clone(), self.include.clone())
+    }
+
+    /// Whether `--bump` leaves the `version` alone, which it does for one that an
+    /// `include` declares: other projects may share that file. Says so with the
+    /// version it would have written.
+    fn keeps_version(&self, new: &str) -> bool {
+        let Some(include) = &self.include else {
+            return false;
+        };
+        warn_once!(
+            "not bumping skill {} to version {new}: {} declares it, so change its version there",
+            self.name,
+            describe_include(include, &self.config)
+        );
+        true
     }
 
     /// The directory a `path:` source names, relative to the config root of
@@ -1187,7 +1214,8 @@ fn entries(
     strict: bool,
     keep: impl Fn(&Path) -> bool,
 ) -> Result<Vec<Declaration>> {
-    let mut entries: IndexMap<(String, Option<PathBuf>), (&PathBuf, SkillDecl)> = IndexMap::new();
+    type Entry<'a> = (&'a PathBuf, Option<PathBuf>, SkillDecl);
+    let mut entries: IndexMap<(String, Option<PathBuf>), Entry> = IndexMap::new();
     for (path, cf) in config_files {
         if !keep(path) {
             continue;
@@ -1198,9 +1226,10 @@ fn entries(
             Reading::Lock => cf.skills_to_lock(),
         };
         for (name, decl) in skills {
+            let include = cf.skill_include(&name).map(Path::to_path_buf);
             entries
                 .entry((name, project.clone()))
-                .or_insert((path, decl));
+                .or_insert((path, include, decl));
         }
     }
     if entries.is_empty() {
@@ -1214,7 +1243,10 @@ fn entries(
     }
     let declarations = entries
         .into_iter()
-        .map(|((name, _), (path, decl))| Declaration::new(config, path, name, decl))
+        .map(|((name, _), (path, include, decl))| Declaration {
+            include,
+            ..Declaration::new(config, path, name, decl)
+        })
         .collect();
     group::expand(config, declarations, by_project, strict)
 }
@@ -1294,10 +1326,10 @@ pub(super) fn skills(
     let declarations = declarations(config, scope)?;
     // The names that come before any group's, and then those of the groups so
     // far, with the file that gives each.
-    let mut names: BTreeMap<String, PathBuf> = declarations
+    let mut names: BTreeMap<String, Layer> = declarations
         .iter()
         .filter(|d| d.is_standalone())
-        .map(|d| (d.name.clone(), d.config.clone()))
+        .map(|d| (d.name.clone(), d.layer()))
         .collect();
     for declaration in declarations {
         let dirs = declaration.link_dirs(config);
@@ -1306,14 +1338,14 @@ pub(super) fn skills(
         if declaration.member.is_some() {
             match names.get(&declaration.name) {
                 None => {
-                    names.insert(declaration.name.clone(), declaration.config.clone());
+                    names.insert(declaration.name.clone(), declaration.layer());
                     first = true;
                 }
                 // One that does keeps it, whether or not its skill can be
                 // linked. Where it can and is of the same file, both are listed,
                 // for a sync to say so.
                 Some(giver) => {
-                    if *giver != declaration.config
+                    if *giver != declaration.layer()
                         || !skills.found.iter().any(|s| s.name == declaration.name)
                     {
                         continue;
@@ -1889,6 +1921,7 @@ pub async fn outdated_declared(
         let mut bumped = None;
         if bump {
             match declaration.bumped_version(None).await {
+                Ok(Some(version)) if declaration.keeps_version(&version) => {}
                 Ok(Some(version)) => {
                     declaration.decl.version = Some(version.clone());
                     bumped = Some(version);
@@ -1989,6 +2022,7 @@ pub async fn bump_declared(
             continue;
         }
         match declaration.bumped_version(cutoff).await {
+            Ok(Some(new)) if declaration.keeps_version(&new) => {}
             Ok(Some(new)) => found.bumps.push(SkillBump {
                 was: declaration.standing(),
                 old: declaration.requested().to_string(),
@@ -3303,9 +3337,11 @@ pub async fn lock_declared(
             }
         }
         // what a withheld skill's old entries answer is not known, as its
-        // declaration may have changed since, so nothing is pruned beside one
+        // declaration may have changed since, so nothing is pruned beside one.
+        // Nor is it known what an include that safe mode skipped declares.
         let prune = prune
             && target.withheld.is_empty()
+            && crate::config::safe_mode_skipped_source().is_none()
             && !(partial_checkout && is_shared(config, &target.lockfile));
         let stale = if prune {
             target.stale()?
@@ -3465,6 +3501,7 @@ pub fn check_declared(
         // as `mise lock` leaves them, which it cannot be asked to change
         if Settings::get().lockfile_auto_prune
             && target.withheld.is_empty()
+            && crate::config::safe_mode_skipped_source().is_none()
             && !(partial_checkout && shared)
         {
             for name in target.stale()? {

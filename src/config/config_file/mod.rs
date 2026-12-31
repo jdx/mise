@@ -598,6 +598,13 @@ pub trait ConfigFile: Debug + Send + Sync {
         self.skills_config()
     }
 
+    /// The file of the `include` that declares skill `name` for this one, which
+    /// is a cached copy for a remote one. `None` where this file has the entry
+    /// itself. An edit must not look for it here, as a fragment is never written.
+    fn skill_include(&self, _name: &str) -> Option<&Path> {
+        None
+    }
+
     fn dotfiles_config(&self) -> Option<mise_config::dotfiles::DotfilesTomlConfig> {
         None
     }

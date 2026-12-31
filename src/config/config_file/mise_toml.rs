@@ -88,6 +88,8 @@ pub struct MiseToml {
     /// The cache files of the remote `include` fragments merged into this
     /// config, so `hook-env` notices when one is refreshed, and their text.
     included: Vec<(PathBuf, Arc<String>)>,
+    /// The entries of `skills` that a fragment gave, with its file in `included`.
+    included_skills: IndexMap<String, PathBuf>,
     env_file: Vec<String>,
     dotenv: Vec<String>,
     env: EnvList,
@@ -806,6 +808,10 @@ impl ConfigFile for MiseToml {
         self.skills.clone()
     }
 
+    fn skill_include(&self, name: &str) -> Option<&Path> {
+        self.included_skills.get(name).map(PathBuf::as_path)
+    }
+
     fn dotfiles_config(&self) -> Option<DotfilesTomlConfig> {
         self.dotfiles
             .as_ref()
@@ -926,6 +932,7 @@ impl Clone for MiseToml {
             unknown_field: self.unknown_field.clone(),
             include: self.include.clone(),
             included: self.included.clone(),
+            included_skills: self.included_skills.clone(),
             env_file: self.env_file.clone(),
             dotenv: self.dotenv.clone(),
             env: self.env.clone(),

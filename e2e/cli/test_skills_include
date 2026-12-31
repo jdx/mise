@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+
+# A file that `include` merges in can declare `[skills]`, as part of the config
+# that includes it. https://github.com/jdx/mise/discussions/17922
+
+sets="$HOME/.config/mise/skill-sets"
+own="$HOME/.config/mise/skills"
+skill() {
+  mkdir -p "$1"
+  printf -- '---\nname: %s\n---\n%s\n' "$(basename "$1")" "$2" >"$1/SKILL.md"
+}
+skill "$own/html" shared-html
+skill "$own/css" shared-css
+mkdir -p "$sets"
+cat >"$sets/web.toml" <<'TOML'
+[skills]
+html = { source = "path:~/.config/mise/skills/html" }
+css = { source = "path:~/.config/mise/skills/css" }
+TOML
+
+mkdir web
+cd web || exit 1
+git init -q .
+cat >mise.local.toml <<'TOML'
+include = ["~/.config/mise/skill-sets/web.toml"]
+TOML
+
+echo "=== the skills are the including project's, not global ones ==="
+assert_succeed "mise skills sync"
+assert_contains "cat .agents/skills/html/SKILL.md" "shared-html"
+assert_contains "cat .agents/skills/css/SKILL.md" "shared-css"
+assert_contains "mise skills ls" "html"
+assert_succeed "mise skills sync --global"
+assert_fail "test -e $HOME/.agents/skills/html"
+mkdir ../firmware
+assert_not_contains "mise --cd ../firmware skills ls 2>&1" "html"
+
+echo "=== a skill that leaves the include is pruned ==="
+cat >"$sets/web.toml" <<'TOML'
+[skills]
+html = { source = "path:~/.config/mise/skills/html" }
+TOML
+assert_succeed "mise skills sync --prune"
+assert_contains "cat .agents/skills/html/SKILL.md" "shared-html"
+assert_fail "test -L .agents/skills/css"
+
+echo "=== a relative path starts at the including project ==="
+skill mine/local here
+skill "$sets/mine/local" beside-the-include
+cat >"$sets/relative.toml" <<'TOML'
+[skills]
+local = { source = "path:mine/local" }
+TOML
+cat >mise.local.toml <<'TOML'
+include = ["~/.config/mise/skill-sets/web.toml", "~/.config/mise/skill-sets/relative.toml"]
+TOML
+assert_succeed "mise skills sync"
+assert_contains "cat .agents/skills/local/SKILL.md" "here"
+
+echo "=== a later include wins, and the file's own entry over both ==="
+skill "$own/html-later" later-html
+skill mine/html own-html
+cat >"$sets/later.toml" <<'TOML'
+[skills]
+html = { source = "path:~/.config/mise/skills/html-later" }
+TOML
+cat >mise.local.toml <<'TOML'
+include = ["~/.config/mise/skill-sets/web.toml", "~/.config/mise/skill-sets/later.toml"]
+TOML
+assert_succeed "mise skills sync"
+assert_contains "cat .agents/skills/html/SKILL.md" "later-html"
+cat >>mise.local.toml <<'TOML'
+[skills]
+html = { source = "path:mine/html" }
+TOML
+assert_succeed "mise skills sync"
+assert_contains "cat .agents/skills/html/SKILL.md" "own-html"
+
+echo "=== remove edits only the file's own entry ==="
+assert_succeed "mise skills remove html"
+assert_not_contains "cat mise.local.toml" "skills]"
+before="$(cat mise.local.toml "$sets"/*.toml)"
+assert_fail_contains "mise skills remove html" 'remove these skills there: html in ~/.config/mise/skill-sets/later.toml, an `include` of ~/workdir/web/mise.local.toml'
+assert_fail_contains "mise skills remove html --path mise.local.toml" "html in ~/.config/mise/skill-sets/later.toml"
+# also in a file that is not loaded here
+cp mise.local.toml mise.staging.toml
+mkdir ../elsewhere
+cp mise.local.toml ../elsewhere/mise.toml
+assert_fail_contains "mise skills remove html --env staging" 'an `include` of ~/workdir/web/mise.staging.toml'
+assert_fail_contains "mise skills remove html --path ../elsewhere/mise.toml" "html in ~/.config/mise/skill-sets/later.toml"
+rm mise.staging.toml
+# one that is loaded has the includes it was loaded with
+mkdir -p ../templated/sub
+echo 'include = ["{{cwd}}/set.toml"]' >../templated/mise.toml
+cp "$sets/web.toml" ../templated/sub/set.toml
+assert_fail_contains "mise --cd ../templated/sub skills remove html --path ../mise.toml" "html in ~/workdir/templated/sub/set.toml"
+assert_fail_contains "mise skills remove nope" "not declared in [skills]: nope"
+assert "cat mise.local.toml $sets/*.toml" "$before"
+
+echo "=== an include of the global config declares global skills ==="
+cat >"$HOME/.config/mise/config.toml" <<'TOML'
+include = ["skill-sets/web.toml"]
+TOML
+assert_succeed "mise skills sync --global"
+assert_contains "cat $HOME/.agents/skills/html/SKILL.md" "shared-html"
+rm "$HOME/.config/mise/config.toml"
+
+echo "=== an untrusted project cannot bring in skills ==="
+mkdir ../untrusted
+cat >../untrusted/mise.toml <<'TOML'
+include = ["~/.config/mise/skill-sets/web.toml"]
+TOML
+assert_fail_contains "MISE_YES=0 MISE_TRUSTED_CONFIG_PATHS= mise --cd ../untrusted skills sync" "not trusted"
+assert_fail "test -e ../untrusted/.agents"
+# paranoid mode holds the trust to content, which a local include is not part of
+assert_fail_contains "MISE_PARANOID=1 mise skills sync" "local config include is not allowed"
+
+echo "=== a fetched skill is locked in the including file's lockfile ==="
+repo="$HOME/remote/repo.git"
+work="$HOME/work"
+git init -q -b main "$work"
+skill "$work/skills/pdf" pdf-one
+skill "$work/skills/docx" docx-one
+skill "$work/other/pdf" other-pdf
+git -C "$work" add -A
+GIT_COMMITTER_DATE=2020-01-01T00:00:00Z \
+  git -C "$work" -c user.name=t -c user.email=t@example.com commit -qm one
+git clone -q --bare "$work" "$repo"
+commit="$(git -C "$work" rev-parse HEAD)"
+mkdir ../remote-project
+cd ../remote-project || exit 1
+git init -q .
+mkdir shared
+cat >shared/skills.toml <<TOML
+[skills.pdf]
+source = "git::file://$repo"
+ref = "main"
+TOML
+cat >mise.toml <<'TOML'
+include = ["shared/skills.toml"]
+TOML
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" "[[skills.pdf]]"
+assert_contains "cat mise.lock" "commit = \"$commit\""
+assert_fail "test -e shared/mise.lock"
+assert_succeed "mise lock --check"
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+assert_contains "cat .agents/skills/pdf/SKILL.md" "pdf-one"
+
+echo "=== safe mode keeps the entries of an include it does not read ==="
+mv shared ../outside
+sed -i.bak 's#shared/#../outside/#' mise.toml && rm mise.toml.bak
+assert_succeed "mise lock --check"
+assert_succeed "MISE_SAFE=1 mise lock"
+assert_contains "cat mise.lock" "[[skills.pdf]]"
+assert_succeed "MISE_SAFE=1 mise lock --check"
+mv ../outside shared
+sed -i.bak 's#../outside/#shared/#' mise.toml && rm mise.toml.bak
+
+echo "=== add --all leaves a skill that an include declares ==="
+assert_contains "mise skills add --all git::file://$repo 2>&1" "already declared, so left as they are: pdf"
+assert_contains "cat mise.toml" "[skills.docx]"
+assert_not_contains "cat mise.toml" "[skills.pdf]"
+
+# safe mode hides the project's skills from use, which does not make them new
+assert_contains "MISE_SAFE=1 mise skills add --all git::file://$repo 2>&1" "already declared, so left as they are: docx, pdf"
+assert_not_contains "cat mise.toml" "[skills.pdf]"
+
+echo "=== the lock entry goes with the declaration ==="
+: >shared/skills.toml
+assert_fail_contains "mise lock --check" "locks skill pdf, which is no longer declared"
+assert_succeed "mise lock"
+assert_not_contains "cat mise.lock" "[[skills.pdf]]"
+
+echo "=== a directory of skills ranks below the including file's ==="
+cat >shared/skills.toml <<TOML
+[skills.shared]
+source = "git::file://$repo"
+path = "skills/*"
+TOML
+cat >mise.toml <<TOML
+include = ["shared/skills.toml"]
+
+[skills.own]
+source = "git::file://$repo"
+path = "other/*"
+TOML
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+assert_contains "cat .agents/skills/pdf/SKILL.md" "other-pdf"
+assert_contains "cat .agents/skills/docx/SKILL.md" "docx-one"
