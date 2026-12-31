@@ -52,6 +52,13 @@ rm -rf "$nix_tmp/signed" "$nix_tmp/built"
 # Not at once without --now.
 assert_not_contains "mise nix store gc --dry-run 2>&1" "flake shell"
 assert_not_contains "mise nix store gc 2>&1" "flake shell"
+# What an interrupted cleanup left goes, although no shell does.
+mkdir -p "$runtime/i/LEFT" && chmod 700 "$runtime/i" && echo left >"$runtime/i/LEFT/file"
+assert_contains "mise nix store gc --dry-run 2>&1" "[dryrun] 1 shared packages that no flake shell uses"
+assert_succeed "test -e '$runtime/i/LEFT'"
+assert_contains "mise nix store gc 2>&1" "removing 1 shared packages that no flake shell uses"
+assert_fail "test -e '$runtime/i/LEFT'"
+assert_not_contains "mise nix store gc 2>&1" "flake shell"
 listed=$(mise nix store gc --now --dry-run 2>&1) || fail "$listed"
 assert_contains "echo '$listed'" "as its flake is gone"
 assert_contains "echo '$listed'" "[dryrun] 2 flake shells and"
