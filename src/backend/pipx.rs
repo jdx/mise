@@ -767,6 +767,35 @@ pub fn selected_python_dependencies(
     Ok(pythons)
 }
 
+/// [`selected_python_dependencies`] for a rewrite that only keeps them: a `python` option that is
+/// wrong on one platform must not lose the Pythons of the others.
+pub fn valid_selected_python_dependencies(
+    request: &ToolRequest,
+    platforms: &[Platform],
+) -> Vec<ToolRequest> {
+    let mut pythons: Vec<ToolRequest> = vec![];
+    for platform in platforms {
+        match selected_python_dependencies(request, std::slice::from_ref(platform)) {
+            Ok(selected) => {
+                for python in selected {
+                    if !pythons
+                        .iter()
+                        .any(|seen| seen.version() == python.version())
+                    {
+                        pythons.push(python);
+                    }
+                }
+            }
+            Err(err) => debug!(
+                "skipping selected python of {} on {}: {err:#}",
+                request.ba(),
+                platform.to_key()
+            ),
+        }
+    }
+    pythons
+}
+
 pub(crate) fn has_selected_python(tv: &ToolVersion) -> Result<bool> {
     let options = tv.request.options().literal();
     Ok(PipxOptions::new(&options).selected_python()?.is_some())

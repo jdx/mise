@@ -1708,6 +1708,28 @@ pub async fn generate(
         conda_packages: previous.conda_packages.clone(),
         ..Default::default()
     };
+    // An entry with a dependency graph has no platforms to tell that it is for another one than
+    // those the user named, so look for the options the tools have there.
+    let mut graphs_elsewhere = BTreeSet::new();
+    if matches!(platform_selection, PlatformSelection::Explicit(_)) {
+        for (ba, tv) in tools_on_platforms(tools, &previous.known_platforms(platforms)) {
+            let backend = tv.backend()?;
+            if !matches!(backend.get_type(), BackendType::Npm | BackendType::Pipx) {
+                continue;
+            }
+            let options = backend.lockfile_options(&tv.request, &PlatformTarget::from_current())?;
+            let locked_now = targets.iter().any(|(other, target, _, locked)| {
+                *other == ba && target.version == tv.version && *locked == options
+            });
+            if !locked_now {
+                graphs_elsewhere.insert((
+                    crate::toolset::install_state::state_short(&ba.short).into_owned(),
+                    tv.version.clone(),
+                    options,
+                ));
+            }
+        }
+    }
     for (short, entries) in &previous.tools {
         for entry in entries {
             let mut untouched = entry.clone();
@@ -1728,7 +1750,14 @@ pub async fn generate(
                 untouched
                     .unsupported_platforms
                     .retain(|platform| !selected_key(platform));
-                if untouched.platforms.is_empty() && untouched.unsupported_platforms.is_empty() {
+                if untouched.platforms.is_empty()
+                    && untouched.unsupported_platforms.is_empty()
+                    && !graphs_elsewhere.contains(&(
+                        short.clone(),
+                        entry.version.clone(),
+                        entry.options.clone(),
+                    ))
+                {
                     continue;
                 }
             } else if !retained.unselected {
@@ -2473,11 +2502,10 @@ pub async fn generate(
     // A tool the `os` option excludes from every target has no graph to
     // resolve. Without embedded aube the full list stays, so stale graphs are
     // still cleared.
-    let aube_tools = if crate::backend::npm::NPMBackend::uses_embedded_aube() {
-        tools_on_platforms(tools, platforms)
-    } else {
-        tools.to_vec()
-    };
+    let mut aube_tools = tools_on_platforms(tools, platforms);
+    if !crate::backend::npm::NPMBackend::uses_embedded_aube() {
+        aube_tools.extend(tools.iter().cloned());
+    }
     // A package whose pins disagree keeps its previous entries, graphs included.
     let aube_tools = aube_tools
         .into_iter()
@@ -2506,12 +2534,55 @@ pub async fn generate(
 
 /// The tools whose `os` option allows at least one of `platforms`. The others
 /// get no lockfile entry, so graph passes that bind to an entry must skip them.
+/// A tool with such a graph is there once for each entry it has: the options of an
+/// entry are those of its platforms, and so is what its graph is resolved from.
 pub fn tools_on_platforms(tools: &[Tool], platforms: &[Platform]) -> Vec<Tool> {
-    tools
-        .iter()
-        .filter(|(_, tv)| platforms.iter().any(|p| tv.request.is_os_supported_on(p)))
-        .cloned()
-        .collect()
+    let mut on_platforms = vec![];
+    for (ba, tv) in tools {
+        let supported = platforms
+            .iter()
+            .filter(|platform| tv.request.is_os_supported_on(platform))
+            .collect_vec();
+        let backend = tv
+            .backend()
+            .ok()
+            .filter(|b| matches!(b.get_type(), BackendType::Npm | BackendType::Pipx));
+        let Some(backend) = backend else {
+            if !supported.is_empty() {
+                on_platforms.push((ba.clone(), tv.clone()));
+            }
+            continue;
+        };
+        let host = backend
+            .lockfile_options(&tv.request, &PlatformTarget::from_current())
+            .ok();
+        let mut seen = BTreeSet::new();
+        for platform in supported {
+            let target = PlatformTarget::new(platform.clone());
+            // Locking the tool reports options that do not render.
+            let Ok(on_target) = tv.for_target(&target) else {
+                continue;
+            };
+            let Ok(options) = backend.lockfile_options(&on_target.request, &target) else {
+                // The pass over the tool reports it.
+                on_platforms.push((ba.clone(), tv.clone()));
+                break;
+            };
+            if Some(&options) == host.as_ref() {
+                if seen.insert(options) {
+                    on_platforms.push((ba.clone(), tv.clone()));
+                }
+            } else if seen.insert(options) {
+                let mut tv = on_target.into_owned();
+                // Those of the entry for this machine.
+                tv.uv_python = None;
+                tv.uv_lock = None;
+                tv.aube_lock = None;
+                on_platforms.push((ba.clone(), tv));
+            }
+        }
+    }
+    on_platforms
 }
 
 pub async fn populate_aube_locks(

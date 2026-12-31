@@ -4199,6 +4199,24 @@ impl Lockfile {
         platforms
     }
 
+    /// `platforms`, those being locked, and the others this lockfile may have entries for. An
+    /// entry with a dependency graph does not name its platforms, so the common ones are there.
+    pub fn known_platforms(&self, platforms: &[Platform]) -> Vec<Platform> {
+        platforms
+            .iter()
+            .cloned()
+            .chain([Platform::current()])
+            .chain(Platform::common_platforms())
+            .chain(
+                self.all_platform_keys()
+                    .iter()
+                    .filter_map(|key| Platform::parse(key).ok()),
+            )
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     pub fn retain_graph_entries(&mut self, mut keep: impl FnMut(&str, &LockfileTool) -> bool) {
         for (short, entries) in &mut self.tools {
             let previous = entries.clone();

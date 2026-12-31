@@ -2,6 +2,7 @@
 //! locked install needs, read from the lockfile alone. Nothing is resolved
 //! remotely and nothing is written.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use console::style;
@@ -540,18 +541,23 @@ impl Lock {
                 continue;
             };
             check.tools += 1;
-            if let Some(err) = first
-                .backend()
-                .ok()
-                .and_then(|backend| backend.validate_locked_graph(config, first).err())
+            // Each entry has a graph of its own.
+            let mut graphs = BTreeSet::new();
+            for tv in [first]
+                .into_iter()
+                .chain(rows.iter().filter_map(|(_, entry)| entry.as_ref().ok()))
             {
-                let problem = format!(
-                    "{}@{}: {}",
-                    first.ba().short,
-                    first.version,
-                    first_line(&err)
-                );
-                check.push(Some(first), None, vec![problem]);
+                let Ok(backend) = tv.backend() else {
+                    continue;
+                };
+                let entry = backend.lockfile_options(&tv.request, &host_target).ok();
+                if !graphs.insert((tv.version.clone(), entry)) {
+                    continue;
+                }
+                if let Err(err) = backend.validate_locked_graph(config, tv) {
+                    let problem = format!("{}@{}: {}", tv.ba().short, tv.version, first_line(&err));
+                    check.push(Some(tv), None, vec![problem]);
+                }
             }
             for (platform, entry) in rows {
                 let key = platform.to_key();

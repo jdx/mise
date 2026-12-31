@@ -96,15 +96,9 @@ pub(super) fn for_install(
         .chain(&stubs)
     {
         // A bad `python` option must not fail an unrelated lockfile rewrite.
-        let dependencies =
-            match crate::backend::pipx::selected_python_dependencies(request, &platforms) {
-                Ok(dependencies) => dependencies,
-                Err(err) => {
-                    debug!("skipping selected python of {}: {err:#}", request.ba());
-                    continue;
-                }
-            };
-        for dependency in dependencies {
+        for dependency in
+            crate::backend::pipx::valid_selected_python_dependencies(request, &platforms)
+        {
             for platform in &platforms {
                 let options = dependency
                     .backend()
