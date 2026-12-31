@@ -625,7 +625,7 @@ jobs:
             if: github.event_name == 'pull_request'
             run: ./scripts/check-agent-plugin-versions.sh HEAD^1 origin/current-base
           - run: bash scripts/test-release-preview.sh
-          - run: bash scripts/test-release-next.sh
+          - run: bash scripts/test-release-wait.sh
           - run: bash scripts/test-release-dry-run.sh
           - run: mise run test:registry-add-bins
           # Nothing builds the packaged crates, and releases publish them with

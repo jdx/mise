@@ -565,16 +565,6 @@ if [[ $cur_version != "$latest_version" ]]; then
 	exit 1
 fi
 
-# Without a fix or a feature there is nothing to release. Changing no files
-# tells communique so.
-if [[ ${RELEASE_ANYWAY:-} != true ]]; then
-	subjects="$(git log --format=%s "v$cur_version..HEAD")"
-	if ! grep -Eq '^(fix|feat)(\([^)]+\))?!?: ' <<<"$subjects"; then
-		echo "No fixes or features since v$cur_version"
-		exit 0
-	fi
-fi
-
 # Prep stages every workspace manifest (see the `git add` below), so an edit
 # already sitting in one would ride along into the release commit. Refuse to
 # start rather than guess which hunks belong to this run.

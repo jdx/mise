@@ -506,62 +506,6 @@ jobs:
           path: dist/deb
           if-no-files-found: error
 
-  # A job of its own, so that only it can sign in to Claude: the release job runs
-  # many other tools and holds the signing keys. It never fails. Without the
-  # artifact, the release job falls back to git-cliff.
-  release-notes:
-    needs: gate
-    if: startsWith(github.ref, 'refs/tags/v') && needs.gate.outputs.release-run == 'true'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 20
-    continue-on-error: true
-    permissions:
-      contents: read
-      id-token: write # signs in to Claude
-      pull-requests: read
-    steps:
-      # communique picks the previous release from the tags, so it needs the
-      # full history.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      # A rerun for a published release wouldn't use new notes.
-      - name: Check for a published release
-        id: published
-        if: inputs.force != true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          draft="$(gh release view "$(./scripts/get-version.sh)" --json isDraft --jq .isDraft || true)"
-          if [[ "$draft" == false ]]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          fi
-      - if: steps.published.outputs.exists != 'true'
-        uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
-        with:
-          install_args: communique
-          cache: false
-          github_token: ${{ github.token }}
-      - name: Generate release notes
-        if: steps.published.outputs.exists != 'true'
-        run: |
-          mkdir notes
-          communique generate "$(./scripts/get-version.sh)" --tag-pattern 'v[0-9]*' \
-            -o notes/release-notes.txt --review-report notes/release-coverage.md
-        env:
-          # The rule only accepts this workflow on v tags.
-          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
-          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
-          GITHUB_TOKEN: ${{ github.token }}
-      - if: steps.published.outputs.exists != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-notes
-          path: notes
-          if-no-files-found: error
-          retention-days: 1
-
   release:
     env:
       GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -584,7 +528,6 @@ jobs:
       - build-tarball-macos
       - build-windows
       - sign-windows
-      - release-notes
     # Run even when a build failed: this is the required `release` check on
     # main, and a skipped required check counts as passed. So it only skips when
     # the gate said that this is not a release. When the gate itself failed it
@@ -711,54 +654,17 @@ jobs:
           path: releases/${{ github.ref_name }}
           if-no-files-found: error
           retention-days: 1
-      - name: Download the release notes
-        if: needs.release-notes.result == 'success' && steps.check-release.outputs.exists != 'true'
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-notes
-          path: /tmp/notes
+      # release-plz.yml saves the notes in a draft before it pushes the tag. This is
+      # only for a tag without one.
       - name: Prepare release notes
-        if: startsWith(github.ref, 'refs/tags/v') && steps.check-release.outputs.exists != 'true'
+        if: startsWith(github.ref, 'refs/tags/v') && steps.check-release.outputs.exists != 'true' && steps.check-release.outputs.draft != 'true'
         run: |
           set -o pipefail
           VERSION="$(./scripts/get-version.sh)"
-          if [[ -s /tmp/notes/release-notes.txt ]]; then
-            # communique writes the file as "# <tag>: <title>", a blank line, then the body.
-            TITLE="$(head -1 /tmp/notes/release-notes.txt | sed 's/^#* //' | sed "s/^$VERSION: //")"
-            echo "RELEASE_TITLE=$VERSION: $TITLE" >> "$GITHUB_ENV"
-            # Show on the run's summary page which commits the notes cover or
-            # leave out, and why. An existing draft keeps its own notes (the
-            # next step only uploads assets to it), so skip the report then.
-            if [[ "$EXISTING_DRAFT" != "true" && -f /tmp/notes/release-coverage.md ]]; then
-              cat /tmp/notes/release-coverage.md >> "$GITHUB_STEP_SUMMARY"
-            fi
-            # Remove the title line (and any blank line after it) from the notes body
-            tail -n +2 /tmp/notes/release-notes.txt | sed '/./,$!d' > /tmp/release-notes.txt
-          else
-            echo "::warning::no notes from communique, falling back to git-cliff changelog"
-            mise x -- git cliff --strip all --latest > /tmp/release-notes.txt 2>/dev/null || echo "Release $VERSION" > /tmp/release-notes.txt
-            echo "RELEASE_TITLE=$VERSION" >> "$GITHUB_ENV"
-          fi
-          # Strip any pre-existing sponsor section from the generated notes
-          # (communique has at times included its own) and trim trailing blanks,
-          # so the heredoc below always produces exactly one canonical block.
-          awk '
-            /^## (💚 )?Sponsor mise[[:space:]]*$/ { exit }
-            /^[[:space:]]*$/ { blanks++; next }
-            { while (blanks-- > 0) print ""; blanks = 0; print }
-          ' /tmp/release-notes.txt > /tmp/release-notes-trimmed.txt
-          mv /tmp/release-notes-trimmed.txt /tmp/release-notes.txt
-          cat >> /tmp/release-notes.txt <<'EOF'
-
-          ## 💚 Sponsor mise
-
-          mise is built and maintained by [@jdx](https://github.com/jdx), an open source developer at [**entire.io**](https://entire.io/), the title sponsor of his open source work.
-
-          If mise saves you or your team time, please consider becoming an [individual or company sponsor](https://jdx.dev/sponsors.html). Your support funds ongoing development and helps keep mise fast, free, and independent.
-          EOF
-        env:
-          EXISTING_DRAFT: ${{ steps.check-release.outputs.draft }}
+          echo "::warning::$VERSION has no draft with notes, falling back to git-cliff changelog"
+          mise x -- git cliff --strip all --latest > /tmp/release-notes.txt 2>/dev/null || echo "Release $VERSION" > /tmp/release-notes.txt
+          echo "RELEASE_TITLE=$VERSION" >> "$GITHUB_ENV"
+          { echo; cat .github/release-footer.md; } >> /tmp/release-notes.txt
       - name: Create Draft GitHub Release
         id: create-release
         if: startsWith(github.ref, 'refs/tags/v') && steps.check-release.outputs.exists != 'true'
