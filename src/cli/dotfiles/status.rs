@@ -24,9 +24,12 @@ use crate::ui::table::MiseTable;
 /// Template entries are rendered to compare their output, so trusted template
 /// functions may run. `--json` prints `files`, `edits`, and `history`, with
 /// each entry's origin and a state of `applied`, `missing`, `differs`,
-/// `source_missing`, or `tracked`. Orphaned files appear in a separate
-/// `orphaned` array with the state `orphaned`, or `orphaned_changed` when the
-/// file was modified after it was deployed. See
+/// `source_missing`, or `tracked`. For `copy` and `template` entries,
+/// `since_last_write` is `edited` when the target was edited since mise last
+/// wrote it, `unchanged` when it was not, and `unknown` when mise has no
+/// record of it. Orphaned files appear in a separate `orphaned` array with the
+/// state `orphaned`, or `orphaned_changed` when the file was modified after it
+/// was deployed. See
 /// https://mise.jdx.dev/dotfiles/reference.html#status-states for every state.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
@@ -167,6 +170,9 @@ impl DotfilesStatus {
                     "omitted": omitted,
                     "nested": nested,
                 });
+                if let Some(last_write) = system::files::last_write(req, &state) {
+                    entry["since_last_write"] = json!(last_write.as_str());
+                }
                 if let Some((_, reason)) = &unselected {
                     entry["reason"] = json!(reason);
                 }

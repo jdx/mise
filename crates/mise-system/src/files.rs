@@ -1166,6 +1166,41 @@ pub enum FileState {
     Tracked,
 }
 
+/// How a deployed target compares with what mise last wrote there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastWrite {
+    Unchanged,
+    /// it holds other content, which an apply would lose
+    Edited,
+    /// mise has no record of it, or no regular file it could read is there
+    Unknown,
+}
+
+impl LastWrite {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unchanged => "unchanged",
+            Self::Edited => "edited",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Compare the file at `target` with the digest `recorded` for it.
+    fn of(target: &Path, recorded: Option<&str>) -> Self {
+        let Some(recorded) = recorded else {
+            return Self::Unknown;
+        };
+        if target.is_symlink() || !target.is_file() {
+            return Self::Unknown;
+        }
+        match mise_util::hash::file_hash_sha256(target, None) {
+            Ok(current) if current == recorded => Self::Unchanged,
+            Ok(_) => Self::Edited,
+            Err(_) => Self::Unknown,
+        }
+    }
+}
+
 /// Aggregate whole-file `[dotfiles]` entries across all loaded config files.
 /// Keys union global -> local; a more local config overrides an entry for the
 /// same target. Malformed entries and unknown modes warn and are skipped.
@@ -3545,12 +3580,7 @@ pub fn check(config: &Config, req: &FileRequest, secrets: &SecretValues) -> Resu
         return Ok(FileState::Tracked);
     }
     // apply refuses this entry as root, whatever lies behind the link
-    if crate::managed_files::checks_parents_as_root()
-        && let Some(reason) = crate::managed_files::untrusted_parent_as_root(vetted_path(
-            &req.target,
-            &outgrown_links(req)?,
-        ))?
-    {
+    if let Some(reason) = untrusted_parent(req)? {
         bail!("{reason}");
     }
     if req.mode.has_source() && !req.source.exists() && !keeps_existing(req) {
@@ -3564,6 +3594,15 @@ pub fn check(config: &Config, req: &FileRequest, secrets: &SecretValues) -> Resu
         _ => None,
     };
     check_rendered(req, rendered.as_deref())
+}
+
+/// Why root must not touch `req`'s target, when another user could have made a
+/// link above it.
+fn untrusted_parent(req: &FileRequest) -> Result<Option<String>> {
+    if !crate::managed_files::checks_parents_as_root() {
+        return Ok(None);
+    }
+    crate::managed_files::untrusted_parent_as_root(vetted_path(&req.target, &outgrown_links(req)?))
 }
 
 /// Whether `create_if_missing` leaves the target exactly as it is: anything
@@ -5261,25 +5300,48 @@ fn content_digest(content: &str) -> String {
     hash_sha256_to_str(content)
 }
 
+/// Whether the target of a copy or template entry was edited since mise last
+/// wrote it, by the check behind the marks and warnings of an apply; `None` for
+/// the other modes. `state` is what [`check`] found. A directory copy is edited
+/// when one of its files is, and unchanged only when all that exist are.
+pub fn last_write(req: &FileRequest, state: &FileState) -> Option<LastWrite> {
+    if !matches!(req.mode, FileMode::Copy | FileMode::Template) {
+        return None;
+    }
+    // as in `check`: nothing is read for root behind a link others control
+    if !untrusted_parent(req).is_ok_and(|reason| reason.is_none()) {
+        return Some(LastWrite::Unknown);
+    }
+    if req.mode == FileMode::Template {
+        return Some(match template_last_write(req) {
+            // it already holds the new render, so there is no edit to lose
+            LastWrite::Edited if *state == FileState::Applied && !keeps_existing(req) => {
+                LastWrite::Unchanged
+            }
+            last_write => last_write,
+        });
+    }
+    let files = copy_last_writes(req);
+    let any = |wanted| files.iter().any(|(_, _, found)| *found == wanted);
+    Some(if any(LastWrite::Edited) {
+        LastWrite::Edited
+    } else if files.is_empty() || any(LastWrite::Unknown) {
+        LastWrite::Unknown
+    } else {
+        LastWrite::Unchanged
+    })
+}
+
+fn template_last_write(req: &FileRequest) -> LastWrite {
+    let recorded = load_target_state(req).and_then(|state| state.content_digest);
+    LastWrite::of(&req.target, recorded.as_deref())
+}
+
 /// Warn before an apply replaces a template target that differs from what mise
 /// last wrote there, so the edit can be moved into the source first. Without a
 /// record nothing is known about the file, so it stays quiet.
 fn warn_if_template_target_edited(req: &FileRequest) {
-    let Some(recorded) = load_target_state(req).and_then(|state| state.content_digest) else {
-        return;
-    };
-    if req.target.is_symlink() || !req.target.is_file() {
-        return;
-    }
-    let Ok(bytes) = file::read(&req.target) else {
-        return;
-    };
-    // what mise wrote was a string, so bytes that are not UTF-8 are an edit
-    let edited = match String::from_utf8(bytes) {
-        Ok(current) => content_digest(&current) != recorded,
-        Err(_) => true,
-    };
-    if edited {
+    if template_last_write(req) == LastWrite::Edited {
         warn!(
             "files: {} was edited since mise last wrote it; applying overwrites the edit. Move it into {} to keep it",
             req.target.display_user(),
@@ -5326,14 +5388,10 @@ fn recorded_copy_digests(req: &FileRequest) -> HashMap<PathBuf, String> {
     digests
 }
 
-/// The files of a copy entry that an apply would overwrite although they no
-/// longer hold what mise last wrote there, as (source, target). A file mise
-/// has no record of is not one of them, and neither is one that already
-/// matches its source, which loses nothing.
-fn edited_copy_targets(req: &FileRequest) -> Vec<(PathBuf, PathBuf)> {
-    if req.mode != FileMode::Copy || !req.source.exists() {
-        return vec![];
-    }
+/// How each file a copy entry has in place compares with what mise last wrote
+/// there, as (source, target, result). Empty when mise has no record at all. A
+/// file that already matches its source holds no edit an apply would lose.
+fn copy_last_writes(req: &FileRequest) -> Vec<(PathBuf, PathBuf, LastWrite)> {
     let recorded = recorded_copy_digests(req);
     if recorded.is_empty() {
         return vec![];
@@ -5347,28 +5405,47 @@ fn edited_copy_targets(req: &FileRequest) -> Vec<(PathBuf, PathBuf)> {
     let outgrown = outgrown_links(req).unwrap_or_default();
     pairs
         .into_iter()
-        .filter(|(source, target)| {
-            // only an existing file can hold an edit
-            if target.is_symlink() || !target.is_file() || is_beneath(target, &outgrown) {
-                return false;
+        // what is seen through a link that apply replaces is not in place
+        .filter(|(_, target)| target.symlink_metadata().is_ok() && !is_beneath(target, &outgrown))
+        .map(|(source, target)| {
+            // a link the copy recreated has no digest, but its text tells
+            if req.source.is_dir()
+                && let Ok(CopyKind::Link(text)) = copy_kind(req, &source)
+                && link_holds(&target, &text)
+            {
+                return (source, target, LastWrite::Unchanged);
             }
-            let Some(digest) = recorded.get(target).or_else(|| {
+            let digest = recorded.get(&target).or_else(|| {
                 // a record keeps the spelling of an earlier apply, and Windows ignores case
                 if !cfg!(windows) {
                     return None;
                 }
                 recorded
                     .iter()
-                    .find(|(path, _)| same_path_any_case(path, target))
+                    .find(|(path, _)| same_path_any_case(path, &target))
                     .map(|(_, digest)| digest)
-            }) else {
-                return false;
+            });
+            let last_write = match LastWrite::of(&target, digest.map(String::as_str)) {
+                LastWrite::Edited if hash(&source) == hash(&target) => LastWrite::Unchanged,
+                last_write => last_write,
             };
-            match hash(target) {
-                Some(current) => &current != digest && hash(source) != Some(current),
-                None => false,
-            }
+            (source, target, last_write)
         })
+        .collect()
+}
+
+/// The files of a copy entry that an apply would overwrite although they no
+/// longer hold what mise last wrote there, as (source, target). A file mise
+/// has no record of is not one of them, and neither is one that already
+/// matches its source, which loses nothing.
+fn edited_copy_targets(req: &FileRequest) -> Vec<(PathBuf, PathBuf)> {
+    if req.mode != FileMode::Copy || !req.source.exists() {
+        return vec![];
+    }
+    copy_last_writes(req)
+        .into_iter()
+        .filter(|(_, _, last_write)| *last_write == LastWrite::Edited)
+        .map(|(source, target, _)| (source, target))
         .collect()
 }
 
