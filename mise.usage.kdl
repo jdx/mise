@@ -6484,7 +6484,7 @@ version, or set MISE_NIX_AUTO_GC=0.
         flag "-o --out-link" help="Also make a symlink at PATH to the built output. Only a symlink already at PATH is replaced; anything else there is refused. If another process puts something else at PATH while mise replaces the link, mise keeps that in a .mise-link-* directory beside PATH and names it." {
             arg <PATH>
         }
-        flag --no-build help="Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's --max-jobs 0"
+        flag --no-build help="Never build: use the signed cache, and fail, naming what is missing. Like nix.local_builds = false. To evaluate the flake, mise still downloads pinned sources if it can check their contents, from hosts that the flake's code chooses"
         flag --allow-shallow-git help="Allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay." var=#true {
             conflicts "--no-build" "--public-go-module" "--go-vendor" "--go-toolchain"
             arg <PIN>
@@ -6575,7 +6575,7 @@ If you cannot identify it, leave it in place.
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
-        flag --no-build help="Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's --max-jobs 0"
+        flag --no-build help="Never build: use the signed cache, and fail, naming what is missing. Like nix.local_builds = false. To evaluate the flake, mise still downloads pinned sources if it can check their contents, from hosts that the flake's code chooses"
         flag --public-go-module help="For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing shell input, such as a gomod2nix module (.zip file). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git" var=#true conflicts=--no-build {
             arg <MODULE@VERSION>
         }
@@ -6595,7 +6595,7 @@ If you cannot identify it, leave it in place.
         example "mise nix dev '.#ci' -- jq --version" help="Use the ci shell"
         example "mise nix dev --snapshot -- make test" help="Run tests with disposable project files"
         example "mise nix dev --shell-hook '.#ci' -- cc --version" help="Run the reviewed ci hook first on Linux"
-        example "mise nix dev --snapshot --no-build -- cargo test" help="Use only inputs from the signed cache"
+        example "mise nix dev --snapshot --no-build -- cargo test" help="Build nothing, and fail if an input would have to be built"
         example "mise nix dev --snapshot --public-go-module github.com/pkg/errors@v0.9.1 -- go build" help="Allow one reviewed public Go module download"
     }
     cmd eval help="[experimental] Resolve a package, app or development shell to its Nix store paths" {
@@ -6680,7 +6680,7 @@ A sandbox error stops the command without retrying it on the host.
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
-        flag --no-build help="Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's --max-jobs 0"
+        flag --no-build help="Never build: use the signed cache, and fail, naming what is missing. Like nix.local_builds = false. To evaluate the flake, mise still downloads pinned sources if it can check their contents, from hosts that the flake's code chooses"
         flag --allow-shallow-git help="Allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay." var=#true {
             conflicts "--no-build" "--public-go-module" "--go-vendor" "--go-toolchain"
             arg <PIN>
@@ -9113,6 +9113,10 @@ mise replaces only the links it made, which it records in
 `skills.prune` setting.
 A real directory or a link of your own at a skill's name is left alone and
 reported.
+
+Where that keeps out a skill `[skills]` declares, the command fails once
+everything else is linked, and lists the paths in the way. For a skill that
+comes with a tool it only warns.
 
 A `[skills]` entry with `dirs` is linked only into those directories, and
 --prune removes the links mise made for it in the others that sync links

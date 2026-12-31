@@ -464,7 +464,7 @@ impl Local<'_> {
                 // mise-pkg plans vendored Go modules without the sources
                 // evaluation fetched, so the build could not find them.
                 ensure!(
-                    self.fetched.fetched().next().is_none(),
+                    self.fetched.sources().fetched().next().is_none(),
                     "--go-vendor cannot build a flake whose evaluation fetched sources itself \
                      (fetchTarball, fetchTree)"
                 );

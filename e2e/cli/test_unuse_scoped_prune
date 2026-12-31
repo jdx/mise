@@ -26,6 +26,17 @@ printf '[tools]\ndummy = "1.0.0"\n' >mise.toml
 assert "mise unuse dummy"
 assert_fail "ls $MISE_DATA_DIR/installs/dummy/3.0.0"
 
+# With nobody to confirm the removal, the tool stays, and mise says how to remove it.
+assert "mise install dummy@2.0.0"
+printf '[tools]\ndummy = "2.0.0"\n' >mise.toml
+assert_contains "MISE_YES=0 mise unuse dummy@2.0.0 2>&1 </dev/null" 'dummy@2.0.0 is kept: nobody was there to confirm its removal. `mise prune --tools` removes all versions that nothing uses; add `--yes` if nobody can confirm that either'
+assert_not_contains "cat mise.toml" "dummy"
+assert_fail "MISE_YES=0 mise prune --tools </dev/null"
+assert "ls $MISE_DATA_DIR/installs/dummy/2.0.0"
+assert "MISE_YES=0 mise prune --tools --yes </dev/null"
+assert "ls $MISE_DATA_DIR/installs/dummy/1.0.0"
+assert_fail "ls $MISE_DATA_DIR/installs/dummy/2.0.0"
+
 # A ref installs into `ref-main` but resolves as `ref:main`; it is still the
 # installation the argument names.
 printf '[tools]\ndummy = "ref:main"\n' >mise.toml
