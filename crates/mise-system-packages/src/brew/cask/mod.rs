@@ -19,6 +19,7 @@ use walkdir::WalkDir;
 use super::caveats::Caveats;
 use super::prefix;
 use crate::options::ManagerPackageOptions;
+use crate::updates::{PackageUpdate, UpdateState};
 use crate::{
     InstallOpts, PackageManagement, PackageRequest, PackageState, PackageStatus,
     SystemPackageManager,
@@ -1534,6 +1535,35 @@ impl SystemPackageManager for BrewCaskManager {
         Ok(())
     }
 
+    /// Makes the decision `upgrade` makes for each cask, without acting on it.
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        use futures_util::StreamExt;
+
+        if !self.manager.uses_homebrew_caskroom() {
+            let reason = "the config declares its version and nobody publishes a newer one";
+            return Ok(vec![PackageUpdate::unknown(reason); installed.len()]);
+        }
+        let jobs = mise_util::jobs::normalize(mise_settings::Settings::get().jobs);
+        Ok(
+            futures_util::stream::iter(installed.iter().map(|status| async move {
+                let cask = self
+                    .resolve_cask(&status.request, manager_options, false)
+                    .await?;
+                cask_update(status, &cask)
+            }))
+            .buffered(jobs)
+            .map(|update: Result<_>| {
+                update.unwrap_or_else(|err| PackageUpdate::failed(format!("{err:#}")))
+            })
+            .collect()
+            .await,
+        )
+    }
+
     /// Installs casks with default manager options, preserving installed self-updaters.
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
         self.install_with_manager_options(
@@ -1571,6 +1601,43 @@ impl SystemPackageManager for BrewCaskManager {
         self.install_with_manager_options(pkgs, opts, manager_options, InstallMode::Upgrade)
             .await
     }
+}
+
+/// What `upgrade` would do with an installed cask, and what keeps it from
+/// upgrading one that is behind.
+fn cask_update(status: &PackageStatus, cask: &Cask) -> Result<PackageUpdate> {
+    if cask.version == "latest" {
+        return Ok(PackageUpdate::unknown("the cask does not say its version"));
+    }
+    if let Some(version) = homebrew_installed_version(&cask.token)? {
+        return Ok(if version == cask.version {
+            PackageUpdate::current(status)
+        } else {
+            let reason = "Homebrew manages it; upgrade it with brew".to_string();
+            PackageUpdate::new(UpdateState::Held(reason), &cask.version)
+        });
+    }
+    let artifacts = cask_artifacts(cask)?;
+    let installed = mise_installed_cask_version(cask)?;
+    let receipt = previous_receipt(cask)?;
+    let reason = installed_skip_reason(
+        cask,
+        &artifacts,
+        receipt.as_ref(),
+        installed.as_deref(),
+        InstallMode::Upgrade,
+    )?;
+    Ok(match reason {
+        // a repair of the installed version is not an update
+        None if installed.as_deref() == Some(&cask.version) => PackageUpdate::current(status),
+        None => PackageUpdate::outdated(&cask.version),
+        Some(reason) => match reason.strip_prefix("skipped: ") {
+            Some(reason) => {
+                PackageUpdate::new(UpdateState::Held(reason.to_string()), &cask.version)
+            }
+            None => PackageUpdate::current(status),
+        },
+    })
 }
 
 /// Whether install and upgrade would leave an installed cask to Homebrew.

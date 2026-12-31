@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
+use crate::options::ManagerPackageOptions;
+use crate::updates::PackageUpdate;
 use jdx_err::Result;
 use mise_util::cmd::CmdLineRunner;
 
@@ -157,6 +159,67 @@ pub(super) async fn query_foreign_packages() -> Result<(String, String)> {
     Ok((stdout.into_owned(), stderr.into_owned()))
 }
 
+const AUR_RPC: &str = "https://aur.archlinux.org/rpc/v5/info";
+
+/// Names in one request, which keeps its URL under the AUR's length limit.
+const AUR_RPC_NAMES: usize = 100;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AurPackage {
+    name: String,
+    version: String,
+}
+
+#[derive(serde::Deserialize)]
+struct AurInfo {
+    #[serde(default)]
+    results: Vec<AurPackage>,
+    /// set instead of results when the AUR refuses a request
+    error: Option<String>,
+}
+
+/// The versions the AUR has of `names`, without those it does not know.
+async fn aur_versions(names: &[&str]) -> Result<HashMap<String, String>> {
+    let mut versions = HashMap::new();
+    for names in names.chunks(AUR_RPC_NAMES) {
+        let url = url::Url::parse_with_params(AUR_RPC, names.iter().map(|name| ("arg[]", name)))?;
+        let info: AurInfo = mise_util::http::HTTP_FETCH.json(url).await?;
+        if let Some(error) = info.error {
+            bail!("the AUR refused the request: {error}");
+        }
+        versions.extend(info.results.into_iter().map(|pkg| (pkg.name, pkg.version)));
+    }
+    Ok(versions)
+}
+
+/// A package built from a repository's newest commit. Its version in the AUR
+/// is from the last time someone edited the recipe.
+fn is_vcs_package(name: &str) -> bool {
+    ["-git", "-svn", "-hg", "-bzr", "-cvs", "-darcs", "-fossil"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
+/// `newer` says whether its first version is newer than its second, by
+/// pacman's rules.
+fn aur_update(
+    status: &PackageStatus,
+    name: &str,
+    available: Option<&String>,
+    newer: impl Fn(&str, &str) -> Result<bool>,
+) -> Result<PackageUpdate> {
+    let installed = status.state.installed_version().unwrap_or_default();
+    Ok(match available {
+        None => PackageUpdate::unknown("not in the AUR"),
+        Some(available) if newer(available, installed)? => PackageUpdate::outdated(available),
+        Some(_) if is_vcs_package(name) => {
+            PackageUpdate::unknown("built from the newest source, which the AUR has no version of")
+        }
+        Some(_) => PackageUpdate::current(status),
+    })
+}
+
 #[async_trait(?Send)]
 impl SystemPackageManager for AurManager {
     fn name(&self) -> &str {
@@ -192,6 +255,37 @@ impl SystemPackageManager for AurManager {
 
     fn supports_version_pins(&self) -> bool {
         false
+    }
+
+    /// Asks the AUR itself: yay and paru use one exit code for "no updates"
+    /// and "could not ask".
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        _manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        let requests = installed
+            .iter()
+            .map(|status| status.request.clone())
+            .collect::<Vec<_>>();
+        let names = resolve_foreign_packages(&requests)
+            .await?
+            .into_iter()
+            .map(|package| {
+                package
+                    .installed_name
+                    .unwrap_or(package.status.request.name)
+            })
+            .collect::<Vec<_>>();
+        let versions = aur_versions(&names.iter().map(String::as_str).collect::<Vec<_>>()).await?;
+        installed
+            .iter()
+            .zip(&names)
+            .map(|(status, name)| {
+                let newer = super::pacman::version_is_newer;
+                aur_update(status, name, versions.get(name), newer)
+            })
+            .collect()
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -404,5 +498,53 @@ mod tests {
                 version: "2.0-1".to_string()
             }
         );
+    }
+
+    #[test]
+    fn updates_do_not_guess_about_packages_without_a_version() {
+        use crate::updates::testing::installed;
+        let newer = |version: &str, than: &str| Ok(version > than);
+        let update = |name: &str, available: Option<&str>| {
+            let available = available.map(str::to_string);
+            aur_update(&installed(name, "2.0-1"), name, available.as_ref(), newer).unwrap()
+        };
+        assert_eq!(
+            update("yay", Some("3.0-1")),
+            PackageUpdate::outdated("3.0-1")
+        );
+        let current = PackageUpdate::current(&installed("yay", "2.0-1"));
+        assert_eq!(update("yay", Some("2.0-1")), current);
+        // built here before the AUR had it
+        assert_eq!(update("yay", Some("1.0-1")), current);
+        assert_eq!(
+            update("yay", None),
+            PackageUpdate::unknown("not in the AUR")
+        );
+        assert!(matches!(
+            update("neovim-git", Some("1.0-1")).state,
+            crate::updates::UpdateState::Unknown(_)
+        ));
+        assert_eq!(
+            update("neovim-git", Some("3.0-1")),
+            PackageUpdate::outdated("3.0-1")
+        );
+
+        let failed = |_: &str, _: &str| -> Result<bool> { bail!("no vercmp") };
+        let status = installed("yay", "2.0-1");
+        assert!(aur_update(&status, "yay", Some(&"3.0-1".to_string()), failed).is_err());
+    }
+
+    #[test]
+    fn aur_answers_are_parsed() {
+        let info: AurInfo = serde_json::from_str(
+            r#"{"resultcount":1,"results":[{"Name":"yay","Version":"13.1.1-1"}],"type":"multiinfo"}"#,
+        )
+        .unwrap();
+        assert_eq!(info.results[0].name, "yay");
+        assert_eq!(info.results[0].version, "13.1.1-1");
+        let info: AurInfo =
+            serde_json::from_str(r#"{"error":"Too many package results.","type":"error"}"#)
+                .unwrap();
+        assert!(info.results.is_empty() && info.error.is_some());
     }
 }

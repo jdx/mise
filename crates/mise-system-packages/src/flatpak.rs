@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
+use crate::options::ManagerPackageOptions;
+use crate::updates::{self, PackageUpdate};
 use jdx_err::Result;
 
 #[derive(Clone, Copy)]
@@ -96,6 +98,43 @@ async fn run_flatpak(args: &[String], action: &str) -> Result<()> {
     Ok(())
 }
 
+/// Match `flatpak remote-ls --updates` to the installed refs. A ref from a
+/// remote that `remotes` does not list, such as one installed from a bundle,
+/// has nothing to compare with. flatpak updates to a commit, so an update may
+/// carry the version that is installed, or none.
+fn parse_updates(
+    remotes: &str,
+    origins: &str,
+    updates: &str,
+    installed: &[PackageStatus],
+) -> Vec<PackageUpdate> {
+    let remotes = remotes.lines().map(str::trim).collect::<Vec<_>>();
+    let updates = updates
+        .lines()
+        .map(|line| line.split_once('\t').unwrap_or((line, "")))
+        .collect::<HashMap<_, _>>();
+    installed
+        .iter()
+        .map(|status| {
+            let name = status.request.name.as_str();
+            let mut origins = origins
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .filter(|(application, _)| *application == name)
+                .peekable();
+            if let Some(version) = updates.get(name) {
+                PackageUpdate::outdated(version.trim())
+            } else if origins.peek().is_some()
+                && origins.all(|(_, origin)| remotes.contains(&origin.trim()))
+            {
+                PackageUpdate::current(status)
+            } else {
+                PackageUpdate::unknown("not from a configured flatpak remote")
+            }
+        })
+        .collect()
+}
+
 #[async_trait(?Send)]
 impl SystemPackageManager for FlatpakManager {
     fn name(&self) -> &str {
@@ -142,6 +181,24 @@ impl SystemPackageManager for FlatpakManager {
             &String::from_utf8_lossy(&output.stdout),
             pkgs,
         ))
+    }
+
+    /// Asks the remotes, which needs no privileges for a system installation
+    /// either.
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        _manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        let scope = self.scope_arg();
+        let remotes = ["remotes", scope, "--columns=name"];
+        let remotes = updates::query_stdout("flatpak", &remotes).await?;
+        let origins = ["list", scope, "--columns=application,origin"];
+        let origins = updates::query_stdout("flatpak", &origins).await?;
+        let columns = "--columns=application,version";
+        let available = ["remote-ls", scope, "--updates", columns];
+        let available = updates::query_stdout("flatpak", &available).await?;
+        Ok(parse_updates(&remotes, &origins, &available, installed))
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -269,6 +326,29 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "flatpak cannot upgrade a pinned version ('org.mozilla.firefox@128.0')"
+        );
+    }
+
+    #[test]
+    fn updates_need_a_configured_remote() {
+        use crate::updates::testing::installed;
+        let packages = [
+            installed("org.gnome.Calculator", "50.0"),
+            installed("org.mozilla.firefox", "128.0"),
+            installed("org.example.NoVersion", "unknown"),
+            installed("org.example.Bundle", "1.0"),
+        ];
+        let origins = "org.gnome.Calculator\tflathub\norg.mozilla.firefox\tflathub\n\
+             org.example.NoVersion\tflathub\norg.example.Bundle\tbundle-origin\n";
+        let updates = "org.gnome.Calculator\t51.0\norg.example.NoVersion\n";
+        assert_eq!(
+            parse_updates("flathub\n", origins, updates, &packages),
+            [
+                PackageUpdate::outdated("51.0"),
+                PackageUpdate::current(&packages[1]),
+                PackageUpdate::outdated(""),
+                PackageUpdate::unknown("not from a configured flatpak remote"),
+            ]
         );
     }
 }

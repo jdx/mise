@@ -8,6 +8,7 @@ use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use crate::options::ManagerPackageOptions;
+use crate::updates::PackageUpdate;
 use jdx_err::Result;
 use mise_ui::sudo;
 
@@ -499,6 +500,27 @@ fn parse_dpkg_query(
         .collect()
 }
 
+/// What `apt-cache policy` says about an installed package. The candidate is
+/// the version `apt-get install` would choose, apt pins included. A package
+/// that only dpkg's own records list has no repository to compare with, which
+/// is every package while there are no lists.
+fn policy_update(status: &PackageStatus, policy: Option<&PolicyOrigins>) -> PackageUpdate {
+    let offered = policy.is_some_and(|policy| {
+        let mut origins = policy.origins.values().flatten();
+        origins.any(|origin| !origin.ends_with("/dpkg/status"))
+    });
+    match policy.map(|policy| (&policy.installed, &policy.candidate)) {
+        Some((Some(installed), Some(candidate))) if offered => {
+            if installed == candidate {
+                PackageUpdate::current(status)
+            } else {
+                PackageUpdate::outdated(candidate)
+            }
+        }
+        _ => PackageUpdate::unknown("not in the apt package lists on this machine"),
+    }
+}
+
 #[async_trait(?Send)]
 impl SystemPackageManager for AptManager {
     fn name(&self) -> &str {
@@ -686,6 +708,31 @@ impl SystemPackageManager for AptManager {
             }
         }
         Ok(names.iter().map(|n| installable.contains(n)).collect())
+    }
+
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        _manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        // stanzas are headed by the bare name, so an architecture is asked for alone
+        let (qualified, plain): (Vec<_>, Vec<_>) = installed
+            .iter()
+            .map(|status| status.request.name.as_str())
+            .partition(|name| name.contains(':'));
+        let mut policies = if plain.is_empty() {
+            HashMap::new()
+        } else {
+            self.policy_origins(&plain).await?
+        };
+        for name in qualified {
+            let policy = self.policy_origins(&[name]).await?.into_values().next();
+            policies.extend(policy.map(|policy| (name.to_string(), policy)));
+        }
+        Ok(installed
+            .iter()
+            .map(|status| policy_update(status, policies.get(&status.request.name)))
+            .collect())
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -1134,5 +1181,35 @@ curl:
         assert_eq!(statuses[2].state, PackageState::Missing);
         // a present declaration still wants a complete install
         assert_eq!(statuses[3].state, PackageState::Missing);
+    }
+
+    #[test]
+    fn updates_come_from_a_repository_and_not_from_dpkg() {
+        use crate::updates::testing::installed;
+        let policies = parse_policy_origins(
+            "libc6:\n  Installed: 2.39-0ubuntu8.2\n  Candidate: 2.39-0ubuntu8.14\n  Version table:\n     \
+             2.39-0ubuntu8.14 500\n        500 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages\n \
+             *** 2.39-0ubuntu8.2 100\n        100 /var/lib/dpkg/status\n\
+             bash:\n  Installed: 5.2.21-2ubuntu4\n  Candidate: 5.2.21-2ubuntu4\n  Version table:\n \
+             *** 5.2.21-2ubuntu4 500\n        500 http://archive.ubuntu.com/ubuntu noble/main amd64 Packages\n        \
+             100 /var/lib/dpkg/status\n\
+             local:\n  Installed: 1.0\n  Candidate: 1.0\n  Version table:\n \
+             *** 1.0 100\n        100 /var/lib/dpkg/status\n",
+        );
+        let update = |name: &str, version: &str| {
+            let status = installed(name, version);
+            policy_update(&status, policies.get(name))
+        };
+        assert_eq!(
+            update("libc6", "2.39-0ubuntu8.2"),
+            PackageUpdate::outdated("2.39-0ubuntu8.14")
+        );
+        assert_eq!(
+            update("bash", "5.2.21-2ubuntu4"),
+            PackageUpdate::current(&installed("bash", "5.2.21-2ubuntu4"))
+        );
+        let unknown = PackageUpdate::unknown("not in the apt package lists on this machine");
+        assert_eq!(update("local", "1.0"), unknown);
+        assert_eq!(update("absent", "1.0"), unknown);
     }
 }

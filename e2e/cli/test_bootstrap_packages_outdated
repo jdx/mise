@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# e2e:non-root
+
+# what each manager says about updates, against fake managers so it runs on any
+# Linux: outdated, current, held, unknown and failing
+if [[ "$(uname -s)" != "Linux" ]]; then
+  exit 0
+fi
+
+AUR_DIR="$TMPDIR/aur"
+mkdir -p fakebin "$AUR_DIR/rpc/v5"
+cat <<'SH' >fakebin/pacman
+#!/bin/sh
+case "$1" in
+-Q) printf '%s\n' 'aur-app 1.0-1' 'aur-gone 1.0-1' 'bash 5.3-1' 'local 1.0-1' 'ripgrep 14.1.0-1' ;;
+-Qm) printf '%s\n' 'aur-app 1.0-1' 'aur-gone 1.0-1' 'local 1.0-1' ;;
+# the databases on this machine are older than what checkupdates knows
+-Qu) exit 1 ;;
+*)
+	echo "unexpected: pacman $*" >&2
+	exit 99
+	;;
+esac
+SH
+cat <<'SH' >fakebin/vercmp
+#!/bin/sh
+if [ "$1" = "$2" ]; then echo 0; else echo 1; fi
+SH
+cat <<'SH' >fakebin/snap
+#!/bin/sh
+if [ "$1" = list ]; then
+	echo 'Name  Version  Rev  Tracking       Publisher  Notes'
+	echo 'jq    1.5      6    latest/stable  mvo        -'
+	exit 0
+fi
+echo 'error: cannot reach the store' >&2
+exit 1
+SH
+cat <<'SH' >fakebin/flatpak
+#!/bin/sh
+case "$*" in
+"list --user --columns=application,version") printf 'org.example.App\t1.0\n' ;;
+"list --user --columns=application,origin") printf 'org.example.App\tflathub\n' ;;
+"remotes --user --columns=name") echo flathub ;;
+"remote-ls --user --updates --columns=application,version") ;;
+*) exit 99 ;;
+esac
+SH
+printf '#!/bin/sh\necho "sudo $*" >>"%s/sudo-log"\nexit 99\n' "$PWD" >fakebin/sudo
+printf '#!/bin/sh\nexit 99\n' >fakebin/yay
+chmod +x fakebin/*
+export PATH="$PWD/fakebin:$PATH"
+printf '{"results":[{"Name":"aur-app","Version":"2.0-1"}]}\n' >"$AUR_DIR/rpc/v5/info"
+start_http_server --dir "$AUR_DIR"
+MISE_URL_REPLACEMENTS="$(printf '{"https://aur.archlinux.org":"http://127.0.0.1:%s"}' "$HTTP_PORT")"
+export MISE_URL_REPLACEMENTS
+
+cat >mise.toml <<'TOML'
+[bootstrap.packages]
+"pacman:bash" = "latest"
+"pacman:local" = "latest"
+"pacman:ripgrep" = "latest"
+"aur:aur-app" = "1.0"
+"aur:aur-gone" = "latest"
+"flatpak-user:org.example.App" = "latest"
+"snap:jq" = "latest"
+"mas:497799835" = "latest"
+TOML
+
+state() {
+  echo "mise bootstrap packages outdated --json | jq -r '.\"$1\".packages[] | select(.package == \"$2\") | [.installed_version, .available_version, .state] | join(\" \")'"
+}
+
+# without checkupdates, the databases on this machine are the answer
+assert "$(state pacman ripgrep)" "14.1.0-1 14.1.0-1 current"
+assert "$(state pacman local)" "1.0-1  unknown"
+assert "$(state aur aur-app)" "1.0-1 2.0-1 held"
+assert "$(state aur aur-gone)" "1.0-1  unknown"
+assert "$(state flatpak-user org.example.App)" "1.0 1.0 current"
+
+# a manager that fails is an error, and hides nothing
+assert "$(state snap jq)" "1.5  error"
+assert_contains "mise bootstrap packages outdated" "error (snap refresh failed"
+assert_contains "mise bootstrap packages outdated" "held (the config pins 1.0)"
+assert_not_contains "mise bootstrap packages outdated" "bash"
+
+# a manager that is not on this machine says so
+assert "mise bootstrap packages outdated --json | jq -c '.mas | [.available, .packages]'" "[false,[]]"
+
+# checkupdates knows newer databases, and exits 2 when there are no updates
+printf '#!/bin/sh\necho "ripgrep 14.1.0-1 -> 14.1.1-1"\n' >fakebin/checkupdates
+printf '#!/bin/sh\nexit 0\n' >fakebin/fakeroot
+chmod +x fakebin/*
+assert "$(state pacman ripgrep)" "14.1.0-1 14.1.1-1 outdated"
+assert "$(state pacman bash)" "5.3-1 5.3-1 current"
+printf '#!/bin/sh\nexit 2\n' >fakebin/checkupdates
+assert "$(state pacman ripgrep)" "14.1.0-1 14.1.0-1 current"
+printf '#!/bin/sh\necho "==> ERROR: Cannot fetch updates" >&2\nexit 1\n' >fakebin/checkupdates
+assert "$(state pacman ripgrep)" "14.1.0-1  error"
+assert "$(state flatpak-user org.example.App)" "1.0 1.0 current"
+
+# nothing asked for privileges
+assert_fail "test -e sudo-log"

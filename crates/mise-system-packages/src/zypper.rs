@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
+use crate::options::ManagerPackageOptions;
+use crate::updates::{self, PackageUpdate};
 use jdx_err::Result;
 use mise_ui::sudo;
 use mise_util::errors::ProcessError;
@@ -112,6 +114,52 @@ fn parse_rpm_query(output: &str, requests: &[PackageRequest]) -> Vec<PackageStat
         .collect()
 }
 
+/// The rows of a zypper table as `(name, value of column)`. zypper separates
+/// columns with `|` and draws a line of dashes under the header.
+fn table_rows<'a>(output: &'a str, column: &str) -> Vec<(&'a str, &'a str)> {
+    let mut rows = output
+        .lines()
+        .map(|line| line.split('|').map(str::trim).collect::<Vec<_>>())
+        .skip_while(|columns| !columns.contains(&column));
+    let header = rows.next().unwrap_or_default();
+    let index = |wanted: &str| header.iter().position(|title| *title == wanted);
+    let (Some(name), Some(value)) = (index("Name"), index(column)) else {
+        return vec![];
+    };
+    rows.filter_map(|columns| Some((*columns.get(name)?, *columns.get(value)?)))
+        .collect()
+}
+
+/// Match `zypper list-updates` and `zypper search --details` to the installed
+/// packages. A package that no repository has is listed under
+/// `(System Packages)`.
+fn parse_updates(
+    list_updates: &str,
+    search: &str,
+    installed: &[PackageStatus],
+) -> Vec<PackageUpdate> {
+    let available = table_rows(list_updates, "Available Version")
+        .into_iter()
+        .collect::<HashMap<_, _>>();
+    let offered = table_rows(search, "Repository");
+    installed
+        .iter()
+        .map(|status| {
+            let name = status.request.name.as_str();
+            if let Some(available) = available.get(name) {
+                PackageUpdate::outdated(*available)
+            } else if offered
+                .iter()
+                .any(|(package, repo)| *package == name && *repo != "(System Packages)")
+            {
+                PackageUpdate::current(status)
+            } else {
+                PackageUpdate::unknown("not in an enabled zypper repository")
+            }
+        })
+        .collect()
+}
+
 #[async_trait(?Send)]
 impl SystemPackageManager for ZypperManager {
     /// Registry key used in bootstrap package declarations.
@@ -167,6 +215,29 @@ impl SystemPackageManager for ZypperManager {
             &String::from_utf8_lossy(&output.stdout),
             pkgs,
         ))
+    }
+
+    /// Compare with the repository metadata on this machine: only root may
+    /// refresh it. `list-updates` leaves out what `install` would not change,
+    /// such as locked packages and those of another vendor.
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        _manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        let query = ["--quiet", "--non-interactive", "--no-refresh"];
+        let list = [&query[..], &["list-updates"]].concat();
+        let list = updates::query_stdout("zypper", &list).await?;
+        let names = installed.iter().map(|status| status.request.name.as_str());
+        let search = ["search", "--details", "--match-exact", "--type", "package"];
+        let search = [&query[..], &search, &["--"], &names.collect::<Vec<_>>()].concat();
+        let output = updates::query("zypper", &search).await?;
+        // 104: nothing found
+        if !output.status.success() && output.status.code() != Some(104) {
+            return Err(updates::query_error("zypper", &search, &output));
+        }
+        let search = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_updates(&list, &search, installed))
     }
 
     /// Install missing or mismatched requests, optionally refreshing first.
@@ -247,5 +318,36 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn updates_need_a_repository_that_offers_the_package() {
+        use crate::updates::testing::installed;
+        let packages = [
+            installed("bash", "4.4-150400.25.22"),
+            installed("glibc", "2.38-150600.14.46.1"),
+            installed("local", "1.0-1"),
+        ];
+        let list = "Warning: Repository 'Main' metadata expired.\n\n\
+             S  | Repository | Name | Current Version  | Available Version | Arch\n\
+             ---+------------+------+------------------+-------------------+-------\n\
+             v  | Updates    | bash | 4.4-150400.25.22 | 4.4-150400.27.6.1 | x86_64\n";
+        let search = "S  | Name  | Type    | Version             | Arch   | Repository\n\
+             ---+-------+---------+---------------------+--------+-----------\n\
+             v  | bash  | package | 4.4-150400.27.6.1   | x86_64 | Updates\n\
+             i+ | glibc | package | 2.38-150600.14.46.1 | x86_64 | Updates\n\
+             i+ | local | package | 1.0-1               | x86_64 | (System Packages)\n";
+        assert_eq!(
+            parse_updates(list, search, &packages),
+            [
+                PackageUpdate::outdated("4.4-150400.27.6.1"),
+                PackageUpdate::current(&packages[1]),
+                PackageUpdate::unknown("not in an enabled zypper repository"),
+            ]
+        );
+        assert_eq!(
+            parse_updates("No updates found.\n", search, &packages)[1],
+            PackageUpdate::current(&packages[1])
+        );
     }
 }

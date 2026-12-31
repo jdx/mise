@@ -157,6 +157,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap packages apply", Destructive),
     ("bootstrap packages export", Read),
     ("bootstrap packages import", Write),
+    ("bootstrap packages outdated", Read),
     // Uninstalls system packages that are no longer declared.
     ("bootstrap packages prune", Destructive),
     ("bootstrap packages status", Read),

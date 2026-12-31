@@ -7,6 +7,7 @@ use jdx_err::{WrapErr, bail};
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use crate::options::ManagerPackageOptions;
+use crate::updates::{self, PackageUpdate};
 use jdx_err::Result;
 use mise_settings::Settings;
 use mise_settings::SystemPackagesOstree;
@@ -379,6 +380,36 @@ impl DnfManager {
     }
 }
 
+/// Match `name version-release` rows from two `dnf repoquery` runs, one with
+/// `--upgrades` and one for everything on offer, to the installed packages.
+fn parse_dnf_updates(
+    upgrades: &str,
+    offered: &str,
+    installed: &[PackageStatus],
+) -> Vec<PackageUpdate> {
+    let rows = |output| -> HashMap<&str, &str> {
+        str::lines(output)
+            .filter_map(|line| line.trim().split_once(' '))
+            .collect()
+    };
+    let (upgrades, offered) = (rows(upgrades), rows(offered));
+    installed
+        .iter()
+        .map(|status| {
+            let name = status.request.name.as_str();
+            if group_id(&status.request).is_some() {
+                PackageUpdate::unknown("dnf groups have no version")
+            } else if let Some(available) = upgrades.get(name) {
+                PackageUpdate::outdated(*available)
+            } else if offered.contains_key(name) {
+                PackageUpdate::current(status)
+            } else {
+                PackageUpdate::unknown("not in an enabled dnf repository")
+            }
+        })
+        .collect()
+}
+
 #[async_trait(?Send)]
 impl SystemPackageManager for DnfManager {
     fn name(&self) -> &str {
@@ -509,6 +540,35 @@ impl SystemPackageManager for DnfManager {
             );
         }
         Ok(())
+    }
+
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        _manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        if ostree_booted() {
+            let reason = "rpm-ostree updates packages together with the system image";
+            return Ok(vec![PackageUpdate::unknown(reason); installed.len()]);
+        }
+        let names = installed
+            .iter()
+            .filter(|status| group_id(&status.request).is_none())
+            .map(|status| status.request.name.as_str())
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            return Ok(parse_dnf_updates("", "", installed));
+        }
+        // As a normal user, dnf keeps metadata in a cache of that user's own.
+        // dnf 5 prints `\t` as it is, so the columns are separated by a space.
+        let query = ["-q", "repoquery", "--latest-limit=1"];
+        let format = ["--qf", "%{name} %{version}-%{release}\\n"];
+        let offered = [&query[..], &format, &names].concat();
+        let upgrades = [&query[..], &["--upgrades"], &format, &names].concat();
+        // one after the other, so the second finds the metadata of the first
+        let upgrades = updates::query_stdout("dnf", &upgrades).await?;
+        let offered = updates::query_stdout("dnf", &offered).await?;
+        Ok(parse_dnf_updates(&upgrades, &offered, installed))
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -836,6 +896,31 @@ mod tests {
             PackageState::Installed {
                 version: "3.4-3.fc40".to_string()
             }
+        );
+    }
+
+    #[test]
+    fn updates_need_a_repository_that_offers_the_package() {
+        use crate::updates::testing::installed;
+        let packages = [
+            installed("glibc", "2.34-83.el9"),
+            installed("setup", "2.13.7-10.el9"),
+            installed("local", "1.0-1"),
+            installed("@development", "installed"),
+        ];
+        // dnf 4 ends each row with an empty line
+        assert_eq!(
+            parse_dnf_updates(
+                "glibc 2.34-290.el9_9.3\n\n",
+                "glibc 2.34-290.el9_9.3\n\nsetup 2.13.7-10.el9\n\n",
+                &packages
+            ),
+            [
+                PackageUpdate::outdated("2.34-290.el9_9.3"),
+                PackageUpdate::current(&packages[1]),
+                PackageUpdate::unknown("not in an enabled dnf repository"),
+                PackageUpdate::unknown("dnf groups have no version"),
+            ]
         );
     }
 }

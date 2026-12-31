@@ -113,7 +113,7 @@ pub async fn run(mgrs: Vec<ManagerPackages>, action: Action, d: &DriverOpts) -> 
 
 /// Fold the per-manager failures of a run into its result. A single failure
 /// is returned untouched, so its message reads as it always has.
-fn combine_failures(mut failures: Vec<(String, jdx_err::Report)>) -> Result<()> {
+pub fn combine_failures(mut failures: Vec<(String, jdx_err::Report)>) -> Result<()> {
     if failures.len() <= 1 {
         return failures.pop().map_or(Ok(()), |(_, err)| Err(err));
     }

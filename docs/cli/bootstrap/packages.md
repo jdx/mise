@@ -15,8 +15,8 @@ Declare packages as `"manager:package" = "version"`. `apply` installs what
 is missing and removes what is declared absent, `use` adds an entry and
 installs it, and `upgrade` updates configured packages that are installed.
 `prune` uninstalls Homebrew formulae, casks, or package plugin packages that
-no config declares. `import` records installed Homebrew formulae, and
-`status` shows what differs from the config. See
+no config declares. `import` records installed Homebrew formulae, `status`
+shows what differs from the config, and `outdated` lists available updates. See
 <https://mise.jdx.dev/bootstrap/packages/> for each package manager.
 
 ## Flags
@@ -28,6 +28,7 @@ no config declares. `import` records installed Homebrew formulae, and
 - [`mise bootstrap packages brew <SUBCOMMAND>`](/cli/bootstrap/packages/brew.html)
 - [`mise bootstrap packages export <--format <FORMAT>>`](/cli/bootstrap/packages/export.html)
 - [`mise bootstrap packages import [FLAGS]`](/cli/bootstrap/packages/import.html)
+- [`mise bootstrap packages outdated [-J --json]`](/cli/bootstrap/packages/outdated.html)
 - [`mise bootstrap packages prune [FLAGS]`](/cli/bootstrap/packages/prune.html)
 - [`mise bootstrap packages status [-J --json] [--missing]`](/cli/bootstrap/packages/status.html)
 - [`mise bootstrap packages upgrade [FLAGS] [PACKAGE]…`](/cli/bootstrap/packages/upgrade.html)

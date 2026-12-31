@@ -13738,3 +13738,40 @@ fn expanding_home_keeps_longer_variable_names() {
     );
     assert_eq!(value, format!("{home}/a $HOMEBREW_LIBRARY/Taps {home}"));
 }
+
+#[test]
+fn an_update_is_what_upgrade_would_do() -> Result<()> {
+    use crate::updates::testing::installed;
+
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = trusted_tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    let status = installed("example", "1.0.0");
+    write_test_app_receipt(&test_cask("example", "1.0.0"), "Example.app")?;
+    let update = |version: &str, auto_updates: bool| {
+        let mut cask = test_cask("example", version);
+        cask.auto_updates = auto_updates;
+        cask.artifacts = vec![serde_json::json!({
+            "app": ["Example.app", {"target": "$HOMEBREW_PREFIX/Applications/Example.app"}]
+        })];
+        cask_update(&status, &cask)
+    };
+    assert_eq!(update("1.0.0", false)?, PackageUpdate::current(&status));
+    assert_eq!(update("2.0.0", false)?, PackageUpdate::outdated("2.0.0"));
+    assert!(matches!(
+        update("latest", false)?.state,
+        UpdateState::Unknown(_)
+    ));
+    // the app has no Info.plist, so upgrade cannot tell what it updated itself to
+    let held = update("2.0.0", true)?;
+    assert!(matches!(held.state, UpdateState::Held(_)), "{held:?}");
+    assert_eq!(held.available.as_deref(), Some("2.0.0"));
+
+    // Homebrew's own casks are left to it
+    let token_dir = caskroom_token_dir(CaskManager::BrewCask, "example");
+    file::create_dir_all(token_dir.join(".metadata/1.0.0"))?;
+    assert_eq!(update("1.0.0", false)?, PackageUpdate::current(&status));
+    let held = update("2.0.0", false)?;
+    assert!(matches!(held.state, UpdateState::Held(_)), "{held:?}");
+    Ok(())
+}

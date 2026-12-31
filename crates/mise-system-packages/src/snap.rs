@@ -6,6 +6,7 @@ use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use crate::options::ManagerPackageOptions;
+use crate::updates::{self, PackageUpdate};
 use jdx_err::Result;
 use mise_ui::sudo;
 
@@ -256,6 +257,45 @@ fn reject_pins(pkgs: &[PackageRequest], action: &str) -> Result<()> {
     Ok(())
 }
 
+/// Match `snap refresh --list` to the installed snaps. A refresh follows the
+/// channel a snap tracks, so that is what its answer is about.
+fn parse_updates(
+    refresh: &str,
+    list: &str,
+    installed: &[PackageStatus],
+    options: &ManagerPackageOptions,
+) -> Vec<PackageUpdate> {
+    let refresh = refresh
+        .lines()
+        .skip_while(|line| !line.starts_with("Name "))
+        .skip(1)
+        .filter_map(|line| {
+            let mut columns = line.split_whitespace();
+            Some((columns.next()?, columns.next()?))
+        })
+        .collect::<HashMap<_, _>>();
+    let list = parse_snap_list(list);
+    installed
+        .iter()
+        .map(|status| {
+            let name = status.request.name.as_str();
+            let tracking = list.get(name).map_or("-", |snap| snap.tracking);
+            let declared = snap_options(options, name)
+                .and_then(|options| options.channel.as_deref())
+                .map(listed_channel);
+            if tracking == "-" {
+                PackageUpdate::unknown("installed from a file, so it tracks no channel")
+            } else if declared.is_some_and(|declared| declared != tracking) {
+                PackageUpdate::unknown("tracks another channel than the config declares")
+            } else if let Some(available) = refresh.get(name) {
+                PackageUpdate::outdated(*available)
+            } else {
+                PackageUpdate::current(status)
+            }
+        })
+        .collect()
+}
+
 #[async_trait(?Send)]
 impl SystemPackageManager for SnapManager {
     fn name(&self) -> &str {
@@ -293,6 +333,17 @@ impl SystemPackageManager for SnapManager {
         }
         let output = snap_list().await?;
         Ok(statuses(&parse_snap_list(&output), pkgs, manager_options))
+    }
+
+    /// Asks the store through snapd, without privileges.
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        let refresh = updates::query_stdout("snap", &["refresh", "--list"]).await?;
+        let list = snap_list().await?;
+        Ok(parse_updates(&refresh, &list, installed, manager_options))
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -568,6 +619,30 @@ hello     2.10             42     -                -           -
         assert_eq!(
             err.to_string(),
             "snap cannot install a pinned version ('node@22.11.0'); declare a channel instead"
+        );
+    }
+
+    #[test]
+    fn updates_follow_the_tracked_channel() {
+        use crate::updates::testing::installed;
+        let packages = [
+            installed("code", "1.95.3"),
+            installed("core22", "20241001"),
+            installed("node", "22.11.0"),
+            installed("hello", "2.10"),
+        ];
+        let refresh = "Name   Version  Rev    Size    Publisher    Notes\n\
+             code   1.96.0   179    34.1MB  vscode**     classic\n\
+             node   22.12.0  9300   34.1MB  iojs**       classic\n";
+        let options = options(&[("node", Some("24/stable"), true)]);
+        assert_eq!(
+            parse_updates(refresh, SNAP_LIST, &packages, &options),
+            [
+                PackageUpdate::outdated("1.96.0"),
+                PackageUpdate::current(&packages[1]),
+                PackageUpdate::unknown("tracks another channel than the config declares"),
+                PackageUpdate::unknown("installed from a file, so it tracks no channel"),
+            ]
         );
     }
 }

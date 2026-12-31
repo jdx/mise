@@ -4,6 +4,8 @@ use async_trait::async_trait;
 use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
+use crate::options::ManagerPackageOptions;
+use crate::updates::{self, PackageUpdate};
 use jdx_err::Result;
 use mise_ui::sudo;
 
@@ -52,6 +54,50 @@ fn apk_name(req: &PackageRequest) -> String {
     }
 }
 
+/// Match `apk version -v` and `apk policy` to the installed packages.
+///
+/// ```text
+/// Installed:                                Available:
+/// musl-1.2.5-r24                          < 1.2.5-r25
+/// ```
+///
+/// `apk version` counts the installed package as an offer, so without an index
+/// it says `=`. Only a repository listed by `apk policy` makes that an answer.
+fn parse_apk_updates(
+    versions: &str,
+    policy: &str,
+    installed: &[PackageStatus],
+) -> Vec<PackageUpdate> {
+    let mut offered = std::collections::HashSet::new();
+    let mut package = "";
+    for line in policy.lines() {
+        if let Some(name) = line.strip_suffix(" policy:") {
+            package = name;
+        } else if line.starts_with("    ") && !line.trim().ends_with("apk/db/installed") {
+            offered.insert(package);
+        }
+    }
+    installed
+        .iter()
+        .map(|status| {
+            let name = status.request.name.as_str();
+            let prefix = format!("{name}-");
+            let row = versions.lines().find_map(|line| {
+                let mut columns = line.split_whitespace();
+                let installed = columns.next()?.strip_prefix(&prefix)?;
+                installed
+                    .starts_with(|c: char| c.is_ascii_digit())
+                    .then_some((columns.next()?, columns.next()?))
+            });
+            match row {
+                Some(("<", available)) => PackageUpdate::outdated(available),
+                Some(("=" | ">", _)) if offered.contains(name) => PackageUpdate::current(status),
+                _ => PackageUpdate::unknown("not in the apk index on this machine"),
+            }
+        })
+        .collect()
+}
+
 #[async_trait(?Send)]
 impl SystemPackageManager for ApkManager {
     fn name(&self) -> &str {
@@ -98,6 +144,21 @@ impl SystemPackageManager for ApkManager {
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         Ok(parse_apk_info(&stdout, pkgs))
+    }
+
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        _manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        let names = installed.iter().map(|s| s.request.name.as_str());
+        let versions = ["version", "-v"].into_iter().chain(names.clone());
+        let policy = std::iter::once("policy").chain(names);
+        Ok(parse_apk_updates(
+            &updates::query_stdout("apk", &versions.collect::<Vec<_>>()).await?,
+            &updates::query_stdout("apk", &policy.collect::<Vec<_>>()).await?,
+            installed,
+        ))
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -171,5 +232,33 @@ mod tests {
                 installed: "8.14.1-r0".to_string()
             }
         );
+    }
+
+    #[test]
+    fn updates_need_a_repository_that_offers_the_package() {
+        use crate::updates::testing::installed;
+        let packages = [
+            installed("musl", "1.2.5-r24"),
+            installed("zlib", "1.3.1-r2"),
+            installed("local", "1.0-r0"),
+        ];
+        let versions = "Installed:                                Available:\n\
+             musl-1.2.5-r24                          < 1.2.5-r25 \n\
+             zlib-1.3.1-r2                           = 1.3.1-r2 \n\
+             local-1.0-r0                            = 1.0-r0 \n";
+        let policy = "musl policy:\n  1.2.5-r24:\n    lib/apk/db/installed\n  1.2.5-r25:\n    \
+             https://example.invalid/main\nzlib policy:\n  1.3.1-r2:\n    lib/apk/db/installed\n    \
+             https://example.invalid/main\nlocal policy:\n  1.0-r0:\n    lib/apk/db/installed\n";
+        let unknown = PackageUpdate::unknown("not in the apk index on this machine");
+        assert_eq!(
+            parse_apk_updates(versions, policy, &packages),
+            [
+                PackageUpdate::outdated("1.2.5-r25"),
+                PackageUpdate::current(&packages[1]),
+                unknown.clone(),
+            ]
+        );
+        // nothing printed for a package is not "up to date"
+        assert_eq!(parse_apk_updates("", "", &packages), vec![unknown; 3]);
     }
 }

@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use crate::options::ManagerPackageOptions;
+use crate::updates::PackageUpdate;
 use caveats::Caveats;
 use jdx_err::Result;
 use mise_settings::Settings;
@@ -674,6 +675,36 @@ impl SystemPackageManager for BrewManager {
         Ok(statuses)
     }
 
+    /// Like `upgrade`, takes a formula as current once the keg of the version
+    /// its tap has now is installed. Dependencies are not looked at.
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        use futures_util::StreamExt;
+
+        let none = BTreeMap::new();
+        let tap_urls = manager_options.brew_taps().unwrap_or(&none);
+        let none = BTreeMap::new();
+        let formula_options = manager_options.brew_formula_options().unwrap_or(&none);
+        let jobs = mise_util::jobs::normalize(Settings::get().jobs);
+        // each formula on its own, so one that fails leaves the others their answer
+        Ok(
+            futures_util::stream::iter(installed.iter().map(|status| async move {
+                let request = normalize_core_request(&status.request);
+                let formula = resolve::current_formula(&request, tap_urls, formula_options).await?;
+                formula_update(status, &formula, pour::keg_installed)
+            }))
+            .buffered(jobs)
+            .map(|update: Result<_>| {
+                update.unwrap_or_else(|err| PackageUpdate::failed(format!("{err:#}")))
+            })
+            .collect()
+            .await,
+        )
+    }
+
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
         self.install_with_options(pkgs, opts, &ManagerPackageOptions::None)
             .await
@@ -731,6 +762,20 @@ impl SystemPackageManager for BrewManager {
         self.pour_all(&remaining, opts, tap_urls, &formula_options)
             .await
     }
+}
+
+/// What the formula's current definition means for the installed keg.
+fn formula_update(
+    status: &PackageStatus,
+    formula: &mise_brew_metadata::Formula,
+    keg_installed: impl Fn(&str, &str) -> bool,
+) -> Result<PackageUpdate> {
+    let version = formula.pkg_version()?;
+    Ok(if keg_installed(&formula.name, &version) {
+        PackageUpdate::current(status)
+    } else {
+        PackageUpdate::outdated(version)
+    })
 }
 
 /// Whether the installed keg has the options the config declares for it.
@@ -859,6 +904,24 @@ fn split_formula_name(name: &str) -> Option<(&str, &str, &str)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_formula_is_outdated_until_its_current_keg_is_installed() {
+        use crate::updates::{PackageUpdate, testing::installed};
+        let formula = serde_json::from_value(serde_json::json!({
+            "name": "jq", "versions": {"stable": "1.8.1"}, "revision": 1
+        }))
+        .unwrap();
+        let status = installed("jq", "1.7");
+        let update = |keg: &str| {
+            super::formula_update(&status, &formula, |name, version| {
+                name == "jq" && version == keg
+            })
+            .unwrap()
+        };
+        assert_eq!(update("1.7"), PackageUpdate::outdated("1.8.1_1"));
+        assert_eq!(update("1.8.1_1"), PackageUpdate::current(&status));
+    }
+
     fn resolved_with_requirements(name: &str, requirements: &[&str]) -> resolve::ResolvedFormula {
         resolve::ResolvedFormula {
             formula: serde_json::from_value(serde_json::json!({

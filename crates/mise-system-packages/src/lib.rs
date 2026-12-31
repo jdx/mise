@@ -11,6 +11,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::options::ManagerPackageOptions;
+use crate::updates::PackageUpdate;
 use jdx_err::Result;
 
 pub mod apk;
@@ -34,6 +35,7 @@ pub(crate) mod pacman;
 pub mod pacman_prune;
 pub(crate) mod scoop;
 pub mod snap;
+pub mod updates;
 pub(crate) mod winget;
 pub(crate) mod zypper;
 
@@ -120,6 +122,22 @@ impl PackageState {
             #[cfg(unix)]
             Self::InstalledAutoUpdates { .. } => true,
             _ => false,
+        }
+    }
+
+    /// The version on this machine, whether or not it is the one the config
+    /// asks for.
+    pub fn installed_version(&self) -> Option<&str> {
+        match self {
+            Self::Installed { version } => Some(version),
+            #[cfg(unix)]
+            Self::InstalledAutoUpdates { version } => Some(version),
+            Self::NeedsRepair { installed } | Self::VersionMismatch { installed } => {
+                Some(installed)
+            }
+            #[cfg(unix)]
+            Self::OptionsMismatch { installed } => Some(installed),
+            _ => None,
         }
     }
 
@@ -374,6 +392,26 @@ pub trait SystemPackageManager: Send + Sync {
     /// rest of the batch.
     fn supports_version_pins(&self) -> bool {
         true
+    }
+
+    /// What this manager offers for `installed`, positionally. Every status is
+    /// of a package that is on this machine and declared present.
+    ///
+    /// Must never elevate, install, or change the package index that installs
+    /// read: refreshing it without upgrading leads to partial upgrades on
+    /// Arch. Versions are ordered by the manager's own rules. A package whose
+    /// answer cannot be told is unknown, never current.
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        _manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        let reason = if self.is_plugin() {
+            "package plugins can't report updates yet".to_string()
+        } else {
+            format!("mise can't check {} for updates yet", self.name())
+        };
+        Ok(vec![PackageUpdate::unknown(reason); installed.len()])
     }
 
     /// Whether this manager is supplied by a package plugin.

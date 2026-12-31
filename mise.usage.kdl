@@ -2034,8 +2034,8 @@ Declare packages as `"manager:package" = "version"`. `apply` installs what
 is missing and removes what is declared absent, `use` adds an entry and
 installs it, and `upgrade` updates configured packages that are installed.
 `prune` uninstalls Homebrew formulae, casks, or package plugin packages that
-no config declares. `import` records installed Homebrew formulae, and
-`status` shows what differs from the config. See
+no config declares. `import` records installed Homebrew formulae, `status`
+shows what differs from the config, and `outdated` lists available updates. See
 https://mise.jdx.dev/bootstrap/packages/ for each package manager.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
@@ -2176,6 +2176,28 @@ New entries go to the `write_targets.packages` file when that setting is set.
             example "mise bootstrap packages import" help="Write them to the local config"
             example "mise bootstrap packages import --all" help="Include formulae installed as dependencies"
             example "mise bootstrap packages import -g" help="Write to the global config"
+        }
+        cmd outdated help="List packages from `[bootstrap.packages]` that have an update" effect=read {
+            long_help #"""
+List packages from `[bootstrap.packages]` that have an update
+
+Compares each installed package with the version its manager offers, by the
+manager's own rules. It installs and upgrades nothing, and never uses sudo.
+
+Some managers answer from a package index on this machine, which can be old:
+this command does not refresh it. Packages of plugins, and of managers mise
+can't ask yet, are listed as `unknown`. A manager that fails does not hide
+the others: its packages are listed as `error`.
+
+Packages that are up to date are only in the JSON output. Packages that are
+not installed are in neither; see `mise bootstrap packages status` for those.
+See https://mise.jdx.dev/bootstrap/packages/#list-available-updates for what
+each manager is asked.
+"""#
+            flag "-J --json" help="Output in JSON format"
+            flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap packages outdated" help="List configured packages with an update"
+            example "mise bootstrap packages outdated --json" help="Print every installed configured package as JSON, up to date or not"
         }
         cmd prune help="Uninstall packages that no config declares" effect=destructive {
             long_help #"""
