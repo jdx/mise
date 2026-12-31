@@ -59,12 +59,14 @@ printf '[flake]\nshell = "default"\n' >>mise.toml
 assert_contains "mise hook-env -s bash 2>&1" "not prepared"
 
 # Whatever changed is seen.
-sed -i.bak 's/MIXED = "flake"/MIXED = "edited"/' flake.nix && rm flake.nix.bak
+sed -i.bak 's/MIXED = "flake"/PAGER = "x"; MIXED = "edited"/' flake.nix && rm flake.nix.bak
 flag
 prepared
 assert "head -1 ../out" "edited"
 flag
 as_it_is
+# Each command says what is left out, prepared or not.
+assert_contains "mise x --flake=. -- true 2>&1" "applied only with --hook: PAGER"
 echo >>flake.lock
 flag
 prepared
@@ -93,6 +95,12 @@ rm hook-ran
 
 # Trust is needed each time. mise x records it, which another state folder doesn't have.
 assert_fail_contains "env -u CI -u GITHUB_ACTIONS -u GITHUB_ACTION MISE_YES=0 MISE_STATE_DIR='$PWD/../state' MISE_TRUSTED_CONFIG_PATHS=/nonexistent mise env --flake=. </dev/null" "trust"
+# Also without a config file, where only the flake is there to trust.
+mv mise.toml ../kept.toml
+flag
+as_it_is
+assert_fail_contains "env -u CI -u GITHUB_ACTIONS -u GITHUB_ACTION MISE_YES=0 MISE_STATE_DIR='$PWD/../state' MISE_TRUSTED_CONFIG_PATHS=/nonexistent mise env --flake=. </dev/null" "untrusted flake project"
+mv ../kept.toml mise.toml
 
 # The project's shell stays as it is while --flake follows the edits.
 assert_succeed "mise install"
@@ -121,6 +129,23 @@ assert_succeed "mise install"
 flag
 prepared
 assert "mise x --flake=. -- sh -c 'echo 4 | jq .'" "4"
+
+# Neither is a shell that [flake] selected once, or another one than now, used unchecked.
+for selected in "" '[flake]\nshell = "ci"\n'; do
+  cp mise.toml ../kept.toml
+  printf '[flake]\nshell = "default"\n' >>mise.toml
+  assert_succeed "mise install"
+  flag
+  as_it_is
+  cp ../kept.toml mise.toml
+  printf %b "$selected" >>mise.toml
+  file=$(readlink -f "$(tail -1 ../out)")
+  chmod u+w "$(dirname "$file")" "$file"
+  echo damaged >"$file"
+  assert_succeed "mise install"
+  assert "mise x --flake=. -- sh -c 'echo 4 | jq .'" "4"
+  cp ../kept.toml mise.toml
+done
 
 # Inputs that are gone are prepared again.
 rm "$MISE_NIX_ROOT"/runtime/l/*.id

@@ -125,24 +125,22 @@ pub fn last_layer(
     layer_of(&shell, &path, root, selection)
 }
 
-/// The shell of a `--flake` as it was last prepared for such a command or for the project,
-/// if preparing it again would certainly give the same one. Anything else, such as a
-/// project to trust first, is for [prepare_layer].
+/// The shell of a `--flake` as it was last prepared, if preparing it again would certainly
+/// give the same one. Anything else, such as a project to trust first, is for
+/// [prepare_layer].
 pub fn last_command_layer(
     config: &Config,
     selection: &crate::flake::Selection,
 ) -> Option<LastLayer> {
-    let last = |of: fn(&prepared::Shell, &Path) -> PathBuf| {
+    let last = || {
         let shell = prepared::Shell::find(config, selection)?;
         let Some(root) = NixRoot::existing()? else {
             return Ok(Err(prepared::not_prepared(&shell)));
         };
-        let path = of(&shell, root.path());
+        let path = shell.command_record(root.path());
         layer_of(&shell, &path, root, selection)
     };
-    // `mise install` checks the files of the project's one.
-    let records = [prepared::Shell::record, prepared::Shell::command_record];
-    records.into_iter().find_map(|of| match last(of) {
+    match last() {
         Ok(Ok(mut last)) => {
             // Each command says it, since no prompt does.
             let left_out = prepared::left_out(&last.layer.attribute, &last.layer.env.variables);
@@ -154,13 +152,11 @@ pub fn last_command_layer(
             None
         }
         Err(err) => {
-            debug!(
-                "not using the last flake shell of {}: {err:#}",
-                selection.reference
-            );
+            let reference = &selection.reference;
+            debug!("not using the last flake shell of {reference}: {err:#}");
             None
         }
-    })
+    }
 }
 
 /// Have the next `--flake` of the project at `dir` prepare its shell, which checks all files.
@@ -301,21 +297,18 @@ pub async fn prepare_layer(
                 Record::No | Record::Project => shell.record(root),
             };
             // The same shell as before, if it can be used without preparing it. A command
-            // can use the project's, but not the other way round.
+            // doesn't use the project's: `mise install` can have left that one unchecked, if
+            // the project no longer selects it.
             let last = |root: &Path| {
-                let paths = [shell.record(root), path_in(root)];
-                let paths = paths.into_iter().filter(|_| reuse && !hook);
-                let mut found = paths.filter_map(|path| {
-                    let last = prepared::Prepared::load_for(&path, &shell)?;
-                    last.is_of(&closure.drv_path, &closure.attribute, &conditions)
-                        .then_some((path, last))
-                });
-                found.next()
+                prepared::Prepared::load_for(&path_in(root), &shell).filter(|last| {
+                    let conditions = &conditions;
+                    reuse && !hook && last.is_of(&closure.drv_path, &closure.attribute, conditions)
+                })
             };
             // Before the cleanup, which removes what nothing used. It in turn needs a root
             // that this process does not hold yet.
             let peeked = NixRoot::peek()?;
-            if let Some((_, last)) = last(&peeked) {
+            if let Some(last) = last(&peeked) {
                 last.note_build(&peeked);
             }
             super::super::output::builds::clean(Some(snapshot.nar_hash()));
@@ -336,7 +329,7 @@ pub async fn prepare_layer(
             // The evaluation has shown these. Later uses of the record have to show them too.
             let warnings = separate::warnings(project, snapshot);
             let needs_warning = !warnings.is_empty();
-            if let Some((found, last)) = last(root.path())
+            if let Some(last) = last(root.path())
                 && let Some(hold) = slots::hold(root.path(), last.slot(), &last.drv)
             {
                 debug!(
@@ -357,7 +350,7 @@ pub async fn prepare_layer(
                     && last.has_reads(&shell, &reads)
                     && last.separate == warnings
                 {
-                    prepared::note_use(&found);
+                    prepared::note_use(&path);
                 } else if record != Record::No {
                     // Another edit can have got the slot meanwhile. Then its record stays.
                     let is_ours = || Ok(slots::is_filled(root.path(), last.slot(), &last.drv));
@@ -457,16 +450,24 @@ pub async fn prepare_layer(
                 if record == Record::No {
                     break (hold, env);
                 }
-                let saved = prepared::Prepared::new(
+                let prepared = prepared::Prepared::new(
                     &shell,
                     &source(reads.clone())?,
                     (wanted.identity, &closure.attribute, hold.slot()),
                     &env.variables,
                     warnings.clone(),
                 )
-                .made_with(conditions.clone(), session.local_build()?)
-                .save_with(&path, &shell, || slots::claim(&hold, &wanted));
+                .made_with(conditions.clone(), session.local_build()?);
+                let saved = prepared.save_with(&path, &shell, || slots::claim(&hold, &wanted));
                 let saved = recorded(record, saved)?;
+                // All files were just checked, so a command needs no preparation of its own.
+                if saved && record == Record::Project {
+                    let path = shell.command_record(root.path());
+                    let is_ours =
+                        || Ok(slots::is_filled(root.path(), hold.slot(), wanted.identity));
+                    let saved = prepared.save_with(&path, &shell, is_ours);
+                    recorded(Record::Command, saved)?;
+                }
                 // Another project's shell can have got the slot meanwhile. The
                 // command can use it, but the record needs one of its own.
                 tries += 1;

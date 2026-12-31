@@ -756,7 +756,7 @@ every command prepares the shell. What `--flake` prepares changes nothing for th
 project's `[flake]` or your prompt. It is kept until its flake is gone or no command
 used it for 7 days, and it makes room for the shells of `[flake]` first. If a
 program of it stopped working, run `mise install` in the project. The next command
-then checks all of the shell's files.
+then checks all of the shell's files, unless the install did.
 
 Only `mise exec` accepts `--hook`. The hook runs in Bash on the host with your
 permissions and files, and trusting the project is enough to run it (in

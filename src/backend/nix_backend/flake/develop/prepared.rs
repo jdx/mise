@@ -88,8 +88,8 @@ impl Shell {
         root.join(SHELLS).join(format!("{}.json", self.key()))
     }
 
-    /// The record of what `--flake` prepared for a command. Only the next such command uses
-    /// it, so that a flag changes nothing for the project's `[flake]`.
+    /// The record that `--flake` uses. Only such commands do, so that a flag changes nothing
+    /// for the project's `[flake]`. `mise install` removes it: see [forget_commands].
     pub(super) fn command_record(&self, root: &Path) -> PathBuf {
         root.join(SHELLS).join(format!("{}{COMMAND}", self.key()))
     }
@@ -503,11 +503,18 @@ impl Prepared {
             return Ok(true);
         }
         let mut record = self.clone();
-        // A terminal that has said it about this shell need not repeat it.
-        if let Some(last) = &last
-            && self.is_same_shell(last)
+        // A terminal that has said it about this shell need not repeat it. For a command,
+        // that is what the prompt said about the project's.
+        let project = match KeptFor::of(path) {
+            KeptFor::Command => root.and_then(|root| Self::load(&shell.record(root))),
+            KeptFor::Project => None,
+        };
+        if let Some(said) = project
+            .iter()
+            .chain(&last)
+            .find(|last| self.is_same_shell(last))
         {
-            record.secret.clone_from(&last.secret);
+            record.secret.clone_from(&said.secret);
         }
         // Created readable by the user alone: variables may be private.
         let temp = tempfile::NamedTempFile::new_in(dir)?;
