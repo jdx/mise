@@ -660,7 +660,6 @@ fn explain(
         && (text.contains("implicit flake inputs")
             || text.contains("does not match its lock declaration"));
     if lacks_input {
-        let shell_dir = quoted(&dir.to_string_lossy());
         let write = lock::command(project, &dir);
         let lock_name = display_path(&lock);
         // Without a lock, the first input that it lacks says nothing more.
@@ -670,10 +669,7 @@ fn explain(
         }
         if !lock_is_used {
             debug!("{error:#}");
-            return err!(
-                "{lock_name} is not in the Git index, so the flake cannot use it. Run \
-                 `git -C {shell_dir} add -f flake.lock`"
-            );
+            return err!("{}", lock::untracked(&dir));
         }
         if let Some(changed) = advice::Changed::find(&text) {
             debug!("{error:#}");

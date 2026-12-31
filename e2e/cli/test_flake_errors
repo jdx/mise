@@ -77,7 +77,10 @@ rm mise.toml hook.toml
 cat >flake.lock <<'JSON'
 {"version":7,"root":"root","nodes":{"root":{"inputs":{"dep":"dep"}},"dep":{"original":{"type":"path","path":"./dep"},"locked":{"type":"path","path":"./dep"},"parent":[]}}}
 JSON
+assert_fail_contains "mise nix eval" "git -C $(pwd -P) add flake.lock"
+echo flake.lock >.git/info/exclude
 assert_fail_contains "mise nix eval" "git -C $(pwd -P) add -f flake.lock"
+: >.git/info/exclude
 git add flake.lock
 assert_contains "mise nix eval" "locked"
 assert_fail_contains "mise nix eval '.#typo'" "cannot evaluate the flake in"
@@ -110,7 +113,7 @@ assert_contains "cat flake.lock" '"root":"top","nodes":{"top":'
 assert_fail_contains "mise nix eval" "$changed"
 # Outside the Git index, the lock and its names are not used.
 git rm -qf --cached flake.lock
-assert_fail_contains "mise nix eval" "git -C $(pwd -P) add -f flake.lock"
+assert_fail_contains "mise nix eval" "git -C $(pwd -P) add flake.lock"
 
 # A copied command must name this directory in any shell.
 mkdir '../a {1,2}'
