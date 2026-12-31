@@ -9108,6 +9108,10 @@ mise replaces only the links it made, which it records in
 A real directory or a link of your own at a skill's name is left alone and
 reported.
 
+Where that keeps out a skill `[skills]` declares, the command fails once
+everything else is linked, and lists the paths in the way. For a skill that
+comes with a tool it only warns.
+
 A `[skills]` entry with `dirs` is linked only into those directories, and
 --prune removes the links mise made for it in the others that sync links
 into. --dir takes every skill.
