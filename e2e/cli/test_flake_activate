@@ -422,7 +422,7 @@ is "$(inner x -- sh -c "FONTCONFIG_FILE=/own.conf $nested")" /own.conf
 is "$(inner x -- sh -c "cd own; $nested")" /own.conf
 is "$(inner x -- sh -c "cd off; $nested")" none
 is "$(FONTCONFIG_FILE=/own.conf inner x -- sh -c "$nested")" /own.conf
-is "$(inner x --no-flake -- sh -c "$nested")" none
+is "$(cd ../fonts && mise x -- sh -c "$nested")" none
 # Not if a tool around it brought them.
 rm -r "$packages"
 is "$(inner x -- sh -c "$nested")" none
