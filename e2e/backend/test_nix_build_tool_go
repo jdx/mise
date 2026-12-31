@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A nix: tool that mise builds gets its public Go modules without asking. The user's Go
-# settings still count, and a flake still needs approval.
+# settings still count. test_nix_flake_go has the same for flakes.
 # shellcheck source=e2e/fixtures/nix_build_tool.sh
 source "$ROOT/e2e/fixtures/nix_build_tool.sh"
 unset GOPROXY GOPRIVATE GONOPROXY GOENV
@@ -32,30 +32,8 @@ tool gotool ", build = true"
 echo "GOPRIVATE=github.com/google/*" >goenv
 refuses "GOENV=$PWD/goenv" "GOPRIVATE says that the Go module $module@"
 
-# The same package in a flake needs approval.
-mkdir flake
-cp -R source-1.0/. flake
-cat >flake/flake.nix <<'NIX'
-{
-  outputs = { self }: {
-    packages.x86_64-linux.default =
-      (import ./. { system = "x86_64-linux"; config = { }; overlays = [ ]; }).gotool;
-    devShells.x86_64-linux.default = self.packages.x86_64-linux.default;
-    devShells.x86_64-linux.go = self.packages.x86_64-linux.default;
-  };
-}
-NIX
-assert_succeed "mise trust flake"
-assert_fail_contains "cd flake && mise nix build" "public Go proxy fetch requires host approval"
-# A shell in the mise environment can't have it, and the error says what can.
-approve="mise nix dev --public-go-module <MODULE>@<VERSION>"
-assert_fail_contains "cd flake && mise env --flake" "\`$approve $(cd flake && pwd -P) -- <COMMAND>\`"
-# Also for another flake than the nearest one, and another shell than the default.
-assert_fail_contains "mise env --flake=./flake#go" "\`$approve '$(cd flake && pwd -P)#go' -- <COMMAND>\`"
-assert_fail_contains "mise env --flake=path:flake#go" "\`$approve 'path:$(cd flake && pwd -P)#go' -- <COMMAND>\`"
-
 # The hash of the modules is still checked.
-nixpkgs 0.9 sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+nixpkgs 0.9 sha256-5xyEKZG1fogU7M2y+W6UH5pztscu77ZwIyLdGwMjrdA=
 assert_fail_contains "mise install" "hash mismatch"
 [[ ! -e $slot/bin ]] || fail "it was installed"
 nixpkgs 1.0

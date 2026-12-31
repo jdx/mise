@@ -22,6 +22,13 @@ slow-timeout = { period = "2s", terminate-after = 5 }
 filter = 'test(=backend::nix_backend::flake::run::sandbox::tests::interrupt_with_adopted_worker_or_three_free_descriptors)'
 slow-timeout = { period = "10s", terminate-after = 32 }
 
+# This one starts five programs, four of them through `sandbox-exec`, and lists every
+# process of the Mac a few times. It waits for each step and never for a fixed time,
+# so it is quick on an idle Mac, but starting programs can take seconds on a busy one.
+[[profile.default.overrides]]
+filter = 'test(=backend::nix_backend::flake::runtime::sandboxed_macos::tests::a_detached_process_of_a_build_is_found_until_it_ends)'
+slow-timeout = { period = "1s", terminate-after = 10 }
+
 # Exercise both snapshot profiles on a manifest with over a million
 # tokens. Parsing the same input under both limits takes over a second
 # on an idle Apple Silicon runner.
@@ -42,6 +49,13 @@ slow-timeout = { period = "1s", terminate-after = 3 }
 [[profile.default.overrides]]
 filter = 'package(mise) & test(backend::conda::repodata_tests::subdir_index_that_decompresses_to_too_much_fails)'
 slow-timeout = { period = "1s", terminate-after = 3 }
+
+# This test waits for the shell that keeps a Mac awake to give up on its input.
+# One second is the shortest time the `read -t` of the Bash in macOS takes, so
+# the test can never finish inside the one-second limit.
+[[profile.default.overrides]]
+filter = 'package(mise-system) & test(remote::tests::keeping_a_mac_awake_ends_without_lines)'
+slow-timeout = { period = "1s", terminate-after = 5 }
 
 # This test lets a health check time out, then waits 1.5s to prove the child the
 # check started (which writes a marker after 1s) was stopped with it. That wait

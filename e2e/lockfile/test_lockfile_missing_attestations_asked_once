@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+require_cmd python3
+
+# `mise lock` probes an artifact's attestations for every platform. Once GitHub
+# has said that there are none, it is not asked again in that command, unless
+# paranoid mode's `provenance` category wants every lookup made.
+
+export MISE_LOCKFILE=1
+export MISE_FETCH_REMOTE_VERSIONS_CACHE=0
+
+mkdir -p bin
+printf '#!/usr/bin/env bash\necho hello\n' >bin/hello
+chmod +x bin/hello
+tar -czf hello.tar.gz bin
+
+start_http_server --handler - "$PWD/requests.log" <<'PY'
+import hashlib
+import json
+import sys
+
+LOG = sys.argv[1]
+DATA = open("hello.tar.gz", "rb").read()
+
+
+class Handler(TestHandler):
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        with open(LOG, "a") as log:
+            log.write(path + "\n")
+        base = f"http://{self.headers['Host']}"
+        release = {
+            "tag_name": "v1.0.0",
+            "draft": False,
+            "prerelease": False,
+            "created_at": "2024-01-01T00:00:00Z",
+            "assets": [
+                {
+                    "name": "hello.tar.gz",
+                    "browser_download_url": f"{base}/hello.tar.gz",
+                    "url": f"{base}/hello.tar.gz",
+                    "digest": "sha256:" + hashlib.sha256(DATA).hexdigest(),
+                }
+            ],
+        }
+        if path == "/hello.tar.gz":
+            self.answer(200, DATA)
+        elif path.endswith("/releases"):
+            self.answer(200, json.dumps([release]).encode())
+        elif path.endswith("/releases/tags/v1.0.0"):
+            self.answer(200, json.dumps(release).encode())
+        else:
+            self.answer(404, b'{"message":"Not Found"}')
+
+    def answer(self, status, body):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+PY
+
+# Attestations are asked for only at api.github.com, so its requests come here.
+export MISE_USE_VERSIONS_HOST=0
+export MISE_URL_REPLACEMENTS="{\"https://api.github.com\": \"http://localhost:$HTTP_PORT\"}"
+
+cat >mise.toml <<TOML
+[tools."github:owner/hello"]
+version = "1.0.0"
+asset_pattern = "hello.tar.gz"
+TOML
+
+attestation_lookups() {
+  rm -f mise.lock
+  : >requests.log
+  "$@" mise lock --platform linux-x64,linux-arm64,macos-arm64 >/dev/null || return
+  grep -c /attestations/ requests.log
+}
+
+export -f attestation_lookups
+
+assert "attestation_lookups env" "1"
+assert "attestation_lookups env MISE_PARANOID=config" "1"
+assert "attestation_lookups env MISE_PARANOID=provenance" "3"

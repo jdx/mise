@@ -1,18 +1,20 @@
-//! Only command-line approvals can authorize traffic. A flake, receipt,
-//! `GOPROXY` or fixed-output URL cannot add a destination. An HTTP proxy of the user
-//! only carries the connections, as for other downloads.
-//! A package of mise's own nixpkgs needs no approval ([Approvals::public]).
-use super::super::super::install;
+//! Public Go modules come from proxy.golang.org only. A flake, receipt, `GOPROXY` or
+//! fixed-output URL cannot add a destination. An HTTP proxy of the user only carries the
+//! connections, as for other downloads.
+//! `nix:` tools and the flakes of trusted projects need no approval, but nothing is sent
+//! for a module that the Go settings keep private ([Approvals::for_tool] and
+//! [Approvals::for_flake]). With approvals on the command line, only those count.
+use super::super::super::{hosted, install};
 use super::super::{fetches, project::Project, quoted};
-use super::{Settings, SettingsExt};
+use super::{Config, Settings, SettingsExt};
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
-use jdix_nix_build::{
-    BuildError, GoProxyRequest, GoRefusal, GoSettings, LocalBuildReceipt, LocalFlake, LocalPackage,
-    PublicGoProxy, RecordedPlan,
-};
 #[cfg(target_os = "linux")]
-use jdix_nix_build::{FlakeClosure, GoVendorPackage};
-use jdx_err::{Report, Result, ensure, err};
+use jdix_nix_build::GoVendorPackage;
+use jdix_nix_build::{
+    BuildError, FlakeClosure, GoProxyRequest, GoSettings, LocalFlake, PublicGoProxy, Request,
+};
+use jdx_err::{Result, ensure, err};
+use settings::Layer;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -21,29 +23,24 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod network;
+mod settings;
+
+pub(in super::super) use network::check_builders;
+
 /// What jdix says, too, about a module that nobody approved.
 const UNAPPROVED: &str = "public Go proxy fetch requires host approval";
 
-/// `error` with how to approve Go modules, if it is that they are not approved. A shell
-/// from `[flake]` or `--flake` has no options for that. `project` and `name` are the flake
-/// and the shell that were selected.
-pub(in super::super) fn explain_layer(error: Report, project: &Project, name: &str) -> Report {
-    let unapproved = (error.chain()).any(|cause| cause.to_string().contains(UNAPPROVED));
-    if !unapproved {
-        return error;
-    }
+/// The `mise nix dev` command for the shell `name` of `project`, from any directory. `options`
+/// ends with a space if there are any.
+pub(in super::super) fn shell_command(project: &Project, name: &str, options: &str) -> String {
     let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
-    let command = dev_command(&dir.to_string_lossy(), project.explicit_path, name);
-    error.wrap_err(format!(
-        "the flake's shell needs Go modules that no cache has. [flake] and --flake can't \
-         approve them yet. Use `{command}` for modules whose names may be sent to \
-         proxy.golang.org"
-    ))
+    dev_command(&dir.to_string_lossy(), project.explicit_path, name, options)
 }
 
-/// The command that approves Go modules for the shell `name` of the flake in `dir`, from any
-/// directory. A flake is always a local directory, never a URL, so it holds no login.
-fn dev_command(dir: &str, explicit_path: bool, name: &str) -> String {
+/// [shell_command] for the flake in `dir`. That is always a local directory, never a URL, so it
+/// holds no login.
+fn dev_command(dir: &str, explicit_path: bool, name: &str, options: &str) -> String {
     let scheme = if explicit_path { "path:" } else { "" };
     let name = match name {
         "" | "default" => String::new(),
@@ -56,7 +53,7 @@ fn dev_command(dir: &str, explicit_path: bool, name: &str) -> String {
         (String::new(), dir)
     };
     let flake = quoted(&format!("{scheme}{dir}{name}"));
-    format!("{cd}mise nix dev --public-go-module <MODULE>@<VERSION> {flake} -- <COMMAND>")
+    format!("{cd}mise nix dev {options}{flake} -- <COMMAND>")
 }
 
 /// Explicit --public-go-module approvals on one command line.
@@ -81,9 +78,26 @@ pub(in super::super) struct Approvals {
     pub(in super::super) policy: PublicGoProxy,
     urls: BTreeSet<String>,
     pub(super) versions: BTreeSet<String>,
-    /// Allow what the build asks for, unless these settings keep it private.
-    settings: Option<GoSettings>,
+    /// Allow what the build asks for, unless the settings of these keep it private.
+    public: Option<Public>,
 }
+
+/// Whose Go settings decide what the public proxy may be asked for.
+enum Public {
+    /// Those that a `nix:` tool is installed with.
+    Tool(GoSettings),
+    /// Those of the user and of the project, read when a build needs a module.
+    Flake(Arc<Config>),
+    /// The same with what a test has instead.
+    #[cfg(test)]
+    Read(Vec<Layer>),
+}
+
+/// What jdix calls to send one request.
+pub(super) type Send<'a> = &'a mut dyn FnMut(&Request<'_>) -> io::Result<Box<dyn Read>>;
+/// What jdix calls with the modules that a plan needs, before it sends a request for one.
+pub(super) type Choose<'a> =
+    &'a mut dyn FnMut(&[GoProxyRequest]) -> Result<Option<PublicGoProxy>, BuildError>;
 
 /// Vendoring runs the signed Go toolchain in the Linux program sandbox.
 #[cfg(target_os = "linux")]
@@ -110,7 +124,25 @@ impl Approvals {
     /// For a package of mise's own nixpkgs, whose sources and Go modules are public.
     /// The names of modules that `settings` keep private are still never sent, and the
     /// build stops if it needs one.
-    pub(super) fn public(settings: GoSettings) -> Self {
+    pub(super) fn for_tool(settings: GoSettings) -> Self {
+        Self::public(Public::Tool(settings))
+    }
+
+    /// For a flake in a project that the user trusts. Its modules are checked against the
+    /// hash that the flake pins. The settings of the user and of the project both have to
+    /// allow a module, so a project can keep more names private, but never fewer.
+    pub(in super::super) fn for_flake(config: Arc<Config>) -> Self {
+        Self::public(Public::Flake(config))
+    }
+
+    /// As [Self::for_flake] once it has read these settings, of the user and of the project.
+    #[cfg(test)]
+    pub(in super::super) fn for_flake_with(user: GoSettings, project: GoSettings) -> Self {
+        let project = Layer::of_file("mise.toml".into(), project);
+        Self::public(Public::Read(vec![Layer::of_tool(user), project]))
+    }
+
+    fn public(public: Public) -> Self {
         Self {
             #[cfg(test)]
             fixture: None,
@@ -120,33 +152,45 @@ impl Approvals {
             policy: PublicGoProxy::undecided(),
             urls: BTreeSet::new(),
             versions: BTreeSet::new(),
-            settings: Some(settings),
+            public: Some(public),
         }
     }
 
-    pub(super) fn is_public(&self) -> bool {
-        self.settings.is_some()
+    pub(in super::super) fn is_public(&self) -> bool {
+        self.public.is_some()
     }
 
-    /// Run a plan that may get Go modules which [Self::choose] allows.
-    pub(super) fn realize_public<M: Read>(
+    /// Have `run` run a plan that may get Go modules which [Self::choose] allows. `flake` is
+    /// the folder of the flake, whose derivations are in `closure`.
+    pub(in super::super) fn realize_public<M: Read, T>(
         &self,
-        plan: RecordedPlan,
+        (flake, closure): (&Path, &FlakeClosure),
         dir: &Path,
         mut modules: impl FnMut(&str) -> io::Result<M>,
         mut other: impl FnMut(&str) -> io::Result<Box<dyn Read>>,
-    ) -> Result<(LocalPackage, LocalBuildReceipt), BuildError> {
+        run: impl FnOnce(Send<'_>, Choose<'_>) -> Result<T, BuildError>,
+    ) -> Result<T, BuildError> {
         let downloads = RefCell::new(self.downloads(dir));
-        plan.realize_trusted_choosing(
-            |request| {
+        run(
+            &mut |request| {
                 if request.body.is_some() || !request.headers.is_empty() {
-                    return Err(io::Error::other("unsupported request for a source"));
+                    return super::super::runtime::download_git(request);
                 }
                 let mut downloads = downloads.borrow_mut();
                 route(request.url, Some(&mut *downloads), &mut modules, &mut other)
             },
-            |requests| {
-                let allowed = self.choose(requests)?;
+            &mut |requests| {
+                if let Some(request) = requests.iter().find(|r| lacks_hash(closure, r.drv())) {
+                    return Err(BuildError::Unsupported(format!(
+                        "{} has no real hash (vendorHash is empty or lib.fakeHash), so mise can't \
+                         check its Go modules, and asked proxy.golang.org for none. mise can't tell \
+                         you the right hash. Nix can: with lib.fakeHash, `nix build` prints it as \
+                         \"got:\". Or run `go mod vendor`, commit the folder and set \
+                         vendorHash = null",
+                        request.drv()
+                    )));
+                }
+                let allowed = self.choose(requests, flake)?;
                 let count = allowed.modules().count();
                 let (modules, names) = match count {
                     1 => ("module", "its name"),
@@ -164,14 +208,28 @@ impl Approvals {
     }
 
     /// Which of the requested modules the public proxy may be asked for.
-    fn choose(&self, requests: &[GoProxyRequest]) -> Result<PublicGoProxy, BuildError> {
-        let settings = self
-            .settings
-            .as_ref()
-            .ok_or_else(|| BuildError::Unsupported(UNAPPROVED.into()))?;
-        settings
-            .approve(requests, |_, _| false)
-            .map_err(|refusal| BuildError::Unsupported(explain(&refusal)))
+    fn choose(
+        &self,
+        requests: &[GoProxyRequest],
+        flake: &Path,
+    ) -> Result<PublicGoProxy, BuildError> {
+        match &self.public {
+            Some(Public::Tool(settings)) => {
+                settings::approve(&[Layer::of_tool(settings.clone())], requests)
+            }
+            #[cfg(test)]
+            Some(Public::Read(settings)) => settings::approve(settings, requests),
+            Some(Public::Flake(config)) => {
+                let settings = settings::of_flake(config, flake).map_err(|error| {
+                    BuildError::Unsupported(format!(
+                        "mise asked proxy.golang.org for no Go module, since it can't tell which \
+                         ones are private: {error:#}"
+                    ))
+                })?;
+                settings::approve(&settings, requests)
+            }
+            None => Err(BuildError::Unsupported(UNAPPROVED.into())),
+        }
     }
 
     pub(super) fn for_snapshot(
@@ -229,9 +287,18 @@ impl Approvals {
         Ok(Some(approvals))
     }
 
-    /// What a local receipt binds: the independent host approvals.
-    pub(in super::super) fn key(&self) -> impl serde::Serialize + '_ {
-        (&self.versions, &self.vendor, self.reviewed_sum)
+    /// What a local receipt binds: the independent host approvals. A flake without any has
+    /// none, so that its earlier builds are still found.
+    pub(in super::super) fn key(approvals: Option<&Self>) -> impl serde::Serialize + '_ {
+        approvals
+            .filter(|approvals| matches!(approvals.public, None | Some(Public::Tool(_))))
+            .map(|approvals| {
+                (
+                    &approvals.versions,
+                    &approvals.vendor,
+                    approvals.reviewed_sum,
+                )
+            })
     }
 
     pub(in super::super) fn new(
@@ -272,7 +339,7 @@ impl Approvals {
             policy,
             urls,
             versions: args.iter().cloned().collect(),
-            settings: None,
+            public: None,
         }))
     }
 
@@ -306,6 +373,18 @@ impl Approvals {
     }
 }
 
+/// Whether the hash of `drv` is empty, or the one of only zeros that `lib.fakeHash` is.
+fn lacks_hash(closure: &FlakeClosure, drv: &str) -> bool {
+    let hash = closure
+        .derivations
+        .get(drv)
+        .and_then(|drv| drv.json["outputs"]["out"]["hash"].as_str());
+    // jdix takes no fixed output without one, so this only guards against another format.
+    let Some(hash) = hash else { return true };
+    let digest = hash.split_once('-').map_or(hash, |(_, digest)| digest);
+    digest.trim_end_matches('=').chars().all(|c| c == 'A')
+}
+
 /// The only permitted wire spelling of the ZIP, `go.mod` and metadata of a validated
 /// module version.
 fn urls((path, version): (&str, &str)) -> [String; 3] {
@@ -317,39 +396,6 @@ fn urls((path, version): (&str, &str)) -> [String; 3] {
         url.push(ch.to_ascii_lowercase());
     }
     ["zip", "mod", "info"].map(|kind| format!("{url}.{kind}"))
-}
-
-/// Why the user's Go settings stop the build of a tool, and what they can do.
-fn explain(refusal: &GoRefusal) -> String {
-    match refusal {
-        GoRefusal::Private {
-            module,
-            others,
-            setting,
-            ..
-        } => {
-            let more = match others {
-                0 => String::new(),
-                others => format!(" and {others} more"),
-            };
-            format!(
-                "{setting} says that the Go module {module}{more} is private, so mise did not ask \
-                 proxy.golang.org for it"
-            )
-        }
-        GoRefusal::Proxy { proxy, modules, .. } => {
-            let names = match modules {
-                1 => "the name of 1 module".into(),
-                modules => format!("the names of {modules} modules"),
-            };
-            format!(
-                "GOPROXY names {proxy} first, and mise gets the Go modules of a nix: tool only \
-                 from https://proxy.golang.org. If that may learn {names}, run this again with \
-                 GOPROXY=https://proxy.golang.org"
-            )
-        }
-        refusal => refusal.reason(),
-    }
 }
 
 pub(super) struct Downloads {
@@ -472,15 +518,21 @@ impl Read for Archive {
 /// the reviewed public modules in `approvals` may reach the Go proxy, which
 /// is matched by parsed host so no spelling of it skips them. Every other
 /// URL goes to `other`, which must refuse the proxy itself, including by
-/// redirect, as [super::super::runtime::download] does.
+/// redirect, as [super::super::runtime::download] does. So does what Git
+/// requests go to.
 pub(in super::super) fn upstream<'a, M: Read>(
     approvals: Option<&Approvals>,
     dir: &Path,
     mut modules: impl FnMut(&str) -> io::Result<M> + 'a,
     mut other: impl FnMut(&str) -> io::Result<Box<dyn Read>> + 'a,
-) -> impl FnMut(&str) -> io::Result<Box<dyn Read>> + 'a {
+) -> impl FnMut(&jdix_nix_build::Request<'_>) -> io::Result<Box<dyn Read>> + 'a {
     let mut downloads = approvals.map(|approvals| approvals.downloads(dir));
-    move |url| route(url, downloads.as_mut(), &mut modules, &mut other)
+    move |request| {
+        if super::super::runtime::is_git(request) {
+            return super::super::runtime::download_git(request);
+        }
+        route(request.url, downloads.as_mut(), &mut modules, &mut other)
+    }
 }
 
 fn route<M: Read>(
@@ -512,12 +564,16 @@ fn public_proxy_allowed(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> boo
         })
 }
 
-pub(in super::super) fn get(url: &str) -> io::Result<impl Read + use<>> {
-    download(url, false)
+/// How to download the modules that `approvals` allow.
+pub(in super::super) fn transport(
+    approvals: Option<&Approvals>,
+) -> impl Fn(&str) -> io::Result<Box<dyn Read>> + use<> {
+    let checked = approvals.is_some_and(Approvals::is_public);
+    move |url| Ok(Box::new(download(url, checked)?))
 }
 
 /// `checked`: [Approvals::choose] compared the module with the user's Go settings.
-pub(super) fn download(url: &str, checked: bool) -> io::Result<impl Read + use<>> {
+fn download(url: &str, checked: bool) -> io::Result<impl Read + use<>> {
     if Settings::get().offline() {
         return Err(io::Error::other(
             "public Go module downloads disabled offline",
@@ -572,7 +628,7 @@ impl Http {
                 response.status()
             )));
         }
-        Ok(install::body(response))
+        install::body(response)
     }
 
     fn send(&self, url: reqwest::Url) -> io::Result<reqwest::Response> {
@@ -601,7 +657,8 @@ impl Http {
         })
         .map_err(io::Error::other)?;
         let host = url.host_str().unwrap_or_default().to_owned();
-        install::wait(client.get(url).header("Accept-Encoding", "identity").send())?
+        let request = client.get(url).header("Accept-Encoding", "identity");
+        install::wait(async { request.send().await })?
             .map_err(|error| unreachable_host(&host, route.as_ref(), error))
     }
 }
@@ -621,13 +678,7 @@ fn unreachable_host(host: &str, route: Option<&Intercept>, error: reqwest::Error
         }
         None => String::new(),
     };
-    let error = error.without_url();
-    let causes = std::iter::successors(std::error::Error::source(&error), |e| e.source());
-    let mut reason = causes.last().map_or(error.to_string(), ToString::to_string);
-    if reason == "tunnel error: unsuccessful" {
-        // Any answer but 200 and 407.
-        reason = "the proxy did not connect to it".into();
-    }
+    let reason = hosted::root_cause(&error.without_url());
     io::Error::other(format!("can't reach {host}{through}: {reason}"))
 }
 
@@ -710,14 +761,11 @@ mod tests {
     }
 
     #[test]
-    fn the_command_to_approve_modules_has_the_selected_shell() {
+    fn the_command_for_a_shell_works_from_any_directory() {
         let flake = |dir, explicit, name| {
-            let command = dev_command(dir, explicit, name);
-            let (cd, rest) = command.split_once("mise nix dev ").unwrap();
-            let flake = rest
-                .strip_prefix("--public-go-module <MODULE>@<VERSION> ")
-                .and_then(|rest| rest.strip_suffix(" -- <COMMAND>"));
-            format!("{cd}{}", flake.unwrap())
+            let command = dev_command(dir, explicit, name, "--option ");
+            let (cd, rest) = command.split_once("mise nix dev --option ").unwrap();
+            format!("{cd}{}", rest.strip_suffix(" -- <COMMAND>").unwrap())
         };
         assert_eq!(flake("/p", false, ""), "/p");
         assert_eq!(flake("/p", false, "default"), "/p");
@@ -783,7 +831,7 @@ mod tests {
     #[test]
     fn a_nix_tool_only_gets_the_modules_that_were_allowed() {
         let dir = tempfile::tempdir().unwrap();
-        let approvals = Approvals::public(GoSettings::new("", "example.org/*", ""));
+        let approvals = Approvals::for_tool(GoSettings::new("", "example.org/*", ""));
         // Nothing before the modules are known, and never one that nobody listed.
         let mut downloads = approvals.downloads(dir.path());
         let [zip, manifest, info] = urls(("github.com/Azure/x", "v1.0.0"));
@@ -811,6 +859,24 @@ mod tests {
             "https://proxy.golang.org/example.org/private/@v/v1.0.0.zip"
         ));
         assert_eq!(sent, [zip, manifest, info]);
+    }
+
+    #[test]
+    fn builds_from_before_flakes_got_public_modules_are_still_found() -> Result<()> {
+        let key = |approvals| serde_json::to_string(&Approvals::key(approvals));
+        let settings = GoSettings::default;
+        let flake = Approvals::for_flake_with(settings(), settings());
+        assert_eq!(key(Some(&flake))?, key(None)?);
+        assert_eq!(key(None)?, "null");
+        // The builds of tools keep theirs too, and approvals have one of their own.
+        let tool = Approvals::for_tool(settings());
+        assert_eq!(key(Some(&tool))?, "[[],null,null]");
+        let listed = Approvals::new(&["example.org/a@v1.0.0".into()], None)?;
+        assert_eq!(
+            key(listed.as_ref())?,
+            r#"[["example.org/a@v1.0.0"],null,null]"#
+        );
+        Ok(())
     }
 
     #[test]
@@ -953,7 +1019,8 @@ mod tests {
 
         // Other fixed outputs use the generic downloader with or without
         // approvals. Every spelling of the proxy host goes to the approvals.
-        let mut get = upstream(Some(&approved), dir.path(), |_| Ok(&b"ZIP"[..]), other);
+        let mut downloads = approved.downloads(dir.path());
+        let mut get = |url: &str| route(url, Some(&mut downloads), |_| Ok(&b"ZIP"[..]), other);
         assert_eq!(read(&mut get, tarball)?, b"tarball");
         assert_eq!(read(&mut get, zip)?, b"ZIP");
         for spelling in [
@@ -966,10 +1033,48 @@ mod tests {
 
         // Without approvals the proxy is refused before any request.
         let forbidden = |_: &str| -> io::Result<io::Empty> { panic!("unapproved request") };
-        let mut get = upstream(None, dir.path(), forbidden, other);
+        let mut get = |url: &str| route(url, None, forbidden, other);
         assert_eq!(read(&mut get, tarball)?, b"tarball");
         let error = read(&mut get, zip).unwrap_err();
         assert!(error.to_string().contains("unapproved"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_sends_git_requests_only_to_public_git_servers() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir()?;
+        for (url, refusal) in [
+            (
+                "https://127.0.0.1/repo.git",
+                "a private network destination",
+            ),
+            ("https://[::1]/repo.git", "a private network destination"),
+            ("https://proxy.golang.org/repo.git", "approval"),
+        ] {
+            // jdix makes the request, as for the source of a build.
+            let rev = "a".repeat(40);
+            let hash = format!("sha256-{}=", "A".repeat(43));
+            let lock = serde_json::json!({"version": 7, "root": "root", "nodes": {
+                "root": {"inputs": {"tool": "tool"}},
+                "tool": {"flake": false, "original": {"type": "git", "url": url},
+                    "locked": {"type": "git", "url": url, "rev": rev, "narHash": hash}},
+            }})
+            .to_string();
+            let modules = |_: &str| -> io::Result<io::Empty> { panic!("a module") };
+            let other = |_: &str| -> io::Result<Box<dyn Read>> { panic!("a plain download") };
+            let mut send = upstream(None, dir.path(), modules, other);
+            let cache = super::super::super::cache::Cache::new(dir.path().join("inputs"))?;
+            let digest = Sha256::digest(&lock).into();
+            let mut requests = 0;
+            let fetched = jdix_nix_build::FetchedSources::fetch_with(&lock, digest, &cache, |r| {
+                requests += 1;
+                send(r)
+            });
+            let error = fetched.err().unwrap().to_string();
+            assert!(error.contains(refusal), "{error}");
+            assert_eq!(requests, 1, "{url}");
+        }
         Ok(())
     }
 
@@ -1090,13 +1195,7 @@ mod tests {
 
     const MODULE: &str = "https://proxy.golang.org/example.org/secret/@v/v1.0.0.zip";
 
-    /// As in a build, which runs on a thread that may block.
     fn get_module(http: &Http) -> io::Result<Vec<u8>> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()?;
-        let _entered = runtime.enter();
         let mut body = Vec::new();
         http.get(MODULE)?.read_to_end(&mut body)?;
         Ok(body)

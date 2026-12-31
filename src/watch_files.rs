@@ -47,7 +47,7 @@ fn git_rewrote(root: &Path, files: &[&PathBuf]) -> bool {
 /// latest move that matters did not. See [`last_rewrite`].
 fn last_rewrite_time(log: &Path) -> Option<SystemTime> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(log).ok()?;
+    let mut f = crate::file::open_regular_file(log).ok()?;
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     // Read the end of the log, and further back only while it holds nothing
     // but skipped entries.
@@ -134,7 +134,7 @@ fn git_dir(root: &Path) -> Option<PathBuf> {
         if dot_git.is_dir() {
             return Some(dot_git);
         }
-        let target = std::fs::read_to_string(&dot_git).ok()?;
+        let target = crate::git::read_pointer_file(&dot_git)?;
         let target = Path::new(target.strip_prefix("gitdir:")?.trim());
         Some(dir.join(target))
     })
@@ -404,7 +404,7 @@ pub(crate) fn glob_following_links(root: &Path, patterns: &[String]) -> Result<V
 
 #[cfg(test)]
 mod tests {
-    use super::{Rewrite, Scan, last_rewrite, last_rewrite_time};
+    use super::{Rewrite, Scan, git_dir, last_rewrite, last_rewrite_time};
     use std::time::{Duration, UNIX_EPOCH};
 
     const A: &str = "1111111111111111111111111111111111111111";
@@ -495,5 +495,40 @@ mod tests {
             last_rewrite_time(&path),
             Some(UNIX_EPOCH + Duration::from_secs(101))
         );
+    }
+
+    #[test]
+    fn a_git_file_names_the_git_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(dir.path().join(".git"), "gitdir: ../main/.git\n").unwrap();
+        assert_eq!(git_dir(&sub), Some(dir.path().join("../main/.git")));
+    }
+
+    /// A pipe in the place of `.git` or of the log is skipped without waiting for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_does_not_block() {
+        use nix::sys::stat::Mode;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        // The search goes on above `root`, so it ends here.
+        let above = dir.path().join(".git");
+        std::fs::create_dir(&above).unwrap();
+        let log = dir.path().join("HEAD");
+        for pipe in [&root.join(".git"), &log] {
+            nix::unistd::mkfifo(pipe, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        }
+        let within = Duration::from_secs(10);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(git_dir(&root)));
+        let found = rx.recv_timeout(within).expect("reading .git blocked");
+        assert_eq!(found, Some(above));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(last_rewrite_time(&log)));
+        let found = rx.recv_timeout(within).expect("reading the log blocked");
+        assert_eq!(found, None);
     }
 }

@@ -84,9 +84,9 @@ older=$(narinfo julia_111)
 [[ -n $wanted && -n $older ]] || fail "no request for a narinfo"
 
 printf 'StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n' >proxy/files/nix-cache-info
-message="pinned nixpkgs $none nix:julia@1.13.0 for $MISE_PLATFORM, and mise does not build it."
+message="pinned nixpkgs $none nix:julia@1.13.0 for $MISE_PLATFORM."
 for command in "mise install nix:julia" "mise use nix:julia@1.13" "mise x nix:julia -- true"; do
-  assert_fail_contains "$command" "$message Use another backend for it"
+  assert_fail_contains "$command" "$message Use another backend for it. Or, to build it on this machine, set"
   assert_not_contains "$command 2>&1 || true" "404 Not Found"
 done
 # It names what the cache really has: not julia_112, which nixpkgs prefers.
@@ -99,7 +99,7 @@ assert_fail_contains "mise install nix:julia" "$message Use another backend for 
 # The name without a version comes up first here, and has a newer release than the one wanted.
 newer=$(narinfo python3)
 echo "StorePath: /nix/store/${newer%.narinfo}-python-3.13.1" >"proxy/files/$newer"
-none_older="nix:python312@3.12.9 for $MISE_PLATFORM, and mise does not build it. Use"
+none_older="nix:python312@3.12.9 for $MISE_PLATFORM. Use"
 assert_fail_contains "mise install nix:python312" "$none_older another backend for it"
 older=$(narinfo python310)
 echo "StorePath: /nix/store/${older%.narinfo}-python-3.10.16" >"proxy/files/$older"
@@ -107,7 +107,7 @@ assert_fail_contains "mise install nix:python312" "$none_older nix:python310, wh
 # Nor is another program with a similar name.
 odin=$(narinfo odin_1)
 echo "StorePath: /nix/store/${odin%.narinfo}-synth-1.0.0" >"proxy/files/$odin"
-assert_fail_contains "mise install nix:odin" "nix:odin@2.0.0 for $MISE_PLATFORM, and mise does not build it. Use another backend for it"
+assert_fail_contains "mise install nix:odin" "nix:odin@2.0.0 for $MISE_PLATFORM. Use another backend for it"
 
 # The same name helps with a version that the package doesn't have.
 assert_fail_contains "mise install nix:julia@1.12" "use nix:julia_112, which provides 1.12.5,"
@@ -138,6 +138,6 @@ Sig: cache.nixos.org-1:$(printf 'A%.0s' {1..86})==
 EOF
 refuses nix:julia "no valid trusted signature"
 rm "proxy/files/$wanted"
-HTTPS_PROXY=http://127.0.0.1:1 refuses nix:julia "tcp connect error"
+HTTPS_PROXY=http://127.0.0.1:1 refuses nix:julia "can't reach cache.nixos.org"
 MISE_EXTRA_CA_CERTS='' refuses nix:julia "certificate"
 MISE_OFFLINE=1 refuses nix:julia "offline"

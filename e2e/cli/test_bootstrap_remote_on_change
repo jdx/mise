@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+
+# `mise bootstrap remote` unpacks the project into a new directory on every
+# run. An `on_change` command that failed in one run still runs in the next.
+
+mkdir -p fakebin source
+mise_bin=$(command -v mise)
+runs="$PWD/runs"
+
+cat >fakebin/ssh <<'SSH'
+#!/bin/sh
+while test "$#" -gt 0; do
+  case "$1" in
+  -o | -p | -i | -S)
+    shift 2
+    ;;
+  -tt | -T)
+    shift
+    ;;
+  -O)
+    exit 0
+    ;;
+  *)
+    shift
+    exec sh -c "$1"
+    ;;
+  esac
+done
+SSH
+chmod +x fakebin/ssh
+export PATH="$PWD/fakebin:$PATH"
+
+cat >source/mise.toml <<TOML
+[bootstrap.remote.hosts.web]
+host = "web.test"
+remote_mise = "$mise_bin"
+
+[bootstrap.files."~/remote-on-change"]
+content = "content"
+on_change = "test -e '$PWD/ok' && echo ran >>'$runs'"
+TOML
+
+cd source || exit 1
+
+assert_fail "mise bootstrap remote web --yes --only files" "on_change command failed"
+assert "cat ~/remote-on-change" "content"
+
+# the host is not clean while the command has not succeeded
+assert_contains "mise bootstrap remote status web --no-fail" "1 pending (on-change 1)"
+assert_fail "mise bootstrap remote status web"
+
+# another project with the same file in a config of the same name does not take
+# the command over, whether it declares a command of its own or none
+mkdir ../other
+for on_change in "on_change = 'echo other >>$PWD/../other-runs'" ""; do
+  cat >../other/mise.toml <<TOML
+[bootstrap.remote.hosts.web]
+host = "web.test"
+remote_mise = "$mise_bin"
+
+[bootstrap.files."~/remote-on-change"]
+content = "content"
+mode = "0600"
+$on_change
+TOML
+  assert_succeed "mise --cd ../other bootstrap remote web --yes --only files"
+  chmod 644 ~/remote-on-change
+done
+assert "cat ../other-runs" "other"
+assert_fail "test -e '$runs'"
+
+# the file already matches, and the command still runs, once
+touch ../ok
+assert_succeed "mise bootstrap remote web --yes --only files"
+assert "cat '$runs'" "ran"
+assert_succeed "mise bootstrap remote web --yes --only files"
+assert "cat '$runs'" "ran"
+assert_contains "mise bootstrap remote status web" "clean"
+
+# removing on_change drops what is pending, so adding it back does not run it
+rm ../ok
+sed -i.bak 's/^content = .*/content = "changed"/' mise.toml
+assert_fail "mise bootstrap remote web --yes --only files" "on_change command failed"
+cp mise.toml mise.toml.on
+sed -i.bak '/^on_change/d' mise.toml
+assert_succeed "mise bootstrap remote web --yes --only files"
+mv mise.toml.on mise.toml
+touch ../ok
+assert_succeed "mise bootstrap remote web --yes --only files"
+assert "cat '$runs'" "ran"

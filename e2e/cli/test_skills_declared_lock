@@ -2,6 +2,7 @@
 
 # `mise.lock` pins the skills `[skills]` declares to a commit and to a digest of
 # the fetched files.
+use_saved_github_commits
 sha=0fcd81954543cce79e4777fda01ad3d32872efcf
 skill=.agents/skills/registry-submission
 

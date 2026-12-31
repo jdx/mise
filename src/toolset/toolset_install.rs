@@ -445,12 +445,16 @@ impl Toolset {
         } else {
             opts.reason.clone()
         };
+        let lookup = std::mem::take(&mut *self.lookup.lock().unwrap());
         let mut install_progress = progress.or_else(|| {
-            (!opts.raw && !opts.dry_run)
+            let progress = (!opts.raw && !opts.dry_run)
                 .then(|| {
                     install_progress(&mpr, versions.iter().map(|tr| (tool_key(tr), tool_key(tr))))
                 })
-                .flatten()
+                .flatten()?;
+            // Without a session of the caller, the user waited for the lookup before this one.
+            progress.count_lookup(lookup);
+            Some(progress)
         });
         if opts.hide_success_summary
             && let Some(progress) = &mut install_progress
@@ -891,7 +895,9 @@ impl Toolset {
         let mut failed = vec![];
         let mut attempted_failures = vec![];
         let mut jset: JoinSet<(ToolRequest, Result<ToolVersion>)> = JoinSet::new();
-        let preparations = Arc::new(crate::lockfile::generate::PreparationBatch::default());
+        let preparations = Arc::new(crate::lockfile::generate::PreparationBatch::new(
+            opts.mise_install,
+        ));
         // Track in-flight tools to recover from task panics
         let mut in_flight: HashMap<tokio::task::Id, ToolRequest> = HashMap::new();
 
@@ -1094,7 +1100,12 @@ impl Toolset {
         // date, so it needs no cutoff check of its own: an upgrade installs what
         // it picked as an exact pin, which has no `before_date` here.
         if !opts.dry_run {
-            crate::backend::warn_if_release_date_unchecked(tv.ba(), &tv.version);
+            let options = tv.request.options();
+            crate::backend::warn_if_release_date_unchecked(
+                tv.ba(),
+                options.minimum_release_age(),
+                &tv.version,
+            );
         }
 
         let ctx = InstallContext {
@@ -1127,8 +1138,13 @@ impl Toolset {
             let concurrent = crate::jobs::resolve(Settings::get().jobs, opts.jobs) > 1
                 && !opts.raw
                 && !Settings::get().raw;
+            let request = tv.request.clone();
             preparations.start(config.clone(), tv.clone(), concurrent)?;
-            backend.install_version(ctx, tv).await
+            let installed = backend.install_version(ctx, tv).await;
+            if installed.is_err() {
+                preparations.cancel(&request);
+            }
+            installed
         } else {
             backend.install_version(ctx, tv).await
         };

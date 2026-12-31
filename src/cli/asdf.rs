@@ -66,7 +66,7 @@ fn parse_forwarded_args<T: usage_rs::spec::CommandArgs>(args: &[String]) -> Resu
 }
 
 async fn list_versions(config: &Arc<Config>, args: &[String]) -> Result<()> {
-    if args[2] == "all" {
+    if args.get(2).is_some_and(|arg| arg == "all") {
         return LsRemote {
             prefix: None,
             all: false,

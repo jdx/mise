@@ -20,7 +20,7 @@ use crate::install_context::InstallDependencyContext;
 use crate::path_env::PathEnv;
 use crate::toolset::env_cache::{CachedEnv, caller_values, compute_settings_hash, get_file_mtime};
 use crate::toolset::tool_request::ToolRequest;
-use crate::toolset::{Toolset, certificates};
+use crate::toolset::{Toolset, nixpkgs_env};
 use crate::{dirs, env, file, github, parallel, uv};
 use mise_util::env::env_key_eq;
 
@@ -229,12 +229,13 @@ impl Toolset {
             mut env_remove,
             ..
         } = self.full_env_for_task(config).await?;
-        self.certificates(config).decide(&mut env, &mut env_remove);
+        self.nixpkgs_fallbacks(config)
+            .decide(&mut env, &mut env_remove);
         Ok((env, env_remove))
     }
 
     /// Like `full_env_with_removals`, for a task, whose own env goes on top. So it is without
-    /// `Self::certificates`, and says which keys mise set and which it must not redact.
+    /// `Self::nixpkgs_fallbacks`, and says which keys mise set and which it must not redact.
     pub(crate) async fn full_env_for_task(&self, config: &Arc<Config>) -> Result<FullEnv> {
         let SplitEnv {
             env: mise_env,
@@ -323,7 +324,8 @@ impl Toolset {
         remove_unset(&mut env, &config.env_results().await?.env_remove);
         extend_env(&mut env, self.env_with_path_without_tools(config).await?);
         let mut removed = config.env_results().await?.env_remove.clone();
-        self.certificates(config).decide(&mut env, &mut removed);
+        self.nixpkgs_fallbacks(config)
+            .decide(&mut env, &mut removed);
         Ok(env)
     }
 }
@@ -366,11 +368,11 @@ fn leave_activated_flake(env: &mut EnvMap, env_remove: &mut BTreeSet<String>) {
     }
     let live: EnvMap = env::vars_safe().collect();
     restore_undone(
-        // `Toolset::certificates` decides about its own.
+        // `Toolset::nixpkgs_fallbacks` decides about its own.
         env::__MISE_DIFF
             .new
             .keys()
-            .filter(|key| !certificates::inherited_from_mise(key)),
+            .filter(|key| !nixpkgs_env::inherited_from_mise(key)),
         (&live, &env::PRISTINE_ENV),
         env,
         env_remove,
@@ -525,7 +527,8 @@ impl Toolset {
         }
         env.insert(PATH_KEY.to_string(), path_env.to_string());
         let mut removed = config.env_results().await?.env_remove.clone();
-        self.certificates(config).decide(&mut env, &mut removed);
+        self.nixpkgs_fallbacks(config)
+            .decide(&mut env, &mut removed);
         Ok(env)
     }
 
@@ -551,12 +554,13 @@ impl Toolset {
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>, Vec<PathBuf>)> {
         let (mut env, mut env_remove, paths) = self.env_before_certificates(config).await?;
-        self.certificates(config).decide(&mut env, &mut env_remove);
+        self.nixpkgs_fallbacks(config)
+            .decide(&mut env, &mut env_remove);
         Ok((env, env_remove, paths))
     }
 
     /// `env_with_path_removals_and_paths` for a caller that adds more to the environment and
-    /// then applies `Self::certificates`.
+    /// then applies `Self::nixpkgs_fallbacks`.
     pub async fn env_before_certificates(
         &self,
         config: &Arc<Config>,
@@ -569,7 +573,7 @@ impl Toolset {
     /// The environment of `env_with_path`, with what `env_with_path_and_split` says about it.
     pub async fn child_env_split(&self, config: &Arc<Config>) -> Result<SplitEnv> {
         let mut split = self.child_split_before_certificates(config).await?;
-        self.certificates(config)
+        self.nixpkgs_fallbacks(config)
             .decide(&mut split.env, &mut split.env_remove);
         Ok(split)
     }
@@ -590,11 +594,11 @@ impl Toolset {
     /// for proper handling in hook_env.
     pub async fn env_with_path_and_split(&self, config: &Arc<Config>) -> Result<SplitEnv> {
         let mut split = self.split_before_certificates(config).await?;
-        self.certificates(config)
+        self.nixpkgs_fallbacks(config)
             .decide(&mut split.env, &mut split.env_remove);
-        // The user may choose certificates while the shell is active.
+        // The user may choose something else while the shell is active.
         if cfg!(target_os = "macos") {
-            let chosen_by = certificates::CHOSEN_BY.map(String::from);
+            let chosen_by = nixpkgs_env::chosen_by().map(String::from);
             split.caller_env_keys.extend(chosen_by);
         }
         Ok(split)
@@ -978,6 +982,8 @@ impl Toolset {
             flake.apply_variables(&mut env, &mut BTreeSet::new())?;
         }
         extend_env(&mut env, compose(false));
+        // Only mise sets it.
+        env.remove(mise_util::user_go::HANDED_ON);
         Ok(env)
     }
 
@@ -1072,25 +1078,59 @@ impl Toolset {
         Ok(())
     }
 
-    /// The certificates of programs from nixpkgs, `nix:` tools and flake shells, for the
+    /// What programs from nixpkgs, `nix:` tools and flake shells, need on macOS, for the
     /// complete environment of a child.
-    pub fn certificates(&self, config: &Arc<Config>) -> certificates::Fallback {
-        let programs = || {
-            self.flake.is_some()
-                || self
-                    .list_current_installed_versions(config)
-                    .iter()
-                    .any(|(backend, _)| backend.get_type() == BackendType::Nix)
-        };
-        certificates::Fallback::new(cfg!(target_os = "macos") && programs())
+    pub fn nixpkgs_fallbacks(&self, config: &Arc<Config>) -> nixpkgs_env::Fallbacks {
+        if !cfg!(target_os = "macos") {
+            return nixpkgs_env::Fallbacks::new(false, std::iter::empty());
+        }
+        let tools = self.list_current_installed_versions(config);
+        let mut slots = (tools.iter())
+            .filter(|(backend, _)| backend.get_type() == BackendType::Nix)
+            .map(|(_, tv)| tv.install_path())
+            .peekable();
+        let programs = self.flake.is_some() || slots.peek().is_some();
+        let shell = self.flake.iter().flat_map(|flake| flake.packages());
+        let packages = slots.flat_map(|slot| crate::backend::nix_backend::tool_packages(&slot));
+        nixpkgs_env::Fallbacks::new(programs, packages.chain(shell))
     }
 
     /// Resolve the complete environment, including tools-aware directives.
     pub async fn final_env(&self, config: &Arc<Config>) -> Result<(EnvMap, EnvResults)> {
         let (mut env, mut env_results) = self.final_env_before_certificates(config).await?;
-        self.certificates(config)
+        self.nixpkgs_fallbacks(config)
             .decide(&mut env, &mut env_results.env_remove);
         Ok((env, env_results))
+    }
+
+    /// What the `tools = true` entries of `config` leave. None if not all of its tools are there,
+    /// or if these entries are off. It has no flake shell and looks up no version online.
+    #[cfg(nix_store)]
+    pub(crate) async fn late_env(config: &Arc<Config>) -> Result<Option<EnvResults>> {
+        let options = crate::toolset::ResolveOptions {
+            offline: true,
+            ..Default::default()
+        };
+        let builder = crate::toolset::ToolsetBuilder::new().with_resolve_options(options);
+        let toolset = builder.build(config).await?;
+        // A request that could not be resolved has no version.
+        let resolved = toolset.versions.values().all(|list| {
+            let requests = list.requests.iter().filter(|tool| tool.is_os_supported());
+            let versions = (list.versions.iter()).filter(|tool| tool.request.is_os_supported());
+            versions.count() >= requests.count()
+        });
+        if *crate::config::env_directive::SKIP_TOOLS_ENV
+            || !resolved
+            || !toolset.list_missing_versions(config).await.is_empty()
+        {
+            return Ok(None);
+        }
+        let late = toolset.final_env(config).await?.1;
+        jdx_err::ensure!(
+            !TOOL_ENV_FAILED.load(Ordering::Relaxed),
+            "a tool can't say which variables it sets"
+        );
+        Ok(Some(late))
     }
 
     /// `final_env` as the env cache keeps it, whose key does not cover the certificates.

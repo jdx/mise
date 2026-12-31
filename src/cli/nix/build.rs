@@ -84,8 +84,10 @@ pub(super) struct Build {
 /// Builder and input permissions shared by packages and applications.
 #[derive(Debug, usage_rs::Args)]
 pub(super) struct Approvals {
-    /// Only use the signed cache: fail, naming what is missing, instead of
-    /// building it. Same as nix.local_builds = false or Nix's --max-jobs 0
+    /// Never build: use the signed cache, and fail, naming what is missing. Like
+    /// nix.local_builds = false. To evaluate the flake, mise still downloads
+    /// pinned sources if it can check their contents, from hosts that the
+    /// flake's code chooses
     #[usage(long)]
     pub(super) no_build: bool,
 
@@ -96,7 +98,7 @@ pub(super) struct Approvals {
     #[usage(long, value_name = "PIN", conflicts = ["no_build", "public_go_module", "go_vendor", "go_toolchain"])]
     allow_shallow_git: Vec<String>,
 
-    /// For local builds, allow this exact public Go module and version
+    /// For local builds, allow only this exact public Go module and version
     /// to be sent to proxy.golang.org for a missing gomod2nix input
     /// or a missing --go-vendor input (.mod and .zip files).
     /// Repeat for each public module and repeat the approvals offline.

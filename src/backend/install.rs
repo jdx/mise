@@ -583,10 +583,12 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         };
         // The store can disappear after the initial health check, including
         // during an always-run hook. Recheck under the same lock as a fresh install.
-        let completion = block_on_lock(|| backend.lock_install_publication())?;
+        let completion = block_on_lock(|| backend.lock_install_publication(Some(&ctx.pr)))?;
         if completion.is_some() {
             backend.verify_install(&ctx, &tv).await?;
         }
+        // Of a mise that was killed after it had replaced this version.
+        previous_install::remove_leftover(backend, &tv.install_path());
         ctx.pr.finish_with_icon(
             message.into(),
             crate::ui::progress_report::ProgressIcon::Skipped,
@@ -673,7 +675,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     if will_uninstall {
         // `--force` and rolling reinstalls skipped the check above.
         if !tree_differs && !known_to_differ(backend, &ctx, &tv) {
-            previous = PreviousInstall::set_aside(backend, &ctx.config, &tv).await;
+            previous = PreviousInstall::set_aside(backend, &ctx.config, &tv).await?;
         }
         if ctx.keep_unless_replaced && previous.is_none() {
             bail!("the installed version could not be put back if the new install failed");
@@ -715,7 +717,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         }
         restored.is_ok()
     };
-    let publication = block_on_lock(|| backend.lock_install_publication())?;
+    let publication = block_on_lock(|| backend.lock_install_publication(Some(&ctx.pr)))?;
     if let Err(e) = backend.create_install_dirs(&tv) {
         if restore_kept_symlink(&tv) {
             backend.settle_restored_install(&ctx, &tv).await;
@@ -787,7 +789,6 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     if let Some(previous) = previous.take() {
         previous.discard();
     }
-    previous_install::remove_leftover(&install_path);
     // A prune scheduled for an earlier copy at this path does not apply to this
     // one, which can stay installed even when a step below fails.
     if let Err(err) = crate::tool_purgatory::forget_path(&install_path) {
@@ -808,7 +809,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     let finished = match backend
         .finish_install_changes(&ctx, &tv)
         .await
-        .and_then(|()| block_on_lock(|| backend.lock_install_publication()))
+        .and_then(|()| block_on_lock(|| backend.lock_install_publication(Some(&ctx.pr))))
     {
         Ok(guard) => {
             _completion = guard;
@@ -832,6 +833,9 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         }
         Err(err) => Err(err),
     };
+    // Not before the marker is gone: deleting can take a while, and a mise that is stopped
+    // meanwhile must not leave the new install incomplete with the old one half deleted.
+    previous_install::remove_leftover(backend, &install_path);
     if let Err(err) = finished {
         // A failed postinstall or verification leaves a half-done install: take
         // it back out of the layout so it is not selected, linked, or taken for

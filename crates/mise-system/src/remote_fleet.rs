@@ -202,8 +202,8 @@ pub async fn copy_prefixed(
 /// the other hosts' jobs keep running.
 async fn write_line(line: Vec<u8>, stream: Stream) -> std::io::Result<()> {
     tokio::task::spawn_blocking(move || match stream {
-        Stream::Stdout => std::io::stdout().lock().write_all(&line),
-        Stream::Stderr => std::io::stderr().lock().write_all(&line),
+        Stream::Stdout => mise_util::output::stdout().write_all(&line),
+        Stream::Stderr => mise_util::output::stderr().write_all(&line),
     })
     .await
     .map_err(std::io::Error::other)?

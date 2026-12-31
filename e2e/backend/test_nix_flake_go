@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# A flake of a trusted project gets its public Go modules without asking, by the rules of the
+# `nix:` tools that mise builds. Nothing is sent for a module that anybody calls private.
+# shellcheck source=e2e/fixtures/nix_flake_go.sh
+source "$ROOT/e2e/fixtures/nix_flake_go.sh"
+
+# Nothing at all happens for a project that nobody trusts.
+untrusted="env -u CI -u GITHUB_ACTIONS -u GITHUB_ACTION MISE_YES=0 MISE_TRUSTED_CONFIG_PATHS=/nonexistent"
+refuses "$untrusted" "untrusted flake project" "${commands[@]}"
+assert_fail "test -e proxy/requests"
+export MISE_TRUSTED_CONFIG_PATHS="$project"
+
+# What the user keeps private.
+refuses "GOPRIVATE=example.org/*,github.com/google/*" "GOPRIVATE says that the Go module $module@$version is private" "${commands[@]}"
+refuses "GONOPROXY=$module" "GONOPROXY says that the Go module $module@$version is private" "mise nix build"
+refuses GOPROXY=off "GOPROXY names off first" "mise nix build"
+refuses GOPROXY=https://goproxy.example "GOPROXY names https://goproxy.example first" "mise nix build"
+refuses GOPROXY=direct "GOPROXY names direct first" "mise nix build"
+echo "GOPRIVATE=github.com/google/*" >goenv
+refuses "GOENV=$PWD/goenv" "GOPRIVATE says that the Go module $module@" "mise nix build"
+refuses "GOPRIVATE=[" "GOPRIVATE" "mise nix build"
+# The project can't allow it, neither here nor in a terminal with `mise activate`.
+printf '[env]\nGOPRIVATE = ""\nGONOPROXY = "none"\nGOPROXY = "https://proxy.golang.org"\nGOENV = "off"\n' >project/mise.toml
+refuses "GOPRIVATE=github.com/google/*" "GOPRIVATE says that the Go module $module@" "mise nix build"
+refuses "GOPROXY=https://goproxy.example" "GOPROXY names https://goproxy.example first" "mise nix build"
+refuses "GOENV=$PWD/goenv" "GOPRIVATE says that the Go module $module@" "mise nix build"
+activated=$(cd project && GOPRIVATE="github.com/google/*" bash -c 'eval "$(mise hook-env -s bash 2>/dev/null)"; echo "[$GOPRIVATE$GONOPROXY]"; mise nix build 2>&1 || true')
+assert_contains "cat <<<'${activated//\'/}'" "[none]"
+assert_contains "cat <<<'${activated//\'/}'" "GOPRIVATE says that the Go module $module@"
+refuses "GOPRIVATE=github.com/google/* mise x --" "GOPRIVATE says that the Go module $module@" "mise nix build"
+# Nor can it undo what the user's own mise config has.
+mkdir -p "$MISE_CONFIG_DIR"
+printf '[env]\nGOPRIVATE = "github.com/google/*"\n' >"$MISE_CONFIG_DIR/config.toml"
+refuses "" "GOPRIVATE in $(shown "$MISE_CONFIG_DIR/config.toml") says that the Go module $module@" "mise nix build"
+rm "$MISE_CONFIG_DIR/config.toml"
+# But it can keep more private, also for a command that starts somewhere else.
+printf '[env]\nGOPRIVATE = "github.com/google/*"\n' >project/mise.toml
+refuses "" "GOPRIVATE in $(shown "$project/mise.toml") says that the Go module $module@" "${commands[@]}"
+refuses "GOPRIVATE=example.org/*" "GOPRIVATE in $(shown "$project/mise.toml") says" "mise nix build"
+assert_fail_contains "mise nix build ./project" "GOPRIVATE in $(shown "$project/mise.toml") says"
+printf '[env]\nGOPRIVATE = { value = "github.com/google/*", tools = true }\n' >project/mise.toml
+refuses "" "GOPRIVATE in $(shown "$project/mise.toml") says" "mise nix build"
+nothing_sent
+
+# Without local builds mise still downloads the sources that a trusted flake pins to evaluate it,
+# but no Go module.
+printf '[flake]\nshell = "default"\n' >project/mise.toml
+for command in "mise nix build --no-build" "mise nix run --no-build" "mise nix dev --no-build -- true" \
+  "MISE_NIX_LOCAL_BUILDS=false mise nix build" "MISE_NIX_LOCAL_BUILDS=false mise env --flake"; do
+  assert_fail_contains "cd project && $command" "local builds are disabled by --no-build"
+done
+assert_fail "cd project && MISE_OFFLINE=1 mise nix build"
+# The prompt never starts a build.
+assert_contains "cd project && mise hook-env -s bash 2>&1" "is not prepared"
+nothing_sent
+
+# With a list, only its modules are allowed.
+assert_fail_contains "cd project && mise nix build --public-go-module example.org/other@v1.0.0" \
+  "requires host approval"
+nothing_sent
+
+# Without a hash nothing could be checked, so no name is sent.
+for hash in "" sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=; do
+  flake sha256-1111
+  sed -i "s|sha256-1111|$hash|" project/default.nix
+  refuses "" "has no real hash (vendorHash is empty or lib.fakeHash)" "mise nix build"
+done
+# The hash of the modules is checked.
+flake sha256-5xyEKZG1fogU7M2y+W6UH5pztscu77ZwIyLdGwMjrdA=
+assert_fail_contains "cd project && mise nix build" "hash mismatch"
+assert_fail "test -e project/result"
+flake
+
+# Now it builds, and says once what it sends.
+: >proxy/requests
+output=$(cd project && GOPRIVATE="example.org/*" mise nix build 2>&1) || fail "$output"
+assert "grep -c 'getting 1 Go module from proxy.golang.org, which learns its name' <<<'${output//\'/}'" "1"
+assert_contains "cat proxy/requests" "proxy.golang.org"
+# Again without a network, and with settings that would not allow it now.
+assert_succeed "cd project && MISE_OFFLINE=1 mise nix build"
+: >proxy/requests
+assert_succeed "cd project && GOPRIVATE='github.com/google/*' mise nix build"
+nothing_sent
+assert_contains "cd project && mise nix run" "# $module $version"
+assert_contains "cd project && MISE_OFFLINE=1 mise nix run" "# $module $version"

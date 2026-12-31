@@ -10,7 +10,8 @@ export MISE_LOCKFILE=1
 sha="$(printf 'a%.0s' {1..40})"
 sha256="$(printf 'a%.0s' {1..64})" # a commit of a SHA-256 repository
 
-# Plays the contents API for one repository, and logs what it is asked for.
+# Plays the contents API for one repository, answers 404 for any other of its
+# owner, and logs what it is asked for.
 export REQUEST_LOG="$PWD/requests.log"
 : >"$REQUEST_LOG"
 start_http_server --handler - <<'PY'
@@ -63,7 +64,7 @@ class Handler(TestHandler):
         self.end_headers()
         self.wfile.write(data)
 PY
-export MISE_URL_REPLACEMENTS="{\"https://api.github.com/repos/org/shared/\": \"http://127.0.0.1:$HTTP_PORT/repos/org/shared/\"}"
+export MISE_URL_REPLACEMENTS="{\"https://api.github.com/repos/org/\": \"http://127.0.0.1:$HTTP_PORT/repos/org/\"}"
 
 mkdir -p proj/.git proj/tools proj/sub outside
 outside="$PWD/outside"

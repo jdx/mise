@@ -316,18 +316,22 @@ pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Whether the name of `file` lets it load: a file of an environment loads only
-/// with that environment active, except that a `conf.d` fragment loads whatever
-/// it is called while `env_conf_d` is off.
-fn loads_by_name(file: &Path, env_conf_d: bool) -> bool {
-    let env = if super::discovery::is_conf_d_file(file) {
+/// The environment that has to be active for `file` to load, by its name. A `conf.d`
+/// fragment loads whatever it is called while `env_conf_d` is off.
+pub(crate) fn environment_by_name(file: &Path, env_conf_d: bool) -> Option<String> {
+    if super::discovery::is_conf_d_file(file) {
         super::discovery::conf_d_file_environment(file)
             .filter(|_| env_conf_d)
             .map(|(env, _)| env.to_string())
     } else {
-        lockfile::extract_env_from_config_path(file)
-    };
-    env.is_none_or(|env| crate::env::MISE_ENV_WITH_AUTO.contains(&env))
+        lockfile::environment_in_name(file)
+    }
+}
+
+/// Whether the name of `file` lets it load with the active environments.
+fn loads_by_name(file: &Path, env_conf_d: bool) -> bool {
+    environment_by_name(file, env_conf_d)
+        .is_none_or(|env| crate::env::MISE_ENV_WITH_AUTO.contains(&env))
 }
 
 /// Whether a run in the project of `path` would load other configs for its

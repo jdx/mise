@@ -111,10 +111,14 @@ pub fn resolve_host(config: &Arc<Config>, on: &str) -> Result<RemoteHost> {
     let mut inventory = crate::system::remote::hosts_from_config(config.as_ref(), &[])?;
     let host = match inventory.shift_remove(on) {
         Some(host) => host,
-        None => crate::system::remote::ad_hoc_host(on, std::env::current_dir()?, &[])
-            .wrap_err_with(|| {
-                format!("--on {on:?} is neither an inventory host nor an SSH destination")
-            })?,
+        None => {
+            let mut host = crate::system::remote::ad_hoc_host(on, std::env::current_dir()?, &[])
+                .wrap_err_with(|| {
+                    format!("--on {on:?} is neither an inventory host nor an SSH destination")
+                })?;
+            host.ssh_config = crate::system::remote::ssh_config_from_config(config.as_ref())?;
+            host
+        }
     };
     TaskHost::validate(&host)
         .wrap_err_with(|| format!("remote host '{}' is invalid", host.name))?;

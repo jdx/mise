@@ -92,6 +92,8 @@ pub struct InstallOptions {
     /// Task-only tools resolved while a run is active must leave the live config
     /// alone because sibling tasks may still be using it.
     pub reload_config: bool,
+    /// This is `mise install`, not another command that installs what it needs.
+    pub mise_install: bool,
 }
 
 impl Default for InstallOptions {
@@ -121,6 +123,7 @@ impl Default for InstallOptions {
             explicit_yes: Settings::cli_yes(),
             ignore_tool_config_locked: false,
             reload_config: true,
+            mise_install: false,
         }
     }
 }

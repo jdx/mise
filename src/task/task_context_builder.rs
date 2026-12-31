@@ -288,8 +288,14 @@ impl TaskContextBuilder {
                 Box::pin(self.toolset_backend_aliases(config, task, task_cf)).await?;
             task_tool_scope::apply(config, task, &task_aliases, tools, &mut toolset);
         }
+        // The view knows the environments of `mise_env`, which the command to add an entry names.
+        let task_cf = task_cf.filter(|_| task.cf.is_some());
+        let view = match Self::toolset_hierarchy(config, task, task_cf) {
+            Some((_, dir)) => Box::pin(Self::environment_view(config, task, &dir)).await?,
+            None => None,
+        };
         toolset
-            .require_lock_entries(config, |_| true)
+            .require_lock_entries(view.as_ref().unwrap_or(config), |_| true)
             .wrap_err_with(|| format!("cannot run task {}", task.name))?;
         Ok(toolset)
     }

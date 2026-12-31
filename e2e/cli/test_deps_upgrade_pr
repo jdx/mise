@@ -427,6 +427,30 @@ git reset -q --hard FETCH_HEAD
 assert_contains "mise deps upgrade hex --pr --pr-branch mise/deps-ahead 2>&1" "commits besides mise's"
 assert_not_contains "grep '\"PATCH\"' $API_LOG" '/pulls/4'
 
+# Without a provider, the ones the project lists share one pull request. The
+# same goes for `mise upgrade --deps`, which also keeps its token from arbitre.
+cat >>mise.toml <<'TOML'
+
+[deps]
+upgrade_providers = ["github-actions", "hex"]
+TOML
+echo start >mix.lock
+git commit -qam "list the providers"
+git push -q "$REMOTE" HEAD:main
+mise trust -q
+for listed in "deps upgrade --pr" "upgrade --deps --pr --pr-branch mise/listed"; do
+  assert_contains "mise $listed" "https://github.example/acme/app/pull/"
+done
+for branch in mise/deps mise/listed; do
+  assert "git -C $REMOTE diff --name-only main $branch" ".github/workflows/actions.lock
+.github/workflows/ci.yaml
+mix.lock"
+  assert_contains "git -C $REMOTE log -1 --format=%b $branch" "- owner/test: v1.2 -> v1.3"
+done
+assert "git -C $REMOTE log -1 --format=%s mise/deps" "Update project dependencies"
+assert "cat mix.lock" "start"
+assert_empty "git status --porcelain"
+
 # A group with bump that takes npm whole refreshes the lockfile and raises the
 # requirement in one pull request, which may change the manifest the refresh
 # reads.
@@ -940,3 +964,23 @@ human merge -q --no-edit origin/main
 human push -q origin "multi:$branch"
 assert "git -C $REMOTE diff --name-only main $branch" "moved.lock"
 assert_contains "FIRST=1 $multi" "still has updates that are not on main"
+
+# --all puts every provider's update in one pull request, on a branch of its own.
+cat >mise.toml <<'TOML'
+[env]
+_.path = ["./bin"]
+
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = "echo everything >mix.lock"
+TOML
+printf 'jobs:\n  test:\n    steps:\n      - uses: owner/test@v1.2\n' >.github/workflows/ci.yaml
+git rm -q --ignore-unmatch flake.nix flake.lock
+on_main "start over for --all"
+assert_contains "mise deps upgrade --all --pr 2>&1" "https://github.example/acme/app/pull/"
+assert "git -C $REMOTE diff --name-only main mise/all-deps" ".github/workflows/actions.lock
+.github/workflows/ci.yaml
+mix.lock"
+assert "git -C $REMOTE show mise/all-deps:mix.lock" "everything"
+assert "git -C $REMOTE log -1 --format=%s mise/all-deps" "Update project dependencies"
+assert_empty "git status --porcelain"

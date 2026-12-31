@@ -47,11 +47,18 @@ Each key under `[bootstrap.settings.macos.power]` is a setting that
 `pmset -a` takes, and its value is a number or a boolean. `true` and `false`
 are written as `1` and `0`.
 
-mise reads `pmset -g custom` and sets only the values that differ, with one
-`pmset -a` command for every power source. A laptop has separate battery and
-AC settings, and status shows both when they disagree. A setting that the
-hardware does not support is not listed by `pmset -g custom`, so status reports
-it as `unset` and every apply sets it again.
+mise reads the current values with `pmset -g custom` and sets only the ones that
+differ, with one `pmset -a` command for every power source. A laptop has
+separate battery and AC settings, and status shows both when they disagree.
+`disablesleep` has one value for the whole Mac, which mise reads from the
+`SleepDisabled` line of `pmset -g`; without that line, it is `0`.
+
+One config can cover Macs with different hardware. Status reports a setting
+this Mac does not have, such as `autorestart` on a MacBook, as `unsupported`,
+and apply leaves it out. mise decides this only for settings that `pmset -g cap`
+lists on every Mac that has them. Any other setting that `pmset -g custom` does
+not list, such as `lowpowermode`, is reported as `unset`, and every apply sets
+it again.
 
 ```sh
 mise bootstrap macos defaults apply --dry-run

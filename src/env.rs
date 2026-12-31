@@ -89,10 +89,34 @@ pub static MISE_ENV: Lazy<Vec<String>> = Lazy::new(|| environment(&ARGS.read().u
 /// global or system miserc: the platform files it loads, such as
 /// `~/.config/mise/config.linux.toml`, may hold settings like `paranoid`.
 pub(crate) fn auto_env_setting() -> Option<bool> {
+    auto_env_setting_with(miserc::get_auto_env())
+}
+
+fn auto_env_setting_with(miserc: Option<bool>) -> Option<bool> {
     var_bool("MISE_AUTO_ENV").or_else(|| match miserc::get_global_auto_env() {
         Some(true) => Some(true),
-        _ => miserc::get_auto_env(),
+        _ => miserc,
     })
+}
+
+/// [`MISE_ENV_WITH_AUTO`] of a run from `dir` in which the user selects `names`, or nothing.
+pub(crate) fn environments_in(dir: &Path, names: Option<&[String]>) -> Vec<String> {
+    let (names, auto_env) = miserc::environments_in(dir, names.map(<[_]>::to_vec));
+    with_auto(&names, auto_env_setting_with(auto_env))
+}
+
+/// `names` after the platform environments they leave unnamed, if `auto_env` is on.
+fn with_auto(names: &[String], auto_env: Option<bool>) -> Vec<String> {
+    let auto_env = auto_env.unwrap_or_else(|| auto_env_default_for_version(&crate::version::V));
+    let auto = if auto_env {
+        platform_env_names()
+    } else {
+        vec![]
+    };
+    auto.into_iter()
+        .filter(|name| !names.contains(name))
+        .chain(names.iter().cloned())
+        .collect()
 }
 
 /// The tri-state env_conf_d setting: MISE_ENV_CONF_D env var > .miserc.toml > unset.
@@ -243,7 +267,7 @@ pub(crate) static MISE_ENV_WITH_AUTO: Lazy<Vec<String>> = Lazy::new(|| {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TaskEnvironments {
     /// The names as written in `mise_env`.
-    selected: Vec<String>,
+    pub(crate) selected: Vec<String>,
     /// `selected` with env sets expanded: what `MISE_ENV` holds.
     pub(crate) names: Vec<String>,
     /// Auto platform environments followed by `names`; see [`MISE_ENV_WITH_AUTO`].
@@ -271,17 +295,7 @@ impl TaskEnvironments {
 
     fn select(selected: Vec<String>, auto_env: Option<bool>) -> Self {
         let names = miserc::expand_env_sets(selected.clone());
-        let auto_env = auto_env.unwrap_or_else(|| auto_env_default_for_version(&crate::version::V));
-        let auto = if auto_env {
-            platform_env_names()
-        } else {
-            vec![]
-        };
-        let with_auto = auto
-            .into_iter()
-            .filter(|name| !names.contains(name))
-            .chain(names.iter().cloned())
-            .collect();
+        let with_auto = with_auto(&names, auto_env);
         Self {
             selected,
             names,

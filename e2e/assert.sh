@@ -171,6 +171,39 @@ start_http_server() {
   fail "HTTP test server did not listen within 30s"
 }
 
+# Answer mise's lookups of GitHub commits and refs from
+# e2e/fixtures/github_commits/answers.jsonl, so that a run does not spend
+# GitHub's rate limit on commits that do not change. Everything else still goes
+# to GitHub, and with TEST_ALL=1, which release runs set, these lookups do too,
+# which shows when a saved answer is no longer what GitHub says.
+#
+# The test fails when it asks for something that is not saved, also where it
+# expects a command to fail.
+use_saved_github_commits() {
+  [[ ${TEST_ALL:-0} != 1 ]] || return 0
+  SAVED_GITHUB_MISSING="$(mktemp "${TMPDIR:-/tmp}/github-missing.XXXXXX")"
+  start_http_server --handler "$TEST_ROOT/fixtures/github_commits/server.py" "$SAVED_GITHUB_MISSING"
+  export MISE_URL_REPLACEMENTS="{\"regex:^https://api[.]github[.]com/(repos/[^/]+/[^/]+/(commits|git/matching-refs)[/?].*)\": \"http://127.0.0.1:$HTTP_PORT/\$1\"}"
+  trap fail_on_missing_github_answers EXIT
+}
+
+fail_on_missing_github_answers() {
+  local exit_status=$?
+  if [[ -s $SAVED_GITHUB_MISSING ]]; then
+    fail "no saved answer from GitHub for: $(sort -u "$SAVED_GITHUB_MISSING" | tr '\n' ' '). Add it with: python3 e2e/fixtures/github_commits/update.py PATH..."
+  fi
+  exit "$exit_status"
+}
+
+# Answer mise's GitHub API requests about a made-up repository, given as
+# OWNER/REPO, with a 404 from a local server, as GitHub would.
+github_has_no_repo() {
+  local empty
+  empty="$(mktemp -d "${TMPDIR:-/tmp}/no-repo.XXXXXX")"
+  start_http_server --dir "$empty"
+  export MISE_URL_REPLACEMENTS="{\"https://api.github.com/repos/$1/\": \"http://127.0.0.1:$HTTP_PORT/repos/$1/\"}"
+}
+
 # Safeguard against running the test directly, which would execute in the actual user home
 [[ -n ${TEST_NAME:-} ]] || fail "tests should be called using run_test"
 

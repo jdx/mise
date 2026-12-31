@@ -3904,19 +3904,36 @@ fn points_at_same_file(target: &Path, source: &Path) -> bool {
     }
 }
 
-/// Directory links at or beneath a symlink-each entry's target that resolve
-/// into the entry's own source tree, outermost first. GNU Stow leaves these
-/// when it folds a directory: `~/.config/kitty -> <package>/.config/kitty`.
-/// Each is paired with whether it reaches the source directory at its own
-/// place in the tree, which apply replaces with a real directory of links
-/// (as Stow unfolds). Writing a link through one would replace the source
-/// file it reaches with a link to itself.
+/// Directory links at or beneath the target of a symlink-each entry or a
+/// directory copy that resolve into the entry's own source tree, outermost
+/// first. GNU Stow leaves these when it folds a directory:
+/// `~/.config/kitty -> <package>/.config/kitty`. So does an entry that was
+/// `symlink` before. Each is paired with whether it reaches the source
+/// directory at its own place in the tree, which apply replaces with a real
+/// directory of links or copies (as Stow unfolds). Writing through one would
+/// change the source: a link would replace the source file it reaches with a
+/// link to itself.
 pub(crate) fn folded_source_links(req: &FileRequest) -> Result<Vec<(PathBuf, bool)>> {
     let Ok(source_root) = dunce::canonicalize(&req.source) else {
         return Ok(vec![]);
     };
+    if !source_root.is_dir() {
+        return Ok(vec![]);
+    }
     let mut seen = HashSet::new();
     let mut found: Vec<(PathBuf, bool)> = vec![];
+    let mut check = |target_dir: &Path, source_dir: &Path| {
+        if file::is_symlink_or_junction(target_dir)
+            && let Ok(resolved) = dunce::canonicalize(target_dir)
+            && resolved.starts_with(&source_root)
+        {
+            let at_its_place = dunce::canonicalize(source_dir).is_ok_and(|dir| dir == resolved);
+            found.push((target_dir.to_path_buf(), at_its_place));
+        }
+    };
+    // the target itself, also when the source has no file to deploy
+    check(&req.target, &req.source);
+    seen.insert(req.target.clone());
     for (source, target) in walk_source_files(req)? {
         // the source path has as many components as the target path beneath
         // the entry (dot_prefix renames, never adds or drops one)
@@ -3924,16 +3941,7 @@ pub(crate) fn folded_source_links(req: &FileRequest) -> Result<Vec<(PathBuf, boo
             if !target_dir.starts_with(&req.target) || !seen.insert(target_dir.to_path_buf()) {
                 break;
             }
-            if file::is_symlink_or_junction(target_dir)
-                && let Ok(resolved) = dunce::canonicalize(target_dir)
-                && resolved.starts_with(&source_root)
-            {
-                let at_its_place = dunce::canonicalize(source_dir).is_ok_and(|dir| dir == resolved);
-                found.push((target_dir.to_path_buf(), at_its_place));
-            }
-            if target_dir == req.target {
-                break;
-            }
+            check(target_dir, source_dir);
         }
     }
     // a link beneath another one is reached through it, and goes with it
@@ -3988,8 +3996,13 @@ fn unfold_links(
 /// would make apply rewrite source files, so it is never `--force`-able.
 fn misplaced_source_link(req: &FileRequest, links: &[(PathBuf, bool)]) -> Result<()> {
     if let Some((link, _)) = links.iter().find(|(_, at_its_place)| !at_its_place) {
+        let verb = if req.mode == FileMode::Copy {
+            "copy"
+        } else {
+            "link"
+        };
         bail!(
-            "{} is a link into {}, but not to the directory that belongs there; remove it so mise can link the files beneath it",
+            "{} is a link into {}, but not to the directory that belongs there; remove it so mise can {verb} the files beneath it",
             link.display_user(),
             req.source.display_user()
         );
@@ -4072,6 +4085,18 @@ fn check_symlink_each(req: &FileRequest) -> Result<FileState> {
     }
 }
 
+/// An error when a file the directory copy `req` places cannot be opened.
+/// Asked before a link is replaced with a directory: the link shows the
+/// application its files, which a copy that then fails would not.
+fn ensure_sources_copyable(req: &FileRequest) -> Result<()> {
+    for (source, target) in walk_source_files(req)? {
+        if copy_kind(req, &source)? == CopyKind::Content {
+            CopySource::open(&source, &target)?;
+        }
+    }
+    Ok(())
+}
+
 fn check_copy(source: &Path, target: &Path) -> Result<FileState> {
     check_content(target, &file::read(source)?)
 }
@@ -4081,6 +4106,7 @@ fn check_copy(source: &Path, target: &Path) -> Result<FileState> {
 /// symlink-each
 fn check_copy_dir(req: &FileRequest) -> Result<FileState> {
     if let Some(link) = outgrown_links(req)?.first() {
+        ensure_sources_copyable(req)?;
         return Ok(FileState::Differs(outgrown_reason(link)));
     }
     if !req.target.exists() {
@@ -6525,6 +6551,26 @@ fn link_in_place(target: &Path, text: &Path) -> bool {
     link_holds(target, text) && !file::symlink_needs_retype(target)
 }
 
+/// The links apply replaces with a directory before it writes `req`: those of
+/// [`recorded_outgrown_links`], and for a directory copy also the links that
+/// lead to the source directory they stand in for (see
+/// [`folded_source_links`]), such as the one the entry made as a `symlink`.
+/// Through those, the target always matches and is never a copy. An error when
+/// a link leads to another place in the source, which must not be written to.
+pub(crate) fn outgrown_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
+    let mut links = recorded_outgrown_links(req)?;
+    if req.mode != FileMode::Copy || !req.source.is_dir() {
+        return Ok(links);
+    }
+    let mut folded = folded_source_links(req)?;
+    folded.retain(|(link, _)| !is_beneath(link, &links));
+    misplaced_source_link(req, &folded)?;
+    // a link seen through one of these goes with it
+    links.retain(|link| !folded.iter().any(|(outer, _)| link.starts_with(outer)));
+    links.extend(folded.into_iter().map(|(link, _)| link));
+    Ok(links)
+}
+
 /// Links an earlier apply recreated where `req` now needs a directory, for
 /// `req` itself or for an entry or group whose place it took. A file placed
 /// below one would be written through it, into wherever it points, so apply
@@ -6539,7 +6585,7 @@ fn link_in_place(target: &Path, text: &Path) -> bool {
 ///
 /// The links are spelled as `req` spells them: on Windows, a config may name a
 /// directory in another case than it did when the link was recorded.
-pub(crate) fn outgrown_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
+fn recorded_outgrown_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
     let walks = req.mode == FileMode::Copy && req.source.is_dir();
     let links_each = req.mode == FileMode::SymlinkEach && req.source.is_dir();
     // most of these entries have no link above them, which is quick to see
@@ -7533,9 +7579,9 @@ fn unrecoverable_overwrites(config: &Config, plan: &ApplyPlan<'_>) -> Result<Vec
     // and not for an apply that overwrites nothing
     let mut tracked: Option<crate::history::tracked::TrackedSet> = None;
     // history keeps the path: covered by an entry and not left out by an
-    // exclude rule, and history is on
+    // exclude rule, and this run records history
     let mut is_tracked = |path: &Path| -> Result<bool> {
-        if !Settings::get().history.enabled {
+        if !crate::history::config::can_record() {
             return Ok(false);
         }
         if tracked.is_none() {
@@ -7903,7 +7949,12 @@ fn execute_layer(
                     .and_then(|()| unfold_source_links(req, written)),
                 FileMode::Absent => Ok(()),
                 _ if removes_target(req, rendered.as_deref()) => Ok(()),
-                _ => outgrown_links(req).and_then(|links| unfold_links(links, written)),
+                _ => outgrown_links(req).and_then(|links| {
+                    if !links.is_empty() && shares_target(req) {
+                        ensure_sources_copyable(req)?;
+                    }
+                    unfold_links(links, written)
+                }),
             };
             let unfolded = written[unfolded..].to_vec();
             if records_created_dirs(req) {
@@ -8781,7 +8832,13 @@ fn plan_unapply_one<'a>(
         bail!("{reason}");
     }
     // what is seen through a link apply has yet to replace is not mise's
-    let outgrown = outgrown_links(req)?;
+    // (a link at a walked directory's target is removed whole or not at all)
+    let target_is_link = file::is_symlink_or_junction(&req.target);
+    let outgrown = if target_is_link && walks_source_dir(req) {
+        vec![]
+    } else {
+        outgrown_links(req)?
+    };
     if records_created_dirs(req)
         && (!req.target.exists() && !req.target.is_symlink() || !outgrown.is_empty())
     {
@@ -8852,7 +8909,7 @@ fn plan_unapply_one<'a>(
             }
         }
         FileMode::Copy | FileMode::SymlinkEach if req.source.is_dir() => {
-            if req.target.is_symlink() || (req.target.exists() && !req.target.is_dir()) {
+            if target_is_link || (req.target.exists() && !req.target.is_dir()) {
                 if opts.force {
                     paths.insert(req.target.clone(), ());
                 } else {
@@ -12667,6 +12724,46 @@ source = "oldrc""#,
         assert_eq!(target.parent(), Some(Path::new("/home/me/.config/app")));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn directory_copy_replaces_only_links_to_its_own_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        let elsewhere = dir.path().join("elsewhere");
+        for name in ["sub", "other"] {
+            file::create_dir_all(source.join(name))?;
+            file::write(source.join(name).join("f"), name)?;
+        }
+        file::create_dir_all(elsewhere.join("sub"))?;
+        let req = link_req(&source, &target, FileMode::Copy);
+
+        // the whole directory, as `symlink` leaves it
+        std::os::unix::fs::symlink(&source, &target)?;
+        assert_eq!(outgrown_links(&req)?, vec![target.clone()]);
+        assert!(matches!(check_copy_dir(&req)?, FileState::Differs(_)));
+        assert!(find_conflicts(&req)?.is_empty());
+
+        // a link to somewhere else is the user's
+        file::remove_file(&target)?;
+        std::os::unix::fs::symlink(&elsewhere, &target)?;
+        assert!(outgrown_links(&req)?.is_empty());
+
+        // beneath the target, at its place and not
+        file::remove_file(&target)?;
+        file::create_dir_all(&target)?;
+        std::os::unix::fs::symlink(source.join("sub"), target.join("sub"))?;
+        assert_eq!(outgrown_links(&req)?, vec![target.join("sub")]);
+        std::os::unix::fs::symlink(source.join("sub"), target.join("other"))?;
+        let err = check_copy_dir(&req).unwrap_err().to_string();
+        assert!(
+            err.contains("not to the directory that belongs there"),
+            "{err}"
+        );
+        assert!(err.contains("so mise can copy the files"), "{err}");
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[test]
     fn test_windows_separator_wildcard_expansion() {
@@ -12806,6 +12903,7 @@ source = "oldrc""#,
     #[test]
     fn apply_one_keeps_what_it_replaces_and_names_repointed_links() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _backups = crate::apply_backup::RemoveBackups;
         let source = dir.path().join("source");
         file::create_dir_all(&source)?;
         file::write(source.join("conf"), "managed")?;
@@ -15812,6 +15910,7 @@ source = "oldrc""#,
     fn an_unreadable_target_is_a_conflict_force_can_clear() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir()?;
+        let _backups = crate::apply_backup::RemoveBackups;
         let req = template_req(dir.path(), true)?;
         file::write(&req.target, "work = true\n")?;
         save_target_state(&req, "work = true\n");

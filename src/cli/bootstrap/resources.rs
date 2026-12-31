@@ -143,8 +143,14 @@ struct BootstrapFilesApply {
 }
 
 /// Show the state of the configured system files and directories
+///
+/// Also lists each `on_change` command that is due with the action `run`:
+/// its file or directory would change, or an earlier apply changed it and not
+/// all of its commands have succeeded since. They all run again then, also the
+/// ones that did succeed.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
+    verbatim_doc_comment,
     example(
         "mise bootstrap files status",
         help = "Show the state of configured system files and directories"
@@ -159,7 +165,7 @@ struct BootstrapFilesStatus {
     #[usage(long, short = 'J')]
     json: bool,
 
-    /// Exit with status 1 if any file or directory differs from the config (all are still listed)
+    /// Exit with status 1 if any file or directory differs from the config or an `on_change` command is due (all are still listed)
     #[usage(long)]
     missing: bool,
 
@@ -530,6 +536,10 @@ struct BootstrapComposeApply {
     /// Skip the confirmation prompt
     #[usage(long, short)]
     yes: bool,
+
+    /// Prompt securely for missing bootstrap secret inputs
+    #[usage(long)]
+    prompt_secrets: bool,
 }
 
 /// Show the state of Docker Compose projects from `[bootstrap.compose]`
@@ -552,13 +562,18 @@ struct BootstrapComposeStatus {
     /// Exit with status 1 if any Compose project differs from the config (all are still listed)
     #[usage(long)]
     missing: bool,
+
+    /// Prompt securely for missing bootstrap secret inputs
+    #[usage(long)]
+    prompt_secrets: bool,
 }
 
 /// Inspect bootstrap secret inputs without revealing their values
 ///
 /// Secret inputs are values declared in `[bootstrap.secrets]` that file and
-/// dotfile templates read with `secret()`. mise reads them from environment
-/// variables, or prompts for missing ones with `--prompt-secrets`.
+/// dotfile templates read with `secret()`, and Compose projects list in
+/// `secrets`. mise reads them from environment variables or fnox, or prompts
+/// for missing ones with `--prompt-secrets`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
 pub(super) struct BootstrapSecrets {
@@ -637,6 +652,7 @@ impl BootstrapSshApply {
 
 impl BootstrapSshStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let requests = system::ssh::requests_from_config(&config)?;
         system::ssh::warn_about_current(&requests);
@@ -699,6 +715,7 @@ impl BootstrapAccountsApply {
 
 impl BootstrapAccountsStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let requests = system::accounts::requests_from_config(&config)?;
         let resources = system::accounts::plans(&requests);
@@ -847,6 +864,7 @@ impl BootstrapFilesApply {
 
 impl BootstrapFilesStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         let (files, directories, mut unavailable) =
@@ -867,6 +885,13 @@ impl BootstrapFilesStatus {
         )?;
         resources.extend(file_plans);
         resources.append(&mut unavailable);
+        resources.extend(system::on_change::plans(
+            &config,
+            &files,
+            &directories,
+            system::managed_files::ApplyBatches::One,
+            super::bootstrap_hooks_enabled(),
+        )?);
         let missing = resources
             .iter()
             .any(|resource| resource.action != system::resources::ResourceAction::Noop);
@@ -1060,6 +1085,7 @@ pub(super) async fn apply_user_services(
 
 impl BootstrapServicesStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let requests = system::services::requests_from_config(&config)?;
         let mut resources = system::services::plans_with_notifications(
@@ -1125,6 +1151,7 @@ impl BootstrapFirewallApply {
 
 impl BootstrapFirewallStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         // without a firewall section, a firewall still on record gets a row
         let resources = match system::firewall::status_request_from_config(&config)? {
@@ -1175,15 +1202,22 @@ impl BootstrapComposeApply {
 
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
-        let requests = system::compose::requests_from_config(&config)?;
+        let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
+        let mut requests = system::compose::prepare_requests_from_config(&config)?;
+        if !self.dry_run {
+            system::compose::preflight_secrets(&config, &secrets, &requests)?;
+        }
+        system::compose::inspect_requests(&config, &secrets, &mut requests);
         system::compose::apply(&requests, self.dry_run, self.yes)
     }
 }
 
 impl BootstrapComposeStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
-        let requests = system::compose::requests_from_config(&config)?;
+        let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
+        let requests = system::compose::requests_from_config(&config, &secrets)?;
         let resources = system::compose::plans(&requests, false);
         let missing = resources
             .iter()
@@ -1221,6 +1255,7 @@ impl BootstrapSecrets {
 
 impl BootstrapSecretsStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let statuses = system::secrets::statuses(&config)?;
         let unavailable = statuses.iter().any(|status| !status.state.is_usable());

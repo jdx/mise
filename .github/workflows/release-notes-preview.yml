@@ -25,6 +25,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      id-token: write # signs in to Claude
       pull-requests: read
     steps:
       # communique picks the previous release from the tags reachable from
@@ -33,9 +34,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         with:
-          min_version: 2026.12.15
           install_args: communique
           github_token: ${{ github.token }}
       - name: Generate release notes
@@ -50,5 +50,7 @@ jobs:
             cat "$RUNNER_TEMP/release-coverage.md"
           } >> "$GITHUB_STEP_SUMMARY"
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # The rule only accepts this workflow on main.
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           GITHUB_TOKEN: ${{ github.token }}

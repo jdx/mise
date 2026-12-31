@@ -216,12 +216,17 @@
               "description": "what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command"
             },
             "run_as": {
-              "description": "account the hook runs as when root runs `mise bootstrap`; without it, the hook runs as root there",
+              "description": "account the hook runs as; without it, the hook runs as the user running mise",
               "oneOf": [
                 {
                   "type": "string",
-                  "description": "the account that pull mode acts for (`mise bootstrap pull install --user`); a run by that account itself needs no switch",
+                  "description": "when root runs `mise bootstrap`, the account that pull mode acts for (`mise bootstrap pull install --user`); a run by that account itself needs no switch",
                   "const": "bootstrap-user"
+                },
+                {
+                  "type": "string",
+                  "description": "root, through sudo, run0 or doas unless mise already runs as root; Windows ignores it",
+                  "const": "root"
                 }
               ]
             }
@@ -2851,7 +2856,7 @@
             },
             "system_store": {
               "default": false,
-              "description": "Use a /nix/store set up for you with `mise nix store setup` for flake commands, with no relocation.",
+              "description": "Use a /nix/store set up for you with `mise nix store setup` for `mise nix dev` and, on Linux, `mise nix run --sandbox`, with no relocation.",
               "type": "boolean"
             }
           }
@@ -5194,11 +5199,6 @@
         },
         {
           "properties": {
-            "hide": false,
-            "interactive": false,
-            "quiet": false,
-            "raw": false,
-            "raw_args": false,
             "secrets": false
           }
         }
@@ -7769,6 +7769,13 @@
                     "pattern": "^[Pp][Aa][Tt][Hh]$"
                   }
                 }
+              },
+              "sources": {
+                "type": "array",
+                "description": "files the script depends on besides the executable, as paths or glob patterns relative to the config root: mise runs the command again when one is changed, added or removed (entries starting with `!` are excluded; use `\\!` to escape a literal `!` prefix)",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "required": ["run"]
@@ -7987,6 +7994,13 @@
         "disable": {
           "type": "array",
           "description": "Disable specific deps providers",
+          "items": {
+            "type": "string"
+          }
+        },
+        "upgrade_providers": {
+          "type": "array",
+          "description": "Providers `mise deps upgrade` runs when it names none, such as \"npm\" or \"github-actions\", instead of the detected ones",
           "items": {
             "type": "string"
           }
@@ -9880,7 +9894,7 @@
               },
               "on_change": {
                 "description": "command or commands to run after mise changes this file; a command that has not succeeded runs again on the next apply",
-                "anyOf": [
+                "oneOf": [
                   {
                     "type": "string"
                   },
@@ -9889,6 +9903,37 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "run": {
+                        "description": "shell command or commands to run in order, with the default inline shell; Tera templates are rendered first",
+                        "oneOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "run_as": {
+                        "description": "account the commands run as; without it, they run as the user running mise",
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "description": "root, through sudo, run0 or doas unless mise already runs as root; Windows ignores it",
+                            "const": "root"
+                          }
+                        ]
+                      }
+                    },
+                    "required": ["run"]
                   }
                 ]
               },
@@ -10077,7 +10122,7 @@
               },
               "on_change": {
                 "description": "command or commands to run after mise changes this directory; a command that has not succeeded runs again on the next apply",
-                "anyOf": [
+                "oneOf": [
                   {
                     "type": "string"
                   },
@@ -10086,6 +10131,37 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "run": {
+                        "description": "shell command or commands to run in order, with the default inline shell; Tera templates are rendered first",
+                        "oneOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "run_as": {
+                        "description": "account the commands run as; without it, they run as the user running mise",
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "description": "root, through sudo, run0 or doas unless mise already runs as root; Windows ignores it",
+                            "const": "root"
+                          }
+                        ]
+                      }
+                    },
+                    "required": ["run"]
                   }
                 ]
               },
@@ -10131,6 +10207,10 @@
             "source": {
               "type": "string",
               "description": "local project directory sent to inventory hosts"
+            },
+            "ssh_config": {
+              "type": "string",
+              "description": "OpenSSH client config file passed with `-F`, read instead of `~/.ssh/config` and the system-wide file"
             },
             "mise_env": {
               "type": "array",
@@ -10190,6 +10270,10 @@
                   "identity_file": {
                     "type": "string",
                     "description": "SSH identity file"
+                  },
+                  "ssh_config": {
+                    "type": "string",
+                    "description": "OpenSSH client config file for this host, replacing `[bootstrap.remote] ssh_config`"
                   },
                   "source": {
                     "type": "string",
@@ -10676,6 +10760,13 @@
               "env_files": {
                 "type": "array",
                 "description": "environment file paths relative to project_dir unless absolute",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "secrets": {
+                "type": "array",
+                "description": "names of [bootstrap.secrets] inputs that mise sets in the environment of this project's\nCompose commands, each in the variable its `env` names",
                 "items": {
                   "type": "string"
                 }
@@ -12622,11 +12713,16 @@
                   },
                   "fnox": {
                     "type": "string",
-                    "description": "name of a fnox secret to fetch with `fnox get` when the environment variable is unset, or is\nempty without `allow_empty`; fnox runs only when a template needs the value"
+                    "description": "name of a fnox secret to fetch with `fnox get` when the environment variable is unset, or is\nempty without `allow_empty`; fnox runs only when a template or Compose project needs the value"
                   },
                   "fnox_profile": {
                     "type": "string",
                     "description": "fnox profile for `fnox`; defaults to FNOX_PROFILE, then \"default\""
+                  },
+                  "fnox_dir": {
+                    "type": "string",
+                    "description": "directory where fnox looks for `fnox.toml`, relative to the config root unless absolute or\nunder `~/`; defaults to the config root",
+                    "minLength": 1
                   }
                 },
                 "required": ["env"],
@@ -13944,6 +14040,49 @@
           "type": "string",
           "description": "only upgrade to releases older than this duration (7d) or published before this date, in every group that does not set its own"
         },
+        "schedule": {
+          "description": "the days, in UTC, on which `mise upgrade --pr` runs the regular updates of every group that does not set its own schedule: \"daily\", a day such as \"monday\", or a list of days. On the other days a group takes only security fixes. An empty list leaves only those. A group that --group names runs on any day",
+          "default": "daily",
+          "oneOf": [
+            {
+              "type": "string",
+              "description": "a day of the week in UTC, or \"daily\" for all of them",
+              "enum": [
+                "daily",
+                "monday",
+                "tuesday",
+                "wednesday",
+                "thursday",
+                "friday",
+                "saturday",
+                "sunday"
+              ]
+            },
+            {
+              "type": "array",
+              "description": "each day in the list; none when it is empty",
+              "items": {
+                "type": "string",
+                "description": "a day of the week in UTC, or \"daily\" for all of them",
+                "enum": [
+                  "daily",
+                  "monday",
+                  "tuesday",
+                  "wednesday",
+                  "thursday",
+                  "friday",
+                  "saturday",
+                  "sunday"
+                ]
+              }
+            }
+          ]
+        },
+        "security": {
+          "type": "boolean",
+          "description": "on the days a group's schedule leaves out, open a pull request with only the updates that fix a known vulnerability; set to false to do nothing on those days",
+          "default": true
+        },
         "branch_prefix": {
           "type": "string",
           "description": "what each group's branch name starts with; the group's name follows it",
@@ -13968,7 +14107,7 @@
         },
         "automerge_breaking": {
           "type": "boolean",
-          "description": "also turn on auto-merge for the pull request of each breaking update that breaking = \"separate\" splits off, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review",
+          "description": "also turn on auto-merge for pull requests with an update its provider calls breaking, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review",
           "default": false
         },
         "release_notes": {
@@ -14006,10 +14145,56 @@
                   "type": "string"
                 }
               },
+              "schedule": {
+                "description": "the days, in UTC, on which `mise upgrade --pr` runs this group's regular updates: \"daily\", a day such as \"monday\", or a list of days; overrides upgrade_prs.schedule",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "description": "a day of the week in UTC, or \"daily\" for all of them",
+                    "enum": [
+                      "daily",
+                      "monday",
+                      "tuesday",
+                      "wednesday",
+                      "thursday",
+                      "friday",
+                      "saturday",
+                      "sunday"
+                    ]
+                  },
+                  {
+                    "type": "array",
+                    "description": "each day in the list; none when it is empty",
+                    "items": {
+                      "type": "string",
+                      "description": "a day of the week in UTC, or \"daily\" for all of them",
+                      "enum": [
+                        "daily",
+                        "monday",
+                        "tuesday",
+                        "wednesday",
+                        "thursday",
+                        "friday",
+                        "saturday",
+                        "sunday"
+                      ]
+                    }
+                  }
+                ]
+              },
+              "security": {
+                "type": "boolean",
+                "description": "whether the group takes security fixes on the days its schedule leaves out; overrides upgrade_prs.security"
+              },
               "bump": {
                 "type": "boolean",
                 "description": "upgrade past the configured ranges and write the new versions, as `mise upgrade --bump` and `mise deps upgrade --bump` do",
                 "default": false
+              },
+              "bump_when": {
+                "type": "string",
+                "description": "an expr-lang condition that bump and pin wait for, such as `semver(rust_version, \">1.97\")`: while it is false, the group updates only within the configured ranges. It sees `rust_version`, the rust-version of the Cargo.toml in the group's directory, and `semver(version, range)` compares a version with a range as Cargo writes one",
+                "examples": ["semver(rust_version, \">1.97\")"]
               },
               "pin": {
                 "type": "boolean",
@@ -14017,7 +14202,7 @@
                 "default": false
               },
               "breaking": {
-                "description": "\"separate\" opens a pull request of its own, on the <group branch>--<provider>/<package> branch, for each package update its provider calls breaking; tools are never split",
+                "description": "\"separate\" opens a pull request of its own, on the <group branch>--<provider>/<package> branch, for each package update its provider calls breaking; \"grouped\" opens one for all of them, on the <group branch>--breaking branch; tools are never split",
                 "oneOf": [
                   {
                     "type": "string",
@@ -14028,6 +14213,11 @@
                     "type": "string",
                     "description": "each breaking update gets a pull request of its own",
                     "const": "separate"
+                  },
+                  {
+                    "type": "string",
+                    "description": "the group's breaking updates share one pull request, apart from its other updates",
+                    "const": "grouped"
                   }
                 ],
                 "default": "together"
@@ -14085,11 +14275,11 @@
               },
               "automerge": {
                 "type": "boolean",
-                "description": "turn on auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase, or on GitLab as the project is set up; a breaking update that breaking = \"separate\" splits off waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge"
+                "description": "turn on auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase, or on GitLab as the project is set up; a pull request with an update its provider calls breaking waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge"
               },
               "automerge_breaking": {
                 "type": "boolean",
-                "description": "also turn on auto-merge for the pull request of each breaking update that breaking = \"separate\" splits off, when the group has automerge; overrides upgrade_prs.automerge_breaking"
+                "description": "also turn on auto-merge for pull requests with an update its provider calls breaking, when the group has automerge; overrides upgrade_prs.automerge_breaking"
               }
             },
             "additionalProperties": {

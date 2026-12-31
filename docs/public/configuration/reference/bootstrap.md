@@ -23,7 +23,9 @@ machine-global bootstrapping (system packages, repos, macOS defaults, launchd ag
 - `bootstrap.files.<key>.state` (`string`): present creates or updates the file; absent removes it whatever its content. Choices: `"present"`, `"absent"`.
 - `bootstrap.files.<key>.replace` (`boolean`): replace a path of another type at the target, such as an empty directory; requires source or content. Default: `false`.
 - `bootstrap.files.<key>.notify` (`string[]`): system services declared in [bootstrap.services] to reload or restart when mise changes this file.
-- `bootstrap.files.<key>.on_change` (`string | string[]`): command or commands to run after mise changes this file; a command that has not succeeded runs again on the next apply.
+- `bootstrap.files.<key>.on_change` (`string | string[] | table`): command or commands to run after mise changes this file; a command that has not succeeded runs again on the next apply.
+- `bootstrap.files.<key>.on_change.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
+- `bootstrap.files.<key>.on_change.run_as` (`"root"`): account the commands run as; without it, they run as the user running mise.
 - `bootstrap.files.<key>.os` (`string | string[]`): OS or OS/arch selectors; entries on other platforms are skipped.
 - `bootstrap.files.<key>.permissions` (`string`): the same as mode, under the name [dotfiles] uses; set only one of the two.
 - `bootstrap.directories` (`table`): Managed system directories keyed by absolute target path.
@@ -37,13 +39,16 @@ machine-global bootstrapping (system packages, repos, macOS defaults, launchd ag
 - `bootstrap.directories.<key>.recursive` (`boolean`): with state = "absent", delete the directory and everything in it. Default: `false`.
 - `bootstrap.directories.<key>.replace` (`boolean`): replace a path of another type at the target, such as a file. Default: `false`.
 - `bootstrap.directories.<key>.notify` (`string[]`): system services declared in [bootstrap.services] to reload or restart when mise changes this directory.
-- `bootstrap.directories.<key>.on_change` (`string | string[]`): command or commands to run after mise changes this directory; a command that has not succeeded runs again on the next apply.
+- `bootstrap.directories.<key>.on_change` (`string | string[] | table`): command or commands to run after mise changes this directory; a command that has not succeeded runs again on the next apply.
+- `bootstrap.directories.<key>.on_change.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
+- `bootstrap.directories.<key>.on_change.run_as` (`"root"`): account the commands run as; without it, they run as the user running mise.
 - `bootstrap.directories.<key>.os` (`string | string[]`): OS or OS/arch selectors; entries on other platforms are skipped.
 - `bootstrap.directories.<key>.permissions` (`string`): the same as mode, under the name [dotfiles] uses; set only one of the two.
 - `bootstrap.dotfile_groups` (`string[]`): the dotfile groups this machine applies; when unset, every group applies. Entries without a group always apply, and a more local config's list replaces the others.
 - `bootstrap.config_roots` (`string[]`, deprecated): deprecated and will be removed in mise 2027.3.3; move each selected root into a conf.d folder instead (https://mise.jdx.dev/configuration.html#conf-d-folders).
 - `bootstrap.remote` (`table`): OpenSSH targets used by `mise bootstrap remote`.
 - `bootstrap.remote.source` (`string`): local project directory sent to inventory hosts.
+- `bootstrap.remote.ssh_config` (`string`): OpenSSH client config file passed with `-F`, read instead of `~/.ssh/config` and the system-wide file.
 - `bootstrap.remote.mise_env` (`string[]`): default ordered config environments loaded by remote bootstrap.
 - `bootstrap.remote.install_mise` (`boolean | string`): install the provisioned mise on inventory hosts instead of only staging it.
 - `bootstrap.remote.copy_links` (`boolean`): dereference every symbolic link in the source archive.
@@ -57,6 +62,7 @@ own `vars` replace them key by key.
 - `bootstrap.remote.hosts.<key>.user` (`string`): SSH user.
 - `bootstrap.remote.hosts.<key>.port` (`integer`): SSH port.
 - `bootstrap.remote.hosts.<key>.identity_file` (`string`): SSH identity file.
+- `bootstrap.remote.hosts.<key>.ssh_config` (`string`): OpenSSH client config file for this host, replacing `[bootstrap.remote] ssh_config`.
 - `bootstrap.remote.hosts.<key>.source` (`string`): host-specific local project directory to send.
 - `bootstrap.remote.hosts.<key>.mise_env` (`string[]`): ordered config environments loaded by remote bootstrap.
 - `bootstrap.remote.hosts.<key>.copy_links` (`boolean`): dereference every symbolic link in this host's source archive.
@@ -124,6 +130,8 @@ is `success` or `failure`.
 - `bootstrap.compose.<key>.project_dir` (`string`): absolute directory containing the Compose project.
 - `bootstrap.compose.<key>.files` (`string[]`): Compose file paths relative to project_dir unless absolute.
 - `bootstrap.compose.<key>.env_files` (`string[]`): environment file paths relative to project_dir unless absolute.
+- `bootstrap.compose.<key>.secrets` (`string[]`): names of [bootstrap.secrets] inputs that mise sets in the environment of this project's
+Compose commands, each in the variable its `env` names.
 - `bootstrap.compose.<key>.project_name` (`string`): optional Compose project name.
 - `bootstrap.compose.<key>.profiles` (`string[]`): Compose profiles to enable, passed with --profile.
 - `bootstrap.compose.<key>.services` (`string[]`): services to manage; defaults to every service the files and profiles enable.
@@ -408,7 +416,7 @@ is `success` or `failure`.
 - `bootstrap.hooks.pre-packages.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
 - `bootstrap.hooks.pre-packages.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
 - `bootstrap.hooks.pre-packages.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.pre-packages.run_as` (`"bootstrap-user"`): account the hook runs as when root runs `mise bootstrap`; without it, the hook runs as root there.
+- `bootstrap.hooks.pre-packages.run_as` (`"bootstrap-user" | "root"`): account the hook runs as; without it, the hook runs as the user running mise.
 - `bootstrap.hooks.pre_packages` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
 - `bootstrap.hooks.post-packages` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
 - `bootstrap.hooks.post_packages` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
@@ -464,8 +472,10 @@ is `success` or `failure`.
 - `bootstrap.secrets.<key>.description` (`string`): human-readable description shown in status output and prompts.
 - `bootstrap.secrets.<key>.allow_empty` (`boolean`): accept an empty value; empty values are rejected by default. Default: `false`.
 - `bootstrap.secrets.<key>.fnox` (`string`): name of a fnox secret to fetch with `fnox get` when the environment variable is unset, or is
-empty without `allow_empty`; fnox runs only when a template needs the value.
+empty without `allow_empty`; fnox runs only when a template or Compose project needs the value.
 - `bootstrap.secrets.<key>.fnox_profile` (`string`): fnox profile for `fnox`; defaults to FNOX_PROFILE, then "default".
+- `bootstrap.secrets.<key>.fnox_dir` (`string`): directory where fnox looks for `fnox.toml`, relative to the config root unless absolute or
+under `~/`; defaults to the config root.
 - `bootstrap.groups` (`table`): Linux groups that bootstrap creates or removes, keyed by group name.
 - `bootstrap.groups.<key>` (`table`): local Linux or macOS group that bootstrap creates, updates, or removes.
 - `bootstrap.groups.<key>.state` (`string`): whether the group should exist. Choices: `"present"`, `"absent"`. Default: `"present"`.
@@ -814,6 +824,17 @@ files = ["compose.yaml", "compose.prod.yaml"]
 profiles = ["prod"]
 oneshot = ["migrate"]
 pull = "always"
+```
+
+### `bootstrap.compose.<key>.secrets`
+
+```toml
+[bootstrap.secrets]
+database_password = "DATABASE_PASSWORD"
+
+[bootstrap.compose.app]
+project_dir = "/srv/app"
+secrets = ["database_password"]
 ```
 
 ### `bootstrap.plugins`
@@ -1275,6 +1296,15 @@ description = "Token for the private registry"
 env = "NPM_TOKEN"
 fnox = "NPM_TOKEN"
 fnox_profile = "prod"
+```
+
+### `bootstrap.secrets.<key>.fnox_dir`
+
+```toml
+[bootstrap.secrets.SYNCTHING_API_KEY]
+env = "SYNCTHING_API_KEY"
+fnox = "SYNCTHING_API_KEY"
+fnox_dir = "stacks/household"
 ```
 
 ### `bootstrap.groups`

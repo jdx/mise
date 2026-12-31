@@ -26,7 +26,7 @@ mkdir project outside
 cd project
 # shellcheck source=e2e/fixtures/nix_flake_workflow.sh
 source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
-perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager"; FLAKE_ONLY = builtins.readFile .\/label;\n          shellHook = "touch hook-ran";/' flake.nix
+perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager"; PYTHONPATH = "\${pkgs.jq}\/bin"; FLAKE_ONLY = builtins.readFile .\/label;\n          shellHook = "touch hook-ran";/' flake.nix
 printf one >label
 cat >mise.toml <<'TOML'
 [flake]
@@ -68,10 +68,26 @@ assert_succeed "mise install --dry-run-code"
 assert "mise x -- printenv MIXED" "mise"
 assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/"
 assert_fail "mise x -- printenv PAGER"
+# A package of the shell is applied, though jq has no module.
+for flake in "" --flake; do
+  assert_contains "mise x $flake -- printenv PYTHONPATH" "$MISE_NIX_ROOT/runtime/"
+done
 # What is left out is said when the shell is prepared, not for each command.
 assert_not_contains "mise x -- true 2>&1" "PAGER"
 assert_not_contains "mise run show 2>&1" "PAGER"
+# What is left out since then is said until the shell is prepared again.
+lost="no longer sets PYTHONPATH without --hook"
+assert_contains "MISE_PARANOID=config mise x -- true 2>&1" "$lost"
+assert_contains "MISE_PARANOID=config mise install 2>&1" "applied only with --hook: PAGER, PYTHONPATH"
+assert_not_contains "MISE_PARANOID=config mise x -- true 2>&1" "PYTHONPATH"
 assert_contains "mise install 2>&1" "applied only with --hook: PAGER"
+# Also after `mise install` with hidden warnings, for a shell that was recorded before or not.
+for record in kept removed; do
+  if [[ $record == removed ]]; then rm "$MISE_NIX_ROOT"/runtime/shells/*.json; fi
+  assert_not_contains "mise -q install 2>&1" "--hook"
+  assert_not_contains "mise x -- true 2>&1" "--hook"
+  assert_contains "MISE_PARANOID=config mise x -- true 2>&1" "$lost"
+done
 assert_fail "mise x --no-flake -- printenv FLAKE_ONLY"
 assert "mise x --flake -- printenv MIXED" "flake"
 assert "mise env --json | jq -r '.MIXED + .FLAKE_ONLY'" "miseone"
@@ -85,6 +101,29 @@ assert_fail_contains "MISE_FLAKE=$project mise x --deny-net -- true" "sandbox re
 # The shell the user asked for stays on top for a mise started in it.
 assert "mise x --flake -- mise x -- printenv FLAKE_ONLY" "one"
 assert "MISE_FLAKE=$project#ci mise x -- hello" "Hello, world!"
+
+# A copy of project files in the store is a package of the shell, but the folder in the
+# project itself isn't.
+cp flake.nix ../flake.nix
+export project
+perl -0pi -e 's|PAGER = |RUBYLIB = "\${./ruby-lib}"; R_LIBS_SITE = "$ENV{project}/ruby-lib"; PAGER = |' flake.nix
+mkdir ruby-lib
+echo first >ruby-lib/own.rb
+git add ruby-lib
+assert_contains "mise install 2>&1" "applied only with --hook: PAGER, R_LIBS_SITE"
+assert_contains "mise x -- printenv RUBYLIB" "$MISE_NIX_ROOT/runtime/l/"
+assert_fail "mise x -- printenv R_LIBS_SITE"
+# An edit shows once the shell is prepared again.
+at_prompt() { bash -c 'eval "$(mise hook-env -s bash 2>/dev/null)"; cat "$RUBYLIB/own.rb"'; }
+export -f at_prompt
+assert "at_prompt" "first"
+echo second >ruby-lib/own.rb
+assert "at_prompt" "first"
+assert "mise x -- sh -c 'cat \$RUBYLIB/own.rb'" "second"
+assert "at_prompt" "second"
+git rm -rqf ruby-lib
+cp ../flake.nix flake.nix
+mise install
 
 # A project tool is above the shell, a global one below it.
 cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
@@ -105,7 +144,7 @@ cat >../steps.sh <<'SH'
 set -eu
 prompt() { eval "$(mise hook-env -s "$MISE_TEST_SHELL" 2>../messages)"; }
 is() { [ "$1" = "$2" ] || { echo "expected '$2', got '$1'"; exit 1; }; }
-unset PAGER
+unset PAGER PYTHONPATH
 eval "$(mise activate "$MISE_TEST_SHELL")"
 prompt
 is "$FLAKE_ONLY $MIXED ${PAGER-none}" "one mise none"
@@ -121,11 +160,15 @@ prompt; hello
 is "${FLAKE_ONLY-none}" none
 cd ../outside; prompt; hello
 cd ../project
+mise shell --flake=.
+cd ../outside; prompt
+is "${PYTHONPATH%%/runtime/*}" "$MISE_NIX_ROOT"
+cd ../project
 mise shell --unset --flake
 prompt
 is "$FLAKE_ONLY" two
 cd ../outside; prompt
-is "${FLAKE_ONLY-none} ${MIXED-none}" "none none"
+is "${FLAKE_ONLY-none} ${MIXED-none} ${PYTHONPATH-none}" "none none none"
 cd ../project
 printf one >label
 mise install
@@ -150,6 +193,14 @@ assert_contains "mise x -- true 2>&1" "applied only with --hook: PAGER"
 assert_not_contains "mise x -- true 2>&1" "PAGER"
 echo "# edit" >>flake.nix
 assert_not_contains "mise x -- true 2>&1" "PAGER"
+# After an edit, a command records the shell again, and with it what it has said, unless
+# warnings are hidden.
+echo "# edit" >>flake.nix
+assert_not_contains "MISE_PARANOID=config mise -q x -- true 2>&1" "PYTHONPATH"
+echo "# edit" >>flake.nix
+assert_contains "MISE_PARANOID=config mise x -- true 2>&1" "$lost"
+assert_not_contains "MISE_PARANOID=config mise x -- true 2>&1" "PYTHONPATH"
+assert_not_contains "mise x -- true 2>&1" "PYTHONPATH"
 cp ../flake.nix flake.nix
 
 # A broken flake fails the commands that need it, not the prompt.
@@ -194,7 +245,7 @@ is "$(mise env --json 2>../err | jq -r .FLAKE_ONLY)" overlay-old; says 0
 # An evaluation always says it. The shell is the same, so the prompt does not.
 mise install 2>../err; says 1
 prompt; says 0
-is "$(mise x --flake -- printenv FLAKE_ONLY 2>../err)" overlay-old; says 1
+is "$(mise x --flake -- printenv FLAKE_ONLY 2>../err)" overlay-old; says 0
 SH
 assert_succeed "bash ../steps.sh"
 assert_not_contains "mise hook-env -q -s bash" "FLAKE_ONLY"

@@ -13,6 +13,7 @@ use indexmap::IndexMap;
 use itertools::Itertools;
 use jdx_err::{Context, err};
 use mise_util::env::env_key_eq;
+use mise_util::user_go;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{Debug, Formatter};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,8 @@ pub(crate) use mise_util::env_value::EnvValue;
 
 mod file;
 mod module;
+#[cfg(nix_store)]
+pub(crate) use module::is_env_module_installed;
 pub use module::skipped_env_modules;
 mod path;
 pub mod prompt;
@@ -169,7 +172,7 @@ impl EnvDirectiveContext<'_> {
 ///
 /// The path such a `_.file` or `_.source` entry names is not fixed by the config that declares
 /// it. `{{cwd}}/.env` and `$PWD/.env` name a different file in every directory.
-fn is_templated(input: &str) -> bool {
+pub(crate) fn is_templated(input: &str) -> bool {
     is_templated_with(input, Settings::get().env_shell_expand)
 }
 
@@ -748,7 +751,7 @@ pub(crate) enum ToolsFilter {
 /// failing before the cleanup.
 pub(crate) const SKIP_TOOLS_ENV_ENV: &str = "__MISE_SKIP_TOOLS_ENV";
 
-static SKIP_TOOLS_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+pub(crate) static SKIP_TOOLS_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     std::env::var_os(SKIP_TOOLS_ENV_ENV).is_some_and(|v| !v.is_empty())
 });
 
@@ -920,6 +923,9 @@ impl EnvResults {
 
     /// Assign `key` over what the directives resolved to.
     pub(crate) fn assign_env(&mut self, key: String, value: String, source: PathBuf) {
+        if key == user_go::HANDED_ON {
+            return;
+        }
         if cfg!(windows) {
             for (name, entry) in self.env.iter_mut() {
                 if env_key_eq(name, &key) {
@@ -1566,6 +1572,9 @@ impl EnvResults {
                 r.env.insert(k, (v, source));
             }
         }
+        // Only mise sets it, and nothing may take it from the commands it starts.
+        r.env.shift_remove(user_go::HANDED_ON);
+        r.env_remove.remove(user_go::HANDED_ON);
         // trace!("resolve: paths: {:#?}", &paths);
         // trace!("resolve: ctx.env: {:#?}", &ctx.get("env"));
         Self::prepend_paths(&mut r.env_paths, &paths, normalize_path);
@@ -1625,23 +1634,21 @@ impl EnvResults {
         };
 
         // Collect all required variables with their options
-        for (directive, source) in input {
-            match directive {
-                EnvDirective::Val(key, _, options) if options.required.is_required() => {
-                    required_vars.push((key.clone(), source.clone(), options.required.clone()));
+        for (index, (directive, source)) in input.iter().enumerate() {
+            let (key, options) = match directive {
+                EnvDirective::Val(key, _, options) | EnvDirective::Default(key, _, options)
+                    if options.required.is_required() =>
+                {
+                    (key, options)
                 }
-                EnvDirective::Default(key, _, options) if options.required.is_required() => {
-                    required_vars.push((key.clone(), source.clone(), options.required.clone()));
-                }
-                EnvDirective::Required(key, options) => {
-                    required_vars.push((key.clone(), source.clone(), options.required.clone()));
-                }
-                _ => {}
-            }
+                EnvDirective::Required(key, options) => (key, options),
+                _ => continue,
+            };
+            required_vars.push((index, key.clone(), source.clone(), options.required.clone()));
         }
 
         // Check if required variables are defined
-        for (var_name, declaring_source, required_value) in required_vars {
+        for (index, var_name, declaring_source, required_value) in required_vars {
             // Looked up under the folded name, reported under the one the config wrote. On
             // Windows `Path = { required = true }` asks after the variable that is spelled
             // `PATH` in the environment, and `Val`/`Default` store it folded, so a lookup on
@@ -1654,8 +1661,10 @@ impl EnvResults {
 
             // Variable must be defined either:
             // 1. In the initial environment (before mise runs), OR
-            // 2. In a config file processed later than the one declaring it as required, OR
-            // 3. In `[oci.env]`, when `mise oci` is building the image
+            // 2. In another config file, OR
+            // 3. By another directive of the same file. An `include` is merged into the file
+            //    that includes it, so what either declares has that file as its source, OR
+            // 4. In `[oci.env]`, when `mise oci` is building the image
             let is_predefined = initial.keys().any(|k| same_name(k, &lookup));
 
             let resolved_values = if vars_mode {
@@ -1663,9 +1672,23 @@ impl EnvResults {
             } else {
                 &env_results.env
             };
-            // Check if the variable comes from a different config file
-            let is_defined_later = resolved_values.iter().any(|(k, (_, var_source))| {
-                same_name(k, &lookup) && var_source != &declaring_source
+            let is_assigned_by_another_directive = || {
+                input.iter().enumerate().any(|(i, (directive, _))| {
+                    i != index
+                        && matches!(
+                            directive,
+                            EnvDirective::Val(k, ..)
+                                | EnvDirective::Default(k, ..)
+                                | EnvDirective::Age { key: k, .. }
+                                if same_name(k, &var_name)
+                        )
+                })
+            };
+            // The value has to be there too: an `_.unset` may have removed it, or an age value
+            // may have failed to decrypt.
+            let is_defined_elsewhere = resolved_values.iter().any(|(k, (_, var_source))| {
+                same_name(k, &lookup)
+                    && (var_source != &declaring_source || is_assigned_by_another_directive())
             });
             let is_defined_in_context =
                 vars_mode && context_vars.get(&lookup).is_some_and(|v| !v.is_empty());
@@ -1673,7 +1696,7 @@ impl EnvResults {
             let is_defined_by_oci_env = oci_env_keys.contains(&lookup);
 
             if !is_predefined
-                && !is_defined_later
+                && !is_defined_elsewhere
                 && !is_defined_in_context
                 && !is_defined_by_oci_env
             {

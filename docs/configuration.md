@@ -780,14 +780,14 @@ content, so a zip is refreshed like a branch, and [paranoid mode](/paranoid)
 rejects it.
 
 An included file ranks directly below the file that includes it, and a later entry
-in `include` overrides an earlier one. Its relative paths, such as `_.file`,
-and <code v-pre>{{ config_root }}</code> resolve against the including file. Its
+in `include` overrides an earlier one. Its relative paths, such as `_.file` or a
+skill's `path:` source, and <code v-pre>{{ config_root }}</code> resolve against the including file. Its
 tools are locked in the including file's lockfile, and its `min_version` is
 enforced.
 
 An included file can contain `[tools]`, `[tool_alias]`, `[env]`, `[vars]`,
 `[hooks]`, `[shell_alias]`, `[plugins]`, `[wrappers]`, `[bootstrap]`,
-`min_version`, and `[_]`. The deprecated `[alias]` and `env_path` keys are also
+[`[skills]`](/dev-tools/skills.html#shared-skill-sets), `min_version`, and `[_]`. The deprecated `[alias]` and `env_path` keys are also
 accepted. Its hooks
 run before the including file's hooks for the same event. `[bootstrap]` entries
 merge key by key, and the including file's own entry wins. Any other key is an
@@ -843,6 +843,26 @@ min_version = { hard = "2025.6.0", soft = "2026.1.0" }
 
 Set `hard` to the oldest release that understands this file and `soft` to the
 release you want teammates on. `{ soft = "2026.1.0" }` on its own is also valid.
+
+#### Why a minimum and not an exact version {#no-exact-mise-version}
+
+One mise serves your whole machine. In your shell it puts your global tools and
+the project's tools on the same `PATH`, and it loads your global config together
+with the project's. If each project chose the exact mise to run, an older release
+would have to read a global config that may use newer features, and work with
+tools and state that a newer release wrote. mise does not support going back to
+an older release that way.
+
+With a minimum, one up-to-date mise can satisfy every project you work on.
+To keep a team's versions close, raise `min_version` when the project starts
+using a newer feature, and suggest
+[automatic updates](/installing-mise.html#updating). In GitHub Actions, the
+`min_version` input of [mise-action](https://github.com/jdx/mise-action) replaces
+a cached mise that is too old.
+
+When a job needs one exact release, such as in CI, use the
+[localized wrapper](/continuous-integration.html#bootstrapping). It runs a pinned
+mise that, by default, ignores your global config and keeps its own tools.
 
 ### `[_]` {#free-form-data}
 

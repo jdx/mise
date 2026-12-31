@@ -32,6 +32,10 @@ exists_on_crates() {
 	return 1
 }
 
+# Verification is off because it enforces the rust-version of every dependency,
+# which some AWS crates set higher than their code needs. CI checks that the
+# packages are complete instead: scripts/check-crate-includes.py.
+#
 # Returns 2 when Cargo's index reports that the version already exists even
 # though the registry API checks above have not caught up yet.
 publish_crate() {

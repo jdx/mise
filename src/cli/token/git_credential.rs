@@ -26,7 +26,7 @@ pub(crate) fn run(operation: &str) -> jdx_err::Result<()> {
     {
         // Write directly: normal output logging/redaction must never see it.
         write!(
-            std::io::stdout().lock(),
+            mise_util::output::stdout(),
             "username=x-access-token\npassword={token}\n\n"
         )?;
     }

@@ -42,8 +42,12 @@ pub struct SecretOptionsTomlConfig {
     #[serde(default)]
     pub allow_empty: bool,
     /// name of a fnox secret to fetch with `fnox get` when the environment variable is unset, or is
-    /// empty without `allow_empty`; fnox runs only when a template needs the value
+    /// empty without `allow_empty`; fnox runs only when a template or Compose project needs the value
     pub fnox: Option<String>,
     /// fnox profile for `fnox`; defaults to FNOX_PROFILE, then "default"
     pub fnox_profile: Option<String>,
+    /// directory where fnox looks for `fnox.toml`, relative to the config root unless absolute or
+    /// under `~/`; defaults to the config root
+    #[schemars(length(min = 1))]
+    pub fnox_dir: Option<String>,
 }

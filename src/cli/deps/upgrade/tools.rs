@@ -72,7 +72,7 @@ impl Tools {
             cmd.env_remove(key);
         }
         // Git would work on the repository that mise was started for.
-        crate::git::sanitize_git_command(&mut cmd);
+        crate::git::clear_git_context(&mut cmd);
         Some(cmd)
     }
 }

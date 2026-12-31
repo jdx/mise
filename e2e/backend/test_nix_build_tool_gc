@@ -44,7 +44,9 @@ want 7.0
 assert_succeed "mise install"
 work=$(dirname "$(find "$local_builds" -name store -not -empty -path '*/store')")
 cp -a "$work/store" "$nix_tmp/saved"
-inode=$(stat -c %i "$work/store")
+# As mise names them. The number has to be that of the copy: the original's is free again once
+# gc deleted it, and the new install could get it.
+inode=$(stat -c %i "$nix_tmp/saved")
 gc >/dev/null
 mv "$nix_tmp/saved" "$records/.removing-$(basename "$work")-store-$inode"
 assert_succeed "mise install --force"

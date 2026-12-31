@@ -57,9 +57,9 @@ pub(crate) mod tool_versions;
 mod typed_consent;
 mod unknown_key;
 
-#[cfg(nix_store)]
-pub(crate) use typed_consent::metadata_owned_by_user;
 pub use typed_consent::{CommandOrigin, set_command_origin, shell_path_argument};
+#[cfg(nix_store)]
+pub(crate) use typed_consent::{metadata_owned_by_user, run_by_prompt_or_completion};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum ConfigFileType {
@@ -598,6 +598,13 @@ pub trait ConfigFile: Debug + Send + Sync {
         self.skills_config()
     }
 
+    /// The file of the `include` that declares skill `name` for this one, which
+    /// is a cached copy for a remote one. `None` where this file has the entry
+    /// itself. An edit must not look for it here, as a fragment is never written.
+    fn skill_include(&self, _name: &str) -> Option<&Path> {
+        None
+    }
+
     fn dotfiles_config(&self) -> Option<mise_config::dotfiles::DotfilesTomlConfig> {
         None
     }
@@ -611,7 +618,10 @@ pub trait ConfigFile: Debug + Send + Sync {
     }
 
     /// `[upgrade_prs]`, the groups `mise upgrade --pr` opens a pull request for each of.
-    fn upgrade_prs_config(&self) -> Option<mise_config::upgrade_prs::UpgradePrsConfig> {
+    /// An error is about a key or value this mise does not know.
+    fn upgrade_prs_config(
+        &self,
+    ) -> Option<jdx_err::Result<mise_config::upgrade_prs::UpgradePrsConfig>> {
         None
     }
 
@@ -1178,12 +1188,24 @@ pub fn is_project_dir_trusted(config: &Config, dir: &Path) -> bool {
 
 /// What to run so that [`is_project_dir_trusted`] accepts `dir`, for a warning that names it.
 pub fn project_dir_trust_hint(dir: &Path) -> String {
-    let dir = display_path(dir);
+    let shown = display_path(dir);
     if Settings::get().paranoid.config() {
-        format!("trust a mise config file in {dir} with `mise trust <file>`")
-    } else {
-        format!("run `mise trust {dir}`")
+        return format!("trust a mise config file in {shown} with `mise trust <file>`");
     }
+    // Another name is quoted for the user's shell.
+    if is_plain_in_shells(&shown, cfg!(windows)) {
+        return format!("run `mise trust {shown}`");
+    }
+    match typed_consent::shell_path_argument(dir) {
+        Some(quoted) => format!("run `mise trust {quoted}`"),
+        None => "run `mise trust .` in that folder".into(),
+    }
+}
+
+/// Whether no shell reads anything into `path`. A backslash is only a separator on Windows.
+fn is_plain_in_shells(path: &str, windows: bool) -> bool {
+    (path.chars())
+        .all(|c| c.is_alphanumeric() || "/:._-~+@%,".contains(c) || (windows && c == '\\'))
 }
 
 static IMPLICITLY_TRUST_ACTIVE_CONFIG: AtomicBool = AtomicBool::new(false);
@@ -4054,6 +4076,20 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn only_windows_has_paths_with_plain_backslashes() {
+        for (path, unix, windows) in [
+            ("~/p/bat-1.0", true, true),
+            (r"C:\p\bat", false, true),
+            (r"~/c\d", false, true),
+            ("~/a b", false, false),
+            ("~/a$b", false, false),
+        ] {
+            assert_eq!(is_plain_in_shells(path, false), unix, "{path}");
+            assert_eq!(is_plain_in_shells(path, true), windows, "{path}");
+        }
+    }
 
     #[test]
     fn only_tool_requests_that_take_effect_count_toward_the_bound() {

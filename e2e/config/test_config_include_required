@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# A `required` entry of an included config is satisfied by the including file, whatever the order
+# of its entries.
+
+cat >required.toml <<'TOML'
+[vars]
+REQ = { required = "Set REQ" }
+[env]
+REQ_ENV = { required = "Set REQ_ENV" }
+TOML
+cat >values.toml <<'TOML'
+[vars]
+REQ = "shared"
+[env]
+REQ_ENV = "shared"
+TOML
+
+task='
+[tasks.smoke]
+run = "echo {{ vars.REQ }} $REQ_ENV"
+'
+
+# the case of https://github.com/jdx/mise/issues/17913
+cat >mise.toml <<TOML
+vars.OTHER = "alpha"
+vars.REQ = "beta"
+env.OTHER_ENV = "alpha"
+env.REQ_ENV = "gamma"
+include = ["./required.toml"]
+$task
+TOML
+assert "mise run smoke" "beta gamma"
+
+cat >mise.toml <<TOML
+include = ["./required.toml"]
+$task
+[vars]
+REQ = "beta"
+OTHER = "alpha"
+[env]
+REQ_ENV = "gamma"
+OTHER_ENV = "alpha"
+TOML
+assert "mise run smoke" "beta gamma"
+
+# another include can supply the value, listed before or after
+for order in '"required.toml", "values.toml"' '"values.toml", "required.toml"'; do
+  cat >mise.toml <<TOML
+include = [$order]
+$task
+TOML
+  assert "mise run smoke" "shared shared"
+done
+
+# a value nothing supplies is still missing
+cat >mise.toml <<TOML
+include = ["./required.toml"]
+vars.OTHER = "alpha"
+env.REQ_ENV = "gamma"
+$task
+TOML
+assert_fail_contains "mise run smoke" "Required variable 'REQ' is not defined"
+cat >mise.toml <<TOML
+include = ["./required.toml"]
+vars.REQ = "beta"
+env.OTHER_ENV = "alpha"
+$task
+TOML
+assert_fail_contains "mise run smoke" "Required environment variable 'REQ_ENV' is not defined"

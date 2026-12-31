@@ -46,6 +46,8 @@ pub(super) async fn capture_steps(
         secrets,
         !skip.contains(&BootstrapPart::Firewall),
         !skip.contains(&BootstrapPart::Settings),
+        !skip.contains(&BootstrapPart::Compose),
+        false,
         system::managed_files::PlannedPrincipals::CheckedByFilesStep,
     )
     .await;

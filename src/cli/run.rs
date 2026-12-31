@@ -1629,13 +1629,33 @@ impl Run {
             // Help is for the task `--tag` would run.
             retain_tagged(&config, &mut task_list, &self.tag, &args, self.no_cache).await?;
 
+            // Help is for the first task. When its `raw_args`, true or false, is only a workspace
+            // default, a remote script's own header decides, which is known once it is fetched.
+            // One that cannot be fetched gets help from its TOML; only a run needs the script.
+            let raw_args_needs_script = |task: &Task| {
+                task.raw_args_is_workspace_default()
+                    && crate::task::task_fetcher::TaskFetcher::is_unfetched_remote_task(task)
+            };
+            task_list.truncate(1);
+            if task_list.first().is_some_and(raw_args_needs_script) {
+                let fetcher = crate::task::task_fetcher::TaskFetcher::for_inspection(self.no_cache)
+                    .skipping_failures();
+                Box::pin(fetcher.fetch_tasks(&config, &mut task_list)).await?;
+            }
+
             if let Some(task) = task_list.first() {
                 // raw_args tasks act as proxies for tools that handle their
                 // own --help — fall through to normal execution so the flag
                 // reaches the underlying command instead of mise.
-                if !task.raw_args {
+                if !task.raw_args || raw_args_needs_script(task) {
                     // Get usage spec to check if task has defined args/flags
-                    let spec = task.parse_usage_spec_for_display(&config).await?;
+                    // A script that is not fetched has no spec to read, but its TOML can.
+                    let toml_only = crate::task::task_fetcher::TaskFetcher::toml_only(task);
+                    let spec = toml_only
+                        .as_ref()
+                        .unwrap_or(task)
+                        .parse_usage_spec_for_display(&config)
+                        .await?;
 
                     // A spec that only turns help off still controls what `-h` means.
                     let opts_out_of_help =
@@ -2247,6 +2267,12 @@ impl Run {
         if !self.skip_tools {
             self.install_task_tools(&mut config, &tasks, &previewed_tools)
                 .await?;
+        }
+
+        // A task can prepare its flake shell while others write to the terminal.
+        #[cfg(nix_store)]
+        if num_tasks > 1 {
+            crate::backend::nix_flake::share_terminal();
         }
 
         // Step 4: Create TaskExecutor after tool installation

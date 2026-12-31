@@ -118,6 +118,8 @@ struct DotfilesDiagnosis {
     sync_failing_for_secs: Option<u64>,
     /// Failed syncs in a row, since the last success.
     sync_failures: u32,
+    /// Why saved versions may not be published.
+    publish_refused: Option<String>,
     /// Whether conflict notifications can reach the user.
     notifications: String,
 }
@@ -178,6 +180,7 @@ async fn check_disabled_dotfiles() -> Option<DotfilesDiagnosis> {
         sync_error: None,
         sync_failing_for_secs: None,
         sync_failures: 0,
+        publish_refused: None,
         notifications: "disabled".to_string(),
     })
 }
@@ -307,6 +310,8 @@ impl Doctor {
         if let Some(config) = &config {
             self.warnings
                 .extend(crate::secrets::doctor_warnings(config).await);
+            #[cfg(nix_store)]
+            self.analyze_flake_sandbox(config);
             match config.get_toolset().await {
                 Ok(toolset) => ts = Some(toolset),
                 Err(err) => self.errors.push(format!("failed to load toolset: {err:#}")),
@@ -483,6 +488,7 @@ impl Doctor {
     }
 
     async fn doctor(mut self) -> jdx_err::Result<()> {
+        mise_util::output::ignore_closed();
         info::inline_section("version", &*VERSION)?;
         #[cfg(unix)]
         info::inline_section("activated", yn(env::is_activated()))?;
@@ -718,6 +724,8 @@ impl Doctor {
         info::section("plugins", render_plugins())?;
         self.warnings
             .extend(crate::secrets::doctor_warnings(config).await);
+        #[cfg(nix_store)]
+        self.analyze_flake_sandbox(config);
 
         for backend in backend::list() {
             if let Some(plugin) = backend.plugin()
@@ -778,6 +786,15 @@ impl Doctor {
         self.analyze_system_login_shell(config).await?;
 
         Ok(())
+    }
+
+    /// Whether the flake shell that this environment includes can run here. That doesn't depend on
+    /// the tools, which can fail to load.
+    #[cfg(nix_store)]
+    fn analyze_flake_sandbox(&mut self, config: &Config) {
+        if crate::flake::selection(config).is_some() {
+            self.warnings.extend(backend::nix_flake::sandbox_problem());
+        }
     }
 
     /// The folders of mise's Nix store, if this config uses any. Only reads the disk.
@@ -959,7 +976,7 @@ impl Doctor {
                 Ok(statuses) => {
                     let differs = statuses
                         .iter()
-                        .filter(|status| status.state != power::PowerState::Set)
+                        .filter(|status| status.needs_apply())
                         .count();
                     if differs > 0 {
                         self.warnings.push(format!(
@@ -1088,6 +1105,7 @@ impl Doctor {
             sync_error: None,
             sync_failing_for_secs: None,
             sync_failures: 0,
+            publish_refused: None,
             notifications: crate::system::history::notify::summary(),
         };
         if let Some(reason) = unavailable {
@@ -1182,6 +1200,16 @@ impl Doctor {
                     status.last_apply.as_deref().unwrap_or("never")
                 ));
                 diagnosis.sync_conflicts.push((path, reason));
+            }
+            // unlike a failed sync, a refusal does not pass by itself
+            if let Ok(mode) = crate::system::history::sync::SyncMode::current()
+                && let Some(refusal) = status.refusal_in(mode)
+            {
+                diagnosis.publish_refused = Some(refusal.error.clone());
+                self.errors.push(format!(
+                    "dotfiles: this machine {}.\n     Local checkpoints continue; nothing is published until this is resolved.\n     Inspect with: mise dot status",
+                    refusal.error
+                ));
             }
             if let Some(error) = &status.last_error {
                 diagnosis.sync_error = Some(error.clone());
@@ -1289,6 +1317,9 @@ impl Doctor {
                 }
                 None => {}
             }
+        }
+        if diagnosis.publish_refused.is_some() {
+            lines.push("publishing is refused; see the problem below".to_string());
         }
         lines.push(format!("notifications: {}", diagnosis.notifications));
         info::section("dotfiles", lines.join("\n"))?;

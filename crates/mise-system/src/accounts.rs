@@ -218,6 +218,15 @@ impl std::fmt::Display for Lingering {
     }
 }
 
+/// Single-valued attributes of a user that an update may write; None is left
+/// as it is.
+struct UserAttributes {
+    home: Option<PathBuf>,
+    shell: Option<PathBuf>,
+    comment: Option<String>,
+    hidden: Option<bool>,
+}
+
 #[derive(Clone, Debug)]
 enum UserInspection {
     Missing,
@@ -288,6 +297,10 @@ enum AccountAction {
         comment: Option<String>,
         move_home: bool,
         primary_gid: Option<u32>,
+        /// The user already has `group` as its primary group, so the macOS
+        /// helper checks the group but does not write it again.
+        #[serde(default)]
+        keep_primary_group: bool,
         hidden: Option<bool>,
         #[serde(default)]
         subordinate_ids: Vec<(subordinate_ids::Kind, IdRange)>,
@@ -308,6 +321,10 @@ enum AccountAction {
     RemoveUser {
         name: String,
         remove_home: bool,
+        /// The plan declares the group of the same name present, so it must
+        /// outlive the user.
+        #[serde(default)]
+        keep_group: bool,
     },
     /// Turn lingering off for the account that has `uid`, and change nothing
     /// else. Linux only.
@@ -330,6 +347,12 @@ enum AccountStep {
         program: &'static str,
         args: Vec<String>,
     },
+    /// Remove a group with `groupdel`, unless it is already gone: `userdel`
+    /// can remove the group named after its user, too. Linux only.
+    RemoveGroup { name: String },
+    /// Remove a user with `userdel` and these arguments, and put the group of
+    /// the same name back if that removed it, too. Linux only.
+    RemoveUserKeepGroup { name: String, args: Vec<String> },
     /// Refuse to go on unless `user` has `uid`. Linux only.
     CheckUid { user: String, uid: u32 },
     /// Create a macOS home directory owned by the new user. `useradd` does
@@ -1195,41 +1218,80 @@ impl UserRequest {
                 defer_default_subordinate_ids: false,
                 linger: self.linger,
             })),
-            ResourceAction::Update => Ok(Some(AccountAction::UpdateUser {
-                name: self.name.clone(),
-                uid: self.update_uid(),
-                group: self
-                    .group
-                    .clone()
-                    .expect("present user has a primary group"),
-                groups: self.update_groups(),
-                exclusive_groups: self.exclusive_groups,
-                home: self.home.clone(),
-                shell: self.shell.clone(),
-                comment: self.comment.clone(),
-                move_home: self.move_home,
-                primary_gid: self.primary_gid,
-                hidden: self.hidden,
-                subordinate_ids: self.declared_subordinate_ids(),
-                planned_uid: match &self.inspection {
-                    UserInspection::Present { uid, .. } => self.uid.or(Some(*uid)),
-                    _ => self.uid,
-                },
-                inspected_uid: match &self.inspection {
-                    UserInspection::Present { uid, .. } => Some(*uid),
-                    _ => None,
-                },
-                linger: self.linger.filter(|desired| match &self.inspection {
-                    UserInspection::Present { linger, .. } => !linger.converged(*desired),
-                    _ => true,
-                }),
-            })),
+            ResourceAction::Update => {
+                let changed = self.changed_attributes();
+                Ok(Some(AccountAction::UpdateUser {
+                    name: self.name.clone(),
+                    uid: self.update_uid(),
+                    group: self
+                        .group
+                        .clone()
+                        .expect("present user has a primary group"),
+                    groups: self.update_groups(),
+                    exclusive_groups: self.exclusive_groups,
+                    home: changed.home,
+                    shell: changed.shell,
+                    comment: changed.comment,
+                    move_home: self.move_home,
+                    primary_gid: self.primary_gid,
+                    keep_primary_group: matches!(
+                        &self.inspection,
+                        UserInspection::Present { primary_group, .. }
+                            if self.group.as_ref() == Some(primary_group)
+                    ),
+                    hidden: changed.hidden,
+                    subordinate_ids: self.declared_subordinate_ids(),
+                    planned_uid: match &self.inspection {
+                        UserInspection::Present { uid, .. } => self.uid.or(Some(*uid)),
+                        _ => self.uid,
+                    },
+                    inspected_uid: match &self.inspection {
+                        UserInspection::Present { uid, .. } => Some(*uid),
+                        _ => None,
+                    },
+                    linger: self.linger.filter(|desired| match &self.inspection {
+                        UserInspection::Present { linger, .. } => !linger.converged(*desired),
+                        _ => true,
+                    }),
+                }))
+            }
             ResourceAction::Remove => Ok(Some(AccountAction::RemoveUser {
                 name: self.name.clone(),
                 remove_home: self.remove_home,
+                // `apply` sets this, since it depends on the declared groups.
+                keep_group: false,
             })),
             ResourceAction::Run => unreachable!("accounts are never `run` resources"),
         }
+    }
+
+    /// The attributes an update writes. On macOS, only those that differ from
+    /// the inspected user: each is a `dscl` write of its own, and macOS refuses
+    /// one to NFSHomeDirectory from a LaunchDaemon even when the value stays the
+    /// same, which would keep the others from ever being written. Linux passes
+    /// every declared one to `usermod`, which skips those already set.
+    fn changed_attributes(&self) -> UserAttributes {
+        let mut changed = UserAttributes {
+            home: self.home.clone(),
+            shell: self.shell.clone(),
+            comment: self.comment.clone(),
+            hidden: self.hidden,
+        };
+        if self.platform == Platform::Macos
+            && let UserInspection::Present {
+                home,
+                shell,
+                comment,
+                hidden,
+                ..
+            } = &self.inspection
+        {
+            changed.home.take_if(|desired| desired == home);
+            changed.shell.take_if(|desired| desired == shell);
+            changed.comment.take_if(|desired| desired == comment);
+            changed.hidden.take_if(|desired| desired == hidden);
+        }
+        changed
     }
 
     /// Supplementary groups for an update: every declared group. Linux passes
@@ -1680,6 +1742,7 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
             &mut unknown,
         )?;
     }
+    keep_declared_groups(&mut actions, &requests.groups);
     // A plain `useradd` gives a new user default ranges from the free space,
     // which could take one that another user in this plan declares or frees.
     // So when the plan declares any, every new user gets its defaults last.
@@ -1724,6 +1787,21 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
     run_privileged(actions)?;
     info!("accounts: applied changes");
     Ok(true)
+}
+
+/// Mark each removal of a user whose name is also that of a group declared
+/// present, which `userdel` would otherwise remove along with the user.
+fn keep_declared_groups(actions: &mut [AccountAction], groups: &[GroupRequest]) {
+    for action in actions {
+        if let AccountAction::RemoveUser {
+            name, keep_group, ..
+        } = action
+        {
+            *keep_group = groups
+                .iter()
+                .any(|group| group.state == AccountState::Present && group.name == *name);
+        }
+    }
 }
 
 impl HeldLinger {
@@ -2011,7 +2089,9 @@ impl AccountAction {
             Self::CreateUser { name, .. } => format!("create user {name}"),
             Self::UpdateUser { name, .. } => format!("update user {name}"),
             Self::DisableLinger { name, .. } => format!("turn lingering off for user {name}"),
-            Self::RemoveUser { name, remove_home } => format!(
+            Self::RemoveUser {
+                name, remove_home, ..
+            } => format!(
                 "remove user {name}{}",
                 if *remove_home { " and home" } else { "" }
             ),
@@ -2127,7 +2207,7 @@ impl AccountAction {
             Self::UpdateGroup { name, gid } => {
                 ("groupmod", vec!["--gid".to_string(), gid.to_string(), name])
             }
-            Self::RemoveGroup { name } => ("groupdel", vec![name]),
+            Self::RemoveGroup { name } => return AccountStep::RemoveGroup { name },
             Self::CreateUser {
                 name,
                 uid,
@@ -2198,6 +2278,7 @@ impl AccountAction {
                 comment,
                 move_home,
                 primary_gid: _,
+                keep_primary_group: _,
                 hidden: _,
                 subordinate_ids: _,
                 planned_uid: _,
@@ -2235,12 +2316,19 @@ impl AccountAction {
             Self::DisableLinger { name, .. } => {
                 ("loginctl", vec!["disable-linger".to_string(), name])
             }
-            Self::RemoveUser { name, remove_home } => {
+            Self::RemoveUser {
+                name,
+                remove_home,
+                keep_group,
+            } => {
                 let mut args = vec![];
                 if remove_home {
                     args.push("--remove".to_string());
                 }
-                args.push(name);
+                args.push(name.clone());
+                if keep_group {
+                    return AccountStep::RemoveUserKeepGroup { name, args };
+                }
                 ("userdel", args)
             }
         };
@@ -2364,6 +2452,7 @@ impl AccountAction {
                 shell,
                 comment,
                 primary_gid,
+                keep_primary_group,
                 hidden,
                 uid,
                 exclusive_groups: _,
@@ -2402,12 +2491,14 @@ impl AccountAction {
                 // run was planned.
                 let current = directory.memberships(&name)?;
                 groups.retain(|group| !current.contains(group));
-                steps.push(dscl(&[
-                    "-create",
-                    &record,
-                    "PrimaryGroupID",
-                    &gid.to_string(),
-                ]));
+                if !keep_primary_group {
+                    steps.push(dscl(&[
+                        "-create",
+                        &record,
+                        "PrimaryGroupID",
+                        &gid.to_string(),
+                    ]));
+                }
                 if let Some(home) = home {
                     steps.push(dscl(&[
                         "-create",
@@ -2442,7 +2533,9 @@ impl AccountAction {
             Self::DisableLinger { name, .. } => {
                 bail!("bootstrap user '{name}' cannot have lingering on macOS")
             }
-            Self::RemoveUser { name, remove_home } => {
+            Self::RemoveUser {
+                name, remove_home, ..
+            } => {
                 if remove_home {
                     bail!(
                         "bootstrap user '{name}' sets remove_home, which mise does not support on macOS"
@@ -2556,6 +2649,8 @@ impl AccountStep {
     fn command_line(&self) -> String {
         match self {
             Self::Run { program, args } => format!("{program} {}", args.join(" ")),
+            Self::RemoveGroup { name } => format!("groupdel {name}"),
+            Self::RemoveUserKeepGroup { args, .. } => format!("userdel {}", args.join(" ")),
             Self::CreateHome { path, .. } => format!("creating home {}", path.display()),
             Self::CheckUid { user, uid } => format!("checking that {user} has UID {uid}"),
             Self::Linger { user, enable } => format!(
@@ -2590,6 +2685,18 @@ impl AccountStep {
     fn run_tracking_home(self) -> Result<Option<CreatedHome>> {
         match self {
             Self::Run { program, args } => run_account_command(program, &args).map(|()| None),
+            Self::RemoveGroup { name } => {
+                // Look now and not when planning, since an earlier step may
+                // have removed it. Any failure of `groupdel` is still an error.
+                if mise_util::unix_accounts::group_by_name(&name)?.is_none() {
+                    info!("group {name} is already gone");
+                    return Ok(None);
+                }
+                run_account_command("groupdel", &[name]).map(|()| None)
+            }
+            Self::RemoveUserKeepGroup { name, args } => {
+                remove_user_keep_group(&name, &args, group_gid, run_account_command).map(|()| None)
+            }
             Self::CreateHome { path, uid, gid } => create_home(&path, uid, gid),
             Self::CheckUid { user, uid } => {
                 let actual = mise_util::unix_accounts::user_by_name(&user)?
@@ -2854,6 +2961,48 @@ fn run_account_command(program: &str, args: &[String]) -> Result<()> {
         .into());
     }
     Ok(())
+}
+
+fn group_gid(name: &str) -> Result<Option<u32>> {
+    Ok(mise_util::unix_accounts::group_by_name(name)?.map(|group| group.gid.as_raw()))
+}
+
+/// Remove a user, but not the group of the same name. With `USERGROUPS_ENAB`
+/// in `/etc/login.defs`, `userdel` removes that group too, and has no option
+/// against it, so create the group again with the GID it had. It had no
+/// members to restore: `userdel` leaves a group that has other members or is
+/// another user's primary group.
+fn remove_user_keep_group(
+    name: &str,
+    args: &[String],
+    gid_of: impl Fn(&str) -> Result<Option<u32>>,
+    run: impl Fn(&str, &[String]) -> Result<()>,
+) -> Result<()> {
+    // Look now and not when planning, since an earlier step may have created
+    // or renumbered the group.
+    let gid = gid_of(name)?;
+    // `userdel` can remove the accounts and still fail, such as when it cannot
+    // delete the home directory, so check the group either way.
+    let removed = run("userdel", args);
+    let restored = match gid {
+        Some(gid) => gid_of(name).and_then(|now| match now {
+            Some(_) => Ok(()),
+            None => run(
+                "groupadd",
+                &["--gid".to_string(), gid.to_string(), name.to_string()],
+            ),
+        }),
+        None => Ok(()),
+    }
+    .map_err(|error| {
+        error.wrap_err(format!(
+            "failed to keep group {name}, which userdel can remove along with the user"
+        ))
+    });
+    match (removed, restored) {
+        (Err(error), Err(restore)) => Err(error.wrap_err(format!("{restore:#}"))),
+        (removed, restored) => removed.and(restored),
+    }
 }
 
 /// Turn lingering for `user` on or off. Enabling it only asks systemd to start
@@ -3491,7 +3640,7 @@ mod tests {
             ..EMPTY_DIRECTORY
         };
         let steps = action.clone().macos_steps(&left_developer).unwrap();
-        assert_eq!(steps.len(), 3, "PrimaryGroupID and both groups: {steps:?}");
+        assert_eq!(steps.len(), 2, "both groups: {steps:?}");
 
         // The name now belongs to another account, with another UID.
         let recreated = FakeDirectory {
@@ -3509,27 +3658,75 @@ mod tests {
         let steps = action.macos_steps(&existing).unwrap();
         assert_eq!(
             steps,
-            vec![
-                run(
-                    "dscl",
-                    &[".", "-create", "/Users/example", "PrimaryGroupID", "450"]
-                ),
-                run(
-                    "dseditgroup",
-                    &[
-                        "-o",
-                        "edit",
-                        "-n",
-                        ".",
-                        "-a",
-                        "example",
-                        "-t",
-                        "user",
-                        "com.apple.access_ssh"
-                    ]
-                ),
-            ]
+            vec![run(
+                "dseditgroup",
+                &[
+                    "-o",
+                    "edit",
+                    "-n",
+                    ".",
+                    "-a",
+                    "example",
+                    "-t",
+                    "user",
+                    "com.apple.access_ssh"
+                ]
+            )]
         );
+    }
+
+    #[test]
+    fn macos_update_writes_only_what_differs() {
+        let existing = FakeDirectory {
+            existing_records: vec!["/Users/example"],
+            id_holders: vec!["example"],
+            ..EMPTY_DIRECTORY
+        };
+        let steps = |request: &UserRequest| {
+            request
+                .action()
+                .unwrap()
+                .unwrap()
+                .macos_steps(&existing)
+                .unwrap()
+        };
+        let write = |attribute: &str, value: &str| {
+            run(
+                "dscl",
+                &[".", "-create", "/Users/example", attribute, value],
+            )
+        };
+        // Declares every attribute, each with the value the user has.
+        let mut converged = user(Platform::Macos, present_user(4450, &[]));
+        converged.primary_gid = Some(450);
+        converged.home = Some(PathBuf::from("/var/empty"));
+        converged.shell = Some(PathBuf::from("/usr/bin/false"));
+        converged.comment = Some(String::new());
+        converged.hidden = Some(false);
+        assert_eq!(converged.plan().action, ResourceAction::Noop);
+
+        let mut request = converged.clone();
+        request.comment = Some("Example".to_string());
+        assert_eq!(steps(&request), vec![write("RealName", "Example")]);
+
+        let mut request = converged.clone();
+        request.home = Some(PathBuf::from("/Users/example"));
+        assert_eq!(
+            steps(&request),
+            vec![write("NFSHomeDirectory", "/Users/example")]
+        );
+
+        let mut request = converged.clone();
+        request.shell = Some(PathBuf::from("/bin/zsh"));
+        assert_eq!(steps(&request), vec![write("UserShell", "/bin/zsh")]);
+
+        let mut request = converged.clone();
+        request.hidden = Some(true);
+        assert_eq!(steps(&request), vec![write("IsHidden", "1")]);
+
+        let mut request = converged;
+        request.group = Some("other".to_string());
+        assert_eq!(steps(&request), vec![write("PrimaryGroupID", "450")]);
     }
 
     #[test]
@@ -3662,6 +3859,7 @@ mod tests {
         let steps = AccountAction::RemoveUser {
             name: "example".to_string(),
             remove_home: false,
+            keep_group: false,
         }
         .macos_steps(&directory)
         .unwrap();
@@ -4142,6 +4340,90 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_group_that_userdel_took_along_is_not_an_error() {
+        let name = "mise-no-such-group".to_string();
+        // Never run `groupdel` on a group this host really has.
+        assert_eq!(
+            mise_util::unix_accounts::group_by_name(&name).unwrap(),
+            None
+        );
+        let action = AccountAction::RemoveGroup { name };
+        action.linux_step().run().unwrap();
+    }
+
+    #[test]
+    fn removing_a_user_keeps_a_declared_group_of_the_same_name() {
+        let mut absent = UserRequest::absent("example");
+        absent.platform = Platform::Linux;
+        absent.inspection = present_user(4450, &[]);
+        let step = |groups: &[GroupRequest]| {
+            let mut actions = vec![absent.action().unwrap().unwrap()];
+            keep_declared_groups(&mut actions, groups);
+            actions.remove(0).linux_step()
+        };
+        let inspection = GroupInspection::Present {
+            gid: 4450,
+            desired_gid_owner: None,
+        };
+        let declared = group(Platform::Linux, None, inspection);
+        assert_eq!(
+            step(std::slice::from_ref(&declared)),
+            AccountStep::RemoveUserKeepGroup {
+                name: "example".to_string(),
+                args: vec!["example".to_string()],
+            }
+        );
+        let plain = run("userdel", &["example"]);
+        assert_eq!(step(&[]), plain);
+        let mut other = declared.clone();
+        other.name = "other".to_string();
+        assert_eq!(step(&[other]), plain);
+        let mut removed = declared;
+        removed.state = AccountState::Absent;
+        assert_eq!(step(&[removed]), plain);
+    }
+
+    #[test]
+    fn a_group_userdel_removed_comes_back_with_its_gid() {
+        use std::cell::{Cell, RefCell};
+        // Returns the commands and whether it succeeded, for a userdel that
+        // does or does not take the group along, and does or does not fail.
+        let remove = |takes_group: bool, fails: bool| {
+            let gid = Cell::new(Some(450));
+            let commands = RefCell::new(vec![]);
+            let result = remove_user_keep_group(
+                "example",
+                &["example".to_string()],
+                |_| Ok(gid.get()),
+                |program, args| {
+                    commands
+                        .borrow_mut()
+                        .push(format!("{program} {}", args.join(" ")));
+                    if program == "userdel" {
+                        if takes_group {
+                            gid.set(None);
+                        }
+                        if fails {
+                            bail!("userdel failed");
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            (commands.into_inner(), result.is_ok())
+        };
+        let userdel = "userdel example".to_string();
+        let groupadd = "groupadd --gid 450 example".to_string();
+        assert_eq!(
+            remove(true, false),
+            (vec![userdel.clone(), groupadd.clone()], true)
+        );
+        assert_eq!(remove(true, true), (vec![userdel.clone(), groupadd], false));
+        assert_eq!(remove(false, false), (vec![userdel.clone()], true));
+        assert_eq!(remove(false, true), (vec![userdel], false));
+    }
+
+    #[test]
     fn rejects_two_accounts_with_one_id() {
         let groups = vec![
             group(Platform::Macos, Some(450), GroupInspection::Missing),
@@ -4194,6 +4476,7 @@ mod tests {
             AccountAction::RemoveUser {
                 name: "example".to_string(),
                 remove_home: false,
+                keep_group: false,
             }
             .macos_rollback(&EMPTY_DIRECTORY, &mut vec![])
             .is_empty()

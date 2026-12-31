@@ -131,6 +131,20 @@ pub(crate) fn expand_env_sets(names: Vec<String>) -> Vec<String> {
     expand_with(names, get().env_sets.as_ref())
 }
 
+/// The environments that `names` stand for in a run from `dir`, or those its files select if the
+/// user names none, and its `auto_env`.
+pub(crate) fn environments_in(
+    dir: &Path,
+    names: Option<Vec<String>>,
+) -> (Vec<String>, Option<bool>) {
+    let settings = settings_in(dir).unwrap_or_default();
+    let names = names.or(settings.env).unwrap_or_default();
+    (
+        expand_with(names, settings.env_sets.as_ref()),
+        settings.auto_env,
+    )
+}
+
 fn expand_with(
     names: Vec<String>,
     sets: Option<&indexmap::IndexMap<String, Vec<String>>>,
@@ -239,6 +253,69 @@ fn load_in(dir: &Path) -> Result<MisercSettings> {
     let settings = load_miserc_files_from(find_miserc_files(Some(&dir)), Some(&dir));
     let _ = take_tera_accessed_files();
     settings
+}
+
+/// The first project miserc file for `dir` that can hide config files, or that can't be read. One
+/// in the home folder is the user's own.
+#[cfg(nix_store)]
+pub(crate) fn hiding_configs(dir: &Path) -> Option<PathBuf> {
+    if super::Settings::no_config() {
+        return None;
+    }
+    let hides = |path: &PathBuf| {
+        // Loading leaves out one that can't be read.
+        let settings = match std::fs::File::open(path) {
+            Ok(_) => load_miserc_files(vec![path.clone()]),
+            Err(_) => return true,
+        };
+        let Ok(settings) = settings else {
+            return true;
+        };
+        // Without `..`, so that nobody adds a key and forgets to decide here whether it can hide
+        // a config. The first three are compared below.
+        let MisercSettings {
+            env: _,
+            env_sets: _,
+            auto_env: _,
+            ceiling_paths,
+            env_conf_d,
+            ignored_config_paths,
+            override_config_filenames,
+            override_tool_versions_filenames,
+        } = settings;
+        ceiling_paths.is_some()
+            || env_conf_d.is_some()
+            || ignored_config_paths.is_some()
+            || override_config_filenames.is_some()
+            || override_tool_versions_filenames.is_some()
+    };
+    let chosen_by_user = env::explicit_environment(&env::ARGS.read().unwrap());
+    // As a run with only these files has them, so with what a project file can't take away.
+    let environments = |files: &[PathBuf]| {
+        let settings = load_miserc_files(files.to_vec()).unwrap_or_default();
+        let names = chosen_by_user.clone().or(settings.env);
+        let mut names = expand_with(names.unwrap_or_default(), settings.env_sets.as_ref());
+        let global_auto = get_global_auto_env().filter(|on| *on);
+        let auto = (env::var_bool("MISE_AUTO_ENV").or(global_auto)).or(settings.auto_env);
+        if auto.unwrap_or_else(|| env::auto_env_default_for_version(&crate::version::V)) {
+            names.extend(env::platform_env_names());
+        }
+        names
+    };
+    let own = [dirs::HOME.to_path_buf(), dirs::HOME.join(".config")];
+    let is_own = |path: &Path| {
+        (path.parent()).is_some_and(|dir| is_global_miserc_dir(dir) || own.iter().any(|o| o == dir))
+    };
+    let files = find_miserc_files(Some(dir));
+    let found = (files.iter().enumerate()).find(|(i, path)| {
+        if is_own(path) {
+            return false;
+        }
+        let with_it = environments(&files[*i..]);
+        hides(path) || (environments(&files[i + 1..]).iter()).any(|name| !with_it.contains(name))
+    });
+    let _ = take_tera_accessed_files();
+    found.map(|(_, path)| path.clone())
 }
 
 /// Get the ceiling_paths value from miserc, if set.

@@ -74,6 +74,8 @@ pub(crate) mod nix_backend;
 #[cfg(nix_platform)]
 pub use nix_backend::NixStoreRemoval;
 #[cfg(nix_store)]
+pub(crate) use nix_backend::status as nix_status;
+#[cfg(nix_store)]
 pub use nix_backend::{NixRoot, flake as nix_flake, store_report as nix_store_report};
 pub(crate) mod npm;
 pub(crate) mod npm_provenance;
@@ -117,7 +119,8 @@ pub(crate) use self::install::{
     install_lock_wait_message, removes_with_sudo,
 };
 pub(crate) use self::lookup::{
-    LoadedTools, alias_backends, list_installed_excluded_by_settings, remove, swap_loaded_tools,
+    LoadedTools, alias_backends, backend_for_removal, list_installed_excluded_by_settings, remove,
+    swap_loaded_tools,
 };
 pub use self::lookup::{arg_to_backend, get, list, load_tools, platform_unsupported_reason, reset};
 pub use self::option_spec::OptionSpec;
@@ -716,6 +719,18 @@ pub trait Backend: Debug + Send + Sync {
     /// not pin.
     fn resolves_locked_url_from_checksum(&self) -> bool {
         false
+    }
+
+    /// The entry to write for `tv` on `platform_key` when nothing about the tool changed, if
+    /// `locked`, the one in the lockfile, already decides what resolving it again would give.
+    /// Only for a backend whose complete entries are not reused as they are.
+    fn kept_lock_info(
+        &self,
+        _tv: &ToolVersion,
+        _platform_key: &str,
+        _locked: &PlatformInfo,
+    ) -> Option<PlatformInfo> {
+        None
     }
 
     /// Why `--locked` would refuse to install `tv` on `platform_key` from
@@ -3770,8 +3785,11 @@ pub trait Backend: Debug + Send + Sync {
     }
 
     /// Protect the install slot through publication of its receipt and metadata.
-    /// Released before running user hooks.
-    fn lock_install_publication(&self) -> Result<Option<std::fs::File>> {
+    /// Released before running user hooks. `_row` shows if this has to wait.
+    fn lock_install_publication(
+        &self,
+        _row: Option<&Arc<dyn SingleReport>>,
+    ) -> Result<Option<std::fs::File>> {
         Ok(None)
     }
 
@@ -3813,7 +3831,7 @@ pub trait Backend: Debug + Send + Sync {
         self.uninstall_version_unlocked(config, tv, pr, false)
             .await?;
         // Not before: if the removal fails, this can be the only copy that works.
-        if previous_install::remove_leftover(&tv.install_path()) {
+        if previous_install::remove_leftover(self, &tv.install_path()) {
             self.cleanup_empty_installs_dir(tv);
         }
         Ok(true)
@@ -4019,6 +4037,23 @@ pub trait Backend: Debug + Send + Sync {
     /// Release private resources on uninstall, replacement or retry.
     /// The slot is locked and marked incomplete.
     fn cleanup_install_resources(&self, _tv: &ToolVersion) -> jdx_err::Result<()> {
+        Ok(())
+    }
+
+    /// Called before a reinstall moves the installation of `tv` to `aside`, beside it. An
+    /// error ends the reinstall with nothing changed. What this returns is dropped once the
+    /// installation is back in place or replaced.
+    fn prepare_set_aside(
+        &self,
+        _tv: &ToolVersion,
+        _aside: &Path,
+    ) -> jdx_err::Result<Option<Box<dyn std::any::Any + Send>>> {
+        Ok(None)
+    }
+
+    /// Release private resources of an installation of `install_path` that was moved to
+    /// `aside`, which is deleted next. The slot is locked.
+    fn cleanup_set_aside(&self, _aside: &Path, _install_path: &Path) -> jdx_err::Result<()> {
         Ok(())
     }
 

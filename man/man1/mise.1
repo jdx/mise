@@ -1782,15 +1782,15 @@ resource\-level changes.
 \fBOptions:\fR
 .PP
 .TP
-\fB\-\-from\fR \fI<GIT_URL>\fR
+\fB\-\-from\fR \fI<GIT_URL|OWNER/REPO>\fR
 Clone a bootstrap project (a Git repository with a mise.toml) and apply it
 
-The checkout is reused on later runs; add `\-\-update` to fast\-forward it first. Append `?ref=<branch|tag|commit>` to check out a ref instead of the default branch, for example `https://github.com/example/workstation.git?ref=v1`. See https://mise.jdx.dev/bootstrap/from\-repository.html.
+The checkout is reused on later runs; add `\-\-update` to fast\-forward it first. `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`. To check out a branch, tag or commit instead of the default branch, append `@<ref>` to `OWNER/REPO` or `?ref=<ref>` to a URL, for example `example/workstation@v1`. See https://mise.jdx.dev/bootstrap/from\-repository.html.
 .TP
 \fB\-\-adopt\fR \fI<GIT_URL|OWNER/REPO>\fR
 Clone a repository of global mise config or dotfile history, then apply it
 
-A repository of global config (`config.toml`, `conf.d/`, `tasks/`) is cloned into the global config directory, normally ~/.config/mise. A setup repository shared with `mise dotfiles origin set` restores its tracked files instead. `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`. Append `?ref=<branch>` to adopt a branch other than the default branch.
+A repository of global config (`config.toml`, `conf.d/`, `tasks/`) is cloned into the global config directory, normally ~/.config/mise. A setup repository shared with `mise dotfiles origin set` restores its tracked files instead. `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`. Append `@<branch>` to it, or `?ref=<branch>` to a URL, to adopt a branch other than the default branch.
 .TP
 \fB\-\-replace\-history\fR
 Discard this machine's dotfile history and adopt the repository's
@@ -2084,6 +2084,9 @@ Show what would change without changing anything
 \fB\-y, \-\-yes\fR
 Skip the confirmation prompt
 .TP
+\fB\-\-prompt\-secrets\fR
+Prompt securely for missing bootstrap secret inputs
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBExamples:\fR
@@ -2112,6 +2115,9 @@ Output in JSON format
 .TP
 \fB\-\-missing\fR
 Exit with status 1 if any Compose project differs from the config (all are still listed)
+.TP
+\fB\-\-prompt\-secrets\fR
+Prompt securely for missing bootstrap secret inputs
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -2196,6 +2202,11 @@ mise bootstrap files apply \-\-yes
 .RE
 .SH "MISE BOOTSTRAP FILES STATUS"
 Show the state of the configured system files and directories
+
+Also lists each `on_change` command that is due with the action `run`:
+its file or directory would change, or an earlier apply changed it and not
+all of its commands have succeeded since. They all run again then, also the
+ones that did succeed.
 .PP
 \fBUsage:\fR mise bootstrap files status [OPTIONS]
 .PP
@@ -2206,7 +2217,7 @@ Show the state of the configured system files and directories
 Output in JSON format
 .TP
 \fB\-\-missing\fR
-Exit with status 1 if any file or directory differs from the config (all are still listed)
+Exit with status 1 if any file or directory differs from the config or an `on_change` command is due (all are still listed)
 .TP
 \fB\-\-prompt\-secrets\fR
 Prompt securely for missing bootstrap secret inputs
@@ -3389,11 +3400,14 @@ Show what applying bootstrap resources would change
 
 Covers the hostname and timezone, accounts, packages, files and
 directories, system and user services, the firewall, Compose projects, Git
-repositories, and macOS Spotlight indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
-they do not count as changes for `\-\-detailed\-exitcode`. Dotfiles, shell
-activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
-units, the login shell, tools, and the `bootstrap` task are not planned;
-preview the whole run with `mise bootstrap \-\-dry\-run`.
+repositories, and macOS Spotlight indexing, in dependency order. Hooks are
+listed with the action `run`, since a command cannot be diffed; they do not
+count as changes for `\-\-detailed\-exitcode`. The `on_change` commands of
+files and directories are listed the same way while they are due, and do
+count. Dotfiles, shell activation, macOS defaults, LaunchAgents and
+LaunchDaemons, systemd user units, the login shell, tools, and the
+`bootstrap` task are not planned; preview the whole run with
+`mise bootstrap \-\-dry\-run`.
 .PP
 \fBUsage:\fR mise bootstrap plan [OPTIONS]
 .PP
@@ -3902,6 +3916,11 @@ Repeat the flag or separate parts with commas. Cannot be combined with `\-\-only
 \fB\-\-source\fR \fI<DIR>\fR
 Local directory to archive and send to each target
 .TP
+\fB\-F, \-\-ssh\-config\fR \fI<PATH>\fR
+OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
+
+Passed to OpenSSH with `\-F`, which also leaves out the system\-wide config. Defaults to `ssh_config` of the host, then of `[bootstrap.remote]`.
+.TP
 \fB\-\-ssh\-option\fR \fI<OPTION>\fR
 OpenSSH `\-o` option; repeat for multiple options
 .TP
@@ -4088,8 +4107,8 @@ Run one command on inventory hosts over SSH
 Selects hosts from `[bootstrap.remote.hosts]` the same way
 `mise bootstrap remote` does (by name, `\-\-tag`, or `\-\-all`, plus any
 `\-\-host` destination) and connects with the same SSH settings: the host's
-user, port, identity file, and `ssh_options`. Nothing is uploaded and mise is
-not needed on the host.
+user, port, identity file, `ssh_config`, and `ssh_options`. Nothing is uploaded
+and mise is not needed on the host.
 
 Each word after `\-\-` reaches the remote shell quoted, so arguments arrive as
 given; pipes or redirection need an explicit `sh \-c '...'`. Stdin is
@@ -4140,6 +4159,11 @@ SSH identity file, overriding the inventory and SSH config
 .TP
 \fB\-\-port\fR \fI<PORT>\fR
 SSH port, overriding the inventory and SSH config
+.TP
+\fB\-F, \-\-ssh\-config\fR \fI<PATH>\fR
+OpenSSH client config file to read instead of `~/.ssh/config`, overriding the inventory
+
+Passed to OpenSSH with `\-F`, which also leaves out the system\-wide config. Defaults to `ssh_config` of the host, then of `[bootstrap.remote]`.
 .TP
 \fB\-\-ssh\-option\fR \fI<OPTION>\fR
 OpenSSH `\-o` option; repeat for multiple options
@@ -4354,8 +4378,9 @@ mise bootstrap repos update ~/src/mise
 Inspect bootstrap secret inputs without revealing their values
 
 Secret inputs are values declared in `[bootstrap.secrets]` that file and
-dotfile templates read with `secret()`. mise reads them from environment
-variables, or prompts for missing ones with `\-\-prompt\-secrets`.
+dotfile templates read with `secret()`, and Compose projects list in
+`secrets`. mise reads them from environment variables or fnox, or prompts
+for missing ones with `\-\-prompt\-secrets`.
 .PP
 \fBUsage:\fR mise bootstrap secrets [OPTIONS] <COMMAND>
 .PP
@@ -4771,8 +4796,9 @@ Checking dotfiles can render trusted templates, which may run `exec()`.
 The rest of `[bootstrap.settings]` is not checked yet: use
 `mise bootstrap settings status`.
 
-`\-\-missing` exits with status 1 if anything differs from the config; it
-still lists every entry.
+`\-\-missing` exits with status 1 if anything differs from the config, or if
+an `on_change` command of a file or directory is due; it still lists every
+entry.
 .PP
 \fBUsage:\fR mise bootstrap status [OPTIONS]
 .PP
@@ -8216,9 +8242,10 @@ committing the workflow.
 With \-\-upgrade\-pr, the workflow instead runs `mise upgrade \-\-pr` every Monday
 and on manual dispatch, through jdx/mise\-action/upgrade. That opens pull requests for the project's tools, each
 package manager's dependencies, GitHub Actions and Docker images, or for the
-`[upgrade_prs]` groups when mise.toml has some, and \-\-daily\-group runs some
-groups on the other days too. \-\-daily\-security adds a daily run that only
-updates packages with a known vulnerability. With \-\-task, for a mise.toml without groups,
+`[upgrade_prs]` groups when mise.toml has some. With a `schedule` there, it
+runs every day, and mise updates the groups whose day it is and looks for
+security fixes for the others, except those with `security = false`. With \-\-task,
+which ignores `schedule` and runs every week, for a mise.toml without groups,
 it keeps one pull request open with the newest versions of the tools
 instead, and of the dependencies with \-\-deps, which the task must pass
 before it is opened or updated.
@@ -8255,14 +8282,6 @@ The repository secret holding the token mise opens pull requests with [default: 
 
 GitHub starts no workflows for pull requests opened with the workflow's own GITHUB_TOKEN, so CI does not run on them, and that token cannot change workflow files, so GitHub Actions are not updated. A GitHub App token or a fine\-grained personal access token with contents, pull requests and workflows write access does both.
 .TP
-\fB\-\-daily\-group\fR \fI<GLOB>\fR
-Also run the `[upgrade_prs]` groups whose names match this glob, or a comma\-separated list of them, on the other days of the week (repeatable)
-.TP
-\fB\-\-daily\-security\fR
-Also run every day for packages with a known vulnerability only, which get pull requests of their own
-
-That run is `mise upgrade \-\-pr \-\-pr\-security`.
-.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBExamples:\fR
@@ -8285,7 +8304,7 @@ Save a workflow that runs the lint task as .github/workflows/lint.yml
 mise generate github\-action \-\-task lint \-\-name lint \-\-write
 .RE
 .PP
-Save a weekly workflow that opens upgrade pull requests as .github/workflows/mise\-upgrade.yml
+Save a scheduled workflow that opens upgrade pull requests as .github/workflows/mise\-upgrade.yml
 .PP
 .RS 4
 mise generate github\-action \-\-upgrade\-pr \-\-write
@@ -8606,7 +8625,7 @@ which other users on the machine may rely on. It asks before each removal;
 
 If a package manager such as Homebrew or apt installed mise, uninstall it with
 that package manager instead. Remove the `mise activate` line from your shell
-startup file yourself. See
+startup file yourself; the command lists the lines it finds. See
 https://mise.jdx.dev/installing\-mise.html#uninstalling.
 .PP
 \fBUsage:\fR mise implode [OPTIONS]
@@ -8734,6 +8753,7 @@ default `~/.local/share/mise/installs/<TOOL>/<VERSION>`.
 Reinstall even if already installed
 
 With no TOOL arguments, reinstalls every configured tool.
+It also builds the packages of a `[flake]` shell again that the binary caches don't have.
 .TP
 \fB\-j, \-\-jobs\fR \fI<JOBS>\fR
 How many tools to install in parallel; defaults to the `jobs` setting
@@ -8905,9 +8925,11 @@ List the installations of the identity install layout
 
 Every installation is listed separately, so variants of one version (made
 with different options, or pinned to different artifacts by lockfiles) can
-be told apart. The Status column marks the installation mise uses when no
-lockfile pins one (`selected`), installations a lockfile pins (`pinned`), and
-installations in a read\-only shared installs directory (`shared`).
+be told apart. The Backend column names the backend that made the
+installation, which can differ from the one its tool uses now. The Status
+column marks the installation mise uses when no lockfile pins one
+(`selected`), installations a lockfile pins (`pinned`), and installations in
+a read\-only shared installs directory (`shared`).
 .PP
 \fBUsage:\fR mise installs ls [OPTIONS] [<TOOL>] ...
 .PP
@@ -9719,7 +9741,7 @@ version, or set MISE_NIX_AUTO_GC=0.
 .PP
 .TP
 \fB\-\-large\-eval\fR
-Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply.
+Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
 Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
@@ -9731,13 +9753,13 @@ Select one output instead of the package’s default output
 Also make a symlink at PATH to the built output. Only a symlink already at PATH is replaced; anything else there is refused. If another process puts something else at PATH while mise replaces the link, mise keeps that in a .mise\-link\-* directory beside PATH and names it.
 .TP
 \fB\-\-no\-build\fR
-Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's \-\-max\-jobs 0
+Never build: use the signed cache, and fail, naming what is missing. Like nix.local_builds = false. To evaluate the flake, mise still downloads pinned sources if it can check their contents, from hosts that the flake's code chooses
 .TP
 \fB\-\-allow\-shallow\-git\fR \fI<PIN>\fR
 Allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
 .TP
 \fB\-\-public\-go\-module\fR \fI<MODULE@VERSION>\fR
-For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing \-\-go\-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git.
+For local builds, allow only this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing \-\-go\-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git.
 .TP
 \fB\-\-public\-go\-sum\fR \fI<SHA256>\fR
 With \-\-go\-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod\-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum (on macOS, shasum \-a 256 go.sum) and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with \-\-public\-go\-module.
@@ -9785,7 +9807,8 @@ Only the flake's shell applies. A mise.toml next to the flake does not
 change it: its [tools] and [env] are not added, even when mise starts from
 a mise environment, and its locked [packages] are added only with
 \-\-with\-packages. The other way round, mise exec, mise run and mise env
-use the flake only when given \-\-flake, and activation never does.
+use the flake only when given \-\-flake or if mise.toml selects it with [flake],
+which activation uses too.
 mise.lock and flake.lock are separate, and updating one never rewrites
 the other.
 
@@ -9800,10 +9823,10 @@ access, and its result is checked too. Later runs, including offline,
 verify and reuse the result. Use \-\-no\-build or nix.local_builds = false to
 only substitute: a missing input then fails and is named.
 
-A missing input that Nix fetches from proxy.golang.org, such as a
-gomod2nix module, needs the same reviewed approval as mise nix build:
-\-\-public\-go\-module for each exact module version, or \-\-public\-go\-sum for
-every module in the reviewed root go.sum. Repeat the approval offline.
+Go modules that no cache has come from proxy.golang.org, which learns their
+names, unless GOPRIVATE, GONOPROXY or GOPROXY say otherwise. To allow only
+modules that you reviewed, use \-\-public\-go\-module for each exact version, or
+\-\-public\-go\-sum for all in the root go.sum. Repeat these options offline.
 
 On Linux, \-\-shell\-hook runs the flake's shellHook as Bash code after setup.
 Review it first. It can read project files and stdin, change the
@@ -9841,16 +9864,16 @@ If you cannot identify it, leave it in place.
 .PP
 .TP
 \fB\-\-large\-eval\fR
-Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply.
+Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
 Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 .TP
 \fB\-\-no\-build\fR
-Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's \-\-max\-jobs 0
+Never build: use the signed cache, and fail, naming what is missing. Like nix.local_builds = false. To evaluate the flake, mise still downloads pinned sources if it can check their contents, from hosts that the flake's code chooses
 .TP
 \fB\-\-public\-go\-module\fR \fI<MODULE@VERSION>\fR
-For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing shell input, such as a gomod2nix module (.zip file). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git
+For local builds, allow only this exact public Go module and version to be sent to proxy.golang.org for a missing shell input, such as a gomod2nix module (.zip file). A buildGoModule package can't be built with this option. Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git
 .TP
 \fB\-\-public\-go\-sum\fR \fI<SHA256>\fR
 Approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod\-only entries. Only versions a missing shell input needs are downloaded. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum (on macOS, shasum \-a 256 go.sum) and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with \-\-public\-go\-module
@@ -9900,13 +9923,13 @@ Run the reviewed ci hook first on Linux
 mise nix dev \-\-shell\-hook '.#ci' \-\- cc \-\-version
 .RE
 .PP
-Use only inputs from the signed cache
+Build nothing, and fail if an input would have to be built
 .PP
 .RS 4
 mise nix dev \-\-snapshot \-\-no\-build \-\- cargo test
 .RE
 .PP
-Allow one reviewed public Go module download
+Allow only one reviewed public Go module download
 .PP
 .RS 4
 mise nix dev \-\-snapshot \-\-public\-go\-module github.com/pkg/errors@v0.9.1 \-\- go build
@@ -9930,7 +9953,7 @@ Neither flake.lock nor mise.lock is written.
 .PP
 .TP
 \fB\-\-large\-eval\fR
-Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply.
+Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
 Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
@@ -10047,19 +10070,19 @@ A sandbox error stops the command without retrying it on the host.
 .PP
 .TP
 \fB\-\-large\-eval\fR
-Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply.
+Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
 Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 .TP
 \fB\-\-no\-build\fR
-Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's \-\-max\-jobs 0
+Never build: use the signed cache, and fail, naming what is missing. Like nix.local_builds = false. To evaluate the flake, mise still downloads pinned sources if it can check their contents, from hosts that the flake's code chooses
 .TP
 \fB\-\-allow\-shallow\-git\fR \fI<PIN>\fR
 Allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
 .TP
 \fB\-\-public\-go\-module\fR \fI<MODULE@VERSION>\fR
-For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing \-\-go\-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git.
+For local builds, allow only this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing \-\-go\-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git.
 .TP
 \fB\-\-public\-go\-sum\fR \fI<SHA256>\fR
 With \-\-go\-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod\-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum (on macOS, shasum \-a 256 go.sum) and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with \-\-public\-go\-module.
@@ -10145,13 +10168,18 @@ every output of `mise nix build` without an \-\-out\-link, even one that was
 just built, but not those of mise versions that kept no record of them. A
 tool or an old local build that you want back is downloaded or built again.
 Use \-\-now \-\-dry\-run first to list packages with their sizes, and builds
-without. If a package is damaged, it only counts the packages.
+without. Downloads that only flakes used are listed by what needed them, with
+one total size. If a package is damaged, it only counts the packages.
 
 Also removes and lists build outputs that nothing used for seven days, what
 only building a `nix:` tool needed, and the sources and tools that mise kept
 of old local flake builds. Those are old if nothing used them for seven
 days, and a build of the same package or shell from other sources was used
 later or the project's folder is gone. An \-\-out\-link to the output keeps them.
+Flake shells of deleted projects go after seven unused days, and so do
+downloads that no shell or output needs. With \-\-now, what `mise nix dev` and
+`mise nix run` downloaded goes too, and programs that still run from the shell
+of a deleted project can stop working.
 
 After Nix installs and tool removals, mise also checks eligible stores
 it created, removing up to eight objects per store per day. Then, and
@@ -10179,7 +10207,7 @@ Count what could be reclaimed
 mise nix store gc \-\-dry\-run
 .RE
 .PP
-List what would go, with the sizes of packages
+List what would go, and the size of the packages
 .PP
 .RS 4
 mise nix store gc \-\-now \-\-dry\-run
@@ -10220,11 +10248,13 @@ The store path from the error, as /nix/store/... or in mise's store
 [experimental] Set up a /nix/store of your own, with no relocation
 
 mise keeps Nix objects in its own private store by default and needs no
-root. With a /nix/store that you own, flake commands keep inputs at their
-original paths, so macOS development shells run without copying or
-re\-signing their inputs. Installed `nix:` tools (`mise install nix:<tool>`)
-still use mise's private store. Setup prints each root command, asks, then
-runs it through sudo. Steps that are already done are skipped, so after an
+root. With a /nix/store that you own, `mise nix dev` uses inputs at their
+original paths, on macOS without copying or re\-signing them. Shells from
+`[flake]` or `\-\-flake` still run from a private copy. `mise nix build`,
+`mise nix run` (without `\-\-sandbox`) and installed `nix:` tools
+(`mise install nix:<tool>`) still use mise's private store. Setup prints
+each root command, asks, then runs it through sudo. Steps that are already
+done are skipped, so after an
 interruption, a reboot or a macOS update, run it again to finish. It refuses
 a /nix that belongs to a Nix installation or to someone else.
 
@@ -11633,7 +11663,11 @@ files. Neither Terraform nor OpenTofu is run.
 Select pip explicitly to update the versions pinned in requirements files.
 pip finds the releases for files that you write yourself. pip\-compile or uv
 write theirs again, and uv does so without pip.
+Use \-\-all to run every provider the project has something for, except
+kubernetes and pip, whose files can be copies or examples.
 Configure additional providers with [deps.<name>.upgrade] in mise.toml.
+List providers in upgrade_providers under [deps] to run those, and no others,
+when you name none.
 Looks for each manifest and lockfile together in the current directory.
 Go updates go.mod and go.sum together, with workspace mode disabled.
 Bundler, Cargo, Go, Poetry and uv run in the mise environment. The npm provider uses embedded
@@ -11648,6 +11682,15 @@ make it unreadable by older clients such as npm 6.
 \fBOptions:\fR
 .PP
 .TP
+\fB\-\-all\fR
+Run every provider that has something to update in this project
+
+Covers the lockfiles found without it, custom providers, and the providers that otherwise have to be named, such as docker, github\-actions and terraform. Leaves out kubernetes and pip, which still have to be named, since a project can hold manifests and requirements files that are not its own to update.
+
+Options apply to the providers that take them: one with nothing to bump updates as it does without \-\-bump. When a minimum release age is set, a provider that cannot enforce it is skipped with a warning. Everything is planned before a file is changed, so an update that cannot be planned leaves the project as it was.
+
+Runs them all, whatever upgrade_providers under [deps] lists.
+.TP
 \fB\-\-minimum\-release\-age\fR \fI<MINIMUM_RELEASE_AGE>\fR
 Limit updates to releases older than a duration (7d) or published by a date (2026\-01\-01)
 
@@ -11656,7 +11699,7 @@ Uses the age policies of uv, Poetry and embedded aube. Checks new Cargo.lock ent
 \fB\-\-bump\fR
 Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
 
-Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and Poetry and uv can run the build code of a package that has no wheel, also with \-\-dry\-run. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
+Requires an explicit provider, \-\-all, or upgrade_providers under [deps]. With the last two, providers with nothing to bump update as usual. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and Poetry and uv can run the build code of a package that has no wheel, also with \-\-dry\-run. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
 .TP
 \fB\-\-package\fR \fI<NAME>\fR
 Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, Gradle, Poetry, uv, submodules, Nix inputs, Terraform, planners or \-\-bump (repeatable)
@@ -11686,14 +11729,14 @@ Preview changes from planners and print other commands without running them
 \fB\-\-pr\fR
 Commit the update to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
 
-Works with every provider, and with \-\-bump and \-\-package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests \-\-bump edits, composer.lock, the files nuget, maven, gradle, docker, kubernetes, helm, github\-actions and terraform edit, flake.lock, or the commits git\-submodule records) to the `mise/deps\-<provider>` branch, or `mise/deps` without a provider (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`\-\-pr\-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The package managers and commands it runs do not see the token variables of GitHub or of the service the project is on, except for the git commands of git\-submodule itself. GitLab's `CI_JOB_TOKEN` stays, as its package registries need it. The checkout is left as it was.
+Works with every provider, and with \-\-bump and \-\-package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests \-\-bump edits, composer.lock, the files nuget, maven, gradle, docker, kubernetes, helm, github\-actions and terraform edit, flake.lock, or the commits git\-submodule records) to the `mise/deps\-<provider>` branch, `mise/all\-deps` with \-\-all, or `mise/deps` without a provider (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`\-\-pr\-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The package managers and commands it runs do not see the token variables of GitHub or of the service the project is on, except for the git commands of git\-submodule itself. GitLab's `CI_JOB_TOKEN` stays, as its package registries need it. The checkout is left as it was.
 
 A later run force\-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once merging it would change nothing on the base branch, unless the pull request also carries commits the base lacks. A branch with commits mise did not make, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced, and so is a clean merge of the base branch, as GitHub's "Update branch" button makes.
 
 Needs a clean working tree and a token for the service the project is on, as `mise upgrade \-\-pr` does. Experimental.
 .TP
 \fB\-\-pr\-branch\fR \fI<BRANCH>\fR
-Branch to push the update to [default: mise/deps\-<provider>, or mise/deps without a provider]
+Branch to push the update to [default: mise/deps\-<provider>, mise/all\-deps with \-\-all, or mise/deps]
 
 A custom provider whose name has a slash needs one.
 .TP
@@ -11715,7 +11758,7 @@ Print help
 Update only this provider
 \fBExamples:\fR
 .PP
-Update all supported lockfiles here
+Update all supported lockfiles here, or what upgrade_providers lists
 .PP
 .RS 4
 mise deps upgrade
@@ -11731,6 +11774,12 @@ Update only uv.lock
 .PP
 .RS 4
 mise deps upgrade uv
+.RE
+.PP
+Preview updates from every provider the project uses
+.PP
+.RS 4
+mise deps upgrade \-\-all \-\-bump \-\-dry\-run
 .RE
 .SH "MISE PRUNE"
 Delete tool versions that nothing uses
@@ -13505,7 +13554,7 @@ Remove skills from mise.toml
 
 Deletes each named entry from `[skills]`. With `skills.auto_sync` and
 `skills.prune`, the links mise made for it go too. In safe mode (`MISE_SAFE=1`) they are always left, since a sync there cannot see the project's skills; outside it, run `mise skills sync \-\-prune \-\-global` first if a global skill was removed, then `mise skills sync \-\-prune`, the latter from the project of the config `\-\-path` named. Run both with the same `MISE_ENV` as the removed skill's file, or links of skills declared only in another environment are pruned. A `\-\-global` prune also removes the links of any project that shares a skill directory with the global ones; run `mise skills sync` in each such project to restore them. Without `\-\-path`, `\-\-global` or `\-\-env`, mise edits
-the first loaded config that declares the skill. Skills that tools ship are
+the first loaded config that declares the skill. A skill that an `include` declares is an error, as mise does not edit included files. Skills that tools ship are
 not declared in `[skills]`; they go away with the tool.
 
 The skill's entry in `mise.lock` is dropped the next time `mise lock`
@@ -13568,6 +13617,10 @@ mise replaces only the links it made, which it records in
 `skills.prune` setting.
 A real directory or a link of your own at a skill's name is left alone and
 reported.
+
+Where that keeps out a skill `[skills]` declares, the command fails once
+everything else is linked, and lists the paths in the way. For a skill that
+comes with a tool it only warns.
 
 A `[skills]` entry with `dirs` is linked only into those directories, and
 \-\-prune removes the links mise made for it in the others that sync links
@@ -15444,11 +15497,6 @@ A file the run in a group's `dir` writes once it has published the `\-\-pr\-reba
 With \-\-pr, only redo open pull requests that have merge conflicts
 
 Update pull requests can change the same files, so merging one can leave another with conflicts. This redoes those from the checkout and leaves every other pull request as it is. It opens none. As in any run, a branch with commits mise did not make is left alone. The workflow `mise generate github\-action \-\-upgrade\-pr` writes runs this after each push to the default branch.
-.TP
-\fB\-\-pr\-security\fR
-With \-\-pr, only update packages that have a known vulnerability
-
-Each group opens a pull request with the packages that an advisory on OSV.dev affects and a release fixes, on a branch of its own that ends in `\-\-security`, or in `\-\-security\-\-<provider>/<package>` for a breaking update that the group separates. The group's regular pull requests stay as they are, and an update one of them has already is left out. The group's settings apply, and a fix that one of them holds back is reported. Only cargo, npm, uv, bundler, go, composer, nuget and github\-actions packages are looked up; for tools, see `\-\-vulnerable`. The workflow `mise generate github\-action \-\-upgrade\-pr \-\-daily\-security` writes runs this every day.
 .TP
 \fB\-\-pr\-base\fR \fI<BRANCH>\fR
 Branch the pull request targets [default: the current branch]

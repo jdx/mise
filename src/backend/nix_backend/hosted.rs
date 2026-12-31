@@ -2,6 +2,7 @@
 use super::{install, roots};
 use crate::config::{Settings, SettingsExt};
 use crate::dirs;
+use crate::file::display_path;
 use jdix_index::{
     Shard,
     feed::{Client, ClientError},
@@ -18,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod tests;
 
 mod outage;
-pub(super) use outage::{Unavailable, got_no_answer, is_outage};
+pub(super) use outage::{Unavailable, got_no_answer, is_outage, root_cause};
 
 const ORIGIN: &str = "https://nix.jdx.dev";
 // KEY is jdx/mise-pkg catalog/signing-key.hex at
@@ -93,6 +94,67 @@ fn stage_index(state: &Path, marker: &Path, key: [u8; 32]) -> Result<()> {
     Ok(())
 }
 
+/// mise's state directory can't be created, or it or the folder above isn't only the user's.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Untrusted(String);
+
+/// Refuse `folder`, which is mise's state directory or above it, if another user owns it or can
+/// change it.
+fn check_state(folder: &Path, meta: &fs::Metadata) -> Result<()> {
+    let name = display_path(folder);
+    if meta.is_symlink() {
+        return Err(Untrusted(format!(
+            "{name} is a symlink. Set MISE_STATE_DIR to the real folder"
+        ))
+        .into());
+    }
+    if !meta.is_dir() {
+        return Err(Untrusted(format!("{name} is not a folder")).into());
+    }
+    if crate::config::config_file::metadata_owned_by_user(meta) {
+        return Ok(());
+    }
+    let user = nix::unistd::geteuid().as_raw();
+    let sudo = std::env::var_os("SUDO_UID").is_some();
+    Err(Untrusted(not_yours(folder, meta.uid(), user, sudo)).into())
+}
+
+/// Why `folder`, which `owner` owns, can't have mise's state for `user`, and what to do. This has
+/// no command that changes the folder: it can be one that others need, such as /usr/share or /tmp.
+fn not_yours(folder: &Path, owner: u32, user: u32, sudo: bool) -> String {
+    let name = display_path(folder);
+    if owner == user {
+        return format!(
+            "other users can write to {name}, which mise needs for its state. Set MISE_STATE_DIR \
+             to a folder that only you can write to"
+        );
+    }
+    let who = |id| match id {
+        0 => "root".to_string(),
+        id => format!("user {id}"),
+    };
+    let belongs = format!(
+        "{name}, which mise needs for its state, belongs to {}, and mise runs as {}",
+        who(owner),
+        who(user)
+    );
+    // `sudo` can keep the user's HOME.
+    if user == 0 && sudo {
+        format!("{belongs}. Run mise without `sudo`, or use `sudo -H` to install for root")
+    } else {
+        format!("{belongs}. Set MISE_STATE_DIR to a folder of your own")
+    }
+}
+
+/// `result` of [open], where `step` says nothing more about a folder that can't be used.
+fn opened(result: Result<Client>, step: &'static str) -> Result<Client> {
+    result.map_err(|error| match error.is::<Untrusted>() {
+        true => error,
+        false => error.wrap_err(step),
+    })
+}
+
 // STATE is mise's persistent trust directory. Serialize first use there,
 // before the feed's own namespace and publication lock exist. Release this
 // lock before any transport or caller callback.
@@ -105,7 +167,15 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(state)?;
+            .create(state)
+            .map_err(|error| match super::roots::no_permission(state, &error) {
+                Some(message) => Untrusted(message).into(),
+                None => jdx_err::Report::new(error),
+            })?;
+    }
+    let current = state.symlink_metadata()?;
+    if current.is_symlink() {
+        check_state(state, &current)?;
     }
     let guard = File::options()
         .read(true)
@@ -114,11 +184,11 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
     let held = guard.metadata()?;
     let current = state.symlink_metadata()?;
     ensure!(
-        (held.dev(), held.ino()) == (current.dev(), current.ino())
-            && crate::config::config_file::metadata_owned_by_user(&held),
+        (held.dev(), held.ino()) == (current.dev(), current.ino()),
         "expected a trusted mise state directory at {}",
         state.display()
     );
+    check_state(state, &held)?;
 
     let root = state.join(INDEX);
     let marker = state.join(MARKER);
@@ -170,10 +240,82 @@ fn lookup_error(tool: &str, system: &str, error: ClientError) -> jdx_err::Report
 /// got no answer. Anything that was received and is wrong is a different error.
 pub(super) fn is_unreachable(error: &jdx_err::Report) -> bool {
     error.is::<Stale>()
+        || error.is::<NoConnection>()
         || super::flake::is_missing_input(error)
         || error
             .chain()
             .any(|cause| cause.downcast_ref::<io::Error>().is_some_and(is_outage))
+        || error
+            .downcast_ref::<Failure>()
+            .is_some_and(|failure| failure.is_unreachable)
+}
+
+/// There is no way to the server. This is the whole message, without what mise asked it for.
+#[derive(Debug, thiserror::Error)]
+#[error("can't reach {host}: {reason}. Check the network connection")]
+pub(super) struct NoConnection {
+    host: String,
+    reason: String,
+}
+
+/// The server gave no answer, and what is saved can't be used either. That is a problem of its
+/// own, such as a damaged file, so [explain_no_connection] keeps it.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot get a newer Nix index, and the saved one can't be used ({0})")]
+struct SavedUnusable(String);
+
+/// `error`, or only that a server can't be reached. Do this last: nothing knows the cause then.
+///
+/// This drops the steps that led to the request, so nothing may report another problem only in
+/// those. The first I/O error has to be the request's own: jdix adds what is wrong with a saved
+/// copy to an error in between, or turns the whole into a text.
+pub(super) fn explain_no_connection(error: jdx_err::Report) -> jdx_err::Report {
+    let unreached = (error.chain())
+        .find_map(|cause| cause.downcast_ref::<io::Error>())
+        .and_then(outage::unreached);
+    let Some((host, reason)) = unreached else {
+        return error;
+    };
+    debug!("{error:#}");
+    if let Some(SavedUnusable(saved)) = error.downcast_ref() {
+        return Failure {
+            message: format!(
+                "can't reach {host} for a newer Nix index: {reason}, and the saved one can't be \
+                 used: {saved}"
+            ),
+            is_unreachable: is_unreachable(&error),
+        }
+        .into();
+    }
+    NoConnection { host, reason }.into()
+}
+
+/// `error`, which says that there is no newer index, with why the `saved` one can't be used.
+/// Without one, there is nothing to add.
+fn without_newer(state: &Path, error: jdx_err::Report, saved: &jdx_err::Report) -> jdx_err::Report {
+    let unfetched = matches!(saved.downcast_ref(), Some(ClientError::Unfetched));
+    if unfetched || outage::first_use(state).unwrap_or(false) {
+        debug!("{saved:#}");
+        return error;
+    }
+    error.wrap_err(SavedUnusable(format!("{saved:#}")))
+}
+
+/// An error kept for others who need the same answer. [is_unreachable] still knows it.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{message}")]
+pub(super) struct Failure {
+    message: String,
+    is_unreachable: bool,
+}
+
+impl From<jdx_err::Report> for Failure {
+    fn from(error: jdx_err::Report) -> Self {
+        Self {
+            message: format!("{error:#}"),
+            is_unreachable: is_unreachable(&error),
+        }
+    }
 }
 
 /// The saved index is too old to use, and there was no answer to a request for a newer one.
@@ -238,10 +380,9 @@ fn refresh(tool: &str, system: &str, request: Request) -> Result<ReadPolicy> {
             Err(error) if request == Request::Locked && no_pointer(&error) => {
                 return match with_cached(tool, system, |_| Ok(())) {
                     Ok(()) => Ok(ReadPolicy::Strict),
-                    Err(saved) => Err(error.wrap_err(format!(
-                        "refreshing hosted Nix index for {tool} on {system}, and the saved one \
-                         can't be used ({saved:#})"
-                    ))),
+                    Err(saved) => Err(without_newer(&dirs::STATE, error, &saved).wrap_err(
+                        format!("refreshing hosted Nix index for {tool} on {system}"),
+                    )),
                 };
             }
             Err(error) => {
@@ -253,7 +394,7 @@ fn refresh(tool: &str, system: &str, request: Request) -> Result<ReadPolicy> {
     } else {
         None
     };
-    let client = open(&dirs::STATE, true).wrap_err("opening hosted Nix index state")?;
+    let client = opened(open(&dirs::STATE, true), "opening hosted Nix index state")?;
     let result = client.refresh(tool, system, now()?, |key| {
         if let Some((expected, bytes)) = pointer.take() {
             if key != expected {
@@ -297,7 +438,8 @@ fn read<T>(
     policy: ReadPolicy,
     consume: impl FnOnce(&Shard) -> Result<T>,
 ) -> Result<T> {
-    let client = open(&dirs::STATE, false).wrap_err("opening existing hosted Nix index state")?;
+    let client = open(&dirs::STATE, false);
+    let client = opened(client, "opening existing hosted Nix index state")?;
     client
         .with_cached(tool, system, now, consume)
         .map_err(|error| match error {

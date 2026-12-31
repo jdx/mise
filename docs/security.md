@@ -340,12 +340,18 @@ A trusted flake's `shellHook` runs only when you pass `--hook`, as in
 permissions, and mise does not ask again when it changes.
 [`mise exec` implies trust](#implicit-trust) in the config it loads, so in a
 repository with a mise config that command trusts the project and runs the hook.
-Without `--hook`, mise leaves out variables that can run code, such as
+Without `--hook`, mise leaves out the variables it knows to run code, such as
 `BASH_ENV`, and variables a mise started in the shell decides trust by, such as
-`MISE_PARANOID`, `XDG_STATE_HOME` and `CI`. Variables that belong to your own
-shell, such as `SHELL` and `SECONDS`, are never taken from the flake's
+`MISE_PARANOID`, `XDG_STATE_HOME` and `CI`. No list of such variables is complete.
+mise applies a variable it doesn't know, without a warning. Variables that belong
+to your own shell, such as `SHELL` and `SECONDS`, are never taken from the flake's
 variables; only a hook you run can set them. The flake's programs still come
-first on `PATH`, and running one runs the flake's code. A shell that a project
+first on `PATH`, and running one runs the flake's code. `PYTHONPATH` and
+[other library paths](/dev-tools/backends/nix.html#flake-libraries) are set without
+`--hook` if they only name the shell's own packages. In
+[paranoid mode's `config` category](/paranoid.html#config) they need `--hook` even then.
+Otherwise every program of these languages that starts in the shell can load the
+flake's code, also tools of your system and what your prompt runs. A shell that a project
 selects with [`[flake]`](/dev-tools/backends/nix.html#project-flake) follows the
 same rules: `mise activate` applies nothing from it before you trust the project,
 and never runs its hook. In paranoid mode, mise [asks you to approve the hook](/paranoid.html#config).
@@ -592,6 +598,8 @@ These fail with `<operation> is disabled in safe mode (MISE_SAFE=1)`:
   or a project task declares, since nothing limits the memory or time an expression takes. The
   expressions the registry sets for a tool still run, and so do those of a tool
   that only global or system config declares.
+- The [`bump_when`](/dev-tools/update-groups.html#bump-when) of an
+  `[upgrade_prs]` group, for the same reason.
 - asdf plugin scripts, so tools from the `asdf:` backend cannot list or install
   versions.
 - Requests to S3, which are signed with your AWS credentials, so tools from the

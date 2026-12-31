@@ -12,6 +12,7 @@ use path_absolutize::Absolutize;
 use xx::file;
 
 use crate::cmd::CmdLineRunner;
+use crate::env_diff::{EnvDiff, EnvMap};
 use crate::file::touch_dir;
 use crate::progress::SingleReport;
 use mise_settings::Settings;
@@ -616,10 +617,8 @@ impl Git {
     }
 
     pub fn get_root() -> jdx_err::Result<PathBuf> {
-        Ok(cmd!("git", "rev-parse", "--show-toplevel")
-            .read()?
-            .trim()
-            .into())
+        let cmd = cmd!("git", "rev-parse", "--show-toplevel");
+        Ok(without_nix_libraries_in(cmd).read()?.trim().into())
     }
 
     /// Returns the object ID at `path` in `revision`, such as the commit a submodule's
@@ -837,7 +836,8 @@ impl Git {
 
     pub fn get_path<P: AsRef<Path>>(path: P) -> jdx_err::Result<PathBuf> {
         let root = Self::get_root()?;
-        let path = cmd!("git", "-C", &root, "rev-parse", "--git-path", path.as_ref()).read()?;
+        let cmd = cmd!("git", "-C", &root, "rev-parse", "--git-path", path.as_ref());
+        let path = without_nix_libraries_in(cmd).read()?;
         let path = PathBuf::from(path.trim());
         Ok(if path.is_absolute() {
             path
@@ -894,25 +894,95 @@ pub fn github_credential_config(host: &str) -> String {
 }
 
 fn get_git_version() -> Result<String> {
-    let version = cmd!("git", "--version").read()?;
+    let version = without_nix_libraries_in(cmd!("git", "--version")).read()?;
     Ok(version.trim().into())
 }
 
 fn sanitize_git_env(cmd: Expression) -> Expression {
-    GIT_CONTEXT_ENV
+    let cmd = GIT_CONTEXT_ENV
         .iter()
-        .fold(cmd, |cmd, env| cmd.env_remove(env))
+        .fold(cmd, |cmd, env| cmd.env_remove(env));
+    without_nix_libraries_in(cmd)
 }
 
-fn sanitize_git_cmd_runner<'a>(cmd: CmdLineRunner<'a>) -> CmdLineRunner<'a> {
-    GIT_CONTEXT_ENV
-        .iter()
-        .fold(cmd, |cmd, env| cmd.env_remove(env))
+/// [without_nix_libraries] for an [Expression].
+fn without_nix_libraries_in(cmd: Expression) -> Expression {
+    match library_path_for_git() {
+        Some(value) => cmd.env(LD_LIBRARY_PATH, value),
+        None => cmd,
+    }
 }
 
+pub fn sanitize_git_cmd_runner<'a>(cmd: CmdLineRunner<'a>) -> CmdLineRunner<'a> {
+    let cmd = GIT_CONTEXT_ENV
+        .iter()
+        .fold(cmd, |cmd, env| cmd.env_remove(env));
+    match library_path_for_git() {
+        Some(value) => cmd.env(LD_LIBRARY_PATH, value),
+        None => cmd,
+    }
+}
+
+/// For a command that is `git`. For any other, use [clear_git_context].
 pub fn sanitize_git_command(cmd: &mut std::process::Command) {
+    clear_git_context(cmd);
+    without_nix_libraries(cmd);
+}
+
+/// Start a command that isn't `git` itself, but can start it, so that its `git` finds the
+/// repository from its folder. Its libraries stay, since the command can need them.
+pub fn clear_git_context(cmd: &mut std::process::Command) {
     for env in GIT_CONTEXT_ENV {
         cmd.env_remove(env);
+    }
+}
+
+const LD_LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
+
+/// What `git` gets as `LD_LIBRARY_PATH` instead of mise's own value, if that has libraries to
+/// leave out.
+fn library_path_for_git() -> Option<String> {
+    use crate::env::{__MISE_DIFF, HOME, MISE_DATA_DIR, PRISTINE_ENV};
+    let value = std::env::var(LD_LIBRARY_PATH).ok()?;
+    let custom = std::env::var_os("MISE_NIX_ROOT").map(PathBuf::from);
+    let mut roots = vec![HOME.join(".mpkg"), MISE_DATA_DIR.join("nix")];
+    roots.extend(custom.filter(|root| root.is_absolute()));
+    roots.extend(roots.clone().iter().filter_map(|r| r.canonicalize().ok()));
+    let before = library_path_before(&__MISE_DIFF, &PRISTINE_ENV);
+    libraries_for_git(&value, before, &roots)
+}
+
+/// The value from before mise changed it. If the user added to it since, as with
+/// `export LD_LIBRARY_PATH=/opt/lib:$LD_LIBRARY_PATH`, `pristine` still has what mise set.
+fn library_path_before<'a>(diff: &'a EnvDiff, pristine: &'a EnvMap) -> &'a str {
+    let env = match diff.new.contains_key(LD_LIBRARY_PATH) {
+        true => diff.old.get(LD_LIBRARY_PATH),
+        false => pristine.get(LD_LIBRARY_PATH),
+    };
+    env.map_or("", String::as_str)
+}
+
+/// `value` without the folders of Nix packages that a flake shell or `[env]` added, or `None` if
+/// it has none. The system's `git` can fail with their libraries. Those in `roots` are mise's own.
+/// Others stay if they are in `before`, the value from before mise changed the environment.
+fn libraries_for_git(value: &str, before: &str, roots: &[PathBuf]) -> Option<String> {
+    // The loader of glibc takes both.
+    let separators = [':', ';'];
+    let is_added = |entry: &&str| {
+        roots.iter().any(|root| Path::new(entry).starts_with(root))
+            || (Path::new(entry).starts_with("/nix/store")
+                && !before.split(separators).any(|b| b == *entry))
+    };
+    value.split(separators).find(is_added)?;
+    // An empty entry is the current folder. A shell can leave one behind.
+    let kept = (value.split(separators)).filter(|e| !e.is_empty() && !is_added(e));
+    Some(kept.collect::<Vec<_>>().join(":"))
+}
+
+/// Start `git` without the libraries of a flake shell. [sanitize_git_command] does this, too.
+pub fn without_nix_libraries(cmd: &mut std::process::Command) {
+    if let Some(value) = library_path_for_git() {
+        cmd.env(LD_LIBRARY_PATH, value);
     }
 }
 
@@ -1651,7 +1721,7 @@ const POINTER_FILE_LIMIT: u64 = 16 * 1024;
 /// not control, where the name may be a pipe or a link to a device, so anything
 /// other than a regular file of pointer size is skipped instead of read whole. So is one that
 /// must not be looked at (see [`set_off_limits`]).
-fn read_pointer_file(path: &Path) -> Option<String> {
+pub fn read_pointer_file(path: &Path) -> Option<String> {
     use std::io::Read;
     if off_limits(path) {
         return None;

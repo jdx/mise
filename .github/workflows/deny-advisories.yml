@@ -3,7 +3,7 @@ name: deny-advisories
 # The RustSec advisory DB changes independently of this repo, so PRs only run
 # `cargo deny check advisories` when they change the dependency graph (see
 # test-impl.yml). This daily run catches new advisories against main instead,
-# files or updates one tracking issue, and emails on failure.
+# files or updates one tracking issue, and sends a mail on failure.
 on:
   schedule:
     - cron: "17 13 * * *"
@@ -28,6 +28,8 @@ jobs:
     permissions:
       contents: read
       issues: write
+    outputs:
+      status: ${{ steps.deny.outputs.status }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -38,9 +40,8 @@ jobs:
       # A separately installed cargo-deny drifted behind it once: 0.19 reports
       # every transitive unmaintained crate, while 0.22 reports only those the
       # workspace depends on directly.
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         with:
-          min_version: 2026.12.15
           install_args: cargo-deny
           cache: false
       - name: Check advisories
@@ -80,38 +81,24 @@ jobs:
           else
             gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$RUNNER_TEMP/body.md"
           fi
-      - name: Send failure email via Resend
-        if: ${{ !cancelled() && steps.deny.outputs.status != '' && steps.deny.outputs.status != '0' }}
-        env:
-          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
-          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          if [ -z "${RESEND_API_KEY:-}" ] || [ -z "${NOTIFY_EMAIL:-}" ]; then
-            echo "::warning::RESEND_API_KEY or NOTIFY_EMAIL is unset; skipping notification"
-            exit 0
-          fi
-          payload=$(jq -n \
-            --arg to "$NOTIFY_EMAIL" \
-            --arg run_url "$RUN_URL" \
-            --arg repo "$GITHUB_REPOSITORY" \
-            '{
-              from: "mise CI <mise@en.dev>",
-              to: [$to],
-              subject: "❌ mise: cargo-deny found new security advisories",
-              html: (
-                "<p><strong>cargo deny check advisories</strong> failed on main.</p>"
-                + "<p><a href=\"\($run_url | @html)\">View workflow run</a> | <a href=\"https://github.com/\($repo | @html)/issues\">Tracking issue</a></p>"
-              )
-            }')
-          curl --fail-with-body -sS \
-            --max-time 20 --retry 3 --retry-all-errors --retry-delay 2 --retry-max-time 60 \
-            -X POST 'https://api.resend.com/emails' \
-            -H "Authorization: Bearer ${RESEND_API_KEY}" \
-            -H 'Content-Type: application/json' \
-            -H "Idempotency-Key: deny-advisories-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            -d "$payload"
       - name: Fail run
         if: ${{ !cancelled() && steps.deny.outputs.status != '' && steps.deny.outputs.status != '0' }}
         run: exit 1
+
+  # A job of its own, so that cargo-deny can't use the permission to send mail.
+  mail:
+    needs: advisories
+    if: ${{ !cancelled() && needs.advisories.outputs.status != '' && needs.advisories.outputs.status != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write # facteur checks this token, so no key is stored here
+    steps:
+      - uses: jdx/facteur@b3fba6c0438d6b73908147e62312d0504a9e4249 # v0.1.0
+        with:
+          url: https://facteur.jdx.dev
+          title: "❌ cargo-deny found new security advisories"
+          text: |
+            `cargo deny check advisories` failed on main.
+
+            Tracking issue: ${{ github.server_url }}/${{ github.repository }}/issues

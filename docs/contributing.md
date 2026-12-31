@@ -157,6 +157,7 @@ is defined. Tasks come from `tasks.toml`, file tasks under `xtasks/`, and the
 | `mise run test:e2e <pattern>` | `e`, `e2e`      | Builds, then runs the [E2E tests](#e2e-tests) you select             |
 | `mise run test:crates-standalone` |             | `cargo check` on each workspace crate by itself, as crates.io builds it |
 | `mise run test:registry-add-bins` |             | Tests how the release adds top-level `bins` to the published registry files |
+| `mise run test:agent-plugin-versions` |         | Tests the check that a changed agent plugin has a new version         |
 | `mise run snapshots`          |                 | Accepts changed insta snapshots and deletes unreferenced ones        |
 | `mise run render`             |                 | Regenerates every [generated file](/architecture.html#generated-files) |
 | `mise run docs`               |                 | Starts the docs dev server                                           |
@@ -376,6 +377,20 @@ Most helpers take the command as a string:
 | `assert_fail "cmd" "text"`                                  | `cmd` fails, and its output contains `text` when you pass it         |
 | `assert_fail_contains`, `assert_fail_matches`               | `cmd` fails and its output contains `text` or matches `regex`        |
 | `assert_directory_exists`, `assert_directory_not_exists`    | The directory does or does not exist                                 |
+
+#### Requests to GitHub {#e2e-github-requests}
+
+GitHub limits API requests, and a test run shares that limit with everything
+else that uses the token. Where a test does not need GitHub itself, call one of
+these before the commands that would ask it:
+
+- `use_saved_github_commits` answers lookups of commits and refs from
+  `e2e/fixtures/github_commits/answers.jsonl`. A lookup without a saved answer
+  fails the test and names the path to pass to `update.py` next to that file.
+  With `TEST_ALL=1` the test asks GitHub instead.
+- `github_has_no_repo OWNER/REPO` answers requests about a made-up repository
+  with a 404. It replaces `MISE_URL_REPLACEMENTS`, so use only one of the two in
+  a test.
 
 ### Windows E2E tests {#windows-e2e-tests}
 

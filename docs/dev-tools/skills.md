@@ -51,6 +51,13 @@ directories and unrelated links alone, reports any conflicting names as skipped,
 and git still sees them. Run sync again after a version change to update the
 links.
 
+If the skipped skill is one [`[skills]` declares](#declared-skills), `mise skills sync`
+links everything else, then exits with an error that lists the paths in the way.
+Move them away and sync again. To use your own copy instead, remove the entry, or
+[declare your copy](#local-skills) as its `path:` source. A
+skill that comes with a tool only causes a warning, and so does any skipped skill
+when `mise install` or `mise use` links skills through `skills.auto_sync`.
+
 ## Choose a skill directory {#choose-a-skill-directory}
 
 Without `--dir`, sync uses the [`skills.dir`](/configuration/settings.html#skills.dir)
@@ -729,6 +736,39 @@ your edits at once. Run `mise skills sync` after adding or renaming an entry. A
 skill kept inside one of the skill directories, such as
 `path:.agents/skills/release-notes`, stays as it is there and is linked into the
 others.
+
+### Sharing a set of skills between projects {#shared-skill-sets}
+
+To use the same skills in several projects without making them global, declare
+them in a file of their own:
+
+```toml
+# ~/.config/mise/skill-sets/web.toml
+[skills]
+html = { source = "path:~/.config/mise/skills/html" }
+css = { source = "path:~/.config/mise/skills/css" }
+```
+
+Then [`include`](/configuration.html#include) that file in each project that
+wants them, such as in its `mise.local.toml`:
+
+```toml
+include = ["~/.config/mise/skill-sets/web.toml"]
+```
+
+mise treats the skills as if the project's file declared them: `mise skills sync`
+links them into the project, wherever the included file is, and `mise.lock`
+records the fetched ones in the project.
+
+- Write local sources in a shared file with `~` or as absolute paths. A relative
+  `path:` or `patches` entry starts at the including project's config root, not at
+  the included file.
+- An entry in the including file replaces an included one of the same name, and a
+  later `include` replaces an earlier one.
+- After you remove a skill from the shared file, run `mise skills sync --prune` in
+  each project to remove its link.
+- mise does not edit included files. `mise skills remove` names the file to edit,
+  and `mise skills upgrade --bump` leaves an included skill's `version` as it is.
 
 ### Skills from npm dependencies {#node-modules-skills}
 

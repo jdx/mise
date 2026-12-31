@@ -1109,12 +1109,45 @@ fn is_own_certificates_with(value: &OsStr, caller: Option<&OsStr>) -> bool {
                 .is_some_and(|name| name == NIX_CERTIFICATES_NAME))
 }
 
-/// Whether mise's own certificates would win over chosen ones in the environment `get`.
-pub fn overrules_certificates(get: impl Fn(&str) -> Option<OsString>) -> bool {
-    get(NIX_SSL_CERT_FILE).is_some_and(|value| is_own_certificates(&value))
+/// Where Fontconfig looks for its configuration first.
+pub const FONTCONFIG_FILE: &str = "FONTCONFIG_FILE";
+/// With this one the user or the project chose a folder for it. Fontconfig uses
+/// [FONTCONFIG_FILE] before it.
+pub const FONTCONFIG_PATH: &str = "FONTCONFIG_PATH";
+/// The value of [FONTCONFIG_FILE] from mise, for the Fontconfig of nixpkgs on a Mac. Always
+/// this path, so that a running program keeps its fonts.
+pub static NIX_FONTS: Lazy<PathBuf> = Lazy::new(|| MISE_DATA_DIR.join(NIX_FONTS_NAME));
+const NIX_FONTS_NAME: &str = "nix-fonts/fonts.conf";
+
+/// Whether [FONTCONFIG_FILE] with this value comes from mise.
+pub fn is_own_fonts(value: &OsStr) -> bool {
+    let caller = PRISTINE_ENV.get(FONTCONFIG_FILE);
+    is_own_fonts_with(value, caller.map(OsStr::new))
+}
+
+/// As [is_own_certificates_with]: from a mise around this one, with another data directory.
+fn is_own_fonts_with(value: &OsStr, caller: Option<&OsStr>) -> bool {
+    value == NIX_FONTS.as_os_str()
+        || (caller != Some(value) && Path::new(value).ends_with(NIX_FONTS_NAME))
+}
+
+/// The variables that mise set for programs from nixpkgs and that would win over what the
+/// user or the project chose in the environment `get`.
+pub fn overruling(get: impl Fn(&str) -> Option<OsString>) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    if get(NIX_SSL_CERT_FILE).is_some_and(|value| is_own_certificates(&value))
         && CERTIFICATES_CHOSEN_BY
             .iter()
             .any(|name| get(name).is_some())
+    {
+        names.push(NIX_SSL_CERT_FILE);
+    }
+    if get(FONTCONFIG_FILE).is_some_and(|value| is_own_fonts(&value))
+        && get(FONTCONFIG_PATH).is_some()
+    {
+        names.push(FONTCONFIG_FILE);
+    }
+    names
 }
 
 /// Safe wrapper around std::env::vars() that handles invalid UTF-8 gracefully.
@@ -1373,8 +1406,32 @@ fn restore_given_args(mut args: Vec<OsString>, given: &[OsString]) -> Vec<OsStri
 pub static __MISE_DIFF: Lazy<EnvDiff> = Lazy::new(get_env_diff);
 
 /// essentially, this is whether we show spinners or build output on runtime install
-pub static PRISTINE_ENV: Lazy<EnvMap> =
-    Lazy::new(|| get_pristine_env(&__MISE_DIFF, vars_safe().collect()));
+pub static PRISTINE_ENV: Lazy<EnvMap> = Lazy::new(|| {
+    let mut env = get_pristine_env(&__MISE_DIFF, vars_safe().collect());
+    // For each environment that is built from this one.
+    if let Some(value) = &*crate::user_go::VALUE {
+        env.insert(crate::user_go::HANDED_ON.into(), value.clone());
+    }
+    env
+});
+
+/// The value of a variable. One that is no text gets a text that no other value has, as none has
+/// a zero byte.
+pub(crate) fn text_of(value: OsString) -> String {
+    value
+        .into_string()
+        .unwrap_or_else(|value| format!("\0{value:?}"))
+}
+
+/// Only these variables of [PRISTINE_ENV], none of them `PATH`. This is cheap enough for each
+/// prompt. A value that is no text stays set, see [text_of].
+pub(crate) fn pristine_vars(names: &[&str]) -> EnvMap {
+    let own = |name: &&str| Some((name.to_string(), text_of(var_os(name)?)));
+    let mut env =
+        reverse_diff_preserving_overrides(&__MISE_DIFF, names.iter().filter_map(own).collect());
+    env.retain(|name, _| names.contains(&name.as_str()));
+    env
+}
 
 pub static PATH: Lazy<Vec<PathBuf>> = Lazy::new(|| match PRISTINE_ENV.get(&*PATH_KEY) {
     Some(path) => split_paths(path).collect(),
@@ -2943,11 +3000,12 @@ mod tests {
     #[test]
     fn mises_certificates_do_not_overrule_chosen_ones() {
         let overrules = |vars: &[(&str, &str)]| {
-            overrules_certificates(|name| {
+            let names = overruling(|name| {
                 vars.iter()
                     .find(|(key, _)| *key == name)
                     .map(|(_, value)| OsString::from(value))
-            })
+            });
+            !names.is_empty()
         };
         for file in [
             MACOS_CERTIFICATES,
@@ -2972,6 +3030,19 @@ mod tests {
         assert!(is_own(named, None) && is_own(named, Some("/own.pem")));
         let list = NIX_CERTIFICATES.to_str().unwrap();
         assert!(is_own(list, Some(list)));
+        // The same for fonts.
+        for file in [NIX_FONTS.to_str().unwrap(), "/other/nix-fonts/fonts.conf"] {
+            let ours = (FONTCONFIG_FILE, file);
+            assert!(!overrules(&[ours, ("SSL_CERT_DIR", "/own")]));
+            assert!(overrules(&[ours, (FONTCONFIG_PATH, "/own")]));
+        }
+        let own = (FONTCONFIG_FILE, "/own/fonts.conf");
+        assert!(!overrules(&[own, (FONTCONFIG_PATH, "/own")]));
+        let is_own = |value: &str, caller: Option<&str>| {
+            is_own_fonts_with(OsStr::new(value), caller.map(OsStr::new))
+        };
+        let named = "/company/nix-fonts/fonts.conf";
+        assert!(is_own(named, None) && !is_own(named, Some(named)));
     }
 }
 

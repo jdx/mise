@@ -280,13 +280,32 @@ fn check_existing(path: &Path, data: &Path, custom: bool) -> Result<()> {
 }
 
 pub(super) fn prepare_data() -> Result<()> {
+    create_data(*dirs::DATA)
+}
+
+fn create_data(data: &Path) -> Result<()> {
     // Prepare the same data directory mise uses for the install slot.
     // A restrictive mode also keeps fresh parent directories usable under umask 002.
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(*dirs::DATA)?;
-    Ok(())
+        .create(data)
+        .map_err(|error| match no_permission(data, &error) {
+            Some(message) => jdx_err::err!(message),
+            None => error.into(),
+        })
+}
+
+/// Which folder is not writable, if `error` says that `path` can't be created for that reason.
+pub(super) fn no_permission(path: &Path, error: &io::Error) -> Option<String> {
+    let folder = path.ancestors().skip(1).find(|folder| folder.is_dir());
+    (error.kind() == io::ErrorKind::PermissionDenied).then(|| {
+        format!(
+            "cannot create {}: no permission to write in {}",
+            crate::file::display_path(path),
+            crate::file::display_path(folder.unwrap_or(path))
+        )
+    })
 }
 
 // prepare_data creates missing directories with mode 0700. In a dry run,
@@ -348,7 +367,9 @@ pub(super) fn installation_root(output: &super::Output, dry_run: bool) -> Result
         .ok_or_else(|| {
             jdx_err::err!("Nix catalog prefix limit is too short for a private installation")
         })?;
-    select_root(Some((output.name(), limit)), dry_run)
+    or_again(&dirs::DATA, || {
+        select_root(Some((output.name(), limit)), dry_run)
+    })
 }
 
 // Evaluated outputs have no catalog prefix budget. Always use the short
@@ -408,6 +429,31 @@ fn select_root(catalog: Option<(&str, usize)>, dry_run: bool) -> Result<PathBuf>
     Ok(path)
 }
 
+/// Say what to do if `path` can't be created, instead of naming a temporary folder beside it.
+fn not_created(path: &Path, custom: bool, error: io::Error) -> jdx_err::Report {
+    let no_permission = no_permission(path, &error);
+    if !custom {
+        return no_permission.map_or_else(|| error.into(), |message| jdx_err::err!(message));
+    }
+    match no_permission {
+        Some(message) => jdx_err::err!(
+            "cannot use MISE_NIX_ROOT: {message}. Create the folder first, for example with \
+             `sudo install -d -m 700 -o {} {}`, or set MISE_NIX_ROOT to a folder that you can create",
+            nix::unistd::geteuid(),
+            shell_words::quote(&path.to_string_lossy())
+        ),
+        None => {
+            // tempfile adds the path of its folder to the reason.
+            let reason = error.to_string();
+            let reason = reason.split(" at path ").next().unwrap_or_default();
+            jdx_err::err!(
+                "cannot use MISE_NIX_ROOT: cannot create {}: {reason}. Set it to another folder",
+                crate::file::display_path(path)
+            )
+        }
+    }
+}
+
 fn create_root(path: &Path, data: &Path, custom: bool) -> Result<()> {
     if !path.try_exists()? {
         // Publish a complete marker with the root. If interrupted, the
@@ -417,7 +463,8 @@ fn create_root(path: &Path, data: &Path, custom: bool) -> Result<()> {
             .ok_or_else(|| jdx_err::err!("invalid Nix root"))?;
         let pending = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(parent)?;
+            .tempdir_in(parent)
+            .map_err(|error| not_created(path, custom, error))?;
         if !custom {
             fs::write(
                 pending.path().join(".mise-data"),
@@ -463,20 +510,33 @@ fn link_short_root(data: &Path, root: &Path) -> Result<()> {
     }
 }
 
+/// Lock a directory that other installations can use at the same time. A removal can't, so say so
+/// if one is going on.
+fn share(directory: &File) -> io::Result<()> {
+    match directory.try_lock_shared() {
+        #[cfg(nix_store)]
+        Err(std::fs::TryLockError::WouldBlock) => {
+            super::status::waiting_for_other_mise(|| directory.lock_shared())
+        }
+        #[cfg(not(nix_store))]
+        Err(std::fs::TryLockError::WouldBlock) => directory.lock_shared(),
+        locked => Ok(locked?),
+    }
+}
+
 // Acquire in the same order as implode (data, then store). Only the data
 // lock protects slots when the store is outside the default locations.
 pub(super) fn lock_publication(data: &Path) -> Result<File> {
     let publication = open_directory(data)?;
-    publication.lock_shared()?;
+    share(&publication)?;
     check_locked_directory(&publication, data)?;
     Ok(publication)
 }
 
 #[cfg(nix_store)]
 pub(super) fn prepare(output: &super::Output) -> Result<(PathBuf, File)> {
-    let root = installation_root(output, false)?;
     let data = dirs::DATA.canonicalize()?;
-    let guard = open_root(&root, &data, true)?;
+    let (root, guard) = open_selected(&data, || installation_root(output, false))?;
     // Only publish the short-store link for a catalog install. Evaluated
     // outputs always use the short root, but a later catalog output may
     // fit only under DATA/nix and must be free to create that directory.
@@ -486,13 +546,39 @@ pub(super) fn prepare(output: &super::Output) -> Result<(PathBuf, File)> {
     Ok((root, guard))
 }
 
+/// Open the root that `select` returns, and create it if it is missing.
+#[cfg(nix_store)]
+fn open_selected(data: &Path, select: impl Fn() -> Result<PathBuf>) -> Result<(PathBuf, File)> {
+    or_again(data, || {
+        let root = select()?;
+        let guard = open_root(&root, data, true)?;
+        Ok((root, guard))
+    })
+}
+
+/// Run `choose`, which chooses a root and checks it.
+///
+/// Another first install can need the short root at the same time, and make DATA/nix a link to
+/// it after `choose` found that path free for a directory. Then choose once more, as an install
+/// that starts now would. The link itself is never followed, and the other root gets every check.
+#[cfg(nix_store)]
+fn or_again<T>(data: &Path, choose: impl Fn() -> Result<T>) -> Result<T> {
+    match choose() {
+        Err(err) if data.join("nix").is_symlink() => {
+            debug!("choosing the Nix root again: {err:#}");
+            choose()
+        }
+        chosen => chosen,
+    }
+}
+
 fn open_root(root: &Path, data: &Path, create: bool) -> Result<File> {
     let custom = std::env::var_os("MISE_NIX_ROOT").is_some();
     if create {
         create_root(root, data, custom)?;
     }
     let guard = open_directory(root)?;
-    guard.lock_shared()?;
+    share(&guard)?;
     check_locked_directory(&guard, root)?;
     check_existing(root, data, custom)?;
     Ok(guard)

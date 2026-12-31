@@ -1,6 +1,7 @@
 //! Only the explicit command line can allow a generated input. Shell
 //! setup, dependency builders and arbitrary download URLs stay disabled.
 use super::super::roots::NixRoot;
+use super::advice;
 use super::fetches::Fetches;
 use super::generation::{Entry, Origin};
 use super::runtime::Runtime;
@@ -8,7 +9,7 @@ use super::{Settings, SettingsExt, dirs, output, runtime};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{
     BuildDirs, BuildError, FetchedSources, FlakeClosure, LocalFlake, PlanOptions, RecordedPlan,
-    SandboxCheck, ShallowGitSources, check_sandbox,
+    SandboxCheck, ShallowGitSources,
 };
 use jdix_store::source::SourceSnapshot;
 use jdx_err::{Result, ensure, err};
@@ -67,7 +68,8 @@ impl<'a> Generator<'a> {
         let request = format!("{}^{name}", producer.drv_path);
         ensure!(
             approvals.contains(&request),
-            "evaluation requires {request}. Review the generator before allowing --build-import '{request}'"
+            "{}",
+            advice::unapproved(&request)
         );
 
         Ok(Self {
@@ -104,7 +106,8 @@ impl<'a> Generator<'a> {
             logical,
         ))?);
         // Release the writer lock before serializing this single generation.
-        let lease = Runtime::open(path, request)?.lease;
+        // The generator has a store of its own, so nix.system_store changes nothing here.
+        let lease = Runtime::open_private(path, request)?.lease;
         let missing = format!("missing pinned generated input for {request} in offline mode");
         let entry = Entry::lock(
             data,
@@ -172,7 +175,7 @@ impl<'a> Generator<'a> {
             None
         } else {
             ensure!(
-                check_sandbox()? == SandboxCheck::Verified,
+                super::sandbox::check()? == SandboxCheck::Verified,
                 "could not verify the Linux build sandbox"
             );
             Some(lease.before_launch()?)
@@ -189,7 +192,7 @@ impl<'a> Generator<'a> {
         }
         let (source, receipt) = executed?;
         let work = work.keep();
-        entry.publish(&work, &receipt)?;
+        entry.publish(&work, &receipt, false)?;
         Ok((logical.to_owned(), source))
     }
 }
@@ -201,7 +204,9 @@ fn plan_options<'a>(
     fetched: &'a Fetches<'a>,
     inputs: &'a FetchedSources,
 ) -> PlanOptions<'a> {
-    let options = PlanOptions::new().with_inputs(inputs).with_fetches(fetched);
+    let options = PlanOptions::new()
+        .with_inputs(inputs)
+        .with_fetches(fetched.sources());
     match trees {
         Some(trees) => options.with_shallow_git(trees),
         None => options,

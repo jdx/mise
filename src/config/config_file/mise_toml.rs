@@ -88,6 +88,8 @@ pub struct MiseToml {
     /// The cache files of the remote `include` fragments merged into this
     /// config, so `hook-env` notices when one is refreshed, and their text.
     included: Vec<(PathBuf, Arc<String>)>,
+    /// The entries of `skills` that a fragment gave, with its file in `included`.
+    included_skills: IndexMap<String, PathBuf>,
     env_file: Vec<String>,
     dotenv: Vec<String>,
     env: EnvList,
@@ -126,7 +128,7 @@ pub struct MiseToml {
     dotfiles: Option<DotfilesTomlConfig>,
     dotfile_groups: Option<mise_config::dotfiles::DotfileGroupsTomlConfig>,
     history: Option<mise_config::history::HistoryTomlConfig>,
-    upgrade_prs: Option<mise_config::upgrade_prs::UpgradePrsConfig>,
+    upgrade_prs: Option<mise_config::upgrade_prs::UpgradePrsTable>,
     flake: Option<mise_config::flake::FlakeConfig>,
     vars: EnvList,
     settings: SettingsPartial,
@@ -806,6 +808,10 @@ impl ConfigFile for MiseToml {
         self.skills.clone()
     }
 
+    fn skill_include(&self, name: &str) -> Option<&Path> {
+        self.included_skills.get(name).map(PathBuf::as_path)
+    }
+
     fn dotfiles_config(&self) -> Option<DotfilesTomlConfig> {
         self.dotfiles
             .as_ref()
@@ -824,8 +830,18 @@ impl ConfigFile for MiseToml {
         self.history.clone()
     }
 
-    fn upgrade_prs_config(&self) -> Option<mise_config::upgrade_prs::UpgradePrsConfig> {
-        self.upgrade_prs.clone()
+    fn upgrade_prs_config(
+        &self,
+    ) -> Option<jdx_err::Result<mise_config::upgrade_prs::UpgradePrsConfig>> {
+        let table = self.upgrade_prs.as_ref()?;
+        Some(table.read().map_err(|err| {
+            jdx_err::err!(
+                "mise {} cannot read [upgrade_prs] in {}: {}\nIf that is not a typo, it may need a newer mise",
+                env!("CARGO_PKG_VERSION"),
+                display_path(&self.path),
+                err.to_string().trim_end()
+            )
+        }))
     }
 
     fn flake_config(&self) -> Option<mise_config::flake::FlakeConfig> {
@@ -916,6 +932,7 @@ impl Clone for MiseToml {
             unknown_field: self.unknown_field.clone(),
             include: self.include.clone(),
             included: self.included.clone(),
+            included_skills: self.included_skills.clone(),
             env_file: self.env_file.clone(),
             dotenv: self.dotenv.clone(),
             env: self.env.clone(),

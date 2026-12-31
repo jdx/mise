@@ -1,5 +1,6 @@
 //! Explicit resolution of a local flake. The project is its own source of
 //! truth. Only verified external inputs go into the shared cache.
+mod advice;
 mod asked;
 mod build;
 mod build_output;
@@ -10,6 +11,7 @@ pub(crate) mod develop;
 mod evaluations;
 mod fetches;
 mod generation;
+mod git_source;
 #[cfg(target_os = "linux")]
 mod imports;
 mod inputs;
@@ -20,9 +22,17 @@ mod project;
 mod revision;
 mod run;
 mod runtime;
+mod sandbox;
 pub(super) use runtime::check_no_markers;
 mod separate;
 mod shallow;
+#[cfg(test)]
+mod test_dir;
+mod turns;
+
+pub use super::status::share_terminal;
+pub(super) use build_output::visible;
+pub use sandbox::problem as sandbox_problem;
 
 pub use super::certificates::update as update_certificates;
 pub(super) use build::keep_tool;
@@ -31,15 +41,21 @@ pub use build::{
     BuildOptions, build, clean_builds, keep_build, link_location, local_builds_enabled,
 };
 pub use develop::{
-    DevelopOptions, FlakeLayer, GoApprovals, Inputs, Prepare, develop, last_layer, prepare_layer,
+    DevelopOptions, FlakeLayer, GoApprovals, Inputs, Prepare, Record, develop,
+    forget_command_layers, forget_selected_command_layers, last_command_layer, last_layer,
+    prepare_layer,
 };
 pub(crate) use develop::{activate, watched_by};
+pub(super) use lock::shown;
 pub use lock::{InputChange, LockMode, LockRequest, LockedAt, Relock, lock, relock};
 #[cfg(target_os = "linux")]
 pub use run::cleanup::maybe_reap_workers;
 pub use run::run;
 pub(in crate::backend::nix_backend) use runtime::system_store;
-pub use runtime::{close_system_store, forget_receipt, reopen_system_store, system_store_closed};
+pub use runtime::{
+    close_system_store, forget_lost_receipts, forget_receipt, forget_system_receipts,
+    reopen_system_store, system_store_closed,
+};
 pub(crate) use separate::can_warn;
 
 pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources> {
@@ -55,6 +71,7 @@ pub(super) fn is_missing_input(error: &jdx_err::Report) -> bool {
     inputs::is_missing(error)
 }
 
+use super::status;
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
 use crate::file::display_path;
@@ -69,12 +86,10 @@ use std::sync::Arc;
 /// Command-line selection and the only allowed generated inputs.
 pub struct Request {
     pub reference: String,
-    pub large_eval: bool,
     pub build_import: Vec<String>,
-    /// Download sources the evaluated code locks itself. Off with
-    /// --no-build or `nix.local_builds = false`: recorded fetches still
-    /// replay, and anything else fails.
-    pub downloads: bool,
+    /// See [local_builds_enabled]. Without them, evaluated code gets only
+    /// sources whose contents mise can check, and what is recorded.
+    pub local_builds: bool,
     /// Ask on a terminal to trust an untrusted project, as for a flake the
     /// command line names with `--flake`.
     pub prompt_trust: bool,
@@ -96,6 +111,8 @@ pub struct Resolution {
 pub enum Target {
     Package,
     DevShell,
+    /// The shell of `[flake]` or `--flake`, for which no option approves anything.
+    Layer,
     App,
 }
 
@@ -162,6 +179,7 @@ pub async fn resolve(
         config,
         request,
         target,
+        false,
         allow_shallow_git,
         |_| Ok(()),
         |selection, system, _, _, _, ()| {
@@ -182,7 +200,8 @@ pub async fn resolve(
 
 /// Ask to trust `root` as `mise trust` would. Only outside paranoid mode,
 /// where trusting the directory is enough, and only on a terminal: a line on
-/// a piped stdin is the command's input, not an answer. The prompt says that
+/// a piped stdin is the command's input, not an answer. Enter alone means no,
+/// as `mise trust`'s own prompt has it for config. The prompt says that
 /// the grant is the same one, which also covers the directory's mise config
 /// and tasks.
 fn trust_on_prompt(root: &Path) -> Result<bool> {
@@ -198,14 +217,13 @@ fn trust_on_prompt(root: &Path) -> Result<bool> {
     }
     let answer = prompt::confirm_on_terminal(
         format!(
-            "{} runs the stdenv setup of the flake in {path}, in a sandbox, and puts its \
-         development shell in this command's environment. Trust {path}, as `mise trust` \
-         does? That also trusts, now and after they change, its mise config files and \
-         tasks, and the shellHook that --hook runs on this host with your permissions.",
+            "Trust {path}, as `mise trust` does? {} runs the setup of its flake in a sandbox and \
+             uses its environment for this command. Its mise config, tasks and, with --hook, shellHook \
+             then run with your permissions, also after they change.",
             style::eyellow("mise"),
             path = style::epath(root)
         ),
-        true,
+        false,
     )?;
     if answer != Confirmation::Yes {
         return Ok(false);
@@ -576,6 +594,9 @@ fn check_local(reference: &str, path: &str, output: &str, explicit: bool) -> Res
     let url = path
         .split_once(':')
         .is_some_and(|(scheme, _)| !scheme.contains('/'));
+    if let Some(clone) = advice::clone(path, output) {
+        bail!("mise takes flakes from local directories, not {reference}. {clone}");
+    }
     ensure!(
         !url && !registry_name,
         "mise takes flakes from local directories, not {reference}. Clone the repository and \
@@ -595,7 +616,7 @@ fn nixpkgs_attribute(output: &str) -> &str {
 }
 
 /// Quote a word in a command to copy into a shell.
-fn quoted(word: &str) -> String {
+pub(super) fn quoted(word: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || "/._-+@%,:".contains(c);
     if word.chars().all(plain) {
         word.to_string()
@@ -620,7 +641,7 @@ fn root_node(lock: &Path) -> String {
 fn explain(
     error: jdx_err::Report,
     project: &project::Project,
-    can_raise_limits: bool,
+    (target, output): (Target, &str),
     suggestion: Option<Suggestion>,
 ) -> jdx_err::Report {
     // Collected again, since joining an empty directory adds a slash.
@@ -639,27 +660,43 @@ fn explain(
         && (text.contains("implicit flake inputs")
             || text.contains("does not match its lock declaration"));
     if lacks_input {
-        let shell_dir = quoted(&dir.to_string_lossy());
         let write = lock::command(project, &dir);
         let lock_name = display_path(&lock);
-        return error.wrap_err(if !lock.exists() {
-            format!("{lock_name} is missing. Run {write} to create it")
-        } else if !lock_is_used {
-            format!(
-                "{lock_name} is not in the Git index, so the flake cannot use it. Run \
-                 `git -C {shell_dir} add -f flake.lock`"
-            )
-        } else {
-            format!(
-                "flake.nix uses an input that {lock_name} does not have. Check that `inputs` \
-                 in flake.nix declares every input that `outputs` takes, then run {write}"
-            )
-        });
-    }
-    if can_raise_limits && text.contains("evaluator limits") {
+        // Without a lock, the first input that it lacks says nothing more.
+        if !lock.exists() {
+            debug!("{error:#}");
+            return err!("{lock_name} is missing. Run {write} to create it");
+        }
+        if !lock_is_used {
+            debug!("{error:#}");
+            return err!("{}", lock::untracked(&dir));
+        }
+        if let Some(changed) = advice::Changed::find(&text) {
+            debug!("{error:#}");
+            return err!("{}", changed.message(&lock_name, &write));
+        }
         return error.wrap_err(format!(
-            "the flake in {} needs a larger evaluation. Retry with --large-eval, which can use \
-             over 4 GiB of memory",
+            "flake.nix uses an input that {lock_name} does not have. Check that `inputs` \
+             in flake.nix declares every input that `outputs` takes, then run {write}"
+        ));
+    }
+    if cfg!(target_os = "macos")
+        && let Some(built) = built_import(&text)
+    {
+        debug!("{error:#}");
+        return err!(
+            "the flake in {} needs {built} to be built while the flake is evaluated. mise can't \
+             do that on macOS",
+            display_path(&dir)
+        );
+    }
+    if let Some(import) = advice::unapproved_import(&text) {
+        debug!("{error:#}");
+        return err!("{}", advice::import(import, project, &dir, target, output));
+    }
+    if text.contains("evaluator limits") {
+        return error.wrap_err(format!(
+            "the flake in {} is too large for mise to evaluate. No option raises this limit",
             display_path(&dir)
         ));
     }
@@ -675,6 +712,28 @@ fn explain(
         "cannot evaluate the flake in {}{suggestion}",
         display_path(&dir)
     ))
+}
+
+/// The name of what an evaluation needs to have built, if `text` is jdix's error for that. The
+/// error names an option of Nix that mise doesn't have.
+fn built_import(text: &str) -> Option<&str> {
+    let (before, _) = text.split_once("' during evaluation because the option")?;
+    let (_, path) = before.rsplit_once("cannot build '")?;
+    let (drv, _) = path.split_once(".drv^")?;
+    let (_, name) = drv.strip_prefix("/nix/store/")?.split_once('-')?;
+    Some(name)
+}
+
+#[cfg(test)]
+#[test]
+fn an_import_that_needs_a_build_is_named() {
+    let error = jdix_nix_eval::Error::UnrealizedOutput {
+        drv_path: "/nix/store/00000000000000000000000000000000-rust-1.2.toml.drv".into(),
+        output: "out".into(),
+    };
+    let text = format!("cannot evaluate: {error}");
+    assert_eq!(built_import(&text), Some("rust-1.2.toml"));
+    assert_eq!(built_import("cannot build '/nix/store/a-b.drv^out'"), None);
 }
 
 /// Refuse to read a flake where the user or the environment has not allowed it.
@@ -725,6 +784,16 @@ fn authorize(
     refuse_trust_across_ignored(root)
 }
 
+/// The root of the flake project around the current directory, if it is not trusted. None if the
+/// user decided to ignore it. This doesn't read the flake.
+pub fn untrusted_project() -> Option<PathBuf> {
+    let here = Path::new(".");
+    let project::Location { root, flake, .. } = project::Location::find(here, false).ok()?;
+    let ignored = refuse_ignored_flake(here, &root, &flake).is_err()
+        || refuse_trust_across_ignored(&root).is_err();
+    (!ignored && !config_file::is_trusted(&root)).then_some(root)
+}
+
 /// Find the local flake that `reference` names, in a project the user trusts,
 /// and the output it selects after a `#`.
 fn open_project<'a>(
@@ -743,6 +812,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
     config: Arc<Config>,
     request: Request,
     target: Target,
+    sandboxed: bool,
     allow_shallow_git: Vec<String>,
     preflight: impl FnOnce(&LocalFlake) -> Result<A> + Send + 'static,
     finish: impl FnOnce(
@@ -757,12 +827,11 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
     + 'static,
 ) -> Result<T> {
     ensure_enabled()?;
-    tokio::task::spawn_blocking(move || {
+    status::spawn(move || {
         let Request {
             reference,
-            large_eval,
             build_import,
-            downloads,
+            local_builds,
             prompt_trust,
         } = request;
         ensure!(
@@ -781,10 +850,11 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             (&project, output),
             target,
             Evaluation {
-                large_eval,
+                // The user trusts the project, so it may use the memory that a large one needs.
+                profile: ClosureProfile::Nixpkgs,
                 build_import,
-                downloads,
-                prompt_trust,
+                local_builds,
+                sandboxed,
                 grants,
             },
             preflight,
@@ -792,14 +862,19 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         )
     })
     .await?
+    .map_err(super::nixpkgs::suggest_free_space)
 }
 
 /// How to evaluate a project that may be evaluated.
 struct Evaluation {
-    large_eval: bool,
+    /// The limits. Those of [ClosureProfile::Nixpkgs] are for a project that the user trusts,
+    /// and such evaluations take turns.
+    profile: ClosureProfile,
     build_import: Vec<String>,
-    downloads: bool,
-    prompt_trust: bool,
+    local_builds: bool,
+    /// Whether the result starts the sandbox in any case. If that doesn't work here, no input is
+    /// downloaded.
+    sandboxed: bool,
     grants: Option<shallow::Grants>,
 }
 
@@ -820,21 +895,16 @@ fn evaluate_project<T, A>(
     ) -> Result<T>,
 ) -> Result<T> {
     let Evaluation {
-        large_eval,
+        profile,
         build_import,
-        downloads,
-        prompt_trust,
+        local_builds,
+        sandboxed,
         grants,
     } = options;
     let system = system()?;
-    let profile = if large_eval {
-        ClosureProfile::Nixpkgs
-    } else {
-        ClosureProfile::Standard
-    };
-    // `--flake` has no --large-eval, and it alone prompts for trust.
-    let can_raise_limits = !large_eval && !prompt_trust;
-    let explained = |error| explain(error, project, can_raise_limits, None);
+    let turn = || (profile == ClosureProfile::Nixpkgs).then(turns::take);
+    let reading = status::phase("reading the flake");
+    let explained = |error| explain(error, project, (target, output), None);
     let mut root = project.snapshot(profile).map_err(explained)?;
     separate::accept(&mut root);
     let root = root;
@@ -843,7 +913,7 @@ fn evaluate_project<T, A>(
     let failed = |error: jdix_nix_build::BuildError| {
         show_separate();
         let suggestion = root.suggestion(&error);
-        explain(error.into(), project, can_raise_limits, suggestion)
+        explain(error.into(), project, (target, output), suggestion)
     };
     if let Some(grants) = &grants {
         grants.check_root(&root)?;
@@ -857,24 +927,27 @@ fn evaluate_project<T, A>(
         "the flake input cache must be outside the project"
     );
     let cache = cache::Cache::new(cache_dir)?;
-    let verify_inputs = || {
-        inputs::fetch(&root, &cache, Settings::get().offline())
-            .wrap_err("verifying locked flake inputs")
-    };
+    let verify_inputs = || inputs::fetch_for(&root, &cache, Settings::get().offline(), sandboxed);
     // Sources the evaluated code locks itself (fetchTarball, fetchTree),
     // as pure Nix allows. Unlocked fetches stay refused. The same trees
     // are planned with any local build of this selection.
     let fetched = fetches::locked(
         &cache,
-        fetches::Mode::new(Settings::get().offline(), downloads),
+        fetches::Mode::new(Settings::get().offline(), local_builds),
     );
     let selection = match target {
         Target::Package => Installable::Package(output),
         Target::App => Installable::App((!output.is_empty()).then_some(output)),
-        Target::DevShell => Installable::DevShell((!output.is_empty()).then_some(output)),
+        Target::DevShell | Target::Layer => {
+            Installable::DevShell((!output.is_empty()).then_some(output))
+        }
     };
+    // A saved evaluation repeats no warning.
+    let fresh = std::cell::Cell::new(false);
     let resolved = if let Some(grants) = grants {
+        fresh.set(true);
         let offline = Settings::get().offline();
+        let _turn = turn();
         let inputs = verify_inputs()?;
         let resolved = root.resolve_with_sources_trusted_with_fetches(
             &inputs,
@@ -903,6 +976,7 @@ fn evaluate_project<T, A>(
         Selection::Git(resolved.map_err(failed)?)
     } else {
         let evaluate = || {
+            fresh.set(true);
             let inputs = verify_inputs()?;
             #[cfg(target_os = "linux")]
             let traced = root.resolve_with_imports_traced(
@@ -930,21 +1004,24 @@ fn evaluate_project<T, A>(
                 &project.root,
                 &root,
                 (system, selection),
-                downloads,
+                local_builds,
+                turn,
                 evaluate,
             )?
         } else {
             // The approvals are for this run only.
+            let _turn = turn();
             let traced = evaluate()?;
             let reads = evaluations::Reads::new(traced.reads());
             (traced.into_resolved(), reads)
         };
         Selection::Plain(resolved, reads)
     };
+    reading.finish();
     show_separate();
     let ignored = &resolved.resolved().ignored_nix_config;
-    if !ignored.is_empty() {
-        warn!("Ignored untrusted flake settings {}", ignored.join(", "));
+    if fresh.get() && !ignored.is_empty() {
+        warn!("{}", ignored_settings(ignored));
     }
     finish(
         resolved,
@@ -954,6 +1031,44 @@ fn evaluate_project<T, A>(
         (&fetched, &cache),
         approvals,
     )
+}
+
+/// Whether the ignored `nixConfig` settings `names` include binary caches. Which ones isn't
+/// known here, and it can be cache.nixos.org alone.
+fn names_caches(names: &[&str]) -> bool {
+    names.iter().any(|name| name.ends_with("substituters"))
+}
+
+/// What it means that mise does not use the settings `names` of a flake's `nixConfig`.
+fn ignored_settings(names: &[&str]) -> String {
+    let effect = if names_caches(names) {
+        ". Only cache.nixos.org is used, so mise has to build what only another cache has"
+    } else {
+        ""
+    };
+    format!(
+        "mise ignores the flake's `nixConfig` settings {}{effect}",
+        names.join(", ")
+    )
+}
+
+#[cfg(test)]
+mod ignored_settings_tests {
+    use super::ignored_settings;
+
+    #[test]
+    fn a_cache_that_is_not_used_says_what_that_means() {
+        assert_eq!(
+            ignored_settings(&["extra-substituters", "extra-trusted-public-keys"]),
+            "mise ignores the flake's `nixConfig` settings extra-substituters, \
+             extra-trusted-public-keys. Only cache.nixos.org is used, so mise has to build what \
+             only another cache has"
+        );
+        assert_eq!(
+            ignored_settings(&["sandbox"]),
+            "mise ignores the flake's `nixConfig` settings sandbox"
+        );
+    }
 }
 
 #[cfg(test)]

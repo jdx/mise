@@ -26,7 +26,8 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{Debug, Display, Formatter};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
@@ -34,6 +35,7 @@ use std::{
 use tokio::sync::OnceCell;
 
 pub use install_options::{InstallOptions, SettledVersions};
+pub(crate) use lock_entries::missing_platform;
 pub use running::RunningProcess;
 pub(crate) use running::{hides_processes, processes_running_in};
 pub use tool_deps::{ensure_compatible_install_requests, tool_key};
@@ -59,14 +61,18 @@ pub(crate) use toolset_env::FullEnv;
 pub use toolset_env::SplitEnv;
 pub(crate) use toolset_env::path_without_tools;
 
+#[cfg(any(all(nix_store, target_os = "macos"), all(test, unix)))]
+pub mod apple_git;
 mod builder;
 pub mod certificates;
 pub mod env_cache;
 pub(crate) mod flake_layer;
+pub(crate) mod fonts;
 mod helpers;
 mod install_options;
 pub mod install_state;
 mod lock_entries;
+pub(crate) mod nixpkgs_env;
 pub mod outdated_info;
 mod running;
 mod tool_deps;
@@ -115,6 +121,9 @@ pub struct Toolset {
     pub flake: Option<Arc<FlakeEnv>>,
     /// Tools that only global or system config declares were left out.
     pub project_tools_only: bool,
+    /// How long looking up the versions took, until an install counts it.
+    /// Shared by the copies, so that only one install does.
+    lookup: Arc<Mutex<Duration>>,
 }
 
 impl Toolset {
@@ -289,6 +298,7 @@ impl Toolset {
         opts: &ResolveOptions,
         show_progress: bool,
     ) -> jdx_err::Result<()> {
+        let started = Instant::now();
         let mut progress = show_progress
             .then(|| {
                 // A lazy tool left for its first run is not looked up, so listing
@@ -361,6 +371,7 @@ impl Toolset {
         )
         .await?;
         self.versions = tvls.into_iter().collect();
+        *self.lookup.lock().unwrap() += started.elapsed();
         if let Some(begun) = begun {
             crate::install_layout::snapshots::observe(config, &self.versions, begun);
         }
@@ -1463,6 +1474,8 @@ struct NeedsScan<'a> {
     workspace_graphs: crate::config::WorkspaceGraphCache,
     /// Many projects lock the same versions, and each lookup reads the install catalogs.
     installs_matching: HashMap<(String, String), InstallsMatching>,
+    /// Every receipt in the install store, read once a config declares a plugin.
+    recorded_installs: Option<Vec<crate::install_layout::resolver::RecordedInstall>>,
     use_locked_version: bool,
     offline: bool,
     exclude_locked_config_paths: &'a HashSet<PathBuf>,
@@ -1503,6 +1516,7 @@ impl<'a> NeedsScan<'a> {
             projects: crate::config::TrackedProjects::new(files),
             workspace_graphs: crate::config::WorkspaceGraphCache::new(),
             installs_matching: HashMap::new(),
+            recorded_installs: None,
             use_locked_version,
             offline,
             exclude_locked_config_paths,
@@ -1547,6 +1561,7 @@ impl<'a> NeedsScan<'a> {
         let mut problem = cf
             .unknown_field()
             .map(|field| ReadProblem::UnknownField(field.to_string()));
+        keep_declared_plugin_installs(cf, path, &mut self.recorded_installs, &mut needed);
         let use_locked_version =
             self.use_locked_version && !self.exclude_locked_config_paths.contains(path);
         let opts = ResolveOptions {
@@ -1812,6 +1827,10 @@ pub async fn get_versions_needed_by_tracked_stubs(config: &Arc<Config>) -> Resul
                 "error resolving tracked tool stub version {}: {err:#}",
                 display_path(&path)
             );
+            // Which version it runs is unknown, so none of the tool's versions may go.
+            for ba in ts.versions.keys() {
+                keep_every_installation(ba, &path, &mut needed);
+            }
             continue;
         }
         collect_needed_versions(config, &ts, CollectOptions::new(true), &path, &mut needed).await?;
@@ -1998,7 +2017,12 @@ async fn find_prunable_tools(
     let listed = ts.list_installed_versions(config).await?;
     // Every installation, also outside this scope, so the ones that stay for any reason can
     // keep the runtime they are bound to (see `keep_bound_runtimes_of_kept`).
-    let installed = with_system_copies(listed.iter().map(|(_, tv)| tv), &system_installs);
+    let mut installed = with_system_copies(listed.iter().map(|(_, tv)| tv), &system_installs);
+    let unlisted = unlisted_installs(&listed);
+    let superseded = (unlisted.iter())
+        .map(|install| install.tv.install_path())
+        .collect::<HashSet<_>>();
+    installed.extend(unlisted.iter().map(|install| install.tv.clone()));
     let mut to_delete = listed
         .into_iter()
         .flat_map(|(p, tv)| {
@@ -2016,6 +2040,22 @@ async fn find_prunable_tools(
     if !tools.is_empty() {
         to_delete.retain(|_, (_, tv)| tools.contains(&tv.ba()));
     }
+    // An installation its tool no longer uses is also named by what it was requested as.
+    to_delete.extend(
+        unlisted
+            .into_iter()
+            .filter(|install| {
+                scope.includes(&install.tv.install_path())
+                    && install.is_abandoned()
+                    && !is_excluded_from_pruning(&install.requested)
+                    && (tools.is_empty()
+                        || tools.contains(&install.tv.ba())
+                        || tools.contains(&&install.requested))
+            })
+            .map(|UnlistedInstall { backend, tv, .. }| {
+                ((needed_key(&tv), tv.install_path()), (backend, tv))
+            }),
+    );
     if let Some(only) = only {
         to_delete.retain(|(_, path), _| only.contains(path));
     }
@@ -2131,6 +2171,7 @@ async fn find_prunable_tools(
     });
 
     keep_bound_runtimes_of_kept(&installed, &mut to_delete, &mut needed)?;
+    keep_superseded_runtimes_of_kept(&installed, &superseded, &mut to_delete, &mut needed)?;
     keep_released_env_pythons(&mut to_delete, &mut needed)?;
     if !to_delete.is_empty() {
         report_unknown_needs(&unknown);
@@ -2142,6 +2183,118 @@ async fn find_prunable_tools(
         running,
         remembered,
     })
+}
+
+/// An identity-layout installation that no installed tool lists, because the tool it was
+/// installed for resolves to another backend now: the registry moved it, or the plugin that
+/// provided it was uninstalled.
+struct UnlistedInstall {
+    backend: Arc<dyn Backend>,
+    tv: ToolVersion,
+    /// The tool it was requested as, which `tv` does not say: `tv` names the backend the
+    /// installation came from.
+    requested: BackendArg,
+}
+
+impl UnlistedInstall {
+    /// Whether it is unlisted because its tool changed backends, and not because a setting
+    /// hides the tool or its backend, or because the tool does not resolve at all. In those
+    /// cases a config that still uses it could not be seen to.
+    fn is_abandoned(&self) -> bool {
+        let settings = Settings::get();
+        let enable_tools = settings.enable_tools();
+        let disable_tools = settings.disable_tools();
+        // A config or stub can name the backend the installation came from as well. One that
+        // `enable_tools` leaves out is skipped when their needs are read, so what it uses is
+        // unknown and stays.
+        [&self.requested, self.tv.ba()]
+            .into_iter()
+            .all(|ba| tool_enabled_for_backend(enable_tools.as_ref(), &disable_tools, ba))
+            && !backend::is_disabled_backend_type(&self.backend.get_type())
+            && self.requested.backend().is_ok()
+    }
+}
+
+/// The installations in the user's store that are not among `listed`.
+fn unlisted_installs(listed: &[TVTuple]) -> Vec<UnlistedInstall> {
+    use crate::install_layout::resolver;
+    let listed = listed
+        .iter()
+        .map(|(_, tv)| tv.install_path())
+        .filter(|path| resolver::is_primary_install(path))
+        .filter_map(|path| resolver::dir_name_of(&path))
+        .collect::<HashSet<_>>();
+    resolver::recorded_installs()
+        .into_iter()
+        .filter(|install| {
+            resolver::dir_name_of(&install.dir).is_some_and(|name| !listed.contains(&name))
+        })
+        .filter_map(|install| {
+            // Named by its backend, so that nothing the tool resolves to now is meant.
+            let ba = BackendArg::recorded(install.backend.clone(), install.backend.clone());
+            let requested = install
+                .requested_as
+                .map_or_else(|| ba.clone(), BackendArg::from);
+            // A plugin is found by the name the tool was requested as, and removing the
+            // installation runs the plugin's uninstall hook.
+            let backend = backend::backend_for_removal(&requested.short, &install.backend)?;
+            let request = ToolRequest::new(Arc::new(ba), &install.name, ToolSource::Unknown)
+                .inspect_err(|err| warn!("Error listing {}: {err:#}", display_path(&install.dir)))
+                .ok()?;
+            let version = request.version();
+            let mut tv = ToolVersion::new(request, version);
+            tv.install_path = Some(install.dir);
+            Some(UnlistedInstall {
+                backend,
+                tv,
+                requested,
+            })
+        })
+        .collect()
+}
+
+/// Keep what the plugins that the tracked config `cf` declares installed. Its project gets
+/// those tools from the plugin, while the directory prune runs in, which does not have the
+/// declaration, can resolve them to another backend.
+fn keep_declared_plugin_installs(
+    cf: &Arc<dyn crate::config::config_file::ConfigFile>,
+    source: &Path,
+    recorded: &mut Option<Vec<crate::install_layout::resolver::RecordedInstall>>,
+    needed: &mut NeededVersions,
+) {
+    use crate::backend::backend_type::BackendType;
+    use crate::install_layout::resolver;
+    // A source that does not render here leaves the names unknown.
+    let declared = match cf.plugins() {
+        Ok(plugins) if plugins.is_empty() => return,
+        Ok(plugins) => Some(plugins),
+        Err(_) => None,
+    };
+    for install in recorded.get_or_insert_with(resolver::recorded_installs) {
+        // `asdf:jq` and `vfox:jq` come from the plugin `jq`, `one:tool` from the plugin `one`.
+        let plugin = match install.backend.split_once(':') {
+            Some(("asdf" | "vfox", name)) => name,
+            Some((name, _)) if BackendType::guess(&install.backend) == BackendType::Unknown => name,
+            _ => continue,
+        };
+        let short = install.requested_as.as_deref().unwrap_or(&install.backend);
+        let is_declared = declared.as_ref().is_none_or(|plugins| {
+            plugins.keys().any(|key| {
+                let name = crate::plugins::PluginType::plugin_entry_name(key);
+                name == plugin || name == short
+            })
+        });
+        // One that its tool still lists is kept or pruned by version, like any other.
+        if is_declared
+            && !resolver::installs_from(&BackendArg::from(short), &install.backend)
+            && let Some(dir) = resolver::dir_name_of(&install.dir)
+        {
+            needed
+                .entry((String::new(), dir))
+                .or_default()
+                .insert(source.to_path_buf());
+        }
+    }
 }
 
 /// Installations prune may remove, keyed by their retention key and install path.
@@ -2178,6 +2331,45 @@ fn keep_bound_runtimes_of_kept(
     for (key, sources) in kept_runtimes {
         needed.entry(key).or_default().extend(sources);
     }
+    Ok(())
+}
+
+/// Keep the Pythons and Rubies among `superseded`, which come from a backend their tool
+/// no longer resolves to, that an environment or gem staying for any reason runs on.
+/// Installing the tool again would use its current backend and not bring this one back.
+fn keep_superseded_runtimes_of_kept(
+    installed: &[ToolVersion],
+    superseded: &HashSet<PathBuf>,
+    to_delete: &mut PruneCandidates,
+    needed: &mut NeededVersions,
+) -> Result<()> {
+    use crate::backend::backend_type::BackendType;
+    if !to_delete.keys().any(|(_, path)| superseded.contains(path)) {
+        return Ok(());
+    }
+    let deleting = to_delete
+        .keys()
+        .map(|(_, path)| path.clone())
+        .collect::<HashSet<_>>();
+    let runtimes = EnvRuntimes::of(
+        (installed.iter())
+            .filter(|tv| matches!(tv.ba().backend_type(), BackendType::Pipx | BackendType::Gem))
+            .map(|tv| tv.install_path())
+            .filter(|path| !deleting.contains(path)),
+    )?;
+    to_delete.retain(|(key, path), (_, tv)| {
+        if !superseded.contains(path) {
+            return true;
+        }
+        let Some(env) = runtimes.env_running_on(key, tv) else {
+            return true;
+        };
+        needed
+            .entry(needed_key(tv))
+            .or_default()
+            .insert(env.to_path_buf());
+        false
+    });
     Ok(())
 }
 
@@ -2267,10 +2459,32 @@ pub fn need_rubies_of_gems(
     Ok(())
 }
 
-/// Whether other installations can run on this tool, so that it has to be removed
-/// after them.
-pub fn is_env_runtime(ba: &BackendArg) -> bool {
-    *ba == BackendArg::from("python") || *ba == BackendArg::from("ruby")
+/// Whether `tv` is a package that runs on another tool, so that it has to be removed before
+/// that. Any other tool can be what one runs on, whatever it is called.
+pub fn runs_on_another_tool(tv: &ToolVersion) -> bool {
+    use crate::backend::backend_type::BackendType;
+    matches!(
+        tv.ba().backend_type(),
+        BackendType::Pipx | BackendType::Gem | BackendType::Npm
+    )
+}
+
+/// Whether environments or gems may run on `tv`.
+pub fn is_env_runtime(tv: &ToolVersion) -> bool {
+    may_be_runtime(tv, "python") || may_be_runtime(tv, "ruby")
+}
+
+/// Whether `tv` is, or may be, an installation of the tool `runtime`, going by what its
+/// name resolves to (`python`, `asdf:python`, an alias of either). One from a backend that
+/// its tool no longer resolves to can have been that under any name, so it always counts.
+fn may_be_runtime(tv: &ToolVersion, runtime: &str) -> bool {
+    if runs_on_another_tool(tv) {
+        return false;
+    }
+    let ba = tv.ba();
+    *ba == BackendArg::from(runtime)
+        || ba.is_recorded()
+        || (ba.full_without_opts().split_once(':')).is_some_and(|(_, name)| name == runtime)
 }
 
 /// The replaced environments in `needed` that are not among `deleting`.
@@ -2474,12 +2688,12 @@ impl EnvRuntimes {
             .or_else(|| {
                 self.unknown
                     .as_deref()
-                    .filter(|_| *tv.ba() == BackendArg::from("python"))
+                    .filter(|_| may_be_runtime(tv, "python"))
             })
             .or_else(|| {
                 self.unknown_ruby
                     .as_deref()
-                    .filter(|_| *tv.ba() == BackendArg::from("ruby"))
+                    .filter(|_| may_be_runtime(tv, "ruby"))
             })
     }
 }
@@ -2896,6 +3110,11 @@ fn receipt_python_containing(
                     .map(ReceiptPython::Legacy)
             })
     })
+    // Fully resolved only: a virtualenv's own interpreter is inside an installation too.
+    .or_else(|| {
+        crate::install_layout::resolver::install_containing(&python.canonicalize().ok()?)
+            .map(ReceiptPython::Identity)
+    })
 }
 
 /// Whether a receipt's interpreter lives in `dir`. A path that only matches once the
@@ -2958,6 +3177,13 @@ fn receipt_python_install(
         .iter()
         .find_map(|root| receipt_legacy_install_name(&resolved, root))
         .map(ReceiptPython::Legacy)
+        // The runtime came from a backend its tool no longer resolves to.
+        .or_else(|| {
+            [python, &resolved]
+                .into_iter()
+                .find_map(crate::install_layout::resolver::install_containing)
+                .map(ReceiptPython::Identity)
+        })
 }
 
 /// The legacy installation directory (`python/<version>`) that `python` resolves into, for a

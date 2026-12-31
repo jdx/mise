@@ -62,6 +62,12 @@ pub(super) trait Planner: Sync {
         self.used(root)
     }
 
+    /// Whether `--all` leaves it out, because a project can have files like
+    /// those it updates that are not its own to change.
+    fn only_by_name(&self) -> bool {
+        false
+    }
+
     /// The files at `root` that hold the versions it moves, if it has files of
     /// its own for that. When the project's own provider updates one of them,
     /// mise's groups leave this one out.
@@ -209,12 +215,30 @@ pub(super) fn excluding_paths() -> String {
     names_of(|takes| takes.exclude_path, " or ")
 }
 
-/// The planners with something to update at `root`, for mise's own groups or, with
-/// `named`, those of them that groups name. Not the ones with a lock file that is
-/// `owned` by a provider of the project's.
+/// What planners are looked for.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Wanted<'a> {
+    /// The ones that get a group of mise's own.
+    Own,
+    /// These, which groups name.
+    Named(&'a BTreeSet<String>),
+    /// The ones that `mise deps upgrade --all` runs.
+    All,
+}
+
+/// The planners `--all` leaves out that have something to update at `root`.
+pub(super) fn found_only_by_name(root: &Path) -> Vec<&'static str> {
+    let planners = PLANNERS.iter().filter(|planner| planner.only_by_name());
+    // This is for a hint, so files that cannot be read do not matter.
+    let used = planners.filter(|planner| planner.used_by_name(root).unwrap_or(false));
+    used.map(|planner| planner.name()).collect()
+}
+
+/// The planners with something to update at `root` that are `wanted`. Not the ones
+/// with a lock file that is `owned` by a provider of the project's.
 pub(super) fn found(
     root: &Path,
-    named: Option<&BTreeSet<String>>,
+    wanted: Wanted,
     owned: impl Fn(&Path) -> bool,
 ) -> Result<Vec<(&'static str, Takes)>> {
     let root = dunce::canonicalize(root)?;
@@ -226,10 +250,11 @@ pub(super) fn found(
         }
         // Files that cannot be read still get their group, which reports that
         // and leaves the others to run.
-        let used = match named {
-            Some(named) if !named.contains(planner.name()) => return false,
-            Some(_) => planner.used_by_name(&root),
-            None => planner.used(&root),
+        let used = match wanted {
+            Wanted::Own => planner.used(&root),
+            Wanted::Named(named) if !named.contains(planner.name()) => return false,
+            Wanted::All if planner.only_by_name() => return false,
+            Wanted::Named(_) | Wanted::All => planner.used_by_name(&root),
         };
         used.unwrap_or_else(|err| {
             debug!("looking for {} updates: {err:#}", planner.name());
@@ -295,8 +320,8 @@ pub(super) async fn plan_group(
     Ok((changes, planned))
 }
 
-/// Plans and prints the update. With `--pr` it returns the edits for the
-/// pull request to write; otherwise it writes them, or only previews.
+/// Plans and prints the update. With `--pr`, or as one of several providers, it
+/// returns the edits for the caller to write; otherwise it writes them, or only previews.
 pub(super) async fn run(
     planner: &dyn Planner,
     opts: &DepsUpgrade,
@@ -326,6 +351,10 @@ pub(super) async fn run(
         }
         let Change { name, from, to, .. } = change;
         miseprintln!("{path}: {name} {from} -> {to}");
+    }
+    // A preview of several providers also checks that they fit together.
+    if opts.all || opts.listed {
+        return Ok(Some(plan.into_planned(planner.name())));
     }
     if opts.dry_run {
         return Ok(None);

@@ -4,6 +4,7 @@ use crate::backend::nix_backend::{
     gc,
     install::tests::{signed_at, signed_fixture},
 };
+use jdix_lib::nix::Object;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
@@ -70,9 +71,11 @@ impl Fixture {
 
 #[test]
 fn an_error_of_the_builds_and_one_of_the_store_are_both_returned() {
-    let text = |result: Result<()>| result.unwrap_err().to_string();
+    let text = |result: Result<()>| format!("{:#}", result.unwrap_err());
     let (builds, store) = (|| Err(err!("builds")), || Err(err!("store")));
     assert_eq!(text(both(builds(), store())), "builds\nstore");
+    let same = store().map_err(|err| err.wrap_err("builds"));
+    assert_eq!(text(both(same, store())), "builds: store");
     assert_eq!(text(both(builds(), Ok(()))), "builds");
     assert_eq!(text(both(Ok(()), store())), "store");
     assert!(both(Ok(()), Ok(())).is_ok());
@@ -967,5 +970,236 @@ fn a_damaged_package_does_not_stop_the_automatic_cleanup() -> Result<()> {
     assert_eq!(f.automatic(created + DAY + WEEK)?, 1);
     assert!(!unused.exists());
     assert_eq!(fs::read(&f.payload)?, b"DATA");
+    Ok(())
+}
+
+impl Fixture {
+    /// A private copy without a receipt for a tool in `slot`, made of the fixture's object.
+    fn copy(&self, name: &str, slot: &Path) -> Result<PathBuf> {
+        let prefix = self.short.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&prefix)?;
+        fs::write(prefix.join(".owner"), slot.as_os_str().as_encoded_bytes())?;
+        fs::create_dir(prefix.join("r"))?;
+        fs::write(prefix.join("r/ABC-example"), b"data")?;
+        Ok(prefix)
+    }
+
+    fn slot(&self, name: &str) -> Result<PathBuf> {
+        let slot = self.data.join("installs/nix-sample").join(name);
+        fs::create_dir_all(&slot)?;
+        Ok(slot)
+    }
+
+    /// The numbers of unfinished and unclear copies, and of objects that a cleanup could remove.
+    fn copies(&self) -> Result<(usize, usize, usize)> {
+        let stores = self.lock()?;
+        let store = &stores.managed[0];
+        let receipts = store.receipts.as_ref().unwrap();
+        let removable = store.preview(&self.client, 1)?.objects;
+        Ok((receipts.unfinished.len(), receipts.unclear.len(), removable))
+    }
+}
+
+#[test]
+fn an_interrupted_install_does_not_stop_the_cleanup() -> Result<()> {
+    let f = Fixture::new()?;
+    f.add('1', &[])?;
+    // Killed before the copy had its owner, or a receipt was renamed.
+    fs::write(f.short.join(".tmpAb12Cd"), b"/slot")?;
+    assert_eq!(f.copies()?, (0, 0, 2));
+    // Or before it had anything else. A power loss can cut the owner short.
+    let empty = f.short.join("aa");
+    fs::DirBuilder::new().mode(0o700).create(&empty)?;
+    for owner in ["", "/slot"] {
+        fs::write(empty.join(".owner"), owner)?;
+        assert_eq!(f.copies()?, (0, 0, 2));
+    }
+    // Killed while it was filled.
+    let slot = f.slot("1.0")?;
+    let prefix = f.copy("ab", &slot)?;
+    symlink(&prefix, slot.join(".mise-nix"))?;
+    assert_eq!(f.copies()?, (1, 0, 2));
+    // Also if that was a reinstall that got as far as to be moved out of the way.
+    let failed = slot.with_file_name(".1.0.mise-failed");
+    fs::rename(&slot, &failed)?;
+    assert_eq!(f.copies()?, (1, 0, 2));
+    fs::rename(&failed, &slot)?;
+
+    let created = f.enroll()?;
+    assert_eq!(f.automatic(created + DAY)?, 0);
+    assert_eq!(f.automatic(created + DAY + WEEK)?, 2);
+    // A cleanup never touches a copy.
+    assert_eq!(fs::read(prefix.join("r/ABC-example"))?, b"data");
+    assert!(slot.join(".mise-nix").is_symlink());
+    Ok(())
+}
+
+#[test]
+fn a_copy_that_another_mise_still_fills_stops_the_cleanup() -> Result<()> {
+    let f = Fixture::new()?;
+    let slot = f.slot("1.0")?;
+    symlink(f.copy("ab", &slot)?, slot.join(".mise-nix"))?;
+    // As `roots::prepare` holds it for an install.
+    let install = open_root(&f.short, &f.data, false)?;
+    let created = f.enroll()?;
+    assert!(f.lock().is_err());
+    assert!(f.automatic(created + DAY).is_err());
+    drop(install);
+    assert_eq!(f.copies()?, (1, 0, 1));
+    Ok(())
+}
+
+#[test]
+fn a_tool_without_a_receipt_stays_with_its_packages_and_the_rest_is_removed() -> Result<()> {
+    type Lay = fn(&Path, &Path) -> Result<()>;
+    let cases: [(&str, bool, Lay); 11] = [
+        ("installed", true, |prefix, slot| {
+            symlink(prefix, slot.join(".mise-nix"))?;
+            Ok(symlink(prefix.join("r/ABC-example/bin"), slot.join("bin"))?)
+        }),
+        ("its programs under another name", true, |prefix, slot| {
+            symlink(prefix, slot.join(".mise-nix"))?;
+            Ok(symlink(prefix.join("r/x"), slot.join("old-bin"))?)
+        }),
+        ("its programs by a relative link", true, |prefix, slot| {
+            symlink(prefix, slot.join(".mise-nix"))?;
+            Ok(symlink(".mise-nix/r/gone", slot.join("old-bin"))?)
+        }),
+        ("its programs in a folder", true, |prefix, slot| {
+            symlink(prefix, slot.join(".mise-nix"))?;
+            Ok(fs::create_dir(slot.join("bin"))?)
+        }),
+        (
+            "installed, and set aside for a reinstall",
+            false,
+            |prefix, slot| {
+                let aside = slot.with_file_name(".1.0.mise-previous");
+                fs::create_dir(&aside)?;
+                symlink(prefix, aside.join(".mise-nix"))?;
+                // The new one is not there yet.
+                symlink("/gone", slot.join(".mise-nix"))?;
+                Ok(symlink(prefix.join("r/x/bin"), aside.join("bin"))?)
+            },
+        ),
+        ("its programs from elsewhere", true, |prefix, slot| {
+            symlink(prefix, slot.join(".mise-nix"))?;
+            Ok(symlink("/elsewhere", slot.join("bin"))?)
+        }),
+        ("its tool has another copy by now", false, |prefix, slot| {
+            let other = prefix.with_file_name("cd");
+            // As if the user had renamed the folder that uses this one.
+            let renamed = slot.with_file_name("mine");
+            fs::create_dir(&renamed)?;
+            symlink(prefix, renamed.join(".mise-nix"))?;
+            Ok(symlink(other, slot.join(".mise-nix"))?)
+        }),
+        ("complete, and not marked", true, |prefix, slot| {
+            symlink(prefix, slot.join(".mise-nix"))?;
+            Ok(fs::write(slot.join(".mise-nix-record"), b"record")?)
+        }),
+        (
+            "installed, and moved behind a link",
+            false,
+            |prefix, slot| {
+                symlink(prefix, slot.join(".mise-nix"))?;
+                symlink(prefix.join("r/ABC-example/bin"), slot.join("bin"))?;
+                let moved = slot.with_file_name("moved");
+                fs::rename(slot, &moved)?;
+                Ok(symlink(moved, slot)?)
+            },
+        ),
+        ("not linked", false, |_, _| Ok(())),
+        // It can be on a disk that is not there now.
+        ("without its folder", false, |_, slot| {
+            Ok(fs::remove_dir(slot)?)
+        }),
+    ];
+    for (name, is_used, lay) in cases {
+        let f = Fixture::new()?;
+        let (_, unused) = f.add('1', &[])?;
+        let slot = f.slot("1.0")?;
+        let prefix = f.copy("ab", &slot)?;
+        lay(&prefix, &slot)?;
+        assert_eq!(f.copies()?, (0, 1, 1), "{name}");
+        let stores = f.lock()?;
+        let store = &stores.managed[0];
+        let text = store.receipts.as_ref().unwrap().unclear[0].text();
+        // Only a tool that uses the copy can be installed again.
+        let start = match is_used {
+            true => "nix:sample@1.0 stays",
+            false => "mise doesn't know whether",
+        };
+        assert!(text.starts_with(start), "{name}: {text}");
+        assert_eq!(text.contains('`'), is_used, "{name}: {text}");
+        assert!(text.contains(prefix.to_str().unwrap()), "{name}: {text}");
+        assert_eq!(store.reclaim_all(&f.client, 1)?.objects, 1, "{name}");
+        drop(stores);
+        assert!(!unused.exists(), "{name}");
+        assert_eq!(fs::read(&f.payload)?, b"data", "{name}");
+        assert_eq!(fs::read(prefix.join("r/ABC-example"))?, b"data", "{name}");
+        // Nobody knows what such a copy needs, so nothing is removed at all.
+        fs::write(prefix.join("r/ABC-other"), b"data")?;
+        let text = format!("{:#}", f.lock().err().expect(name));
+        for part in ["nix:sample@1.0", "other is not in the store"] {
+            assert!(text.contains(part), "{name}: {text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_complete_copy_counts_as_interrupted_only_while_its_install_is_marked() -> Result<()> {
+    use crate::toolset::install_state;
+    let f = Fixture::new()?;
+    let slot = f.slot("7.31")?;
+    let prefix = f.copy("ab", &slot)?;
+    symlink(&prefix, slot.join(".mise-nix"))?;
+    fs::write(slot.join(".mise-nix-record"), b"record")?;
+    assert_eq!(f.copies()?, (0, 1, 0));
+    let tool = crate::args::BackendArg::from("nix:gc-marked-sample");
+    install_state::mark_incomplete(&tool, "7.31", &slot)?;
+    let marked = f.copies();
+    // Not one that is installed all the same, as after a postinstall hook that failed.
+    symlink(prefix.join("r/ABC-example"), slot.join("bin"))?;
+    let installed = f.copies();
+    install_state::clear_incomplete_marker(&tool, "7.31")?;
+    assert_eq!((marked?, installed?), ((1, 0, 1), (0, 1, 0)));
+    Ok(())
+}
+
+#[test]
+fn the_man_pages_of_a_tool_without_a_receipt_stay_too() -> Result<()> {
+    let f = Fixture::new()?;
+    let (_, man) = f.add('1', &[])?;
+    let slot = f.slot("1.0")?;
+    let prefix = f.copy("ab", &slot)?;
+    symlink(&prefix, slot.join(".mise-nix"))?;
+    symlink(prefix.join("r/ABC-example/bin"), slot.join("bin"))?;
+    fs::create_dir(prefix.join("m"))?;
+    assert_eq!(f.copies()?, (0, 1, 1));
+    fs::write(prefix.join("m/ABC-extra"), b"data")?;
+    assert_eq!(f.copies()?, (0, 1, 0));
+    assert_eq!(f.lock()?.managed[0].reclaim_all(&f.client, 1)?.objects, 0);
+    assert!(man.exists());
+    Ok(())
+}
+
+#[test]
+fn a_copy_without_an_owner_stays_with_its_packages() -> Result<()> {
+    let f = Fixture::new()?;
+    let (_, extra) = f.add('1', &[])?;
+    let prefix = f.copy("ab", &f.slot("1.0")?)?;
+    fs::write(prefix.join("r/ABC-extra"), b"data")?;
+    fs::remove_file(prefix.join(".owner"))?;
+    // As `rm -rf` leaves it, also with a package that is not in the store any more.
+    fs::create_dir(prefix.join("r/ABC-gone"))?;
+    fs::create_dir(prefix.join("r/strange"))?;
+    let stores = f.lock()?;
+    let unclear = &stores.managed[0].receipts.as_ref().unwrap().unclear;
+    let text = unclear[0].text();
+    assert!(text.contains(prefix.to_str().unwrap()), "{text}");
+    assert!(!text.contains('`'), "{text}");
+    stores.managed[0].reclaim_all(&f.client, 1)?;
+    assert!(extra.exists() && f.payload.exists());
     Ok(())
 }

@@ -65,9 +65,13 @@ refers to, such as dotfiles and templates. mise clones it and runs
 `mise bootstrap` from the checkout:
 
 ```sh
-mise bootstrap --from https://github.com/you/workstation.git
+mise bootstrap --from you/workstation
 mise -E work bootstrap --from git@github.com:you/workstation.git
 ```
+
+`OWNER/REPO` expands to `https://github.com/OWNER/REPO.git`. HTTPS and SSH URLs
+and local paths work too. Write a relative path as `./OWNER/REPO`: mise refuses
+a bare `OWNER/REPO` that also exists in the current directory.
 
 The checkout goes to `$MISE_DATA_DIR/bootstrap-repo`, normally
 `~/.local/share/mise/bootstrap-repo`, and stays there for later runs. Use
@@ -77,18 +81,21 @@ The project does not replace your global config. mise still loads it, as it
 does for any directory, so a bootstrap from the project also applies what your
 global config declares, such as its `[bootstrap.packages]` and hooks.
 
-To check out a branch, tag, or commit instead of the default branch, add
-`?ref=` to the URL. A `git::` prefix is accepted but not needed:
+To check out a branch, tag, or commit instead of the default branch, add `@` and
+its name to `OWNER/REPO`, or `?ref=` to a URL. Quote the URL, because some shells
+treat `?` as a pattern. A `git::` prefix is accepted but not needed:
 
 ```sh
+mise bootstrap --from you/workstation@v1
 mise bootstrap --from 'https://github.com/you/workstation.git?ref=v1'
 ```
 
 When the checkout already exists:
 
-- Its `origin` must be the URL you pass. mise uses the checkout as it is.
+- Its `origin` must be the URL you pass, or the one `OWNER/REPO` expands to.
+  mise uses the checkout as it is.
 - `--update` pulls new commits first, and accepts only a fast-forward.
-- With `?ref=`, `--update` looks the ref up on the remote again. A branch is
+- With a ref, `--update` looks the ref up on the remote again. A branch is
   checked out and fast-forwarded, and a branch wins over a tag with the same
   name. A tag moves to the commit it now names. A branch or tag that no longer
   exists on the remote is an error.
@@ -105,9 +112,7 @@ Use `--adopt` when the repository is your global mise config, with files such as
 mise bootstrap --adopt you/mise-config
 ```
 
-`OWNER/REPO` expands to `https://github.com/OWNER/REPO.git`. HTTPS and SSH URLs
-and local paths work too. Write a relative path as `./OWNER/REPO`: mise refuses
-a bare `OWNER/REPO` that also exists in the current directory.
+`OWNER/REPO`, URLs and local paths work as [for `--from`](#a-bootstrap-project).
 
 mise clones the repository's default branch into `$MISE_CONFIG_DIR`, normally
 `~/.config/mise`, and runs bootstrap from it. The files stay in place, so every
@@ -116,10 +121,10 @@ later mise command reads them as your global config. If you set
 that file.
 
 To adopt another branch, such as one that holds a laptop's variant of your
-config, add `?ref=` to the repository:
+config, add it after `@`, or as `?ref=` on a URL:
 
 ```sh
-mise bootstrap --adopt 'you/mise-config?ref=laptop'
+mise bootstrap --adopt you/mise-config@laptop
 ```
 
 The ref must be a branch, because you keep pulling and committing in the
@@ -151,7 +156,7 @@ mise bootstrap --adopt you/setup
 
 mise does the following:
 
-1. Fetches the repository's default branch, or the branch `?ref=` names, into
+1. Fetches the repository's default branch, or the branch you name, into
    its own history store.
 2. Restores each tracked file to its path on this machine.
 3. Remembers the repository as the origin for later synchronization.

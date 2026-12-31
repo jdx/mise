@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# `mise install --force` of a `nix:` tool that fails or is stopped keeps the installed one. The
+# slot links to a private copy elsewhere, which has to stay or go with it.
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
+  exit 0
+fi
+
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1
+# shellcheck source=e2e/fixtures/nixpkgs.sh
+source "$ROOT/e2e/fixtures/nixpkgs.sh"
+# Not in the sandbox of the test: with its name, the path is too long on macOS.
+nix_tmp=$(cd -P /tmp && mktemp -d "$PWD/mn.XXXXXX")
+trap 'rm -rf "$nix_tmp"' EXIT
+nix_root=$nix_tmp/n
+export MISE_NIX_ROOT=$nix_root
+printf '[tools]\n"nix:sample" = "2.3"\n' >mise.toml
+assert_succeed "mise lock --platform $MISE_PLATFORM"
+
+installs="$MISE_DATA_DIR/installs/nix-sample"
+mkdir -p "$installs"
+mkdir -m 700 "$nix_root"
+slot=$(cd "$installs" && pwd -P)/2.3
+aside="$installs/.2.3.mise-previous"
+# The store takes only signed packages, so lay out a copy with the ID $1 and man pages by hand.
+copy() {
+  local package="$nix_root/$1/r/x-sample-2.3"
+  mkdir -m 700 "$nix_root/$1"
+  mkdir -p "$package/bin" "$nix_root/$1/m/x-sample-man/share/man"
+  printf '#!/bin/sh\necho "sample from %s"\n' "$1" >"$package/bin/sample"
+  chmod +x "$package/bin/sample"
+  printf %s "$slot" >"$nix_root/$1/.owner"
+}
+# Make the folder $1 an installation that uses the copy $2.
+link() {
+  mkdir "$1"
+  ln -s "$nix_root/$2" "$1/.mise-nix"
+  ln -s "$nix_root/$2/r/x-sample-2.3/bin" "$1/bin"
+  ln -s "$nix_root/$2/m/x-sample-man/share/man" "$1/man"
+  nix_fixture_receipt mise.lock >"$1/.mise-nix-record"
+}
+copies() {
+  find "$nix_root" -mindepth 1 -maxdepth 1 -type d -name '??' -exec basename {} \; | sort | xargs
+}
+hidden() {
+  find "$installs" -mindepth 1 -maxdepth 1 -name '.2.3.*' -exec basename {} \; | sort | xargs
+}
+# Only the copy $1 is there, and it is installed and complete.
+works() {
+  assert "MISE_AUTO_INSTALL=0 mise x -- sample" "sample from $1"
+  assert_contains "mise ls --installed nix:sample" "2.3"
+  assert_succeed "test -d '$slot/man'"
+  assert_contains "mise install nix:sample 2>&1" "already installed"
+  [[ $(copies) == "$1" ]] || fail "there are the copies $(copies), not only $1"
+  [[ -z $(hidden) ]] || fail "$(hidden) is left"
+}
+copy ab
+link "$slot" ab
+works ab
+
+echo "=== a package that is missing offline ==="
+assert_fail_contains "mise install --force nix:sample" "offline"
+works ab
+assert_contains "mise install --force nix:sample 2>&1 || true" "kept the previous installation"
+works ab
+# A wrong root changes nothing.
+assert_fail_contains "MISE_NIX_ROOT=/wrong mise install --force nix:sample" "original private directory"
+works ab
+
+echo "=== signals during a download ==="
+python3 - <<'PY' &
+import os, socket
+server = socket.create_server(("127.0.0.1", 0))
+with open("port.new", "w") as port:
+    port.write(str(server.getsockname()[1]))
+os.rename("port.new", "port")
+connections = []
+while True:
+    connections.append(server.accept())
+    open("asked", "w").close()
+PY
+silent=$!
+trap 'kill $silent; rm -rf "$nix_tmp"' EXIT
+wait_for_file port "the silent server" 20 "$silent"
+unset http_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
+stop_reinstall() {
+  rm -f asked
+  MISE_OFFLINE=0 https_proxy="http://127.0.0.1:$(<port)" mise install --force nix:sample >log 2>&1 &
+  local pid=$!
+  wait_for_file asked "the download" 30 "$pid"
+  [[ $(hidden) == .2.3.mise-previous ]] || fail "the old installation is not aside: $(hidden)"
+  # Nobody may take what is there now for an installed tool.
+  assert_not_contains "mise ls --installed nix:sample" "2.3"
+  kill "-$1" "$pid"
+  local status=0
+  timeout 20 tail --pid="$pid" -f /dev/null 2>/dev/null || true
+  ! kill -0 "$pid" 2>/dev/null || fail "mise did not stop on $1"
+  wait "$pid" || status=$?
+  [[ $status == "$2" ]] || fail "mise ended with $status on $1: $(<log)"
+}
+if [[ $MISE_PLATFORM == linux-x64 ]]; then
+  stop_reinstall INT 130
+  assert_not_contains "cat log" "rror"
+  works ab
+  stop_reinstall TERM 143
+  works ab
+
+  echo "=== a kill leaves nothing that counts as installed ==="
+  stop_reinstall KILL 137
+  [[ $(copies) == *" "* ]] || fail "the new copy is missing: $(copies)"
+  assert_not_contains "mise ls --installed nix:sample" "2.3"
+  assert_fail "MISE_AUTO_INSTALL=0 mise x -- sample"
+  # The next install that fails removes only its own copy and the unfinished one.
+  assert_fail_contains "mise install" "offline"
+  [[ $(copies) == ab && $(hidden) == .2.3.mise-previous ]] || fail "left: $(copies), $(hidden)"
+  mv "$aside" "$slot"
+  works ab
+fi
+
+echo "=== what a killed mise left goes with its copy ==="
+for name in previous failed; do
+  copy cd
+  link "$installs/.2.3.mise-$name" cd
+  works ab
+done
+copy cd
+link "$aside" cd
+assert_fail_contains "mise install --force nix:sample" "offline"
+works ab
+copy cd
+link "$aside" cd
+assert_succeed "mise uninstall nix:sample@2.3"
+[[ -z $(hidden) ]] || fail "$(hidden) is left"
+[[ -z $(copies) ]] || fail "the uninstall left $(copies)"
+
+echo "=== but not a copy that something else owns by now ==="
+copy ab
+link "$slot" ab
+link "$aside" ab
+works ab
+mkdir -m 700 "$nix_root/cd"
+printf /another/slot >"$nix_root/cd/.owner"
+mkdir "$aside"
+ln -s "$nix_root/cd" "$aside/.mise-nix"
+assert_contains "mise install nix:sample 2>&1" "already installed"
+[[ -z $(hidden) && $(copies) == "ab cd" ]] || fail "left: $(copies), $(hidden)"
+rm -r "$nix_root/cd"
+
+echo "=== nor the one of a slot that is only a link ==="
+mv "$slot" "$installs/real"
+printf %s "$(dirname "$slot")/real" >"$nix_root/ab/.owner"
+ln -s real "$slot"
+assert_fail_contains "mise install --force nix:sample" "offline"
+assert "readlink '$slot'" "real"
+assert "MISE_AUTO_INSTALL=0 mise x -- sample" "sample from ab"
+[[ $(copies) == ab && -z $(hidden) ]] || fail "left: $(copies), $(hidden)"

@@ -1,6 +1,6 @@
 //! One independently pinned source for tools and library packages. Never
 //! take the expected hash, repository or download location from mise.lock.
-use super::flake;
+use super::{flake, status};
 use crate::config::{Settings, SettingsExt};
 use crate::dirs;
 use crate::file::display_path;
@@ -29,22 +29,46 @@ pub(super) struct SafeMode;
 
 /// The disk is full. The folder says more than the temporary file that was being written.
 #[derive(Debug, thiserror::Error)]
-#[error("no space left in {0}. Free some space and try again")]
+#[error("no space left in {0}. {hint}", hint = free_space())]
 pub(super) struct NoSpace(String);
 
-/// `error`, or only that there is no space left in `folder`.
-pub(super) fn explain_full_disk(error: jdx_err::Report, folder: &Path) -> jdx_err::Report {
+/// The Nix store often has something to delete then, such as what a failed install downloaded.
+fn free_space() -> &'static str {
+    // The cleanup leaves such a store alone.
+    if std::env::var_os("MISE_NIX_ROOT").is_some() {
+        return "Free some space and try again";
+    }
+    "Free some space and try again. `mise nix store gc --now` deletes what no tool, project or \
+     flake shell needs from mise's Nix store"
+}
+
+/// The disk is full, which can be another one than that of the Nix store.
+fn is_full(error: &jdx_err::Report) -> bool {
     let full = |cause: &std::io::Error| {
         matches!(
             cause.kind(),
             ErrorKind::StorageFull | ErrorKind::QuotaExceeded
         )
     };
-    if !(error.chain()).any(|cause| cause.downcast_ref().is_some_and(full)) {
+    (error.chain()).any(|cause| cause.downcast_ref().is_some_and(full))
+}
+
+/// `error`, or only that there is no space left in `folder`.
+pub(super) fn explain_full_disk(error: jdx_err::Report, folder: &Path) -> jdx_err::Report {
+    if !is_full(&error) {
         return error;
     }
     debug!("{error:#}");
     NoSpace(display_path(folder)).into()
+}
+
+/// `error` from a flake command, which can write to several folders. If the disk is full, say
+/// what to do about it. The error itself has the file.
+pub(super) fn suggest_free_space(error: jdx_err::Report) -> jdx_err::Report {
+    if !is_full(&error) || error.is::<NoSpace>() {
+        return error;
+    }
+    error.wrap_err(format!("no space left on the disk. {}", free_space()))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -245,6 +269,7 @@ impl Source {
     fn archive(&self) -> Result<Arc<Archive>> {
         static SHARED: Mutex<Option<(Source, Weak<Archive>)>> = Mutex::new(None);
         // Hold the lock while loading, so that waiting calls share the result.
+        let _loading = status::loading_nixpkgs();
         resolve_progress::status("loading nixpkgs");
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((source, archive)) = &*shared
@@ -312,12 +337,19 @@ mod tests {
         let full = || std::io::Error::from(ErrorKind::StorageFull);
         let error = jdx_err::Report::new(jdix_nix_build::BuildError::from(full())).wrap_err("step");
         let error = explain_full_disk(error, Path::new("/cache"));
-        let message = "no space left in /cache. Free some space and try again";
+        let message = format!("no space left in /cache. {}", free_space());
         assert_eq!(format!("{error:#}"), message);
         let error = super::super::catalog::fallback_error(error);
         assert_eq!(format!("{error:#}"), message);
-        let other = jdx_err::Report::new(std::io::Error::from(ErrorKind::PermissionDenied));
-        assert!(!explain_full_disk(other, Path::new("/cache")).is::<NoSpace>());
+        let other = || jdx_err::Report::new(std::io::Error::from(ErrorKind::PermissionDenied));
+        assert!(!explain_full_disk(other(), Path::new("/cache")).is::<NoSpace>());
+
+        let flake = suggest_free_space(jdx_err::Report::new(full()).wrap_err("/nix/file"));
+        let flake = format!("{flake:#}");
+        let start = format!("no space left on the disk. {}: /nix/file: ", free_space());
+        assert!(flake.starts_with(&start), "{flake}");
+        let same = suggest_free_space(other());
+        assert_eq!(format!("{same:#}"), format!("{:#}", other()));
     }
 
     #[test]

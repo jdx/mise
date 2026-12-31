@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# Some names in nixpkgs stand for another output than `bin` or `out`: netcat is the output `nc`
+# of libressl. A new selection has that one. An entry in mise.lock keeps the output it has.
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != linux-arm64 && $MISE_PLATFORM != macos-arm64 ]]; then
+  exit 0
+fi
+require_cmd python3
+require_cmd openssl
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_LOCKFILE_MODE=generate MISE_NIX_INDEX=nixpkgs MISE_HTTP_RETRIES=0
+# The directory of this test is too long for a store under macOS /private/tmp.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
+export MISE_NIX_ROOT
+trap 'rm -rf "$MISE_NIX_ROOT"' EXIT
+
+# A local nixpkgs with version $1 of the package.
+nixpkgs() {
+  MISE_NIXPKGS_NAR="$PWD/source-$1.nar"
+  MISE_NIXPKGS_NAR_HASH="$(
+    python3 - "$MISE_NIXPKGS_NAR" "$1" <<'PY'
+import base64, hashlib, sys
+from pathlib import Path
+
+# `named` does what nixpkgs' mkDerivation does for each output.
+module = """{ system, config, ... }:
+let
+  tls = derivation {
+    name = "tls-VERSION";
+    inherit system;
+    builder = "/unused";
+    outputs = [ "bin" "nc" "plugin" ];
+  } // { version = "VERSION"; };
+  named = name: tls // { inherit (tls.${name}) outputName outPath; outputSpecified = true; };
+in {
+  tls = tls // { nc = named "nc"; };
+  netcat = named "nc" // { meta.mainProgram = "nc"; };
+  plugin = named "plugin";
+  # Unfree on macOS only.
+  licensed =
+    let pkg = named "nc" // { pname = "tls"; meta = { license = "mine"; mainProgram = "nc"; }; };
+    in if system != "aarch64-darwin" || (config.allowUnfreePredicate or (_: false)) pkg then pkg
+      else throw "Refusing to evaluate package 'tls-VERSION' because it has an unfree license";
+}""".replace("VERSION", sys.argv[2])
+nar = bytearray()
+for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
+              "default.nix", "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
+    data = token.encode()
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+Path(sys.argv[1]).write_bytes(nar)
+print("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+  )"
+  export MISE_NIXPKGS_NAR MISE_NIXPKGS_NAR_HASH
+}
+
+mkdir -p proxy/files
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout proxy/ca.key -out proxy/ca.pem \
+  -subj "/CN=mise e2e" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -keyout proxy/key -out proxy/csr -subj "/CN=cache" 2>/dev/null
+openssl x509 -req -in proxy/csr -CA proxy/ca.pem -CAkey proxy/ca.key -CAcreateserial -days 2 \
+  -extfile <(printf "%s\n" "subjectAltName=DNS:cache.nixos.org" "extendedKeyUsage=serverAuth") -out proxy/cert 2>/dev/null
+echo 404 >proxy/status
+printf 'StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n' >proxy/files/nix-cache-info
+python3 "$TEST_ROOT/fixtures/nix_cache_proxy.py" proxy/cert proxy/key proxy &
+proxy=$!
+trap 'kill "$proxy" 2>/dev/null || true; rm -rf "$MISE_NIX_ROOT"' EXIT
+wait_for_file proxy/port "the proxy" 20 "$proxy"
+unset NO_PROXY no_proxy https_proxy ALL_PROXY all_proxy
+MISE_EXTRA_CA_CERTS="$PWD/proxy/ca.pem"
+HTTPS_PROXY="http://127.0.0.1:$(cat proxy/port)"
+export MISE_EXTRA_CA_CERTS HTTPS_PROXY
+
+both="--platform $MISE_PLATFORM,macos-arm64"
+[[ $MISE_PLATFORM == macos-arm64 ]] && both="--platform macos-arm64,linux-x64"
+
+# Lock from nothing, and keep the names of the lists that mise asked for.
+lock() {
+  rm -f mise.lock
+  touch mise.lock
+  : >proxy/requests
+  assert_succeed "mise lock $both"
+  sed -n 's#^GET /\([a-z0-9]*\.ls\) .*#\1#p' proxy/requests | sort -u >asked
+}
+# Give the lists asked for this `bin`, compressed as in the real cache.
+list() {
+  python3 - "$1" <<'PY'
+import sys
+from pathlib import Path
+
+body = ('{"root":{"entries":{"bin":%s},"type":"directory"},"version":1}' % sys.argv[1]).encode()
+assert len(body) < 256
+# One zstd frame with one uncompressed block.
+frame = b"\x28\xb5\x2f\xfd\x20" + bytes([len(body)]) + (len(body) << 3 | 1).to_bytes(3, "little") + body
+for name in Path("asked").read_text().split():
+    Path("proxy/files", name).write_bytes(frame)
+PY
+}
+program='{"entries":{"nc":{"executable":true,"size":1,"type":"regular"}},"type":"directory"}'
+request() {
+  printf '[tools]\n"nix:%s" = "latest"\n' "$1" >mise.toml
+}
+
+# Without a list the output is the one that every earlier mise chose. Offline, mise says so.
+nixpkgs 4.4
+request netcat
+lock
+# The choice is for all platforms, also those that aren't locked.
+assert "wc -l <asked | tr -d ' '" "3"
+cp mise.lock old.lock
+rm mise.lock && touch mise.lock
+assert_contains "MISE_OFFLINE=1 mise lock $both 2>&1" 'nix:netcat stands for the output `nc` of its package'
+assert_succeed "cmp mise.lock old.lock"
+
+# A name with the output in it gets one warning.
+request tls.nc
+rm mise.lock && touch mise.lock
+MISE_OFFLINE=1 bash -c "mise lock $both" >offline 2>&1
+assert "grep -c 'WARN' offline" "1"
+assert_contains "cat offline" 'mise installs `bin`, the output with the programs: mise cannot check offline'
+request netcat
+
+# With a program in the named output, a new entry has that one.
+list "$program"
+lock
+cp mise.lock new.lock
+assert "grep -c '^nix_record = ' new.lock" "2"
+assert "grep '^nix_record = ' old.lock new.lock | sed 's/.*://' | sort -u | wc -l | tr -d ' '" "4"
+assert "grep -v '^nix_record' new.lock" "$(grep -v '^nix_record' old.lock)"
+
+# If one platform has no list, or one that is too long, all get the main output, with a warning.
+# So an entry never has different outputs, and a platform can be added later.
+cp asked lists-of-all
+while read -r name; do
+  mv "proxy/files/$name" list
+  for long in "" plain packed; do
+    case $long in
+      "") rm -f "proxy/files/$name" ;;
+      # The same list with 2 MiB of spaces after it, as it is or in 16 blocks of one repeated byte.
+      *) python3 - $long >"proxy/files/$name" <<'PY' ;;
+import sys
+body = open("list", "rb").read()[9:]
+block = lambda last: (last | 1 << 1 | 1 << 20).to_bytes(3, "little") + b" "
+packed = b"\x28\xb5\x2f\xfd\x00\x38" + (len(body) << 3).to_bytes(3, "little") + body
+packed += block(0) * 15 + block(1)
+sys.stdout.buffer.write(packed if sys.argv[1] == "packed" else body + b" " * (2 << 20))
+PY
+    esac
+    rm mise.lock && touch mise.lock
+    assert_succeed "mise lock $both >output 2>&1"
+    assert_contains "cat output" "mise cannot see a program in that for"
+    [[ -z $long ]] || assert_contains "cat output" "it has more than 1 MiB"
+    assert_succeed "cmp mise.lock old.lock"
+  done
+  rm mise.lock && touch mise.lock
+  assert_succeed "mise lock --platform $MISE_PLATFORM"
+  assert_succeed "mise lock $both"
+  assert_succeed "cmp mise.lock old.lock"
+  mv list "proxy/files/$name"
+done <lists-of-all
+
+# With `build`, mise can build the named output if the cache doesn't have it.
+printf '[tools]\n"nix:netcat" = { version = "latest", build = true }\n' >mise.toml
+mv proxy/files lists
+mkdir proxy/files
+cp lists/nix-cache-info proxy/files
+lock
+rm -r proxy/files
+mv lists proxy/files
+digests() { sed -n 's/^nix_record = .*sha256:\(.*\)"/\1/p' "$1"; }
+assert "grep -c 'nix_record = .nixpkgs-build-v1' mise.lock" "2"
+assert "echo '$(digests mise.lock)'" "$(digests new.lock)"
+request netcat
+
+# One failed request counts for all platforms. If the main output is installed for one of them,
+# they all get it.
+own=$(sed -n "/platforms\.$MISE_PLATFORM\"/,/^\$/p" old.lock | digests /dev/stdin)
+installed="$MISE_NIX_ROOT/$own.json"
+touch "$installed" proxy/fail-once
+rm mise.lock && touch mise.lock
+assert_contains "mise lock $both 2>&1" "mise cannot find out whether that has a program"
+assert_succeed "cmp mise.lock old.lock"
+assert_fail "test -e proxy/fail-once"
+rm "$installed"
+
+# Both kinds of entries stay, and mise doesn't ask about them again.
+for lock in old new; do
+  cp $lock.lock mise.lock
+  : >proxy/requests
+  for command in "mise lock $both" "mise lock" "mise lock --check" "mise install --locked --dry-run" "mise install --dry-run"; do
+    assert_succeed "$command"
+    assert_succeed "cmp mise.lock $lock.lock"
+  done
+  # A platform that is missing gets the output that the other one has.
+  assert_succeed "MISE_OFFLINE=1 mise lock $both"
+  python3 - $lock.lock "$MISE_PLATFORM" <<'PY'
+import re, sys
+from pathlib import Path
+
+parts = re.split(r"(?m)^(?=\[)", Path(sys.argv[1]).read_text())
+Path("mise.lock").write_text("".join(p for p in parts if "platforms." not in p or sys.argv[2] in p.split("\n")[0]))
+PY
+  assert "grep -c '^nix_record = ' mise.lock" "1"
+  assert_succeed "mise lock $both"
+  assert_succeed "cmp mise.lock $lock.lock"
+  assert_not_contains "cat proxy/requests" ".ls"
+done
+
+# An entry of neither output is refused, as before.
+sed 's/^\(nix_record = .*sha256:\).*/\1'"$(printf %064d 0)"'"/' old.lock >mise.lock
+assert_fail_contains "mise install --locked --dry-run" "differs from the verified selection"
+
+# Another version is a new selection.
+nixpkgs 4.5
+cp old.lock mise.lock
+: >proxy/requests
+assert_succeed "mise lock --bump $both"
+assert_contains "cat mise.lock" 'version = "4.5"'
+sed -n 's#^GET /\([a-z0-9]*\.ls\) .*#\1#p' proxy/requests | sort -u >asked
+assert "wc -l <asked | tr -d ' '" "3"
+cp mise.lock default.lock
+list "$program"
+cp old.lock mise.lock
+assert_succeed "mise lock --bump $both"
+assert_contains "cat mise.lock" 'version = "4.5"'
+assert_fail "cmp mise.lock default.lock"
+
+# The name with the output in it gets that one too, without a warning.
+request tls.nc
+lock
+list "$program"
+lock
+assert_not_contains "mise lock $both 2>&1" "names the output"
+rm mise.lock && touch mise.lock
+assert_not_contains "mise lock $both 2>&1" "names the output"
+
+# Without `build`, a platform where the package is unfree is not in the entry, so mise doesn't ask
+# about it. With `build` it is.
+if [[ $MISE_PLATFORM != macos-arm64 ]]; then
+  request licensed
+  lock
+  assert "wc -l <asked | tr -d ' '" "2"
+  cp mise.lock default.lock
+  list "$program"
+  rm mise.lock && touch mise.lock
+  assert_not_contains "mise lock --platform $MISE_PLATFORM 2>&1" "stands for the output"
+  assert_fail "cmp mise.lock default.lock"
+  cp mise.lock named.lock
+  printf '[tools]\n"nix:licensed" = { version = "latest", build = true }\n' >mise.toml
+  lock
+  assert "wc -l <asked | tr -d ' '" "3"
+  assert "grep -c '^nix_record = ' mise.lock" "2"
+  assert "grep -cF '$(digests named.lock)' mise.lock" "1"
+fi
+
+# An output without a program is not chosen, so what installs without one goes on doing so.
+request plugin
+lock
+cp mise.lock default.lock
+for bin in '{"entries":{},"type":"directory"}' '{"target":"/nix/store/x/bin","type":"symlink"}' \
+  '{"entries":{"nc":{"executable":false,"type":"regular"}},"type":"directory"}'; do
+  list "$bin"
+  lock
+  assert_succeed "cmp mise.lock default.lock"
+done
+# If the cache doesn't answer, mise doesn't guess.
+rm mise.lock && touch mise.lock
+while read -r name; do echo "<html>" >"proxy/files/$name"; done <asked
+assert_fail_contains "mise lock --platform $MISE_PLATFORM" "is not from a Nix cache"
+rm proxy/files/*
+assert_fail_contains "mise lock --platform $MISE_PLATFORM" "404"
+echo 503 >proxy/status
+assert_fail_contains "mise lock --platform $MISE_PLATFORM" "503"

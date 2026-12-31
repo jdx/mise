@@ -12,9 +12,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::runtime::Handle;
+use tokio::runtime::Runtime;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
 type Reader = Box<dyn Read>;
@@ -139,10 +139,27 @@ pub(super) fn send(request: reqwest::RequestBuilder) -> io::Result<Reader> {
     read(respond(request)?)
 }
 
-/// Send `request` and wait for the response head, from a blocking context
-/// within the Tokio runtime.
+/// Where all downloads of this backend run. Threads that may block wait for them, and mise can't
+/// stop such a thread. When Ctrl+C ends mise's own runtime, a download that used it would panic
+/// at its next timer. This one never ends before the process.
+static DOWNLOADS: LazyLock<io::Result<Runtime>> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_name("nix-download")
+        .enable_all()
+        .build()
+});
+
+fn downloads() -> io::Result<&'static Runtime> {
+    (DOWNLOADS.as_ref())
+        .map_err(|err| io::Error::new(err.kind(), format!("cannot start downloads: {err}")))
+}
+
+/// Send `request` and wait for the response head, on a thread that may block.
 pub(super) fn respond(request: reqwest::RequestBuilder) -> io::Result<reqwest::Response> {
-    wait(request.header("Accept-Encoding", "identity").send())?.map_err(io::Error::other)
+    // `send` starts a timer at once, so only call it within [DOWNLOADS].
+    wait(async { request.header("Accept-Encoding", "identity").send().await })?
+        .map_err(io::Error::other)
 }
 
 /// The body of a 200 response, streamed.
@@ -150,14 +167,15 @@ pub(super) fn read(response: reqwest::Response) -> io::Result<Reader> {
     if response.status() != reqwest::StatusCode::OK {
         return Err(io::Error::other(HttpStatus(response.status())));
     }
-    Ok(Box::new(body(response)))
+    Ok(Box::new(body(response)?))
 }
 
 /// The body of `response`, also of a server that no longer sends anything. See [check_wanted].
-pub(super) fn body(response: reqwest::Response) -> impl Read + Send {
-    SyncIoBridge::new(StreamReader::new(until_unwanted(
-        response.bytes_stream().map_err(io::Error::other),
-    )))
+pub(super) fn body(response: reqwest::Response) -> io::Result<impl Read + Send> {
+    let stream = until_unwanted(response.bytes_stream().map_err(io::Error::other));
+    let body =
+        SyncIoBridge::new_with_handle(StreamReader::new(stream), downloads()?.handle().clone());
+    Ok(super::status::counted(body))
 }
 
 /// `stream`, or an error after a part of it once [check_wanted] fails.
@@ -198,9 +216,10 @@ fn interrupted() -> io::Error {
     io::Error::other("interrupted")
 }
 
-/// Wait for a part of a download, but not once [check_wanted] fails.
+/// Wait for a part of a download, but not once [check_wanted] fails. `download` has to make its
+/// request only when it is polled.
 pub(super) fn wait<T>(download: impl Future<Output = T>) -> io::Result<T> {
-    Handle::current().block_on(async {
+    downloads()?.block_on(async {
         tokio::select! {
             done = download => Ok(done),
             () = unwanted() => Err(interrupted()),
@@ -335,19 +354,15 @@ impl<R: Read> Read for Wanted<R> {
 }
 
 /// Fixed-origin binary cache transport for synchronous mise-pkg callbacks.
-/// Any thread that may block can fetch, including mise-pkg's own workers,
-/// which know no runtime.
+/// Any thread that may block can fetch, including mise-pkg's own workers.
 struct NixCache {
     client: reqwest::Client,
-    runtime: Handle,
 }
 
 impl NixCache {
     fn fetch(&self, origin: &str, key: &str) -> io::Result<Reader> {
         let permit = REQUESTS.acquire();
         check_wanted()?;
-        // The body keeps its own handle, so only the request needs this.
-        let _runtime = self.runtime.enter();
         Ok(Box::new(Limited {
             body: download(&self.client, origin, key)?,
             _permit: permit,
@@ -355,8 +370,7 @@ impl NixCache {
     }
 }
 
-/// The binary cache, connected on the first request. Create this within the
-/// Tokio runtime: that request may come from a thread outside it.
+/// The binary cache, connected on the first request.
 pub(crate) fn transport() -> impl Fn(&str) -> io::Result<Reader> + Sync {
     transport_from(CACHE)
 }
@@ -375,14 +389,11 @@ fn transport_with(
     origin: &str,
     client: fn() -> Result<reqwest::Client>,
 ) -> impl Fn(&str) -> io::Result<Reader> + Sync {
-    let runtime = Handle::try_current();
     let cache = OnceLock::new();
     move |key| {
         let cache = cache.get_or_init(|| {
-            let runtime = runtime.as_ref().map_err(|e| e.to_string())?;
-            let runtime = runtime.clone();
             client()
-                .map(|client| NixCache { client, runtime })
+                .map(|client| NixCache { client })
                 .map_err(|e| format!("{e:#}"))
         });
         cache
@@ -458,10 +469,20 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
                 .wrap_err_with(|| format!("cannot install the man pages of {}", output.name()))?,
         );
     }
-    let replay = |key: &str| gc::replay(&infos, key);
+    let replay = |key: &str| {
+        // An installation without downloads has no other place to stop.
+        check_wanted()?;
+        gc::replay(&infos, key)
+    };
     let report = match pin {
         Pin::Indexed(pin) => pin.install(&client, &store, &payload, replay)?,
-        Pin::Native(tool) => tool.install(&client, &store, &payload, replay)?,
+        Pin::Native(tool) => {
+            let report = tool.install(&client, &store, &payload, replay)?;
+            if let Some(missing) = tool.missing_program(&report) {
+                warn_missing(output.name(), missing, &report.objects[0].path);
+            }
+            report
+        }
     };
     let pages = output
         .man_output()
@@ -475,6 +496,7 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
             Ok(package.path.clone())
         })
         .transpose()?;
+    record_transform(&prefix, report.transform_version)?;
     gc::save_infos(&metadata, &infos)?;
     let package = report
         .objects
@@ -507,6 +529,7 @@ pub(super) async fn install_built(
     output: &Output,
     slot: &Path,
     env: std::collections::BTreeMap<String, String>,
+    row: Arc<dyn crate::ui::progress_report::SingleReport>,
 ) -> Result<()> {
     let tool = output
         .tool()
@@ -520,7 +543,7 @@ pub(super) async fn install_built(
         record: selected,
         unfree: output.unfree_names(),
     };
-    let built = super::flake::build_tool(package, env)
+    let built = super::flake::build_tool(package, env, row)
         .await
         .wrap_err_with(|| format!("building {name}"))?;
     let linked = link_built(output, slot, &built.path, (&name, &record.main_program));
@@ -588,8 +611,118 @@ pub(super) fn metadata(root: &Path, output: &Output) -> PathBuf {
     root.join(format!("{}.json", output.metadata_key()))
 }
 
-/// A tool needs its main program. One that the package does not declare is a guess, and then
-/// any other program will do.
+/// nixpkgs says that the package has the program `missing`, and it only has others.
+fn warn_missing(name: &str, missing: &str, package: &Path) {
+    const SHOWN: usize = 5;
+    let mut names: Vec<_> = (package
+        .join("bin")
+        .read_dir()
+        .into_iter()
+        .flatten()
+        .flatten())
+    .filter_map(|entry| entry.file_name().into_string().ok())
+    .filter(|name| !name.starts_with('.'))
+    .collect();
+    names.sort();
+    let more = match names.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    names.truncate(SHOWN);
+    warn!(
+        "nix:{name} has no program {missing}, although nixpkgs says so. It has {}{more}",
+        names.join(", ")
+    );
+}
+
+/// Whether the cache's list of files shows a program in the `bin` of `store_path`. The list is
+/// not signed. It only decides between two outputs of the package that nixpkgs names, and
+/// installing verifies what it downloads. None if a working cache has no list, or one that mise
+/// does not read. Any other answer is an error.
+pub(super) fn lists_program(store_path: &str) -> Result<Option<bool>> {
+    let key = jdix_lib::narinfo_path(store_path).ok_or_else(|| err!("invalid Nix output path"))?;
+    let key = key.replace(".narinfo", ".ls");
+    let asking = || format!("asking the Nix cache for the programs of {store_path}");
+    let response = respond(client()?.get(format!("{CACHE}/{key}"))).wrap_err_with(asking)?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND && is_cache(transport()) {
+        return Ok(None);
+    }
+    // The cache has it compressed, whatever the request accepts.
+    let encoding = response.headers().get("content-encoding").cloned();
+    let body = read_list(read(response).wrap_err_with(asking)?).wrap_err_with(asking)?;
+    let list = match (body, encoding.as_ref().map(|encoding| encoding.as_bytes())) {
+        (Some(body), None) => Some(body),
+        (Some(body), Some(b"zstd")) => {
+            read_list(zstd::Decoder::new(body.as_slice())?).wrap_err_with(asking)?
+        }
+        _ => None,
+    };
+    let Some(list) = list else {
+        warn_once!(
+            "mise does not read the Nix cache's list of files for {store_path}, since it has more \
+             than 1 MiB or an unknown compression"
+        );
+        return Ok(None);
+    };
+    let list = serde_json::from_slice(&list)
+        .wrap_err_with(|| format!("the answer for {key} is not from a Nix cache"))?;
+    Ok(Some(has_listed_program(&list)))
+}
+
+/// All of `list`. None if it is far larger than that of an output that a name stands for. That
+/// of jre8 has 11 kB.
+fn read_list(list: impl Read) -> io::Result<Option<Vec<u8>>> {
+    const MAX: usize = 1 << 20;
+    let mut read = Vec::new();
+    list.take(MAX as u64 + 1).read_to_end(&mut read)?;
+    Ok((read.len() <= MAX).then_some(read))
+}
+
+/// Whether `list`, as in a `.ls` file of a Nix cache, has a visible program in `bin`.
+fn has_listed_program(list: &serde_json::Value) -> bool {
+    // jre8 has a link there. One that leads to another package is no reason to choose this one.
+    let (mut path, mut names, mut links) = (vec![&list["root"]], vec!["bin"], 0);
+    while let Some(name) = names.pop() {
+        // Only a folder can be a step on the way, also before `..`.
+        let Some(entries) = path[path.len() - 1]["entries"].as_object() else {
+            return false;
+        };
+        match name {
+            "" | "." => continue,
+            ".." => {
+                path.pop();
+                if path.is_empty() {
+                    return false;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let Some(node) = entries.get(name) else {
+            return false;
+        };
+        let Some(target) = node["target"].as_str() else {
+            path.push(node);
+            continue;
+        };
+        links += 1;
+        if links > 8 || target.starts_with('/') {
+            return false;
+        }
+        names.extend(target.rsplit('/'));
+    }
+    path[path.len() - 1]["entries"]
+        .as_object()
+        .is_some_and(|entries| {
+            entries.iter().any(|(name, entry)| {
+                !name.starts_with('.')
+                    && (entry["executable"] == true || entry["type"] == "symlink")
+            })
+        })
+}
+
+/// A tool needs its main program, or any other one. nixpkgs often does not say which program
+/// is the main one, and sometimes names one that the package does not have.
 fn check_program(package: &Path, main: &str) -> Result<()> {
     let bin = package.join("bin");
     let runs = |path: &Path| {
@@ -606,9 +739,16 @@ fn check_program(package: &Path, main: &str) -> Result<()> {
 }
 
 /// Write to `slot`, which can be on another disk than the store. An error about a full disk
-/// names the slot then.
+/// or missing permission names the slot then.
 fn in_slot(slot: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
-    write().map_err(|error| super::nixpkgs::explain_full_disk(error, slot))
+    write().map_err(|error| {
+        let denied = |cause: &io::Error| cause.kind() == io::ErrorKind::PermissionDenied;
+        if error.downcast_ref().is_some_and(denied) {
+            let slot = crate::file::display_path(slot);
+            return error.wrap_err(format!("no permission to write in {slot}"));
+        }
+        super::nixpkgs::explain_full_disk(error, slot)
+    })
 }
 
 /// Link what the package has beside `bin` into the slot. Programs such as
@@ -641,6 +781,23 @@ fn link_siblings(package: &Path, slot: &Path) -> Result<()> {
 
 /// The folder of an installed copy that has the man pages, beside `r` with the tool.
 pub(super) const MAN: &str = "m";
+
+/// In an installed copy: the version of jdix's relocation rules that made it. Not in the GC
+/// record, as older versions of mise refuse one with a field that they don't know.
+const TRANSFORM: &str = ".mise-transform";
+
+fn record_transform(prefix: &Path, version: u32) -> Result<()> {
+    Ok(fs::write(prefix.join(TRANSFORM), format!("{version}\n"))?)
+}
+
+/// The [jdix_relocate::TRANSFORM_VERSION] that made the copy in `prefix`. `None` if that is
+/// unknown, as for one from a mise that didn't record it.
+#[cfg_attr(not(test), expect(dead_code, reason = "nothing asks for it yet"))]
+fn transform_version(prefix: &Path) -> Option<u32> {
+    let text = fs::read_to_string(prefix.join(TRANSFORM)).ok()?;
+    // Without the end of the line, the file was cut short, and maybe within the number.
+    text.strip_suffix('\n')?.parse().ok()
+}
 
 /// Link the man pages of `package` as `man` into the slot, where the `man` program looks for
 /// those of a program in `bin`. They can be in another package of its closure in `payload`.
@@ -677,6 +834,44 @@ pub(super) fn complete_slot(slot: &Path) -> Result<()> {
     link_siblings(package, slot)
 }
 
+/// Before the installation in `slot` is moved to `aside` in the same folder.
+pub(super) fn prepare_set_aside(slot: &Path, aside: &Path) -> Result<()> {
+    // Later, a wrong override would leave the copy behind.
+    check_uninstall(slot)?;
+    let is_built = slot.join(super::BUILT_LINK).is_symlink();
+    if slot.is_symlink() || !is_built {
+        return Ok(());
+    }
+    // Cleanup would remove the build while the link that it knows is away.
+    let bin = fs::read_link(slot.join("bin"))?;
+    let package = bin.parent().ok_or_else(|| err!("missing Nix package"))?;
+    let slot = slot.canonicalize()?;
+    let name = aside.file_name().ok_or_else(|| err!("missing slot name"))?;
+    let link = slot.with_file_name(name).join(super::BUILT_LINK);
+    super::flake::keep_tool(package, &link, &installs_of(&slot)?)
+}
+
+/// Remove the private copy of an installation of `slot` that was moved to `aside`.
+pub(super) fn uninstall_aside(aside: &Path, slot: &Path) -> Result<()> {
+    // One that is only a link has no copy of its own.
+    if aside.is_symlink() {
+        return Ok(());
+    }
+    let prefix = match fs::read_link(aside.join(".mise-nix")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        prefix => prefix?,
+    };
+    let owner = aside.canonicalize()?;
+    let owner = owner.with_file_name(slot.file_name().ok_or_else(|| err!("missing slot name"))?);
+    // If mise was killed after it removed the copy, the short name can be in use again.
+    let is_reused = fs::read_link(slot.join(".mise-nix")).is_ok_and(|current| current == prefix)
+        || fs::read(prefix.join(".owner")).is_ok_and(|bytes| bytes != owner.as_os_str().as_bytes());
+    if is_reused || prefix.join(".mise-flake-build").try_exists()? {
+        return Ok(());
+    }
+    uninstall_owned(owned_prefix_of(aside, |_| Ok(owner))?)
+}
+
 pub(super) fn check_uninstall(slot: &Path) -> Result<Option<PathBuf>> {
     let Some((path, _guard)) = owned_prefix(slot)? else {
         return Ok(None);
@@ -686,6 +881,14 @@ pub(super) fn check_uninstall(slot: &Path) -> Result<Option<PathBuf>> {
 }
 
 fn owned_prefix(slot: &Path) -> Result<Option<(PathBuf, File)>> {
+    owned_prefix_of(slot, |slot| Ok(slot.canonicalize()?))
+}
+
+/// The copy that `slot` links to, which has to belong to the path from `owner`.
+fn owned_prefix_of(
+    slot: &Path,
+    owner: impl FnOnce(&Path) -> Result<PathBuf>,
+) -> Result<Option<(PathBuf, File)>> {
     let prefix = match fs::read_link(slot.join(".mise-nix")) {
         Ok(path) => path,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -717,20 +920,52 @@ fn owned_prefix(slot: &Path) -> Result<Option<(PathBuf, File)>> {
         // and we cannot claim an unmarked directory.
         return Ok(None);
     }
-    check_prefix(root, &prefix, &slot.canonicalize()?)?;
+    let is_unnamed = prefix.join(".owner").symlink_metadata();
+    if is_unnamed.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        if has_programs_in(slot, &prefix)? {
+            return Ok(Some((prefix, guard)));
+        }
+        // Then it stays, and `mise nix store gc` names it if nothing is known to use it.
+        debug!(
+            "{} is not removed with {}",
+            prefix.display(),
+            slot.display()
+        );
+        return Ok(None);
+    }
+    check_prefix(root, &prefix, &owner(slot)?)?;
     Ok(Some((prefix, guard)))
 }
 
+/// Whether the programs of `slot` are in the copy `prefix`, which has lost its `.owner`. A build
+/// or a running program can have got the short name of a copy that is gone, and has no `.owner`
+/// either. But its packages have other names, with a hash.
+fn has_programs_in(slot: &Path, prefix: &Path) -> Result<bool> {
+    if prefix.join(".mise-flake-build").try_exists()? {
+        return Ok(false);
+    }
+    let bin = fs::read_link(slot.join("bin"));
+    Ok(bin.is_ok_and(|bin| bin.starts_with(prefix.join("r")) && bin.is_dir()))
+}
+
 pub(super) fn uninstall(slot: &Path) -> Result<()> {
-    if let Some((prefix, guard)) = owned_prefix(slot)? {
+    let owned = owned_prefix(slot)?;
+    if owned.is_some() {
+        uninstall_owned(owned)?;
+    } else if slot.join(super::BUILT_LINK).is_symlink() {
+        // The link still keeps the build of this tool, as `mise install --force` needs it next.
+        super::flake::clean_local_builds(None);
+    }
+    Ok(())
+}
+
+fn uninstall_owned(owned: Option<(PathBuf, File)>) -> Result<()> {
+    if let Some((prefix, guard)) = owned {
         remove_copy(&prefix, &Default::default())?;
         drop(guard);
         if let Some(root) = prefix.parent() {
             roots::automatic::after_change(root);
         }
-    } else if slot.join(super::BUILT_LINK).is_symlink() {
-        // The link still keeps the build of this tool, as `mise install --force` needs it next.
-        super::flake::clean_local_builds(None);
     }
     Ok(())
 }
@@ -751,7 +986,10 @@ fn remove_copy(prefix: &Path, client: &jdix_lib::nix::Client) -> Result<()> {
         retirement.finish()?;
         fs::remove_file(prefix.join(gc::RECORD))?;
     }
-    fs::remove_file(prefix.join(".owner"))?;
+    match fs::remove_file(prefix.join(".owner")) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     fs::remove_dir(prefix)?;
     Ok(())
 }
@@ -831,6 +1069,60 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_listed_program_is_a_visible_one_in_bin() {
+        let bin = |bin: serde_json::Value| {
+            has_listed_program(&serde_json::json!({ "version": 1, "root": {
+                "type": "directory", "entries": {
+                    "bin": bin,
+                    "lib": { "type": "directory", "entries": {
+                        "bin": { "type": "directory", "entries": {
+                            "java": { "type": "regular", "executable": true },
+                        } },
+                        "up": { "type": "symlink", "target": "../lib/bin" },
+                        "out": { "type": "symlink", "target": "../../lib/bin" },
+                    } },
+                    "alias": { "type": "symlink", "target": "lib" },
+                },
+            } }))
+        };
+        let folder = |entries: serde_json::Value| {
+            bin(serde_json::json!({ "type": "directory", "entries": entries }))
+        };
+        let link = |to: &str| bin(serde_json::json!({ "type": "symlink", "target": to }));
+        let file = |executable| serde_json::json!({ "type": "regular", "executable": executable });
+        assert!(folder(serde_json::json!({ "nc": file(true) })));
+        assert!(folder(
+            serde_json::json!({ "nc": { "type": "symlink", "target": "ncat" } })
+        ));
+        assert!(!folder(
+            serde_json::json!({ "nc": file(false), ".nc-wrapped": file(true) })
+        ));
+        assert!(!folder(serde_json::json!({})));
+        assert!(link("lib/bin"));
+        assert!(link("./lib//bin"));
+        // Links on the way, and `..` from where a link leads.
+        for target in ["alias/bin", "lib/up", "alias/up", "alias/../lib/bin"] {
+            assert!(link(target), "{target}");
+        }
+        for target in [
+            "bin",
+            "missing",
+            "/nix/store/other/bin",
+            "../bin",
+            "../lib/bin",
+            "lib/../../lib/bin",
+            "lib/out",
+            "lib/bin/java/../../bin",
+            "lib/bin/java/../.",
+        ] {
+            assert!(!link(target), "{target}");
+        }
+        for other in ["null", "[]", r#"{ "root": { "type": "regular" } }"#] {
+            assert!(!has_listed_program(&serde_json::from_str(other).unwrap()));
+        }
+    }
+
+    #[test]
     fn only_a_definite_miss_is_a_reason_to_build() {
         const PATH: &str = "/nix/store/00000000000000000000000000000000-tool";
         let missing = |narinfo: u16, cache: bool| {
@@ -864,8 +1156,11 @@ pub(super) mod tests {
         let error = in_slot(Path::new("/installs/jq/1"), full).unwrap_err();
         // As the caller does for the store.
         let error = super::super::nixpkgs::explain_full_disk(error, Path::new("/store"));
-        let message = "no space left in /installs/jq/1. Free some space and try again";
-        assert_eq!(format!("{error:#}"), message);
+        let message = format!("{error:#}");
+        assert!(
+            message.starts_with("no space left in /installs/jq/1. "),
+            "{message}"
+        );
     }
 
     /// Ctrl+C can come while a server sends nothing. In a process of its own, as it stops
@@ -919,6 +1214,44 @@ pub(super) mod tests {
             .read_to_string(&mut read)
             .unwrap();
         assert_eq!(read, "whole");
+    }
+
+    /// A second Ctrl+C, or a slow end, stops mise's runtime while a thread still downloads.
+    #[test]
+    fn a_download_does_not_panic_when_the_runtime_ends() {
+        let client = client().unwrap();
+        let check = |has_head: bool| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let request = client.get(format!("http://{}/", server.local_addr().unwrap()));
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let (result, ended) = std::sync::mpsc::channel();
+            runtime.spawn_blocking(move || {
+                let read = send(request).and_then(|mut body| body.read_to_end(&mut Vec::new()));
+                result.send(read.map_err(|err| format!("{err:?}")))
+            });
+            let (mut connection, _) = server.accept().unwrap();
+            assert!(connection.read(&mut [0; 4096]).unwrap() > 0);
+            if has_head {
+                let head = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart";
+                connection.write_all(head).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            runtime.shutdown_background();
+            // It waits as before, until the server ends it. A panic would drop the sender, within
+            // the 50 ms that [unwanted] sleeps.
+            let waited = ended.recv_timeout(Duration::from_millis(150));
+            assert_eq!(waited, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            drop(connection);
+            assert!(matches!(
+                ended.recv_timeout(Duration::from_secs(20)),
+                Ok(Err(_))
+            ));
+        };
+        // At the same time, as each one waits for 250 ms.
+        std::thread::scope(|scope| {
+            scope.spawn(|| check(false));
+            check(true);
+        });
     }
 
     #[test]
@@ -1142,6 +1475,29 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_copy_says_which_transform_version_made_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let prefix = dir.path().join("ab");
+        fs::DirBuilder::new().mode(0o700).create(&prefix)?;
+        fs::write(prefix.join(".owner"), "/slot")?;
+        // From a mise that didn't record it.
+        assert_eq!(transform_version(&prefix), None);
+        record_transform(&prefix, jdix_relocate::TRANSFORM_VERSION)?;
+        assert_eq!(
+            transform_version(&prefix),
+            Some(jdix_relocate::TRANSFORM_VERSION)
+        );
+        // Cut short by a crash.
+        for text in ["", "2"] {
+            fs::write(prefix.join(TRANSFORM), text)?;
+            assert_eq!(transform_version(&prefix), None, "{text:?}");
+        }
+        remove_copy(&prefix, &Default::default())?;
+        assert!(!prefix.exists());
+        Ok(())
+    }
+
     /// Cleanup keeps the man pages as long as the tool, and no longer.
     #[test]
     fn a_copy_owns_its_man_pages_until_it_is_removed() -> Result<()> {
@@ -1208,6 +1564,57 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_installation_set_aside_gives_up_only_its_own_copy() -> Result<()> {
+        let tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let dir = tmp.path().canonicalize()?;
+        let root = dir.join("custom");
+        let (slot, aside) = (dir.join("1.0"), dir.join(".1.0.mise-previous"));
+        let mut env = mise_util::testing::EnvVarGuard::new();
+        env.set("MISE_NIX_ROOT", &root);
+        let copy = |id: &str, owner: &Path| -> Result<PathBuf> {
+            let prefix = root.join(id);
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(prefix.join("r"))?;
+            fs::write(prefix.join(".owner"), owner.as_os_str().as_bytes())?;
+            Ok(prefix)
+        };
+        let link = |slot: &Path, prefix: &Path| -> Result<()> {
+            fs::create_dir(slot)?;
+            Ok(symlink(prefix, slot.join(".mise-nix"))?)
+        };
+        // A reinstall made another copy meanwhile.
+        let (old, new) = (copy("ab", &slot)?, copy("cd", &slot)?);
+        link(&slot, &old)?;
+        prepare_set_aside(&slot, &aside)?;
+        fs::rename(&slot, &aside)?;
+        link(&slot, &new)?;
+        uninstall_aside(&aside, &slot)?;
+        assert!(!old.exists() && new.join("r").exists());
+        // The short name was used again, by the same slot or by another one.
+        for owner in [&slot, &dir.join("other")] {
+            fs::write(new.join(".owner"), owner.as_os_str().as_bytes())?;
+            fs::remove_dir_all(&aside)?;
+            link(&aside, &new)?;
+            uninstall_aside(&aside, &slot)?;
+            assert!(new.join("r").exists());
+        }
+        // Without a copy, or as a link to another installation.
+        fs::remove_dir_all(&aside)?;
+        fs::write(new.join(".owner"), slot.as_os_str().as_bytes())?;
+        symlink(&slot, &aside)?;
+        uninstall_aside(&aside, &slot)?;
+        assert!(new.join("r").exists());
+        // Somebody else's copy stops the reinstall before anything is moved.
+        fs::write(new.join(".owner"), "/other")?;
+        assert!(prepare_set_aside(&slot, &aside).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn missing_store_parent_leaves_only_the_slot_to_remove() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let slot = tmp.path().canonicalize()?;
@@ -1249,6 +1656,46 @@ pub(super) mod tests {
         ));
         drop(guard);
         collector.try_lock()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_copy_without_an_owner_goes_only_with_the_tool_that_runs_from_it() -> Result<()> {
+        let tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let base = tmp.path().canonicalize()?;
+        let (root, slot) = (base.join("custom"), base.join("1.0"));
+        let prefix = root.join("ab");
+        let mut env = mise_util::testing::EnvVarGuard::new();
+        env.set("MISE_NIX_ROOT", &root);
+        // The package in the copy that has the name now, and whether that is a build.
+        let cases = [("ABC-tool", false), ("ABC-tool", true), ("XYZ-tool", false)];
+        for (package, is_build) in cases {
+            let is_own = package == "ABC-tool" && !is_build;
+            fs::create_dir(&slot)?;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(prefix.join("r").join(package).join("bin"))?;
+            if is_build {
+                fs::write(prefix.join(".mise-flake-build"), "")?;
+            }
+            symlink(&prefix, slot.join(".mise-nix"))?;
+            symlink(prefix.join("r/ABC-tool/bin"), slot.join("bin"))?;
+            check_uninstall(&slot)?;
+            uninstall(&slot)?;
+            assert_eq!(prefix.exists(), !is_own, "{package} {is_build}");
+            // The same after `mise install --force`, which has moved the slot.
+            let aside = base.join(".1.0.mise-previous");
+            fs::rename(&slot, &aside)?;
+            uninstall_aside(&aside, &slot)?;
+            assert_eq!(prefix.exists(), !is_own, "{package} {is_build}");
+            fs::remove_dir_all(&aside)?;
+            if !is_own {
+                fs::remove_dir_all(&prefix)?;
+            }
+        }
         Ok(())
     }
 

@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+
+# A release that is too new for minimum_release_age is ruled out by its listed
+# date, before its bundle is verified, so a bad signature on it cannot stop mise
+# from choosing an older release. One that is old enough still stops it.
+
+packslip() {
+  mise x packslip@1.12.0 -- packslip "$@"
+}
+
+site="$PWD/site"
+mkdir -p "$site/.well-known" tool
+
+packslip keygen --out release.key
+packslip keygen --out other.key
+
+# 1.2.0 is signed with a key the project does not pin.
+releases=()
+release() {
+  local version="$1" published_at="$2" key="$3" url="https://tool.example.test/v$1"
+  mkdir -p "$site/v$version"
+  printf '#!/usr/bin/env sh\necho tool %s\n' "$version" >tool/tool
+  chmod +x tool/tool
+  tar -C tool -czf "$site/v$version/tool.tar.gz" tool
+  packslip create \
+    --project tool.example.test \
+    --version "$version" \
+    --published-at "$published_at" \
+    --bin tool \
+    --url-base "$url" \
+    --key "$key" \
+    --no-log \
+    --out "$site/v$version" \
+    "$site/v$version/tool.tar.gz:any"
+  releases+=(--release "$url/packslip.sigstore.json=$site/v$version/packslip.sigstore.json")
+}
+release 1.0.0 2026-01-01T00:00:00Z release.key
+release 1.1.0 2026-02-01T00:00:00Z release.key
+release 1.2.0 2026-03-01T00:00:00Z other.key
+release 1.3.0 2026-04-01T00:00:00Z release.key
+packslip releases \
+  --project tool.example.test \
+  --sequence 1 \
+  --latest 1.3.0 \
+  "${releases[@]}" \
+  --key release.key \
+  --no-log \
+  --out "$site/.well-known/packslip.json"
+
+start_http_server --dir "$site"
+
+mkdir project
+cd project || exit 1
+config() {
+  cat >mise.toml <<EOT
+[settings]
+http_retries = 0
+url_replacements = { "https://tool.example.test" = "http://127.0.0.1:$HTTP_PORT" }
+
+[tool_alias]
+tool = "packslip:tool.example.test"
+
+[tools]
+tool = { version = "$1", pubkey = "$OLDPWD/release.pub", allow_unlogged = true }
+EOT
+}
+bad_signature="does not verify"
+
+# 1.3.0 and 1.2.0 are both too new. The first is recommended, which is not worth
+# a warning when the cutoff is why it is skipped.
+export MISE_MINIMUM_RELEASE_AGE=2026-02-15
+config latest
+assert "mise latest tool" "1.1.0"
+assert_not_contains "mise latest tool 2>&1" "skipping"
+assert_contains "mise install --dry-run 2>&1" "tool@1.1.0"
+config 1
+assert "mise latest tool@1" "1.1.0"
+assert_contains "mise install --dry-run 2>&1" "tool@1.1.0"
+
+# When the cutoff hides every match, it is the reason given, whether it comes
+# from the setting or the flag.
+config 1.2
+assert_fail_contains "mise install 2>&1" "minimum_release_age"
+assert_not_contains "mise install 2>&1 || true" "$bad_signature"
+assert_fail_contains "MISE_MINIMUM_RELEASE_AGE=0s mise install --minimum-release-age 2026-02-15 2>&1" "packslip:tool.example.test@1.2: no versions found for tool matching minimum_release_age"
+
+# Naming the release exempts it from the cutoff, not from verification.
+config 1.2.0
+assert_fail_contains "mise install 2>&1" "$bad_signature"
+
+# A bad signature on a release that is old enough is an error, not a reason to
+# take an older one.
+export MISE_MINIMUM_RELEASE_AGE=2026-03-15
+config latest
+assert_fail_contains "mise latest tool 2>&1" "$bad_signature"
+config 1
+assert_fail_contains "mise install 2>&1" "$bad_signature"
+
+# A locked release installs however new it is.
+export MISE_MINIMUM_RELEASE_AGE=2026-04-15 MISE_LOCKFILE=1
+config latest
+touch mise.lock
+mise lock
+assert_contains "cat mise.lock" 'version = "1.3.0"'
+MISE_MINIMUM_RELEASE_AGE=2026-02-15 mise install
+assert "MISE_MINIMUM_RELEASE_AGE=2026-02-15 mise x -- tool" "tool 1.3.0"

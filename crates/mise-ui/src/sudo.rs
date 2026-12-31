@@ -7,8 +7,8 @@
 //! suspends the progress display while it owns the terminal, and can be
 //! disabled entirely with `system_packages.sudo = false`.
 
-use std::io::Write;
-use std::process::{Command, Output, Stdio};
+use std::io::{BufRead, Write};
+use std::process::{Child, Command, Output, Stdio};
 
 use jdx_err::bail;
 
@@ -328,7 +328,7 @@ pub fn argv_with_env(program: &str, args: &[String], envs: &[(String, String)]) 
 
 /// Quote words for a shell, leaving `NAME=value` assignments and `--opt=value`
 /// options readable by quoting only the value.
-fn join_quoted<S: AsRef<str>>(words: &[S]) -> String {
+pub fn join_quoted<S: AsRef<str>>(words: &[S]) -> String {
     words
         .iter()
         .map(|word| {
@@ -584,6 +584,163 @@ pub fn output(program: &str, args: &[String], envs: &[(String, String)]) -> Resu
     Ok(output)
 }
 
+/// Reads `export` lines on stdin into the environment, then becomes `"$@"`. The
+/// lines are never in a variable, whose name could be one that they export.
+const PRIVATE_ENV_SCRIPT: &str = r#"set -eu; eval "$(cat)"; exec "$@" </dev/null"#;
+
+/// One `export NAME='value'` line per variable, for a shell to `eval`. The
+/// names must be valid shell variable names.
+pub fn export_lines(envs: &[(String, String)]) -> String {
+    let mut lines = String::new();
+    for (name, value) in envs {
+        // always single-quoted: an unquoted `{a,b}` would be brace-expanded
+        // by a bash `sh`
+        let quoted = value.replace('\'', r#"'\''"#);
+        lines.push_str(&format!("export {name}='{quoted}'\n"));
+    }
+    lines
+}
+
+/// The arguments for `sh` that run `program args...` under [`PRIVATE_ENV_SCRIPT`].
+fn private_env_args(program: &str, args: &[String]) -> Vec<String> {
+    ["-c", PRIVATE_ENV_SCRIPT, "sh", program]
+        .into_iter()
+        .map(str::to_string)
+        .chain(args.iter().cloned())
+        .collect()
+}
+
+/// The command that runs `program args...` elevated and reads its environment
+/// from stdin (see [`write_private_env`]), so the values are on no command line
+/// and in no log or error.
+fn private_env_command(program: &str, args: &[String]) -> Result<Command> {
+    const HINT: &str = "Re-run this mise command as root. The command gets secrets \
+        from mise, so it cannot be run by itself.";
+    check_elevation(&elevator(), HINT, HINT, true)?;
+    // the command it runs, without the shell that reads the environment
+    log::info!("$ {}", argv(program, args).join(" "));
+    let argv = argv("sh", &private_env_args(program, args));
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]).stdin(Stdio::piped());
+    Ok(command)
+}
+
+/// An elevator that refuses exits without reading stdin, so this can fail with
+/// a broken pipe: wait for the child first and report its status.
+fn write_private_env(child: &mut Child, envs: &[(String, String)]) -> std::io::Result<()> {
+    child
+        .stdin
+        .take()
+        .expect("piped stdin is available")
+        .write_all(export_lines(envs).as_bytes())
+}
+
+/// Let `sudo` ask for a password with the terminal to itself, before a command
+/// whose output is captured. doas and run0 have nothing like `sudo -v`: they
+/// prompt on the terminal while the command runs, so this returns a guard that
+/// keeps the progress display off it.
+fn authenticate_before_capture() -> Result<Option<ProgressPauseGuard>> {
+    let elevator = elevator();
+    if !Settings::get().system_packages.sudo
+        || !attended()
+        || prompts_disabled()
+        || mise_util::file::which(&elevator).is_none()
+    {
+        return Ok(None);
+    }
+    let progress_pause = pause_progress_for_child();
+    if is_sudo(&elevator) {
+        CmdLineRunner::new(&elevator)
+            .arg("-v")
+            .raw(true)
+            .execute()?;
+        return Ok(None);
+    }
+    Ok(progress_pause)
+}
+
+/// Copy the lines of `from` to `to` with registered secrets redacted.
+fn copy_redacted(from: impl std::io::Read, mut to: impl Write) {
+    let mut from = std::io::BufReader::new(from);
+    let mut line = vec![];
+    while from.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+        let text = mise_util::redactions::redact_output_by_line(&String::from_utf8_lossy(&line));
+        // keep reading when nothing takes the output, so the child can go on
+        let _ = to.write_all(text.as_bytes()).and_then(|()| to.flush());
+        line.clear();
+    }
+}
+
+/// Run `program args...`, elevated if `elevate` is set, with `envs` that hold
+/// secrets, which must be registered for redaction. Unlike [`run`], this keeps
+/// them off the elevator's command line, which other users can read, and
+/// redacts them in what the command prints.
+pub fn run_with_private_env(
+    program: &str,
+    args: &[String],
+    envs: &[(String, String)],
+    elevate: bool,
+) -> Result<()> {
+    let elevate = elevate && !runs_unelevated();
+    if elevate {
+        authenticate_before_capture()?;
+    }
+    let _progress_pause = pause_progress_for_child();
+    let mut command = if elevate {
+        private_env_command(program, args)?
+    } else {
+        log::info!("$ {program} {}", shell_words::join(args));
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .envs(envs.iter().map(|(key, value)| (key, value)));
+        command
+    };
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().expect("piped stdout is available");
+    let stderr = child.stderr.take().expect("piped stderr is available");
+    let written = std::thread::scope(|scope| {
+        scope.spawn(|| copy_redacted(stdout, std::io::stdout()));
+        scope.spawn(|| copy_redacted(stderr, std::io::stderr()));
+        if elevate {
+            write_private_env(&mut child, envs)
+        } else {
+            Ok(())
+        }
+    });
+    let status = child.wait()?;
+    if !status.success() {
+        bail!("{program} {} failed with {status}", shell_words::join(args));
+    }
+    written?;
+    Ok(())
+}
+
+/// Like [`output`], for `envs` that hold secrets. See [`run_with_private_env`].
+pub fn output_with_private_env(
+    program: &str,
+    args: &[String],
+    envs: &[(String, String)],
+) -> Result<Output> {
+    if runs_unelevated() {
+        return output(program, args, envs);
+    }
+    let _progress_pause = authenticate_before_capture()?;
+    let mut child = private_env_command(program, args)?
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let written = write_private_env(&mut child, envs);
+    let output = child.wait_with_output()?;
+    if output.status.success() {
+        written?;
+    }
+    Ok(output)
+}
+
 /// Run an elevated command and capture its output, for a read-only check
 /// nobody asked for (such as looking for a leftover first-run sudo grant
 /// inside a root-only `/etc/sudoers.d`).
@@ -743,7 +900,8 @@ pub fn run_with_input_output(program: &str, args: &[String], input: &[u8]) -> Re
         .write_all(input);
     let output = child.wait_with_output()?;
     if refusal_possible {
-        std::io::stderr().write_all(&output.stderr)?;
+        // whether the helper failed matters more than whether anyone reads why
+        let _ = mise_util::output::stderr().write_all(&output.stderr);
     }
     if !output.status.success() {
         if refusal_possible && is_password_refusal(&String::from_utf8_lossy(&output.stderr)) {
@@ -958,6 +1116,44 @@ mod tests {
         assert_eq!(
             root_fallback("mise install --system", "sudo"),
             "mise install --system"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_env_reaches_the_command_and_not_its_arguments() {
+        let value = "it's \"$HOME\" {a,b}\nsecond line";
+        let envs = [
+            ("MISE_TEST_PRIVATE".to_string(), value.to_string()),
+            ("__mise_env".to_string(), "kept".to_string()),
+        ];
+        let args = private_env_args(
+            "sh",
+            &[
+                "-c".to_string(),
+                r#"printf '%s|%s|%s' "$MISE_TEST_PRIVATE" "$__mise_env" "$1"; cat"#.to_string(),
+                "sh".to_string(),
+                "an arg".to_string(),
+            ],
+        );
+        assert!(!args.iter().any(|arg| arg.contains("second line")));
+        let mut child = Command::new("sh")
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(export_lines(&envs).as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{value}|kept|an arg")
         );
     }
 

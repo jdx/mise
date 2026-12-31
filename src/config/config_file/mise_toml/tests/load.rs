@@ -1126,6 +1126,52 @@ async fn test_remote_fragments_merge_below_the_including_file() {
 }
 
 #[test]
+fn test_remote_fragments_declare_skills() {
+    let cf = MiseToml::from_str(
+        "[skills]\nown = { source = \"path:own\" }\nboth = { source = \"path:own\" }\n",
+        Path::new("/work/project/mise.toml"),
+    )
+    .unwrap();
+    let (first, second) = (
+        PathBuf::from("/cache/a.toml"),
+        PathBuf::from("/cache/b.toml"),
+    );
+    let skills = |names: &[&str], source: &str| {
+        let entries = names
+            .iter()
+            .map(|name| format!("{name} = {{ source = \"path:{source}\" }}\n"));
+        format!("[skills]\n{}", entries.collect::<String>())
+    };
+    let merged = cf
+        .with_remote_fragments(vec![
+            (first.clone(), skills(&["both", "shared", "first"], "first")),
+            (second.clone(), skills(&["both", "shared"], "second")),
+        ])
+        .unwrap();
+    let declared = merged
+        .skills_to_lock()
+        .into_iter()
+        .map(|(name, decl)| {
+            let include = merged.skill_include(&name).map(Path::to_path_buf);
+            (name, decl.source, include)
+        })
+        .collect_vec();
+    // the including file wins, then the later fragment, and the order is by rank
+    let entry = |name: &str, source: &str, include: Option<&PathBuf>| {
+        (name.to_string(), source.to_string(), include.cloned())
+    };
+    assert_eq!(
+        declared,
+        [
+            entry("own", "path:own", None),
+            entry("both", "path:own", None),
+            entry("shared", "path:second", Some(&second)),
+            entry("first", "path:first", Some(&first)),
+        ]
+    );
+}
+
+#[test]
 fn test_secrets_section_is_never_trust_exempt() {
     assert!(!is_safe_config_body("[secrets.fnox]\n"));
     assert!(!is_safe_config_body("[secrets.fnox]\nprofile = \"dev\"\n"));

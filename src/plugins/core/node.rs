@@ -76,7 +76,7 @@ impl NodePlugin {
     /// time never changes, so it is read once and cached.
     async fn published_at(&self, version: &str) -> Result<String> {
         static FAILED: LazyLock<std::sync::Mutex<FailedLookups>> = LazyLock::new(Default::default);
-        let mirror = Settings::get().node.mirror_url();
+        let mirror = Settings::get().node.mirror_url()?;
         let url = mirror.join(&format!("v{version}/SHASUMS256.txt"))?;
         let cache = CacheManagerBuilder::new(
             self.ba
@@ -651,7 +651,7 @@ impl NodePlugin {
         // let url = MISE_NODE_MIRROR_URL.join(&format!("v{v}/SHASUMS256.txt.asc"))?;
         let settings = Settings::get();
         let url =
-            mirror_url_for(&settings.node, tarball_name).join(&format!("v{v}/SHASUMS256.txt"))?;
+            mirror_url_for(&settings.node, tarball_name)?.join(&format!("v{v}/SHASUMS256.txt"))?;
         Ok(url)
     }
 
@@ -660,7 +660,7 @@ impl NodePlugin {
         v: &str,
         settings: &Settings,
     ) -> Result<Option<String>> {
-        let base = settings.node.mirror_url();
+        let base = settings.node.mirror_url()?;
         // If using default mirror, we don't need to suggest anything as it's likely a real 404
         if base.to_string() == DEFAULT_NODE_MIRROR_URL {
             return Ok(None);
@@ -745,7 +745,7 @@ impl Backend for NodePlugin {
 
     async fn _list_remote_versions(&self, _config: &Arc<Config>) -> Result<Vec<VersionInfo>> {
         let settings = Settings::get();
-        let base = settings.node.mirror_url();
+        let base = settings.node.mirror_url()?;
         let versions = HTTP_FETCH
             .json::<Vec<NodeVersion>, _>(base.join("index.json")?)
             .await?
@@ -939,7 +939,7 @@ impl Backend for NodePlugin {
 
         // Use Node.js mirror URL to construct download URL.
         // Musl tarballs live on unofficial-builds, not nodejs.org/dist.
-        let url = mirror_url_for(&settings.node, &filename)
+        let url = mirror_url_for(&settings.node, &filename)?
             .join(&format!("v{version}/{filename}"))
             .map_err(|e| jdx_err::err!("Failed to construct Node.js download URL: {e}"))?;
 
@@ -955,7 +955,7 @@ impl Backend for NodePlugin {
         let settings = Settings::get();
         let node = &settings.node;
 
-        let mirror = node.mirror_url();
+        let mirror = node.mirror_url()?;
         if mirror.as_str() != DEFAULT_NODE_MIRROR_URL {
             opts.insert("mirror_url".to_string(), mirror.to_string());
         }
@@ -1041,7 +1041,10 @@ impl Backend for NodePlugin {
 
     /// Only from the default mirror: one the user configured is not sent.
     fn lists_artifacts(&self, _tv: &ToolVersion) -> bool {
-        Settings::get().node.mirror_url().as_str() == DEFAULT_NODE_MIRROR_URL
+        Settings::get()
+            .node
+            .mirror_url()
+            .is_ok_and(|url| url.as_str() == DEFAULT_NODE_MIRROR_URL)
     }
 
     fn unpack_artifacts(
@@ -1117,7 +1120,7 @@ impl Backend for NodePlugin {
         // Build download URL. Musl tarballs live on unofficial-builds; pick the
         // mirror once and use it for both the tarball URL and SHASUMS so the
         // recorded checksum matches the recorded URL.
-        let mirror = mirror_url_for(&settings.node, &filename);
+        let mirror = mirror_url_for(&settings.node, &filename)?;
         let url = mirror
             .join(&format!("v{version}/{filename}"))
             .map_err(|e| jdx_err::err!("Failed to construct Node.js download URL: {e}"))?;
@@ -1177,7 +1180,7 @@ impl NodePlugin {
     async fn resolve_source_lock_info(&self, version: &str) -> Result<PlatformInfo> {
         let settings = Settings::get();
         let filename = source_tarball_name(version);
-        let mirror = settings.node.mirror_url();
+        let mirror = settings.node.mirror_url()?;
         let url = mirror
             .join(&format!("v{version}/{filename}"))
             .map_err(|e| jdx_err::err!("Failed to construct Node.js source URL: {e}"))?;
@@ -1380,8 +1383,8 @@ impl BuildOpts {
         let binary_tarball_name = format!("{slug}.tar.gz");
 
         let settings = Settings::get();
-        let mirror = settings.node.mirror_url();
-        let default_binary_tarball_url = mirror_url_for(&settings.node, &binary_tarball_name)
+        let mirror = settings.node.mirror_url()?;
+        let default_binary_tarball_url = mirror_url_for(&settings.node, &binary_tarball_name)?
             .join(&format!("v{v}/{binary_tarball_name}"))?;
         let platform_key = Platform::current().to_key();
         let locked_platform_info = if ctx.locked {
@@ -1409,7 +1412,7 @@ impl BuildOpts {
             .to_string();
         let default_source_tarball_url = settings
             .node
-            .mirror_url()
+            .mirror_url()?
             .join(&format!("v{v}/{default_source_tarball_name}"))?;
         let source_tarball_url = if locked_source_compile {
             locked_platform_info
@@ -1502,12 +1505,12 @@ fn parse_http_date(date: &str) -> Result<String> {
 /// to the unofficial-builds host so the URL and checksum stay consistent.
 const UNOFFICIAL_NODE_MIRROR_URL: &str = "https://unofficial-builds.nodejs.org/download/release/";
 
-fn mirror_url_for(node: &crate::config::settings::SettingsNode, filename: &str) -> Url {
-    let mirror = node.mirror_url();
+fn mirror_url_for(node: &crate::config::settings::SettingsNode, filename: &str) -> Result<Url> {
+    let mirror = node.mirror_url()?;
     if filename.contains("-musl") && mirror.as_str() == DEFAULT_NODE_MIRROR_URL {
-        return Url::parse(UNOFFICIAL_NODE_MIRROR_URL).unwrap();
+        return Ok(Url::parse(UNOFFICIAL_NODE_MIRROR_URL)?);
     }
-    mirror
+    Ok(mirror)
 }
 
 /// What to do when `SHASUMS256.txt.sig` is missing next to `shasums_url`.
@@ -2021,14 +2024,14 @@ mod tests {
     #[test]
     fn test_mirror_url_for_routes_musl_to_unofficial_builds() {
         let node = SettingsNode::default();
-        let url = mirror_url_for(&node, "node-v24.14.0-linux-x64-musl.tar.gz");
+        let url = mirror_url_for(&node, "node-v24.14.0-linux-x64-musl.tar.gz").unwrap();
         assert_eq!(url.as_str(), UNOFFICIAL_NODE_MIRROR_URL);
     }
 
     #[test]
     fn test_mirror_url_for_keeps_default_for_glibc() {
         let node = SettingsNode::default();
-        let url = mirror_url_for(&node, "node-v24.14.0-linux-x64.tar.gz");
+        let url = mirror_url_for(&node, "node-v24.14.0-linux-x64.tar.gz").unwrap();
         assert_eq!(url.as_str(), DEFAULT_NODE_MIRROR_URL);
     }
 
@@ -2040,8 +2043,8 @@ mod tests {
             mirror_url: Some("https://corp.example/node/".to_string()),
             ..Default::default()
         };
-        let glibc = mirror_url_for(&node, "node-v24.14.0-linux-x64.tar.gz");
-        let musl = mirror_url_for(&node, "node-v24.14.0-linux-x64-musl.tar.gz");
+        let glibc = mirror_url_for(&node, "node-v24.14.0-linux-x64.tar.gz").unwrap();
+        let musl = mirror_url_for(&node, "node-v24.14.0-linux-x64-musl.tar.gz").unwrap();
         assert_eq!(glibc.as_str(), "https://corp.example/node/");
         assert_eq!(musl.as_str(), "https://corp.example/node/");
     }
@@ -2061,7 +2064,26 @@ mod tests {
                 mirror_url: Some(mirror.to_string()),
                 ..Default::default()
             };
-            assert_eq!(node.mirror_url().as_str(), expected, "{mirror}");
+            assert_eq!(node.mirror_url().unwrap().as_str(), expected, "{mirror}");
+        }
+    }
+
+    #[test]
+    fn test_mirror_url_without_a_scheme_is_an_error_naming_the_setting() {
+        for mirror in [
+            "npmmirror.com/mirrors/node",
+            "localhost:8080/node",
+            "ci:hunter2@corp.example/node",
+            "",
+        ] {
+            let node = SettingsNode {
+                mirror_url: Some(mirror.to_string()),
+                ..Default::default()
+            };
+            let err = node.mirror_url().unwrap_err().to_string();
+            assert!(err.contains("node.mirror_url"), "{mirror}: {err}");
+            assert!(err.contains("https://"), "{mirror}: {err}");
+            assert!(!err.contains("hunter2"), "{mirror}: {err}");
         }
     }
 

@@ -333,7 +333,7 @@ enum Out {
 
 fn write_line(out: Out, prefix: Option<&str>, line: &str) {
     let line = crate::remote_fleet::prefixed_line(prefix.unwrap_or_default(), line.as_bytes());
-    // like calm_io: a closed pipe is no reason to fail the run
+    // a closed pipe is no reason to fail the run
     let _ = match out {
         Out::Stdout => std::io::stdout().lock().write_all(&line),
         Out::Stderr => std::io::stderr().lock().write_all(&line),
@@ -616,6 +616,7 @@ pub(crate) mod tests {
                 user: Some("admin".to_string()),
                 port: None,
                 identity_file: None,
+                ssh_config: None,
                 source: PathBuf::from("."),
                 mise_env: None,
                 copy_links: false,

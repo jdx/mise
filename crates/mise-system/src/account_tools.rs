@@ -400,7 +400,7 @@ pub fn run_privileged_plan_from_stdin() -> Result<()> {
         }
     }
     let stdout = serde_json::to_string(&statuses)?;
-    calm_io::stdoutln!("{stdout}")?;
+    mise_util::stdoutln!("{stdout}")?;
     Ok(())
 }
 

@@ -93,8 +93,11 @@ assert_fail_contains "mise nix build --no-build" "missing from the signed Nix ca
 assert_contains "MISE_DEBUG=1 mise nix build --no-build 2>&1 || true" "project: saved"
 refused_without_trust
 assert_fail_contains "mise nix build '.#wrong'" "hash mismatch"
+# It has nothing to do with Go, so it may start while the project keeps modules private.
+printf '[env]\nGOPRIVATE = "git.example.org"\n' >mise.toml
 output=$(mise nix build 2>&1 >../built) || fail "the builder failed: $output"
 [[ $output == *"with network access"* ]] || fail "the builder was not announced: $output"
+rm mise.toml
 assert "$(cat ../built)/bin/npm-app" "built"
 assert "mise nix dev -- npm-app" "built"
 # The result is reused offline.

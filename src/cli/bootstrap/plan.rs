@@ -20,11 +20,14 @@ use crate::ui::table::MiseTable;
 ///
 /// Covers the hostname and timezone, accounts, packages, files and
 /// directories, system and user services, the firewall, Compose projects, Git
-/// repositories, and macOS Spotlight indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
-/// they do not count as changes for `--detailed-exitcode`. Dotfiles, shell
-/// activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
-/// units, the login shell, tools, and the `bootstrap` task are not planned;
-/// preview the whole run with `mise bootstrap --dry-run`.
+/// repositories, and macOS Spotlight indexing, in dependency order. Hooks are
+/// listed with the action `run`, since a command cannot be diffed; they do not
+/// count as changes for `--detailed-exitcode`. The `on_change` commands of
+/// files and directories are listed the same way while they are due, and do
+/// count. Dotfiles, shell activation, macOS defaults, LaunchAgents and
+/// LaunchDaemons, systemd user units, the login shell, tools, and the
+/// `bootstrap` task are not planned; preview the whole run with
+/// `mise bootstrap --dry-run`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -155,6 +158,7 @@ fn unapply_child_args(environments: &str, args: &[String]) -> Vec<OsString> {
 
 impl BootstrapPlan {
     pub(super) async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.detailed_exitcode);
         if self.unprivileged {
             crate::ui::sudo::set_inspection_without_prompt(true);
         }
@@ -166,6 +170,8 @@ impl BootstrapPlan {
             &secrets,
             true,
             true,
+            true,
+            bootstrap_hooks_enabled(),
             system::managed_files::PlannedPrincipals::MustExist,
         )
         .await?;
@@ -216,7 +222,7 @@ impl BootstrapPlan {
             if output.summary.has_unknown() {
                 bail!("bootstrap plan contains resources with unknown state");
             }
-            if output.summary.has_changes() {
+            if output.has_changes() {
                 return Err(crate::request_exit(2));
             }
         }

@@ -379,6 +379,7 @@ impl BootstrapCommandLineToolsApply {
 
 impl BootstrapCommandLineToolsStatus {
     fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let installed = system::command_line_tools::is_installed();
         if self.json {
             miseprintln!(
@@ -458,6 +459,7 @@ impl BootstrapLaunchdApply {
 
 impl BootstrapLaunchdStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let agents = system::launchd_from_config(&config);
         let mut any_missing = false;
@@ -582,6 +584,7 @@ impl BootstrapLaunchdDaemonsApply {
 
 impl BootstrapLaunchdDaemonsStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let daemons = system::launchd_daemons_from_config(&config);
         let mut any_missing = false;
@@ -834,7 +837,7 @@ pub(super) fn macos_host_status(
                         desired: status.setting.value.to_string(),
                         current: current.clone(),
                         state: status.state_str().to_string(),
-                        missing: status.state != power::PowerState::Set,
+                        missing: status.needs_apply(),
                     });
                     entries.push(json!({
                         "name": status.setting.name,
@@ -924,6 +927,7 @@ pub(super) fn macos_host_status(
 
 impl BootstrapMacosDefaultsStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let defaults = system::defaults_from_config(&config);
         let mut any_missing = false;

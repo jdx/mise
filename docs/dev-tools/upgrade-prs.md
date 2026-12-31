@@ -66,7 +66,7 @@ Otherwise, mise considers the following groups when their inputs exist.
 | `mise/upgrade-gradle`         | [Gradle packages](/dev-tools/deps.html#gradle) and the Gradle wrapper, including new major versions                                                     |
 | `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                                                                    |
 | `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                                                              |
-| `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                                                            |
+| `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or version tag                                                                            |
 | `mise/upgrade-helm`           | [Charts a Helm chart depends on](/dev-tools/deps.html#helm), in `Chart.yaml` and `Chart.lock`                                                           |
 | `mise/upgrade-git-submodule`  | [Submodules](/dev-tools/deps.html#git-submodules), to a newer tag or the newest commit of their branch                                                  |
 | `mise/upgrade-nix`            | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS                                                                       |
@@ -115,7 +115,8 @@ the workflow's own token, omit `--token-secret UPGRADE_TOKEN` and allow
 GitHub Actions to create pull requests in the repository settings.
 
 Once the workflow is on the default branch, run it manually from Actions.
-It also runs every Monday. Compare the branch names and changed files
+It also runs every Monday, or every day once `[upgrade_prs]` has a
+[`schedule`](/dev-tools/update-automation.html#schedule). Compare the branch names and changed files
 with the preview. Check that the expected CI jobs actually started and
 [review the lockfile diff](/dev-tools/review-lock.html) before merging.
 
@@ -204,18 +205,10 @@ work, so fixes to it reach the workflow without generating it again. The action
 does not run on GitHub Enterprise Server: there, run `mise upgrade --pr` in a
 workflow of your own.
 
-Pass `--daily-group` (repeatable, or comma-separated) to run selected groups on
-the other days of the week as well, and `--name` to pick a different workflow
-filename. A glob with a comma in it, such as `cargo-{a,b}`, does not work here:
-name each group instead.
-
-```sh
-mise generate github-action --upgrade-pr --daily-group 'aube,cargo-jdx' --token-secret UPGRADE_TOKEN --write
-```
-
-Pass `--daily-security` to also look for
-[security fixes every day](/dev-tools/update-automation.html#security-only), in
-pull requests of their own.
+To update some groups more often than others, or to take security fixes every day,
+[set a `schedule`](/dev-tools/update-automation.html#schedule) in `[upgrade_prs]` and
+generate the workflow again: it then runs every day. Pass `--name` to pick a
+different workflow filename.
 
 ### If the first run surprises you
 
@@ -304,7 +297,8 @@ Then:
 2. Keep your other jobs out of these pipelines, with `rules` that leave out
    `$CI_PIPELINE_SOURCE == "schedule"`, unless you want them to run.
 3. Under **Build > Pipeline schedules**, add a schedule for the default branch,
-   for example `0 6 * * 1` for every Monday.
+   for example `0 6 * * 1` for every Monday, or `0 6 * * *` for every day if
+   `[upgrade_prs]` has a [`schedule`](/dev-tools/update-automation.html#schedule).
 4. To get [release notes](#release-notes), also set a masked variable
    `GITHUB_TOKEN` to a GitHub token without any permissions. They come from
    GitHub, which answers only requests with a token.
@@ -595,7 +589,7 @@ workflow, change the job's `permissions` to `read` and give the action the app:
     update_workflows: true
 ```
 
-Keep any other inputs the generator wrote, such as `daily_groups`.
+Keep any other inputs the generator wrote, such as `groups`.
 
 ### Local runs, GitHub Enterprise Server, and read-only tokens
 

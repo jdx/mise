@@ -16,11 +16,15 @@ export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 
 # Remote flakes and registry names are not local directories.
 assert_fail_contains "mise nix run 'nixpkgs#hello'" "mise use nix:hello"
-assert_fail_contains "mise nix build 'github:example/tool#cli'" "Clone the repository"
+assert_fail_contains "mise nix build 'github:example/tool#cli'" "Run \`git clone https://github.com/example/tool\`, review it, allow it with \`mise trust ./tool\`, then use \`'./tool#cli'\` instead"
+assert_fail_contains "mise exec --flake=github:example/tool/v1.2 -- true" '`git clone https://github.com/example/tool && git -C tool checkout v1.2 --`'
+# This names no command, as a shell can't be used with `mise nix run`, for example.
+assert_fail_contains "mise exec --flake='github:example/tool#ci' -- true" "then use \`'./tool#ci'\` instead"
+assert_fail_contains "mise nix build 'gitlab:example/tool#cli'" "Clone the repository"
 assert_fail_contains "mise nix build 'tools#cli'" "Clone the repository"
 assert_fail_contains "mise nix run 'nixpkgs/nixos-unstable#hello'" "mise use nix:hello"
 assert_fail_contains "mise nix run 'github:NixOS/nixpkgs/master#hello'" "mise use nix:hello"
-assert_fail_contains "mise nix run 'github:nixos/nixpkgs-example#tool'" "Clone the repository"
+assert_fail_contains "mise nix run 'github:nixos/nixpkgs-example#tool'" "git clone https://github.com/nixos/nixpkgs-example"
 assert_fail_contains "mise nix run 'nixpkgs#hello; echo extra'" "mise use 'nix:hello; echo extra'"
 # A nix: tool has no output set, system or selected outputs.
 assert_fail_contains "mise nix run 'nixpkgs#legacyPackages.$system.python3Packages.black^out'" 'mise use nix:python3Packages.black`'
@@ -56,22 +60,60 @@ git init -q
 git add .
 assert_fail_contains "mise nix eval" "flake.lock is missing"
 assert_fail_contains "mise nix eval" "mise nix lock $(pwd -P)"
+# That is all there is to say, and no tool is involved.
+assert_not_contains "mise nix eval 2>&1 || true" "lock declaration"
+assert_fail_contains "MISE_FLAKE=. mise install" "flake.lock is missing"
+assert_not_contains "MISE_FLAKE=. mise install 2>&1 || true" "all tools are installed"
+# Also if only a postinstall hook selects the flake.
+cat >mise.toml <<'TOML'
+[hooks]
+postinstall = "printf '\\n[flake]\\nshell = \"default\"\\n' >> mise.toml"
+TOML
+cp mise.toml hook.toml
+assert_fail_contains "mise install" "flake.lock is missing"
+cp hook.toml mise.toml
+assert_not_contains "mise install 2>&1 || true" "all tools are installed"
+rm mise.toml hook.toml
 cat >flake.lock <<'JSON'
 {"version":7,"root":"root","nodes":{"root":{"inputs":{"dep":"dep"}},"dep":{"original":{"type":"path","path":"./dep"},"locked":{"type":"path","path":"./dep"},"parent":[]}}}
 JSON
+assert_fail_contains "mise nix eval" "git -C $(pwd -P) add flake.lock"
+echo flake.lock >.git/info/exclude
 assert_fail_contains "mise nix eval" "git -C $(pwd -P) add -f flake.lock"
+: >.git/info/exclude
 git add flake.lock
 assert_contains "mise nix eval" "locked"
 assert_fail_contains "mise nix eval '.#typo'" "cannot evaluate the flake in"
 write_flake path:./other
-assert_fail_contains "mise nix eval" "flake.nix uses an input that"
+here=$(pwd -P)
+changed="the input dep has another address in flake.nix than when ~/workdir/project/flake.lock was written: now "
+assert_fail_contains "mise nix eval" "$changed\`path:./other\`, before \`path:./dep\`. Run \`mise nix lock $here\` to update the lock"
+assert_fail_contains "MISE_FLAKE=. mise install" "$changed"
+# That is all there is to say.
+assert_not_contains "mise nix eval 2>&1 || true" "lock declaration"
+# mise can't lock a short name, so it says at once what to write instead.
+write_flake nixpkgs/nixos-26.05
+short='mise does not look up short names such as `nixpkgs/nixos-26.05`. Write `github:NixOS/nixpkgs/nixos-26.05` in flake.nix'
+assert_fail_contains "mise nix eval" "$changed\`nixpkgs/nixos-26.05\`, before \`path:./dep\`. $short, then run \`mise nix lock $here\`"
+assert_fail_contains "mise nix lock" "input dep: $short"
+write_flake tools
+assert_fail_contains "mise nix lock" 'Write its whole address, such as `github:OWNER/REPO`, in flake.nix'
+# The command that it names works.
+mkdir other
+cp dep/flake.nix other/
+write_flake path:./other
+git add flake.nix other
+cp flake.lock ../before.lock
+assert_succeed "mise nix lock '$here'"
+assert_contains "mise nix eval" "locked"
+cp ../before.lock flake.lock
 # A lock may give the project's own node any name.
 sed -i.bak -e 's/"root":"root"/"root":"top"/' -e 's/"nodes":{"root":/"nodes":{"top":/' flake.lock
 assert_contains "cat flake.lock" '"root":"top","nodes":{"top":'
-assert_fail_contains "mise nix eval" "flake.nix uses an input that"
+assert_fail_contains "mise nix eval" "$changed"
 # Outside the Git index, the lock and its names are not used.
 git rm -qf --cached flake.lock
-assert_fail_contains "mise nix eval" "git -C $(pwd -P) add -f flake.lock"
+assert_fail_contains "mise nix eval" "git -C $(pwd -P) add flake.lock"
 
 # A copied command must name this directory in any shell.
 mkdir '../a {1,2}'
@@ -88,15 +130,28 @@ export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 assert_fail_contains "mise nix eval" "cd '$(pwd -P)' && mise nix lock"
 assert_fail_contains "mise nix eval path:." "&& mise nix lock path:."
 
-# A flake.nix over the default limits fails while the project is read.
+# A trusted flake gets larger limits than jdix's default ones, which this flake.nix exceeds.
 mkdir ../large
 cd ../large || exit
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
-{
+# large TIMES: a flake.nix with a multiple of 1.1 million tokens.
+large() {
   echo '{ outputs = { self }: let unused = ['
-  printf '((((((((1)))))))) %.0s' {1..65536}
-  echo "]; in { packages.$system.default = derivation {"
-  echo "name = \"large\"; system = \"$system\"; builder = \"/never-built\"; }; }; }"
-} >flake.nix
-assert_fail_contains "mise nix eval" "Retry with --large-eval"
+  for ((n = 0; n < $1; n++)); do printf '((((((((1)))))))) %.0s' {1..65536}; done
+  echo "]; drv = derivation { name = \"large\"; system = \"$system\"; builder = \"/never-built\"; };"
+  echo "in { packages.$system.default = drv; devShells.$system.default = drv; }; }"
+}
+large 1 >flake.nix
+assert_fail_contains "env -u CI -u GITHUB_ACTIONS -u GITHUB_ACTION MISE_TRUSTED_CONFIG_PATHS=/nonexistent MISE_YES=0 mise nix eval" "untrusted flake project"
+assert_contains "mise nix eval" "large"
+# The option that used to raise the limits is still accepted.
 assert_contains "mise nix eval --large-eval" "large"
+printf '[flake]\nshell = "default"\n' >mise.toml
+for command in "mise nix build" "mise nix dev -- true" "mise exec --flake -- true" "mise install" "mise exec -- true"; do
+  assert_fail "$command"
+  assert_not_contains "$command 2>&1 || true" "too large"
+done
+large 6 >flake.nix
+for command in "mise nix eval --large-eval" "mise exec --flake -- true" "mise install"; do
+  assert_fail_contains "$command" "is too large for mise to evaluate. No option raises this limit"
+done

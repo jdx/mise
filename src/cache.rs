@@ -384,7 +384,8 @@ mod tests {
         let archive = task_cache_dir.join("entry.tar.zst");
         fs::write(&archive, "x").unwrap();
         file::set_times(&archive, Some(long_ago), Some(std::time::SystemTime::now())).unwrap();
-        let alias = tempfile::tempdir().unwrap().keep().join("alias");
+        let links = tempfile::tempdir().unwrap();
+        let alias = links.path().join("alias");
         std::os::unix::fs::symlink(real.path(), &alias).unwrap();
         let opts = PruneOptions {
             dry_run: false,
@@ -437,8 +438,10 @@ mod tests {
         let task_cache_dir = real.path().join("task-artifacts").join("v2");
         fs::create_dir_all(&task_cache_dir).unwrap();
         #[cfg(unix)]
+        let links = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
         let link = {
-            let link = tempfile::tempdir().unwrap().keep().join("alias");
+            let link = links.path().join("alias");
             std::os::unix::fs::symlink(real.path(), &link).unwrap();
             link
         };

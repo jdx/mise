@@ -28,7 +28,7 @@ members = [
 
 [package]
 name = "mise"
-version = "2026.12.21"
+version = "2026.12.23"
 edition = "2024"
 description = "Dev tools, env vars, and tasks in one CLI"
 authors = ["Jeff Dickey (@jdx)"]
@@ -61,6 +61,7 @@ include = [
   "/zipsign.pub",
   "/src/**/*.rs",
   "/src/backend/nix_backend/flake/develop/fhs-start.txt",
+  "/src/cli/deps/upgrade/gemfile.rb",
   "/src/enclave/macos.swift",
   "/src/enclave/macos.plist",
   "/src/assets/**",
@@ -124,7 +125,6 @@ aws-sdk-s3 = { version = "1", default-features = false, features = [
 ] }
 base64 = "0.23"
 bytesize = "2"
-calm_io = "0.1"
 usage_rs = { package = "usage-rs", version = "8", features = [
   "completions",
   "config",
@@ -156,10 +156,10 @@ mise-tls = { path = "crates/mise-tls", version = "0.1", default-features = false
 mise-settings = { path = "crates/mise-settings", version = "2026" }
 mise-daemons = { path = "crates/mise-daemons", version = "0.1" }
 mise-lsp = { path = "crates/mise-lsp", version = "0.1" }
-jdix-lib = { version = "1.11", default-features = false }
-jdix-conda = "1"
-jdix-core = "1.8.1"
-jdix-env = "1"
+jdix-lib = { version = "1.13", default-features = false }
+jdix-conda = "1.13"
+jdix-core = "1.13"
+jdix-env = "1.13"
 mise-oci = { path = "crates/mise-oci", version = "0.1" }
 mise-system = { path = "crates/mise-system", version = "0.1" }
 mise-config = { path = "crates/mise-config", version = "0.1" }
@@ -286,6 +286,8 @@ toml_edit = { version = "0.25", features = ["parse"] }
 toml_writer = "1"
 url = "2"
 urlencoding = "2"
+# `crate::dirs` has mise's own folders. This has those of the system.
+user_dirs = { package = "dirs", version = "7" }
 uuid = { version = "1", features = ["v4"] }
 usage-lib = { version = "8", features = ["docs", "unstable_choices_env"] }
 versions = { version = "8", features = ["serde"] }
@@ -328,11 +330,11 @@ zipsign-api = { version = "0.3", optional = true }
 mimalloc = { version = "0.1", features = ["no_thp"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-jdix-index = { version = "1", optional = true }
-jdix-nix-build = { version = "1.11", optional = true, default-features = false }
-jdix-nix-eval = { version = "1.10", optional = true }
-jdix-relocate = { version = "1.9", optional = true }
-jdix-store = { version = "1.10", optional = true }
+jdix-index = { version = "1.13", optional = true }
+jdix-nix-build = { version = "1.13", optional = true, default-features = false }
+jdix-nix-eval = { version = "1.13", optional = true }
+jdix-relocate = { version = "1.13", optional = true }
+jdix-store = { version = "1.13", optional = true }
 rustix = { version = "1", features = ["fs", "process", "termios"] }
 tokio-util = { version = "0.7", features = ["io-util"] }
 
@@ -343,6 +345,7 @@ nix = { version = "0.32", features = [
   "feature",
   "fs",
   "hostname",
+  "net",
   "resource",
   "signal",
   "term",

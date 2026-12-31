@@ -1,18 +1,23 @@
 use super::super::asked;
-use super::super::generation::{Entry, OFFLINE_MISS, Origin, RetainedBuild, from_scratch};
+use super::super::generation::{
+    Entry, OFFLINE_MISS, Origin, RetainedBuild, Reusable, replace_hint,
+};
 use super::super::inputs;
 use super::super::runtime::Lease;
+use super::super::sandbox;
 use super::go;
 use super::{Local, output};
 use jdix_lib::nix::{Client, Report};
 use jdix_nix_build::{
     BuildDirs, BuildError, FetchedSources, LocalPackage, MissingOfflineInput, PlanOptions,
-    ResolvedInstallable, SandboxCheck, check_sandbox,
+    ResolvedInstallable, SandboxCheck,
 };
 use jdx_err::{Result, WrapErr, ensure, err};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
+use std::ffi::OsStr;
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub(super) struct Prepared<'a> {
@@ -30,7 +35,7 @@ struct Earlier {
     digest: [u8; 32],
     /// Whether this version of [jdix_relocate] made it.
     current: bool,
-    /// The record without which the package is built from scratch.
+    /// The record without which the package is built again.
     pin: PathBuf,
 }
 
@@ -49,7 +54,7 @@ impl Earlier {
         if !err.is::<Unavailable>() {
             let hint = match inputs::is_wrong(&err) {
                 true => String::new(),
-                false => from_scratch(&self.pin, &err),
+                false => replace_hint(&self.pin, &err),
             };
             return Err(err.wrap_err(format!(
                 "could not relocate {logical} again{hint}. The earlier output is {}",
@@ -135,7 +140,7 @@ impl Local<'_> {
             &closure.drv_path,
             name,
             &closure.outputs()[name],
-            self.go.map(go::Approvals::key),
+            go::Approvals::key(self.go),
         ))?);
         Ok(key.into())
     }
@@ -412,7 +417,7 @@ impl Local<'_> {
         }
         ensure!(!offline, OFFLINE_MISS);
         ensure!(
-            check_sandbox()? == SandboxCheck::Verified,
+            sandbox::check()? == SandboxCheck::Verified,
             "could not verify the build sandbox"
         );
         let inputs = inputs(offline)?;
@@ -421,6 +426,17 @@ impl Local<'_> {
 
         // Until the last statement, so that an interrupted mise also cleans up.
         let _build = super::super::runtime::interrupt::build()?;
+        // The project's shells and the state before an edit can have the same derivations.
+        // Vendoring takes nothing, as it plans in its own way. Others can take from its builds:
+        // the vendored modules have a pinned hash, and the derivations are the same.
+        #[cfg(target_os = "linux")]
+        let has_vendor = vendor.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let has_vendor = false;
+        let reusable = match has_vendor {
+            true => Reusable::default(),
+            false => entry.reusable(),
+        };
         let (mut work, store, builds) = entry.stage()?;
         let missing = jdix_lib::narinfo_path(&closure.outputs()[name])
             .ok_or_else(|| err!("invalid output path"))?;
@@ -440,7 +456,8 @@ impl Local<'_> {
                 name,
                 client,
                 BuildDirs::new(&store, &builds),
-                self.plan_options(inputs.as_ref()),
+                self.plan_options(inputs.as_ref())
+                    .with_earlier_builds(&reusable.downloads),
                 cache,
             )
         };
@@ -450,7 +467,7 @@ impl Local<'_> {
                 // mise-pkg plans vendored Go modules without the sources
                 // evaluation fetched, so the build could not find them.
                 ensure!(
-                    self.fetched.fetched().next().is_none(),
+                    self.fetched.sources().fetched().next().is_none(),
                     "--go-vendor cannot build a flake whose evaluation fetched sources itself \
                      (fetchTarball, fetchTree)"
                 );
@@ -477,33 +494,38 @@ impl Local<'_> {
         };
         #[cfg(not(target_os = "linux"))]
         let recorded = local();
-        let recorded = recorded.wrap_err("planning a local build")?;
-        // An uncached fixed output is downloaded rather than built.
+        let mut recorded = recorded.wrap_err("planning a local build")?;
+        // An uncached fixed output is downloaded, or taken from an earlier build, rather than
+        // built.
+        let plan = recorded.plan();
         ensure!(
-            recorded.plan().builds().contains(&closure.drv_path)
-                || recorded.plan().fetches().contains(&closure.drv_path),
+            [plan.builds(), plan.fetches(), plan.reused()]
+                .iter()
+                .any(|planned| planned.contains(&closure.drv_path)),
             "unexpected local plan without the selected package"
         );
-        super::super::runtime::announce(recorded.plan());
+        recorded
+            .take_finished(&reusable.finished)
+            .wrap_err("reusing earlier local builds of the project")?;
+        super::super::runtime::announce(recorded.plan(), &resolved.ignored_nix_config);
+        let flake = self.project.join(OsStr::from_bytes(self.flake_dir));
+        go::check_builders(self.go, recorded.plan(), closure, &flake)?;
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         work.disable_cleanup(true);
         // Vendoring fetched its modules while planning. Otherwise only the
         // reviewed public modules may reach the Go proxy, and every other
         // fixed output is downloaded by its pinned hash.
-        #[cfg(target_os = "linux")]
-        let vendored = vendor.is_some();
-        #[cfg(not(target_os = "linux"))]
-        let vendored = false;
         let realize = || match self.go.filter(|go| go.is_public()) {
             Some(go) => go.realize_public(
-                recorded,
+                (&flake, closure),
                 &builds,
                 &mut modules,
                 super::super::runtime::download,
+                |send, choose| recorded.realize_trusted_choosing(send, choose),
             ),
-            None => recorded.realize_trusted_with_downloads(go::upstream(
-                self.go.filter(|_| !vendored),
+            None => recorded.realize_trusted_with_requests(go::upstream(
+                self.go.filter(|_| !has_vendor),
                 &builds,
                 &mut modules,
                 super::super::runtime::download,
@@ -513,10 +535,11 @@ impl Local<'_> {
         if running.finish_if_stopped(&realized)? {
             work.disable_cleanup(false);
         }
-        let (package, receipt) = realized?;
+        let (package, receipt) =
+            realized.map_err(|err| super::super::git_source::explain(err, closure))?;
         let result = select(&entry, package)?;
         let work = work.keep();
-        entry.publish(&work, &receipt)?;
+        entry.publish(&work, &receipt, false)?;
         Ok(result)
     }
 }

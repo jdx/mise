@@ -160,7 +160,7 @@ fn reference(root: &Path, shell: &FlakeShell) -> Option<String> {
 pub struct Notice {
     pub text: String,
     /// Tells the terminal's session that it was shown.
-    mark: String,
+    pub(crate) mark: String,
 }
 
 impl From<String> for Notice {
@@ -203,6 +203,9 @@ pub struct Watch {
     /// The shell was left out because its warnings were hidden.
     #[serde(default)]
     left_out: bool,
+    /// The directories of the shell's library paths, with every link resolved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    libraries: Vec<PathBuf>,
 }
 
 impl Watch {
@@ -224,6 +227,13 @@ impl Watch {
         self
     }
 
+    /// For a shell that applies library paths with these `libraries`.
+    #[cfg_attr(not(nix_store), allow(dead_code))]
+    pub(crate) fn with_libraries(mut self, libraries: Vec<PathBuf>) -> Self {
+        self.libraries = libraries;
+        self
+    }
+
     /// Whether the shell was left out because its warnings were hidden. The
     /// files do not tell whether they still are.
     pub(crate) fn left_out(&self) -> bool {
@@ -242,10 +252,11 @@ impl Watch {
         crate::deps::stamp_fingerprint(self.record.iter().chain(&self.paths).chain(&read))
     }
 
-    /// Whether a file changed that evaluation read, or the shell was prepared
-    /// again or removed.
+    /// Whether a file changed that evaluation read, the shell was prepared
+    /// again or removed, or a library path leads somewhere else now.
     pub(crate) fn changed(&self) -> bool {
-        self.current() != self.fingerprint
+        let leads_there = |dir: &PathBuf| dir.canonicalize().is_ok_and(|real| real == *dir);
+        self.current() != self.fingerprint || !self.libraries.iter().all(leads_there)
     }
 
     /// Record `notices` as seen. Returns those that `previous` had not seen.
@@ -317,7 +328,7 @@ pub(crate) fn already_shown(notice: &Notice) -> bool {
 pub const SHOWN_ENV: &str = "__MISE_FLAKE_SHOWN";
 
 /// Print `notice` unless it was [already_shown].
-fn show(notice: &Notice) {
+pub fn show(notice: &Notice) {
     if already_shown(notice) {
         return;
     }
@@ -425,11 +436,17 @@ pub fn request(selection: &Selection, prompt_trust: bool) -> crate::backend::nix
     use crate::backend::nix_flake;
     nix_flake::Request {
         reference: selection.reference.clone(),
-        large_eval: false,
         build_import: Vec::new(),
-        downloads: nix_flake::local_builds_enabled(false),
+        local_builds: nix_flake::local_builds_enabled(false),
         prompt_trust,
     }
+}
+
+/// What `mise install` was asked for.
+#[cfg(nix_store)]
+pub struct Install {
+    /// Build the shell's own packages again.
+    pub force: bool,
 }
 
 #[cfg(nix_store)]
@@ -437,15 +454,16 @@ pub async fn prepare_and_record(
     config: &Arc<Config>,
     selection: &Selection,
     prompt_trust: bool,
-    install: bool,
+    install: Option<Install>,
 ) -> Result<FlakeLayer> {
     use crate::backend::nix_flake;
     let prepare = nix_flake::Prepare {
         hook: false,
         selection: selection.clone(),
-        record: true,
-        reuse: !install,
-        repeat: install,
+        record: nix_flake::Record::Project,
+        reuse: install.is_none(),
+        rebuild: install.as_ref().is_some_and(|install| install.force),
+        repeat: install.is_some(),
     };
     nix_flake::prepare_layer(config.clone(), request(selection, prompt_trust), prepare).await
 }
@@ -470,7 +488,7 @@ pub async fn selected_layer(
         let (layer, notices) = match last {
             Ok(last) if last.exact || !may_prepare => (Some(last.layer), last.notices),
             _ if may_prepare => {
-                return prepare_and_record(config, selection, false, false)
+                return prepare_and_record(config, selection, false, None)
                     .await
                     .map(Some)
                     .wrap_err_with(|| unusable(selection));

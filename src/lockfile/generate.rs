@@ -22,10 +22,15 @@ tokio::task_local! {
 
 #[derive(Default)]
 pub(crate) struct PreparationBatch {
+    /// See [`Retained::use_absence_notes`]. The run after the install reuses what this resolved,
+    /// so this has to write the notes.
+    use_absence_notes: bool,
     tasks: Mutex<JoinSet<(crate::toolset::ToolRequest, Result<()>)>>,
     pending: Mutex<Vec<(Arc<Config>, ToolVersion)>>,
-    requests: Mutex<HashMap<tokio::task::Id, crate::toolset::ToolRequest>>,
+    requests:
+        Mutex<HashMap<tokio::task::Id, (crate::toolset::ToolRequest, tokio::task::AbortHandle)>>,
     snapshots: Mutex<BTreeMap<PathBuf, InstallSnapshot>>,
+    cancelled: Mutex<Vec<crate::toolset::ToolRequest>>,
 }
 
 struct InstallSnapshot {
@@ -47,6 +52,13 @@ fn snapshot(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 impl PreparationBatch {
+    pub(crate) fn new(use_absence_notes: bool) -> Self {
+        Self {
+            use_absence_notes,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn start(
         &self,
         config: Arc<Config>,
@@ -72,12 +84,27 @@ impl PreparationBatch {
             return Ok(());
         }
         let request = tv.request.clone();
+        let use_absence_notes = self.use_absence_notes;
         let handle = self.tasks.lock().unwrap().spawn(async move {
-            let result = prepare_install(&config, &tv).await;
+            let result = prepare_install(&config, &tv, use_absence_notes).await;
             (tv.request, result)
         });
-        self.requests.lock().unwrap().insert(handle.id(), request);
+        let task = (request, handle.clone());
+        self.requests.lock().unwrap().insert(handle.id(), task);
         Ok(())
+    }
+
+    /// Stop preparing the entries of `request`, as its install failed. No lockfile is written
+    /// then, and what is wrong with the tool is mostly the same on every platform, so going on
+    /// would only delay the error and say it twice.
+    pub(crate) fn cancel(&self, request: &crate::toolset::ToolRequest) {
+        (self.pending.lock().unwrap()).retain(|(_, tv)| tv.request != *request);
+        for (prepared, task) in self.requests.lock().unwrap().values() {
+            if prepared == request {
+                task.abort();
+            }
+        }
+        self.cancelled.lock().unwrap().push(request.clone());
     }
 
     pub(crate) async fn finish(&self) -> Vec<(crate::toolset::ToolRequest, jdx_err::Report)> {
@@ -85,17 +112,21 @@ impl PreparationBatch {
         let mut errors = Vec::new();
         let mut requests = std::mem::take(&mut *self.requests.lock().unwrap());
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        let cancelled = std::mem::take(&mut *self.cancelled.lock().unwrap());
         for (config, tv) in pending {
-            if let Err(error) = prepare_install(&config, &tv).await {
+            if let Err(error) = prepare_install(&config, &tv, self.use_absence_notes).await {
                 errors.push((tv.request, error));
             }
         }
         while let Some(result) = tasks.join_next().await {
             match result {
+                // The install says why.
+                Ok((request, _)) if cancelled.contains(&request) => {}
+                Err(error) if error.is_cancelled() => {}
                 Ok((request, Err(error))) => errors.push((request, error)),
                 Err(error) => {
                     record_install_failure();
-                    if let Some(request) = requests.remove(&error.id()) {
+                    if let Some((request, _)) = requests.remove(&error.id()) {
                         errors.push((request, err!("lockfile preparation failed: {error}")));
                     }
                 }
@@ -208,7 +239,11 @@ pub fn read_previous(
     Ok(previous)
 }
 
-pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> Result<()> {
+pub(crate) async fn prepare_install(
+    config: &Arc<Config>,
+    tv: &ToolVersion,
+    use_absence_notes: bool,
+) -> Result<()> {
     let Some((path, _)) = lockfile_path_for_tool_source(config, tv.request.source()) else {
         return Ok(());
     };
@@ -240,6 +275,7 @@ pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> R
                 Retained {
                     config: Some(config),
                     after_install: true,
+                    use_absence_notes,
                     ..Retained::unselected()
                 },
                 PlatformSelection::Default,
@@ -1238,6 +1274,13 @@ pub struct Retained<'a> {
     /// Output that is not redrawn then has one line in total, not one per target. What
     /// can't be checked without a network is a warning (see [`Unchecked`]).
     pub after_install: bool,
+    /// Resolve every entry again, also after an install, as `mise upgrade` does. Otherwise an
+    /// install keeps the entries that would only come out the same
+    /// ([`kept_lock_info`](crate::backend::Backend::kept_lock_info)).
+    pub recheck: bool,
+    /// `mise install` changes no tool, so for a platform that the lockfile lists as unsupported, a
+    /// `nix:` tool can use the note in the cache that nixpkgs lacks it there.
+    pub use_absence_notes: bool,
     /// Where to say which platforms the lockfile lacks, since their lookup after an install
     /// did not tell whether they have the version
     pub not_known: Option<&'a NotKnown>,
@@ -1262,6 +1305,8 @@ impl Retained<'static> {
             lockfile_version: None,
             config: None,
             after_install: false,
+            recheck: false,
+            use_absence_notes: false,
             not_known: None,
             refresh_rolling: false,
         }
@@ -1276,6 +1321,8 @@ impl Retained<'static> {
             lockfile_version: None,
             config: None,
             after_install: false,
+            recheck: false,
+            use_absence_notes: false,
             not_known: None,
             refresh_rolling: false,
         }
@@ -1300,8 +1347,8 @@ impl Retained<'_> {
 /// `mise lock`.
 #[derive(Default)]
 struct Unchecked {
-    /// Platforms for which mise can't tell whether they have the version, whether an entry
-    /// was kept for them, and the first error
+    /// Platforms for which mise can't tell whether they have the version, or can't install
+    /// it with what it needs, whether an entry was kept for them, and the first error
     not_known: BTreeMap<(String, bool), (Vec<String>, String)>,
     /// Platforms whose entry stays as it was
     kept: BTreeMap<String, Vec<String>>,
@@ -1816,13 +1863,23 @@ pub async fn generate(
             ));
             continue;
         }
-        // The other backends reused their entry above.
-        if ba.backend_type() == BackendType::Nix
-            && actual.is_none()
-            && retained.after_install
-            && Settings::get().offline()
-            && let Some(info) = Unchecked::keep(&tv, &platform.to_key(), previous_info.as_ref())
-        {
+        // The other backends reused their entry above. An install that did not touch this tool
+        // does not evaluate it again, which takes a good part of a second for each platform.
+        let kept = previous_info
+            .as_ref()
+            .filter(|_| {
+                ba.backend_type() == BackendType::Nix && actual.is_none() && retained.after_install
+            })
+            .and_then(|info| {
+                let platform = platform.to_key();
+                let unchanged = || tv.backend().ok()?.kept_lock_info(&tv, &platform, info);
+                (!retained.recheck).then(unchanged).flatten().or_else(|| {
+                    (Settings::get().offline())
+                        .then(|| Unchecked::keep(&tv, &platform, Some(info)))
+                        .flatten()
+                })
+            });
+        if let Some(info) = kept {
             resolved.push((
                 ordinal,
                 tv.request.clone(),
@@ -1853,6 +1910,7 @@ pub async fn generate(
             })
             .map(|entry| entry.unsupported_platforms.clone())
             .unwrap_or_default();
+        tv.use_absence_notes = retained.use_absence_notes;
         let after_install = retained.after_install;
         let semaphore = semaphore.clone();
         tasks.spawn(async move {
@@ -1953,7 +2011,22 @@ pub async fn generate(
     for (_, request, resolution) in resolved {
         let specifier = request.version();
         let (short, version, backend, platform, mut info, options, conda, status) = resolution;
+        // Whether the lockfile already has the platform for this very version.
+        let already_locked = previous.tools_for(&short).into_iter().flatten().any(|old| {
+            old.version == version
+                && old.options == options
+                && old.backend.as_deref() == Some(backend.as_str())
+                && old.platforms.contains_key(&platform.to_key())
+        });
         if status == LockResolutionStatus::Unsupported {
+            // A conda channel can remove a build. The entry has the only record of it.
+            if already_locked
+                && request.backend()?.get_type() == BackendType::Conda
+                && let Err(error) = &info
+            {
+                report.abandon();
+                bail!("{error}, but the lockfile has an entry for it");
+            }
             unsupported.record(&short, &version, &platform.to_key());
             candidate.set_unsupported_platform(
                 &short,
@@ -1993,6 +2066,20 @@ pub async fn generate(
                 continue;
             };
             info = Ok(kept);
+        }
+        // The tool works here, and `mise lock` still reports it. The platform mise runs on
+        // must be locked, and an entry it has already must not get lost.
+        if retained.after_install
+            && status == LockResolutionStatus::Unsolvable
+            && let Err(error) = &info
+        {
+            let key = platform.to_key();
+            let own = request.backend()?.get_platform_key() == key;
+            if !own && !already_locked {
+                unchecked.not_known(&short, &version, &key, false, error);
+                not_unsupported.push((short, version, options, key));
+                continue;
+            }
         }
         if retained.after_install && status == LockResolutionStatus::Unreachable {
             let key = platform.to_key();
@@ -3391,6 +3478,44 @@ mod tests {
         (ba, ToolVersion::new(request, "1.0".into()))
     }
 
+    /// A failed install ends the preparation of its tool, and its error is the only one, also
+    /// if the preparation failed first. Other tools' preparations go on.
+    #[tokio::test]
+    async fn a_failed_install_cancels_only_the_preparation_of_its_tool() {
+        let request = |version: &str| {
+            let ba = Arc::new(BackendArg::new(
+                "fixture".into(),
+                Some("http:fixture".into()),
+            ));
+            ToolRequest::new(ba, version, ToolSource::Argument).unwrap()
+        };
+        let batch = PreparationBatch::default();
+        let spawn = |request: ToolRequest, waits: bool| {
+            let prepared = request.clone();
+            let handle = batch.tasks.lock().unwrap().spawn(async move {
+                if waits {
+                    std::future::pending::<()>().await;
+                }
+                (prepared, Err(err!("no entry")))
+            });
+            let task = (request, handle.clone());
+            batch.requests.lock().unwrap().insert(handle.id(), task);
+        };
+        spawn(request("1"), true);
+        spawn(request("2"), false);
+        spawn(request("3"), false);
+        tokio::task::yield_now().await;
+        batch.cancel(&request("1"));
+        batch.cancel(&request("2"));
+        let failed = batch.finish().await;
+        let failed: Vec<_> = failed
+            .iter()
+            .map(|(request, _)| request.version())
+            .collect();
+        assert_eq!(failed, ["3"]);
+        forget_install_failure();
+    }
+
     fn previous() -> Lockfile {
         let mut previous = Lockfile::default();
         for platform in ["linux-x64", "macos-arm64"] {
@@ -3995,6 +4120,8 @@ mod tests {
                 lockfile_version: None,
                 config: None,
                 after_install: false,
+                recheck: false,
+                use_absence_notes: false,
                 not_known: None,
                 refresh_rolling: false,
             },
@@ -5705,6 +5832,8 @@ mod tests {
                     lockfile_version: None,
                     config: None,
                     after_install: false,
+                    recheck: false,
+                    use_absence_notes: false,
                     not_known: None,
                     refresh_rolling: false,
                 },

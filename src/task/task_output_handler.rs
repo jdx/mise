@@ -8,6 +8,8 @@ use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::SingleReport;
 use crate::ui::style;
 use indexmap::IndexMap;
+use mise_util::output::{eprint_line, print_line};
+use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -815,7 +817,7 @@ impl OutputHandler {
         task: &Task,
         prefix: &str,
         output: &[TaskCacheOutput],
-    ) {
+    ) -> std::io::Result<()> {
         let mode = self.output(Some(task));
         if mode == TaskOutput::Summary {
             // Its line says it passed from the cache, not what it printed.
@@ -883,22 +885,28 @@ impl OutputHandler {
                 (TaskOutput::Summary, TaskCacheOutput::Stderr(line)) => {
                     self.summary_stderr(task, prefix, line);
                 }
-                (TaskOutput::Interleave | TaskOutput::Quiet, TaskCacheOutput::Stdout(line)) => {
-                    if console::colors_enabled() {
-                        println!("{line}\x1b[0m");
-                    } else {
-                        println!("{line}");
-                    }
-                }
-                (TaskOutput::Interleave | TaskOutput::Quiet, TaskCacheOutput::Stderr(line)) => {
-                    if console::colors_enabled_stderr() {
-                        eprintln!("{line}\x1b[0m");
-                    } else {
-                        eprintln!("{line}");
+                (TaskOutput::Interleave | TaskOutput::Quiet, line) => {
+                    let printed = match line {
+                        TaskCacheOutput::Stdout(line) if console::colors_enabled() => {
+                            print_line(format_args!("{line}\x1b[0m"))
+                        }
+                        TaskCacheOutput::Stdout(line) => print_line(format_args!("{line}")),
+                        TaskCacheOutput::Stderr(line) if console::colors_enabled_stderr() => {
+                            eprint_line(format_args!("{line}\x1b[0m"))
+                        }
+                        TaskCacheOutput::Stderr(line) => eprint_line(format_args!("{line}")),
+                    };
+                    // A reader that is gone is no reason to fail, but a full disk is: the
+                    // same task without a cache can't write its output either.
+                    if let Err(err) = printed
+                        && err.kind() != ErrorKind::BrokenPipe
+                    {
+                        return Err(err);
                     }
                 }
             }
         }
+        Ok(())
     }
 
     fn silent_bool(&self) -> bool {
@@ -1064,14 +1072,16 @@ mod tests {
         });
         let task = Task::default();
 
-        handler.replay_cached_output(
-            &task,
-            "build",
-            &[
-                TaskCacheOutput::Stdout("first".into()),
-                TaskCacheOutput::Stdout("second".into()),
-            ],
-        );
+        handler
+            .replay_cached_output(
+                &task,
+                "build",
+                &[
+                    TaskCacheOutput::Stdout("first".into()),
+                    TaskCacheOutput::Stdout("second".into()),
+                ],
+            )
+            .unwrap();
 
         let outputs = handler.timed_outputs.lock().unwrap();
         assert_eq!(outputs.get("build").unwrap().1, ["first", "second"]);

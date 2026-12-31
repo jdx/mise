@@ -381,12 +381,11 @@ mod extra_ca_certs_tests {
     use std::io::{Read, Write};
     use std::sync::Arc;
 
-    fn temp_file(name: &str, contents: &[u8]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("mise-tls-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
-        std::fs::write(&path, contents).unwrap();
-        path
+    /// Deleted when the value goes out of scope.
+    fn temp_file(contents: &[u8]) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(contents).unwrap();
+        file
     }
 
     /// Serves HTTPS on a loopback port with a certificate signed by a new CA
@@ -487,7 +486,7 @@ mod extra_ca_certs_tests {
     #[tokio::test]
     async fn trusts_a_server_signed_by_the_extra_ca() {
         let (ca, url) = serve_https();
-        let ca = temp_file("ca.pem", ca.as_bytes());
+        let ca = temp_file(ca.as_bytes());
         let clients = {
             let _lock = CLIENT_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let clients = backends()
@@ -495,7 +494,7 @@ mod extra_ca_certs_tests {
                 .map(|(name, make)| {
                     set_extra_ca_certs(None);
                     let without = build_client(make);
-                    set_extra_ca_certs(Some(&ca));
+                    set_extra_ca_certs(Some(ca.path()));
                     let with = build_client(make);
                     (name, without.unwrap(), with.unwrap())
                 })
@@ -525,10 +524,10 @@ mod extra_ca_certs_tests {
     #[tokio::test]
     async fn reaches_a_server_that_requires_tls_1_3() {
         let (ca, url) = serve_https_with(&[&rustls::version::TLS13]);
-        let ca = temp_file("tls13-ca.pem", ca.as_bytes());
+        let ca = temp_file(ca.as_bytes());
         let client = {
             let _lock = CLIENT_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            set_extra_ca_certs(Some(&ca));
+            set_extra_ca_certs(Some(ca.path()));
             let client = build_client(|| Client::builder().no_proxy().tls_backend_native());
             set_extra_ca_certs(None);
             client.unwrap()
@@ -544,10 +543,10 @@ mod extra_ca_certs_tests {
     #[test]
     fn a_build_that_fails_without_the_bundle_keeps_it() {
         let (ca, _) = serve_https();
-        let ca = temp_file("kept-ca.pem", ca.as_bytes());
+        let ca = temp_file(ca.as_bytes());
         let _lock = CLIENT_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_extra_ca_certs(None);
-        set_extra_ca_certs(Some(&ca));
+        set_extra_ca_certs(Some(ca.path()));
         // rustls refuses a minimum TLS version above the maximum.
         let built = build_client(|| {
             Client::builder()
@@ -565,10 +564,10 @@ mod extra_ca_certs_tests {
 
     #[test]
     fn a_bundle_it_cannot_use_leaves_the_usual_roots() {
-        let empty = temp_file("empty.pem", b"not a certificate\n");
+        let empty = temp_file(b"not a certificate\n");
         let missing = Path::new("/nonexistent/mise-tls.pem");
         let _lock = CLIENT_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        set_extra_ca_certs(Some(&empty));
+        set_extra_ca_certs(Some(empty.path()));
         assert_eq!(
             extra_ca_certs_error().as_deref(),
             Some("it holds no PEM certificates")
@@ -579,11 +578,9 @@ mod extra_ca_certs_tests {
         assert!(build_client(Client::builder).is_ok());
         // A PEM block whose contents are not a certificate fails only when a
         // rustls client is built, and that build falls back to the usual roots.
-        let malformed = temp_file(
-            "malformed.pem",
-            b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
-        );
-        set_extra_ca_certs(Some(&malformed));
+        let malformed =
+            temp_file(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+        set_extra_ca_certs(Some(malformed.path()));
         for (name, make) in backends() {
             assert!(build_client(make).is_ok(), "{name}");
         }

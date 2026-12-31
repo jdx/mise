@@ -561,7 +561,7 @@ fn clone_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
     // clone is one this clone made
     let had_git_dir = request.path.join(".git").exists();
     let had_bare_repo = request.bare && is_bare_repo(&request.path);
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     for arg in clone_command_parts(request).into_iter().skip(1) {
         cmd.arg(arg);
     }
@@ -895,6 +895,22 @@ fn origin_matches_config(origin: Option<&str>, config_url: &str) -> bool {
     }
 }
 
+/// What names the repository at `origin` whichever transport and credentials
+/// reach it. `None` for a relative path, which names another one elsewhere.
+pub(crate) fn origin_identity(origin: &str) -> Option<String> {
+    let url = mise_util::redactions::strip_url_credentials(origin.trim());
+    let absolute = url.contains("://")
+        || url.starts_with(['/', '~'])
+        || url.starts_with(r"\\")
+        || is_scp_like_url(&url)
+        || is_windows_absolute_path(&url);
+    absolute.then(|| {
+        repo_identity(&url)
+            .or_else(|| repo_identity(origin))
+            .unwrap_or_else(|| normalize_remote_url(&url))
+    })
+}
+
 /// Reduces a network remote URL to a host/path identity so the same repo is
 /// recognized across transports — exactly the forms agreed in #10997:
 /// `git@host:path`, `ssh://git@host/path`, and `https://host/path` compare
@@ -1083,7 +1099,7 @@ fn is_bare_repo(path: &Path) -> bool {
 /// at another repository whatever `-C` says, so [`GIT_LOCATION_VARS`] are
 /// cleared.
 fn bare_git(path: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     for var in GIT_LOCATION_VARS {
         cmd.env_remove(var);
     }
@@ -1288,9 +1304,15 @@ fn git_failure(message: String) -> jdx_err::Report {
     jdx_err::Report::new(GitFailure(message))
 }
 
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    mise_util::git::without_nix_libraries(&mut cmd);
+    cmd
+}
+
 /// `git -C <path>`, for a checkout with a working tree.
 fn git_at(path: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.arg("-C").arg(path);
     cmd
 }
@@ -1324,9 +1346,7 @@ fn describe_command(cmd: &Command) -> String {
 }
 
 fn git_success(path: &Path, args: &[&str]) -> Result<bool> {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(path)
+    let status = git_at(path)
         .args(args)
         .status()
         .map_err(|err| git_failure(format!("git failed: {err:#}")))?;
@@ -1334,7 +1354,7 @@ fn git_success(path: &Path, args: &[&str]) -> Result<bool> {
 }
 
 fn git_run(path: &Path, args: &[&str]) -> Result<()> {
-    run_command(Command::new("git").arg("-C").arg(path).args(args))
+    run_command(git_at(path).args(args))
 }
 
 fn run_command(cmd: &mut Command) -> Result<()> {

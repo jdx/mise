@@ -114,6 +114,8 @@ fn main() -> ExitCode {
         return exit::status(code);
     }
     install_panic_hook();
+    // While this is the only thread, and before anything below can start a command.
+    mise_util::user_go::hand_on();
     if cli::Cli::exit_early_for_unchanged_hook_env(&early_args) {
         return ExitCode::SUCCESS;
     }
@@ -232,7 +234,8 @@ fn handle_err(err: Report) -> jdx_err::Result<()> {
     if exit::requested_exit_code(&err).is_some() {
         return Err(err);
     }
-    if err.is_broken_pipe() {
+    // Not `err.is_broken_pipe()`: a connection or a command that breaks a pipe is a failure.
+    if mise_util::output::is_output_closed(&err) {
         return Ok(());
     }
     if is_interrupted_io_error(&err) {

@@ -686,3 +686,57 @@ async fn test_cached_text_is_kept_apart_by_tool_scope() {
         );
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_download_gives_up_on_a_trickling_server_with_alternatives() {
+    let _guard = set_test_http_retries(3);
+    let port = spawn_trickling_server().await;
+    let url = format!("http://127.0.0.1:{port}/artifact");
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("artifact");
+    let options = DownloadOptions {
+        slow_window: Some(Duration::from_millis(100)),
+        ..DownloadOptions::with_alternatives()
+    };
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        trickling_client().download_file_linked_with_options(
+            &url,
+            &destination,
+            &HeaderMap::new(),
+            None,
+            None,
+            options,
+        ),
+    )
+    .await
+    .expect("kept waiting for a server that trickles")
+    .unwrap_err();
+
+    assert!(err.to_string().contains("gave up on"), "{err:#}");
+    assert!(!destination.exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_download_with_alternatives_makes_one_attempt() {
+    let _guard = set_test_http_retries(3);
+    let (port, count) = spawn_canned_server(vec![server_error_response(), ok_response()]).await;
+    let url = format!("http://127.0.0.1:{port}/artifact");
+    let dir = tempfile::tempdir().unwrap();
+    let client = Client::new(Duration::from_secs(2), ClientKind::Http).unwrap();
+
+    client
+        .download_file_linked_with_options(
+            &url,
+            &dir.path().join("artifact"),
+            &HeaderMap::new(),
+            None,
+            None,
+            DownloadOptions::with_alternatives(),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}

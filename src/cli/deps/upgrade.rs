@@ -89,7 +89,11 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// Select pip explicitly to update the versions pinned in requirements files.
 /// pip finds the releases for files that you write yourself. pip-compile or uv
 /// write theirs again, and uv does so without pip.
+/// Use --all to run every provider the project has something for, except
+/// kubernetes and pip, whose files can be copies or examples.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
+/// List providers in upgrade_providers under [deps] to run those, and no others,
+/// when you name none.
 /// Looks for each manifest and lockfile together in the current directory.
 /// Go updates go.mod and go.sum together, with workspace mode disabled.
 /// Bundler, Cargo, Go, Poetry and uv run in the mise environment. The npm provider uses embedded
@@ -98,19 +102,54 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 ///
 /// Aube writes npm v3 and pnpm v9 lockfiles. Updating an older lockfile can
 /// make it unreadable by older clients such as npm 6.
-#[derive(Debug, usage_rs::Args)]
+#[derive(Debug, Clone, Default, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
-    example("mise deps upgrade", help = "Update all supported lockfiles here"),
+    example(
+        "mise deps upgrade",
+        help = "Update all supported lockfiles here, or what upgrade_providers lists"
+    ),
     example(
         "mise deps upgrade npm",
         help = "Update the JavaScript lockfile with embedded aube"
     ),
-    example("mise deps upgrade uv", help = "Update only uv.lock")
+    example("mise deps upgrade uv", help = "Update only uv.lock"),
+    example(
+        "mise deps upgrade --all --bump --dry-run",
+        help = "Preview updates from every provider the project uses"
+    )
 )]
 pub(super) struct DepsUpgrade {
     /// Update only this provider
     provider: Option<String>,
+
+    /// Run every provider that has something to update in this project
+    ///
+    /// Covers the lockfiles found without it, custom providers, and the
+    /// providers that otherwise have to be named, such as docker,
+    /// github-actions and terraform. Leaves out kubernetes and pip, which
+    /// still have to be named, since a project can hold manifests and
+    /// requirements files that are not its own to update.
+    ///
+    /// Options apply to the providers that take them: one with nothing to
+    /// bump updates as it does without --bump. When a minimum release age is
+    /// set, a provider that cannot enforce it is skipped with a warning.
+    /// Everything is planned before a file is changed, so an update that
+    /// cannot be planned leaves the project as it was.
+    ///
+    /// Runs them all, whatever upgrade_providers under [deps] lists.
+    #[usage(
+        long,
+        conflicts = [
+            "provider",
+            "package",
+            "exclude_package",
+            "allowed_version",
+            "age_exclude",
+            "json"
+        ]
+    )]
+    all: bool,
 
     /// Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
     ///
@@ -123,7 +162,8 @@ pub(super) struct DepsUpgrade {
 
     /// Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
     ///
-    /// Requires an explicit provider. Keeps bare Cargo requirements, and any in
+    /// Requires an explicit provider, --all, or upgrade_providers under [deps]. With the
+    /// last two, providers with nothing to bump update as usual. Keeps bare Cargo requirements, and any in
     /// pyproject.toml and a Gemfile, that already accept the new release. Skips
     /// path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges.
     /// Bundler runs the Gemfile to find the releases, and Poetry and uv can
@@ -170,7 +210,13 @@ pub(super) struct DepsUpgrade {
     #[usage(skip)]
     without_breaking: bool,
 
-    /// Take only the releases that fix an advisory, as `--pr-security` does.
+    /// One of the providers `upgrade_providers` lists: it writes nothing itself,
+    /// since the others are planned first.
+    #[usage(skip)]
+    listed: bool,
+
+    /// Take only the releases that fix an advisory, as an `[upgrade_prs]`
+    /// group does on the days its schedule leaves out.
     #[usage(skip)]
     security: bool,
 
@@ -194,8 +240,8 @@ pub(super) struct DepsUpgrade {
     /// (lockfiles and the files a custom provider declares, plus the manifests
     /// --bump edits, composer.lock, the files nuget, maven, gradle, docker, kubernetes, helm, github-actions and
     /// terraform edit, flake.lock, or the commits git-submodule records) to
-    /// the `mise/deps-<provider>` branch, or `mise/deps` without a provider
-    /// (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
+    /// the `mise/deps-<provider>` branch, `mise/all-deps` with --all, or
+    /// `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
     /// a pull request against the current branch (`--pr-base`). A change to any
     /// other tracked file stops the pull request, and new files it does not own
     /// are left out. The package managers and commands it runs do not see the
@@ -217,7 +263,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long, conflicts = ["dry_run", "json"])]
     pr: bool,
 
-    /// Branch to push the update to [default: mise/deps-<provider>, or mise/deps without a provider]
+    /// Branch to push the update to [default: mise/deps-<provider>, mise/all-deps with --all, or mise/deps]
     ///
     /// A custom provider whose name has a slash needs one.
     #[usage(long, requires = "pr", value_name = "BRANCH")]
@@ -265,6 +311,7 @@ impl DepsUpgrade {
             title: self.pr_title.take(),
         });
         let provider = self.provider.clone();
+        let all = self.all;
         let dry_run = self.dry_run;
         // `mise deps --dry-run upgrade --pr` sets dry_run after parsing, past
         // the flag conflict, so check again before anything runs.
@@ -280,8 +327,19 @@ impl DepsUpgrade {
         if pr.is_some() {
             mise_util::sandbox::hide_environment_from_children()?;
         }
+        // Before anything is updated, as it fails on a table this mise cannot read.
+        let release_notes = match pr {
+            Some(_) => Some(crate::cli::upgrade_groups::release_notes(
+                &*Config::get().await?,
+            )?),
+            None => None,
+        };
         // A preview, or a run that already wrote its edits, has nothing left.
-        let Some(upgrades) = self.prepare().await? else {
+        let prepared = match all {
+            true => Some(self.prepare_all().await?),
+            false => self.prepare().await?,
+        };
+        let Some(upgrades) = prepared else {
             return Ok(());
         };
         let Some(pr) = pr else {
@@ -295,6 +353,8 @@ impl DepsUpgrade {
                 bail!("pass --pr-branch for the {name} provider, whose name has a slash")
             }
             (None, Some(name)) => format!("mise/deps-{name}"),
+            // Not `mise/deps-all`, which a custom provider named `all` has.
+            (None, None) if all => "mise/all-deps".into(),
             (None, None) => "mise/deps".into(),
         };
         let opts = crate::cli::upgrade_pr::PrOptions {
@@ -323,16 +383,132 @@ impl DepsUpgrade {
             fixup_authors: vec![],
             published: Default::default(),
             automerge: false,
-            release_notes: None,
+            automerge_breaking: false,
+            release_notes,
         };
         crate::cli::upgrade_pr::run(&opts, async { Ok(()) })
             .await
             .map(drop)
     }
 
+    /// Plans the update of every provider the project has something for, so
+    /// that one that cannot be planned stops the command before any writes.
+    async fn prepare_all(self) -> Result<Upgrades> {
+        planner::ensure_allowed()?;
+        let root = dunce::canonicalize(".")?;
+        let has_cutoff = planner::cutoff(&self)?.is_some();
+        let mut upgrades = Upgrades::default();
+        for found in group::found_for_all(&root).await? {
+            let name = found.provider;
+            if has_cutoff && !found.release_age {
+                warn!(
+                    "skipping {name}, which cannot enforce a minimum release age; to update it anyway, run `mise deps upgrade {name} --minimum-release-age 0s`"
+                );
+                continue;
+            }
+            let mut one = self.clone();
+            one.bump &= found.bump;
+            if !group::excludes_paths(&name) {
+                one.exclude_path.clear();
+            }
+            one.provider = Some(name.clone());
+            let planned = Box::pin(one.prepare())
+                .await
+                .wrap_err_with(|| format!("planning {name} updates"))?;
+            upgrades.extend(planned.unwrap_or_default())?;
+        }
+        upgrades.check_custom_files()?;
+        upgrades.check_submodule_files()?;
+        if self.pr {
+            upgrades.check_locked_submodules()?;
+        }
+        // Custom providers plan again when they run. A preview only does that.
+        if !self.dry_run && upgrades.custom.iter().any(|p| p.refresh().is_none()) {
+            let (env, remove) = group::child_env(self.pr).await?;
+            for provider in &upgrades.custom {
+                provider
+                    .planned(&env, &remove)
+                    .wrap_err_with(|| format!("planning {} updates", provider.name()))?;
+            }
+        }
+        for name in planner::found_only_by_name(&root) {
+            info!("--all leaves {name} out; run `mise deps upgrade {name}` to update it");
+        }
+        Ok(upgrades)
+    }
+
     /// Discovers and plans the update. Returns what is left to run, or
     /// nothing when this was a preview or the update is already written.
-    async fn prepare(mut self) -> Result<Option<Upgrades>> {
+    async fn prepare(self) -> Result<Option<Upgrades>> {
+        if self.provider.is_none() {
+            planner::ensure_allowed()?;
+            let config = Config::get().await?;
+            let root = dunce::canonicalize(".")?;
+            if let Some(names) = custom::listed(&config, &root)? {
+                return Box::pin(self.prepare_listed(names)).await;
+            }
+        }
+        self.prepare_one().await
+    }
+
+    /// Plans the update of each provider in `names`, as if the command named it,
+    /// and puts them together. Nothing is written until all of them are planned. A
+    /// package manager or `run` command has no plan, and can still fail later.
+    async fn prepare_listed(self, names: Vec<String>) -> Result<Option<Upgrades>> {
+        // These are about the packages or the output of one provider.
+        let flags = [
+            ("--package", !self.package.is_empty()),
+            ("--exclude-package", !self.exclude_package.is_empty()),
+            ("--exclude-path", !self.exclude_path.is_empty()),
+            ("--allowed-version", !self.allowed_version.is_empty()),
+            ("--age-exclude", !self.age_exclude.is_empty()),
+            ("--json", self.json),
+        ];
+        if let Some((flag, _)) = flags.iter().find(|(_, given)| *given) {
+            bail!("{flag} requires a provider, also when [deps] has upgrade_providers");
+        }
+        let names: indexmap::IndexSet<String> = names.into_iter().collect();
+        let mut upgrades = None;
+        for name in &names {
+            let one = Self {
+                provider: Some(name.clone()),
+                listed: true,
+                ..self.clone()
+            };
+            let planned = one
+                .prepare_one()
+                .await
+                .wrap_err_with(|| format!("{name}, from upgrade_providers in [deps]"))?;
+            if let Some(planned) = planned {
+                upgrades
+                    .get_or_insert_with(Upgrades::default)
+                    .extend(planned)?;
+            }
+        }
+        if names.is_empty() {
+            return Ok(Some(Upgrades::default()));
+        }
+        if let Some(upgrades) = &mut upgrades {
+            upgrades.check_owners()?;
+            if self.pr {
+                upgrades.check_locked_submodules()?;
+            }
+            if !self.dry_run && !self.pr {
+                let root = dunce::canonicalize(".")?;
+                for links in upgrades.planned.iter().filter_map(Planned::gitlinks) {
+                    submodules::check_unmoved(&root, links)?;
+                }
+            }
+            if self.dry_run {
+                // Their changes have been printed.
+                upgrades.planned.clear();
+            }
+        }
+        Ok(upgrades.filter(|upgrades| !self.dry_run || !upgrades.is_empty()))
+    }
+
+    /// `prepare` for the provider the command names, or for the detected ones.
+    async fn prepare_one(mut self) -> Result<Option<Upgrades>> {
         let planner = self.provider.as_deref().and_then(planner::find);
         if !self.exclude_path.is_empty() && !planner.is_some_and(|p| p.takes().exclude_path) {
             bail!("--exclude-path requires {}", planner::excluding_paths());
@@ -348,6 +524,10 @@ impl DepsUpgrade {
             bail!("--allowed-version requires the cargo or npm provider");
         }
         if let Some(planner) = planner {
+            // The other providers in the list can have something to bump.
+            if self.listed && !planner.takes().bump {
+                self.bump = false;
+            }
             if !self.age_exclude.is_empty() && !planner.takes().release_age {
                 bail!("--age-exclude does not apply to {}", planner.name());
             }
@@ -392,7 +572,8 @@ impl DepsUpgrade {
             && let Some(provider) = upgrades.custom.first_mut()
         {
             if provider.refresh().is_some() {
-                if self.json || self.bump || !self.package.is_empty() || !limits.is_empty() {
+                let bump = self.bump && !self.listed;
+                if self.json || bump || !self.package.is_empty() || !limits.is_empty() {
                     bail!(
                         "upgrade.run does not support --json, --bump, --package or --exclude-package"
                     );
@@ -408,6 +589,12 @@ impl DepsUpgrade {
                     breaking: None,
                     limits,
                 };
+                // It plans again when it applies. A plan that fails has to do so
+                // here, before the other providers in the list write anything.
+                if self.listed && !self.dry_run {
+                    let (env, remove) = group::child_env(self.pr).await?;
+                    provider.planned(&env, &remove)?;
+                }
             }
             return Ok(Some(upgrades));
         }
@@ -427,7 +614,9 @@ impl DepsUpgrade {
         }
         if self.bump {
             if !self.provider.as_deref().is_some_and(bumps) {
-                bail!("--bump requires the cargo, npm, go, bundler, uv or poetry provider")
+                bail!(
+                    "--bump requires --all or the cargo, npm, go, bundler, uv or poetry provider, or upgrade_providers under [deps]"
+                )
             }
             let lock = &mut locks[0];
             let go = lock.provider == "go";
@@ -469,7 +658,8 @@ impl DepsUpgrade {
             for change in &changes {
                 miseprintln!("{change}");
             }
-            if self.dry_run {
+            // A preview of several providers also checks that they fit together.
+            if self.dry_run && !self.all && !self.listed {
                 return Ok(None);
             }
             if changes.is_empty() {
@@ -1155,6 +1345,128 @@ impl Upgrades {
     pub(in crate::cli) fn is_empty(&self) -> bool {
         self.locks.is_empty() && self.custom.is_empty() && self.planned.is_empty()
     }
+
+    /// Refuses two updates of which one writes a file that the other uses. Files
+    /// that both only read, as uv and Poetry do pyproject.toml, are fine.
+    fn check_owners(&self) -> Result<()> {
+        // What each update writes and what it only reads.
+        let mut uses: Vec<(Vec<&PathBuf>, Vec<&PathBuf>)> = vec![];
+        for lock in &self.locks {
+            uses.push((lock.outputs().collect(), vec![&lock.manifest]));
+        }
+        for provider in &self.custom {
+            uses.push((provider.files.iter().collect(), vec![]));
+        }
+        for planned in &self.planned {
+            let (mut writes, mut reads) = (planned.edited(), planned.inputs());
+            if let Some(lock) = planned.lock() {
+                writes.extend(lock.outputs());
+                reads.push(&lock.manifest);
+            }
+            uses.push((writes, reads));
+        }
+        let mut written = BTreeSet::new();
+        let mut read = BTreeSet::new();
+        for (writes, reads) in uses {
+            let canonical = |paths: Vec<&PathBuf>| -> Result<BTreeSet<PathBuf>> {
+                let paths = paths.into_iter().map(|path| Ok(dunce::canonicalize(path)?));
+                paths.collect()
+            };
+            let (writes, reads) = (canonical(writes)?, canonical(reads)?);
+            let taken = writes
+                .iter()
+                .find(|path| written.contains(*path) || read.contains(*path))
+                .or_else(|| reads.iter().find(|path| written.contains(*path)));
+            if let Some(path) = taken {
+                bail!("multiple upgrade providers use {}", path.display());
+            }
+            written.extend(writes);
+            read.extend(reads);
+        }
+        self.check_submodule_files()
+    }
+
+    /// Refuses an update that uses a file in a submodule that another one moves,
+    /// since its new commit can change any file in it.
+    fn check_submodule_files(&self) -> Result<()> {
+        let links = self.planned.iter().filter_map(Planned::gitlinks).flatten();
+        let links = links.map(|(path, _)| path).collect::<Vec<_>>();
+        if links.is_empty() {
+            return Ok(());
+        }
+        let root = dunce::canonicalize(".")?;
+        let locks = self.planned.iter().filter_map(Planned::lock);
+        let locks = locks.chain(&self.locks);
+        let files = locks
+            .flat_map(|lock| lock.outputs().chain([&lock.manifest]))
+            .chain(self.custom.iter().flat_map(|provider| &provider.files))
+            .chain(self.planned.iter().flat_map(Planned::edited))
+            .chain(self.planned.iter().flat_map(Planned::inputs));
+        for file in files {
+            let file = dunce::canonicalize(file)?;
+            if let Some(path) = links.iter().find(|path| file.starts_with(root.join(path))) {
+                bail!(
+                    "{} is in the submodule {}, which another upgrade provider moves",
+                    file.display(),
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses to move a submodule for a pull request when a lockfile in the same
+    /// one covers packages in it. The checkout keeps the old commit there, which
+    /// the package manager would lock.
+    fn check_locked_submodules(&self) -> Result<()> {
+        let links = self.planned.iter().filter_map(Planned::gitlinks).flatten();
+        let links = links.map(|(path, _)| path).collect::<Vec<_>>();
+        if links.is_empty() {
+            return Ok(());
+        }
+        let root = dunce::canonicalize(".")?;
+        let planned = self.planned.iter().filter_map(Planned::lock);
+        for lock in self.locks.iter().chain(planned) {
+            for manifest in lock.manifests(&root)? {
+                let manifest = dunce::canonicalize(manifest)?;
+                let inside = |path: &&&PathBuf| manifest.starts_with(root.join(path));
+                if let Some(path) = links.iter().find(inside) {
+                    bail!(
+                        "{} covers packages in the submodule {}, so one pull request cannot update both; run `mise deps upgrade git-submodule --pr` on its own, and the {} provider once that is merged",
+                        lock.lockfile.display(),
+                        path.display(),
+                        lock.provider
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a custom provider's file that another update reads or writes.
+    /// Custom providers write first, and the others would then stop halfway.
+    fn check_custom_files(&self) -> Result<()> {
+        let planned = self.planned.iter();
+        let locks = planned.clone().filter_map(Planned::lock);
+        let locks = locks.chain(&self.locks);
+        let mut used: BTreeSet<PathBuf> = locks
+            .flat_map(|lock| [&lock.manifest, &lock.lockfile])
+            .chain(planned.flat_map(|p| p.edited().into_iter().chain(p.inputs())))
+            .filter_map(|path| dunce::canonicalize(path).ok())
+            .collect();
+        for provider in &self.custom {
+            for file in &provider.files {
+                if !used.insert(file.clone()) {
+                    bail!(
+                        "{} and another upgrade provider use {}; run `mise deps upgrade <provider>` for each provider instead of --all",
+                        provider.name(),
+                        file.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One package or reference a planned update moves.
@@ -1308,6 +1620,7 @@ impl Planned {
             PlannedEdit::Files(files, gitlinks) => {
                 bump::check_links(&self.links)?;
                 bump::commit(files)?;
+                // Without a pull request, `run_all` has moved them.
                 if let Some((root, _)) = pr {
                     submodules::stage(root, gitlinks)?;
                 }
@@ -1533,23 +1846,36 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
             lock.find_fixes().await;
         }
     }
-    let mut owned = BTreeSet::new();
-    // uv and Poetry have the same manifest, which neither writes here.
-    let manifests: BTreeSet<_> = locks.iter().map(|lock| &lock.manifest).collect();
-    for path in manifests
-        .into_iter()
-        .chain(locks.iter().map(|lock| &lock.lockfile))
-        .chain(custom.iter().flat_map(|provider| provider.files.iter()))
-    {
-        if !owned.insert(dunce::canonicalize(path)?) {
-            bail!("multiple upgrade providers use {}", path.display());
-        }
-    }
-    Ok(Upgrades {
+    let upgrades = Upgrades {
         locks,
         custom,
         planned: Vec::new(),
-    })
+    };
+    upgrades.check_owners()?;
+    Ok(upgrades)
+}
+
+/// Whether the project lists the providers that run when the command names none.
+pub(in crate::cli) async fn has_listed() -> Result<bool> {
+    planner::ensure_allowed()?;
+    let config = Config::get().await?;
+    Ok(custom::listed(&config, &dunce::canonicalize(".")?)?.is_some())
+}
+
+/// What `mise deps upgrade` without a provider updates, for `mise upgrade --deps`:
+/// what is left to run, or nothing when the preview has been printed.
+pub(in crate::cli) async fn prepare_default(
+    minimum_release_age: Option<String>,
+    dry_run: bool,
+    pr: bool,
+) -> Result<Option<Upgrades>> {
+    let opts = DepsUpgrade {
+        minimum_release_age,
+        dry_run,
+        pr,
+        ..Default::default()
+    };
+    opts.prepare().await
 }
 
 pub(in crate::cli) async fn update(upgrades: &Upgrades, dry_run: bool) -> Result<()> {
@@ -1585,6 +1911,14 @@ pub(in crate::cli) async fn run_all(
     pr: Option<(&Path, &BTreeSet<PathBuf>)>,
 ) -> Result<Option<(PathBuf, String)>> {
     let mut verified = None;
+    if pr.is_none() {
+        // A lockfile can lock packages in a submodule, so it needs the new commit.
+        let root = dunce::canonicalize(".")?;
+        let links = upgrades.planned.iter().filter_map(Planned::gitlinks);
+        for links in links.filter(|links| !links.is_empty()) {
+            submodules::apply(&root, links)?;
+        }
+    }
     let (after_bump, locks): (Vec<_>, Vec<_>) = (upgrades.locks.iter().cloned())
         .partition(|lock| upgrades.planned.iter().any(|p| p.goes_before(lock)));
     if !locks.is_empty() || !upgrades.custom.is_empty() {

@@ -4,7 +4,7 @@ use jdix_lib::nix::catalog::{self, InstallRecord, Shard};
 use jdx_err::{Result, ensure, err};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
     Automatic,
     Hosted,
@@ -40,11 +40,17 @@ impl Source {
 }
 
 #[cfg(nix_store)]
+mod absence;
+#[cfg(nix_store)]
 mod native;
+#[cfg(nix_store)]
+pub(super) use absence::{Absence, Noted};
 #[cfg(all(test, nix_store))]
 pub(super) use native::fallback_error;
 #[cfg(nix_store)]
-pub(super) use native::{explain_not_built, is_build, left_out, not_known, to_build, unfree};
+pub(super) use native::{
+    Immovable, explain_not_built, is_build, left_out, not_known, to_build, unfree,
+};
 
 enum Record {
     Indexed(Box<InstallRecord>),
@@ -73,6 +79,61 @@ pub(super) struct Output {
     /// them, since its derivation can only be evaluated with the same ones.
     #[cfg(nix_store)]
     unfree: Vec<jdix_lib::nix::nixpkgs::Unfree>,
+    /// The output that the name stands for, if this is another one and no lockfile entry
+    /// decided. See [Output::or_named].
+    #[cfg(nix_store)]
+    named: Option<native::Named>,
+    /// Why this is not the output that the name stands for, if mise could not find out.
+    #[cfg(nix_store)]
+    not_named: Option<String>,
+}
+
+/// What the cache's list of files says about each of `outputs`: whether it shows a program, or
+/// none if there is no list. Asks only once for each in this run, also if that fails, so that all
+/// platforms of a lockfile entry get the same answer.
+#[cfg(nix_store)]
+async fn shown_programs(outputs: &[Output]) -> Result<Vec<Option<bool>>> {
+    use super::hosted::Failure;
+    use std::collections::HashMap;
+    type Answers = HashMap<String, Result<Option<bool>, Failure>>;
+    static ANSWERS: std::sync::LazyLock<tokio::sync::Mutex<Answers>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut answers = ANSWERS.lock().await;
+    let mut shown = Vec::new();
+    for tool in outputs.iter().filter_map(Output::tool) {
+        let path = &tool.output().record().store_path;
+        if !answers.contains_key(path) {
+            let asked = path.clone();
+            let list = look_up(move || super::install::lists_program(&asked));
+            answers.insert(path.clone(), list.await.map_err(Failure::from));
+        }
+        shown.push(answers[path].clone()?);
+    }
+    Ok(shown)
+}
+
+/// Run `ask` on a thread that may block.
+#[cfg(nix_store)]
+async fn look_up<T: Send + 'static>(ask: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    let answer = answer(tokio::task::spawn_blocking(ask)).await;
+    // While another tool is being installed, an interrupt also ends the downloads of this one,
+    // and mise then only waits for that tool.
+    if answer.is_err() {
+        mise_util::wind_down::wait_for_exit().await;
+    }
+    answer
+}
+
+/// The result of `task`. Nothing cancels it but the end of mise, for example after Ctrl+C. That
+/// is no failure to report, so then this never returns.
+#[cfg(nix_store)]
+async fn answer<T>(
+    task: impl Future<Output = Result<Result<T>, tokio::task::JoinError>>,
+) -> Result<T> {
+    match task.await {
+        Err(err) if err.is_cancelled() => std::future::pending().await,
+        answer => answer?,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -239,9 +300,25 @@ impl Output {
         locked: Option<&PlatformInfo>,
         _suggest: bool,
     ) -> Result<Self> {
+        Self::fetch_unless(name, platform, version, locked, _suggest, None).await
+    }
+
+    /// Like [Self::fetch], but fail with [Noted] instead of evaluating nixpkgs if `_absent` is
+    /// the message that it does not have the tool. The hosted index is asked as usual.
+    pub(super) async fn fetch_unless(
+        name: &str,
+        platform: &str,
+        version: &str,
+        locked: Option<&PlatformInfo>,
+        _suggest: bool,
+        _absent: Option<String>,
+    ) -> Result<Self> {
         let source = Source::configured()?;
         #[cfg(nix_store)]
         if native::replay(source, locked)? {
+            if let Some(message) = _absent {
+                return Err(Noted(message).into());
+            }
             let output = native::evaluate(name, platform, Some(version), locked, _suggest).await?;
             return Ok(output.with_build(is_build(locked)));
         }
@@ -258,6 +335,11 @@ impl Output {
         let result = Self::fetch_with(name, platform, automatic, locked, select).await;
         #[cfg(nix_store)]
         if automatic && native::fallback(&result) {
+            if let Some(message) = _absent
+                && !(result.as_ref()).is_err_and(|e| e.is::<super::hosted::Unavailable>())
+            {
+                return Err(Noted(message).into());
+            }
             let output = native::evaluate(name, platform, Some(version), None, _suggest)
                 .await
                 .map_err(native::fallback_error);
@@ -308,10 +390,10 @@ impl Output {
                 (false, false) => Request::Exact,
             };
             let name = name.to_owned();
-            tokio::task::spawn_blocking(move || {
+            look_up(move || {
                 super::hosted::lookup(&name, system, request, |shard| read(&name, platform, shard))
             })
-            .await?
+            .await
         }
         #[cfg(not(nix_store))]
         {
@@ -437,6 +519,10 @@ impl Output {
             build: false,
             #[cfg(nix_store)]
             unfree: Vec::new(),
+            #[cfg(nix_store)]
+            named: None,
+            #[cfg(nix_store)]
+            not_named: None,
         })
     }
 
@@ -459,15 +545,14 @@ impl Output {
         };
         let path = man.record().store_path.clone();
         let metadata = root.map(|root| super::install::metadata(root, &self));
-        let available =
-            tokio::task::spawn_blocking(move || super::install::is_available(&path, metadata))
-                .await?
-                .map_err(|error| {
-                    error.wrap_err(format!(
-                        "cannot find out whether nix:{} has man pages to install",
-                        self.name()
-                    ))
-                })?;
+        let available = look_up(move || super::install::is_available(&path, metadata))
+            .await
+            .map_err(|error| {
+                error.wrap_err(format!(
+                    "cannot find out whether nix:{} has man pages to install",
+                    self.name()
+                ))
+            })?;
         if !available {
             debug!(
                 "nix:{} is installed without man pages: {}",
@@ -551,8 +636,7 @@ impl Output {
         };
         let path = tool.output().record().store_path.clone();
         let fetch = super::install::transport();
-        let missing =
-            tokio::task::spawn_blocking(move || super::install::is_missing(fetch, &path)).await??;
+        let missing = look_up(move || super::install::is_missing(fetch, &path)).await?;
         Ok(self.with_build(missing))
     }
 
@@ -560,6 +644,95 @@ impl Output {
     #[cfg(nix_store)]
     pub(super) fn unfree_names(&self) -> Vec<String> {
         self.unfree.iter().map(|p| p.name.clone()).collect()
+    }
+
+    /// Whether the name stands for another output than this one, and no lockfile entry decided.
+    #[cfg(nix_store)]
+    pub(super) fn has_choice(&self) -> bool {
+        self.named.is_some()
+    }
+
+    /// Select the output that the name stands for, as `nc` of libressl for netcat, if the cache
+    /// shows a program in it for each platform that has the package and can be in the lockfile
+    /// entry. So one entry has the same output for all, whatever the order they are locked in.
+    /// With `build`, an output that the cache does not have is fine, too, since mise can build it.
+    /// Only for a new selection: a lockfile entry keeps the output it has.
+    #[cfg(nix_store)]
+    pub(super) async fn or_named(mut self, build: bool) -> Result<Self> {
+        let Some(named) = self.named.take() else {
+            return Ok(self);
+        };
+        let select = |tool: &std::sync::Arc<jdix_lib::nix::nixpkgs::Tool>, platform| {
+            native::from_tool(tool.clone(), platform, None, self.url.clone(), None)
+        };
+        let mut own = select(&named.own, self.platform)?;
+        own.unfree.clone_from(&self.unfree);
+        let deciding = named.deciding(build);
+        let everywhere = (deciding.iter())
+            .map(|on| select(&on.named, on.platform))
+            .collect::<Result<Vec<_>>>()?;
+        let defaults = (deciding.iter())
+            .map(|on| select(&on.default, on.platform))
+            .collect::<Result<Vec<_>>>()?;
+        let was_installed = |output: &Self| {
+            super::roots::installation_root(output, true)
+                .is_ok_and(|root| super::install::metadata(&root, output).is_file())
+        };
+        let record = named.own.output().record();
+        let default = |mut output: Self, reason: String| {
+            // [Self::warn_ignored_output] says it for a name with an output in it.
+            if let Some(tool) = output.tool()
+                && tool.ignored_output().is_none()
+            {
+                warn_once!(
+                    "nix:{} stands for the output `{}` of its package. {reason}, so it uses the \
+                     default output `{}` on every platform",
+                    record.attr,
+                    record.output,
+                    tool.output().record().output
+                );
+            }
+            output.not_named = Some(reason);
+            output
+        };
+        if super::install::is_offline() {
+            // It was installed before, so it has a program.
+            if everywhere.iter().any(was_installed) {
+                return Ok(own);
+            }
+            let reason = "mise cannot check offline whether that has a program";
+            return Ok(default(self, reason.into()));
+        }
+        let shown = match shown_programs(&everywhere).await {
+            Ok(shown) => shown,
+            // These may need no download, so they can go on working without the cache.
+            Err(_) if everywhere.iter().any(was_installed) => return Ok(own),
+            Err(error) if defaults.iter().any(was_installed) => {
+                let reason = format!("mise cannot find out whether that has a program ({error:#})");
+                return Ok(default(self, reason));
+            }
+            Err(error) => return Err(error),
+        };
+        let is_confirmed = |shown: &Option<bool>| *shown == Some(true) || build && shown.is_none();
+        if named.unknown.is_empty() && shown.iter().all(is_confirmed) {
+            return Ok(own);
+        }
+        if named.unknown.is_empty() && shown.iter().all(|shown| *shown == Some(false)) {
+            debug!(
+                "nix:{}: the output {} has no program",
+                record.attr, record.output
+            );
+        } else {
+            let unconfirmed: Vec<_> = (everywhere.iter().zip(&shown))
+                .filter(|(_, shown)| !is_confirmed(shown))
+                .map(|(output, _)| output.platform)
+                .chain(named.unknown.iter().copied())
+                .collect();
+            let platforms = unconfirmed.join(", ");
+            let reason = format!("mise cannot see a program in that for {platforms}");
+            return Ok(default(self, reason));
+        }
+        Ok(self)
     }
 
     /// The package, if it was selected by evaluating nixpkgs.
@@ -620,11 +793,17 @@ impl Output {
     }
 
     /// Say that the name of a new selection asks for another output than the one that mise
-    /// installs, as `openssl.dev` does.
+    /// installs, as `openssl.dev` does, or that the user surely means another package.
     #[cfg(nix_store)]
     pub(super) fn warn_ignored_output(&self, dry_run: bool) {
-        if let Some(message) = self.ignored_output(dry_run) {
+        if let Some(message) = native::unlikely(self.name()) {
             warn_once!("{message}");
+        }
+        if let Some(message) = self.ignored_output(dry_run) {
+            match &self.not_named {
+                Some(reason) => warn_once!("{message}: {reason}"),
+                None => warn_once!("{message}"),
+            }
         }
     }
 
@@ -676,14 +855,19 @@ impl Output {
             info.is_some_and(
                 |p| p.checksum == expected.checksum && (p.url.is_none() || p.url == expected.url)
             ),
-            "mise.lock must match the Nix catalog checksum and any supplied cache URL for nix:{}@{} on {}",
-            self.name(),
+            "mise.lock must match the Nix catalog checksum and any supplied cache URL for \
+             nix:{name}@{} on {}. To correct it, run `mise lock nix:{name}`",
             self.version(),
-            self.platform
+            self.platform,
+            name = self.name()
         );
         ensure!(
             info.and_then(|p| p.nix_record.as_deref()) == Some(self.identity.as_str()),
-            "mise.lock Nix record is missing or differs from the verified selection"
+            "mise.lock Nix record is missing or differs from the verified selection for \
+             nix:{name}@{} on {}. To correct it, run `mise lock nix:{name}`",
+            self.version(),
+            self.platform,
+            name = self.name()
         );
         // The catalog has no man pages. A later mise may lock them for its rows, so ignore
         // that there, as earlier versions do.
@@ -691,9 +875,11 @@ impl Output {
         ensure!(
             matches!(self.record, Record::Indexed(_))
                 || info.and_then(|p| p.nix_man.as_ref()) == self.man.as_ref(),
-            "the man pages in mise.lock differ from the verified selection for nix:{}@{}",
-            self.name(),
-            self.version()
+            "the man pages in mise.lock differ from the verified selection for nix:{name}@{} on {}. \
+             To correct it, run `mise lock nix:{name}`",
+            self.version(),
+            self.platform,
+            name = self.name()
         );
         Ok(())
     }

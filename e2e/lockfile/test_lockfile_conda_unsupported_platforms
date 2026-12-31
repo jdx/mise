@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+
+# A conda package that its channel builds for this platform and not for others is
+# locked where it has a build, and the others go in unsupported_platforms. One
+# that can't be solved for another platform is left out there with a warning.
+# Neither may stop the installs of other tools, and so every `mise exec`.
+
+export MISE_LOCKFILE=1
+# The harness pins lockfile_mode to merge, where a platform that fails to resolve
+# is only a debug message. It is an error in the default mode.
+unset MISE_LOCKFILE_MODE
+
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) HOST=linux-x64 SUBDIR=linux-64 OTHER=macos-arm64 ;;
+  Linux-aarch64) HOST=linux-arm64 SUBDIR=linux-aarch64 OTHER=macos-arm64 ;;
+  Darwin-arm64) HOST=macos-arm64 SUBDIR=osx-arm64 OTHER=linux-x64 ;;
+  Darwin-x86_64) HOST=macos-x64 SUBDIR=osx-64 OTHER=linux-x64 ;;
+  *)
+    echo "Skipping on $(uname -s)-$(uname -m)"
+    exit 0
+    ;;
+esac
+export SUBDIR
+
+CHANNEL_ROOT="$TMPDIR/conda-channel"
+mkdir -p "$CHANNEL_ROOT"
+start_http_server --dir "$CHANNEL_ROOT" --handler - <<'PY'
+import hashlib
+import io
+import json
+import os
+import tarfile
+from pathlib import Path
+
+HOST = os.environ["SUBDIR"]
+SUBDIRS = ["linux-64", "linux-aarch64", "osx-64", "osx-arm64", "win-64", "noarch"]
+packages = {subdir: {} for subdir in SUBDIRS}
+for subdir, name, depends in [
+    # built for this platform only
+    (HOST, "host-only", []),
+    # installs anywhere by its own subdir, but needs a package that does not
+    ("noarch", "needs-host-only", ["host-only"]),
+    ("noarch", "anywhere", []),
+]:
+    archive_name = f"{name}-1.0.0-0.tar.bz2"
+    files = {f"bin/{name}": f"#!/bin/sh\necho {name}\n".encode()}
+    index = {
+        "name": name,
+        "version": "1.0.0",
+        "build": "0",
+        "build_number": 0,
+        "depends": depends,
+        "subdir": subdir,
+    }
+    paths = [{
+        "_path": path,
+        "path_type": "hardlink",
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "size_in_bytes": len(content),
+    } for path, content in files.items()]
+    metadata = {
+        "info/index.json": json.dumps(index).encode(),
+        "info/paths.json": json.dumps({"paths_version": 1, "paths": paths}).encode(),
+        "info/files": ("\n".join(files) + "\n").encode(),
+    }
+    archive_path = Path("channel") / subdir / archive_name
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive_path, "w:bz2") as archive:
+        for path, content in {**files, **metadata}.items():
+            info = tarfile.TarInfo(path)
+            info.size = len(content)
+            info.mode = 0o755 if path.startswith("bin/") else 0o644
+            archive.addfile(info, io.BytesIO(content))
+    data = archive_path.read_bytes()
+    packages[subdir][archive_name] = {
+        **index,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size": len(data),
+    }
+
+for subdir in SUBDIRS:
+    path = Path("channel") / subdir / "repodata.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "info": {"subdir": subdir},
+        "packages": packages[subdir],
+        "packages.conda": {},
+        "removed": [],
+        "repodata_version": 1,
+    }))
+
+
+class Handler(TestHandler):
+    pass
+PY
+export MISE_CONDA_CHANNEL="http://127.0.0.1:$HTTP_PORT/channel"
+
+echo "=== another tool installs, and the missing builds are recorded ==="
+cat <<TOML >mise.toml
+[tools]
+"conda:host-only" = "latest"
+TOML
+echo >mise.lock
+assert "mise exec -- host-only" "host-only"
+cat <<TOML >>mise.toml
+"conda:anywhere" = "latest"
+TOML
+assert "mise exec -- anywhere" "anywhere"
+assert "mise exec -- host-only" "host-only"
+assert_contains "cat mise.lock" "[tools.\"conda:host-only\".\"platforms.$HOST\"]"
+assert_not_contains "cat mise.lock" "[tools.\"conda:host-only\".\"platforms.$OTHER\"]"
+assert_contains "grep unsupported_platforms -A8 mise.lock" "\"$OTHER\""
+assert_contains "cat mise.lock" "[tools.\"conda:anywhere\".\"platforms.$OTHER\"]"
+
+echo "=== mise lock agrees, and warns only about a platform it was asked for ==="
+assert_not_contains "mise lock 2>&1" "WARN"
+assert_succeed "mise lock --check"
+assert_contains "mise lock --platform $OTHER 2>&1" "host-only"
+
+echo "=== a platform that is locked already is not replaced when its build is gone ==="
+cat <<TOML >mise.toml
+[tools]
+"conda:host-only" = "latest"
+TOML
+# An md5 is too weak to reuse the entry, so the channel is asked again.
+cat <<TOML >mise.lock
+lockfile_version = 5
+
+[[tools."conda:host-only"]]
+version = "1.0.0"
+backend = "conda:host-only"
+specifiers = ["latest"]
+
+[tools."conda:host-only".options]
+channel = "$MISE_CONDA_CHANNEL"
+
+[tools."conda:host-only"."platforms.$OTHER"]
+checksum = "md5:00000000000000000000000000000000"
+url = "$MISE_CONDA_CHANNEL/noarch/host-only-1.0.0-0.tar.bz2"
+conda_deps = []
+TOML
+cp mise.lock mise.lock.before
+assert_fail "mise lock --platform $OTHER" "host-only@1.0.0 has no build for $OTHER"
+assert_succeed "cmp mise.lock.before mise.lock"
+
+echo "=== a version the channel does not have is still an error ==="
+cat <<TOML >mise.toml
+[tools]
+"conda:host-only" = "9.9.9"
+TOML
+rm mise.lock
+assert_fail "mise lock --platform $OTHER" "failed to solve host-only for $OTHER"
+
+echo "=== a failed solve for another platform is a warning after an install ==="
+cat <<TOML >mise.toml
+[tools]
+"conda:needs-host-only" = "latest"
+TOML
+echo >mise.lock
+assert_contains "mise install 2>&1" "needs-host-only@1.0.0 is not in the lockfile for"
+cat <<TOML >>mise.toml
+"conda:anywhere" = "latest"
+TOML
+rm -rf "$MISE_DATA_DIR/installs/conda-anywhere"
+assert "mise exec -- anywhere" "anywhere"
+assert "mise exec -- needs-host-only" "needs-host-only"
+assert_contains "cat mise.lock" "[tools.\"conda:needs-host-only\".\"platforms.$HOST\"]"
+assert_not_contains "cat mise.lock" "[tools.\"conda:needs-host-only\".\"platforms.$OTHER\"]"
+# It may only be the channel's packages of today, so it is not recorded as
+# having no build, and `mise lock` still fails.
+assert_not_contains "cat mise.lock" "unsupported_platforms"
+assert_fail "mise lock --platform $OTHER" "failed to solve needs-host-only for $OTHER"

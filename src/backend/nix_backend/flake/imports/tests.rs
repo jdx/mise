@@ -88,9 +88,11 @@ fn approved_generator_replays_only_the_pinned_source_offline() -> Result<()> {
         .path()
         .join("nix-local-pins")
         .read_dir()?
-        .next()
+        .map(|entry| entry.map(|entry| entry.path()))
+        // Not the record beside it.
+        .find(|path| path.as_ref().is_ok_and(|path| path.extension().is_none()))
         .unwrap()?;
-    fs::write(pin.path(), "corrupt")?;
+    fs::write(pin, "corrupt")?;
     assert!(plan(true).is_err());
     assert_eq!(fs::read_dir(project.path())?.count(), 1);
     Ok(())

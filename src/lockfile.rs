@@ -4121,9 +4121,8 @@ impl Lockfile {
         let parent = target
             .parent()
             .ok_or_else(|| err!("lockfile path has no parent: {}", display_path(&target)))?;
-        let mut tmp = tempfile::NamedTempFile::with_prefix_in(".mise.lock.", parent)?;
+        let mut tmp = lockfile_tmp(parent, &target)?;
         tmp.as_file_mut().write_all(content.as_bytes())?;
-        apply_lockfile_permissions(&tmp, &target)?;
         tmp.as_file().sync_all()?;
         Ok(Some(PreparedWrite {
             tmp: Some(tmp),
@@ -5502,9 +5501,15 @@ pub(crate) fn is_local_config(path: &Path) -> bool {
     filename.contains(".local.")
 }
 
+/// [`environment_in_name`] of a config with a lockfile of its own for that environment. One
+/// with a dot in the environment's name shares `mise.lock`.
+pub(crate) fn extract_env_from_config_path(path: &Path) -> Option<String> {
+    environment_in_name(path).filter(|env| !env.contains('.'))
+}
+
 /// Extracts environment name from config filename
 /// e.g., "mise.test.toml" -> Some("test"), "mise.test.local.toml" -> Some("test"), "mise.toml" -> None
-pub(crate) fn extract_env_from_config_path(path: &Path) -> Option<String> {
+pub(crate) fn environment_in_name(path: &Path) -> Option<String> {
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -5526,12 +5531,14 @@ pub(crate) fn extract_env_from_config_path(path: &Path) -> Option<String> {
     let env = ["mise.", ".mise.", "config."]
         .iter()
         .find_map(|prefix| stem.strip_prefix(prefix))?;
-    (!env.is_empty() && !env.contains('.') && env != "local").then(|| env.to_string())
+    (!env.is_empty() && env != "local").then(|| env.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockfileUpdateMode {
     Normal,
+    /// Like `Normal`, for `mise install`, which changes no tool.
+    Install,
     AllowLocked,
 }
 
@@ -7739,6 +7746,9 @@ pub enum LockResolutionStatus {
     Unreachable,
     /// The answer of the source could not be used, see [`crate::errors::NotKnown`].
     NotKnown,
+    /// What the tool needs can't be installed together there, see
+    /// [`crate::errors::Unsolvable`]. An error for `mise lock`, a warning after an install.
+    Unsolvable,
 }
 
 /// Tools with no build for a platform the user asked for by name
@@ -8014,7 +8024,9 @@ pub async fn resolve_tool_lock_info(
                 (Err(e.to_string()), options, BTreeMap::new())
             }
             Err(e) => {
-                if error_is_fatal == LockResolutionStatus::Optional {
+                if e.is::<crate::errors::Unsolvable>() {
+                    error_is_fatal = LockResolutionStatus::Unsolvable;
+                } else if error_is_fatal == LockResolutionStatus::Optional {
                     if e.is::<crate::errors::Unreachable>() {
                         error_is_fatal = LockResolutionStatus::Unreachable;
                     } else if e.is::<crate::errors::NotKnown>() {
@@ -10574,25 +10586,32 @@ fn handle_lockfile_read_error(err: Report, lockfile_path: &Path) -> Lockfile {
     Lockfile::default()
 }
 
-#[cfg(unix)]
-fn apply_lockfile_permissions(tmp: &tempfile::NamedTempFile, target: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+/// A temporary file in `parent` to replace `target` with. It gets the mode that `target` has, or
+/// if that is new, the one the umask leaves, where `tempfile` alone would let only the owner read
+/// it.
+fn lockfile_tmp(parent: &Path, target: &Path) -> Result<tempfile::NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".mise.lock.");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
 
-    match fs::metadata(target) {
-        Ok(metadata) => {
-            let mode = metadata.permissions().mode();
-            tmp.as_file()
-                .set_permissions(fs::Permissions::from_mode(mode))?;
+        match fs::metadata(target) {
+            Ok(metadata) => {
+                let tmp = builder.tempfile_in(parent)?;
+                // Not when it is created, where the umask would apply.
+                tmp.as_file().set_permissions(metadata.permissions())?;
+                return Ok(tmp);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                builder.permissions(fs::Permissions::from_mode(0o666));
+            }
+            Err(err) => return Err(err.into()),
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn apply_lockfile_permissions(_tmp: &tempfile::NamedTempFile, _target: &Path) -> Result<()> {
-    Ok(())
+    #[cfg(not(unix))]
+    let _ = target;
+    Ok(builder.tempfile_in(parent)?)
 }
 
 fn persist_lockfile_tmp(mut tmp: tempfile::NamedTempFile, target: &Path) -> Result<()> {

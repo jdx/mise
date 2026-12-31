@@ -403,6 +403,14 @@ fn install<'a>(config: &Config, tools: impl Iterator<Item = &'a str>) -> Result<
     Ok(())
 }
 
+/// Whether `arbitre`, or jactionlint, can update actions without relocking them:
+/// arbitre 3.3.0 or newer.
+fn can_skip_relock(mut arbitre: Command) -> bool {
+    let help = arbitre.args(["update", "--help"]).stderr(Stdio::null());
+    help.output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("--no-relock"))
+}
+
 /// Runs `update`, arbitre, which edits the workflows of its directory. It fails
 /// on an action whose releases arbitre could not verify.
 fn run(tool: &str, mut update: Command) -> Result<()> {
@@ -637,8 +645,6 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         return Ok(Plan::default());
     }
     inputs.sort();
-    // Exclude actions.lock until the final selection. Otherwise arbitre
-    // would relock every candidate through the gh extension before filtering.
     if !command("git").args(["init", "-q"]).status()?.success() {
         bail!("could not initialize a temporary Git repository");
     }
@@ -657,6 +663,20 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     } else {
         "arbitre"
     };
+    // arbitre reads actions.lock to keep the tags it covers. An older one would also
+    // relock every candidate through the gh extension before they are filtered, so
+    // that one does not see it and pins commits.
+    // Read once: the tags it keeps are only right with the lockfile that is relocked.
+    let locked = match lock.try_exists()? {
+        true => Some(std::fs::read_to_string(&lock)?),
+        false => None,
+    };
+    let sees_lock = locked.is_some() && can_skip_relock(command(tool));
+    if let Some(text) = locked.as_ref().filter(|_| sees_lock) {
+        let copy = work.join(LOCK);
+        std::fs::create_dir_all(copy.parent().expect("project file"))?;
+        std::fs::write(copy, text)?;
+    }
     let policy = configs.iter().min_by_key(|(path, _)| {
         CONFIGS
             .iter()
@@ -669,6 +689,9 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         // names a commit still gets a commit. The project's policy can ask for it.
         if !opts.keep_tags {
             update.arg("--freeze");
+        }
+        if sees_lock {
+            update.arg("--no-relock");
         }
         if let Some((path, _)) = policy {
             let mut arg = std::ffi::OsString::from("--config-file=");
@@ -789,8 +812,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         }
         plan.edit(root, &path, before, after);
     }
-    if !opts.dry_run && !plan.changes.is_empty() && root.join(LOCK).try_exists()? {
-        let original = std::fs::read_to_string(root.join(LOCK))?;
+    if let Some(original) = locked.filter(|_| !opts.dry_run && !plan.changes.is_empty()) {
         std::fs::write(work.join(LOCK), &original)?;
         for args in [
             &["--no-interactive", "--no-narrow"][..],

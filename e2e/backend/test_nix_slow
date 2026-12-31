@@ -30,6 +30,8 @@ TOML
 mise install --locked
 assert_contains "mise x -- jq --version" "jq-1.8.2"
 assert "find '$MISE_NIX_ROOT' -maxdepth 1 -type d -name '??' | wc -l" "1"
+# The copy says which version of the relocation rules made it.
+assert_matches "cat '$(mise where nix:jq@1.8.2)/.mise-nix/.mise-transform'" "^[1-9][0-9]*$"
 # A detached version slot can survive the store it points to.
 slot=$(mise where nix:jq@1.8.2)
 mv "$slot/bin" "$slot/old-bin"
@@ -65,3 +67,20 @@ cat >mise.toml <<'TOML'
 TOML
 MISE_OFFLINE=0 mise install
 assert_succeed "test -d '$(mise where nix:fd)/share'"
+
+# Names in the pinned nixpkgs that stand for another output than `bin` or `out`. cargo-edit
+# declares a main program that it does not have.
+rm -f mise.lock
+export MISE_OFFLINE=0 MISE_NIX_INDEX=nixpkgs
+cat >mise.toml <<'TOML'
+[tools]
+"nix:netcat" = "latest"
+"nix:dnsutils" = "latest"
+"nix:cargo-edit" = "latest"
+TOML
+assert_contains "mise install 2>&1" "nix:cargo-edit has no program cargo-edit, although nixpkgs says so. It has cargo-add, "
+# It prints its usage with status 1.
+assert_contains "(mise x -- nc -h 2>&1 || true)" "usage: nc"
+assert_contains "mise x -- dig -v 2>&1" "DiG"
+assert_contains "mise x -- cargo-add add --version" "cargo-edit-add"
+assert_contains "mise x nix:dig -- dig -v 2>&1" "DiG"

@@ -27,7 +27,7 @@ use crate::env_diff::{
 };
 use crate::hash::hash_to_str;
 use crate::shell::Shell;
-use crate::toolset::certificates;
+use crate::toolset::{certificates, fonts, nixpkgs_env};
 use crate::{dirs, duration, env, file, hooks, watch_files};
 
 pub mod replay;
@@ -1103,6 +1103,7 @@ pub(crate) fn get_watch_files(
 
 /// gets a hash of all MISE_ environment variables, of pitchfork's variables that the exported
 /// daemon URLs are built from, and on macOS of what chooses the TLS certificates
+/// and fonts of programs from nixpkgs
 fn get_mise_env_vars_hashed() -> String {
     let env_vars: Vec<(&String, &String)> = env::PRISTINE_ENV
         .deref()
@@ -1114,14 +1115,19 @@ fn get_mise_env_vars_hashed() -> String {
     // one leaves out a variable that mise's own `[env]` exported.
     let proxy_env = crate::daemons::urls::PROXY_ENV.map(|key| env::var(key).ok());
     // mise takes back its own choice for programs from nixpkgs once the user makes one.
-    let certificates = cfg!(target_os = "macos").then(|| {
+    let fallbacks = cfg!(target_os = "macos").then(|| {
         (
-            certificates::only_system_file(),
-            certificates::has_nixpkgs_list(),
-            certificates::CHOSEN_BY.map(|key| env::PRISTINE_ENV.get(key)),
+            [
+                certificates::only_system_file(),
+                certificates::has_nixpkgs_list(),
+            ],
+            [fonts::needs_file(), fonts::has_file()],
+            nixpkgs_env::chosen_by()
+                .map(|key| env::PRISTINE_ENV.get(key))
+                .collect::<Vec<_>>(),
         )
     });
-    hash_to_str(&(env_vars, proxy_env, certificates))
+    hash_to_str(&(env_vars, proxy_env, fallbacks))
 }
 
 pub fn clear_old_env_patches(shell: &dyn Shell) -> EnvDiffPatches {

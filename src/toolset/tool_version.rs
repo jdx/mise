@@ -108,6 +108,8 @@ pub struct ToolVersion {
     pub(crate) lockfile_platforms: LockPlatforms,
     /// Platforms mise.lock records this version has no build for.
     pub lock_unsupported_platforms: BTreeSet<String>,
+    /// See [`Retained::use_absence_notes`](crate::lockfile::generate::Retained).
+    pub use_absence_notes: bool,
     pub install_path: Option<PathBuf>,
     /// The HTTP backend should treat `install_path` as the final destination
     /// rather than a `<tool>/<version>` path. Used by install-into.
@@ -258,6 +260,7 @@ impl ToolVersion {
             lock_platforms: Default::default(),
             lockfile_platforms: Default::default(),
             lock_unsupported_platforms: Default::default(),
+            use_absence_notes: false,
             install_path: None,
             install_path_is_exact: false,
             install_path_is_explicit: false,
@@ -927,7 +930,10 @@ impl ToolVersion {
     }
 
     pub(crate) fn install_env(&self) -> IndexMap<String, EnvValue> {
-        self.request.options().core.install_env
+        let mut env = self.request.options().core.install_env;
+        // Only mise sets it.
+        env.shift_remove(mise_util::user_go::HANDED_ON);
+        env
     }
 
     pub(crate) fn runtime_path(&self) -> PathBuf {
@@ -1641,32 +1647,17 @@ impl ToolVersion {
         // If date filter is active and exact version not found, check without filter.
         // Explicit pinned versions like "22.5.0" should not be filtered by date.
         if let Some(before) = opts.before_date {
-            let all_versions = backend
-                .list_versions_matching_with_selection_options(
-                    config,
-                    v,
-                    selection_opts,
-                    None,
-                    false,
-                )
-                .await?;
             let bare = |s: &str| s.strip_prefix(['v', 'V']).unwrap_or(s).to_string();
-            if let Some(m) = all_versions
-                .iter()
-                .find(|m| *m == v)
-                .or_else(|| all_versions.iter().find(|m| bare(m) == bare(v)))
-            {
-                // Exact match exists but was filtered by date - use it anyway
-                return Ok(m.clone());
-            }
             // Nothing matched because the cutoff hid every candidate. Returning
             // the request text would hand a prefix like `1` to the installer as
-            // if it were a version.
+            // if it were a version. This comes before the lookup without the
+            // cutoff, which may verify the releases it finds: one that is too
+            // new must not fail the resolution with a bad signature.
             let hidden = backend
                 .versions_hidden_by_before_date(config, v, before, Some(selection_opts))
                 .await
                 .unwrap_or_default();
-            if !hidden.is_empty() {
+            if !hidden.is_empty() && !hidden.iter().any(|m| bare(&m.version) == bare(v)) {
                 return Err(Self::no_versions_found(
                     config,
                     backend,
@@ -1677,6 +1668,23 @@ impl ToolVersion {
                     Some(selection_opts),
                 )
                 .await);
+            }
+            let all_versions = backend
+                .list_versions_matching_with_selection_options(
+                    config,
+                    v,
+                    selection_opts,
+                    None,
+                    false,
+                )
+                .await?;
+            if let Some(m) = all_versions
+                .iter()
+                .find(|m| *m == v)
+                .or_else(|| all_versions.iter().find(|m| bare(m) == bare(v)))
+            {
+                // Exact match exists but was filtered by date - use it anyway
+                return Ok(m.clone());
             }
         }
         Ok(v.to_string())

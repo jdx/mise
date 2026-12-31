@@ -11,14 +11,10 @@ use crate::git::Git;
 use super::super::upgrade_groups;
 use super::super::upgrade_pr::{DEFAULT_BRANCH, REBASE_MARKER};
 
-/// The weekly schedule of an upgrade workflow, which runs every group.
+/// When an upgrade workflow runs without a `schedule` in `[upgrade_prs]`.
 const WEEKLY: &str = "0 6 * * 1";
-/// Every day, of which Monday runs all groups and the others the
-/// `--daily-group` ones.
+/// When it runs with one: mise then picks what each day updates.
 const DAILY: &str = "0 6 * * *";
-/// Every day after the one above, for `--daily-security`. It is another time so
-/// that a run can tell the two apart.
-const SECURITY: &str = "30 6 * * *";
 
 /// GitHub's page for a new token, with the access upgrade pull requests need.
 const TOKEN_URL: &str = "https://github.com/settings/personal-access-tokens/new?name=mise-upgrade&contents=write&pull_requests=write&workflows=write";
@@ -34,9 +30,10 @@ const TOKEN_URL: &str = "https://github.com/settings/personal-access-tokens/new?
 /// With --upgrade-pr, the workflow instead runs `mise upgrade --pr` every Monday
 /// and on manual dispatch, through jdx/mise-action/upgrade. That opens pull requests for the project's tools, each
 /// package manager's dependencies, GitHub Actions and Docker images, or for the
-/// `[upgrade_prs]` groups when mise.toml has some, and --daily-group runs some
-/// groups on the other days too. --daily-security adds a daily run that only
-/// updates packages with a known vulnerability. With --task, for a mise.toml without groups,
+/// `[upgrade_prs]` groups when mise.toml has some. With a `schedule` there, it
+/// runs every day, and mise updates the groups whose day it is and looks for
+/// security fixes for the others, except those with `security = false`. With --task,
+/// which ignores `schedule` and runs every week, for a mise.toml without groups,
 /// it keeps one pull request open with the newest versions of the tools
 /// instead, and of the dependencies with --deps, which the task must pass
 /// before it is opened or updated.
@@ -60,7 +57,7 @@ const TOKEN_URL: &str = "https://github.com/settings/personal-access-tokens/new?
     ),
     example(
         "mise generate github-action --upgrade-pr --write",
-        help = "Save a weekly workflow that opens upgrade pull requests as .github/workflows/mise-upgrade.yml"
+        help = "Save a scheduled workflow that opens upgrade pull requests as .github/workflows/mise-upgrade.yml"
     )
 )]
 pub(super) struct GithubAction {
@@ -95,14 +92,6 @@ pub(super) struct GithubAction {
     /// pull requests and workflows write access does both.
     #[usage(long, requires = "upgrade_pr", value_name = "SECRET")]
     token_secret: Option<String>,
-    /// Also run the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them, on the other days of the week (repeatable)
-    #[usage(long, requires = "upgrade_pr", value_name = "GLOB")]
-    daily_group: Vec<String>,
-    /// Also run every day for packages with a known vulnerability only, which get pull requests of their own
-    ///
-    /// That run is `mise upgrade --pr --pr-security`.
-    #[usage(long, requires = "upgrade_pr")]
-    daily_security: bool,
 }
 
 impl GithubAction {
@@ -123,7 +112,8 @@ impl GithubAction {
             let has_groups = declared.as_ref().is_some_and(|d| d.has_groups());
             // --task asks for one pull request, and only groups are listed.
             dashboard = self.task.is_none() && declared.as_ref().is_some_and(|d| d.dashboard());
-            self.generate_upgrade_pr(prefix, has_groups, dashboard)?
+            let scheduled = declared.as_ref().is_some_and(|d| d.is_scheduled());
+            self.generate_upgrade_pr(prefix, has_groups, dashboard, scheduled)?
         } else {
             self.generate()?
         };
@@ -211,12 +201,14 @@ jobs:
     /// fix to it needs no new workflow. `prefix` is the branch prefix
     /// `[upgrade_prs]` sets, when mise.toml has that table, and `has_groups`
     /// whether the table has groups. `dashboard` says whether the runs keep a
-    /// dependency dashboard, which is an issue.
+    /// dependency dashboard, which is an issue, and `scheduled` whether
+    /// `[upgrade_prs]` says which days groups run.
     fn generate_upgrade_pr(
         &self,
         prefix: Option<&str>,
         has_groups: bool,
         dashboard: bool,
+        scheduled: bool,
     ) -> jdx_err::Result<String> {
         let name = self.name();
         if has_groups && (self.deps || self.task.is_some()) {
@@ -230,12 +222,8 @@ jobs:
             Some(_) => None,
             None => Some(prefix.unwrap_or(DEFAULT_BRANCH_PREFIX)),
         };
-        if prefix.is_none() && !self.daily_group.is_empty() {
-            bail!("--daily-group runs groups, and --task asks for one pull request; drop one");
-        }
-        if prefix.is_none() && self.daily_security {
-            bail!("--daily-security runs groups, and --task asks for one pull request; drop one");
-        }
+        // --task has one pull request, which no group's schedule is for.
+        let scheduled = scheduled && prefix.is_some();
         // Another token publishes, so the workflow's own only reads. mise keeps
         // the publishing one from the tools it runs, and the action gives them
         // this one.
@@ -287,59 +275,12 @@ jobs:
         }
         let ticked = format!("- [x] {REBASE_MARKER}");
         let branch = quote(&escape_filter(&default_branch()));
-        let cron = if self.daily_group.is_empty() {
-            WEEKLY
-        } else {
-            // The action takes a comma-separated list, and runs every group on
-            // Mondays.
-            let mut globs = vec![];
-            for list in &self.daily_group {
-                let split = crate::cli::upgrade_groups::split_globs(list);
-                if split.is_empty() || split.iter().any(|glob| glob.contains(['\n', '\r'])) {
-                    bail!("--daily-group {list:?} names no group");
-                }
-                if let Some(glob) = split.iter().find(|glob| glob.contains(',')) {
-                    bail!(
-                        "--daily-group {glob:?}: a glob with a comma cannot go in the workflow; name each group instead"
-                    );
-                }
-                globs.extend(split);
-            }
-            let globs = globs.join(",");
-            let input = match self.daily_security {
-                // The action would take only these groups on the run for advisories.
-                true => {
-                    if globs.contains("}}") || globs.contains("${{") {
-                        bail!(
-                            "--daily-group {globs:?}: a glob with `}}}}` or `${{{{` cannot go in the workflow with --daily-security"
-                        );
-                    }
-                    format!(
-                        "${{{{ github.event.schedule != {} && {} || '' }}}}",
-                        quote(SECURITY),
-                        quote(&globs)
-                    )
-                }
-                false => globs,
-            };
-            inputs.push(("daily_groups", quote(&input)));
-            DAILY
-        };
-        let security = match self.daily_security {
-            true => {
-                inputs.push((
-                    "args",
-                    format!(
-                        "${{{{ github.event.schedule == {} && '--pr-security' || '' }}}}",
-                        quote(SECURITY)
-                    ),
-                ));
-                format!(
-                    "\n    # Only packages with a known vulnerability.\n    - cron: \"{SECURITY}\""
-                )
-            }
-            false => String::new(),
-        };
+        let cron = if scheduled { DAILY } else { WEEKLY };
+        if scheduled {
+            // Someone who starts the workflow wants the updates now.
+            let every = "${{ github.event_name == 'workflow_dispatch' && '*' || '' }}";
+            inputs.push(("groups", every.to_string()));
+        }
         let with = match inputs.is_empty() {
             true => String::new(),
             false => std::iter::once("\n        with:".to_string())
@@ -356,7 +297,7 @@ jobs:
 on:
   workflow_dispatch:
   schedule:
-    - cron: "{cron}"{security}
+    - cron: "{cron}"
   # Merging one upgrade pull request can leave others with conflicts, which a
   # push to the default branch redoes.
   push:
@@ -408,8 +349,9 @@ jobs:
 
 /// The remote's default branch as the clone recorded it, or else `main`.
 fn default_branch() -> String {
-    Command::new("git")
-        .args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+    let mut cmd = Command::new("git");
+    crate::git::without_nix_libraries(&mut cmd);
+    cmd.args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
         .output()
         .ok()
         .filter(|out| out.status.success())

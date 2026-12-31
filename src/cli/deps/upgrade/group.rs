@@ -15,7 +15,7 @@ use super::go_majors::MajorPlan;
 use super::known::Known;
 use super::limits::Limits;
 use super::pins::Pin;
-use super::planner::Planner;
+use super::planner::{Planner, Wanted};
 use super::{
     DepsUpgrade, Planned, PlannedChange, PlannedEdit, ProjectLock, Upgrades, bump, custom,
     discover, pins, planner, poetry, publishing_token_vars, uv,
@@ -224,7 +224,13 @@ pub(in crate::cli) struct Found {
 /// groups run: package managers with a manifest and a lockfile, the project's
 /// own `[deps.<name>.upgrade]` providers, and the ones that plan ahead.
 pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
-    find(root, None).await
+    find(root, Wanted::Own).await
+}
+
+/// The providers `mise deps upgrade --all` runs at `root`: the same ones, and
+/// what they update only when named, such as images without a version to pin.
+pub(super) async fn found_for_all(root: &Path) -> Result<Vec<Found>> {
+    find(root, Wanted::All).await
 }
 
 /// Those of the providers `named` by groups that have something to take at `root`,
@@ -233,11 +239,11 @@ pub(in crate::cli) async fn found_by_name(
     root: &Path,
     named: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
-    let found = find(root, Some(named)).await?;
+    let found = find(root, Wanted::Named(named)).await?;
     Ok(found.into_iter().map(|found| found.provider).collect())
 }
 
-async fn find(root: &Path, named: Option<&BTreeSet<String>>) -> Result<Vec<Found>> {
+async fn find(root: &Path, wanted: Wanted<'_>) -> Result<Vec<Found>> {
     let config = Config::get().await?;
     let custom = custom::found(&config, root).await?;
     // A project's own provider for a lockfile updates it instead.
@@ -267,7 +273,7 @@ async fn find(root: &Path, named: Option<&BTreeSet<String>>) -> Result<Vec<Found
         release_age: plans,
     }));
     found.extend(
-        planner::found(root, named, owned)?
+        planner::found(root, wanted, owned)?
             .into_iter()
             .map(|(name, takes)| Found {
                 provider: name.to_string(),
@@ -494,6 +500,13 @@ pub(in crate::cli) async fn refreshable_names(
         security: false,
     });
     Ok(Some(planner::names(planner, &opts).await?))
+}
+
+/// Whether a group without `bump` can take some of `provider`'s packages. Only
+/// npm lockfiles are refreshed as a whole; a command of the project's either
+/// plans by name or has no names to take.
+pub(in crate::cli) fn refreshes_some(provider: &str) -> bool {
+    provider != "npm"
 }
 
 /// The names a group with `bump` takes `provider`'s packages by, where they
@@ -723,13 +736,21 @@ fn locked_gems(lockfile: &str) -> BTreeSet<String> {
 /// The environment a provider's own commands plan in: the project's tools and
 /// [env], without the token that publishes the pull request.
 pub(in crate::cli) async fn planning_env() -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
+    child_env(true).await
+}
+
+/// The project's tools and [env], without the token that publishes the pull
+/// request when the update is for one.
+pub(super) async fn child_env(pr: bool) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
     let config = Config::get().await?;
     let ts = ToolsetBuilder::new().build(&config).await?;
     let (mut env, mut remove) = ts.env_with_path_and_removals(&config).await?;
-    // A project .npmrc can send a token to its registry.
-    for key in publishing_token_vars() {
-        env.remove(&key);
-        remove.insert(key);
+    if pr {
+        // A project .npmrc can send a token to its registry.
+        for key in publishing_token_vars() {
+            env.remove(&key);
+            remove.insert(key);
+        }
     }
     Ok((env, remove))
 }
@@ -737,6 +758,7 @@ pub(in crate::cli) async fn planning_env() -> Result<(BTreeMap<String, String>, 
 fn options(req: &Request) -> DepsUpgrade {
     DepsUpgrade {
         provider: Some(req.provider.clone()),
+        all: false,
         minimum_release_age: req.minimum_release_age.clone(),
         bump: req.bump,
         package: match &req.selection {
@@ -755,6 +777,7 @@ fn options(req: &Request) -> DepsUpgrade {
             false => vec![],
         },
         json: false,
+        listed: false,
         dry_run: req.dry_run,
         // Keeps the token that publishes the pull request from the tools
         // planning runs, such as arbitre.
@@ -1356,7 +1379,7 @@ async fn plan_bump(
     if req.breaking == Some(true) && !packages.iter().any(|package| package.breaking) {
         for name in packages.iter().map(|package| &package.name).unique() {
             warn!(
-                "no breaking update for {name}: it needs another package to move with it, and breaking = \"separate\" keeps them apart"
+                "no breaking update for {name}: it needs another package to move with it, which the group updates in another pull request"
             );
         }
     }
@@ -1532,7 +1555,7 @@ fn merge_files(
         }
         *now = diffy::merge(&before, now, &after).map_err(|_| {
             err!(
-                "two updates change the same lines of {}; put them in separate groups",
+                "two updates change the same lines of {}; put them in separate groups or upgrade one provider at a time",
                 path.display()
             )
         })?;

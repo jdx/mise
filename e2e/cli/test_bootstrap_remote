@@ -43,7 +43,7 @@ cat >fakebin/ssh <<'EOF'
 printf '%s\n' "$*" >>"$SSH_LOG"
 while test "$#" -gt 0; do
   case "$1" in
-  -o | -p | -i | -S)
+  -o | -p | -i | -S | -F)
     shift 2
     ;;
   -tt | -T)
@@ -410,3 +410,45 @@ assert_succeed "mise bootstrap remote --host ad-hoc.test --source source --remot
 assert_fail "mise bootstrap remote cache stale --dry-run --yes"
 assert_fail "grep example.test $ssh_log"
 assert_fail "grep -- -invalid $ssh_log"
+
+# ssh_config is passed to every ssh as -F: the top-level one, relative to the config file that
+# sets it, for inventory hosts and --host; a host's own replaces it, and the flag replaces both.
+mkdir -p sshproject/sub
+cat >sshproject/mise.toml <<TOML
+[bootstrap.remote]
+ssh_config = "ssh_config"
+
+[bootstrap.remote.hosts.alias]
+host = "alias"
+remote_mise = "$mise_bin"
+
+[bootstrap.remote.hosts.own]
+host = "own"
+ssh_config = "own_config"
+TOML
+touch sshproject/ssh_config sshproject/own_config sshproject/flag_config
+cd sshproject/sub || exit 1
+: >"$ssh_log"
+assert_succeed "mise bootstrap remote alias --source . --dry-run --yes"
+assert_contains "cat $ssh_log" "-F $(dirname "$PWD")/ssh_config"
+assert_contains "cat $ssh_log" "-O exit"
+# no call, the ones to the control connection included, reads the default config
+# (a logged remote command can span lines, so look only at the ones that start a call)
+assert_fail "grep -E '^(-o ConnectTimeout|-F|-S)' $ssh_log | grep -vF -- '-F $(dirname "$PWD")/ssh_config '"
+
+: >"$ssh_log"
+assert "mise bootstrap remote exec --host other -- echo hi" "hi"
+assert_contains "cat $ssh_log" "-F $(dirname "$PWD")/ssh_config"
+: >"$ssh_log"
+assert "mise bootstrap remote exec own -- echo hi" "hi"
+assert_contains "cat $ssh_log" "-F $(dirname "$PWD")/own_config"
+: >"$ssh_log"
+assert "mise bootstrap remote exec own -F ../flag_config -- echo hi" "hi"
+assert_contains "cat $ssh_log" "flag_config"
+assert "mise bootstrap remote exec own -F /dev/null -- echo hi" "hi"
+assert_not_contains "cat $ssh_log" "own_config"
+
+: >"$ssh_log"
+assert_fail_contains "mise bootstrap remote alias --ssh-config missing --dry-run --yes 2>&1" "SSH config file does not exist"
+assert_fail_contains "mise bootstrap remote exec alias --ssh-config missing -- true 2>&1" "SSH config file does not exist"
+assert "cat $ssh_log" ""

@@ -12,6 +12,7 @@ shell completions for commands that active tools provide, keyed by the command; 
 - `completions.<key>.shells` (`string[]`): the shells the command prints a script for; every shell mise completes in when omitted; or shells to load the script in, all four when omitted.
 - `completions.<key>.env` (`table`): environment variables set only for the command that prints the script, in which {shell} stands for the shell as in `run`; they replace a variable of the same name in the environment mise runs it in, apart from PATH, which mise sets.
 - `completions.<key>.env.<NAME>` (`string`)
+- `completions.<key>.sources` (`string[]`): files the script depends on besides the executable, as paths or glob patterns relative to the config root: mise runs the command again when one is changed, added or removed (entries starting with `!` are excluded; use `\!` to escape a literal `!` prefix).
 - `completions.<key>.file` (`string`): script relative to the resolved executable's directory, inside the tool installation. {shell} stands for bash, zsh, fish or powershell.
 - `completions.<key>.files` (`table`): scripts by shell, each relative to the resolved executable's directory inside the tool installation.
 - `completions.<key>.files.<key>` (`string`)

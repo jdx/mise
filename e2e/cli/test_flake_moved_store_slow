@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+
+# A prepared shell names its packages by their paths in the Nix root. If they are not there
+# any more, mise prepares it again or says so. It never runs the host's programs instead.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: a flake shell needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1
+# The paths must stay short.
+short=$(mktemp -d /tmp/mn.XXXXXX)
+short=$(cd "$short" && pwd -P)
+trap 'chmod -R u+w "${short:?}" && rm -rf "${short:?}"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+mkdir -m 700 "$short/a"
+export MISE_NIX_ROOT="$short/a"
+mkdir project
+cd project || exit
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+cat >mise.toml <<'TOML'
+[flake]
+shell = "default"
+
+[tasks.which]
+run = "command -v jq"
+TOML
+
+# The host has the same program.
+mkdir ../host
+printf '#!/bin/sh\necho host\n' >../host/jq
+chmod +x ../host/jq
+PATH=$(cd ../host && pwd):$PATH
+export PATH
+
+is_ours() {
+  assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/runtime/"
+  assert_contains "mise run which" "$MISE_NIX_ROOT/runtime/"
+  assert "mise x -- sh -c 'echo 4 | jq .'" "4"
+  assert_contains "mise x --flake=. -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/runtime/"
+}
+# The prompt and a command that prepares nothing do without the shell, and say why.
+is_missed() {
+  assert_contains "mise hook-env -s bash --force 2>&1" "is not prepared"
+  assert_not_contains "mise hook-env -s bash --force 2>/dev/null" "$short"
+  assert_contains "MISE_AUTO_INSTALL=0 mise x -- jq 2>&1" "is not prepared"
+}
+
+assert_succeed "mise install"
+is_ours
+assert_contains "mise hook-env -s bash --force 2>/dev/null" "$MISE_NIX_ROOT/runtime/"
+assert_not_contains "MISE_DEBUG=1 mise x -- true 2>&1" "uses inputs in"
+
+# Moved, and back.
+mv "$short/a" "$short/b"
+export MISE_NIX_ROOT="$short/b"
+is_missed
+MISE_OFFLINE=1 is_ours
+assert_not_contains "MISE_DEBUG=1 mise x -- true 2>&1" "uses inputs in"
+mv "$short/b" "$short/a"
+export MISE_NIX_ROOT="$short/a"
+is_missed
+assert_succeed "mise install"
+is_ours
+
+# Another copy, while the first one is still there.
+cp -a "$short/a" "$short/c"
+export MISE_NIX_ROOT="$short/c"
+is_missed
+is_ours
+export MISE_NIX_ROOT="$short/a"
+
+# An open terminal notices that the shared packages are gone, with the record still there.
+(
+  host=$PATH
+  eval "$(mise hook-env -s bash --force)"
+  assert_contains "command -v jq" "$short/a/runtime/"
+  assert_empty "mise hook-env -s bash"
+  # Not with the shell's own programs.
+  export PATH=$host
+  mkdir "$short/gone"
+  chmod u+w "$short/a/runtime/i"
+  for package in "$short"/a/runtime/i/*; do
+    chmod u+w "$package"
+    mv "$package" "$short/gone"
+  done
+  assert_contains "mise hook-env -s bash 2>&1" "is not prepared"
+)
+is_missed
+is_ours
+
+# The whole root was deleted and made again.
+chmod -R u+w "${short:?}/a" && rm -rf "${short:?}/a"
+mkdir -m 700 "$short/a"
+is_missed
+is_ours

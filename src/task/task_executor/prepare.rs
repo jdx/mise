@@ -338,10 +338,15 @@ impl TaskExecutor {
             layer.mark(&mut env, &mut env_remove);
             pristine = std::borrow::Cow::Owned(layer.over(&pristine)?);
         }
-        let mut certificates = toolset.certificates(config);
-        certificates.decide(&mut env, &mut env_remove);
+        let mut fallbacks = toolset.nixpkgs_fallbacks(config);
+        fallbacks.decide(&mut env, &mut env_remove);
+        if let Some(layer) = &self.context_builder.flake {
+            fallbacks.pass_on(layer, pristine.to_mut());
+        }
         let env_for_diff = self.env_for_nested_mise_diff(&env, &nested_mise_diff_exclude_keys);
-        if let Ok(serialized) = EnvDiff::from_final_env(&pristine, &env_for_diff).serialize() {
+        let mut diff = EnvDiff::from_final_env(&pristine, &env_for_diff);
+        mise_util::user_go::note_removed(&mut diff, &pristine, &env_remove);
+        if let Ok(serialized) = diff.serialize() {
             env.insert("__MISE_DIFF".into(), serialized);
         }
 
@@ -370,7 +375,7 @@ impl TaskExecutor {
             mise_set_inherited,
             mise_env_keys,
             rendered_defaults,
-            certificates,
+            fallbacks,
         })
     }
 

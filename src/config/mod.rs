@@ -49,7 +49,7 @@ pub mod project;
 pub(crate) mod provenance;
 mod rebuild;
 pub(crate) mod remote_include;
-pub use remote_include::apply as apply_includes;
+pub use remote_include::{apply as apply_includes, describe as describe_include};
 pub(crate) use remote_include::{
     is_readable_now as include_is_readable_now, skipped_files as skipped_include_files,
 };
@@ -82,6 +82,8 @@ pub(crate) use discovery::{
 };
 use env_resolution::load_vars;
 pub(crate) use env_resolution::resolve_vars_from_config_files;
+#[cfg(nix_store)]
+pub(crate) use filenames::all_config_files;
 pub(crate) use filenames::enabled_version_filenames;
 pub use filenames::{
     ALL_CONFIG_FILES, DEFAULT_CONFIG_FILENAMES, IGNORED_CONFIG_FILES, config_paths_in_load_order,
@@ -110,13 +112,13 @@ use monorepo::{
     MONOREPO_LOCKFILE_DIRS, resolve_monorepo_config_at_root,
     warn_if_monorepo_lockfile_default_changes,
 };
-pub(crate) use rebuild::rebuild_links_and_shims;
 pub use rebuild::{
     LockedProjects, generate_lockfiles_after_changes, leave_inactive_env_lockfile,
     leave_other_backends_lockfile, lock_command, rebuild_shims_and_runtime_symlinks,
     rebuild_shims_and_runtime_symlinks_after_removal, rebuild_shims_and_runtime_symlinks_for_scope,
     rebuild_shims_and_runtime_symlinks_targeting, saved_configs_elsewhere,
 };
+pub(crate) use rebuild::{environment_by_name, rebuild_links_and_shims};
 pub(crate) use tasks::TaskPackagesDiscovered;
 pub use tasks::declared::is_declared_task_script;
 pub use tasks::definitions::TASK_INPUT_GROUP_PREFIX;
@@ -1237,6 +1239,28 @@ impl Config {
     /// The environments of a `mise_env` task's view.
     pub(crate) fn task_environments(&self) -> Option<&env::TaskEnvironments> {
         self.dir_view.as_ref()?.environments.as_ref()
+    }
+
+    /// Whether `[env]` is off in the folder of this view, and the files that its `env_file`
+    /// setting selects, also with that of a config which another one replaces.
+    #[cfg(nix_store)]
+    pub(crate) fn dotenv_files(&self) -> Result<(bool, Vec<PathBuf>)> {
+        let view = self.dir_view.clone();
+        let mut view = view.unwrap_or_else(settings::DirView::current);
+        // No config can replace the variable.
+        if env::var_os("MISE_ENV_FILE").is_none() {
+            let mut settings = Settings::clone(&Settings::get());
+            for path in self.config_files.keys() {
+                if path.extension().is_some_and(|ext| ext == "toml") {
+                    settings.env_file = Settings::parse_settings_file(path)?.env_file;
+                    let dir = view.cwd.iter();
+                    let files = dir.flat_map(|dir| settings.env_files_from(dir));
+                    view.files.extend(files);
+                }
+            }
+            view.files = view.files.into_iter().unique().collect();
+        }
+        Ok((Settings::no_env() || view.no_env, view.files))
     }
 
     pub(crate) fn is_dir_view(&self) -> bool {

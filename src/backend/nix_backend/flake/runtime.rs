@@ -2,19 +2,23 @@
 //! Execution stays separate from cache publication and holds no writer lock.
 use super::super::{gc, roots};
 use jdx_err::{Result, ensure};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 mod boot;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg_attr(target_os = "macos", path = "runtime/interrupt_macos.rs")]
 pub(super) mod interrupt;
 mod lease;
+#[cfg(target_os = "macos")]
+mod sandboxed_macos;
 
 pub(super) use lease::Lease;
 pub(in super::super) use lease::check_no_markers;
@@ -74,6 +78,26 @@ pub(super) fn download(url: &str) -> io::Result<Box<dyn Read>> {
     )))
 }
 
+/// Like [download], for the Git requests of an uncached source, such as `fetchgit` or the
+/// Git dependencies of a `Cargo.lock`. Only Git's two read-only endpoints get any.
+pub(super) fn download_git(request: &jdix_nix_build::Request<'_>) -> io::Result<Box<dyn Read>> {
+    use crate::config::{Settings, SettingsExt};
+    if Settings::get().offline() {
+        return Err(io::Error::other(
+            "downloading Git sources for a local Nix build is disabled in offline mode",
+        ));
+    }
+    super::super::install::check_wanted()?;
+    Ok(Box::new(super::super::install::Wanted(
+        super::fetches::guarded_git(request)?,
+    )))
+}
+
+/// Whether `request` is one of Git's. All others are plain downloads.
+pub(super) fn is_git(request: &jdix_nix_build::Request<'_>) -> bool {
+    request.body.is_some() || !request.headers.is_empty()
+}
+
 /// Planning options for the local builds of a project: `fetched` is what its
 /// evaluation fetched, and `inputs` comes from [super::inputs::for_plan]. What
 /// jdix cannot download itself, such as uncached npm, pnpm, Yarn 2+ and
@@ -86,7 +110,7 @@ pub(super) fn plan_options<'a>(
     inputs: Option<&'a jdix_nix_build::FetchedSources>,
 ) -> jdix_nix_build::PlanOptions<'a> {
     let options = jdix_nix_build::PlanOptions::new()
-        .with_fetches(fetched)
+        .with_fetches(fetched.sources())
         .with_fixed_builders();
     match inputs {
         Some(inputs) => options.with_inputs(inputs),
@@ -94,31 +118,191 @@ pub(super) fn plan_options<'a>(
     }
 }
 
+/// So many downloads are too many to show without `--verbose`.
+const MANY_DOWNLOADS: usize = 20;
+/// So many builds can take hours.
+const MANY_BUILDS: usize = 100;
+
 /// Say what a local plan downloads and builds before anything runs, so a
-/// long build is no surprise.
-pub(super) fn announce(plan: &jdix_nix_build::ClosurePlan) {
-    let (fetches, builds) = (plan.fetches(), plan.builds());
-    if fetches.is_empty() && builds.is_empty() {
+/// long build is no surprise. `ignored` is what mise doesn't use of the flake's `nixConfig`.
+pub(super) fn announce(plan: &jdix_nix_build::ClosurePlan, ignored: &[&str]) {
+    let work = LocalWork {
+        fetches: plan.fetches(),
+        builds: plan.builds(),
+        network: plan.network_builds(),
+    };
+    let Some(summary) = work.summary() else {
         return;
+    };
+    info!("{summary}");
+    let (shown, verbose) = work.lines();
+    for line in shown {
+        info!("  {line}");
     }
-    let mut work = Vec::new();
-    if !fetches.is_empty() {
-        work.push(format!("downloading {} by pinned hash", fetches.len()));
+    for line in verbose {
+        debug!("  {line}");
     }
-    if !builds.is_empty() {
-        work.push(format!("building {} in the sandbox", builds.len()));
+    if let Some(warning) = work.warning(super::names_caches(ignored)) {
+        warn!("{warning}");
     }
-    info!("not in the signed Nix cache: {}", work.join(" and "));
-    for drv in fetches {
-        info!("  download {drv}");
-    }
-    for drv in builds {
-        if plan.network_builds().contains(drv) {
-            info!("  build {drv} with network access, to download by pinned hash");
-        } else {
-            // Each says so when it starts.
-            debug!("  build {drv}");
+}
+
+/// The derivations of a plan that mise runs or downloads here.
+struct LocalWork<'a> {
+    fetches: &'a [String],
+    builds: &'a [String],
+    /// Those of `builds` with network access.
+    network: &'a [String],
+}
+
+impl LocalWork<'_> {
+    fn summary(&self) -> Option<String> {
+        let mut work = Vec::new();
+        if !self.fetches.is_empty() {
+            let count = with_commas(self.fetches.len());
+            work.push(format!("downloading {count} by pinned hash"));
         }
+        if !self.builds.is_empty() {
+            let count = with_commas(self.builds.len());
+            work.push(format!("building {count} in the sandbox"));
+        }
+        if work.is_empty() {
+            return None;
+        }
+        let hint = if self.has_many_downloads() {
+            ". `--verbose` lists them"
+        } else {
+            ""
+        };
+        Some(format!(
+            "not in the signed Nix cache: {}{hint}",
+            work.join(" and ")
+        ))
+    }
+
+    /// The lines to show, and those that only `--verbose` shows.
+    fn lines(&self) -> (Vec<String>, Vec<String>) {
+        let (mut shown, mut verbose) = (Vec::new(), Vec::new());
+        let downloads = self.fetches.iter().map(|drv| format!("download {drv}"));
+        if self.has_many_downloads() {
+            verbose.extend(downloads);
+        } else {
+            shown.extend(downloads);
+        }
+        for drv in self.builds {
+            if self.network.contains(drv) {
+                // Always shown: nothing else says that this one isn't cut off from the network.
+                shown.push(format!(
+                    "build {drv} with network access, to download by pinned hash"
+                ));
+            } else {
+                // Each says so when it starts.
+                verbose.push(format!("build {drv}"));
+            }
+        }
+        (shown, verbose)
+    }
+
+    fn has_many_downloads(&self) -> bool {
+        self.fetches.len() >= MANY_DOWNLOADS
+    }
+
+    fn warning(&self, names_caches: bool) -> Option<String> {
+        if self.builds.len() < MANY_BUILDS {
+            return None;
+        }
+        let count = with_commas(self.builds.len());
+        let reason = if names_caches {
+            "mise only uses cache.nixos.org, which doesn't have them, and no other cache that the flake may name"
+        } else {
+            "cache.nixos.org doesn't have them"
+        };
+        Some(format!(
+            "{count} builds have to run on this machine, which can take hours. {reason}. \
+             Ctrl+C stops them, but mise doesn't keep what was built until then"
+        ))
+    }
+}
+
+fn with_commas(number: usize) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+#[cfg(test)]
+mod announce_tests {
+    use super::{LocalWork, with_commas};
+
+    fn drvs(count: usize) -> Vec<String> {
+        (0..count).map(|i| format!("{i}.drv")).collect()
+    }
+
+    /// The summary, how many lines are shown, and the warning.
+    fn said(fetches: usize, builds: usize, network: usize) -> (String, usize, Option<String>) {
+        let (fetches, builds) = (drvs(fetches), drvs(builds));
+        let work = LocalWork {
+            fetches: &fetches,
+            builds: &builds,
+            network: &builds[..network],
+        };
+        let (shown, verbose) = work.lines();
+        assert_eq!(shown.len() + verbose.len(), fetches.len() + builds.len());
+        let named = shown.iter().filter(|line| line.contains("network access"));
+        assert_eq!(named.count(), network);
+        (
+            work.summary().unwrap_or_default(),
+            shown.len(),
+            work.warning(false),
+        )
+    }
+
+    #[test]
+    fn a_long_list_becomes_two_numbers() {
+        assert_eq!(said(0, 0, 0), (String::new(), 0, None));
+        let short = "not in the signed Nix cache: downloading 19 by pinned hash and building 99 in the sandbox";
+        assert_eq!(said(19, 99, 0), (short.into(), 19, None));
+        let long =
+            "not in the signed Nix cache: downloading 20 by pinned hash. `--verbose` lists them";
+        assert_eq!(said(20, 0, 0), (long.into(), 0, None));
+        // Builds with network access stay, however many there are.
+        assert_eq!(said(10, 10, 10).1, 20);
+        assert_eq!(said(20, 30, 25).1, 25);
+        let (summary, _, warning) = said(975, 1876, 0);
+        assert!(
+            summary.contains("downloading 975 by pinned hash and building 1,876 in the sandbox")
+        );
+        assert!(warning.unwrap().starts_with("1,876 builds have to run"));
+    }
+
+    #[test]
+    fn many_builds_get_a_warning_with_the_reason() {
+        let builds = drvs(100);
+        let mut work = LocalWork {
+            fetches: &[],
+            builds: &builds,
+            network: &[],
+        };
+        assert!(
+            work.warning(false)
+                .unwrap()
+                .contains("cache.nixos.org doesn't have them")
+        );
+        assert!(work.warning(true).unwrap().contains("no other cache"));
+        work.builds = &builds[1..];
+        assert_eq!(work.warning(true), None);
+    }
+
+    #[test]
+    fn large_numbers_have_commas() {
+        let texts = [0, 999, 1000, 1_234_567].map(with_commas);
+        assert_eq!(texts, ["0", "999", "1,000", "1,234,567"]);
     }
 }
 
@@ -179,7 +363,17 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
+    /// Over the store that `nix.system_store` selects.
     pub(super) fn open(root: &Path, identity: &str) -> Result<Self> {
+        Self::open_in(root, identity, system_store()?)
+    }
+
+    /// Over mise's private store, whatever `nix.system_store` says.
+    pub(super) fn open_private(root: &Path, identity: &str) -> Result<Self> {
+        Self::open_in(root, identity, false)
+    }
+
+    fn open_in(root: &Path, identity: &str, system: bool) -> Result<Self> {
         let cache = root.join("runtime");
         private_dir(&cache)?;
         let guard = File::options()
@@ -195,7 +389,7 @@ impl Runtime {
         // original paths in the user's own /nix/store instead. Receipts are
         // kept per store: one recorded for the other store would replay
         // objects this one lacks.
-        let (store, key) = if system_store()? {
+        let (store, key) = if system {
             let key = format!("system-store:{identity}");
             (PathBuf::from(jdix_store::system::STORE), key)
         } else {
@@ -215,21 +409,11 @@ impl Runtime {
     }
 
     pub(super) fn read<T: DeserializeOwned>(&self) -> Result<Option<T>> {
-        let file = match File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(&self.metadata)
-        {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        let meta = file.metadata()?;
-        ensure!(
-            meta.is_file() && meta.len() <= MAX_RECEIPT_BYTES,
-            "invalid Nix runtime receipt"
-        );
-        Ok(Some(serde_json::from_reader(file.take(MAX_RECEIPT_BYTES))?))
+        let receipt = read_receipt(&self.metadata)?;
+        if receipt.is_some() {
+            note_use(&self.metadata);
+        }
+        Ok(receipt)
     }
 
     pub(super) fn publish(&self, receipt: &impl Serialize) -> Result<()> {
@@ -245,9 +429,150 @@ impl Runtime {
     }
 }
 
+fn read_receipt<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let file = match File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= MAX_RECEIPT_BYTES,
+        "invalid Nix runtime receipt"
+    );
+    Ok(Some(serde_json::from_reader(file.take(MAX_RECEIPT_BYTES))?))
+}
+
 pub(super) fn receipt_file(cache: &Path, key: &str) -> PathBuf {
     let digest = hex::encode(Sha256::digest(key));
     cache.join(format!("{digest}.json"))
+}
+
+/// Note that the receipt at `path` is used, if there is one, so that its packages stay. At most
+/// once a day.
+fn note_use(path: &Path) {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    let note = || -> io::Result<()> {
+        let age = path.symlink_metadata()?.modified()?.elapsed();
+        if age.is_ok_and(|age| age > DAY) {
+            File::options()
+                .write(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(path)?
+                .set_modified(SystemTime::now())?;
+        }
+        Ok(())
+    };
+    match note() {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            debug!("could not note the use of {}: {err}", path.display());
+        }
+        _ => {}
+    }
+}
+
+/// [note_use] for the receipts of what `closure` is, before a cleanup that comes first.
+pub(super) fn note_uses(root: &Path, closure: &jdix_nix_build::FlakeClosure) {
+    let outputs = closure.outputs().values();
+    let outputs = outputs.map(|path| format!("output:{path}"));
+    for key in outputs.chain([format!("shell:{}", closure.drv_path)]) {
+        note_use(&receipt_file(&root.join("runtime"), &key));
+    }
+}
+
+/// Note that the shell `drv_path` was used at `used`, for its receipt in `cache` if there is one
+/// and it says nothing newer. A shell that is used as it was last prepared doesn't read that.
+pub(super) fn note_shell(cache: &Path, drv_path: &str, used: SystemTime) {
+    let path = receipt_file(cache, &format!("shell:{drv_path}"));
+    let note = || -> io::Result<()> {
+        if path.symlink_metadata()?.modified()? < used {
+            File::options()
+                .write(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(&path)?
+                .set_modified(used)?;
+        }
+        Ok(())
+    };
+    if let Err(err) = note()
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        debug!("could not note the use of {}: {err}", path.display());
+    }
+}
+
+/// What a receipt is for, and what it needs from the store.
+pub(super) struct Needs {
+    pub(super) drv_path: Option<String>,
+    pub(super) root: Option<String>,
+    pub(super) build_id: Option<String>,
+    pub(super) in_system_store: bool,
+    /// The names of the packages in the store.
+    pub(super) packages: BTreeSet<String>,
+}
+
+impl std::fmt::Display for Needs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.drv_path, &self.root) {
+            (Some(drv), _) => write!(f, "the shell {drv}"),
+            (_, Some(root)) => write!(f, "{root}"),
+            _ => write!(f, "a flake"),
+        }
+    }
+}
+
+impl Needs {
+    fn read(cache: &Path, path: &Path) -> Result<Option<Self>> {
+        #[derive(Deserialize)]
+        struct Receipt {
+            drv_path: Option<String>,
+            root: Option<String>,
+            build_id: Option<String>,
+            narinfos: BTreeMap<String, String>,
+        }
+        let Some(receipt) = read_receipt::<Receipt>(path)? else {
+            return Ok(None);
+        };
+        ensure!(
+            receipt.drv_path.is_some() || receipt.root.is_some(),
+            "unknown Nix runtime receipt"
+        );
+        let mut packages = BTreeSet::new();
+        for text in receipt.narinfos.values() {
+            let name = (text.lines())
+                .find_map(|line| line.strip_prefix("StorePath: /nix/store/"))
+                .ok_or_else(|| jdx_err::err!("a package in it has no store path"))?;
+            packages.insert(name.trim_end().to_owned());
+        }
+        Ok(Some(Self {
+            drv_path: receipt.drv_path,
+            root: receipt.root,
+            build_id: receipt.build_id,
+            in_system_store: is_system_receipt(cache, path),
+            packages,
+        }))
+    }
+}
+
+/// All receipts in `cache`, each with its path. The caller keeps other commands out.
+pub(super) fn receipts(cache: &Path) -> Result<Vec<(PathBuf, Result<Needs>)>> {
+    let mut receipts = Vec::new();
+    for entry in fs::read_dir(cache)? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|name| name.to_str());
+        let is_receipt = name
+            .and_then(|name| name.strip_suffix(".json"))
+            .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()));
+        if is_receipt && let Some(needs) = Needs::read(cache, &path).transpose() {
+            receipts.push((path, needs));
+        }
+    }
+    receipts.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(receipts)
 }
 
 fn receipt_keys(selection: &str) -> Result<Vec<String>> {
@@ -293,7 +618,8 @@ fn receipt_keys(selection: &str) -> Result<Vec<String>> {
     }
 }
 
-fn forget_receipt_keys(root: &Path, keys: &[String]) -> Result<bool> {
+/// The directory with the receipts of `root` and its writer lock, if it exists.
+fn lock_receipts(root: &Path) -> Result<Option<(PathBuf, File)>> {
     let cache = root.join("runtime");
     let guard = match File::options()
         .read(true)
@@ -301,14 +627,17 @@ fn forget_receipt_keys(root: &Path, keys: &[String]) -> Result<bool> {
         .open(&cache)
     {
         Ok(guard) => guard,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
     roots::private(&cache)?;
     guard.lock()?;
+    Ok(Some((cache, guard)))
+}
+
+fn remove_receipts(cache: &Path, paths: impl IntoIterator<Item = PathBuf>) -> Result<bool> {
     let mut removed = false;
-    for key in keys {
-        let path = receipt_file(&cache, key);
+    for path in paths {
         match fs::remove_file(&path) {
             Ok(()) => removed = true,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -316,9 +645,93 @@ fn forget_receipt_keys(root: &Path, keys: &[String]) -> Result<bool> {
         }
     }
     if removed {
-        gc::sync_dir(&cache)?;
+        gc::sync_dir(cache)?;
     }
     Ok(removed)
+}
+
+fn forget_receipt_keys(root: &Path, keys: &[String]) -> Result<bool> {
+    let Some((cache, _guard)) = lock_receipts(root)? else {
+        return Ok(false);
+    };
+    remove_receipts(&cache, keys.iter().map(|key| receipt_file(&cache, key)))
+}
+
+/// In `mise nix store teardown`, once the user's own /nix/store is closed: forget its receipts.
+/// If its removal stops halfway and setup reopens it, a receipt could miss objects.
+pub fn forget_system_receipts() -> Result<()> {
+    let Some(root) = roots::NixRoot::existing()? else {
+        return Ok(());
+    };
+    forget_system_receipts_in(root.path())
+}
+
+fn forget_system_receipts_in(root: &Path) -> Result<()> {
+    let Some((cache, _guard)) = lock_receipts(root)? else {
+        return Ok(());
+    };
+    remove_system_receipts(&cache)
+}
+
+/// After `mise nix store setup`: forget the receipts for the user's own /nix/store if it has
+/// no objects, as after a teardown by an older mise. Each of them would only stop its command.
+pub fn forget_lost_receipts() -> Result<()> {
+    let Some(root) = roots::NixRoot::existing()? else {
+        return Ok(());
+    };
+    forget_lost_receipts_in(root.path(), Path::new(jdix_store::system::STORE))
+}
+
+fn forget_lost_receipts_in(root: &Path, store: &Path) -> Result<()> {
+    // Commands add objects and their receipt under this lock.
+    let Some((cache, _guard)) = lock_receipts(root)? else {
+        return Ok(());
+    };
+    for entry in fs::read_dir(store)? {
+        // Locks, markers and what macOS leaves on a volume start with a dot.
+        if !entry?.file_name().as_encoded_bytes().starts_with(b".") {
+            return Ok(());
+        }
+    }
+    remove_system_receipts(&cache)
+}
+
+/// Only while the caller holds the lock of [lock_receipts].
+fn remove_system_receipts(cache: &Path) -> Result<()> {
+    let mut receipts = Vec::new();
+    for entry in fs::read_dir(cache)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json") && is_system_receipt(cache, &path) {
+            receipts.push(path);
+        }
+    }
+    remove_receipts(cache, receipts)?;
+    Ok(())
+}
+
+/// Whether the receipt at `path` is for the user's own /nix/store. Only its name tells the
+/// store, as a digest of the key that [Runtime::open_in] makes from what it holds.
+fn is_system_receipt(cache: &Path, path: &Path) -> bool {
+    /// What a `DevShellReceipt` or a `SubstitutionReceipt` is for.
+    #[derive(Deserialize)]
+    struct Selected {
+        drv_path: Option<String>,
+        root: Option<String>,
+    }
+    let selected = match read_receipt::<Selected>(path) {
+        Ok(Some(selected)) => selected,
+        Ok(None) => return false,
+        Err(err) => {
+            debug!("can't read {}: {err:#}", path.display());
+            return false;
+        }
+    };
+    let shell = selected.drv_path.map(|drv| format!("shell:{drv}"));
+    let output = selected.root.map(|root| format!("output:{root}"));
+    [shell, output]
+        .into_iter()
+        .flatten()
+        .any(|identity| receipt_file(cache, &format!("system-store:{identity}")) == path)
 }
 
 #[cfg(test)]
@@ -348,7 +761,10 @@ pub(super) fn replay_error(err: impl Into<jdx_err::Report>, selection: &str) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{forget_receipt_in, is_go_proxy, receipt_file, redirect, replay_error};
+    use super::{
+        forget_lost_receipts_in, forget_receipt_in, forget_system_receipts_in, is_go_proxy,
+        receipt_file, redirect, replay_error,
+    };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
@@ -461,6 +877,52 @@ mod tests {
             );
         }
         assert!(!root.path().join("runtime").exists());
+    }
+
+    #[test]
+    fn a_removed_system_store_loses_only_its_own_receipts() {
+        let root = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        // Nothing to do without a runtime directory.
+        forget_system_receipts_in(root.path()).unwrap();
+        forget_lost_receipts_in(root.path(), store.path()).unwrap();
+        let runtime = root.path().join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        let shell = format!(r#"{{"drv_path":"{SHELL_DRV}","narinfos":{{}}}}"#);
+        let output = format!(r#"{{"root":"{OUTPUT_A}","narinfos":{{}},"transform_version":0}}"#);
+        let receipt = |key: String, text: &str| {
+            let path = receipt_file(&runtime, &key);
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let system = [
+            receipt(format!("system-store:shell:{SHELL_DRV}"), &shell),
+            receipt(format!("system-store:output:{OUTPUT_A}"), &output),
+        ];
+        let others = [
+            receipt(format!("shell:{SHELL_DRV}"), &shell),
+            receipt(format!("output:{OUTPUT_A}"), &output),
+            receipt(format!("output:{OUTPUT_B}"), "{truncated"),
+        ];
+
+        let object = store.path().join(&OUTPUT_A["/nix/store/".len()..]);
+        fs::write(&object, "").unwrap();
+        forget_lost_receipts_in(root.path(), store.path()).unwrap();
+        assert!(system.iter().chain(&others).all(|path| path.exists()));
+
+        fs::remove_file(&object).unwrap();
+        fs::write(store.path().join(".lock"), "").unwrap();
+        forget_lost_receipts_in(root.path(), store.path()).unwrap();
+        assert!(system.iter().all(|path| !path.exists()));
+        assert!(others.iter().all(|path| path.exists()));
+
+        // Teardown forgets them whatever the store holds.
+        fs::write(&system[0], &shell).unwrap();
+        fs::write(&system[1], &output).unwrap();
+        forget_system_receipts_in(root.path()).unwrap();
+        assert!(system.iter().all(|path| !path.exists()));
+        assert!(others.iter().all(|path| path.exists()));
     }
 
     #[test]

@@ -350,6 +350,28 @@ pub struct DownloadOptions {
     pub max_bytes: Option<u64>,
     /// Cap the configured retry budget when the caller has an alternative URL.
     pub max_retries: Option<i64>,
+    /// Give up on a server that sends almost nothing over a window this long,
+    /// when the caller has an alternative URL. Without it, a server that
+    /// trickles bytes is waited for until `http_download_timeout`.
+    pub slow_window: Option<Duration>,
+}
+
+impl DownloadOptions {
+    /// For one of several servers that have the same file: a single attempt,
+    /// given up after [`alternative_timeout`] without real progress.
+    pub fn with_alternatives() -> Self {
+        Self {
+            max_retries: Some(0),
+            slow_window: Some(alternative_timeout()),
+            ..Default::default()
+        }
+    }
+}
+
+/// How long to wait for a server when another one has the same file: a third of
+/// `http_timeout`, 10 seconds by default.
+pub fn alternative_timeout() -> Duration {
+    crate::network::http_timeout(&Settings::get()) / 3
 }
 
 /// How long a download may take and how much it may write.
@@ -364,6 +386,8 @@ struct DownloadLimits {
     /// the download so a login the server rejected is not sent again.
     netrc: RetryStateHandle,
     retries: i64,
+    /// See [`DownloadOptions::slow_window`].
+    slow_window: Option<Duration>,
 }
 
 impl DownloadLimits {
@@ -375,6 +399,7 @@ impl DownloadLimits {
             bytes: options.max_bytes,
             netrc: new_retry_state(headers, false),
             retries: retries.min(options.max_retries.unwrap_or(retries)),
+            slow_window: options.slow_window,
         }
     }
 }
@@ -2565,7 +2590,25 @@ impl Client {
         // the whole budget: a throttled host that trickles bytes never trips the
         // per-read `http_timeout`, and shims queued behind this install's lock
         // would otherwise wait with no hint of why.
+        // With another server to turn to, the transfer is given up instead.
         let download = async {
+            if let Some(window) = limits.slow_window {
+                return tokio::select! {
+                    result = download => result,
+                    rate = wait_until_too_slow(window, &progress) => {
+                        // As after a timeout below: keeps only a resumable partial.
+                        if let Err(err) = partial.load() {
+                            debug!("failed to validate abandoned partial download: {err:#}");
+                        }
+                        Err(err!(
+                            "gave up on {}: it sent {}/s over {}",
+                            log_url(&url),
+                            bytesize::ByteSize::b(rate).display().iec(),
+                            format_duration(window),
+                        ))
+                    }
+                };
+            }
             tokio::select! {
                 result = download => result,
                 never = warn_when_download_is_slow(&url, &progress) => match never {},
@@ -2892,6 +2935,7 @@ impl Client {
                 Ok::<_, Report>(())
             }
             .await;
+            progress.received.store(true, Ordering::Relaxed);
             // Outside the transfer, so it also runs when the transfer failed.
             // `tokio::fs::File` buffers writes and dropping one does not flush,
             // so a transfer that dies part way through was leaving the bytes it
@@ -3988,6 +4032,11 @@ pub fn error_code(e: &Report) -> Option<u16> {
         .and_then(reqwest::Error::status)
     {
         return Some(status.as_u16());
+    }
+    if e.downcast_ref::<crate::github::RememberedNotFound>()
+        .is_some()
+    {
+        return Some(StatusCode::NOT_FOUND.as_u16());
     }
     // GitHub's 401 and 403 are never one, though the message has the URL, and an
     // owner or a repository can have 404 in its name.
@@ -5188,6 +5237,9 @@ struct DownloadProgress {
     /// Server of the latest response, after `url_replacements` and redirects
     /// (the upstream GitHub host for relayed responses).
     served_by: Mutex<Option<ServedBy>>,
+    /// The attempt's body has ended and only writing it to disk is left, which
+    /// says nothing about the server.
+    received: std::sync::atomic::AtomicBool,
 }
 
 /// When a host started serving a download, so throughput can be split
@@ -5215,6 +5267,7 @@ impl DownloadProgress {
     }
 
     fn start_attempt(&self) {
+        self.received.store(false, Ordering::Relaxed);
         self.earlier_attempts
             .fetch_add(self.attempt.swap(0, Ordering::Relaxed), Ordering::Relaxed);
     }
@@ -5226,13 +5279,15 @@ impl DownloadProgress {
 
 /// Tracks transfer throughput over tumbling windows of a monotonic byte total.
 struct SlowDownloadDetector {
+    window: Duration,
     window_start: Instant,
     window_start_total: u64,
 }
 
 impl SlowDownloadDetector {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, window: Duration) -> Self {
         Self {
+            window,
             window_start: now,
             window_start_total: 0,
         }
@@ -5249,7 +5304,7 @@ impl SlowDownloadDetector {
     /// too slow.
     fn observe(&mut self, now: Instant, total: u64) -> Option<u64> {
         let elapsed = now.duration_since(self.window_start);
-        if elapsed < SLOW_DOWNLOAD_WINDOW {
+        if elapsed < self.window {
             return None;
         }
         let bytes = total.saturating_sub(self.window_start_total);
@@ -5271,7 +5326,7 @@ struct SlowDownloadWatch {
 impl SlowDownloadWatch {
     fn new(now: Instant) -> Self {
         Self {
-            detector: SlowDownloadDetector::new(now),
+            detector: SlowDownloadDetector::new(now, SLOW_DOWNLOAD_WINDOW),
             host: None,
         }
     }
@@ -5329,6 +5384,20 @@ async fn warn_when_download_is_slow(
         bytesize::ByteSize::b(rate).display().iec(),
     );
     std::future::pending().await
+}
+
+/// Runs alongside a download and returns the rate, in bytes/sec, of the first
+/// `window` in which the server sent less than [`SLOW_DOWNLOAD_BYTES_PER_SEC`].
+async fn wait_until_too_slow(window: Duration, progress: &DownloadProgress) -> u64 {
+    let mut detector = SlowDownloadDetector::new(Instant::now(), window);
+    loop {
+        tokio::time::sleep(window.min(Duration::from_secs(1))).await;
+        if let Some(rate) = detector.observe(Instant::now(), progress.total())
+            && !progress.received.load(Ordering::Relaxed)
+        {
+            return rate;
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # `mise nix store status` and the setup and teardown dry runs. Nothing here
-# runs sudo or changes the host, and the config is the test's own.
+# runs sudo or changes the host, and the config is the test's own. In a
+# container of its own, a regular user also gets a real /nix/store at the end.
+# e2e:writable-rootfs
 
 detect_platform
 case "$MISE_PLATFORM" in
@@ -61,6 +63,19 @@ else
   # With no store, a confirmed teardown runs no root step, so this checks
   # its real first action: unsetting the setting in the global config.
   printf '[settings]\nnix.system_store = true\n' >"$config"
+  # It does nothing if the reader of its plan is gone.
+  mkfifo reader_closed
+  status=0
+  {
+    read -r _ <reader_closed
+    MISE_YES=1 exec mise nix store teardown 2>stderr.txt
+  } | {
+    exec 0<&-
+    echo >reader_closed
+  } || status=$?
+  [[ $status == 1 ]] || fail "teardown exited $status when nobody could see its plan"
+  assert_contains "cat stderr.txt" "can't print the plan, so nothing was changed"
+  assert_succeed "grep -q system_store '$config'"
   assert_contains "MISE_YES=1 mise nix store teardown" "removed"
   assert_fail "grep -q system_store '$config'"
   assert_contains "mise nix store status" "nix.system_store = false"
@@ -79,3 +94,84 @@ fi
 # The commands that change the host are experimental.
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix store setup --dry-run" "experimental"
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix store teardown --dry-run" "experimental"
+
+# The rest needs a /nix that nobody else uses, and root to make it.
+if [[ ${MISE_E2E_INSIDE_DOCKER:-} != 1 || $MISE_PLATFORM != linux-x64 || -e /nix ]] || ! $root; then
+  exit 0
+fi
+nix_tmp=$(mktemp -d /tmp/ms.XXXXXX)
+trap 'rm -rf "$nix_tmp"' EXIT
+mkdir -m 700 "$nix_tmp/h"
+mkdir "$nix_tmp/project"
+# The static BusyBox that nixpkgs starts from (89 kB) is in the signed cache,
+# so nothing is built and no sandbox is needed.
+cat >"$nix_tmp/project/flake.nix" <<'NIX'
+{
+  outputs = { self }:
+    let
+      busybox = derivation {
+        system = "x86_64-linux";
+        name = "busybox";
+        builder = "/unused";
+        outputHashMode = "recursive";
+        outputHashAlgo = "sha256";
+        outputHash = "1m08r8mq0k8fv7nccf3f7x4116dd4appcs2zm4zmccy10jfw9d22";
+      };
+    in {
+      packages.x86_64-linux.default = busybox;
+      apps.x86_64-linux.default = { type = "app"; program = "${busybox}"; };
+    };
+}
+NIX
+cat >"$nix_tmp/mise" <<EOF
+#!/usr/bin/env bash
+cd "$nix_tmp/project" && exec setpriv --reuid=65534 --regid=65534 --clear-groups env -i \\
+  HOME="$nix_tmp/h" PATH=/usr/bin:/bin MISE_EXPERIMENTAL=1 MISE_YES=1 \\
+  MISE_TRUSTED_CONFIG_PATHS="$nix_tmp" MISE_OFFLINE="\${MISE_OFFLINE:-0}" \\
+  "$(type -P mise)" "\$@"
+EOF
+chmod 755 "$nix_tmp" "$nix_tmp/mise"
+chown -R 65534:65534 "$nix_tmp/h" "$nix_tmp/project"
+user_mise="$nix_tmp/mise"
+
+# Root runs the commands that setup would run through sudo.
+"$user_mise" nix store setup --dry-run | sed -n 's/^ *sudo //p' >"$nix_tmp/steps"
+bash -euo pipefail "$nix_tmp/steps" >/dev/null
+assert_contains "$user_mise nix store setup" "nix.system_store = true is in your global config"
+assert_contains "$user_mise nix store status" "nix.system_store = true"
+
+# Both relocate a copy out of mise's private store and leave /nix/store alone.
+built=$("$user_mise" nix build)
+assert "'$built' sh -c 'echo it ran'" "it ran"
+assert "$user_mise nix build" "$built"
+assert "$user_mise nix run -- sh -c 'echo it ran'" "it ran"
+assert "MISE_OFFLINE=1 $user_mise nix run -- sh -c 'echo it ran'" "it ran"
+assert_empty "ls -A /nix/store"
+
+# Setup of an empty store forgets the receipts of an earlier one, and no others.
+receipts="$(dirname "$(dirname "$(dirname "$built")")")/runtime"
+count() { find "$receipts" -maxdepth 1 -name '*.json' | wc -l; }
+before=$(count)
+drv=/nix/store/00000000000000000000000000000000-shell.drv
+lost="$receipts/$(printf %s "system-store:shell:$drv" | sha256sum | cut -d' ' -f1).json"
+leave_receipt() {
+  printf '{"drv_path":"%s","narinfos":{}}' "$drv" >"$lost"
+  chown 65534:65534 "$lost"
+}
+leave_receipt
+assert_contains "$user_mise nix store setup" "is set up for this user"
+assert_fail "test -e '$lost'"
+[[ $(count) == "$before" && $before -ge 1 ]] || fail "setup removed other receipts"
+
+# So does a teardown, also one that stops halfway: this user can't use sudo.
+# Setup then reopens a store that may lack some of its packages.
+mkdir "/nix/store/00000000000000000000000000000000-left"
+leave_receipt
+assert_contains "$user_mise nix store setup" "is set up for this user"
+assert_succeed "test -e '$lost'"
+assert_fail_contains "$user_mise nix store teardown" "Run the command again to continue"
+assert_succeed "test -e /nix/store/.mise-teardown"
+assert_fail "test -e '$lost'"
+[[ $(count) == "$before" ]] || fail "teardown removed other receipts"
+assert_contains "$user_mise nix store setup" "nix.system_store = true is in your global config"
+assert_fail "test -e /nix/store/.mise-teardown"

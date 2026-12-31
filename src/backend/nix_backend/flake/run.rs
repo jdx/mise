@@ -1,4 +1,4 @@
-use super::super::roots;
+use super::super::{roots, status};
 use super::build;
 #[cfg(target_os = "linux")]
 use super::build::sandbox_program;
@@ -43,16 +43,23 @@ pub async fn run(
         options,
         move |resolved, guard, local| {
             let root = guard.path();
+            let preparing = status::phase("preparing the app");
             #[cfg(target_os = "linux")]
             if sandbox {
+                let offline = Settings::get().offline();
+                if !offline {
+                    super::sandbox::check()?;
+                }
                 let (program, lease) = sandbox_program(
                     resolved,
                     root,
                     &Client::default(),
-                    Settings::get().offline(),
+                    offline,
                     local,
                     runtime::transport(),
                 )?;
+                super::sandbox::check()?;
+                preparing.finish();
                 return launch_sandboxed(program, lease, args);
             }
             // Dropped after the app's files, so that an interrupted mise also removes them.
@@ -65,6 +72,7 @@ pub async fn run(
                 local,
                 runtime::transport(),
             )?;
+            preparing.finish();
             super::super::certificates::update();
             // Whoever waits for the app passes SIGTERM and SIGHUP on to it.
             _program = mise_util::wind_down::program();
@@ -246,7 +254,8 @@ impl Staged {
         let mut command = workers::command(&self.program);
         command.args(args);
         // The app gets mise's own environment, without that of the config.
-        crate::toolset::certificates::Fallback::apply_to(&mut command);
+        let packages = crate::backend::nix_backend::packages_in(self.dir.path.join("r"));
+        crate::toolset::nixpkgs_env::Fallbacks::apply_to(&mut command, packages);
         command
     }
 }

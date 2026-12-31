@@ -3,6 +3,7 @@
 # `mise skills add --all` writes an entry for each skill in a directory of a
 # repository. The fixtures are skills jdx/hk and this repository held at a
 # commit.
+use_saved_github_commits
 hk=06dd1db4f1dfb9d39fb39438bb127426fb9530c8
 mise_sha=0fcd81954543cce79e4777fda01ad3d32872efcf
 

@@ -580,7 +580,8 @@ mise settings add disable_hints '*'
 ```
 
 Hint IDs include `tools_missing`, `python_multi`, `python_precompiled`,
-`ruby_precompiled`, `upgrade_auto_prune` and `skills`.
+`ruby_precompiled`, `upgrade_auto_prune`, `skills`, `flake_apple_git` and
+`flake_apple_git_missing`.
 """
 env = "MISE_DISABLE_HINTS"
 parse_env = "set_by_comma"
@@ -1834,7 +1835,9 @@ allow_secret_values = ["ctx7_api_key"]
 ```
 
 Each entry is matched literally and has to be the whole value after `=` or `:`,
-not the key name or part of a longer value. A line that also holds another suspicious value is still refused. Unlike
+not the key name or part of a longer value. In a code span of a Markdown file (`.md`,
+`.markdown`) that is on one line, with nothing but `,.;:!?)]|*` between it and
+the next space, the value ends at the closing backtick. A line that also holds another suspicious value is still refused. Unlike
 [`history.allow_plaintext_history`](#history.allow_plaintext_history), this does
 not skip the check for files that are now encrypted. mise ignores this setting
 in project config. See
@@ -2708,8 +2711,16 @@ pnpm, Yarn 2+ and Composer dependencies, the derivation's own builder runs in
 the sandbox with network access, as in Nix. Its result must match the pinned
 hash too. mise evaluates and builds only flakes in projects you trust.
 
-Set this to `false`, or pass `--no-build`, to only substitute, as Nix's
-`--max-jobs 0` does. Anything missing from the cache then fails and is named.
+Set this to `false`, or pass `--no-build`, to only substitute. Anything missing
+from the cache then fails and is named. Much like Nix with `--max-jobs 0`, mise
+still downloads what it needs to evaluate a trusted flake: its locked inputs, and
+sources that the flake's code pins by hash or Git commit. The code chooses their
+hosts, the URLs can contain what it reads from the project, and mise can check a
+source only after the download. GitHub's archive of a commit, as in
+`builtins.getFlake "github:..."`, can't be checked without a `narHash`, so it is
+refused unless an earlier run recorded it. `builtins.fetchGit` works for the
+same commit. Some commands, such as `mise exec`, `mise run` and `mise install`,
+trust a project with `[flake]` themselves.
 Offline, mise reuses earlier local builds but cannot plan new ones, since
 planning needs the signed cache's metadata.
 """
@@ -2732,22 +2743,25 @@ type = "Bool"
 
 [nix.system_store]
 default = false
-description = "Use a /nix/store set up for you with `mise nix store setup` for flake commands, with no relocation."
+description = "Use a /nix/store set up for you with `mise nix store setup` for `mise nix dev` and, on Linux, `mise nix run --sandbox`, with no relocation."
 docs = """
 Requires `experimental = true`. By default mise relocates Nix objects into
 its own private store and needs no root. With this on, once
-`mise nix store status` reports the store as set up for you, flake commands
-keep Nix inputs at their original paths in a `/nix/store` that you own and run
-macOS development shells there without copying or re-signing their inputs.
-Installed `nix:` tools (`mise install nix:<tool>`) still use mise's private
-store, and flake builds and runs still relocate their published outputs.
+`mise nix store status` reports the store as set up for you, `mise nix dev`
+keeps Nix inputs at their original paths in a `/nix/store` that you own. On
+macOS it runs there without copying or re-signing them. Shells from `[flake]`
+or `--flake` download into that store too, but still run from a relocated copy.
+On Linux, `mise nix run --sandbox` also uses that store.
+`mise nix build`, `mise nix run` (without `--sandbox`) and installed `nix:`
+tools (`mise install nix:<tool>`) still use mise's private store.
 
 `mise nix store setup` sets this after the store is set up, and
 `mise nix store teardown` unsets it before removing the store. If it is on but
-the store is not set up, mise refuses rather than falling back.
+the store is not set up, commands that use the store refuse rather than falling
+back.
 
-Receipts are kept per store, so an offline build, app or development shell
-that ran from the private store needs one online run in `/nix/store` first.
+Receipts are kept per store, so an offline development shell that ran from the
+private store needs one online run in `/nix/store` first.
 A mise release from before this setting rejects the `[settings]` section of
 a global config that holds it, so unset it before downgrading.
 """
@@ -5965,7 +5979,12 @@ docs = """
 ziglang.org offers no uptime or speed guarantees and asks automated downloads
 to use the [community mirrors](https://ziglang.org/download/community-mirrors/).
 Every download is verified against the Zig Software Foundation's signing key,
-so a mirror cannot alter it. When every mirror fails, mise downloads from
+so a mirror cannot alter it.
+
+mise tries the mirrors in random order, each one once, and moves on when one
+fails or sends almost nothing for a third of
+[`http_timeout`](/configuration/settings.html#http_timeout)
+(10 seconds by default). When every mirror fails, mise downloads from
 ziglang.org.
 
 mise refreshes its cached mirror list daily. Without network access to the
