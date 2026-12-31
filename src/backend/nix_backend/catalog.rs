@@ -98,12 +98,28 @@ async fn shown_programs(outputs: &[Output]) -> Result<Vec<Option<bool>>> {
         let path = &tool.output().record().store_path;
         if !answers.contains_key(path) {
             let asked = path.clone();
-            let list = tokio::task::spawn_blocking(move || super::install::lists_program(&asked));
-            answers.insert(path.clone(), list.await?.map_err(Failure::from));
+            let list = look_up(move || super::install::lists_program(&asked));
+            answers.insert(path.clone(), list.await.map_err(Failure::from));
         }
         shown.push(answers[path].clone()?);
     }
     Ok(shown)
+}
+
+/// Run `ask` on a thread that may block.
+#[cfg(nix_store)]
+async fn look_up<T: Send + 'static>(ask: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    answer(tokio::task::spawn_blocking(ask)).await
+}
+
+/// The result of `task`. Nothing cancels it but the end of mise, for example after Ctrl+C. That
+/// is no failure to report, so then this never returns.
+#[cfg(nix_store)]
+async fn answer<T>(task: tokio::task::JoinHandle<Result<T>>) -> Result<T> {
+    match task.await {
+        Err(err) if err.is_cancelled() => std::future::pending().await,
+        answer => answer?,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -339,10 +355,10 @@ impl Output {
                 (false, false) => Request::Exact,
             };
             let name = name.to_owned();
-            tokio::task::spawn_blocking(move || {
+            look_up(move || {
                 super::hosted::lookup(&name, system, request, |shard| read(&name, platform, shard))
             })
-            .await?
+            .await
         }
         #[cfg(not(nix_store))]
         {
@@ -494,15 +510,14 @@ impl Output {
         };
         let path = man.record().store_path.clone();
         let metadata = root.map(|root| super::install::metadata(root, &self));
-        let available =
-            tokio::task::spawn_blocking(move || super::install::is_available(&path, metadata))
-                .await?
-                .map_err(|error| {
-                    error.wrap_err(format!(
-                        "cannot find out whether nix:{} has man pages to install",
-                        self.name()
-                    ))
-                })?;
+        let available = look_up(move || super::install::is_available(&path, metadata))
+            .await
+            .map_err(|error| {
+                error.wrap_err(format!(
+                    "cannot find out whether nix:{} has man pages to install",
+                    self.name()
+                ))
+            })?;
         if !available {
             debug!(
                 "nix:{} is installed without man pages: {}",
@@ -586,8 +601,7 @@ impl Output {
         };
         let path = tool.output().record().store_path.clone();
         let fetch = super::install::transport();
-        let missing =
-            tokio::task::spawn_blocking(move || super::install::is_missing(fetch, &path)).await??;
+        let missing = look_up(move || super::install::is_missing(fetch, &path)).await?;
         Ok(self.with_build(missing))
     }
 
