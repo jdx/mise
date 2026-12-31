@@ -32,10 +32,13 @@ adapted='grep -c -- "--bind-try /nix /nix"'
 shared="$MISE_NIX_ROOT/runtime/i"
 mkdir -m 700 "$MISE_NIX_ROOT/runtime"
 touch "$shared"
+# Nor is the record that a mise of another version leaves used.
+forget() { rm "$MISE_NIX_ROOT"/runtime/shells/*.command.json; }
 old=$(JDIX_TEST_OLD_FHS_START=1 bash -c "$script")
 assert_not_contains "echo '$old'" "/r/"
 if [[ $(bash -c "$adapted '$old'") == 0 ]]; then
   export MISE_OFFLINE=1
+  forget
   new=$(bash -c "$script")
   assert "$adapted '$new'" "1"
   # Open terminals may still use the old one, and it happens once.
@@ -47,6 +50,7 @@ if [[ $(bash -c "$adapted '$old'") == 0 ]]; then
   old=$(JDIX_TEST_OLD_FHS_START=1 MISE_OFFLINE=0 bash -c "$script")
   assert "$adapted '$old' || true" "0"
   rm "$shared"
+  forget
   new=$(bash -c "$script")
   assert_contains "echo '$new'" "/r/"
   assert "$adapted '$new'" "1"

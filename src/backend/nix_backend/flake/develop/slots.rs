@@ -21,13 +21,14 @@ use jdix_nix_build::BuildError;
 use jdix_relocate::TRANSFORM_VERSION;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+use super::prepared::KeptFor;
 #[cfg(test)]
 use crate::backend::nix_backend::roots::slots::lock_all;
 pub(super) use crate::backend::nix_backend::roots::slots::open_lock;
@@ -348,7 +349,7 @@ pub(super) fn acquire<T>(
                 continue;
             }
             // Its last user can have recorded it before letting it go.
-            if !recorded.contains(&n) && kept(&dir).contains(&n) {
+            if kept(&dir).get(&n) > recorded.get(&n) {
                 continue;
             }
             // Remove the identity first and write it last, so an
@@ -474,18 +475,18 @@ impl Slot {
 /// Slots to fill, in order of preference: the one that failed verification,
 /// then any never filled, then a new one while fewer than [KEEP] exist, then
 /// the least recently filled, then new ones up to [MAX] when every kept slot
-/// is in use. The ones that records of prepared shells keep come last, and not
-/// at all if this shell has `old` inputs, which work but for one program.
+/// is in use. The ones that records of prepared shells keep come last, those of a
+/// project after those of `--flake`, and not at all if this shell has `old` inputs, which work but for one program.
 fn candidates(
     dir: &Path,
     existing: &[usize],
-    recorded: &BTreeSet<usize>,
+    recorded: &BTreeMap<usize, KeptFor>,
     stale: Option<usize>,
     old: bool,
 ) -> Vec<usize> {
     let mut kept: Vec<(Option<std::time::SystemTime>, usize)> = existing
         .iter()
-        .filter(|n| Some(**n) != stale && !recorded.contains(n))
+        .filter(|n| Some(**n) != stale && !recorded.contains_key(n))
         .map(|&n| {
             let filled = Slot::new(dir, n)
                 .id
@@ -509,20 +510,27 @@ fn candidates(
     order.extend(filled.iter().map(|(_, n)| n));
     order.extend(fresh);
     if !old {
-        order.extend(recorded.iter().filter(|n| Some(**n) != stale));
+        let mut recorded: Vec<_> = recorded.iter().map(|(n, kept_for)| (kept_for, n)).collect();
+        recorded.sort();
+        order.extend(
+            recorded
+                .iter()
+                .map(|(_, n)| *n)
+                .filter(|n| Some(**n) != stale),
+        );
     }
     order
 }
 
 /// The filled slots that records of prepared shells name.
-fn kept(dir: &Path) -> BTreeSet<usize> {
+fn kept(dir: &Path) -> BTreeMap<usize, KeptFor> {
     let Some(runtime) = dir.parent() else {
-        return BTreeSet::new();
+        return BTreeMap::new();
     };
     super::prepared::kept_slots(runtime)
         .into_iter()
-        .filter(|(n, drv)| Slot::new(dir, *n).id().as_deref() == Some(digest(drv).as_str()))
-        .map(|(n, _)| n)
+        .filter(|((n, drv), _)| Slot::new(dir, *n).id().as_deref() == Some(digest(drv).as_str()))
+        .map(|((n, _), kept_for)| (n, kept_for))
         .collect()
 }
 
@@ -539,7 +547,7 @@ fn trim(dir: &Path, ours: usize) -> bool {
     let recorded = kept(dir);
     let mut filled: Vec<(std::time::SystemTime, usize)> = existing
         .iter()
-        .filter(|&&n| n != ours && !recorded.contains(&n))
+        .filter(|&&n| n != ours && !recorded.contains_key(&n))
         .filter_map(|&n| {
             let modified = Slot::new(dir, n).id.metadata().and_then(|m| m.modified());
             modified.ok().map(|time| (time, n))
@@ -560,7 +568,7 @@ fn trim(dir: &Path, ours: usize) -> bool {
             continue;
         };
         // Its last user can have recorded it before letting it go.
-        if lock.try_lock().is_err() || kept(dir).contains(&n) {
+        if lock.try_lock().is_err() || kept(dir).contains_key(&n) {
             continue;
         }
         let emptied = remove_if_present(&slot.id)
@@ -722,7 +730,7 @@ mod tests {
             assert!(is_filled(root, n, if name == "b" { "a" } else { "b" }));
             assert!(claim(&hold, &edited(name, &record))?);
             save(&record, n, name);
-            assert!(is_filled(root, n, name) && kept(&root.join(SLOTS)).contains(&n));
+            assert!(is_filled(root, n, name) && kept(&root.join(SLOTS)).contains_key(&n));
         }
         let after = inputs.join("closure").metadata()?;
         assert_eq!(
@@ -1008,7 +1016,7 @@ mod tests {
             acquire(root.path(), wanted(name), shell(name))?;
         }
         let existing = slots(&dir)?;
-        let recorded = [0, 1].into();
+        let recorded = [(0, KeptFor::Project), (1, KeptFor::Project)].into();
         let order = candidates(&dir, &existing, &recorded, None, false);
         // Two others are filled, so there is room for new ones first.
         assert_eq!(order[..4], [4, 2, 3, 5]);
@@ -1019,6 +1027,11 @@ mod tests {
         assert_eq!(order[..4], [4, 2, 3, 5]);
         assert_eq!(order.len(), MAX - 2);
         assert!(!order.contains(&0) && !order.contains(&1));
+        // Those of `--flake` give way before the ones of a project.
+        let recorded = [(0, KeptFor::Project), (3, KeptFor::Command)].into();
+        let order = candidates(&dir, &existing, &recorded, None, false);
+        assert_eq!(order[..4], [4, 1, 2, 5]);
+        assert_eq!(order[MAX - 2..], [3, 0]);
         Ok(())
     }
 
@@ -1185,7 +1198,7 @@ mod tests {
         save(&records(root.path()).join("a.json"), hold.slot(), &identity);
         assert_eq!(
             kept(&root.path().join(SLOTS)),
-            BTreeSet::from([hold.slot()])
+            BTreeMap::from([(hold.slot(), KeptFor::Project)])
         );
         // One with the last transform version has other shared inputs.
         let last = format!("{drv} shared {}", TRANSFORM_VERSION - 1);

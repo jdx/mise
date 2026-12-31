@@ -1,6 +1,6 @@
 //! Explicit, trusted development commands on Linux and macOS. Discovery and resolution
 //! only evaluate the selected derivation and never invoke stdenv.
-use super::super::roots::NixRoot;
+use super::super::{roots::NixRoot, status};
 use super::build::go;
 use super::project::Project;
 use super::runtime::{self, Runtime};
@@ -19,6 +19,7 @@ use std::sync::Arc;
 #[cfg(target_os = "macos")]
 mod darwin;
 mod layer;
+pub(super) use layer::runs_unchanged;
 #[cfg(target_os = "linux")]
 mod nested;
 mod prepared;
@@ -28,7 +29,10 @@ mod shared;
 pub(crate) use shared::Packages;
 pub(crate) mod slots;
 
-pub use layer::{FlakeLayer, Prepare, last_layer, prepare_layer};
+pub use layer::{
+    FlakeLayer, Prepare, Record, forget_command_layers, last_command_layer, last_layer,
+    prepare_layer,
+};
 pub(crate) use prepared::{activate, watched_by};
 pub use slots::Inputs;
 
@@ -39,6 +43,9 @@ pub struct DevelopOptions {
     /// uncached fixed outputs, checked against their pinned hashes. The CLI
     /// enables this unless --no-build or nix.local_builds = false.
     pub build_local: bool,
+    /// Build all inputs that the signed cache lacks again, also those that an earlier
+    /// build has.
+    pub rebuild: bool,
     pub shell_hook: bool,
     pub snapshot: bool,
     pub with_packages: bool,
@@ -250,9 +257,11 @@ impl Session<'_> {
         } else {
             None
         };
+        let preparing = status::phase("preparing the flake shell");
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
         let (plan, lease, in_system_store) = (self.plan(client, offline, fetch))
             .map_err(|error| go::explain_shell(error).unwrap_or_else(|explained| explained))?;
+        preparing.finish();
         // Linux children mount the verbatim store and can outlive mise.
         // Darwin runs from its own relocated scratch tree, keeping only the
         // shared lease, except in the user's own /nix/store, where it runs in
@@ -377,33 +386,35 @@ impl Session<'_> {
                 // Online, an earlier local build is restored without asking
                 // the signed cache again: that cache lacked an input before.
                 // A damaged pin or generation only loses that shortcut.
-                let cache = if self.options.build_local && self.local_pinned() {
-                    let lease = cache.into_lease();
-                    match self.restore_local(client) {
-                        Ok(Some(plan)) => return Ok((plan, lease, false)),
-                        Ok(None) => {}
-                        Err(err) => warn!(
-                            "could not restore the local build of this development shell, \
+                let cache =
+                    if self.options.build_local && !self.options.rebuild && self.local_pinned() {
+                        let lease = cache.into_lease();
+                        match self.restore_local(client) {
+                            Ok(Some(plan)) => return Ok((plan, lease, false)),
+                            Ok(None) => {}
+                            // If that lacks an input too, there is a warning later.
+                            Err(err) => debug!(
+                                "could not restore the local build of this development shell, \
                          trying the signed cache: {err:#}"
-                        ),
-                    }
-                    drop(lease);
-                    let cache = Runtime::open(self.root, &key)?;
-                    // Another run may have published the signed shell while
-                    // the writer lock was released.
-                    if let Some(receipt) = cache
-                        .read::<DevShellReceipt>()
-                        .map_err(|err| runtime::replay_error(err, &key))?
-                    {
-                        let plan = receipt
-                            .replay(self.snapshot, closure, client, &cache.store)
-                            .map_err(|err| runtime::replay_error(err, &key))?;
-                        return Ok((plan, cache.lease, system));
-                    }
-                    cache
-                } else {
-                    cache
-                };
+                            ),
+                        }
+                        drop(lease);
+                        let cache = Runtime::open(self.root, &key)?;
+                        // Another run may have published the signed shell while
+                        // the writer lock was released.
+                        if let Some(receipt) = cache
+                            .read::<DevShellReceipt>()
+                            .map_err(|err| runtime::replay_error(err, &key))?
+                        {
+                            let plan = receipt
+                                .replay(self.snapshot, closure, client, &cache.store)
+                                .map_err(|err| runtime::replay_error(err, &key))?;
+                            return Ok((plan, cache.lease, system));
+                        }
+                        cache
+                    } else {
+                        cache
+                    };
                 check_sandbox().wrap_err("checking development shell sandbox")?;
                 // Substitute first, as Nix does: a fully signed shell needs
                 // no local pin. Fall back to local builds only after the
@@ -446,31 +457,62 @@ fn is_signed_cache_miss(err: &jdix_nix_build::BuildError) -> bool {
     }
 }
 
+fn digest(value: &impl serde::Serialize) -> serde_json::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    Ok(Sha256::digest(serde_json::to_vec(value)?).into())
+}
+
 const OFFLINE_LOCAL_MISS: &str =
     "missing local development shell receipt and no independent local build pin in offline mode";
 
+// Guards the builds that mise 2026.12.23 and older named after the sources too: `old` in
+// [Session::local_keys], [LocalKey::has_source] and the mark `REBUILT` in generation.rs.
+// Remove them, and every other remove_by! with this id.
+remove_by!("2027.12.0", "legacy-dev-shell-builds");
+
+/// The name of a shell's local build.
+struct LocalKey {
+    digest: [u8; 32],
+    /// Whether it is only for the project's sources as they are now.
+    has_source: bool,
+}
+
 impl Session<'_> {
-    /// Names this shell's local build pin.
-    fn local_key(&self) -> Result<[u8; 32]> {
-        use sha2::{Digest, Sha256};
+    /// Names this shell's local build pin. The derivation covers all sources that the build
+    /// depends on, so an edit of any others keeps it.
+    fn local_key(&self) -> Result<LocalKey> {
+        let [key, old] = self.local_keys()?;
+        let pinned = |key| super::generation::Entry::pinned(self.data, key);
+        // One that is built again can be for all sources.
+        let is_old = !self.options.rebuild
+            && matches!((pinned(key), pinned(old)), (Ok(false), Ok(true)))
+            && !self.origin()?.is_rebuilt(self.root)?;
+        Ok(LocalKey {
+            digest: if is_old { old } else { key },
+            has_source: is_old,
+        })
+    }
+
+    /// The name of this shell's build, and the one that mise 2026.12.23 and older gave it.
+    /// They made one for each version of the sources.
+    fn local_keys(&self) -> Result<[[u8; 32]; 2]> {
         let closure = &self.resolved.closure;
-        Ok(Sha256::digest(serde_json::to_vec(&(
-            "local-dev-shell-v2",
-            self.root.as_os_str().as_encoded_bytes(),
-            self.project.root.as_os_str().as_encoded_bytes(),
-            self.snapshot.nar_hash(),
-            &closure.attribute,
-            &closure.drv_path,
-            // Bind replay to the independent host approvals, as packages do.
-            self.go.map(go::Approvals::key),
-        ))?)
-        .into())
+        let root = self.root.as_os_str().as_encoded_bytes();
+        let project = self.project.root.as_os_str().as_encoded_bytes();
+        let (attribute, drv) = (&closure.attribute, &closure.drv_path);
+        // Bind replay to the independent host approvals, as packages do.
+        let go = self.go.map(go::Approvals::key);
+        let key = digest(&("local-dev-shell-v3", root, project, attribute, drv, &go))?;
+        let source = self.snapshot.nar_hash();
+        let old = "local-dev-shell-v2";
+        let old = digest(&(old, root, project, source, attribute, drv, &go))?;
+        Ok([key, old])
     }
 
     /// The name of the folder with this shell's local build, if it has one.
     fn local_build(&self) -> Result<Option<String>> {
         Ok(match self.local_pinned() {
-            true => Some(hex::encode(self.local_key()?)),
+            true => Some(hex::encode(self.local_key()?.digest)),
             false => None,
         })
     }
@@ -490,7 +532,7 @@ impl Session<'_> {
     fn local_pinned(&self) -> bool {
         match self
             .local_key()
-            .and_then(|key| super::generation::Entry::pinned(self.data, key))
+            .and_then(|key| super::generation::Entry::pinned(self.data, key.digest))
         {
             Ok(pinned) => pinned,
             Err(err) => {
@@ -504,19 +546,38 @@ impl Session<'_> {
     /// building anything. Only a locked input that is no longer cached is
     /// fetched again.
     fn restore_local(&self, client: &Client) -> Result<Option<jdix_nix_build::DevShellPlan>> {
+        let key = self.local_key()?;
         let entry = super::generation::Entry::lock(
             self.data,
             &self.project.root,
             self.root,
-            self.local_key()?,
+            key.digest,
             None,
         )?
         .with_origin(self.origin()?);
-        let Some((receipt, store, builds)) = entry.existing()? else {
+        self.restore_entry((&entry, &key), client, false)
+    }
+
+    /// The finished build in `entry` with every object checked again, or `None` if there is
+    /// none for the project as it is now.
+    fn restore_entry(
+        &self,
+        (entry, key): (&super::generation::Entry, &LocalKey),
+        client: &Client,
+        offline: bool,
+    ) -> Result<Option<jdix_nix_build::DevShellPlan>> {
+        let source = self.snapshot.nar_hash();
+        if !key.has_source && !entry.is_for(source)? {
+            return Ok(None);
+        }
+        let Some((receipt, store, builds)) = entry.existing_or_not()? else {
             return Ok(None);
         };
-        self.restore_receipt(&receipt, client, (&store, &builds), false)
-            .map(Some)
+        let plan = self.restore_receipt(&receipt, client, (&store, &builds), offline)?;
+        if let Err(err) = entry.note_source(source) {
+            debug!("not recording which sources a finished build was used for: {err:#}");
+        }
+        Ok(Some(plan))
     }
 
     /// The planning options of this shell's local build: the evaluation's
@@ -547,7 +608,8 @@ impl Session<'_> {
                     closure,
                     client,
                     BuildDirs::new(store, builds),
-                    self.plan_options(inputs),
+                    // The project can have changed where no derivation depends on it.
+                    self.plan_options(inputs).with_other_sources(),
                 )
                 .wrap_err("verifying the locally built development shell inputs")
         })
@@ -557,6 +619,12 @@ impl Session<'_> {
     /// the shell's inputs in the sandbox (Bubblewrap on Linux, Seatbelt on
     /// macOS), once. Later runs restore the pinned
     /// receipt and recheck every object offline without running a builder.
+    ///
+    /// An edit that changes the shell takes over what its earlier builds have: outputs of
+    /// the same derivations, if this version of mise built them and every byte is as the
+    /// pinned receipt says, and downloads with the pinned hash. The same goes for what is
+    /// left of a damaged build. What is missing or changed is built or downloaded again,
+    /// and with [DevelopOptions::rebuild] everything is.
     fn local_plan<R: Read>(
         &self,
         client: &Client,
@@ -565,51 +633,86 @@ impl Session<'_> {
         fetch: impl Fn(&str) -> io::Result<R> + Sync,
     ) -> Result<jdix_nix_build::DevShellPlan> {
         use super::generation::Entry;
-        use jdix_nix_build::SandboxCheck;
+        use jdix_nix_build::{EarlierBuilds, FinishedBuilds, SandboxCheck};
 
         let closure = &self.resolved.closure;
+        let rebuild = self.options.rebuild;
+        let key = self.local_key()?;
         let entry = Entry::lock(
             self.data,
             &self.project.root,
             self.root,
-            self.local_key()?,
+            key.digest,
             offline.then_some(OFFLINE_LOCAL_MISS),
         )?
         .with_origin(self.origin()?);
-        if let Some((receipt, store, builds)) = entry.existing()? {
-            return self
-                .restore_receipt(&receipt, client, (&store, &builds), offline)
-                .map_err(|err| {
+        if !rebuild {
+            match self.restore_entry((&entry, &key), client, offline) {
+                Ok(Some(plan)) => return Ok(plan),
+                Ok(None) => {}
+                Err(err) => {
                     // An input that is missing or wrong is not a fault of the build.
                     let hint = match err.is::<super::inputs::Unverified>() {
                         true => String::new(),
                         false => entry.rebuild_hint(&err),
                     };
-                    err.wrap_err(format!(
-                        "cannot use the finished local build of this shell{hint}"
-                    ))
-                });
+                    if offline || hint.is_empty() {
+                        return Err(err.wrap_err(format!(
+                            "cannot use the finished local build of this shell{hint}"
+                        )));
+                    }
+                    warn!(
+                        "building what is damaged in the finished local build of this shell \
+                         again: {err:#}"
+                    );
+                }
+            }
         }
+        ensure!(
+            !(offline && rebuild),
+            "the packages of this development shell can't be built again in offline mode"
+        );
         ensure!(!offline, OFFLINE_LOCAL_MISS);
         ensure!(
             check_sandbox()? == SandboxCheck::Verified,
             "could not verify the build sandbox"
         );
         let inputs = super::inputs::for_plan(self.snapshot, self.cache, closure, offline)?;
+        let earlier = match rebuild {
+            true => Vec::new(),
+            false => entry.finished_before(),
+        };
+        let places = || earlier.iter().map(|earlier| earlier.builds.clone());
+        let downloads = EarlierBuilds::new(places()).with_finished(places());
+        let mut finished = FinishedBuilds::default();
+        for earlier in earlier.iter().filter(|earlier| earlier.is_ours) {
+            finished.add(&earlier.receipt, &earlier.builds);
+        }
         // Until the last statement, so that an interrupted mise also cleans up.
         let _build = runtime::interrupt::build()?;
         let (mut work, store, builds) = entry.stage()?;
-        let recorded = self
+        let mut recorded = self
             .snapshot
             .plan_dev_shell_recorded_concurrent(
                 closure,
                 client,
                 BuildDirs::new(&store, &builds),
-                self.plan_options(inputs.as_ref()),
+                self.plan_options(inputs.as_ref())
+                    .with_earlier_builds(&downloads),
                 fetch,
             )
             .wrap_err("planning local builds for the development shell inputs")?;
-        runtime::announce(recorded.plan(), &self.resolved.ignored_nix_config);
+        let planned = recorded.plan().builds().len();
+        recorded
+            .take_finished(&finished)
+            .wrap_err("reusing earlier builds of the development shell inputs")?;
+        let plan = recorded.plan();
+        debug!(
+            "reusing {} of {planned} builds and {} downloads of the development shell inputs",
+            planned - plan.builds().len(),
+            plan.reused().len()
+        );
+        runtime::announce(plan, &self.resolved.ignored_nix_config);
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         work.disable_cleanup(true);
@@ -628,7 +731,12 @@ impl Session<'_> {
             .map_err(|err| super::git_source::explain(err, closure))
             .wrap_err("building development shell inputs locally")?;
         let work = work.keep();
-        entry.publish(&work, &receipt)?;
+        if rebuild {
+            // Before, so that a kill in between leaves nothing old to use beside the new one.
+            entry.retire_others()?;
+        }
+        // Only one that can't be used is there, or one that was to be built again.
+        entry.publish(&work, &receipt, true)?;
         Ok(shell)
     }
 }

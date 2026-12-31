@@ -231,17 +231,17 @@ reused
 assert_contains "mise x -- sh -c '\$PROJ/bin/proj'" "damaged"
 assert_succeed "mise install"
 assert "mise x -- sh -c '\$PROJ/bin/proj'" "proj"
-# The build that the shell is made from can't be repaired, only built again.
+# The build that the shell is made from can't be repaired, only built again. Offline that isn't
+# possible.
 find "$MISE_NIX_ROOT/runtime/local" -path '*-proj/bin/proj' -type f | while read -r file; do
   chmod u+w "$(dirname "$file")" "$file"
   echo 'echo damaged' >>"$file"
 done
 use true
 reused
-mise install 2>../log && fail "damaged files were not found"
+MISE_OFFLINE=1 mise install 2>../log && fail "damaged files were not found"
 assert_contains "cat ../log" "To build it from scratch, delete "
-rm "$(sed -n 's/.*To build it from scratch, delete \([^ ]*\) and run this again.*/\1/p' ../log | head -n 1)"
-assert_succeed "mise install"
+assert_contains "mise install 2>&1" "building 1 in the sandbox"
 assert "mise x -- sh -c '\$PROJ/bin/proj'" "proj"
 
 # A lock that pins an input of a dependency separately needs a warning at every use, so a

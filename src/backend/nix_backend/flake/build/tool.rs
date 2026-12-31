@@ -1,10 +1,11 @@
 //! Build one package of nixpkgs for a `nix:` tool, with a flake that mise writes. Everything
 //! after that is what `mise nix build` does with a flake of the user.
-use super::super::super::{admission::admit, nixpkgs::Source};
+use super::super::super::{admission::admit, nixpkgs::Source, status};
 use super::super::{Evaluation, cache::Cache, dirs, ensure_enabled, project::Project};
 use super::super::{Target, evaluate_project, generation, runtime};
 use super::{Local, go, realize_held};
 use crate::backend::nix_backend::roots::{self, NixRoot};
+use crate::ui::progress_report::SingleReport;
 use jdix_lib::nix::nixpkgs::Record;
 use jdix_nix_build::{ClosureProfile, GoSettings, SourceCache};
 use jdx_err::{Result, ensure};
@@ -13,6 +14,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// A package that evaluating `source` selected.
 pub(in crate::backend::nix_backend) struct Package {
@@ -48,13 +50,15 @@ impl Built {
 pub(in crate::backend::nix_backend) async fn build(
     package: Package,
     go_env: BTreeMap<String, String>,
+    row: Arc<dyn SingleReport>,
 ) -> Result<Built> {
     ensure_enabled()?;
     ensure!(
         super::local_builds_enabled(false),
         super::no_local_builds_reason()
     );
-    tokio::task::spawn_blocking(move || build_blocking(&package, &go_env)).await?
+    tokio::task::spawn_blocking(move || status::shown_in(row, || build_blocking(&package, &go_env)))
+        .await?
 }
 
 fn build_blocking(package: &Package, go_env: &BTreeMap<String, String>) -> Result<Built> {

@@ -140,10 +140,11 @@ To go back to an earlier version, restore both files from Git and run
 `mise install`, for example after `git checkout HEAD~1 -- mise.toml mise.lock`.
 
 One `nixpkgs` revision can give a package a different version on each platform, such as
-`openjdk` 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. `mise lock` then locks the platforms
-that have the version of the entry. It warns about the others and leaves them out, so the
-tool does not install there from this lockfile. A new entry gets the version of the
-platform that runs `mise lock`. Later runs keep it, also on the other platform.
+`openjdk` 21.0.13.1+2 on Linux and 21.0.13.1 on macOS, or lack it on one, such as `fuse2fs`
+on macOS. `mise lock` then locks the platforms that have the version of the entry. It warns
+about the others and leaves them out, so the tool does not install there from this lockfile.
+A new entry gets the version of the platform that runs `mise lock`. Later runs keep it, also
+on the other platform.
 
 A tool from the pinned `nixpkgs` keeps its locked build while its version stays the same,
 also after a newer mise release pins another `nixpkgs` revision. So one lockfile can name
@@ -666,7 +667,8 @@ refuses all three. Every other flake command leaves the checkout untouched. Keep
 these limits in mind when locking with mise:
 
 - Give each input an explicit URL such as `github:NixOS/nixpkgs/nixos-unstable`.
-  mise does not look up short names like `nixpkgs` in the flake registry.
+  mise does not look up short names in the flake registry. For `nixpkgs/nixos-26.05`,
+  write `github:NixOS/nixpkgs/nixos-26.05`.
 - There is no `--override-input` flag yet; pin a specific revision directly in
   its URL in `flake.nix`.
 - Requests use HTTPS without credentials and, unless a proxy is configured,
@@ -740,7 +742,8 @@ If your own `flake.nix` has the `follows`, a lock that differs from it is always
 an error.
 
 mise does not save an evaluation with such a pin, so commands evaluate the flake
-again each time, except for a [`[flake]`](#project-flake) shell that has not changed.
+again each time, except for a [`[flake]`](#project-flake) or
+[`--flake`](#flake-layer) shell that has not changed.
 
 ### Use a flake dev shell in a project {#project-flake}
 
@@ -764,6 +767,10 @@ mise install
 `mise install`, `mise exec`, and `mise run` can
 [trust the project themselves](/security.html#implicit-trust), without a
 question. Read a flake from somebody else before you run them in its folder.
+
+The first time can take minutes. In a terminal, one line shows what mise is doing, and
+how many packages and megabytes it has so far. In CI, or if the output isn't a
+terminal, mise prints such a line after 10 seconds and then more and more rarely.
 
 From then on [`mise activate`](/cli/activate.html) loads the shell when you enter
 the project and unloads it when you leave, and `mise exec`, `mise run`, and
@@ -957,15 +964,18 @@ have is evaluated by every command that compares the source.
 If a program of the shell stopped working, for example after a disk error, run
 `mise install`. It finds files that changed and gives the shell new copies. Changed
 files that shells share stay until no shell uses them. Those of a shell's own copy
-can be replaced right away, also under an open terminal. If the damage is in a package
-that mise built itself, it stops and says which file to delete so that the package is
-built again.
+can be replaced right away, also under an open terminal. A package that mise built
+itself is built again if its files are missing or not as they were after the build.
+Offline that isn't possible, so mise stops and says so.
 
 An edit that doesn't change the shell, such as one in a README, doesn't prepare
 it again. The shell is the same if the evaluation gives the same derivation, so
 this also covers everything that the shell takes from the project. `mise install`
-after such an edit does prepare it again, and also builds the packages again that
-are not in the cache.
+after such an edit checks all files, but doesn't build or download the packages again.
+If the edit does change the shell, it builds only the packages whose derivation is
+new. To build all packages again that are not in the cache, run
+`mise install --force`, which also reinstalls the project's tools. After an update of
+mise, the first edit builds them again, too.
 
 ### Add a flake dev shell to one command {#flake-layer}
 
@@ -1005,6 +1015,15 @@ command, pass `--hook` to `mise exec`:
 ```sh
 mise exec --flake --hook -- mise run test
 ```
+
+The next command with the same `--flake` uses the shell again if nothing that it
+depends on changed. As with [`[flake]`](#project-flake), it then evaluates,
+downloads, and checks nothing except that you trust the project. With `--hook`,
+every command prepares the shell. What `--flake` prepares changes nothing for the
+project's `[flake]` or your prompt. It is kept until its flake is gone or no command
+used it for 7 days, and it makes room for the shells of `[flake]` first. If a
+program of it stopped working, run `mise install` in the project. The next command
+then checks all of the shell's files, unless the install did.
 
 Only `mise exec` accepts `--hook`. The hook runs in Bash on the host with your
 permissions and files, and trusting the project is enough to run it (in
@@ -1139,7 +1158,8 @@ Some flakes require explicit opt-in flags because they build generated evaluatio
 inputs or fetch additional external sources:
 
 - `--build-import <DRV^OUTPUT>` allows building one generated import during
-  evaluation on Linux.
+  evaluation on Linux, for this command only. `[flake]` and `--flake` can't use a
+  flake that needs one yet. Use `mise nix dev` with this option instead.
 - `--allow-shallow-git <PIN>` authorizes a verified shallow Git tree for
   evaluation or local builds.
 - `--public-go-module`, `--public-go-sum`, `--go-vendor`, and `--go-toolchain`
@@ -1276,7 +1296,8 @@ mise cleans up unused store data automatically in the background:
     or moved yourself is not tracked.
   - It removes up to 8 old local builds. mise keeps the sources, tools and
     libraries of each local build, often several gigabytes, and every change
-    to a project makes another set. A set goes after 7 unused days if you have
+    to a project makes another set (for a development shell, every change of the
+    shell itself). A set goes after 7 unused days if you have
     since used a build of the same package or shell from other sources, or if
     the project's folder is gone. While the project is there, the build you used
     last stays, and so does one whose output has a tracked `--out-link`.

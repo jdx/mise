@@ -410,7 +410,7 @@ impl SignedGroup {
         // A signed install remains usable without the source archive. Explicit
         // source replay still has to verify the archive independently.
         drop(NixRoot::prepare()?);
-        assert!(resolve(&self.requests, Some(&self.group), None).is_err());
+        assert!(select_from_source(&self.requests, Some(&self.group), None).is_err());
         let active = environment(&self.group, &self.requests)?;
         assert_eq!(active, read(parent, &self.group)?.unwrap());
         let mut wrong = self.requests.clone();
