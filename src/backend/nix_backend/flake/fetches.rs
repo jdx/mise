@@ -584,19 +584,23 @@ struct OwnNetwork {
 }
 
 impl OwnNetwork {
-    fn new(ip: IpAddr, mask: Option<IpAddr>, point_to_point: bool) -> io::Result<Self> {
-        let mask = if point_to_point {
-            // Its mask can be made up, so it says nothing about the other end.
-            u128::MAX
-        } else {
-            match mask {
-                Some(mask) if mask.is_ipv4() == ip.is_ipv4() => bits(mask),
-                _ => return Err(io::Error::other(format!("{ip} has no readable netmask"))),
-            }
+    fn new(ip: IpAddr, mask: Option<IpAddr>) -> io::Result<Self> {
+        let mask = match mask {
+            Some(mask) if mask.is_ipv4() == ip.is_ipv4() => bits(mask),
+            _ => return Err(io::Error::other(format!("{ip} has no readable netmask"))),
         };
         // Every address is in a network without any bits.
         let mask = if mask == 0 { u128::MAX } else { mask };
         Ok(Self { ip, mask })
+    }
+
+    /// What an interface with `ip` reaches. If it has a `peer`, the other end of a
+    /// point-to-point connection, Linux applies the mask to that address.
+    fn of(ip: IpAddr, peer: Option<IpAddr>, mask: Option<IpAddr>) -> io::Result<Vec<Self>> {
+        std::iter::once(ip)
+            .chain(peer)
+            .map(|ip| Self::new(ip, mask))
+            .collect()
     }
 
     fn has(self, ip: IpAddr) -> bool {
@@ -614,7 +618,7 @@ fn bits(ip: IpAddr) -> u128 {
 /// The networks of this computer as they are now: one can come and go while mise
 /// runs, so nothing keeps them.
 fn own_networks() -> io::Result<Vec<OwnNetwork>> {
-    use nix::{ifaddrs::getifaddrs, net::if_::InterfaceFlags, sys::socket::SockaddrStorage};
+    use nix::{ifaddrs::getifaddrs, sys::socket::SockaddrStorage};
     let ip = |addr: &SockaddrStorage| {
         let v4 = addr.as_sockaddr_in().map(|addr| IpAddr::V4(addr.ip()));
         v4.or_else(|| addr.as_sockaddr_in6().map(|addr| IpAddr::V6(addr.ip())))
@@ -626,8 +630,8 @@ fn own_networks() -> io::Result<Vec<OwnNetwork>> {
             continue;
         };
         let mask = interface.netmask.as_ref().and_then(ip);
-        let point_to_point = interface.flags.contains(InterfaceFlags::IFF_POINTOPOINT);
-        found.push(OwnNetwork::new(address, mask, point_to_point)?);
+        let peer = interface.destination.as_ref().and_then(ip);
+        found.extend(OwnNetwork::of(address, peer, mask)?);
     }
     if found.is_empty() {
         return Err(io::Error::other("no interface has an address"));
@@ -853,9 +857,8 @@ mod tests {
         ips.iter().map(|ip| ip.parse().unwrap()).collect()
     }
 
-    fn network(ip: &str, mask: &str, point_to_point: bool) -> OwnNetwork {
-        let (ip, mask) = (ip.parse().unwrap(), mask.parse().unwrap());
-        OwnNetwork::new(ip, Some(mask), point_to_point).unwrap()
+    fn network(ip: &str, mask: &str) -> OwnNetwork {
+        OwnNetwork::new(ip.parse().unwrap(), Some(mask.parse().unwrap())).unwrap()
     }
 
     #[test]
@@ -885,20 +888,18 @@ mod tests {
     #[test]
     fn an_address_in_the_users_own_network_is_not_used() {
         let own = vec![
-            network("93.184.216.20", "255.255.255.0", false),
-            network("2a02:1234:5678:1::5", "ffff:ffff:ffff:ffff::", false),
+            network("93.184.216.20", "255.255.255.0"),
+            network("2a02:1234:5678:1::5", "ffff:ffff:ffff:ffff::"),
             // Only the address itself.
-            network("8.8.4.4", "255.0.0.0", true),
-            network("9.9.9.9", "0.0.0.0", false),
-            network("1.0.0.1", "255.255.255.255", false),
-            network("2606:4700::1", "::", false),
+            network("9.9.9.9", "0.0.0.0"),
+            network("1.0.0.1", "255.255.255.255"),
+            network("2606:4700::1", "::"),
         ];
         let find = |found: &[&str]| reachable("h.example", ips(found).into_iter(), Ok(own.clone()));
         for ip in [
             "93.184.216.20",
             "93.184.216.255",
             "2a02:1234:5678:1::10",
-            "8.8.4.4",
             "9.9.9.9",
             "1.0.0.1",
             "2606:4700::1",
@@ -926,23 +927,80 @@ mod tests {
     }
 
     #[test]
+    fn a_point_to_point_connection_is_the_users_own_network() {
+        for (ip, peer, mask, own, others) in [
+            // WireGuard: Linux gives the address itself as the peer, or none.
+            (
+                "93.184.216.2",
+                Some("93.184.216.2"),
+                "255.255.255.0",
+                &["93.184.216.2", "93.184.216.1", "93.184.216.255"][..],
+                &["93.184.217.1"][..],
+            ),
+            (
+                "2a02:1234:5678:1::2",
+                None,
+                "ffff:ffff:ffff:ffff::",
+                &["2a02:1234:5678:1::2", "2a02:1234:5678:1::1"],
+                &["2a02:1234:5678:2::1"],
+            ),
+            // A tunnel to one other computer.
+            (
+                "93.184.216.2",
+                Some("8.8.4.4"),
+                "255.255.255.255",
+                &["93.184.216.2", "8.8.4.4"],
+                &["93.184.216.1", "8.8.4.5"],
+            ),
+            // The range is the peer's.
+            (
+                "93.184.216.2",
+                Some("8.8.4.4"),
+                "255.255.255.0",
+                &["93.184.216.2", "8.8.4.4", "8.8.4.5"],
+                &["8.8.8.8"],
+            ),
+            (
+                "93.184.216.2",
+                Some("8.8.4.4"),
+                "0.0.0.0",
+                &["93.184.216.2", "8.8.4.4"],
+                &["93.184.216.1", "8.8.4.5", "1.1.1.1"],
+            ),
+            (
+                "2606:4700::1",
+                None,
+                "::",
+                &["2606:4700::1"],
+                &["2606:4700::2"],
+            ),
+        ] {
+            let peer = peer.map(|peer| peer.parse().unwrap());
+            let mask = Some(mask.parse().unwrap());
+            let networks = OwnNetwork::of(ip.parse().unwrap(), peer, mask).unwrap();
+            for ip in ips(own) {
+                assert!(is_own(ip, &networks), "{ip} in {networks:?}");
+            }
+            for ip in ips(others) {
+                assert!(!is_own(ip, &networks), "{ip} not in {networks:?}");
+            }
+        }
+    }
+
+    #[test]
     fn unreadable_interfaces_allow_nothing() {
         let own = Err(io::Error::other("denied"));
         let err = reachable("h.example", ips(&["1.1.1.1"]).into_iter(), own).unwrap_err();
         assert!(err.contains("cannot be read: denied"), "{err}");
         let ip = "1.1.1.1".parse().unwrap();
-        assert!(OwnNetwork::new(ip, None, false).is_err());
-        assert!(OwnNetwork::new(ip, Some("ffff::".parse().unwrap()), false).is_err());
-        assert!(OwnNetwork::new(ip, None, true).is_ok());
+        assert!(OwnNetwork::new(ip, None).is_err());
+        assert!(OwnNetwork::new(ip, Some("ffff::".parse().unwrap())).is_err());
     }
 
     #[test]
     fn the_interfaces_of_this_computer_are_read() {
         let own = own_networks().unwrap();
-        assert!(
-            own.contains(&network("127.0.0.1", "255.0.0.0", false)),
-            "{own:?}"
-        );
+        assert!(own.contains(&network("127.0.0.1", "255.0.0.0")), "{own:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

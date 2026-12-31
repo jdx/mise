@@ -583,11 +583,13 @@ else about you:
 - It refuses these addresses, also if a name or a redirect leads there:
   - private, local and reserved ones, such as `127.0.0.1`, `192.168.0.1` or `fd00::1`
   - your computer's own addresses, and all others in the address ranges of its
-    network interfaces, even if they are public. Of a point-to-point connection,
-    such as most VPNs, only your own address counts.
+    network interfaces, even if they are public. This includes VPN interfaces and
+    the address at the other end of a point-to-point connection.
 
-  mise can't recognize other public addresses that belong to your company's
-  network. If it can't read the network interfaces, it doesn't connect.
+  Public addresses that your network reaches through a router or a VPN route,
+  without being in the range of one of your interfaces, look like any other public
+  address to mise. If it can't read the network interfaces, it doesn't connect.
+
 - Behind an HTTP proxy, mise can't see which address the proxy connects to. So
   it then downloads only archives of a GitHub commit, as for `github:` inputs, and
   releases from `releases.nixos.org`. Git inputs from GitHub never use the proxy.
