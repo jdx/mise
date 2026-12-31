@@ -5718,6 +5718,7 @@ default `~/.local/share/mise/installs/<TOOL>/<VERSION>`.
 Reinstall even if already installed
 
 With no TOOL arguments, reinstalls every configured tool.
+It also builds the packages of a `[flake]` shell again that the binary caches don't have.
 """#
     }
     flag "-j --jobs" help="How many tools to install in parallel; defaults to the `jobs` setting" env=MISE_JOBS {
@@ -6488,7 +6489,7 @@ version, or set MISE_NIX_AUTO_GC=0.
             conflicts "--no-build" "--public-go-module" "--go-vendor" "--go-toolchain"
             arg <PIN>
         }
-        flag --public-go-module help="For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing --go-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git." var=#true conflicts=--no-build {
+        flag --public-go-module help="For local builds, allow only this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing --go-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git." var=#true conflicts=--no-build {
             arg <MODULE@VERSION>
         }
         flag --public-go-sum help="With --go-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum (on macOS, shasum -a 256 go.sum) and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with --public-go-module." var=#true var_max=1 requires=--go-vendor {
@@ -6535,10 +6536,10 @@ access, and its result is checked too. Later runs, including offline,
 verify and reuse the result. Use --no-build or nix.local_builds = false to
 only substitute: a missing input then fails and is named.
 
-A missing input that Nix fetches from proxy.golang.org, such as a
-gomod2nix module, needs the same reviewed approval as mise nix build:
---public-go-module for each exact module version, or --public-go-sum for
-every module in the reviewed root go.sum. Repeat the approval offline.
+Go modules that no cache has come from proxy.golang.org, which learns their
+names, unless GOPRIVATE, GONOPROXY or GOPROXY say otherwise. To allow only
+modules that you reviewed, use --public-go-module for each exact version, or
+--public-go-sum for all in the root go.sum. Repeat these options offline.
 
 On Linux, --shell-hook runs the flake's shellHook as Bash code after setup.
 Review it first. It can read project files and stdin, change the
@@ -6575,7 +6576,7 @@ If you cannot identify it, leave it in place.
             arg <DRV^OUTPUT>
         }
         flag --no-build help="Never build: use the signed cache, and fail, naming what is missing. Like nix.local_builds = false. To evaluate the flake, mise still downloads pinned sources if it can check their contents, from hosts that the flake's code chooses"
-        flag --public-go-module help="For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing shell input, such as a gomod2nix module (.zip file). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git" var=#true conflicts=--no-build {
+        flag --public-go-module help="For local builds, allow only this exact public Go module and version to be sent to proxy.golang.org for a missing shell input, such as a gomod2nix module (.zip file). A buildGoModule package can't be built with this option. Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git" var=#true conflicts=--no-build {
             arg <MODULE@VERSION>
         }
         flag --public-go-sum help="Approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod-only entries. Only versions a missing shell input needs are downloaded. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum (on macOS, shasum -a 256 go.sum) and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with --public-go-module" var=#true var_max=1 {
@@ -6595,7 +6596,7 @@ If you cannot identify it, leave it in place.
         example "mise nix dev --snapshot -- make test" help="Run tests with disposable project files"
         example "mise nix dev --shell-hook '.#ci' -- cc --version" help="Run the reviewed ci hook first on Linux"
         example "mise nix dev --snapshot --no-build -- cargo test" help="Build nothing, and fail if an input would have to be built"
-        example "mise nix dev --snapshot --public-go-module github.com/pkg/errors@v0.9.1 -- go build" help="Allow one reviewed public Go module download"
+        example "mise nix dev --snapshot --public-go-module github.com/pkg/errors@v0.9.1 -- go build" help="Allow only one reviewed public Go module download"
     }
     cmd eval help="[experimental] Resolve a package, app or development shell to its Nix store paths" {
         long_help #"""
@@ -6684,7 +6685,7 @@ A sandbox error stops the command without retrying it on the host.
             conflicts "--no-build" "--public-go-module" "--go-vendor" "--go-toolchain"
             arg <PIN>
         }
-        flag --public-go-module help="For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing --go-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git." var=#true conflicts=--no-build {
+        flag --public-go-module help="For local builds, allow only this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing --go-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git." var=#true conflicts=--no-build {
             arg <MODULE@VERSION>
         }
         flag --public-go-sum help="With --go-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum (on macOS, shasum -a 256 go.sum) and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with --public-go-module." var=#true var_max=1 requires=--go-vendor {
@@ -6737,13 +6738,18 @@ every output of `mise nix build` without an --out-link, even one that was
 just built, but not those of mise versions that kept no record of them. A
 tool or an old local build that you want back is downloaded or built again.
 Use --now --dry-run first to list packages with their sizes, and builds
-without. If a package is damaged, it only counts the packages.
+without. Downloads that only flakes used are listed by what needed them, with
+one total size. If a package is damaged, it only counts the packages.
 
 Also removes and lists build outputs that nothing used for seven days, what
 only building a `nix:` tool needed, and the sources and tools that mise kept
 of old local flake builds. Those are old if nothing used them for seven
 days, and a build of the same package or shell from other sources was used
 later or the project's folder is gone. An --out-link to the output keeps them.
+Flake shells of deleted projects go after seven unused days, and so do
+downloads that no shell or output needs. With --now, what `mise nix dev` and
+`mise nix run` downloaded goes too, and programs that still run from the shell
+of a deleted project can stop working.
 
 After Nix installs and tool removals, mise also checks eligible stores
 it created, removing up to eight objects per store per day. Then, and
@@ -6754,7 +6760,7 @@ local builds. Set MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
             flag --now help="Remove everything unused now, without waiting for 7 days"
             flag "-h --help" help="Print help" action=help builtin=#true
             example "mise nix store gc --dry-run" help="Count what could be reclaimed"
-            example "mise nix store gc --now --dry-run" help="List what would go, with the sizes of packages"
+            example "mise nix store gc --now --dry-run" help="List what would go, and the size of the packages"
             example "mise nix store gc --now" help="Remove them without waiting for 7 days"
         }
         cmd repair help="[experimental] Set aside a damaged Nix store object" effect=destructive {

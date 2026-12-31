@@ -837,7 +837,7 @@ pub(super) fn macos_host_status(
                         desired: status.setting.value.to_string(),
                         current: current.clone(),
                         state: status.state_str().to_string(),
-                        missing: status.state != power::PowerState::Set,
+                        missing: status.needs_apply(),
                     });
                     entries.push(json!({
                         "name": status.setting.name,

@@ -2,7 +2,7 @@ use super::super::test_dir::TestDir;
 use super::*;
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
-use jdix_nix_build::Installable;
+use jdix_nix_build::{GoSettings, Installable, check_sandbox};
 use jdix_store::source::nar_from_files;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -623,6 +623,30 @@ fn local_shell_downloads_an_approved_go_module_and_replays_offline() -> Result<(
     assert!(wrong.run(&argv, &client, false, cache).is_err());
     assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 0);
 
+    // Nor if the user or the project calls it private, whatever the other one says.
+    let settings = |private: &str| GoSettings::new("", private, "");
+    let private = || settings("example.org/*");
+    let other_proxy = GoSettings::new("https://goproxy.example", "", "");
+    for (user, own, reason) in [
+        (private(), settings(""), "GOPRIVATE says that"),
+        (
+            settings("example.net"),
+            private(),
+            "GOPRIVATE in mise.toml says that",
+        ),
+        (settings(""), other_proxy, "GOPROXY in mise.toml names"),
+    ] {
+        let mut refused = go::Approvals::for_flake_with(user, own);
+        refused.fixture = Some(go_module_zip);
+        let refused = Session {
+            go: Some(&refused),
+            ..unapproved
+        };
+        let error = refused.run(&argv, &client, false, cache).unwrap_err();
+        assert!(format!("{error:?}").contains(reason), "{error:?}");
+    }
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 0);
+
     // Approved: download the module once, then run in the shell.
     assert!(session.run(&argv, &client, false, cache)?.success());
     assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -640,5 +664,683 @@ fn local_shell_downloads_an_approved_go_module_and_replays_offline() -> Result<(
         assert!(format!("{error:?}").contains("offline"), "{error:?}");
     }
     assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // A public module needs no approval. The finished build is used offline, also after
+    // the module became private: nothing is sent for it.
+    let mut public = go::Approvals::for_flake_with(settings("example.net"), settings(""));
+    public.fixture = Some(go_module_zip);
+    let public = Session {
+        go: Some(&public),
+        ..unapproved
+    };
+    assert!(public.run(&argv, &client, false, cache)?.success());
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let now_private = go::Approvals::for_flake_with(private(), private());
+    let now_private = Session {
+        go: Some(&now_private),
+        ..unapproved
+    };
+    assert!(now_private.run(&argv, &client, true, no_fetch)?.success());
+    assert!(now_private.run(&argv, &client, false, unasked)?.success());
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // After an edit, the last build is used, if the hash of its module is right.
+    let edited = |text: &str| -> Result<LocalFlake> {
+        fs::write(checkout.join("notes"), text)?;
+        Ok(LocalFlake::snapshot(&checkout, |_| true)?)
+    };
+    let after = |snapshot: &LocalFlake| {
+        let session = Session {
+            snapshot,
+            ..session
+        };
+        session.run(&argv, &client, false, cache)
+    };
+    assert!(after(&edited("one")?)?.success());
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    for module in built(&root, "Lib_v1.2.3") {
+        overwrite(&module.join("go.mod"), "module example.org/Other")?;
+    }
+    assert!(after(&edited("two")?)?.success());
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 2);
+    Ok(())
+}
+
+/// The outputs called `name` of all local builds in `root`.
+fn built(root: &Path, name: &str) -> Vec<std::path::PathBuf> {
+    let end = format!("-{name}");
+    let found: Vec<_> = walkdir::WalkDir::new(root.join("runtime/local"))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.into_path())
+        .filter(|path| {
+            let is_output = |dir: &Path| dir.file_name() == Some("builds".as_ref());
+            path.to_string_lossy().ends_with(&end) && path.ancestors().nth(2).is_some_and(is_output)
+        })
+        .collect();
+    assert!(!found.is_empty(), "no output {name}");
+    found
+}
+
+/// With another length or not, the mode and the times are as before.
+fn overwrite(path: &Path, text: &str) -> Result<()> {
+    let meta = fs::metadata(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    fs::write(path, text)?;
+    fs::File::options()
+        .write(true)
+        .open(path)?
+        .set_modified(meta.modified()?)?;
+    fs::set_permissions(path, meta.permissions())?;
+    Ok(())
+}
+
+// Each run of a builder here makes another output, which shows whether it ran again.
+const OWN_FLAKE: &str = r#"{
+  outputs = { self }:
+    let
+      system = "SYSTEM";
+      boot = derivation { name = "boot"; inherit system; builder = "/never"; };
+      shell = "${boot}/bin/sh";
+      stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+      make = name: text: derivation {
+        inherit name system stdenv;
+        builder = shell;
+        LD_LIBRARY_PATH = boot;
+        args = [ "-ec" "read -r id </proc/sys/kernel/random/uuid; echo ${text} $id >$out" ];
+      };
+    in {
+      devShells.SYSTEM.default = derivation {
+        name = "dev"; inherit system stdenv; builder = shell;
+        LD_LIBRARY_PATH = boot;
+        one = make "own-one" "one";
+        two = make "own-two" "two";
+      };
+      devShells.SYSTEM.other = derivation {
+        name = "dev-other"; inherit system stdenv; builder = shell;
+        LD_LIBRARY_PATH = boot;
+        one = make "own-one" "one";
+        two = make "own-two" "two";
+      };
+      packages.SYSTEM.one = make "own-one" "one";
+      packages.SYSTEM.three = make "own-three" "three";
+    };
+}"#;
+
+/// A project with [OWN_FLAKE].
+struct Own {
+    _dirs: [tempfile::TempDir; 2],
+    root: std::path::PathBuf,
+    data: std::path::PathBuf,
+    checkout: std::path::PathBuf,
+    flake: String,
+    key: SigningKey,
+    client: Client,
+    input_cache: super::super::cache::Cache,
+    edits: std::sync::atomic::AtomicU32,
+    /// [Session::local_keys] of the last [Self::enter].
+    keys: std::sync::Mutex<[String; 2]>,
+}
+
+impl Own {
+    /// `None` if nothing can be built here.
+    fn new() -> Result<Option<Self>> {
+        if let Err(err) = check_sandbox() {
+            eprintln!("skipping development command because Bubblewrap is unavailable: {err}");
+            return Ok(None);
+        }
+        let private = || {
+            tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()
+        };
+        let dirs = [private()?, private()?];
+        let root = dirs[0].path().canonicalize()?;
+        let data = dirs[1].path().canonicalize()?;
+        // For the cleanup.
+        fs::write(root.join(".mise-data"), data.as_os_str().as_encoded_bytes())?;
+        let checkout = root.join("project");
+        fs::create_dir_all(&checkout)?;
+        let flake = OWN_FLAKE.replace("SYSTEM", super::super::system()?);
+        fs::write(
+            checkout.join("flake.lock"),
+            r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+        )?;
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let own = Self {
+            client: Client::new(&format!(
+                "fixture:{}",
+                BASE64_STANDARD.encode(key.verifying_key().to_bytes())
+            ))?,
+            input_cache: super::super::cache::Cache::new(root.join("inputs"))?,
+            _dirs: dirs,
+            root,
+            data,
+            checkout,
+            flake,
+            key,
+            edits: Default::default(),
+            keys: Default::default(),
+        };
+        own.write(&own.flake)?;
+        Ok(Some(own))
+    }
+
+    fn write(&self, flake: &str) -> io::Result<()> {
+        fs::write(self.checkout.join("flake.nix"), flake)
+    }
+
+    /// Change a file that no derivation depends on.
+    fn edit(&self) -> io::Result<()> {
+        let edit = (self.edits).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        fs::write(self.checkout.join("notes"), edit.to_string())
+    }
+
+    /// [OWN_FLAKE] with another derivation for `one`.
+    fn changed(&self) -> String {
+        let changed = self
+            .flake
+            .replace(r#""own-one" "one""#, r#""own-one" "new""#);
+        assert_ne!(changed, self.flake);
+        changed
+    }
+
+    /// The file with the ID of the last forced build.
+    fn forced(&self) -> Result<std::path::PathBuf> {
+        let local = self.root.join("runtime/local");
+        let mut found = fs::read_dir(local)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .filter(|path| {
+                !path
+                    .as_ref()
+                    .is_ok_and(|path| path.extension() != Some("forced".as_ref()))
+            });
+        Ok(found.next().unwrap()?)
+    }
+
+    /// The pin of a build.
+    fn pin(&self, key: &str) -> std::path::PathBuf {
+        self.data.join("nix-local-pins").join(key)
+    }
+
+    /// Change a field of the records of which mise made the builds.
+    fn set_makers(&self, field: &str, value: &str) -> Result<()> {
+        self.edit_makers(|maker| {
+            maker.insert(field.to_owned(), value.into()).unwrap();
+        })
+    }
+
+    fn remove_from_makers(&self, field: &str) -> Result<()> {
+        self.edit_makers(|maker| {
+            maker.remove(field).unwrap();
+        })
+    }
+
+    fn edit_makers(
+        &self,
+        edit: impl Fn(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> Result<()> {
+        for entry in fs::read_dir(self.data.join("nix-local-pins"))? {
+            let path = entry?.path();
+            if path.extension() == Some(super::super::generation::MAKER.as_ref()) {
+                let mut maker: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+                edit(maker.as_object_mut().unwrap());
+                fs::write(&path, maker.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What the signed cache has: the shell and the setup script that `closure` needs.
+    fn signed(&self, closure: &jdix_nix_build::FlakeClosure) -> Result<BTreeMap<String, Vec<u8>>> {
+        let env = &closure.derivations[&closure.drv_path].json["env"];
+        let boot = env["LD_LIBRARY_PATH"].as_str().unwrap();
+        let mut files = BTreeMap::new();
+        sign(&mut files, &self.key, boot, bash(boot)?, boot);
+        let setup = nar_from_files([("setup", b"export READY=yes\n".as_slice(), false)])?;
+        let stdenv = env["stdenv"].as_str().unwrap();
+        sign(&mut files, &self.key, stdenv, setup, boot);
+        Ok(files)
+    }
+
+    /// What the package `name` has, with the project as it is now.
+    fn package(&self, name: &str) -> Result<String> {
+        self.package_while(name, || {})
+    }
+
+    /// [Self::package], with a call of `meanwhile` after mise looked for earlier builds.
+    fn package_while(&self, name: &str, meanwhile: impl Fn() + Sync) -> Result<String> {
+        let once = std::sync::Once::new();
+        let snapshot = LocalFlake::snapshot(&self.checkout, |_| true)?;
+        let resolved = snapshot.resolve_installable(
+            &snapshot.fetch(no_fetch)?,
+            super::super::system()?,
+            Installable::Package(name),
+        )?;
+        let files = self.signed(&resolved.closure)?;
+        let path = super::super::build::realize(
+            &resolved,
+            "out",
+            &self.root,
+            &self.client,
+            false,
+            Some(super::super::build::Local {
+                snapshot: &snapshot,
+                project: &self.checkout,
+                flake_dir: b"",
+                data: &self.data,
+                go: None,
+                trees: None,
+                fetched: super::super::fetches::none(),
+                cache: super::super::cache::none(),
+            }),
+            |key| {
+                let missing = || {
+                    let status = reqwest::StatusCode::NOT_FOUND;
+                    io::Error::other(super::super::super::install::HttpStatus(status))
+                };
+                let file = files.get(key).map(Vec::as_slice).ok_or_else(missing)?;
+                once.call_once(&meanwhile);
+                Ok(file)
+            },
+        )?;
+        Ok(fs::read_to_string(path)?)
+    }
+
+    /// What the shell has in `one` and `two`, with the project as it is now.
+    fn enter(&self, rebuild: bool, offline: bool) -> Result<[String; 2]> {
+        self.enter_shell(None, rebuild, offline)
+    }
+
+    /// [Self::enter] for the shell `name`.
+    fn enter_shell(&self, name: Option<&str>, rebuild: bool, offline: bool) -> Result<[String; 2]> {
+        let project = Project::discover(&self.checkout, true, |_, _| Ok(()))?;
+        let snapshot = LocalFlake::snapshot(&self.checkout, |_| true)?;
+        let inputs = snapshot.fetch(no_fetch)?;
+        let resolved = snapshot.resolve_installable(
+            &inputs,
+            super::super::system()?,
+            Installable::DevShell(name),
+        )?;
+        let closure = &resolved.closure;
+        let env = &closure.derivations[&closure.drv_path].json["env"];
+        let files = self.signed(closure)?;
+        let mode = super::super::fetches::Mode::new(true, true);
+        let fetched = super::super::fetches::locked(&self.input_cache, mode);
+        let session = Session {
+            libraries: None,
+            resolved: &resolved,
+            fetched: &fetched,
+            cache: &self.input_cache,
+            go: None,
+            data: &self.data,
+            project: &project,
+            snapshot: &snapshot,
+            root: &self.root,
+            cwd: &self.checkout,
+            options: DevelopOptions {
+                build_local: true,
+                rebuild,
+                ..Default::default()
+            },
+        };
+        *self.keys.lock().unwrap() = session.local_keys()?.map(hex::encode);
+        let cache = |k: &str| -> io::Result<&[u8]> {
+            let file = files.get(k).map(Vec::as_slice);
+            file.ok_or_else(|| io::ErrorKind::NotFound.into())
+        };
+        let (plan, _lease, _) = session.plan(&self.client, offline, cache)?;
+        let read = |name: &str| -> Result<String> {
+            let path = env[name].as_str().unwrap();
+            let object = plan.inputs().find(|object| object.store_path == path);
+            Ok(fs::read_to_string(&object.unwrap().path)?)
+        };
+        Ok([read("one")?, read("two")?])
+    }
+}
+
+#[test]
+fn an_edit_builds_only_what_changed_or_is_damaged() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    let first = own.enter(false, false)?;
+    assert!(first[0].starts_with("one ") && first[1].starts_with("two "));
+    assert_eq!(own.enter(false, false)?, first);
+    for offline in [false, true] {
+        own.edit()?;
+        assert_eq!(own.enter(false, offline)?, first);
+    }
+    // They all use the same build.
+    assert_eq!(built(&own.root, "own-one").len(), 1);
+
+    // A changed file with the same size and time, and a missing one. Only that is built.
+    overwrite(
+        &built(&own.root, "own-one")[0],
+        &first[0].replace("one", "bad"),
+    )?;
+    let error = format!("{:?}", own.enter(false, true).unwrap_err());
+    assert!(error.contains("To replace it, delete "), "{error}");
+    let second = own.enter(false, false)?;
+    assert!(second[0].starts_with("one ") && second[0] != first[0]);
+    assert_eq!(second[1], first[1]);
+    assert_eq!(own.enter(false, true)?, second);
+    for copy in built(&own.root, "own-two") {
+        fs::remove_file(copy)?;
+    }
+    own.edit()?;
+    let third = own.enter(false, false)?;
+    assert!(third[1].starts_with("two ") && third[1] != first[1]);
+    assert_eq!(third[0], second[0]);
+
+    // Another derivation is another build.
+    let changed = own.changed();
+    own.write(&changed)?;
+    let fourth = own.enter(false, false)?;
+    assert!(fourth[0].starts_with("new "));
+    assert_eq!(fourth[1], third[1]);
+    // Each has its own.
+    own.write(&own.flake)?;
+    assert_eq!(own.enter(false, true)?, third);
+    own.write(&changed)?;
+
+    // Everything again, only if asked to.
+    let forced = own.enter(true, false)?;
+    assert!(forced[0] != fourth[0] && forced[1] != fourth[1]);
+    assert_eq!(own.enter(false, true)?, forced);
+    own.edit()?;
+    assert_eq!(own.enter(false, false)?, forced);
+    // Also for the project as it was before, which had its own build.
+    own.write(&own.flake)?;
+    let before = own.enter(false, false)?;
+    assert!(before[0].starts_with("one ") && before[0] != third[0]);
+    assert_eq!(before[1], forced[1]);
+    own.write(&changed)?;
+    assert_eq!(own.enter(false, true)?, forced);
+    // It needs what is not there.
+    assert!(own.enter(true, true).is_err());
+    assert_eq!(own.enter(false, true)?, forced);
+
+    // What another version of mise built is used until the next edit, as it always was.
+    own.set_makers("version", "2026.1.0")?;
+    assert_eq!(own.enter(false, false)?, forced);
+    own.edit()?;
+    assert!(own.enter(false, true).is_err());
+    let last = own.enter(false, false)?;
+    assert!(last[0] != forced[0] && last[1] != forced[1]);
+    own.edit()?;
+    assert_eq!(own.enter(false, false)?, last);
+    Ok(())
+}
+
+#[test]
+fn packages_and_shells_of_a_project_take_over_each_others_builds() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    // The package first, then the shell.
+    let one = own.package("one")?;
+    assert!(one.starts_with("one "));
+    let shell = own.enter(false, false)?;
+    assert_eq!(shell[0], one);
+    // The package after an edit, and one that no shell needs.
+    let three = own.package("three")?;
+    own.edit()?;
+    assert_eq!(own.package("one")?, one);
+    assert_eq!(own.package("three")?, three);
+
+    // Another derivation is built.
+    own.write(&own.changed())?;
+    let changed = own.enter(false, false)?;
+    assert!(changed[0].starts_with("new ") && changed[1] == shell[1]);
+    // The shell first, then the package.
+    assert_eq!(own.package("one")?, changed[0]);
+    own.write(&own.flake)?;
+
+    // No copy that was altered is taken, and one of another version of mise isn't either.
+    for copy in built(&own.root, "own-one") {
+        overwrite(&copy, &fs::read_to_string(&copy)?.replace("one", "bad"))?;
+    }
+    own.edit()?;
+    let second = own.package("one")?;
+    assert!(second.starts_with("one ") && second != one);
+    own.set_makers("version", "2026.1.0")?;
+    own.edit()?;
+    let third = own.package("one")?;
+    assert!(third.starts_with("one ") && third != second);
+
+    // A shell that is built again takes nothing. A package keeps its build until the next
+    // edit, and then has the new one.
+    let forced = own.enter(true, false)?;
+    assert!(forced[0].starts_with("one ") && forced[0] != third);
+    assert_eq!(own.package("one")?, third);
+    own.edit()?;
+    assert_eq!(own.package("one")?, forced[0]);
+    Ok(())
+}
+
+#[test]
+fn shells_of_a_project_take_over_each_others_builds() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    let first = own.enter_shell(Some("other"), false, false)?;
+    assert_eq!(own.enter(false, false)?, first);
+    Ok(())
+}
+
+#[test]
+fn a_forced_build_is_not_undone_through_another_shell() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    let old = own.enter_shell(Some("other"), false, false)?;
+    own.enter(false, false)?;
+    // Another state of the shell is built again.
+    own.write(&own.changed())?;
+    let forced = own.enter(true, false)?;
+    own.write(&own.flake)?;
+    // The other shell keeps its own build, but nobody takes from it.
+    assert_eq!(own.enter_shell(Some("other"), false, true)?, old);
+    let package = own.package("one")?;
+    assert!(package.starts_with("one ") && package != old[0]);
+    assert_eq!(own.enter(false, false)?, [package, forced[1].clone()]);
+
+    // Nor does it take from its own old one when it changes, or others would have that from it.
+    own.write(&own.changed())?;
+    assert_eq!(own.enter_shell(Some("other"), false, false)?[1], forced[1]);
+    Ok(())
+}
+
+#[test]
+fn a_build_that_ran_during_a_forced_one_is_not_taken() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    let old = own.package("one")?;
+    own.edit()?;
+    let during = own.package_while("one", || {
+        own.enter(true, false).unwrap();
+    })?;
+    assert_eq!(during, old);
+    let forced = own.enter(false, false)?;
+    assert_ne!(forced[0], old);
+    own.edit()?;
+    assert_eq!(own.package("one")?, forced[0]);
+    Ok(())
+}
+
+/// Also after a kill before the forced build was published, and if the ID is damaged.
+#[test]
+fn builds_are_only_taken_with_the_id_of_the_last_forced_one() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    let old = own.enter(true, false)?;
+    let path = own.forced()?;
+    let id = fs::read_to_string(&path)?;
+    let mut last = own.package("one")?;
+    assert_eq!(last, old[0]);
+
+    // The kill, after the ID was written.
+    fs::write(&path, "a".repeat(id.len()))?;
+    own.edit()?;
+    // The shell keeps its build.
+    assert_eq!(own.enter(false, true)?, old);
+    let new = own.package("one")?;
+    assert!(new.starts_with("one ") && new != last);
+    last = new;
+    own.edit()?;
+    assert_eq!(own.package("one")?, last);
+
+    // With an ID that is damaged or can't be read, nothing is shared, also not between two
+    // builds that both found it so.
+    for damage in ["", "a", &"a".repeat(id.len() + 1), &"/".repeat(id.len())] {
+        fs::write(&path, damage)?;
+        for _ in 0..2 {
+            own.edit()?;
+            let new = own.package("one")?;
+            assert!(new.starts_with("one ") && new != last, "{damage:?}");
+            last = new;
+        }
+    }
+    fs::remove_file(&path)?;
+    fs::create_dir(&path)?;
+    own.edit()?;
+    assert_ne!(own.package("one")?, last);
+    fs::remove_dir(&path)?;
+
+    // The next forced build repairs it. A record without an ID is of a build before that.
+    fs::write(&path, "damaged")?;
+    let forced = own.enter(true, false)?;
+    own.edit()?;
+    assert_eq!(own.package("one")?, forced[0]);
+    own.remove_from_makers("forced")?;
+    own.edit()?;
+    let new = own.package("one")?;
+    assert!(new.starts_with("one ") && new != forced[0]);
+    Ok(())
+}
+
+/// mise 2026.12.23 and older put the sources in the key, and recorded no version.
+#[test]
+fn a_build_of_an_older_mise_is_used_until_the_next_edit() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    // A build stays where it was made. With a pin there, even of one that is gone, the old
+    // key is used for the new one.
+    assert!(own.enter(false, true).is_err());
+    let [pin, old_pin] = own.keys.lock().unwrap().clone().map(|key| own.pin(&key));
+    super::runtime::private_dir(old_pin.parent().unwrap())?;
+    fs::write(&old_pin, [b'a'; 16 + 32])?;
+    fs::set_permissions(&old_pin, fs::Permissions::from_mode(0o600))?;
+    let first = own.enter(false, false)?;
+    fs::remove_file(old_pin.with_extension(super::super::generation::MAKER))?;
+
+    assert_eq!(own.enter(false, true)?, first);
+    assert_eq!(own.enter(false, false)?, first);
+    assert!(!pin.exists());
+
+    // Its sandbox was another one.
+    own.edit()?;
+    assert!(own.enter(false, true).is_err());
+    let second = own.enter(false, false)?;
+    assert!(second[0] != first[0] && second[1] != first[1]);
+    assert!(pin.exists() && old_pin.exists());
+    own.edit()?;
+    assert_eq!(own.enter(false, true)?, second);
+    Ok(())
+}
+
+/// Such a build of the project as it was before an edit isn't used after `--force` either.
+#[test]
+fn a_forced_build_also_replaces_those_of_an_older_mise() -> Result<()> {
+    // mise 2026.12.21 and older didn't record either what a build was made from.
+    for has_origin in [true, false] {
+        let Some(own) = Own::new()? else {
+            return Ok(());
+        };
+        assert!(own.enter(false, true).is_err());
+        let old_key = own.keys.lock().unwrap()[1].clone();
+        let old_pin = own.pin(&old_key);
+        super::runtime::private_dir(old_pin.parent().unwrap())?;
+        fs::write(&old_pin, [b'a'; 16 + 32])?;
+        fs::set_permissions(&old_pin, fs::Permissions::from_mode(0o600))?;
+        let first = own.enter(false, false)?;
+        fs::remove_file(old_pin.with_extension(super::super::generation::MAKER))?;
+        if !has_origin {
+            let builds = own.root.join("runtime/local").join(&old_key);
+            fs::remove_file(builds.join(super::super::generation::Origin::FILE))?;
+        }
+
+        own.write(&own.changed())?;
+        let forced = own.enter(true, false)?;
+        assert_ne!(forced[1], first[1]);
+        own.write(&own.flake)?;
+        assert!(own.enter(false, true).is_err());
+        let last = own.enter(false, false)?;
+        assert!(last[0].starts_with("one ") && last[0] != first[0]);
+        assert_eq!(last[1], forced[1]);
+        assert_eq!(own.enter(false, true)?, last);
+        // A shell can still run from it.
+        let old = built(&own.root, "own-one")
+            .into_iter()
+            .map(fs::read_to_string);
+        assert!(old.flatten().any(|one| one == first[0]));
+    }
+    Ok(())
+}
+
+/// As after a kill between the writes of the record and of the pin.
+#[test]
+fn a_build_without_its_record_is_made_again() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    let first = own.enter(false, false)?;
+    own.set_makers("id", &"b".repeat(16))?;
+    assert!(own.enter(false, true).is_err());
+    let second = own.enter(false, false)?;
+    assert!(second[0] != first[0] && second[1] != first[1]);
+    assert_eq!(own.enter(false, true)?, second);
+
+    let pin = own.pin(&own.keys.lock().unwrap()[0]);
+    fs::remove_file(pin.with_extension(super::super::generation::MAKER))?;
+    own.edit()?;
+    assert!(own.enter(false, true).is_err());
+    let third = own.enter(false, false)?;
+    assert!(third[0] != second[0] && third[1] != second[1]);
+    Ok(())
+}
+
+#[test]
+fn a_failed_build_does_not_make_the_cleanup_remove_the_one_in_use() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    own.enter(false, false)?;
+    let unused = own.keys.lock().unwrap()[0].clone();
+    let changed = own.changed();
+    own.write(&changed)?;
+    let current = own.enter(false, false)?;
+    let used = own.keys.lock().unwrap()[0].clone();
+    let dir = |key: &str| own.root.join("runtime/local").join(key);
+    let hour = std::time::Duration::from_secs(60 * 60);
+    for (key, ago) in [(&unused, 72 * hour), (&used, hour)] {
+        let time = std::time::SystemTime::now() - ago;
+        let times = fs::FileTimes::new().set_accessed(time).set_modified(time);
+        fs::File::open(dir(key).join(".origin.json"))?.set_times(times)?;
+        let id = fs::read(own.pin(key))?[..16].to_vec();
+        let receipt = dir(key).join(String::from_utf8(id)?).join("receipt");
+        fs::File::open(receipt)?.set_times(times)?;
+    }
+
+    own.write(&changed.replace("echo ${text} $id >$out", "exit 1"))?;
+    assert!(own.enter(false, false).is_err());
+    own.write(&changed)?;
+    super::super::output::builds::remove_finished_now(&own.root, &own.data)?;
+    assert!(!dir(&unused).exists() && dir(&used).exists());
+    assert_eq!(own.enter(false, true)?, current);
     Ok(())
 }

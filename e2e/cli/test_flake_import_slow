@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# A flake's shell needs a file that a package makes while the flake is evaluated. `[flake]` can't
+# allow that. The command that mise names instead works, and changes nothing for `[flake]`.
+detect_platform
+[[ $MISE_PLATFORM == linux-x64 ]] || exit 0
+if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: a flake shell needs a working Bubblewrap sandbox"
+  exit 0
+fi
+if [[ $(bwrap --help 2>&1) != *"--ro-bind-fd "* ]]; then
+  echo "skipping: mise nix dev needs Bubblewrap 0.10 or newer"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1
+# Inputs relocate into the root, so it must be short.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+# The command quotes this.
+mkdir "a project"
+cd "a project" || exit
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+cat >list.nix <<'NIX'
+pkgs: import (pkgs.runCommand "package-list" { } "echo 'pkgs: [ pkgs.hello ]' >$out") pkgs
+NIX
+sed -i 's/packages = \[ pkgs.hello \];/packages = import .\/list.nix pkgs;/' flake.nix
+printf '[flake]\nshell = "ci"\n' >mise.toml
+git add .
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+
+said=$(mise install 2>&1) && fail "mise install worked: $said"
+[[ $said == *"needs package-list to be built while mise evaluates it"* ]] || fail "it said: $said"
+command=$(sed -n 's/.*use `\(mise nix dev --build-import .* -- \)<COMMAND>`.*/\1/p' <<<"$said")
+[[ $command == *"'$PWD#ci' -- " ]] || fail "no command in: $said"
+assert_contains "cd / && $command hello" "Hello, world!"
+assert_fail_contains "mise install" "needs package-list to be built"

@@ -189,7 +189,16 @@ assert_fail_contains "MISE_OFFLINE=1 mise nix eval path:." "offline mode"
 assert_empty "$requests"
 
 # The other commands go the same way. The builder does not exist.
-for command in "nix build path:." "nix dev path:. -- true" "exec --flake=path:. -- true"; do
+commands=("nix build path:." "exec --flake=path:. -- true")
+if [[ $MISE_PLATFORM_OS != linux ]] || bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  commands+=("nix dev path:. -- true")
+else
+  # This always starts the sandbox, so it fails before a download.
+  forget
+  assert_fail_contains "mise nix dev path:. -- true" "flake shells and local builds on Linux need Bubblewrap"
+  assert_empty "$requests"
+fi
+for command in "${commands[@]}"; do
   forget
   assert_fail "mise $command"
   assert_contains "$requests" "GET https://git.sr.ht/"

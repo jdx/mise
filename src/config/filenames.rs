@@ -395,6 +395,26 @@ pub(super) fn any_env_config_patterns() -> Vec<String> {
         .collect()
 }
 
+/// The mise configs and dotenv files in `dirs`, the folders above them and the user's and the
+/// system's config folder, whether or not anything selects them.
+#[cfg(nix_store)]
+pub(crate) fn all_config_files(dirs: &[&Path]) -> BTreeSet<PathBuf> {
+    let any_env = any_env_config_patterns();
+    let patterns = (MISE_CONFIG_FILENAMES.into_iter())
+        .chain(LOCAL_CONFIG_FILENAMES)
+        .chain([".env", ".env.*"])
+        .chain(any_env.iter().map(String::as_str))
+        .collect_vec();
+    let above: BTreeSet<_> = dirs.iter().flat_map(|dir| dir.ancestors()).collect();
+    let above = (above.into_iter()).flat_map(|dir| patterns.iter().map(move |p| (dir, *p)));
+    let global = [*crate::dirs::CONFIG, *crate::dirs::SYSTEM_CONFIG];
+    let global = (global.into_iter())
+        .flat_map(|dir| ["*.toml", "conf.d/*.toml", "conf.d/*/*.toml"].map(|p| (dir, p)));
+    (above.chain(global))
+        .flat_map(|(dir, pattern)| config_glob(dir, pattern))
+        .collect()
+}
+
 /// `.local` override filenames for one directory, lowest precedence first. They
 /// outrank every shared and environment file in the same directory, except the
 /// environment-specific `.local` files. `MISE_OVERRIDE_CONFIG_FILENAMES` replaces

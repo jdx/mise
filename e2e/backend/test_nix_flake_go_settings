@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# No place that has Go settings can undo what another one keeps private, for a mise
+# that the user starts. test_nix_flake_go_nested_slow has those that another mise starts, and
+# test_nix_flake_go_settings_slow the cases that are left out here.
+# shellcheck source=e2e/fixtures/nix_flake_go.sh
+source "$ROOT/e2e/fixtures/nix_flake_go.sh"
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+mkdir -p "$MISE_CONFIG_DIR" project/sub
+
+# A folder can't undo what its project keeps private, nor a project what a folder above does.
+env_of "$private" >project/mise.toml
+env_of "$empty" >project/sub/mise.toml
+refuses "cd sub &&" "$(says "$project/mise.toml")" "mise nix build .." "mise env --flake=.."
+rm project/sub/mise.toml
+# Nor another file of the same folder, or one that `env_file` names.
+env_of "$empty" >project/mise.local.toml
+refuses "" "$(says "$project/mise.toml")" "mise nix build"
+rm project/mise.local.toml
+echo "GOPRIVATE=" >project/.env
+refuses "MISE_ENV_FILE=.env" "$(says "$project/mise.toml")" "mise nix build"
+rm project/.env
+env_of "$private" >mise.toml
+env_of "$empty" >project/mise.toml
+refuses "" "$(says "$(pwd -P)/mise.toml")" "mise nix build"
+rm mise.toml project/mise.toml
+
+echo proxy.golang.org >proxy/refused
+
+# Each dotenv file counts by itself, whatever a later one says, also from the env cache.
+echo "GOPRIVATE=github.com/google/*" >.env
+echo "GOPRIVATE=" >project/.env
+refuses "MISE_ENV_FILE=.env" "$(says "$(pwd -P)/.env")" "mise nix build"
+rm .env project/.env
+echo "GOPRIVATE=github.com/google/*" >x.env
+echo "GOPRIVATE=" >y.env
+env_of "_.file = [\"$PWD/x.env\", \"$PWD/y.env\"]" >project/mise.toml
+cached="MISE_ENV_CACHE=1 __MISE_ENV_CACHE_KEY=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE="
+refuses "" "$(says "$PWD/x.env")" "mise nix build"
+refuses "$cached" "$(says "$PWD/x.env")" "mise nix build" "mise nix build"
+rm project/mise.toml
+# So does a file that a config includes.
+mkdir -p project/shared
+env_of "$private" >project/shared/mise.toml
+printf 'include = ["shared/mise.toml"]\n[env]\n%s\n' "$empty" >project/mise.toml
+refuses "" "$(says "$project/mise.toml")" "mise nix build"
+# One that can't be decrypted there is not hidden by a value of the file itself.
+env_of 'GOPRIVATE = { age = "bm90IGFnZQ==" }' >project/shared/mise.toml
+printf 'include = ["shared/mise.toml"]\n[env]\nGOPRIVATE = "example.org/*"\n' >project/mise.toml
+unreadable "$project/mise.toml" "MISE_AGE_STRICT=false"
+rm -r project/mise.toml project/shared
+
+# A plugin that needs the tools first is asked if they are installed. If not, only the user can
+# say what is private.
+mkdir -p "$MISE_DATA_DIR/plugins/late/hooks"
+cat >"$MISE_DATA_DIR/plugins/late/metadata.lua" <<'LUA'
+PLUGIN = { name = "late", version = "1.0.0", description = "test", author = "mise" }
+LUA
+cat >"$MISE_DATA_DIR/plugins/late/hooks/mise_env.lua" <<'LUA'
+function PLUGIN:MiseEnv(ctx)
+  return { { key = ctx.options.key or "GOPRIVATE", value = ctx.options.private } }
+end
+LUA
+late() { printf '[env]\n_.late = { tools = true, private = "%s", key = "%s" }\n[tools]\ndummy = "%s"\n' "$1" "$2" "$3" >project/mise.toml; }
+assert_succeed "mise install dummy@1.0.0"
+late "github.com/google/*" GOPRIVATE 1.0.0
+refuses "" "$(says "$project/mise.toml")" "mise nix build"
+refuses "__MISE_SKIP_TOOLS_ENV=1" 'is left out in this uninstall hook. Run this outside of it' "mise nix build"
+late "github.com/google/*" GOPRIVATE 2.0.0
+asks 'needs tools that are not installed. Run `mise install`' ""
+refuses "GOPRIVATE='github.com/google/*'" "GOPRIVATE says that the Go module" "mise nix build"
+env_of '_.nobody = {}' >project/mise.toml
+asks "is not installed. Install it" ""
+
+# A default in `[env]` counts, but not if the user has a value.
+env_of 'GOPROXY = { default = "direct" }' >project/mise.toml
+refuses "" "GOPROXY in $(shown "$project/mise.toml") names direct first" "mise nix build"
+refuses "GOPROXY=" "GOPROXY in $(shown "$project/mise.toml") names direct first" "mise nix build"
+sent "GOPROXY=https://proxy.golang.org mise nix build"
+
+# Nobody without Go settings is stopped or asked: with a plugin, a script, dotenv files, values
+# that can't be decrypted, a task, a hook or another mise.
+echo "export OTHER=1" >x.sh
+printf '# GOPRIVATE is not set here\nA=$HOME/x\nTOKEN="a$b"\n' >project/.env
+echo '{"OTHER": "ENC[AES256_GCM,data:YQ==,iv:YQ==,tag:YQ==,type:str]", "sops": {"mac": "x"}}' >project/x.json
+cat >project/mise.toml <<TOML
+[env]
+_.late = { tools = true, private = "x", key = "SECRET" }
+_.source = "$PWD/x.sh"
+_.file = [".env", "x.json"]
+AGE = { age = "bm90IGFnZQ==" }
+[tools]
+dummy = "1.0.0"
+[tasks.build]
+run = "mise nix build"
+[tasks.own]
+run = "mise x -- mise nix build"
+env.A = "1"
+TOML
+ordinary="MISE_AGE_STRICT=false MISE_SOPS_STRICT=false"
+for command in "mise nix build" "mise run build" "mise run own" "mise x -- mise nix build" "mise nix dev -- true" "MISE_ENV_FILE=.env mise nix build"; do
+  sent "$ordinary $command"
+done

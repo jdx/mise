@@ -1406,8 +1406,32 @@ fn restore_given_args(mut args: Vec<OsString>, given: &[OsString]) -> Vec<OsStri
 pub static __MISE_DIFF: Lazy<EnvDiff> = Lazy::new(get_env_diff);
 
 /// essentially, this is whether we show spinners or build output on runtime install
-pub static PRISTINE_ENV: Lazy<EnvMap> =
-    Lazy::new(|| get_pristine_env(&__MISE_DIFF, vars_safe().collect()));
+pub static PRISTINE_ENV: Lazy<EnvMap> = Lazy::new(|| {
+    let mut env = get_pristine_env(&__MISE_DIFF, vars_safe().collect());
+    // For each environment that is built from this one.
+    if let Some(value) = &*crate::user_go::VALUE {
+        env.insert(crate::user_go::HANDED_ON.into(), value.clone());
+    }
+    env
+});
+
+/// The value of a variable. One that is no text gets a text that no other value has, as none has
+/// a zero byte.
+pub(crate) fn text_of(value: OsString) -> String {
+    value
+        .into_string()
+        .unwrap_or_else(|value| format!("\0{value:?}"))
+}
+
+/// Only these variables of [PRISTINE_ENV], none of them `PATH`. This is cheap enough for each
+/// prompt. A value that is no text stays set, see [text_of].
+pub(crate) fn pristine_vars(names: &[&str]) -> EnvMap {
+    let own = |name: &&str| Some((name.to_string(), text_of(var_os(name)?)));
+    let mut env =
+        reverse_diff_preserving_overrides(&__MISE_DIFF, names.iter().filter_map(own).collect());
+    env.retain(|name, _| names.contains(&name.as_str()));
+    env
+}
 
 pub static PATH: Lazy<Vec<PathBuf>> = Lazy::new(|| match PRISTINE_ENV.get(&*PATH_KEY) {
     Some(path) => split_paths(path).collect(),

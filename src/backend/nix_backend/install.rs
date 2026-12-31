@@ -173,10 +173,9 @@ pub(super) fn read(response: reqwest::Response) -> io::Result<Reader> {
 /// The body of `response`, also of a server that no longer sends anything. See [check_wanted].
 pub(super) fn body(response: reqwest::Response) -> io::Result<impl Read + Send> {
     let stream = until_unwanted(response.bytes_stream().map_err(io::Error::other));
-    Ok(SyncIoBridge::new_with_handle(
-        StreamReader::new(stream),
-        downloads()?.handle().clone(),
-    ))
+    let body =
+        SyncIoBridge::new_with_handle(StreamReader::new(stream), downloads()?.handle().clone());
+    Ok(super::status::counted(body))
 }
 
 /// `stream`, or an error after a part of it once [check_wanted] fails.
@@ -530,6 +529,7 @@ pub(super) async fn install_built(
     output: &Output,
     slot: &Path,
     env: std::collections::BTreeMap<String, String>,
+    row: Arc<dyn crate::ui::progress_report::SingleReport>,
 ) -> Result<()> {
     let tool = output
         .tool()
@@ -543,7 +543,7 @@ pub(super) async fn install_built(
         record: selected,
         unfree: output.unfree_names(),
     };
-    let built = super::flake::build_tool(package, env)
+    let built = super::flake::build_tool(package, env, row)
         .await
         .wrap_err_with(|| format!("building {name}"))?;
     let linked = link_built(output, slot, &built.path, (&name, &record.main_program));

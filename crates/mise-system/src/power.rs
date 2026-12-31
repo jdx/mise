@@ -1,6 +1,7 @@
 //! macOS power settings for `[bootstrap.settings.macos.power]`: what
-//! `pmset -a` sets, compared against `pmset -g custom` so only the values that
-//! differ are written. Writing needs root, so apply goes through the
+//! `pmset -a` sets, compared against what `pmset -g` reports so only the values
+//! that differ are written, and not the ones this Mac has no hardware for.
+//! Writing needs root, so apply goes through the
 //! `bootstrap __apply-system-plan` helper.
 
 use std::fmt;
@@ -31,8 +32,10 @@ pub enum PowerState {
     Set,
     /// At least one power source has another value, shown per source.
     Differs { current: String },
-    /// `pmset -g custom` does not list the setting.
+    /// `pmset` does not list the setting.
     Unset,
+    /// This Mac does not have the setting, so there is nothing to write.
+    Unsupported,
 }
 
 #[derive(Clone, Debug)]
@@ -42,11 +45,17 @@ pub struct PowerStatus {
 }
 
 impl PowerStatus {
+    /// Whether apply writes the setting.
+    pub fn needs_apply(&self) -> bool {
+        matches!(self.state, PowerState::Differs { .. } | PowerState::Unset)
+    }
+
     pub fn current(&self) -> String {
         match &self.state {
             PowerState::Set => self.setting.value.to_string(),
             PowerState::Differs { current } => current.clone(),
             PowerState::Unset => String::new(),
+            PowerState::Unsupported => "not supported by this Mac".to_string(),
         }
     }
 
@@ -55,6 +64,7 @@ impl PowerStatus {
             PowerState::Set => "set",
             PowerState::Differs { .. } => "differs",
             PowerState::Unset => "unset",
+            PowerState::Unsupported => "unsupported",
         }
     }
 
@@ -64,7 +74,7 @@ impl PowerStatus {
             self.current(),
             self.setting.value.to_string(),
             match self.state {
-                PowerState::Set => ResourceAction::Noop,
+                PowerState::Set | PowerState::Unsupported => ResourceAction::Noop,
                 PowerState::Differs { .. } => ResourceAction::Update,
                 PowerState::Unset => ResourceAction::Create,
             },
@@ -137,20 +147,89 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Compare each setting with `pmset -g custom`. Side-effect free.
+/// The setting that turns sleep off altogether. `pmset -g custom` never lists
+/// it; `pmset -g` shows it as `SleepDisabled`.
+const DISABLE_SLEEP: &str = "disablesleep";
+
+/// Settings that `pmset -g cap` and `pmset -g custom` both list on a Mac that
+/// has them. Other names are valid without being in those lists, such as
+/// `lowpowermode`, whose value `pmset -g custom` shows as `powermode`, so
+/// their absence says nothing.
+const LISTED_WHEN_SUPPORTED: &[&str] = &[
+    "autorestart",
+    "autorestartatconnect",
+    "disksleep",
+    "displaysleep",
+    "hibernatemode",
+    "lessbright",
+    "powernap",
+    "sleep",
+    "standby",
+    "tcpkeepalive",
+    "ttyskeepawake",
+    "womp",
+];
+
+/// What `pmset` reports, each command's output as it printed it.
+#[derive(Default)]
+struct Reports {
+    /// `pmset -g custom`: the values per power source
+    custom: String,
+    /// `pmset -g`: the live values, read only for `disablesleep`
+    live: String,
+    /// `pmset -g cap`: what the current power source supports, or empty when
+    /// it was not needed or could not be read
+    capabilities: String,
+}
+
+/// Compare each setting with what `pmset` reports. Side-effect free.
 pub fn status(settings: &[PowerSetting]) -> Result<Vec<PowerStatus>> {
     if settings.is_empty() {
         return Ok(vec![]);
     }
-    let output = read_custom()?;
-    Ok(status_from_output(settings, &output))
+    let mut reports = Reports {
+        custom: read_pmset(&["-g", "custom"])?,
+        ..Default::default()
+    };
+    if settings.iter().any(|setting| setting.name == DISABLE_SLEEP) {
+        reports.live = read_pmset(&["-g"])?;
+    }
+    let mut statuses = status_from_reports(settings, &reports);
+    if statuses
+        .iter()
+        .any(|status| status.state == PowerState::Unset)
+    {
+        // without it, a setting that is not listed stays unset
+        match read_pmset(&["-g", "cap"]) {
+            Ok(output) => {
+                reports.capabilities = output;
+                statuses = status_from_reports(settings, &reports);
+            }
+            Err(err) => debug!("power: {err}"),
+        }
+    }
+    Ok(statuses)
 }
 
-fn status_from_output(settings: &[PowerSetting], output: &str) -> Vec<PowerStatus> {
-    let sources = parse_custom(output);
+fn status_from_reports(settings: &[PowerSetting], reports: &Reports) -> Vec<PowerStatus> {
+    let sources = parse_custom(&reports.custom);
+    let capabilities = parse_capabilities(&reports.capabilities);
     settings
         .iter()
         .map(|setting| {
+            if setting.name == DISABLE_SLEEP {
+                let current = parse_sleep_disabled(&reports.live);
+                return PowerStatus {
+                    setting: setting.clone(),
+                    state: if current == setting.value.to_string() {
+                        PowerState::Set
+                    } else {
+                        PowerState::Differs {
+                            current: current.to_string(),
+                        }
+                    },
+                };
+            }
             let values = sources
                 .iter()
                 .filter_map(|(source, values)| {
@@ -159,7 +238,17 @@ fn status_from_output(settings: &[PowerSetting], output: &str) -> Vec<PowerStatu
                 .collect::<Vec<_>>();
             let expected = setting.value.to_string();
             let state = if values.is_empty() {
-                PowerState::Unset
+                // `pmset -g cap` covers only the power source in use, but a
+                // setting that only another source has is listed for that
+                // source by `pmset -g custom`
+                if !capabilities.is_empty()
+                    && !capabilities.contains(&setting.name.as_str())
+                    && LISTED_WHEN_SUPPORTED.contains(&setting.name.as_str())
+                {
+                    PowerState::Unsupported
+                } else {
+                    PowerState::Unset
+                }
             } else if values.iter().all(|(_, value)| **value == expected) {
                 PowerState::Set
             } else if values.len() == 1 {
@@ -208,6 +297,30 @@ fn parse_custom(output: &str) -> Vec<(String, IndexMap<String, String>)> {
     sources
 }
 
+/// The setting names in `pmset -g cap` output: a line for the power source,
+/// then one indented name per line.
+fn parse_capabilities(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .filter(|line| line.starts_with(char::is_whitespace))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect()
+}
+
+/// The `SleepDisabled` value in `pmset -g` output. The line is missing on a Mac
+/// where sleep was never disabled.
+fn parse_sleep_disabled(output: &str) -> &str {
+    output
+        .lines()
+        .find_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some("SleepDisabled"))
+                .then(|| words.next())
+                .flatten()
+        })
+        .unwrap_or("0")
+}
+
 /// The `pmset` arguments that set `settings` for every power source.
 pub fn pmset_args(settings: &[PowerSetting]) -> Vec<String> {
     let mut args = vec!["-a".to_string()];
@@ -218,17 +331,33 @@ pub fn pmset_args(settings: &[PowerSetting]) -> Vec<String> {
     args
 }
 
-/// Apply the settings that are unset or differ. A dry run prints the command.
+/// Apply the settings that are unset or differ, leaving out what this Mac does
+/// not support. A dry run prints the command.
 pub fn apply(settings: &[PowerSetting], dry_run: bool, yes: bool) -> Result<usize> {
-    let targets = status(settings)?
-        .into_iter()
-        .filter(|status| status.state != PowerState::Set)
-        .map(|status| status.setting)
-        .collect::<Vec<_>>();
-    let already = settings.len() - targets.len();
+    let statuses = status(settings)?;
+    let already = statuses
+        .iter()
+        .filter(|status| status.state == PowerState::Set)
+        .count();
     if already > 0 {
         info!("power: {already} setting(s) already set");
     }
+    let unsupported = statuses
+        .iter()
+        .filter(|status| status.state == PowerState::Unsupported)
+        .map(|status| status.setting.name.as_str())
+        .collect::<Vec<_>>();
+    if !unsupported.is_empty() {
+        info!(
+            "power: not supported by this Mac: {}",
+            unsupported.join(", ")
+        );
+    }
+    let targets = statuses
+        .into_iter()
+        .filter(PowerStatus::needs_apply)
+        .map(|status| status.setting)
+        .collect::<Vec<_>>();
     if targets.is_empty() {
         return Ok(0);
     }
@@ -261,13 +390,14 @@ pub fn apply(settings: &[PowerSetting], dry_run: bool, yes: bool) -> Result<usiz
 }
 
 #[cfg(target_os = "macos")]
-fn read_custom() -> Result<String> {
+fn read_pmset(args: &[&str]) -> Result<String> {
     let output = std::process::Command::new("/usr/bin/pmset")
-        .args(["-g", "custom"])
+        .args(args)
         .output()?;
     if !output.status.success() {
         bail!(
-            "pmset -g custom failed with {}: {}",
+            "pmset {} failed with {}: {}",
+            args.join(" "),
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         );
@@ -276,7 +406,7 @@ fn read_custom() -> Result<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn read_custom() -> Result<String> {
+fn read_pmset(_args: &[&str]) -> Result<String> {
     Ok(String::new())
 }
 
@@ -318,6 +448,69 @@ AC Power:
  sleep                0 (sleep prevented by powerd)
 ";
 
+    /// A MacBook on battery, which has no `autorestart`.
+    const LAPTOP_CUSTOM: &str = "Battery Power:
+ Sleep On Power Button 1
+ powermode            0
+ standby              1
+ hibernatemode        3
+ powernap             1
+ hibernatefile        /var/vm/sleepimage
+ ttyskeepawake        1
+ womp                 0
+ displaysleep         2
+ networkoversleep     0
+ sleep                1
+ lessbright           1
+ tcpkeepalive         1
+ disksleep            10
+AC Power:
+ Sleep On Power Button 1
+ powermode            0
+ standby              1
+ hibernatemode        3
+ powernap             1
+ hibernatefile        /var/vm/sleepimage
+ ttyskeepawake        1
+ womp                 1
+ displaysleep         10
+ networkoversleep     0
+ sleep                1
+ tcpkeepalive         1
+ disksleep            10
+";
+
+    const LAPTOP_CAP: &str = "Capabilities for Battery Power:
+ displaysleep
+ disksleep
+ sleep
+ womp
+ lessbright
+ standby
+ powernap
+ ttyskeepawake
+ hibernatemode
+ hibernatefile
+ tcpkeepalive
+ lowpowermode
+";
+
+    const LIVE: &str = "System-wide power settings:
+ SleepDisabled\t\t1
+Currently in use:
+ standby              1
+ Sleep On Power Button 1
+ sleep                1 (sleep prevented by powerd, sharingd)
+ womp                 1
+";
+
+    fn states(settings: &[PowerSetting], reports: &Reports) -> Vec<PowerState> {
+        status_from_reports(settings, reports)
+            .into_iter()
+            .map(|status| status.state)
+            .collect()
+    }
+
     fn setting(name: &str, value: i64) -> PowerSetting {
         PowerSetting {
             name: name.into(),
@@ -327,21 +520,18 @@ AC Power:
 
     #[test]
     fn compares_every_power_source() {
-        let statuses = status_from_output(
-            &[
-                setting("standby", 1),
-                setting("womp", 1),
-                setting("sleep", 0),
-                setting("autorestart", 1),
-            ],
-            OUTPUT,
-        );
-        let states = statuses
-            .iter()
-            .map(|status| status.state.clone())
-            .collect::<Vec<_>>();
+        let settings = [
+            setting("standby", 1),
+            setting("womp", 1),
+            setting("sleep", 0),
+            setting("autorestart", 1),
+        ];
+        let reports = Reports {
+            custom: OUTPUT.into(),
+            ..Default::default()
+        };
         assert_eq!(
-            states,
+            states(&settings, &reports),
             vec![
                 PowerState::Set,
                 PowerState::Differs {
@@ -357,13 +547,99 @@ AC Power:
 
     #[test]
     fn a_desktop_has_one_power_source() {
-        let output = "AC Power:\n sleep 1\n womp 0\n";
-        let statuses = status_from_output(&[setting("sleep", 0)], output);
+        let reports = Reports {
+            custom: "AC Power:\n sleep 1\n womp 0\n".into(),
+            ..Default::default()
+        };
         assert_eq!(
-            statuses[0].state,
-            PowerState::Differs {
+            states(&[setting("sleep", 0)], &reports),
+            [PowerState::Differs {
                 current: "1".into()
-            }
+            }]
+        );
+    }
+
+    #[test]
+    fn a_setting_this_mac_lacks_is_unsupported() {
+        let settings = [
+            setting("autorestart", 1),
+            setting("autorestartatconnect", 1),
+            // listed for the battery only
+            setting("lessbright", 1),
+            // supported, but `pmset -g custom` lists it as `powermode`
+            setting("lowpowermode", 1),
+            // in neither list, which says nothing about these names
+            setting("highpowermode", 1),
+            setting("acwake", 0),
+        ];
+        let mut reports = Reports {
+            custom: LAPTOP_CUSTOM.into(),
+            capabilities: LAPTOP_CAP.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            states(&settings, &reports),
+            [
+                PowerState::Unsupported,
+                PowerState::Unsupported,
+                PowerState::Set,
+                PowerState::Unset,
+                PowerState::Unset,
+                PowerState::Unset,
+            ]
+        );
+        let status = &status_from_reports(&settings, &reports)[0];
+        assert!(!status.needs_apply());
+        assert_eq!(status.plan().action, ResourceAction::Noop);
+        // on AC power, only `pmset -g custom` still knows the battery's setting
+        reports.capabilities = LAPTOP_CAP.replace(" lessbright\n", "");
+        assert_eq!(
+            states(&[setting("lessbright", 0)], &reports),
+            [PowerState::Differs {
+                current: "1".into()
+            }]
+        );
+        // a Mac that lists it as supported but has no value yet gets it set
+        reports.capabilities = format!("{LAPTOP_CAP} autorestart\n");
+        assert_eq!(
+            states(&[setting("autorestart", 1)], &reports),
+            [PowerState::Unset]
+        );
+        // nothing is known without `pmset -g cap`
+        reports.capabilities.clear();
+        assert_eq!(
+            states(&[setting("autorestart", 1)], &reports),
+            [PowerState::Unset]
+        );
+    }
+
+    #[test]
+    fn disablesleep_is_read_from_the_live_settings() {
+        let settings = [setting("disablesleep", 1), setting("disablesleep", 0)];
+        let mut reports = Reports {
+            custom: LAPTOP_CUSTOM.into(),
+            live: LIVE.into(),
+            capabilities: LAPTOP_CAP.into(),
+        };
+        assert_eq!(
+            states(&settings, &reports),
+            [
+                PowerState::Set,
+                PowerState::Differs {
+                    current: "1".into()
+                },
+            ]
+        );
+        // never set: the line is missing, and sleep is not disabled
+        reports.live = LIVE.replace(" SleepDisabled\t\t1\n", "");
+        assert_eq!(
+            states(&settings, &reports),
+            [
+                PowerState::Differs {
+                    current: "0".into()
+                },
+                PowerState::Set,
+            ]
         );
     }
 

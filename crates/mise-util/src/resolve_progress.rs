@@ -47,6 +47,11 @@ pub fn status(message: &str) {
     update(|| format!("resolving · {message}"));
 }
 
+/// Whether the user sees what this lookup reports.
+pub fn is_shown() -> bool {
+    REPORTER.try_with(Option::is_some).unwrap_or(false)
+}
+
 /// Run `f` on the blocking pool. What it reports belongs to the lookup that called this.
 pub fn spawn_blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
@@ -110,9 +115,14 @@ mod tests {
     async fn work_on_the_blocking_pool_reports_to_its_lookup() {
         let report = RecordingReport::default();
         scope(Some(Box::new(report.clone())), async {
-            spawn_blocking(|| status("evaluating")).await.unwrap();
+            let work = || {
+                assert!(is_shown());
+                status("evaluating");
+            };
+            spawn_blocking(work).await.unwrap();
         })
         .await;
+        assert!(!is_shown());
         // Without a lookup, nobody hears it.
         spawn_blocking(|| status("evaluating")).await.unwrap();
         assert_eq!(*report.0.lock().unwrap(), ["resolving · evaluating"]);
