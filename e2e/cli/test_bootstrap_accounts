@@ -20,8 +20,11 @@ managed_file="$managed_dir/config"
 collision_group="misebs$$_c"
 collision_user="misebs$$_cu"
 replacement_group="misebs$$_r"
+same_name="misebs$$_s"
 
 cleanup_accounts() {
+  sudo userdel "$same_name" >/dev/null 2>&1 || true
+  sudo groupdel "$same_name" >/dev/null 2>&1 || true
   sudo userdel --remove "$managed_user" >/dev/null 2>&1 || true
   sudo groupdel "$extra_group" >/dev/null 2>&1 || true
   sudo groupdel "$primary_group" >/dev/null 2>&1 || true
@@ -177,3 +180,41 @@ assert_fail "getent group $primary_group"
 assert_fail "getent group $extra_group"
 assert_directory_not_exists "$managed_home"
 assert_directory_not_exists "$managed_dir"
+
+# A group that is still some user's primary group cannot be removed.
+assert_succeed "sudo useradd --system --user-group $same_name"
+cat <<EOF >mise.toml
+[bootstrap.groups.$same_name]
+state = "absent"
+EOF
+assert_fail "mise bootstrap accounts apply --yes" "groupdel failed"
+assert_succeed "getent group $same_name"
+
+# With USERGROUPS_ENAB, userdel also removes the group named after the user.
+# One run still removes both.
+cat <<EOF >mise.toml
+[bootstrap.users.$same_name]
+state = "absent"
+
+[bootstrap.groups.$same_name]
+state = "absent"
+EOF
+assert_succeed "mise bootstrap accounts apply --yes"
+assert_fail "getent passwd $same_name"
+assert_fail "getent group $same_name"
+assert_contains "mise bootstrap accounts apply --yes 2>&1" "already converged"
+
+# A group that is declared present outlives the user of the same name, and
+# keeps its GID.
+assert_succeed "sudo useradd --system --user-group $same_name"
+same_name_gid="$(getent group "$same_name" | cut -d: -f3)"
+cat <<EOF >mise.toml
+[bootstrap.users.$same_name]
+state = "absent"
+
+[bootstrap.groups.$same_name]
+EOF
+assert_succeed "mise bootstrap accounts apply --yes"
+assert_fail "getent passwd $same_name"
+assert "getent group $same_name | cut -d: -f3" "$same_name_gid"
+assert_contains "mise bootstrap accounts apply --yes 2>&1" "already converged"

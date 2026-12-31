@@ -389,13 +389,10 @@ pub(crate) fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
-    fn project(config: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "mise-lsp-test-{}-{}",
-            std::process::id(),
-            config.len()
-        ));
+    fn project(config: &str) -> (TestDir, PathBuf) {
+        let dir = TestDir::new(&format!("test-{}", config.len()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("mise.toml"), config).unwrap();
         let file = dir.join("mise.tasks.toml");
@@ -405,8 +402,7 @@ mod tests {
 
     #[test]
     fn a_file_is_read_up_to_the_limit() {
-        let dir = std::env::temp_dir().join(format!("mise-lsp-capped-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("capped");
         let file = dir.join("tasks.toml");
         std::fs::write(&file, "[build]\n").unwrap();
         assert_eq!(read_at_most(&file, 8).as_deref(), Some("[build]\n"));
@@ -425,13 +421,13 @@ mod tests {
 
     #[test]
     fn a_listed_file_is_an_include() {
-        let (_, file) = project("[task_config]\nincludes = [\"mise.tasks.toml\"]\n");
+        let (_dir, file) = project("[task_config]\nincludes = [\"mise.tasks.toml\"]\n");
         assert!(is_task_include(&file));
     }
 
     #[test]
     fn an_unlisted_file_is_not() {
-        let (_, file) = project("[task_config]\nincludes = [\"other.toml\"]\n# unlisted\n");
+        let (_dir, file) = project("[task_config]\nincludes = [\"other.toml\"]\n# unlisted\n");
         assert!(!is_task_include(&file));
     }
 
@@ -457,7 +453,7 @@ mod tests {
 
     #[test]
     fn includes_the_server_cannot_read_are_skipped() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-skip-{}", std::process::id()));
+        let root = TestDir::new("skip");
         std::fs::create_dir_all(root.join("a/b/c/d/e")).unwrap();
         std::fs::write(root.join("a/b/c/d/e/deep.toml"), "").unwrap();
         let config = root.join("mise.toml");
@@ -475,7 +471,7 @@ mod tests {
 
     #[test]
     fn xdg_configs_include_relative_to_the_project() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-xdg-{}", std::process::id()));
+        let root = TestDir::new("xdg");
         std::fs::create_dir_all(root.join(".config/mise")).unwrap();
         std::fs::write(
             root.join(".config/mise/config.toml"),
@@ -527,7 +523,7 @@ mod tests {
 
     #[test]
     fn includes_in_env_and_conf_d_configs_count() {
-        let root = std::env::temp_dir().join(format!("mise-lsp-envcfg-{}", std::process::id()));
+        let root = TestDir::new("envcfg");
         std::fs::create_dir_all(root.join(".config/mise/conf.d")).unwrap();
         std::fs::write(root.join("mise.toml"), "[tools]\n").unwrap();
         std::fs::write(

@@ -1345,7 +1345,12 @@ It honors the `update` policy in the project's `.github/arbitre.yaml`
 when no arbitre file exists. The policy file must not be a symlink, and
 the upgrade stops if it changes before mise writes the new pins. If the repository
 tracks `.github/workflows/actions.lock`, mise also runs GitHub's standalone
-`gh-actions-lock` to refresh and verify it while preserving SHA pins.
+`gh-actions-lock` to refresh and verify it.
+
+An action that names a tag, such as `actions/checkout@v7.0.1`, gets the new tag
+instead of a commit when `actions.lock` lists it for that workflow, since the
+lockfile holds the commit. Commit SHAs stay commit SHAs. Calls of reusable
+workflows, which the lockfile does not cover, are pinned to a commit too.
 
 mise installs both tools when neither the project nor `PATH` has them, also for
 `--dry-run`, which needs them to see what would change. It takes the version the

@@ -1189,6 +1189,9 @@ pub struct SyncReport {
     pub pruned: Vec<String>,
     /// Skills not linked, with why.
     pub skipped: Vec<(String, String)>,
+    /// The places of skills `[skills]` declares that hold something else, which
+    /// was left alone. A link of a person's own to the same skill is not one.
+    pub occupied: Vec<PathBuf>,
 }
 
 /// Whether `link` reads as `target` records. A person's link that leads there
@@ -1576,6 +1579,11 @@ fn sync_into(
                     format!("{} exists and is not a link mise made", link.display())
                 };
                 report.skipped.push((name.to_string(), why));
+                if skill.is_declared()
+                    && !same_file::is_same_file(&link, &skill.path).unwrap_or(false)
+                {
+                    report.occupied.push(link);
+                }
                 continue;
             }
             file::remove_all(&link)?;
@@ -2393,6 +2401,10 @@ mod tests {
         .unwrap();
         assert_eq!(report.linked, ["o"]);
         assert_eq!(report.skipped.len(), 3, "{:?}", report.skipped);
+        assert!(
+            report.occupied.is_empty(),
+            "`[skills]` declares none of them"
+        );
         assert!(target.join("mine").is_dir());
         assert!(file::is_symlink_to(&target.join("theirs"), &elsewhere));
         assert_eq!(
