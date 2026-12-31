@@ -706,7 +706,7 @@ fn set_file_security(path: &Path, owner: Option<&str>, acl: Option<&Acl>) -> Res
     let mut security = resolve(owner, acl, false)?;
     let (parent, name) = Parent::of(path)?;
     let target = parent.directory.join(name);
-    leave_out_current_owner(&target, &mut security)?;
+    let left_out = leave_out_current_owner(&target, &mut security)?;
     let Some(entry) = open_existing(&target, security_access(&security))? else {
         bail!("{} does not exist", path.display());
     };
@@ -716,19 +716,33 @@ fn set_file_security(path: &Path, owner: Option<&str>, acl: Option<&Acl>) -> Res
             path.display()
         );
     }
-    set_security(&entry.file, &security)
+    set_checked_security(&entry.file, &security, left_out.as_ref())
         .wrap_err_with(|| format!("failed to set permissions on file {}", path.display()))
 }
 
 /// Leave out the owner that `path` has already, since setting it takes a right that the user may
-/// lack.
-fn leave_out_current_owner(path: &Path, security: &mut DesiredSecurity) -> Result<()> {
-    if security.owner.is_some()
-        && let Some(entry) = open_existing(path, 0)?
-    {
-        security
-            .owner
-            .take_if(|owner| entry.security.owner() == Some(&*owner));
+/// lack, and return it for [`set_checked_security`]. An elevated run has the right, and sets the
+/// owner in the same step as the access list.
+fn leave_out_current_owner(path: &Path, security: &mut DesiredSecurity) -> Result<Option<Sid>> {
+    if is_elevated() || security.owner.is_none() {
+        return Ok(None);
+    }
+    let entry = open_existing(path, 0)?;
+    let current = entry.as_ref().and_then(|entry| entry.security.owner());
+    Ok(security.owner.take_if(|owner| current == Some(&*owner)))
+}
+
+/// Protect what the handle refers to. An owner that was left out is checked afterwards, when
+/// nobody but the declared accounts can change it any more: another account could have put its
+/// own file at the path, or taken the file, since the owner was read.
+fn set_checked_security(
+    file: &File,
+    security: &DesiredSecurity,
+    left_out: Option<&Sid>,
+) -> Result<()> {
+    set_security(file, security)?;
+    if left_out.is_some() && FileSecurity::read(file)?.owner() != left_out {
+        bail!("its owner changed while its permissions were being set");
     }
     Ok(())
 }
@@ -770,14 +784,14 @@ fn create_directory(
         .wrap_err_with(|| format!("failed to create directory {}", path.display()))?;
     }
     drop(existing);
-    leave_out_current_owner(&target, &mut security)?;
+    let left_out = leave_out_current_owner(&target, &mut security)?;
     let Some(entry) = open_existing(&target, security_access(&security))? else {
         bail!("{} disappeared while it was being created", path.display());
     };
     if entry.kind != ManagedPathKind::Directory {
         bail!("{} changed while it was being created", path.display());
     }
-    set_security(&entry.file, &security)
+    set_checked_security(&entry.file, &security, left_out.as_ref())
         .wrap_err_with(|| format!("failed to set permissions on directory {}", path.display()))
 }
 

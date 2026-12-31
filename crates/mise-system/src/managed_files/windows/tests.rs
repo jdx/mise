@@ -1005,8 +1005,10 @@ fn another_owner_that_is_right_already_takes_no_elevation() {
     let path = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
     let owner = security(&path).owner().unwrap().name();
     let mut security = resolve(Some(&owner), None, true).unwrap();
-    leave_out_current_owner(&path, &mut security).unwrap();
-    assert!(security.owner.is_none());
+    let left_out = leave_out_current_owner(&path, &mut security).unwrap();
+    // An elevated run sets it all the same.
+    assert_eq!(left_out.is_some(), !is_elevated());
+    assert_eq!(security.owner.is_some(), is_elevated());
 
     let mut change = request(&path, None);
     change.directory = true;
@@ -1023,4 +1025,19 @@ fn another_owner_that_is_right_already_takes_no_elevation() {
     assert!(!refused(&change));
     change.owner = Some(SYSTEM.to_string());
     assert_eq!(refused(&change), !is_elevated());
+}
+
+#[test]
+fn a_file_put_in_the_place_of_the_checked_one_is_noticed() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("file");
+    fs::write(&path, "content").unwrap();
+    let file = open_no_follow(&path, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+    let list = resolve(None, Some(&acl()), false).unwrap();
+    let owner = security(&path).owner().cloned();
+    set_checked_security(&file, &list, owner.as_ref()).unwrap();
+    set_checked_security(&file, &list, None).unwrap();
+    // The owner that was read belonged to another file.
+    let other = Sid::lookup(SYSTEM).unwrap();
+    assert!(set_checked_security(&file, &list, other.as_ref()).is_err());
 }
