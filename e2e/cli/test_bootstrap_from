@@ -282,7 +282,9 @@ short_dry=(bootstrap --from-dir "$PWD/short-dry" --dry-run)
 assert_contains "mise ${short_dry[*]} --from you/setup" "git clone https://github.com/you/setup.git"
 assert_contains "mise ${short_dry[*]} --from you/setup@feature/x" "checkout feature/x --"
 assert_fail "mise ${short_dry[*]} --from 'you/setup@v1?ref=v2'" "names a ref twice"
-mkdir -p you/setup you/setup@v1
+mkdir -p you/setup
+assert_contains "mise ${short_dry[*]} --from you/setup@v1" "git clone https://github.com/you/setup.git"
+mkdir -p you/setup@v1
 assert_fail "mise ${short_dry[*]} --from you/setup" "both a GitHub repository and a local path"
 assert_fail "mise ${short_dry[*]} --from you/setup@v1" "a local path"
 assert_contains "mise ${short_dry[*]} --from ./you/setup@v1" "git clone ./you/setup@v1"

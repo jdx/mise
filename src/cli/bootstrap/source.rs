@@ -140,23 +140,33 @@ pub(super) fn parse_repository_source(value: &str) -> Result<(String, Option<Str
     if git_ref.is_some() {
         bail!("{value} names a ref twice; use either @{short_ref} or ?ref=");
     }
-    // as for a bare OWNER/REPO: the working directory must not choose between
-    // GitHub and a local clone
-    if Path::new(&repository).exists() {
-        bail!(
-            "{repository} is both a GitHub repository with a ref and a local path; use https://github.com/{short}.git?ref={short_ref} or ./{repository}"
-        );
+    // no ref holds a `?`, so this is a query other than `?ref=`
+    if short_ref.contains('?') {
+        bail!("{value} has a query that is not ?ref=");
     }
     RemoteSource::validate_git_ref(short_ref, value)?;
-    Ok((
-        crate::github_relay::expand_repository(short)?,
-        Some(short_ref.to_string()),
-    ))
+    let url = format!(
+        "https://github.com/{}.git",
+        short.strip_suffix(".git").unwrap_or(short)
+    );
+    // as for a bare OWNER/REPO: the working directory must not choose between
+    // GitHub and a local clone. A local OWNER/REPO is no such choice, since a
+    // path takes its ref as `?ref=`.
+    if Path::new(&repository).exists() {
+        bail!(
+            "{repository} is both a GitHub repository with a ref and a local path; use {url}?ref={short_ref} or ./{repository}"
+        );
+    }
+    Ok((url, Some(short_ref.to_string())))
 }
 
 /// Splits `OWNER/REPO@REF`. An `@` anywhere else, such as in an SSH URL or a
 /// path, is not a ref.
 fn split_short_ref(value: &str) -> Option<(&str, &str)> {
+    // a path, as for `expand_repository`
+    if value.starts_with(['/', '.', '~']) {
+        return None;
+    }
     let (short, git_ref) = value.split_once('@')?;
     crate::github_relay::repository(short).ok()?;
     Some((short, git_ref))
@@ -891,10 +901,16 @@ mod tests {
             "you/setup@-f",
             "you/setup@HEAD",
             "you/setup@v1?ref=v2",
+            "you/setup@v1?depth=1",
         ] {
             assert!(parse_repository_source(source).is_err(), "{source}");
         }
-        for source in ["git@github.com:you/setup.git", "/srv/a@b", "./you/setup@v1"] {
+        for source in [
+            "git@github.com:you/setup.git",
+            "/srv/a@b",
+            "./you/setup@v1",
+            ".config/setup@v1",
+        ] {
             assert_eq!(
                 parse_repository_source(source).unwrap(),
                 (source.to_string(), None)
