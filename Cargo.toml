@@ -488,3 +488,14 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 
 [profile.dev]
 debug = 1
+
+[patch.crates-io]
+jdix-conda = { path = "/home/jdx/work/absentrev-jdix/crates/jdix-conda" }
+jdix-core = { path = "/home/jdx/work/absentrev-jdix/crates/jdix-core" }
+jdix-env = { path = "/home/jdx/work/absentrev-jdix/crates/jdix-env" }
+jdix-index = { path = "/home/jdx/work/absentrev-jdix/crates/jdix-index" }
+jdix-nix-build = { path = "/home/jdx/work/absentrev-jdix/crates/jdix-nix-build" }
+jdix-nix-eval = { path = "/home/jdx/work/absentrev-jdix/crates/jdix-nix-eval" }
+jdix-relocate = { path = "/home/jdx/work/absentrev-jdix/crates/jdix-relocate" }
+jdix-store = { path = "/home/jdx/work/absentrev-jdix/crates/jdix-store" }
+jdix-lib = { path = "/home/jdx/work/absentrev-jdix" }
