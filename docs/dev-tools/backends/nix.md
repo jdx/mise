@@ -991,7 +991,12 @@ outputs (such as source tarballs) over HTTPS and verify their pinned hashes,
 and build remaining derivations locally in a sandbox with no network,
 credentials, or home directory (Bubblewrap on Linux, Seatbelt on macOS). Before
 starting, mise lists what it plans to download and says how many packages it
-builds. It then names each build as it starts. A build that runs for long shows
+builds. From 20 downloads on it only gives the numbers, and `--verbose` shows the
+list. From 100 builds on it warns that they can take hours. Press Ctrl+C to stop
+them. mise then doesn't keep what it has built, so the next run starts again.
+A common reason for so many builds is a flake with its own binary cache in
+`nixConfig`: mise ignores that setting and uses only `cache.nixos.org`. Once the
+builds start, mise names each build as it starts. A build that runs for long shows
 the last line of its output from time to time. If a build fails, mise shows the
 last lines and where the whole log is. To see all output, use `--verbose`. mise
 only gets the first 64 KiB of a line, and says so where the rest is missing.

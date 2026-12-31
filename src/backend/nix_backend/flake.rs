@@ -1009,10 +1009,14 @@ fn evaluate_project<T, A>(
     )
 }
 
+/// Whether the ignored `nixConfig` settings `names` include a binary cache.
+fn has_own_cache(names: &[&str]) -> bool {
+    names.iter().any(|name| name.ends_with("substituters"))
+}
+
 /// What it means that mise does not use the settings `names` of a flake's `nixConfig`.
 fn ignored_settings(names: &[&str]) -> String {
-    let caches = (names.iter()).any(|name| name.ends_with("substituters"));
-    let effect = if caches {
+    let effect = if has_own_cache(names) {
         ". Only cache.nixos.org is used, so mise has to build what only the flake's own cache has"
     } else {
         ""

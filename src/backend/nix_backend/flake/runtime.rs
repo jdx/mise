@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 mod boot;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -94,31 +94,179 @@ pub(super) fn plan_options<'a>(
     }
 }
 
+/// So many entries of the list are too many to show without `--verbose`.
+const LONG_LIST: usize = 20;
+/// So many builds can take hours.
+const MANY_BUILDS: usize = 100;
+
 /// Say what a local plan downloads and builds before anything runs, so a
-/// long build is no surprise.
-pub(super) fn announce(plan: &jdix_nix_build::ClosurePlan) {
-    let (fetches, builds) = (plan.fetches(), plan.builds());
-    if fetches.is_empty() && builds.is_empty() {
+/// long build is no surprise. `ignored` is what mise doesn't use of the flake's `nixConfig`.
+pub(super) fn announce(plan: &jdix_nix_build::ClosurePlan, ignored: &[&str]) {
+    static WARNED: Once = Once::new();
+    let work = LocalWork {
+        fetches: plan.fetches(),
+        builds: plan.builds(),
+        network: plan.network_builds(),
+    };
+    let Some(summary) = work.summary() else {
         return;
-    }
-    let mut work = Vec::new();
-    if !fetches.is_empty() {
-        work.push(format!("downloading {} by pinned hash", fetches.len()));
-    }
-    if !builds.is_empty() {
-        work.push(format!("building {} in the sandbox", builds.len()));
-    }
-    info!("not in the signed Nix cache: {}", work.join(" and "));
-    for drv in fetches {
-        info!("  download {drv}");
-    }
-    for drv in builds {
-        if plan.network_builds().contains(drv) {
-            info!("  build {drv} with network access, to download by pinned hash");
+    };
+    info!("{summary}");
+    for line in work.list() {
+        if work.is_long() {
+            debug!("  {line}");
         } else {
+            info!("  {line}");
+        }
+    }
+    for drv in work.builds {
+        if !work.network.contains(drv) {
             // Each says so when it starts.
             debug!("  build {drv}");
         }
+    }
+    if let Some(warning) = work.warning(super::has_own_cache(ignored)) {
+        WARNED.call_once(|| warn!("{warning}"));
+    }
+}
+
+/// The derivations of a plan that mise runs or downloads here.
+struct LocalWork<'a> {
+    fetches: &'a [String],
+    builds: &'a [String],
+    /// Those of `builds` with network access.
+    network: &'a [String],
+}
+
+impl LocalWork<'_> {
+    fn summary(&self) -> Option<String> {
+        let mut work = Vec::new();
+        if !self.fetches.is_empty() {
+            let count = with_commas(self.fetches.len());
+            work.push(format!("downloading {count} by pinned hash"));
+        }
+        if !self.builds.is_empty() {
+            let count = with_commas(self.builds.len());
+            work.push(format!("building {count} in the sandbox"));
+        }
+        if work.is_empty() {
+            return None;
+        }
+        let hint = if self.is_long() {
+            ". `--verbose` lists them"
+        } else {
+            ""
+        };
+        Some(format!(
+            "not in the signed Nix cache: {}{hint}",
+            work.join(" and ")
+        ))
+    }
+
+    /// What uses the network.
+    fn list(&self) -> impl Iterator<Item = String> {
+        let fetches = self.fetches.iter().map(|drv| format!("download {drv}"));
+        let builds = (self.network.iter())
+            .map(|drv| format!("build {drv} with network access, to download by pinned hash"));
+        fetches.chain(builds)
+    }
+
+    fn is_long(&self) -> bool {
+        self.fetches.len() + self.network.len() >= LONG_LIST
+    }
+
+    fn warning(&self, own_cache: bool) -> Option<String> {
+        if self.builds.len() < MANY_BUILDS {
+            return None;
+        }
+        let count = with_commas(self.builds.len());
+        let reason = if own_cache {
+            "The flake names a cache of its own, which may have them, but mise only uses cache.nixos.org"
+        } else {
+            "cache.nixos.org doesn't have them"
+        };
+        Some(format!(
+            "{count} builds have to run on this machine, which can take hours. {reason}. \
+             Ctrl+C stops them, but mise doesn't keep what was built until then"
+        ))
+    }
+}
+
+fn with_commas(number: usize) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+#[cfg(test)]
+mod announce_tests {
+    use super::{LocalWork, with_commas};
+
+    fn drvs(count: usize) -> Vec<String> {
+        (0..count).map(|i| format!("{i}.drv")).collect()
+    }
+
+    /// The summary, whether the list is short enough to show, and the warning.
+    fn said(fetches: usize, builds: usize, network: usize) -> (String, bool, Option<String>) {
+        let (fetches, builds) = (drvs(fetches), drvs(builds));
+        let work = LocalWork {
+            fetches: &fetches,
+            builds: &builds,
+            network: &builds[..network],
+        };
+        assert_eq!(work.list().count(), fetches.len() + network);
+        (
+            work.summary().unwrap_or_default(),
+            !work.is_long(),
+            work.warning(false),
+        )
+    }
+
+    #[test]
+    fn a_long_list_becomes_two_numbers() {
+        assert_eq!(said(0, 0, 0), (String::new(), true, None));
+        let short = "not in the signed Nix cache: downloading 19 by pinned hash and building 99 in the sandbox";
+        assert_eq!(said(19, 99, 0), (short.into(), true, None));
+        let long =
+            "not in the signed Nix cache: downloading 20 by pinned hash. `--verbose` lists them";
+        assert_eq!(said(20, 0, 0), (long.into(), false, None));
+        // Builds with network access are in the list too.
+        assert!(!said(10, 10, 10).1);
+        let (summary, _, warning) = said(975, 1876, 0);
+        assert!(
+            summary.contains("downloading 975 by pinned hash and building 1,876 in the sandbox")
+        );
+        assert!(warning.unwrap().starts_with("1,876 builds have to run"));
+    }
+
+    #[test]
+    fn many_builds_get_a_warning_with_the_reason() {
+        let builds = drvs(100);
+        let mut work = LocalWork {
+            fetches: &[],
+            builds: &builds,
+            network: &[],
+        };
+        assert!(
+            work.warning(false)
+                .unwrap()
+                .contains("cache.nixos.org doesn't have them")
+        );
+        assert!(work.warning(true).unwrap().contains("a cache of its own"));
+        work.builds = &builds[1..];
+        assert_eq!(work.warning(true), None);
+    }
+
+    #[test]
+    fn large_numbers_have_commas() {
+        let texts = [0, 999, 1000, 1_234_567].map(with_commas);
+        assert_eq!(texts, ["0", "999", "1,000", "1,234,567"]);
     }
 }
 
