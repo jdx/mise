@@ -1937,6 +1937,8 @@ fn find_on_path_finds_what_a_child_would_run() {
     };
     write("plain/tool", 0o644);
     std::fs::create_dir_all(cwd.join("dir/tool")).unwrap();
+    write("broken/tool", 0o755);
+    std::fs::write(cwd.join("broken/tool"), "#! /nonexistent/sh -e\n").unwrap();
     write("good/tool", 0o755);
     write("later/tool", 0o755);
     let absolute = |dir: &str| cwd.join(dir).display().to_string();
@@ -1946,6 +1948,7 @@ fn find_on_path_finds_what_a_child_would_run() {
                 absolute("none"),
                 absolute("plain"),
                 absolute("dir"),
+                absolute("broken"),
                 absolute("good"),
                 absolute("later"),
             ]

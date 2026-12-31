@@ -948,11 +948,12 @@ mod tests {
         let answer = get_git_credential("group", "group.example.invalid", None, None).unwrap();
         assert_eq!(answer.username.as_deref(), Some("0"));
         let (managed, group) = answer.password.split_once('/').unwrap();
-        assert_eq!(managed, "1");
         let own = nix::unistd::getpgrp().to_string();
         // A mise that started these tests keeps their children in the group it manages.
         let nested = std::env::var_os("MISE_TASK_PGID_MANAGED").is_some();
         let leads_session = nix::unistd::getsid(None) == Ok(nix::unistd::getpid());
+        // One that leads its session leaves them in its group too, without the mark.
+        assert_eq!(managed, if nested || !leads_session { "1" } else { "" });
         if !nested && !leads_session {
             assert_ne!(group.trim(), own);
         }

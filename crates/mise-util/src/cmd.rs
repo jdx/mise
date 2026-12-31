@@ -1677,16 +1677,29 @@ fn should_use_pgroup() -> bool {
 
 /// Put a non-interactive child in the process tree managed by mise.
 ///
-/// The process group is an attribute of the command and not a `pre_exec` hook: with a hook, Rust
-/// has to start the child with `fork`. On macOS, `fork` can crash in the child while another
-/// thread is inside a system library, before the command runs.
+/// On macOS, the process group is an attribute of the command and not a `pre_exec` hook: with a
+/// hook, Rust has to start the child with `fork`, which can crash in the child there while another
+/// thread is inside a system library, before the command runs. Elsewhere the hook stays, since
+/// `posix_spawnp` in glibc doesn't run a script without a `#!` line with `sh`, as `execvp` does.
 ///
 /// Callers must retain a [`RunningPidGuard`] after spawning the command.
 pub fn prepare_noninteractive_child(_cmd: &mut std::process::Command) {
     #[cfg(unix)]
     if should_use_pgroup() {
         use std::os::unix::process::CommandExt;
-        _cmd.env(TASK_PGID_MANAGED_ENV, "1").process_group(0);
+        _cmd.env(TASK_PGID_MANAGED_ENV, "1");
+        #[cfg(target_os = "macos")]
+        _cmd.process_group(0);
+        #[cfg(not(target_os = "macos"))]
+        unsafe {
+            _cmd.pre_exec(|| {
+                let _ = nix::unistd::setpgid(
+                    nix::unistd::Pid::from_raw(0),
+                    nix::unistd::Pid::from_raw(0),
+                );
+                Ok(())
+            });
+        }
     }
 }
 
@@ -1718,8 +1731,33 @@ fn find_on_path(program: &str, path: &OsStr, cwd: &Path) -> Option<PathBuf> {
     std::env::split_paths(path)
         .map(|dir| cwd.join(dir).join(program))
         .find(|file| {
-            file.is_file() && nix::unistd::access(file, nix::unistd::AccessFlags::X_OK).is_ok()
+            file.is_file()
+                && nix::unistd::access(file, nix::unistd::AccessFlags::X_OK).is_ok()
+                && !lacks_interpreter(file, cwd)
         })
+}
+
+/// Whether `file` is a script whose `#!` line names a program that doesn't exist. `execvp` goes on
+/// to the next directory then. A file that can't be read may still be a program that runs.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn lacks_interpreter(file: &Path, cwd: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    let mut head = Vec::new();
+    let read = std::fs::File::open(file).and_then(|file| file.take(512).read_to_end(&mut head));
+    if read.is_err() {
+        return false;
+    }
+    let Some(line) = head.strip_prefix(b"#!") else {
+        return false;
+    };
+    line.split(|byte| *byte == b'\n')
+        .next()
+        .and_then(|line| {
+            line.split(|byte| byte.is_ascii_whitespace())
+                .find(|word| !word.is_empty())
+        })
+        .is_some_and(|interpreter| !cwd.join(OsStr::from_bytes(interpreter)).exists())
 }
 
 /// Put a child that runs mise tasks in the process tree managed by mise, isolated the way mise
