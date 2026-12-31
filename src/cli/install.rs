@@ -841,6 +841,7 @@ impl Install {
             monorepo: self.monorepo,
             yes: self.yes || Settings::get().yes,
             explicit_yes: self.yes,
+            mise_install: true,
             ..Default::default()
         })
     }

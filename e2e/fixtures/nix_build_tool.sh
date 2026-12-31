@@ -112,6 +112,12 @@ in {
     echo from the package > $out/share/data
     b tar xf ${./sample.tar} -C $out/bin
   '') // { version = "VERSION"; meta.mainProgram = "sample"; };
+  # Not in nixpkgs on the other platforms.
+  linux-x64-only = if system != "x86_64-linux" then null else sh "mise-e2e-linux-x64-only-1" (bb + ''
+    b mkdir -p $out/bin $out/share
+    echo only here > $out/share/data
+    b tar xf ${./sample.tar} -C $out/bin
+  '') // { version = "1"; meta.mainProgram = "sample"; };
   part = partOf "mise-e2e-whole-1" "a part";
   # With the packages that only they need and the stdenv: 100 and 120 builds.
   hundred = crowd "hundred" 98;

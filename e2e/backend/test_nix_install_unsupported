@@ -9,6 +9,7 @@ case $MISE_PLATFORM in
 esac
 export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_LOCKFILE_MODE=generate MISE_NIX_INDEX=nixpkgs
 export MISE_LOCKFILE_PLATFORMS="$MISE_PLATFORM,$other"
+proxies=$(export -p | grep -iE ' (https_proxy|no_proxy)=' || true)
 export HTTPS_PROXY="http://127.0.0.1:1" https_proxy="http://127.0.0.1:1"
 unset NO_PROXY no_proxy
 MISE_NIX_ROOT=$(dirname "$HOME")/n
@@ -144,3 +145,30 @@ assert_contains "cat mise.lock" "unsupported_platforms"
 assert_succeed "test -f \"$(note)\""
 assert_succeed "mise install"
 assert_succeed "cmp both.lock mise.lock"
+
+# An install that really installs the tool writes the note too, while it prepares the entries of
+# the other platforms. The next one has no reason to evaluate. Only `mise install` does that.
+unset HTTPS_PROXY https_proxy MISE_LOCKFILE_PLATFORMS
+eval "$proxies"
+rm -f mise.lock
+# shellcheck source=e2e/fixtures/nix_build_tool.sh
+source "$ROOT/e2e/fixtures/nix_build_tool.sh"
+export MISE_LOCKFILE_PLATFORMS="$MISE_PLATFORM,$other"
+nixpkgs 1.0
+nar=$MISE_NIXPKGS_NAR
+note() { find "$MISE_CACHE_DIR/nix-linux-x64-only" -name 'nix-absent-*.json' 2>/dev/null || true; }
+export -f note
+tool linux-x64-only ", build = true" 1
+for command in "mise x -- sample" "mise install" "MISE_JOBS=1 mise install"; do
+  rm -rf mise.lock "$MISE_DATA_DIR/installs/nix-linux-x64-only"
+  assert_succeed "mise cache clear"
+  touch mise.lock
+  assert_succeed "$command"
+  assert_contains "cat mise.lock" "unsupported_platforms = [\"$other\"]"
+  cp mise.lock full.lock
+  if [[ $command == *"mise install" ]]; then
+    keeps "mise install"
+  else
+    assert "note" ""
+  fi
+done

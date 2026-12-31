@@ -22,6 +22,9 @@ tokio::task_local! {
 
 #[derive(Default)]
 pub(crate) struct PreparationBatch {
+    /// See [`Retained::use_absence_notes`]. The run after the install reuses what this resolved,
+    /// so this has to write the notes.
+    use_absence_notes: bool,
     tasks: Mutex<JoinSet<(crate::toolset::ToolRequest, Result<()>)>>,
     pending: Mutex<Vec<(Arc<Config>, ToolVersion)>>,
     requests:
@@ -49,6 +52,13 @@ fn snapshot(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 impl PreparationBatch {
+    pub(crate) fn new(use_absence_notes: bool) -> Self {
+        Self {
+            use_absence_notes,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn start(
         &self,
         config: Arc<Config>,
@@ -74,8 +84,9 @@ impl PreparationBatch {
             return Ok(());
         }
         let request = tv.request.clone();
+        let use_absence_notes = self.use_absence_notes;
         let handle = self.tasks.lock().unwrap().spawn(async move {
-            let result = prepare_install(&config, &tv).await;
+            let result = prepare_install(&config, &tv, use_absence_notes).await;
             (tv.request, result)
         });
         let task = (request, handle.clone());
@@ -103,7 +114,7 @@ impl PreparationBatch {
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
         let cancelled = std::mem::take(&mut *self.cancelled.lock().unwrap());
         for (config, tv) in pending {
-            if let Err(error) = prepare_install(&config, &tv).await {
+            if let Err(error) = prepare_install(&config, &tv, self.use_absence_notes).await {
                 errors.push((tv.request, error));
             }
         }
@@ -228,7 +239,11 @@ pub fn read_previous(
     Ok(previous)
 }
 
-pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> Result<()> {
+pub(crate) async fn prepare_install(
+    config: &Arc<Config>,
+    tv: &ToolVersion,
+    use_absence_notes: bool,
+) -> Result<()> {
     let Some((path, _)) = lockfile_path_for_tool_source(config, tv.request.source()) else {
         return Ok(());
     };
@@ -260,6 +275,7 @@ pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> R
                 Retained {
                     config: Some(config),
                     after_install: true,
+                    use_absence_notes,
                     ..Retained::unselected()
                 },
                 PlatformSelection::Default,

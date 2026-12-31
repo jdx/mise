@@ -895,7 +895,9 @@ impl Toolset {
         let mut failed = vec![];
         let mut attempted_failures = vec![];
         let mut jset: JoinSet<(ToolRequest, Result<ToolVersion>)> = JoinSet::new();
-        let preparations = Arc::new(crate::lockfile::generate::PreparationBatch::default());
+        let preparations = Arc::new(crate::lockfile::generate::PreparationBatch::new(
+            opts.mise_install,
+        ));
         // Track in-flight tools to recover from task panics
         let mut in_flight: HashMap<tokio::task::Id, ToolRequest> = HashMap::new();
 
