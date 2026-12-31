@@ -359,7 +359,16 @@ pub(crate) fn sync_locked(
             .history
             .allow_plaintext_history;
     let state_dir = store.state_dir();
-    let mut status = read_status(state_dir)?;
+    let recorded_status = || -> Result<SyncStatus> {
+        let mut status = read_status(state_dir)?;
+        // nothing is refused where nothing is to be published, whether or
+        // not the origin can be reached
+        if !mode.publishes() {
+            status.publish_refusal = None;
+        }
+        Ok(status)
+    };
+    let mut status = recorded_status()?;
     let remote = Remote::new(repo, &origin.url);
     let mut outcome = SyncOutcome::default();
     // set while the recorded status may be newer than `status`
@@ -376,7 +385,7 @@ pub(crate) fn sync_locked(
             // when the fetch after it failed
             if repo.object_format().map_or(true, |now| now != format) {
                 status_unread = true;
-                status = read_status(state_dir)?;
+                status = recorded_status()?;
                 status_unread = false;
             }
             let found = fetched?;
@@ -435,9 +444,6 @@ pub(crate) fn sync_locked(
             && let Some(head) = repo.ref_oid(crate::history::shadow::HistoryRepo::HISTORY_REF)?
         {
             audit_publication(repo, &head, tracked).inspect_err(|err| status.note_refusal(err))?;
-        }
-        if !mode.publishes() {
-            status.publish_refusal = None;
         }
         let mut plans;
         let mut attempts = 0;
