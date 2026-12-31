@@ -947,7 +947,7 @@ impl SidecarWrites {
                 );
             }
             std::fs::create_dir_all(parent)?;
-            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            let mut tmp = super::lockfile_tmp(parent, target)?;
             tmp.write_all(text.as_bytes())?;
             tmp.as_file().sync_all()?;
             tmp.persist(target)?;

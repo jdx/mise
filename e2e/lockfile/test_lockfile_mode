@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# A new lockfile can be read by whoever the umask lets, and an existing one keeps its mode.
+export MISE_LOCKFILE=1
+
+mode="python3 -c 'import os; print(oct(os.stat(\"mise.lock\").st_mode & 0o777))'"
+printf '[tools]\ndummy = "1"\n' >mise.toml
+for lockfile_mode in generate merge; do
+  export MISE_LOCKFILE_MODE=$lockfile_mode
+  for mask in 022:0o644 077:0o600; do
+    rm -f mise.lock
+    assert_succeed "umask ${mask%:*} && mise lock"
+    assert "$mode" "${mask#*:}"
+  done
+  chmod 640 mise.lock
+  cp mise.lock before.lock
+  assert_succeed "umask 022 && mise use dummy@2"
+  assert_fail "cmp -s before.lock mise.lock"
+  assert "$mode" "0o640"
+  mise use dummy@1
+done

@@ -145,6 +145,17 @@ several revisions, and mise downloads each one it needs. A platform that is miss
 entry is added from the revision of that entry. With `MISE_NIX_INDEX=hosted`, an existing
 entry from `nixpkgs` keeps its build too, but a missing platform comes from the catalog.
 
+Commands that change another tool, such as `mise use` and `mise unuse`, keep a complete entry
+from `nixpkgs` as it is, without evaluating it again, unless it doesn't fit the tool's `build`
+option. They still look up entries from the catalog. `mise lock` and `mise upgrade` check all of
+them.
+
+So `mise use` of another tool does not repair a wrong entry, for example after a bad merge. After
+resolving a conflict in `mise.lock`, run `mise lock`. `mise lock --check` works offline and does
+not find such an entry. When mise installs the tool, it refuses a wrong entry for your platform
+and names the command that corrects it. A tool that is already installed can hide one, for example
+if only its man pages differ.
+
 If your mise does not know a locked revision, `mise install` fails. `mise lock` warns and
 locks the tool as if it had no entry, and fails if the version is not available that way.
 To take a newer build of the same version, remove the tool's entry from `mise.lock` and
