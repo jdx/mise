@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -16,11 +17,12 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use jdx_err::{Result, WrapErr, bail, err};
 use mise_config::managed_files::Acl;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_HIDDEN, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_ATTRIBUTE_HIDDEN, FILE_CASE_SENSITIVE_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO_EX, FILE_FLAG_DELETE_ON_CLOSE, FILE_RENAME_INFO, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo, FileRenameInfoEx,
-    GetFinalPathNameByHandleW, SetFileInformationByHandle,
+    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
+    FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FileCaseSensitiveInfo,
+    FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo, FileRenameInfoEx,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, SetFileInformationByHandle,
 };
 
 use super::{
@@ -44,6 +46,8 @@ const ADD_SUBDIRECTORY: u32 = 0x4;
 const DELETE_CHILD: u32 = 0x40;
 const READ_ATTRIBUTES: u32 = 0x80;
 const SYNCHRONIZE: u32 = 0x0010_0000;
+
+const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x1;
 
 const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x1;
 const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x2;
@@ -119,11 +123,13 @@ impl PrivilegedAction {
 }
 
 /// The path as this process first spelled it and each directory above it. Windows ignores case in
-/// paths and `Path` does not, so declared paths go through here before they are compared.
+/// most directories and `Path` does not, so declared paths go through here before they are
+/// compared. A name keeps its own spelling where case matters or mise cannot tell.
 pub(super) fn one_spelling(path: &Path) -> PathBuf {
     use std::os::windows::ffi::OsStrExt;
 
-    static SPELLINGS: LazyLock<Mutex<HashMap<Vec<u16>, PathBuf>>> = LazyLock::new(Mutex::default);
+    type Spellings = HashMap<(PathBuf, Vec<u16>), PathBuf>;
+    static SPELLINGS: LazyLock<Mutex<Spellings>> = LazyLock::new(Mutex::default);
 
     // Windows maps each UTF-16 unit on its own too, so nothing changes its length.
     let upper = |unit: u16| {
@@ -135,12 +141,62 @@ pub(super) fn one_spelling(path: &Path) -> PathBuf {
             _ => unit,
         }
     };
-    let mut spellings = SPELLINGS.lock().unwrap_or_else(PoisonError::into_inner);
-    path.components().fold(PathBuf::new(), |parent, component| {
-        let path = parent.join(component);
-        let key = path.as_os_str().encode_wide().map(upper).collect();
-        spellings.entry(key).or_insert(path).clone()
-    })
+    let mut ignores = Some(true);
+    let mut spelled = PathBuf::new();
+    for component in path.components() {
+        if matches!(component, Component::Normal(_)) {
+            ignores = ignores.and_then(|above| ignores_case(&spelled, above));
+        }
+        let path = spelled.join(component);
+        spelled = if ignores == Some(true) {
+            let name = component.as_os_str().encode_wide().map(upper).collect();
+            let mut spellings = SPELLINGS.lock().unwrap_or_else(PoisonError::into_inner);
+            spellings.entry((spelled, name)).or_insert(path).clone()
+        } else {
+            path
+        };
+    }
+    spelled
+}
+
+/// Whether names in `directory` that differ only in case are the same name. A directory that does
+/// not exist will be like the one above it. `None` when mise cannot tell, for this directory and
+/// for everything below it.
+fn ignores_case(directory: &Path, above: bool) -> Option<bool> {
+    let mut handle = match open_no_follow(directory, READ_ATTRIBUTES, SHARE_ALL) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(above),
+        Err(_) => return None,
+    };
+    if handle.metadata().ok()?.file_type().is_symlink() {
+        if is_elevated() {
+            let link = open_no_follow(directory, READ_CONTROL, SHARE_ALL).ok()?;
+            if link_is_untrusted(&link).ok()? {
+                return None;
+            }
+        }
+        handle = fs::OpenOptions::new()
+            .access_mode(READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(directory)
+            .ok()?;
+    }
+    let mut information = FILE_CASE_SENSITIVE_INFO { Flags: 0 };
+    // SAFETY: the handle is open and the structure is the one this class fills
+    let read = check(unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FileCaseSensitiveInfo,
+            (&raw mut information).cast(),
+            size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+        )
+    });
+    match read {
+        Ok(()) => Some(information.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR == 0),
+        // File systems without the attribute ignore case.
+        Err(error) if is_unsupported(&error) => Some(true),
+        Err(_) => None,
+    }
 }
 
 /// A link on the way to a path that an elevated run does not follow.

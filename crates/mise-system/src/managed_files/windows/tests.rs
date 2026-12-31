@@ -606,3 +606,57 @@ fn a_removal_stays_in_the_directory_it_opened() {
     assert!(open_child(&opened, &outside.join("file")).is_err());
     assert!(fs::rename(&tree, temp.path().join("moved")).is_err());
 }
+
+#[test]
+fn names_stay_apart_where_case_matters() {
+    let temp = tempfile::tempdir().unwrap();
+    let insensitive = temp.path().join("Insensitive");
+    let sensitive = temp.path().join("Sensitive");
+    fs::create_dir(&insensitive).unwrap();
+    fs::create_dir(&sensitive).unwrap();
+    let handle = open_no_follow(&sensitive, 0x100 | READ_ATTRIBUTES, SHARE_ALL).unwrap();
+    let information = FILE_CASE_SENSITIVE_INFO {
+        Flags: FILE_CS_FLAG_CASE_SENSITIVE_DIR,
+    };
+    // SAFETY: the handle is open and the structure is the one this class takes
+    let set = check(unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle(),
+            FileCaseSensitiveInfo,
+            (&raw const information).cast(),
+            size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+        )
+    });
+    let same = |a: PathBuf, b: PathBuf| one_spelling(&a) == one_spelling(&b);
+    assert!(same(
+        insensitive.join("Foo").join("a"),
+        temp.path().join("INSENSITIVE/foo/A")
+    ));
+    if set.as_ref().is_err_and(is_unsupported) {
+        return;
+    }
+    set.unwrap();
+    // The directory's own name is in one that ignores case.
+    assert!(same(
+        sensitive.join("Foo"),
+        temp.path().join("SENSITIVE/Foo")
+    ));
+    // Whether the directories exist or not
+    for _ in 0..2 {
+        assert!(!same(sensitive.join("Foo"), sensitive.join("foo")));
+        assert!(!same(
+            sensitive.join("Foo").join("a"),
+            sensitive.join("foo").join("a")
+        ));
+        assert!(!same(
+            sensitive.join("Foo").join("a"),
+            sensitive.join("Foo").join("A")
+        ));
+        fs::create_dir_all(sensitive.join("Foo")).unwrap();
+        fs::create_dir_all(sensitive.join("foo")).unwrap();
+    }
+    assert_eq!(
+        one_spelling(&sensitive.join("foo")).file_name().unwrap(),
+        "foo"
+    );
+}
