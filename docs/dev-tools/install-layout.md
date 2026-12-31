@@ -296,9 +296,9 @@ lists every installation and says which one each request uses:
 
 ```sh
 mise installs ls jq
-# Installation  Tool  Version  Platform   Status
-# jq-hm3qa4vb   jq    1.7.1    linux-x64  selected
-# jq-ezjqmxa4   jq    1.7.1    linux-x64  pinned
+# Installation  Tool  Backend         Version  Platform   Status
+# jq-hm3qa4vb   jq    aqua:jqlang/jq  1.7.1    linux-x64  selected
+# jq-ezjqmxa4   jq    aqua:jqlang/jq  1.7.1    linux-x64  pinned
 ```
 
 `selected` is the installation that requests without a lockfile use, `pinned`
@@ -415,6 +415,10 @@ Both work on one installation directory at a time.
   needs the installations of its backend and version, narrowed to the pinned
   artifact when the entry has a checksum for your platform. Legacy installations
   are pruned as before.
+- When a tool moves to another backend, for example because the registry changed
+  or you uninstalled its plugin, `mise prune` also removes what the previous
+  backend installed, unless a tracked config or lockfile still uses that backend.
+  It lists such an installation by its backend, such as `vfox:eza@0.23.5`.
 - `mise plugins uninstall --purge` also removes the plugin's installations in
   the identity layout.
 - `mise ls` and `mise prune` list each installation separately. When several
