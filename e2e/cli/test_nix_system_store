@@ -63,6 +63,19 @@ else
   # With no store, a confirmed teardown runs no root step, so this checks
   # its real first action: unsetting the setting in the global config.
   printf '[settings]\nnix.system_store = true\n' >"$config"
+  # It does nothing if the reader of its plan is gone.
+  mkfifo reader_closed
+  status=0
+  {
+    read -r _ <reader_closed
+    MISE_YES=1 exec mise nix store teardown 2>stderr.txt
+  } | {
+    exec 0<&-
+    echo >reader_closed
+  } || status=$?
+  [[ $status == 1 ]] || fail "teardown exited $status when nobody could see its plan"
+  assert_contains "cat stderr.txt" "can't print the plan, so nothing was changed"
+  assert_succeed "grep -q system_store '$config'"
   assert_contains "MISE_YES=1 mise nix store teardown" "removed"
   assert_fail "grep -q system_store '$config'"
   assert_contains "mise nix store status" "nix.system_store = false"

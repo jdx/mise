@@ -8,6 +8,7 @@ use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::SingleReport;
 use crate::ui::style;
 use indexmap::IndexMap;
+use mise_util::output::print_line;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -884,17 +885,18 @@ impl OutputHandler {
                     self.summary_stderr(task, prefix, line);
                 }
                 (TaskOutput::Interleave | TaskOutput::Quiet, TaskCacheOutput::Stdout(line)) => {
-                    if console::colors_enabled() {
-                        println!("{line}\x1b[0m");
+                    // As for a task that runs: a closed pipe is no reason to fail it.
+                    let _ = if console::colors_enabled() {
+                        print_line(format_args!("{line}\x1b[0m"))
                     } else {
-                        println!("{line}");
-                    }
+                        print_line(format_args!("{line}"))
+                    };
                 }
                 (TaskOutput::Interleave | TaskOutput::Quiet, TaskCacheOutput::Stderr(line)) => {
                     if console::colors_enabled_stderr() {
-                        eprintln!("{line}\x1b[0m");
+                        safe_eprintln!("{line}\x1b[0m");
                     } else {
-                        eprintln!("{line}");
+                        safe_eprintln!("{line}");
                     }
                 }
             }

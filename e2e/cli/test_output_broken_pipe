@@ -16,6 +16,12 @@ run = "echo built"
 [tasks.log]
 run = "echo logged"
 
+[tasks.cached]
+run = "echo ran >>runs.txt; echo out; echo err >&2"
+sources = ["mise.toml"]
+outputs = []
+cache = { enabled = true }
+
 [tool_alias.dummy.versions]
 one = "1.0.0"
 
@@ -63,6 +69,7 @@ hook-env --force --shell bash
 ls
 ls --json
 ls-remote dummy
+nix store status
 registry
 registry --json
 settings --all
@@ -77,6 +84,25 @@ tasks log log
 version
 which dummy
 EOF
+
+# The output of a task that the cache has.
+export MISE_EXPERIMENTAL=1 MISE_TASK_OUTPUT=interleave
+assert "mise run --quiet cached" "out"
+assert "mise run --quiet cached" "out"
+rm -f reader_closed
+mkfifo reader_closed
+status=0
+{
+  read -r _ <reader_closed
+  exec mise run --quiet cached 2>stderr.txt
+} | {
+  exec 0<&-
+  echo >reader_closed
+} || status=$?
+[[ $status == 0 ]] || fail "a cached task exited $status on a closed stdout: $(cat stderr.txt)"
+assert "cat stderr.txt" "err"
+assert "cat runs.txt" "ran"
+unset MISE_TASK_OUTPUT
 
 # A reader that leaves in the middle: more than fits in a pipe.
 for args in registry "settings --all --json-extended"; do
