@@ -13,7 +13,7 @@ use crate::cmd::CmdLineRunner;
 use crate::config::{Config, Settings};
 use crate::duration::DAILY;
 use crate::file::{ExtractOptions, ExtractionFormat};
-use crate::http::{HTTP, HTTP_FETCH};
+use crate::http::{DownloadOptions, HTTP, HTTP_FETCH, alternative_timeout, host_auth_headers};
 use crate::install_context::InstallContext;
 use crate::lockfile::{PlatformInfo, ProvenanceType};
 use crate::toolset::ToolVersion;
@@ -169,18 +169,21 @@ impl ZigPlugin {
                 let mirror_url = &mirrors[i];
                 used_url = format!("{mirror_url}/{filename}");
 
-                if HTTP
-                    .download_file_stored(
-                        format!("{used_url}{REQUEST_SUFFIX}"),
-                        &tarball_path,
-                        pinned.as_deref(),
-                        Some(pr),
-                    )
-                    .await
-                    .is_ok()
+                // One attempt each: the next mirror is a better bet than
+                // waiting for one that is down or crawling.
+                match Self::download_from_mirror(
+                    &format!("{used_url}{REQUEST_SUFFIX}"),
+                    &tarball_path,
+                    pinned.as_deref(),
+                    pr,
+                )
+                .await
                 {
-                    downloaded = true;
-                    break;
+                    Ok(()) => {
+                        downloaded = true;
+                        break;
+                    }
+                    Err(err) => debug!("zig: mirror {mirror_url} failed: {err:#}"),
                 }
             }
         }
@@ -212,25 +215,55 @@ impl ZigPlugin {
             }
         }
         // A host only counts once its signature verifies this file, so a stale or
-        // broken `.minisig` on one mirror falls through to the next host.
-        let mut last_err = None;
-        for base in sig_bases {
-            let sig = match HTTP
-                .get_text(format!("{base}.minisig{REQUEST_SUFFIX}"))
-                .await
-            {
-                Ok(text) => text,
-                Err(err) => {
-                    last_err = Some(err);
-                    continue;
+        // broken `.minisig` on one mirror falls through to the next host. With
+        // several hosts each gets one short attempt; the archive's own URL is
+        // then asked again with the full retries.
+        if sig_bases.len() > 1 {
+            for base in &sig_bases {
+                let request = Self::check_signature(&tarball_data, filename, base, Some(0));
+                match tokio::time::timeout(alternative_timeout(), request).await {
+                    Ok(Ok(())) => return Ok(tarball_path),
+                    Ok(Err(err)) => debug!("zig: signature from {base} failed: {err:#}"),
+                    Err(_) => debug!("zig: signature from {base} timed out"),
                 }
-            };
-            match Self::verify_signature(&tarball_data, &sig, filename, &base) {
-                Ok(()) => return Ok(tarball_path),
-                Err(err) => last_err = Some(err),
             }
         }
-        Err(last_err.expect("at least one signature host was tried"))
+        Self::check_signature(&tarball_data, filename, &url, None).await?;
+        Ok(tarball_path)
+    }
+
+    async fn download_from_mirror(
+        url: &str,
+        dest: &Path,
+        pin: Option<&str>,
+        pr: &dyn SingleReport,
+    ) -> Result<()> {
+        let headers = host_auth_headers(&url.parse()?)?;
+        HTTP.download_file_linked_with_options(
+            url,
+            dest,
+            &headers,
+            pin,
+            Some(pr),
+            DownloadOptions::with_alternatives(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Fetch the signature next to `base` and check the archive against it.
+    async fn check_signature(
+        data: &[u8],
+        filename: &str,
+        base: &str,
+        max_retries: Option<i64>,
+    ) -> Result<()> {
+        let mut request = HTTP.get_text_request(format!("{base}.minisig{REQUEST_SUFFIX}"));
+        if let Some(max_retries) = max_retries {
+            request = request.max_retries(max_retries);
+        }
+        let sig = request.send().await?;
+        Self::verify_signature(data, &sig, filename, base)
     }
 
     /// Check `sig` against the archive and that it is the signature for `filename`.
