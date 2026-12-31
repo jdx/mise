@@ -1752,8 +1752,8 @@ impl Backend for HttpBackend {
         self.platform_key_for(None)
     }
 
-    fn get_platform_key_for(&self, tv: &ToolVersion) -> String {
-        self.platform_key_for(Some(&tv.request.options()))
+    fn get_platform_key_for_request(&self, request: &ToolRequest) -> String {
+        self.platform_key_for(Some(&request.options()))
     }
 
     fn platform_variants(&self, platform: &Platform) -> Vec<Platform> {

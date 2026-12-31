@@ -328,12 +328,19 @@ async fn resolve(
     tv: ToolVersion,
     platform: Platform,
 ) -> Result<LockResolutionResult> {
-    let key = resolution_key(&ba, &tv, &platform);
+    // Two configs can agree on the options here and not on `platform`. Options that do not
+    // render there fail when they are resolved.
+    let target = PlatformTarget::new(platform.clone());
+    let on_target = tv
+        .for_target(&target)
+        .map_or_else(|_| tv.clone(), Cow::into_owned);
+    let key = resolution_key(&ba, &on_target, &platform);
     let cell = RESOLUTIONS.lock().unwrap().entry(key).or_default().clone();
     Ok(cell
         .get_or_init(|| async {
             let backend = tv.backend().ok();
-            let tr = tv.request.clone();
+            // The artifact is that platform's, and so are the headers its download sends.
+            let tr = on_target.request;
             let tool = ba.clone();
             let mut resolution = resolve_tool_lock_info(ba, tv, platform, backend).await;
             // Fetched in the tool's safe mode scope, as its install fetches them: a
@@ -443,8 +450,8 @@ pub fn is_current(
                 continue;
             }
             for platform in backend.platform_variants_for(tv, platform) {
-                let options = backend
-                    .lockfile_options(&tv.request, &PlatformTarget::new(platform.clone()))?;
+                let options =
+                    backend.locked_options(&tv.request, &PlatformTarget::new(platform.clone()))?;
                 let Some((index, entry)) = entries.iter().enumerate().find(|(_, entry)| {
                     entry.version == tv.version
                         && entry.backend.as_deref() == Some(stored_backend.as_str())
@@ -1463,7 +1470,7 @@ pub fn os_excluded_platforms(tools: &[Tool], platforms: &[Platform]) -> super::E
             }
             for platform in backend.platform_variants_for(tv, platform) {
                 let options = match backend
-                    .lockfile_options(&tv.request, &PlatformTarget::new(platform.clone()))
+                    .locked_options(&tv.request, &PlatformTarget::new(platform.clone()))
                 {
                     Ok(options) => options,
                     Err(err) => {
@@ -1537,7 +1544,7 @@ async fn without_moved_rolling_versions<'a>(
             }
             for platform in backend.platform_variants_for(tv, platform) {
                 options
-                    .insert(backend.lockfile_options(&tv.request, &PlatformTarget::new(platform))?);
+                    .insert(backend.locked_options(&tv.request, &PlatformTarget::new(platform))?);
             }
         }
         let is_entry = |entry: &LockfileTool| {
@@ -1656,8 +1663,8 @@ pub async fn generate(
                 continue;
             }
             for platform in backend.platform_variants_for(tv, platform) {
-                let options = backend
-                    .lockfile_options(&tv.request, &PlatformTarget::new(platform.clone()))?;
+                let options =
+                    backend.locked_options(&tv.request, &PlatformTarget::new(platform.clone()))?;
                 keys.insert((
                     crate::toolset::install_state::state_short(&ba.short).into_owned(),
                     platform.to_key(),
@@ -1947,6 +1954,10 @@ pub async fn generate(
                 // They all download the tool's artifacts, so they run in its
                 // safe mode scope, as its install does: a project tool's
                 // release chooses those hosts, and no netrc login goes to them.
+                // The downloads are for the platform, and so are the headers they send.
+                let target = PlatformTarget::new(resolution.3.clone());
+                let on_target = tv.for_target(&target)?;
+                let request = &on_target.request;
                 let checksums = async {
                     // First: an artifact the install downloaded through a login
                     // the release gave is written only if a locked install can
@@ -1955,11 +1966,11 @@ pub async fn generate(
                     let mut verified = Vec::new();
                     if let Some(old) = &previous_info {
                         verified =
-                            upgrade_weak_pins_recorded_with_a_login(&tv.request, old, info).await?;
+                            upgrade_weak_pins_recorded_with_a_login(request, old, info).await?;
                     }
-                    complete_artifact_checksums(&tv.request, info).await?;
+                    complete_artifact_checksums(request, info).await?;
                     if let Some(old) = &previous_info {
-                        check_replaced_weak_pins(&tv.request, old, info, &verified).await?;
+                        check_replaced_weak_pins(request, old, info, &verified).await?;
                     }
                     jdx_err::Ok(())
                 };
@@ -6748,7 +6759,7 @@ mod tests {
         let mut old = Lockfile::default();
         for platform in &platforms {
             let options = backend
-                .lockfile_options(&tv.request, &PlatformTarget::new(platform.clone()))
+                .locked_options(&tv.request, &PlatformTarget::new(platform.clone()))
                 .unwrap();
             old.set_platform_info(
                 "erlang",

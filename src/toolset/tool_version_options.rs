@@ -339,6 +339,9 @@ pub struct ResolvedToolOptions {
     registry_backend: Option<String>,
     /// The options a config's templates render another way for another platform.
     platform_options: Option<Arc<PlatformOptions>>,
+    /// In safe mode, the options beneath a project's entry, whose credentials it must not
+    /// send to a host it chose, also not one it chooses only for another platform.
+    withheld: Option<Arc<RawBackendOptions>>,
 }
 
 impl std::fmt::Debug for ResolvedToolOptions {
@@ -408,6 +411,22 @@ impl ResolvedToolOptions {
         }
     }
 
+    /// [`Self::withhold_credentials_from`] `beneath` once any option differs from it, now or
+    /// when the options are rendered for another platform.
+    pub(crate) fn withhold_credentials_if_changed(&mut self, beneath: Arc<RawBackendOptions>) {
+        if self.options.opts != *beneath {
+            self.withhold_credentials_from(&beneath);
+        }
+        self.withheld = Some(beneath);
+    }
+
+    /// Go on withholding what `previous` does, whose options these are.
+    pub(super) fn keep_withheld(&mut self, previous: &Self) {
+        if self.withheld.is_none() {
+            self.withheld = previous.withheld.clone();
+        }
+    }
+
     pub(super) fn set_platform_options(&mut self, options: Option<Arc<PlatformOptions>>) {
         self.platform_options = options;
     }
@@ -418,10 +437,13 @@ impl ResolvedToolOptions {
 
     /// Render the options that depend on the platform for `target`.
     pub(super) fn render_for_target(&mut self, target: &PlatformTarget) -> jdx_err::Result<()> {
-        match self.platform_options.clone() {
-            Some(options) => options.apply(&mut self.options, target),
-            None => Ok(()),
+        if let Some(options) = self.platform_options.clone() {
+            options.apply(&mut self.options, target)?;
+            if let Some(beneath) = self.withheld.clone() {
+                self.withhold_credentials_if_changed(beneath);
+            }
         }
+        Ok(())
     }
 
     pub(crate) fn effective(&self) -> &ToolVersionOptions {

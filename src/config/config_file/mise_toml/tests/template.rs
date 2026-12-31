@@ -528,6 +528,20 @@ async fn test_options_render_for_the_locked_platform() {
         pattern(&bare.clone().provided_by(&request), "macos-arm64"),
         expected
     );
+    // What it sets itself stays, also when the config renders the same here.
+    let mut own = bare.clone();
+    let here = host.opts["asset_pattern"].clone();
+    own.set_options(crate::toolset::ToolVersionOptions {
+        opts: [("asset_pattern".to_string(), here.clone())]
+            .into_iter()
+            .collect::<indexmap::IndexMap<_, _>>()
+            .into(),
+        ..Default::default()
+    });
+    own.apply_config_options(&request);
+    assert_eq!(pattern(&own, "macos-arm64"), here.as_str().unwrap());
+    assert_eq!(pattern(&own, "windows-arm64"), here.as_str().unwrap());
+
     // One provided by a request with plain options does not bring its own templates.
     let mut plain = bare.clone();
     plain.set_options(host.clone());

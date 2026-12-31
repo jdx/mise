@@ -7220,7 +7220,7 @@ where
         }
         for variant in backend.platform_variants_for(tv, platform) {
             let target = PlatformTarget::new(variant.clone());
-            let options = backend.lockfile_options(&tv.request, &target)?;
+            let options = backend.locked_options(&tv.request, &target)?;
             let platform_key = variant.to_key();
             if predicate(tools, &tv.version, &platform_key, &options) {
                 return Ok(true);
@@ -7545,7 +7545,7 @@ pub(crate) async fn auto_lock_new_versions(
                     // Skip complete targets unless a prior provenance-bearing version
                     // means this target still needs authoritative verification.
                     if let Some(ref backend) = backend
-                        && let Ok(options) = backend.lockfile_options(&tv.request, &target)
+                        && let Ok(options) = backend.locked_options(&tv.request, &target)
                         && let Some(tools) = lockfile.tools_for(&ba.short)
                         && !lockfile_target_needs_auto_lock(
                             tools,
@@ -7946,7 +7946,7 @@ pub async fn resolve_tool_lock_info(
 
     let (info, options, conda_packages) = if let Some(backend) = backend {
         let resolved = tv.for_target(&target).and_then(|on_target| {
-            let options = backend.lockfile_options(&tv.request, &target)?;
+            let options = backend.locked_options(&tv.request, &target)?;
             Ok((on_target.into_owned(), options))
         });
         let (tv, options) = match resolved {

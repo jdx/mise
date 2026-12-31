@@ -546,7 +546,12 @@ pub trait Backend: Debug + Send + Sync {
     /// [`Self::get_platform_key`] for one tool request, for a backend whose
     /// artifact depends on options the request sets, such as a `url` template in
     /// `mise.toml`. Callers that hold the tool version use this one.
-    fn get_platform_key_for(&self, _tv: &ToolVersion) -> String {
+    fn get_platform_key_for(&self, tv: &ToolVersion) -> String {
+        self.get_platform_key_for_request(&tv.request)
+    }
+
+    /// [`Self::get_platform_key_for`], which depends on nothing but the request.
+    fn get_platform_key_for_request(&self, _request: &ToolRequest) -> String {
         self.get_platform_key()
     }
 
@@ -581,6 +586,16 @@ pub trait Backend: Debug + Send + Sync {
         Ok(crate::lockfile::strip_lock_options_credentials(
             self.resolve_lockfile_options(request.for_target(target)?.as_ref(), target)?,
         ))
+    }
+
+    /// [`Self::lockfile_options`] of the entry `mise lock` writes for `target`; see
+    /// [`ToolRequest::for_locked`].
+    fn locked_options(
+        &self,
+        request: &ToolRequest,
+        target: &PlatformTarget,
+    ) -> Result<BTreeMap<String, String>> {
+        self.lockfile_options(request.for_locked(target)?.as_ref(), target)
     }
 
     /// Options that are not install-affecting: they only change how versions are

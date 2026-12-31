@@ -167,7 +167,7 @@ fn lock_tool_matches(a: &LockTool, b: &LockTool) -> bool {
     a.0.full() == b.0.full()
         && a.1.version == b.1.version
         && a.1.request.version() == b.1.request.version()
-        && a.1.request.options() == b.1.request.options()
+        && a.1.request.same_options_everywhere(&b.1.request)
         && a.1.request.source() == b.1.request.source()
 }
 
@@ -4252,6 +4252,7 @@ impl Lock {
                                         matched_resolved = true;
                                         let mut tv = tv.clone();
                                         tv.request.set_source(source.clone());
+                                        tv.request.copy_platform_options(request);
                                         let ba = match context.projects {
                                             Some(_) => tv.ba().clone(),
                                             None => ba.as_ref().clone(),

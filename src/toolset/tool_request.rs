@@ -463,6 +463,7 @@ impl ToolRequest {
     /// tool renders per platform is still what [`Self::for_target`] goes by.
     fn replace_options(&mut self, mut options: ResolvedToolOptions) {
         options.set_platform_options(self.resolved_options().platform_options().cloned());
+        options.keep_withheld(self.resolved_options());
         *self.resolved_options_mut() = options;
     }
 
@@ -495,9 +496,35 @@ impl ToolRequest {
         self.rendered_for(target)
     }
 
-    /// [`Self::for_target`], also for the current platform. The options are rendered for this
-    /// CPU, so on one without AVX2 they are not those of a plain `linux-x64`.
-    pub(super) fn rendered_for(&self, target: &PlatformTarget) -> Result<Cow<'_, Self>> {
+    /// [`Self::for_target`] for the entry `mise lock` writes for `target`. Where an install here
+    /// uses another entry than the one of the current platform (`linux-x64-baseline` without
+    /// AVX2), that one is another platform's too: the options were rendered for this CPU.
+    pub fn for_locked(&self, target: &PlatformTarget) -> Result<Cow<'_, Self>> {
+        if *target == PlatformTarget::from_current()
+            && self.resolved_options().platform_options().is_some()
+            && self
+                .backend()
+                .is_ok_and(|b| b.get_platform_key_for_request(self) != target.to_key())
+        {
+            return self.rendered_for(target);
+        }
+        self.for_target(target)
+    }
+
+    /// Whether both ask for the same options on every platform, and not only on this one.
+    pub fn same_options_everywhere(&self, other: &Self) -> bool {
+        self.options() == other.options()
+            && match (
+                self.resolved_options().platform_options(),
+                other.resolved_options().platform_options(),
+            ) {
+                (Some(a), Some(b)) => a.written_like(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    fn rendered_for(&self, target: &PlatformTarget) -> Result<Cow<'_, Self>> {
         if self.resolved_options().platform_options().is_none() {
             return Ok(Cow::Borrowed(self));
         }
@@ -698,6 +725,17 @@ impl ToolRequest {
     pub(crate) fn apply_config_options(&mut self, configured: &Self) -> &mut Self {
         self.layer_config_options(configured.options())
             .copy_platform_options(configured);
+        // What the request sets itself is the same on every platform.
+        let options = self.resolved_options();
+        let options = options.platform_options().map(|platform_options| {
+            Arc::new(platform_options.without(|key| {
+                matches!(
+                    options.source_for_key(key),
+                    Some(ToolOptionSource::Request | ToolOptionSource::InlineBackendArg)
+                )
+            }))
+        });
+        self.set_platform_options(options);
         self
     }
 

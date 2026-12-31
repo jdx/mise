@@ -1249,10 +1249,9 @@ impl BackendArg {
         // beneath it are withheld. They are told apart by value, not by source:
         // the entry's layers are effective options, which repeat the alias's.
         if let Some(beneath) = beneath
-            && opts.effective().opts != beneath
             && config::safe_mode_withholds_credentials(self)
         {
-            opts.withhold_credentials_from(&beneath);
+            opts.withhold_credentials_if_changed(Arc::new(beneath));
         }
         opts
     }

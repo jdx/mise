@@ -287,7 +287,7 @@ impl Lock {
             let duplicate = requests.iter().any(|seen| {
                 seen.ba().full() == request.ba().full()
                     && seen.version() == request.version()
-                    && seen.options() == request.options()
+                    && seen.same_options_everywhere(&request)
                     && seen.source() == request.source()
             });
             if !duplicate {
@@ -489,6 +489,7 @@ impl Lock {
                     .and_then(|backend| backend.lockfile_options(basis, target).ok())
             };
             let host_options = lock_options(&host_target);
+            let on = |target: &PlatformTarget| request.for_locked(target).ok();
             let variants: Vec<Platform> = platforms
                 .iter()
                 .filter(|platform| request.is_os_supported_on(platform))
@@ -501,12 +502,16 @@ impl Lock {
             let mut own_entries = false;
             for platform in variants {
                 let target = PlatformTarget::new(platform.clone());
-                let options = lock_options(&target);
+                let options = backend
+                    .as_ref()
+                    .and_then(|backend| backend.locked_options(basis, &target).ok());
                 let entry = if options.is_none() || options == host_options {
                     host.clone()
                 } else {
                     own_entries = true;
-                    match ToolVersion::resolve_locked_for_target(config, &request, &target).await {
+                    let asked = on(&target);
+                    let asked = asked.as_deref().unwrap_or(&request);
+                    match ToolVersion::resolve_locked_for_target(config, asked, &target).await {
                         Ok(Some(tv)) => Ok(tv),
                         Ok(None) => Err(not_in_lockfile(&request, &request.version())),
                         Err(err) => Err(first_line(&err)),

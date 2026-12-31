@@ -22,10 +22,18 @@ static PLAIN_CALL: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"\{\{-?\s*(os|arch|os_family|libc|avx2)\s*\([^(){}]*\)\s*-?\}\}").unwrap()
 });
 
-/// Whether every use `template` makes of the platform is a plain `{{ os() }}`, which can be left
+/// The platform functions that `template` calls only as a plain `{{ os() }}`, which can be left
 /// for a later render. One in a condition, a comparison or a filter has to be known at once.
-pub(crate) fn only_prints_platform(template: &str) -> bool {
-    !PLATFORM_FN.is_match(&PLAIN_CALL.replace_all(template, ""))
+pub(crate) fn printed_platform_fns(template: &str) -> Vec<&'static str> {
+    let rest = PLAIN_CALL.replace_all(template, "");
+    let evaluated: Vec<_> = PLATFORM_FN
+        .captures_iter(&rest)
+        .map(|call| call.get(1).unwrap().as_str())
+        .collect();
+    crate::tera::PLATFORM_FNS
+        .into_iter()
+        .filter(|name| !evaluated.contains(name))
+        .collect()
 }
 
 /// Whether a template in `value`, at any depth, may depend on the platform.
@@ -58,10 +66,13 @@ type ForTarget = dyn Fn(&PlatformTarget) -> Result<IndexMap<String, toml::Value>
 /// `mise lock` renders these again for each other platform it locks. That is the whole template
 /// with everything it can read in the config, so conditions and filters on `os()` work too,
 /// which a backend's own render of a leftover `{{ os() }}` could not offer.
+#[derive(Clone)]
 pub(crate) struct PlatformOptions {
+    /// As the config has them.
+    written: Arc<Vec<(String, toml::Value)>>,
     /// Rendered as the config loaded, as the tool's request has them.
     rendered: BTreeMap<String, toml::Value>,
-    for_target: Box<ForTarget>,
+    for_target: Arc<ForTarget>,
 }
 
 impl std::fmt::Debug for PlatformOptions {
@@ -90,6 +101,8 @@ impl PlatformOptions {
             .iter()
             .filter_map(|(key, _)| Some((key.clone(), rendered(key)?.clone())))
             .collect();
+        let written = Arc::new(written);
+        let templates = written.clone();
         // Each platform is rendered once, since a template can run a command.
         let by_target: Mutex<BTreeMap<String, IndexMap<String, toml::Value>>> = Default::default();
         let for_target = move |target: &PlatformTarget| {
@@ -99,7 +112,7 @@ impl PlatformOptions {
                 return Ok(options.clone());
             }
             let mut options = IndexMap::new();
-            for (key, written) in &written {
+            for (key, written) in templates.iter() {
                 let mut value = written.clone();
                 render(key, &mut value, target)?;
                 options.insert(key.clone(), value);
@@ -112,8 +125,21 @@ impl PlatformOptions {
         };
         Some(Arc::new(Self {
             rendered,
-            for_target: Box::new(for_target),
+            written,
+            for_target: Arc::new(for_target),
         }))
+    }
+
+    /// Without those that `overridden` names: something other than the config set them.
+    pub(crate) fn without(&self, overridden: impl Fn(&str) -> bool) -> Self {
+        let mut options = self.clone();
+        options.rendered.retain(|key, _| !overridden(key));
+        options
+    }
+
+    /// Whether the config writes the options of both the same way.
+    pub(crate) fn written_like(&self, other: &Self) -> bool {
+        self.written == other.written && self.rendered == other.rendered
     }
 
     /// Replace the options in `options` that this config rendered with their values for
@@ -131,5 +157,35 @@ impl PlatformOptions {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_printed_platform_fns() {
+        for (template, evaluated) in [
+            ("{{ os() }}-{{- arch(x64='amd64') -}}{{ libc() }}", vec![]),
+            (
+                "{{ libc() }}{% if os() == 'windows' %}.exe{% endif %}",
+                vec!["os"],
+            ),
+            (
+                "{{ os() }}{% if os() == 'windows' %}.exe{% endif %}",
+                vec!["os"],
+            ),
+            ("{{ arch() | upper }}{{ avx2() }}", vec!["arch"]),
+        ] {
+            let printed = printed_platform_fns(template);
+            for name in crate::tera::PLATFORM_FNS {
+                assert_eq!(
+                    printed.contains(&name),
+                    !evaluated.contains(&name),
+                    "{template}"
+                );
+            }
+        }
     }
 }
