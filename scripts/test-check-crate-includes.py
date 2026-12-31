@@ -89,6 +89,10 @@ fn f<'a>(x: &'a str) { include_str!("missing.txt"); }
             self.problems(files, ["src/a.rs", "src/b.inc"]), [("src/lib.rs", 2)]
         )
 
+    def test_tests_module_must_be_for_tests(self):
+        files = {"src/lib.rs": "#[cfg(test)]\nmod tests;", "src/a.rs": "mod tests;"}
+        self.assertEqual(self.problems(files), [("src/a.rs", 1)])
+
 
 if __name__ == "__main__":
     unittest.main()
