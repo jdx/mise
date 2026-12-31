@@ -74,6 +74,26 @@ pub(super) fn download(url: &str) -> io::Result<Box<dyn Read>> {
     )))
 }
 
+/// Like [download], for the Git requests of an uncached source, such as `fetchgit` or the
+/// Git dependencies of a `Cargo.lock`. Only Git's two read-only endpoints get any.
+pub(super) fn download_git(request: &jdix_nix_build::Request<'_>) -> io::Result<Box<dyn Read>> {
+    use crate::config::{Settings, SettingsExt};
+    if Settings::get().offline() {
+        return Err(io::Error::other(
+            "downloading Git sources for a local Nix build is disabled in offline mode",
+        ));
+    }
+    super::super::install::check_wanted()?;
+    Ok(Box::new(super::super::install::Wanted(
+        super::fetches::guarded_git(request)?,
+    )))
+}
+
+/// Whether `request` is one of Git's. All others are plain downloads.
+pub(super) fn is_git(request: &jdix_nix_build::Request<'_>) -> bool {
+    request.body.is_some() || !request.headers.is_empty()
+}
+
 /// Planning options for the local builds of a project: `fetched` is what its
 /// evaluation fetched, and `inputs` comes from [super::inputs::for_plan]. What
 /// jdix cannot download itself, such as uncached npm, pnpm, Yarn 2+ and

@@ -10,6 +10,7 @@ pub(crate) mod develop;
 mod evaluations;
 mod fetches;
 mod generation;
+mod git_source;
 #[cfg(target_os = "linux")]
 mod imports;
 mod inputs;
