@@ -49,7 +49,7 @@ reads = [
 ]
 record = dict(
     format=1, mise=version, conditions=os.environ.get('CONDITIONS', ''), drv=drv, attribute='devShells.default',
-    dir=project, root=project, slot=0, reads=reads, more=False, index=None,
+    dir=project, root=project, store=str(root), slot=0, reads=reads, more=False, index=None,
     variables=dict(PATH=str(tools), FLAKE_ONLY='flake'))
 if os.environ.get('SEPARATE'):
     record.update(format=2, separate=[os.environ['SEPARATE']], secret='random')

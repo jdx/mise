@@ -16,6 +16,12 @@ struct Gate {
     finished: Condvar,
 }
 
+/// Bytes this process can still use without swapping, or `None` if that isn't known. A
+/// container without a limit of its own can't see whether a group around it has one.
+pub(crate) fn available_memory() -> Option<u64> {
+    memory::available()
+}
+
 /// The right to run one evaluation, until dropped.
 pub(crate) struct Permit<'a>(&'a Gate);
 

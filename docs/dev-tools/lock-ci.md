@@ -255,10 +255,10 @@ with it.
 A platform the tool has no build for passes when `mise lock` listed it in the
 entry's [`unsupported_platforms`](/dev-tools/mise-lock-reference.html#tool-entry-fields)
 and you did not name it with `--platform` or `lockfile_platforms`. A named one
-fails with `has no build for platform`; set the tool's `os` option to the
-platforms it supports to skip the others. A platform missing from an entry for
-any other reason, such as a failed download during `mise lock`, fails the
-check.
+fails with `has no build for platform`, or for a `nix:` tool with
+`is not available for`; set the tool's `os` option to the platforms it supports
+to skip the others. A platform missing from an entry for any other reason, such
+as a failed download during `mise lock`, fails the check.
 
 Like a locked install, the check enforces only the scopes in
 [`locked_scopes`](/configuration/settings.html#locked_scopes) and the tools under

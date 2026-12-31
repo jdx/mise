@@ -122,6 +122,10 @@ fn same_inodes(saved: &[u8], now: &[u8]) -> bool {
 }
 
 pub(in crate::backend::nix_backend) fn after_change(root: &Path) {
+    // The user waits for mise to exit.
+    if super::super::super::install::check_wanted().is_err() {
+        return;
+    }
     // Maintenance must never turn a completed installation into a failure.
     if let Err(e) = run_managed(root) {
         debug!(
@@ -230,9 +234,10 @@ pub(super) fn run(
     if Instant::now() >= deadline {
         return nothing();
     }
+    // At most once a day, as this runs no more often.
+    locked.warn_unclear();
     let time = now.duration_since(UNIX_EPOCH)?.as_secs();
     let found = locked.reclaim_batch(client, time, super::GRACE, BATCH)?;
-    // At most once a day, as this runs no more often.
     locked.warn_kept(client, &found);
     Ok(found)
 }

@@ -96,6 +96,12 @@ before stays, except with [`always_keep_install`](/configuration/settings.html#a
 If you press Ctrl+C twice, mise is killed or the computer loses power meanwhile, the tool can be
 missing until you run `mise install` again, which also removes what was left behind.
 
+If you stop the first install of a tool with Ctrl+C, mise removes what there is of it and exits. On a
+busy disk this can take about a minute, and an unfinished copy can stay. The same can happen after a second
+Ctrl+C, a kill or a power loss. Such a copy never counts as installed and doesn't stop the
+[cleanup](#cleanup), which names it. `mise install` completes the tool, and `mise uninstall` removes
+what is left.
+
 ### Versions, the signed catalog, and lockfiles {#versions}
 
 When you resolve a `nix:` tool, mise checks two sources in order:
@@ -134,10 +140,11 @@ To go back to an earlier version, restore both files from Git and run
 `mise install`, for example after `git checkout HEAD~1 -- mise.toml mise.lock`.
 
 One `nixpkgs` revision can give a package a different version on each platform, such as
-`openjdk` 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. `mise lock` then locks the platforms
-that have the version of the entry. It warns about the others and leaves them out, so the
-tool does not install there from this lockfile. A new entry gets the version of the
-platform that runs `mise lock`. Later runs keep it, also on the other platform.
+`openjdk` 21.0.13.1+2 on Linux and 21.0.13.1 on macOS, or lack it on one, such as `fuse2fs`
+on macOS. `mise lock` then locks the platforms that have the version of the entry. It warns
+about the others and leaves them out, so the tool does not install there from this lockfile.
+A new entry gets the version of the platform that runs `mise lock`. Later runs keep it, also
+on the other platform.
 
 A tool from the pinned `nixpkgs` keeps its locked build while its version stays the same,
 also after a newer mise release pins another `nixpkgs` revision. So one lockfile can name
@@ -332,6 +339,44 @@ If you use Xcode, give its path instead, such as `/Applications/Xcode.app`.
 
 Without administrator rights, add `pkgs.git` to the shell's packages, or use
 `mkShellNoCC` if you don't need a compiler from nixpkgs.
+
+### Fonts on macOS {#macos-fonts}
+
+Programs from nixpkgs that find fonts with Fontconfig, such as ImageMagick,
+FFmpeg, and Inkscape, look for its configuration in `/etc/fonts`, which a Mac
+doesn't have. Without it they know a single font. So while a `nix:` tool or a
+flake shell with that library is active, mise sets `FONTCONFIG_FILE` to
+`nix-fonts/fonts.conf` in [mise's data directory](/directories.html).
+
+- That file names the font folders of the Mac: `/System/Library/Fonts`,
+  `/Library/Fonts`, and `~/Library/Fonts`. The font that nixpkgs uses otherwise,
+  DejaVu Sans, is there too. A program that asks for no font, or for
+  `sans-serif`, gets Helvetica.
+- Your rules in `~/.config/fontconfig/fonts.conf` and
+  `~/.config/fontconfig/conf.d` come first. Put changes there, since mise writes
+  its own file again.
+- The first program that uses it reads all fonts once, which takes a second or
+  two. Fontconfig keeps the result in `~/.cache/fontconfig`.
+
+**Other programs with Fontconfig read the variable too.** For example, Poppler
+from Homebrew, started in the same terminal, then uses mise's file and not the
+one in Homebrew's `etc/fonts`. It still finds the Mac's fonts by name. If a font
+is missing or none is named, it uses Helvetica or Menlo instead of Verdana or
+Andale Mono, and other fonts for Chinese and Japanese. What you changed in
+Homebrew's file has no effect then. Homebrew's ImageMagick doesn't use
+Fontconfig.
+
+mise leaves the variable alone if you set `FONTCONFIG_FILE` or `FONTCONFIG_PATH`
+yourself, in your shell, in `[env]`, or in the flake's shell, and if
+`/etc/fonts/fonts.conf` exists. To turn it off, set it to `false`:
+
+```toml
+[env]
+FONTCONFIG_FILE = false
+```
+
+`mise nix run` sets the variable too, but doesn't read `[env]`. `mise nix dev`
+never sets it.
 
 ### Packages that do not work {#unsupported-packages}
 
@@ -764,28 +809,52 @@ through them. To run the hook, ask for it for one command with
 
 **Libraries of the shell's packages work.** With
 `packages = [ pkgs.python3 pkgs.python3Packages.requests ]`, `import requests`
-works in the shell. In a trusted project, mise sets `PYTHONPATH`, `PERL5LIB`,
-`RUBYLIB`, `GEM_PATH`, and `R_LIBS_SITE` if every directory in the variable is in a
-package of this shell. While you are in the shell, the variable replaces your own
-value, as with `--hook`.
+works in the shell. In a trusted project, mise sets these variables if every
+directory or file in them is in a package of this shell:
 
-If one entry is anything else, such as a directory of the project, mise leaves the
-whole variable out and lists it, and only `--hook` sets it. mise checks this each time
-it sets the variable, and warns if one that it set before is left out now. An activated
-terminal keeps its value until the next prompt. A copy of project files
-in the Nix store, as in `PYTHONPATH = "${./src}"`, counts as a package of the shell, so
-your edits there show only after mise has prepared the shell again.
+| Language   | Variables                                                          |
+| ---------- | ------------------------------------------------------------------ |
+| Java       | `CLASSPATH`                                                        |
+| Lua        | `LUA_PATH` and `LUA_CPATH`, also with a version, as `LUA_PATH_5_4` |
+| Node.js    | `NODE_PATH`                                                        |
+| Perl       | `PERL5LIB`                                                         |
+| Python     | `PYTHONPATH`                                                       |
+| R          | `R_LIBS_SITE`                                                      |
+| Ruby       | `RUBYLIB` and `GEM_PATH`                                           |
+| Tcl and Tk | `TCLLIBPATH`, `TCL_LIBRARY`, `TK_LIBRARY`, and as `TCL8_6_TM_PATH` |
+
+While you are in the shell, the variable replaces your own value, as with `--hook`.
+
+If one entry is anything else, such as a directory of the project, a relative path, or
+an empty entry, mise leaves the whole variable out and lists it, and only `--hook` sets
+it. To use a directory of the project, set the variable in `mise.toml`, where it
+replaces the shell's:
+
+```toml
+[env]
+NODE_PATH = "{{config_root}}/lib"
+```
+
+`;;` in `LUA_PATH` and `LUA_CPATH` is allowed. It stands for the places where Lua looks
+without the variable, and these include the current directory. mise doesn't check
+Bundler's variables, such as `BUNDLE_GEMFILE`, which only matter when you run Bundler.
+
+mise checks the paths each time it sets the variable, and warns if one that it set
+before is left out now. An activated terminal keeps its value until the next prompt. A
+copy of project files in the Nix store, as in `PYTHONPATH = "${./src}"`, counts as a
+package of the shell, so your edits there show only after mise has prepared the shell
+again.
 
 ::: warning
-Every Python, Perl, Ruby, and R program that starts in the shell looks in these
-packages first, not only the shell's own programs. That includes tools of your system and
-what your prompt runs. On Ubuntu, for example, even a mistyped command starts a
+Every program of these languages that starts in the shell looks in these packages, most
+of them first, not only the shell's own programs. That includes tools of your system
+and what your prompt runs. On Ubuntu, for example, even a mistyped command starts a
 Python program, `command-not-found`.
 
 - Such a program can load a module from the flake instead of its own, and can fail if
   that one doesn't fit.
 - A package can have code that runs at every start: `sitecustomize` in Python,
-  `strict` in nearly every Perl program, and `rubygems` in Ruby.
+  `strict` in nearly every Perl program, `rubygems` in Ruby, and `init.tcl` in Tcl.
 - A root shell that keeps these variables runs that code as root. `sudo` normally
   removes them, but a container where you are root doesn't.
 
@@ -825,10 +894,14 @@ mise shell --unset --flake  # back to what the project selects
   used it for 30 days. The [cleanup](#cleanup) then removes them. If the flake is
   only out of reach, such as on a disk that isn't connected, they stay for those 30 days. If you prepare
   more shells than mise has room for, the ones that were prepared earlier can need another `mise install`.
+- If you move mise's Nix folder or remove packages from it, commands prepare the shell again,
+  and the prompt says that it is not prepared.
 - Some flakes read or list a whole directory, such as `src = ./.`, or read their
   own Git revision. Commands compare the whole source for those on every run, and
-  evaluate the flake again if it changed. The prompt can miss changes there. It
-  also does not notice files you add to or remove from the Git index.
+  evaluate the flake again if it changed. If a commit changes such a shell,
+  commands fail offline until you run `mise install` with a connection. The prompt
+  can miss changes there. It also does not notice files you add to or remove from
+  the Git index.
 - A task with `sources` does not run again just because the shell changed, as
   with a tool that `mise.lock` updates. Add `flake.nix` and `flake.lock` to its
   `sources` if its outputs depend on the shell.
@@ -992,10 +1065,23 @@ outputs (such as source tarballs) over HTTPS and verify their pinned hashes,
 and build remaining derivations locally in a sandbox with no network,
 credentials, or home directory (Bubblewrap on Linux, Seatbelt on macOS). Before
 starting, mise lists what it plans to download and says how many packages it
-builds. It then names each build as it starts. A build that runs for long shows
+builds. From 20 downloads on it only gives the numbers, and `--verbose` shows the
+list. It always names a builder that gets network access to download something with
+a pinned hash. From 100 builds on it warns that they can take hours. Press Ctrl+C to
+stop them. mise then doesn't keep what it has built, so the next run starts again.
+It doesn't keep the finished builds either if a later one fails. A common reason for
+so many builds is a flake with its own binary cache in `nixConfig`: mise ignores that
+setting and uses only `cache.nixos.org`. Once the builds start, mise names each build
+as it starts. A build that runs for long shows
 the last line of its output from time to time. If a build fails, mise shows the
 last lines and where the whole log is. To see all output, use `--verbose`. mise
 only gets the first 64 KiB of a line, and says so where the rest is missing.
+
+Sources that only a Git server has, such as those of `fetchgit`,
+`fetchFromGitHub` with submodules, or Git dependencies in a `Cargo.lock`, are
+fetched with Git's own protocol over HTTPS. The server must be public: mise sends
+no login and, unless a proxy is configured, reaches only public addresses for
+them. Behind a proxy, the proxy decides what it reaches.
 
 There is one exception to the missing network: dependencies that mise cannot
 download itself, such as npm packages, are downloaded by their own builder and
@@ -1021,11 +1107,9 @@ Nix's `--max-jobs 0`), pass `--no-build` or set
 nix.local_builds = false
 ```
 
-Some flakes require explicit opt-in flags because they raise resource limits,
-build generated evaluation inputs, or fetch additional external sources:
+Some flakes require explicit opt-in flags because they build generated evaluation
+inputs or fetch additional external sources:
 
-- `--large-eval` raises evaluation limits for large nixpkgs expressions (each
-  attempt can use over 4 GiB of memory).
 - `--build-import <DRV^OUTPUT>` allows building one generated import during
   evaluation on Linux.
 - `--allow-shallow-git <PIN>` authorizes a verified shallow Git tree for
@@ -1054,6 +1138,22 @@ and `--no-build` never uses your own builds.
 Flake downloads honor the same [HTTP proxy settings](/faq.html#how-do-i-use-mise-with-http-proxies)
 as other mise downloads and verify each download against its pinned hash. Most
 inputs that are not GitHub archives [need a direct connection](#input-hosts).
+
+#### Limits for one evaluation {#evaluation-limits}
+
+mise stops the evaluation of a flake that needs too much work or reads too many files.
+The limits are high enough for almost every dev shell, and most need under 2 GiB of memory.
+A flake written to use much memory can reach about 6 GiB before mise stops it, so only
+[trust a project](/security.html#configuration-trust) that you would run code from.
+
+If several mise commands evaluate flakes at once, they wait for each other unless there is
+enough free memory: 2 GiB for each. A container without a memory limit of its own evaluates
+one at a time, because it can't see whether a limit around it applies. This is per user.
+After a minute, a command stops waiting and evaluates too. A flake that hasn't changed is
+mostly not evaluated again, and then nothing waits. mise can't save an evaluation that
+downloads sources itself or needs a generated import, so that one runs each time.
+
+No option raises the limits. `--large-eval`, which did, is still accepted and has no effect.
 
 ## Store management {#store-management}
 
@@ -1242,6 +1342,10 @@ and `mise nix store gc` prints it too. After a restart, mise removes the file by
 above. The copy of the program that `mise nix run` made stays as well, in the folder that it names.
 mise doesn't remove that folder later, so delete it when nothing uses it any more.
 
+If the receipt of an installed tool is missing in mise's store, the cleanup keeps the tool and every
+package that it may need, removes the rest, and warns with the command that repairs it. If mise doesn't
+know whether something uses a copy of a tool, it keeps the copy and its packages too, and names its path.
+
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
 removed as usual, and a warning names it and says [what to do](#repair). The same happens to
 a package that only a newer mise can check. If mise can't tell what is still needed, for example
@@ -1309,7 +1413,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | `other users can write to` a folder           | A Nix store needs parent folders that only you or root can change. Run the `chmod` from the message, or use a folder elsewhere.                         |
 | No space left                                 | Run `mise nix store gc --now` to delete what nothing uses. It can't clean up a [`MISE_NIX_ROOT`](#private-store), so free space on its disk instead.    |
 | Cleanup removes nothing                       | Unused store objects stay for 7 days, and their cleanup doesn't work on every file system. See [Remove tools and reclaim space](#cleanup).              |
-| Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 4 GiB of memory).                                                    |
+| Flake `is too large for mise to evaluate`     | No option raises [the limits](#evaluation-limits). Move what you need into a smaller flake, or use Nix for this one.                                    |
 | Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.                  |
 | Store `is not owned by` this installation     | `rm -rf` on mise's data leaves read-only packages. The message has a command to remove them. `mise implode` deletes all data properly.                  |
 | Flake receipt verification failed             | Confirm the failure is expected, then run `mise nix store forget-receipt <SELECTION>` with the selection printed in the error and rerun online.         |

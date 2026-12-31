@@ -18,6 +18,8 @@ use super::ToolSource;
 #[cfg(nix_store)]
 use crate::config::Settings;
 
+mod library_path;
+
 type EnvMap = BTreeMap<String, String>;
 
 /// Where a shell goes among the layers of the environment.
@@ -51,29 +53,8 @@ pub struct FlakeEnv {
     pub position: FlakePosition,
 }
 
-/// Where one language looks for its libraries. The layer applies these without the hook if
-/// each entry is in one of the shell's own packages: see [FlakeEnv::library_path]. Other
-/// programs of that language then load those too, some of them as they start.
-///
-/// Each is only a list of directories that `:` separates, so that every entry can be
-/// checked. `LD_LIBRARY_PATH` and the like are left out since they reach every program, and
-/// `PERLLIB` since nixpkgs doesn't set it. `NODE_PATH` and `LUA_PATH` never needed the hook.
-#[cfg(nix_store)]
-const LIBRARY_PATHS: &[&str] = &[
-    // nixpkgs' Ruby sets it to the gems among the packages.
-    "GEM_PATH",
-    // nixpkgs' Perl: the modules among them.
-    "PERL5LIB",
-    // nixpkgs' Python: the `site-packages` of each.
-    "PYTHONPATH",
-    // nixpkgs' R: the `library` of each. R replaces `%` and a letter in it.
-    "R_LIBS_SITE",
-    // nixpkgs' Ruby: the `lib` of each gem.
-    "RUBYLIB",
-];
-
 /// Variables with which the start-up of a language runs code from a place that nobody
-/// checked, so that they would get around the check of [LIBRARY_PATHS]. So do those that
+/// checked, so that they would get around the check of [library_path]. So do those that
 /// make a tool which comes with the language run a file, or name the pager, editor or
 /// browser of only that language. jdix doesn't list them. A `python3.withPackages` or a
 /// `bundlerEnv` of nixpkgs sets what it needs of these in its own programs, not in the shell.
@@ -271,7 +252,8 @@ const SHELL_OWNED: &[&str] = &[
 /// This is no boundary against the flake's programs: they come first on
 /// `PATH`, and whoever runs one runs the flake's code.
 ///
-/// [LIBRARY_PATHS] are among these, and [FlakeEnv::library_path] decides about them.
+/// Where a language looks for its libraries is among these, and [FlakeEnv::library_path]
+/// decides about it.
 fn needs_hook(name: &str, value: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     ["MISE_", "__MISE_", "__USAGE", "JDIX_"]
@@ -281,6 +263,7 @@ fn needs_hook(name: &str, value: &str) -> bool {
         || CI_MARKERS.contains(&upper.as_str())
         || LANGUAGE_STARTUP.contains(&upper.as_str())
         || mise_util::env::is_agent_signal(&upper)
+        || library_path::names_places(name, value)
         || jdix_core::carries_code(name, value)
 }
 
@@ -323,7 +306,8 @@ impl FlakeEnv {
         } else if self.trusted || !needs_hook(name, value) {
             Some(value.into())
         } else {
-            self.library_path(name, value).map(Cow::from)
+            self.library_path(name, value)
+                .map(|(value, _)| Cow::from(value))
         }
     }
 
@@ -337,52 +321,61 @@ impl FlakeEnv {
             .collect()
     }
 
-    /// The directories of the [LIBRARY_PATHS] that the layer applies without the hook, for
-    /// whoever uses its environment again without this check.
+    /// The places in the library paths that the layer applies without the hook, for whoever
+    /// uses its environment again without this check.
     #[cfg(nix_store)]
     pub(crate) fn libraries(&self) -> Vec<PathBuf> {
         if self.trusted {
             return vec![];
         }
-        LIBRARY_PATHS
+        self.variables
             .iter()
-            .filter_map(|name| self.library_path(name, self.variables.get(*name)?))
-            .flat_map(|value| value.split(':').map(PathBuf::from).collect::<Vec<_>>())
+            .filter_map(|(name, value)| self.library_path(name, value))
+            .flat_map(|(_, places)| places.into_iter().map(PathBuf::from))
             .collect()
     }
 
-    /// The value of one of [LIBRARY_PATHS] with every link resolved, if each entry is in a
-    /// package of this shell. The project is trusted by now: there is no layer for one that
-    /// is not. But in paranoid mode's `config` category the user approves what a hook
+    /// The value of a library path with every link resolved, and the places in it, if each is
+    /// in a package of this shell. Other programs of that language then load from there too,
+    /// some of them as they start. The project is trusted by now: there is no layer for one
+    /// that is not. But in paranoid mode's `config` category the user approves what a hook
     /// applies, so there these need the hook too.
     ///
     /// This looks at the files as they are now, also for a shell that was recorded before.
     #[cfg(nix_store)]
-    fn library_path(&self, name: &str, value: &str) -> Option<String> {
+    fn library_path(&self, name: &str, value: &str) -> Option<(String, Vec<String>)> {
         use crate::backend::nix_backend::flake::develop::Packages;
         use std::path::Component;
-        if !LIBRARY_PATHS.contains(&name) || Settings::get().paranoid.config() {
+        if !library_path::names_places(name, value) || Settings::get().paranoid.config() {
             return None;
         }
         let packages = Packages::of(&self.inputs).ok()?;
-        let resolve = |entry: &str| {
-            let entry = Path::new(entry);
+        library_path::resolve(name, value, |place| {
+            let place = Path::new(place);
             // Before the file system is asked: the prompt must not wait for another one.
-            if !packages.contain(entry) || entry.components().any(|c| c == Component::ParentDir) {
+            if !packages.contain(place) || place.components().any(|c| c == Component::ParentDir) {
                 return None;
             }
-            let real = entry.canonicalize().ok()?;
+            let real = place.canonicalize().ok()?;
             let is_own = packages.contain(&real);
-            // A `:` in a name would make two entries of it.
             let real = real.into_os_string().into_string().ok()?;
-            (is_own && !real.contains([':', '%'])).then_some(real)
-        };
-        let entries: Option<Vec<String>> = value.split(':').map(resolve).collect();
-        Some(entries?.join(":"))
+            (is_own && !real.contains('%')).then_some(real)
+        })
+    }
+
+    /// All packages of the shell.
+    pub(crate) fn packages(&self) -> Vec<PathBuf> {
+        #[cfg(nix_store)]
+        if let Ok(packages) =
+            crate::backend::nix_backend::flake::develop::Packages::of(&self.inputs)
+        {
+            return packages.paths().collect();
+        }
+        vec![]
     }
 
     #[cfg(not(nix_store))]
-    fn library_path(&self, _name: &str, _value: &str) -> Option<String> {
+    fn library_path(&self, _name: &str, _value: &str) -> Option<(String, Vec<String>)> {
         None
     }
 
@@ -752,7 +745,15 @@ mod tests {
     fn library_paths_in_the_shells_packages_apply_without_the_hook() {
         let mut placed = Placed::new();
         let value = format!("{}:{}", placed.at(OWN), placed.at(SHARED));
-        for name in LIBRARY_PATHS {
+        for name in [
+            "GEM_PATH",
+            "NODE_PATH",
+            "PERL5LIB",
+            "PYTHONPATH",
+            "R_LIBS_SITE",
+            "RUBYLIB",
+            "CLASSPATH",
+        ] {
             assert_eq!(placed.set(name, &value).as_deref(), Some(&*value), "{name}");
         }
         // The user's own value is replaced, as with the hook.
@@ -849,6 +850,46 @@ mod tests {
 
     #[cfg(nix_store)]
     #[test]
+    fn each_syntax_of_a_library_path_is_checked() {
+        let mut placed = Placed::new();
+        let (own, shared, project) = (placed.at(OWN), placed.at(SHARED), placed.at("project/lib"));
+        let applied = [
+            ("LUA_PATH", format!(";;{own}/?.lua;{shared}/?/init.lua")),
+            ("LUA_CPATH_5_4", format!("{own}/?.so")),
+            ("TCLLIBPATH", format!("{own} {shared}")),
+            ("TCL_LIBRARY", own.clone()),
+            ("TK_LIBRARY", shared.clone()),
+            ("CLASSPATH", format!("{own}/*:{shared}")),
+        ];
+        for (name, value) in &applied {
+            assert_eq!(placed.set(name, value).as_deref(), Some(&**value), "{name}");
+            for other in [&*project, "lib"] {
+                let value = value.replace(&own, other).replace(&shared, other);
+                assert_eq!(placed.set(name, &value), None, "{name}={value}");
+            }
+        }
+        // For the check of a saved environment.
+        for (name, value) in applied {
+            placed.shell.variables = map(&[(name, &value)]);
+            let places = placed.shell.libraries();
+            assert!(!places.is_empty(), "{name}");
+            assert!(places.iter().all(|place| place.is_dir()), "{places:?}");
+        }
+        // Lua's own list alone names no place, so it stays with paranoid mode as well.
+        placed.shell.variables = EnvMap::new();
+        assert_eq!(placed.set("LUA_PATH", ";;").as_deref(), Some(";;"));
+        // The user's own value stays if the shell's is left out.
+        placed.shell.variables = map(&[("NODE_PATH", &project)]);
+        let mut env = map(&[("NODE_PATH", "/home/me/lib")]);
+        placed
+            .shell
+            .apply_variables(&mut env, &mut BTreeSet::new())
+            .unwrap();
+        assert_eq!(env["NODE_PATH"], "/home/me/lib");
+    }
+
+    #[cfg(nix_store)]
+    #[test]
     fn library_paths_need_an_approved_hook_in_paranoid_mode() {
         use crate::config::settings::{SettingsExt, SettingsPartial};
         use confique::Layer;
@@ -859,8 +900,11 @@ mod tests {
             let mut partial = SettingsPartial::empty();
             partial.paranoid = Some(paranoid.parse::<Paranoid>().unwrap());
             Settings::reset(Some(partial));
-            let applied = placed.set("PYTHONPATH", &own).is_some();
-            assert_eq!(applied, applies, "{paranoid}");
+            for name in ["PYTHONPATH", "NODE_PATH", "TCL_LIBRARY"] {
+                let applied = placed.set(name, &own).is_some();
+                assert_eq!(applied, applies, "{name} {paranoid}");
+            }
+            assert!(placed.set("LUA_PATH", ";;").is_some(), "{paranoid}");
         }
     }
 
@@ -889,10 +933,8 @@ mod tests {
             "DETERMINISTIC_BUILD",
             "CC",
             "_PYTHON_SYSCONFIGDATA_NAME",
-            "CLASSPATH",
             "JAVA_HOME",
-            "NODE_PATH",
-            "TCLLIBPATH",
+            "BUNDLE_GEMFILE",
         ];
         for name in ordinary {
             layer.variables.insert(name.into(), "1".into());

@@ -1,6 +1,6 @@
 //! The source SRI is the artifact checksum. The record also binds the
 //! attribute, system, derivation, output, version and predicted main program.
-use super::super::{admission::admit, did_you_mean, hosted, install, nixpkgs};
+use super::super::{admission::admit, did_you_mean, flake::shown, hosted, install, nixpkgs};
 use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, target};
 use crate::backend::version_match::fuzzy_match_versions;
 use crate::ui::resolve_progress;
@@ -64,14 +64,21 @@ pub(super) struct Unusable(String);
 /// platform. Anything else only stopped the evaluation, such as a feature of Nix that mise
 /// does not have. Then nothing is known about the tool.
 fn is_absence(error: &jdx_err::Report) -> bool {
-    use jdix_nix_eval::Error::{Abort, AssertionFailed, Missing, MissingAttribute, Throw};
+    use jdix_nix_eval::Error::{
+        Abort, AssertionFailed, Missing, MissingAttribute, NoPackage, Throw,
+    };
     if error.is::<Refused>() {
         return true;
     }
     // Such as `throw "unsupported system"`, or no source for the system in a set of them.
     matches!(error.downcast_ref(), Some(SelectError::Evaluation(cause)) if matches!(
         cause.root(),
-        Throw(_) | Abort(_) | AssertionFailed | Missing(_) | MissingAttribute(_)
+        Throw(_)
+            | Abort(_)
+            | AssertionFailed
+            | Missing(_)
+            | MissingAttribute(_)
+            | NoPackage { .. }
     ))
 }
 
@@ -163,6 +170,8 @@ fn explain(
         format!(
             "nix:{attr} is not a nixpkgs attribute path, such as nix:jq or nix:python3Packages.pip"
         )
+    } else if let Some(not_for) = null_for(&error).and_then(not_for) {
+        format!("nix:{attr} is {not_for}")
     } else if let Some(at) = attr.split('.').position(missing) {
         let instead = instead()
             .or_else(|| similar_tools(attr, at, similar))
@@ -213,7 +222,28 @@ fn explain(
     Refused(message).into()
 }
 
+/// The system for which nixpkgs has `null` instead of the package, if that is the error.
+fn null_for(error: &SelectError) -> Option<&str> {
+    match error {
+        SelectError::Evaluation(cause) => match cause.root() {
+            jdix_nix_eval::Error::NoPackage { system, .. } => Some(system),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 const FIND_NAME: &str = "Find its name at https://search.nixos.org/packages";
+
+/// That a package is not there for `system`, if nixpkgs has packages for that.
+fn not_for(system: &str) -> Option<&'static str> {
+    Some(match system {
+        "x86_64-linux" => "not available for Linux on x64",
+        "aarch64-linux" => "not available for Linux on arm64",
+        "aarch64-darwin" => "not available for macOS",
+        _ => return None,
+    })
+}
 
 /// What to say if nixpkgs refuses a package because it is for other systems. `refusal` starts with
 /// the package, which can also be one that `attr` needs.
@@ -240,12 +270,7 @@ fn other_system(attr: &str, refusal: &str) -> Option<String> {
     } else if only("-linux") {
         "only for Linux"
     } else {
-        match own {
-            "x86_64-linux" => "not available for Linux on x64",
-            "aarch64-linux" => "not available for Linux on arm64",
-            "aarch64-darwin" => "not available for macOS",
-            _ => return None,
-        }
+        not_for(own)?
     };
     let tool = attr.rsplit('.').next().unwrap_or(attr);
     let is_tool = (name.strip_prefix(tool))
@@ -741,7 +766,7 @@ pub(super) async fn evaluate(
     let locked = locked.cloned();
     let has_version = version.is_some();
     let wanted = version.filter(|_| suggest).map(str::to_owned);
-    let ((found, named, instead), url) = resolve_progress::spawn_blocking(move || -> Result<_> {
+    let selection = resolve_progress::spawn_blocking(move || -> Result<_> {
         let lookup = |source: &LargeSource<'_>| {
             static TOOLS: Tools = Tools::new();
             let selected = TOOLS.select(source, system, &attr)?;
@@ -779,8 +804,8 @@ pub(super) async fn evaluate(
             let url = nixpkgs::locked_source(pin)?.url();
             Ok((found, url))
         }
-    })
-    .await??;
+    });
+    let ((found, named, instead), url) = super::answer(selection).await?;
     let mut output = from_tool(found.tool, platform, version, url, instead.as_ref())?;
     output.unfree = found.unfree;
     output.named = named;
@@ -858,24 +883,55 @@ pub(in super::super) fn not_known(error: jdx_err::Report, platform: &str) -> jdx
     )))
 }
 
-/// What to say if `error` is that the package has a file jdix can't adapt to mise's own store,
-/// such as the memory image of Emacs. That is a limit of mise, and trying again doesn't help.
+/// A file that jdix can't adapt to mise's own store, such as the memory image of Emacs. That is a
+/// limit of mise, and trying again doesn't help.
+#[derive(Debug, PartialEq)]
+pub(in super::super) struct Immovable {
+    file: String,
+    /// The package with the file, as `emacs-30.2`, if its store path is in the error.
+    pub(in super::super) package: Option<String>,
+}
+
+impl Immovable {
+    /// The file that `error`, a message of jdix, is about.
+    pub(in super::super) fn find(error: &str) -> Option<Self> {
+        let (place, _) = error.split_once(": store reference in an unsupported binary format")?;
+        // Each step puts its path in front. The last one is the file, and one before it the package.
+        // Only that one: another folder above, such as MISE_NIX_ROOT, can be named like a package.
+        let mut steps: Vec<_> = place.split(": ").collect();
+        let path = steps.pop()?;
+        let package = steps.into_iter().find_map(|step| {
+            // A package can also be a single file.
+            let below = path.strip_prefix(step)?;
+            (below.is_empty() || below.starts_with('/')).then_some(())?;
+            let (hash, name) = step.rsplit('/').next()?.split_once('-')?;
+            let hashed = hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_alphanumeric());
+            (hashed && !name.is_empty()).then(|| shown(name))
+        });
+        Some(Self {
+            file: shown(path.rsplit('/').next()?),
+            package,
+        })
+    }
+
+    /// That mise can't do `what` because of the file, and what the user can do `instead`.
+    pub(in super::super) fn message(&self, what: &str, instead: &str) -> String {
+        format!(
+            "mise cannot {what} yet: its file {} refers to /nix/store in a format that mise \
+             cannot change. {instead}",
+            self.file
+        )
+    }
+}
+
+/// What to say if `error` is that the package has an [Immovable] file.
 fn not_movable(output: &Output, error: &jdx_err::Report) -> Option<String> {
     let Some(InstallError::Local(cause)) = error.downcast_ref() else {
         return None;
     };
-    let cause = cause.to_string();
-    let (place, _) = cause.split_once(": store reference in an unsupported binary format")?;
-    // Each step puts its path in front. The last one is the file.
-    let file = place
-        .rsplit(": ")
-        .next()
-        .and_then(|p| p.rsplit('/').next())?;
-    Some(format!(
-        "mise cannot install nix:{}@{} yet: its file {file} refers to /nix/store in a format \
-         that mise cannot change. Use another backend for it",
-        output.name(),
-        output.version()
+    Some(Immovable::find(&cause.to_string())?.message(
+        &format!("install nix:{}@{}", output.name(), output.version()),
+        "Use another backend for it",
     ))
 }
 
@@ -1716,7 +1772,9 @@ mod tests {
           other = throw "some other failure";
           asserted = assert system == "aarch64-darwin"; { };
           sourceless = { aarch64-darwin = { }; }.${system};
+          fuse = null;
           failed = "1" + 1;
+          nulls = ripgrep // { type = null; };
           large = builtins.genList (n: n) 1000000000;
           unversioned = derivation { inherit system; name = "x"; builder = "/unused"; };
           nested = { ripgrep = throw "not evaluated"; };
@@ -1788,6 +1846,12 @@ mod tests {
             mac.to_string(),
             "cannot use nix:mac: mas-7.0.0 is only for macOS"
         );
+        let fuse = error("fuse");
+        assert!(fuse.is::<Refused>());
+        assert_eq!(
+            fuse.to_string(),
+            "nix:fuse is not available for Linux on x64"
+        );
         let insecure = error("insecure").to_string();
         assert!(
             insecure.ends_with("nixpkgs says: package 'z-1' because it is marked as insecure"),
@@ -1826,6 +1890,8 @@ mod tests {
             ("asserted", true),
             ("sourceless", true),
             ("mac", true),
+            ("fuse", true),
+            ("nulls", false),
             ("failed", false),
             ("large", false),
             ("unversioned", false),
@@ -1876,6 +1942,7 @@ mod tests {
           newer = netcat // { version = if system == "aarch64-darwin" then "4.5" else "4.4"; };
           unsupported = throw "unsupported system";
           sourceless = { riscv64-linux = { }; }.${system};
+          none = null;
           failed = "1" + 1;
           large = builtins.genList (n: n) 1000000000;
         }"#;
@@ -1928,6 +1995,7 @@ mod tests {
             ("missing", true),
             ("unsupported", true),
             ("sourceless", true),
+            ("none", true),
             ("failed", false),
             ("large", false),
         ] {

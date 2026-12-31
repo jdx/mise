@@ -121,6 +121,15 @@ pub(super) fn locked_inputs() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn 
     }
 }
 
+/// Send one Git request for a source of a local build, whose derivation pins the result by
+/// hash. The boundary is that of [guarded_get], which gets the other sources: the
+/// derivation names the URL, so a direct connection reaches only public addresses, and
+/// there is no login. Behind a proxy, the proxy decides where the request goes.
+pub(super) fn guarded_git(request: &Request<'_>) -> io::Result<Box<dyn Read>> {
+    refuse_secret(request.url)?;
+    sender(Transport::new(Mode::new(false, true)))(request)
+}
+
 /// Refuse a locked URL with user info, or with a parameter that may hold a
 /// token. A redirect may have one: the server made it, not the user.
 fn refuse_secret(url: &str) -> io::Result<()> {
@@ -171,12 +180,10 @@ fn links(headers: &reqwest::header::HeaderMap) -> impl Iterator<Item = String> +
         .filter_map(|value| value.to_str().ok().map(str::to_owned))
 }
 
-/// mise-pkg evaluates, and so calls this, on a thread of its own. Keep the
-/// runtime mise built the fetcher on, since downloads block on it.
+/// mise-pkg evaluates, and so calls this, on a thread of its own.
 struct Transport {
     clients: Clients,
     mode: Mode,
-    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl Transport {
@@ -187,7 +194,6 @@ impl Transport {
                 ..Clients::default()
             },
             mode,
-            runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
 
@@ -198,7 +204,6 @@ impl Transport {
         body: Option<&[u8]>,
         answer: Answer<'_>,
     ) -> io::Result<Box<dyn Read>> {
-        let _runtime = self.runtime.as_ref().map(tokio::runtime::Handle::enter);
         send(&mut self.clients, self.mode, url, headers, body, answer)
     }
 }
@@ -776,15 +781,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn evaluation_threads_send_through_the_runtime_that_built_the_fetcher() {
-        // mise builds the fetcher on its runtime. mise-pkg evaluates, and so
-        // calls it, on a thread of its own with no runtime context.
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut transport = runtime.block_on(async { Transport::new(Mode::new(false, true)) });
+    fn evaluation_threads_send_without_a_runtime_of_their_own() {
+        let mut transport = Transport::new(Mode::new(false, true));
         // A proxy in the test environment would carry the request instead.
         transport.clients.routes = None;
         let result = std::thread::spawn(move || {

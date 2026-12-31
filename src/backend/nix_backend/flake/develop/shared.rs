@@ -64,6 +64,11 @@ pub(super) fn provide(root: &Path, shared: &SharedObjects, slot: &Path) -> io::R
     Ok(own)
 }
 
+/// The directories that can have the packages of the shell whose slot is at `slot`.
+pub(super) fn places(root: &Path, slot: &Path) -> [PathBuf; 3] {
+    [root.join(DIR), slot.join(OWN), slot.to_owned()]
+}
+
 /// Where the packages of one shell are: in its slot, or shared and in the slot's list.
 pub(crate) struct Packages {
     slot: PathBuf,
@@ -82,6 +87,16 @@ impl Packages {
             names: read_list(&slot.join(LIST))?,
             slot,
         })
+    }
+
+    /// Where each of them is.
+    pub(crate) fn paths(&self) -> impl Iterator<Item = PathBuf> {
+        let shared = self.names.iter().map(|name| self.shared.join(name));
+        let own = [self.slot.clone(), self.slot.join(OWN)];
+        let own = own
+            .into_iter()
+            .flat_map(crate::backend::nix_backend::packages_in);
+        shared.chain(own.filter(|path| self.contain(path)))
     }
 
     /// Whether `path` is one of them or in one, going by the path alone.

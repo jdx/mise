@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+
+# A command whose exit code is the answer gives that answer also when the
+# reader of its output has gone away: `mise bootstrap status --missing | head`
+# in a script must not say that all is well.
+
+export MISE_EXPERIMENTAL=1
+require_cmd git
+
+mise install dummy@1.0.0
+echo one >~/.tracked
+mise bootstrap dotfiles track ~/.tracked
+echo two >~/.tracked
+echo source >source.txt
+
+mkdir fakebin
+printf '#!/usr/bin/env bash\nexit 255\n' >fakebin/ssh
+chmod +x fakebin/ssh
+export PATH=$PWD/fakebin:$PATH
+
+cat >mise.toml <<'EOF'
+[tools]
+dummy = "2.0.0"
+
+[dotfiles]
+"~/.linked" = "source.txt"
+
+[bootstrap.repos]
+"~/repo" = { url = "https://repo.invalid/x.git", ref = "main" }
+
+[bootstrap.mise_shell_activate]
+bash = true
+
+[bootstrap.secrets]
+token = { env = "MISE_TEST_NO_SUCH_SECRET" }
+
+[bootstrap.remote.hosts.down]
+host = "down.invalid"
+
+[deps.build]
+run = "true"
+sources = ["mise.toml"]
+outputs = ["never-built"]
+EOF
+
+# mise starts only after the reader has closed its stdin (signalled through the
+# FIFO), so its first write always hits EPIPE. Under pipefail the pipeline's
+# status is mise's, since the reader succeeds.
+run_on_closed_stdout() {
+  rm -f reader_closed
+  mkfifo reader_closed
+  status=0
+  {
+    read -r _ <reader_closed
+    exec mise "$@" 2>stderr.txt
+  } | {
+    exec 0<&-
+    echo >reader_closed
+  } || status=$?
+}
+
+while read -r expected args; do
+  read -ra args <<<"$args"
+  status=0
+  mise "${args[@]}" >stdout.txt 2>stderr.txt || status=$?
+  [[ $status == "$expected" && -s stdout.txt ]] || fail "mise ${args[*]} exited $status: $(cat stdout.txt stderr.txt)"
+  cp stderr.txt stderr-open.txt
+  run_on_closed_stdout "${args[@]}"
+  [[ $status == "$expected" ]] || fail "mise ${args[*]} exited $status on a closed stdout: $(cat stderr.txt)"
+  # It says no more than with a reader.
+  assert "wc -l <stderr.txt" "$(wc -l <stderr-open.txt)"
+  assert_not_contains "cat stderr.txt" "Broken pipe"
+done <<'EOF'
+1 bootstrap dotfiles status --missing
+1 bootstrap dotfiles history diff --exit-code
+1 bootstrap mise-shell-activate status --missing
+1 bootstrap repos status --missing
+1 bootstrap repos status --missing --json
+1 bootstrap secrets status --missing
+1 bootstrap status --missing
+2 bootstrap plan --detailed-exitcode
+1 bootstrap remote status down
+1 deps build --explain
+1 upgrade --bump --dry-run-code
+1 use --dry-run-code dummy@1.0.0
+0 bootstrap repos status
+0 bootstrap plan
+0 bootstrap remote status down --no-fail
+0 use --dry-run dummy@1.0.0
+EOF

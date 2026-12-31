@@ -290,6 +290,7 @@ impl Use {
     }
 
     pub(crate) async fn run(mut self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.dry_run_code);
         // Before anything lists versions, so cached lists are kept no longer
         // than this cutoff allows.
         if let Some(cutoff) = self.get_before_date()? {

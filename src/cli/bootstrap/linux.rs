@@ -159,6 +159,7 @@ impl BootstrapSystemdApply {
 
 impl BootstrapSystemdStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let units = system::systemd_from_config(&config);
         let mut any_missing = false;
