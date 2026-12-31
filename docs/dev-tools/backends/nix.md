@@ -1085,7 +1085,8 @@ above. The copy of the program that `mise nix run` made stays as well, in the fo
 mise doesn't remove that folder later, so delete it when nothing uses it any more.
 
 If the receipt of an installed tool is missing in mise's store, the cleanup keeps the tool and every
-package that it may need, removes the rest, and warns with the command that repairs it.
+package that it may need, removes the rest, and warns with the command that repairs it. If mise doesn't
+know whether something uses a copy of a tool, it keeps the copy and its packages too, and names its path.
 
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
 removed as usual, and a warning names it and says [what to do](#repair). The same happens to

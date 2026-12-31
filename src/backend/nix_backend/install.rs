@@ -962,11 +962,16 @@ fn remove_copy(prefix: &Path, client: &jdix_lib::nix::Client) -> Result<()> {
         retirement.finish()?;
         fs::remove_file(prefix.join(gc::RECORD))?;
     }
-    fs::remove_file(prefix.join(".owner"))?;
+    match fs::remove_file(prefix.join(".owner")) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     fs::remove_dir(prefix)?;
     Ok(())
 }
 
+/// Whether the copy `prefix`, to which `slot` links, is one of `slot`. It can have lost its
+/// `.owner`. A copy of another tool that got the same short name has one.
 fn check_prefix(root: &Path, prefix: &Path, slot: &Path) -> Result<()> {
     let id = prefix.file_name().and_then(|n| n.to_str());
     ensure!(
@@ -977,7 +982,10 @@ fn check_prefix(root: &Path, prefix: &Path, slot: &Path) -> Result<()> {
     );
     private(prefix)?;
     let marker = prefix.join(".owner");
-    let meta = marker.symlink_metadata()?;
+    let meta = match marker.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        meta => meta?,
+    };
     ensure!(
         meta.is_file()
             && meta.len() == slot.as_os_str().len() as u64
@@ -1641,6 +1649,9 @@ pub(super) mod tests {
         symlink(&prefix, &link)?;
         assert!(check_prefix(root, &link, slot).is_err());
         assert!(prefix.exists());
+        check_prefix(root, &prefix, slot)?;
+        // Also after its name was lost.
+        fs::remove_file(prefix.join(".owner"))?;
         check_prefix(root, &prefix, slot)?;
         remove_copy(&prefix, &Default::default())?;
         assert!(!prefix.exists());

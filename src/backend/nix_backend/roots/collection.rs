@@ -71,9 +71,6 @@ impl NixRoot {
             if let Some(text) = unregistered::unfinished_text(unfinished.unwrap_or_default()) {
                 info!("{text}");
             }
-            for (prefix, slot) in store.receipts.iter().flat_map(|r| &r.replaced) {
-                info!("{}", unregistered::replaced_text(prefix, slot));
-            }
             store.warn_unclear();
             let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let path = store.path.display();
