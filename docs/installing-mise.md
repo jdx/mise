@@ -419,6 +419,9 @@ arguments. `iex` cannot do that, so create a script block instead:
 & ([scriptblock]::Create((irm https://mise.run/powershell))) use -g node@24
 ```
 
+PowerShell removes a bare `--` from the arguments. Quote it where mise needs it,
+as in `exec node@24 '--' node --version`.
+
 Like the [install script](#mise-run), it selects the newest stable release
 published at least 24 hours before it runs unless you set `MISE_VERSION`. It
 reads these environment variables:

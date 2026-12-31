@@ -6,6 +6,8 @@
 #
 #   & ([scriptblock]::Create((irm https://mise.run/powershell))) use -g node@24
 #
+# Quote a `--` for mise as '--': PowerShell removes a bare one.
+#
 # Downloads the official release zip, verifies it against the SHASUMS256.txt
 # published on GitHub Releases, installs mise.exe and mise-shim.exe side by side
 # and (optionally) adds the install directory to the user Path. Safe to re-run.
@@ -262,9 +264,8 @@
   }
 
   if ($args.Count -gt 0) {
-    Write-Debug2 "> $installPath $args"
     & $installPath @args
-    if ($LASTEXITCODE -ne 0) { Stop-Install "``mise $args`` failed with exit code $LASTEXITCODE" }
+    if ($LASTEXITCODE -ne 0) { Stop-Install "mise failed with exit code $LASTEXITCODE" }
   } elseif ($env:MISE_INSTALL_HELP -ne '0') {
     Write-Info 'mise: to activate mise in PowerShell, run:'
     # Double single quotes so a path like C:\Users\O'Brien stays one literal.

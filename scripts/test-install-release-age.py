@@ -593,11 +593,13 @@ class DownloadSourceTests(unittest.TestCase):
 
 
 class RunAfterInstallTests(unittest.TestCase):
-    """Runs the whole installer, with mise already installed, to see what it runs next."""
+    """Runs the whole installer to see what it runs next. mise is already installed,
+    or with `fresh` comes from a tarball that a fake curl serves."""
 
     INSTALLER = ROOT / "packaging/standalone/install.envsubst"
 
-    def run_installer(self, *args, piped=True, stdin="", terminal=None, status=0, **variables):
+    def run_installer(self, *args, piped=True, stdin="", terminal=None, status=0,
+                      shell="sh", fresh=False, prefix="", **variables):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(os.path.realpath(tmp))
             start = tmp / "start dir"
@@ -615,11 +617,26 @@ class RunAfterInstallTests(unittest.TestCase):
             curl.write_text("#!/bin/sh\nprintf 'v2026.1.0\\t1\\n'\n")
             for file in (binary, curl):
                 file.chmod(0o755)
+            if fresh:
+                (tmp / "genuine/mise/bin").mkdir(parents=True)
+                binary.rename(tmp / "genuine/mise/bin/mise")
+                tarball = tmp / "mise-v2026.1.0-linux-x64.tar.gz"
+                subprocess.run(
+                    ["tar", "-czf", str(tarball), "-C", str(tmp / "genuine"), "mise"], check=True
+                )
+                digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
+                curl.write_text(
+                    "#!/bin/sh\n"
+                    f'case "$1" in -\\#fLo) cp "{tarball}" "$2" ;;\n'
+                    f"*) echo '{digest}  ./{tarball.name}' ;; esac\n"
+                )
+                variables.update(MISE_VERSION="2026.1.0", MISE_INSTALL_OS="linux",
+                                 MISE_INSTALL_ARCH="x64", MISE_INSTALL_EXT="tar.gz")
             env = {k: v for k, v in os.environ.items() if not k.startswith("MISE_")}
             env.update(PATH=f"{tmp}:{env['PATH']}", MISE_INSTALL_PATH=str(binary),
-                       MISE_CURRENT_VERSION="v2026.1.0", SHELL="/bin/zsh")
+                       MISE_CURRENT_VERSION="v2026.2.0", SHELL="/bin/zsh")
             env.update(variables)
-            command = ["sh", "-s", "--"] if piped else ["sh", str(self.INSTALLER)]
+            command = ([shell] if prefix else [shell, "-s", "--"]) if piped else [shell, str(self.INSTALLER)]
             leader, follower = pty.openpty()
             try:
                 if terminal is not None:
@@ -635,7 +652,7 @@ class RunAfterInstallTests(unittest.TestCase):
 
                 result = subprocess.run(
                     [*command, *args],
-                    input=self.INSTALLER.read_text() if piped else stdin,
+                    input=prefix + self.INSTALLER.read_text() if piped else stdin,
                     cwd=start, env=env, text=True, capture_output=True, check=False,
                     start_new_session=True, preexec_fn=take_terminal, pass_fds=[follower],
                     timeout=30,
@@ -657,10 +674,25 @@ class RunAfterInstallTests(unittest.TestCase):
         self.assertEqual(output, ["START", "arg=use", "arg=-g", "arg=a b", "arg=*", "stdin="])
         self.assertNotIn("activate zsh", result.stderr)
 
-    def test_piped_script_gives_mise_the_terminal(self):
-        result, output = self.run_installer("bootstrap", terminal="answer\n")
+    def test_fresh_install_runs_mise_from_the_starting_directory(self):
+        result, output = self.run_installer("bootstrap", fresh=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(output[-1], "stdin=answer")
+        self.assertIn("installed successfully", result.stderr)
+        self.assertEqual(output, ["START", "arg=bootstrap", "stdin="])
+
+    def test_piped_script_gives_mise_the_terminal(self):
+        # with a path, `$0` names a file although the script comes from the pipe
+        for shell in ("sh", "/bin/sh", "/bin/bash"):
+            with self.subTest(shell=shell):
+                result, output = self.run_installer("bootstrap", terminal="answer\n", shell=shell)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output[-1], "stdin=answer")
+                # mise.run/gh puts the arguments in the script, so there is no `-s`
+                result, output = self.run_installer(
+                    terminal="answer\n", shell=shell, prefix="set -- bootstrap\n"
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output[-2:], ["arg=bootstrap", "stdin=answer"])
 
     def test_script_file_keeps_stdin(self):
         result, output = self.run_installer(

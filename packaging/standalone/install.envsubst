@@ -525,10 +525,13 @@ after_finish_help() {
 
 # Replaces this script with the installed mise, given the script's arguments.
 run_mise() {
-  debug ">" "$install_path" "$@"
+  debug ">" "$install_path"
   # In `curl ... | sh`, stdin is the script itself, so mise must not read it.
   # Give mise the terminal for its questions, or no input if there is none.
-  if [ -t 0 ] || [ -f "$0" ]; then
+  # `$0` is this script when it was started as a file. In a pipe it is the shell,
+  # which can be a file too, as in `| /bin/sh`. `$-` would not do: bash 3.2, the
+  # `sh` of macOS, does not say there that it reads stdin.
+  if grep -q '^run_mise() {' "$0" 2>/dev/null; then
     exec "$install_path" "$@"
   elif (: </dev/tty) 2>/dev/null; then
     exec "$install_path" "$@" </dev/tty
