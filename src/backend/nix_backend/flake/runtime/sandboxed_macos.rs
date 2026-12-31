@@ -128,7 +128,9 @@ impl Seatbelt {
             }
         }
         // The parent of a process of a build is another one, this mise, or launchd if that one
-        // has ended. This mise has none any more. So one that another process started is none.
+        // has ended. This mise has none any more: `confirm_gone` waits for its builds first. So
+        // one that another process started is none. It can be of a build of another mise, but
+        // that one has a marker of its own.
         let is_known = |pid: &libc::pid_t| {
             let mut seen = BTreeSet::new();
             let mut parent = processes[pid].parent;
@@ -308,16 +310,12 @@ mod tests {
             ensure!(output.status.success(), "{output:?}");
             Ok(Self(String::from_utf8(output.stdout)?.parse()?))
         }
-
-        fn end(&self) {
-            // SAFETY: it sleeps for a minute, so the number is still its own.
-            unsafe { libc::kill(self.0, libc::SIGKILL) };
-        }
     }
 
     impl Drop for Detached {
         fn drop(&mut self) {
-            self.end();
+            // SAFETY: it sleeps for a minute, so the number is still its own.
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
         }
     }
 
@@ -327,12 +325,20 @@ mod tests {
     fn a_detached_process_of_a_build_is_found_until_it_ends() -> Result<()> {
         const LONG: Duration = Duration::from_secs(20);
         let detached = Detached::start()?;
-        let is_it = |pid| pid == detached.0;
+        let detached_pid = detached.0;
+        let is_it = |pid| pid == detached_pid;
         let seatbelt = Seatbelt::find().ok_or_else(|| err!("no sandbox_check"))?;
-        assert!(seatbelt.is_builder(detached.0)?);
-        // However busy the computer is, this is never `Ok`.
-        assert!(confirm_none_of(Duration::from_millis(100), is_it).is_err());
-        detached.end();
+        assert!(seatbelt.is_builder(detached_pid)?);
+        // However busy the computer is, this is never `Ok`. It can take a few tries to see it.
+        let start = Instant::now();
+        loop {
+            let err = confirm_none_of(Duration::from_millis(100), is_it).unwrap_err();
+            if err.to_string().contains("is still running") {
+                break;
+            }
+            assert!(start.elapsed() < LONG, "{err}");
+        }
+        drop(detached);
         confirm_none_of(LONG, is_it)?;
 
         // One that ended, but that nobody asks for its result, is no reason to be unsure.
