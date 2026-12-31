@@ -2,13 +2,15 @@
 //! `mise nix update` come here: every other flake command reads the lock and
 //! leaves the checkout alone. `mise.lock` plays no part.
 
-use super::super::status;
+use super::super::{roots, status};
 use super::{advice, ensure_enabled, fetches, open_project, project::Project, quoted};
 use crate::config::{Config, Settings, SettingsExt};
+use crate::dirs;
 use crate::file::display_path;
 use jdix_nix_build::{
     ClosureProfile, FlakeLocker, LocalFlake, LockChange, LockOutcome, LockTarget, printable_text,
 };
+use jdix_store::source::Spool;
 use jdx_err::{Result, WrapErr, bail, ensure, err};
 use std::cell::Cell;
 use std::fs::{self, File};
@@ -106,7 +108,7 @@ pub async fn relock(config: Arc<Config>, inputs: Vec<String>) -> Result<Relock> 
         warn_untracked(&project, &dir)?;
         let source = project.snapshot(ClosureProfile::Nixpkgs)?;
         let declared = flake_nix(&project, &source)?;
-        let locker = FlakeLocker::new(&declared, Some(&before)).update_inputs(&inputs);
+        let locker = locker(&project, &declared, Some(&before))?.update_inputs(&inputs);
         let outcome = resolve(&locker, &source, LockMode::Preview)
             .wrap_err_with(|| cannot_lock(&dir))?
             .ok_or_else(|| err!(outdated(&project, &dir, true)))?;
@@ -157,6 +159,17 @@ fn cannot_lock(dir: &Path) -> String {
     )
 }
 
+/// Large inputs go through a file in mise's cache instead of memory. Not if the cache is
+/// in the project, whose files must not change while its inputs are locked.
+fn locker(project: &Project, declared: &str, old: Option<&str>) -> Result<FlakeLocker> {
+    let locker = FlakeLocker::new(declared, old);
+    let cache = dirs::CACHE.join("nix-inputs");
+    Ok(match roots::outside_project(&project.root, &cache)? {
+        true => locker.with_spool(Spool::made_on_use(cache)),
+        false => locker,
+    })
+}
+
 fn lock_project(project: &Project, request: &LockRequest) -> Result<()> {
     // Collected again, since joining an empty directory adds a slash.
     let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
@@ -172,7 +185,7 @@ fn lock_project(project: &Project, request: &LockRequest) -> Result<()> {
     // Locking evaluates no outputs, so there is no limit for the user to raise.
     let source = project.snapshot(ClosureProfile::Nixpkgs)?;
     let declared = flake_nix(project, &source)?;
-    let mut locker = FlakeLocker::new(&declared, old.as_deref());
+    let mut locker = locker(project, &declared, old.as_deref())?;
     if let Some(inputs) = &request.update {
         locker = locker.update_inputs(inputs);
     }

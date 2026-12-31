@@ -1,11 +1,12 @@
 //! Shared, immutable flake inputs. Never save project sources or a second lock.
 use super::super::roots;
 use jdix_nix_build::SourceCache;
+use jdix_store::source::Spool;
 use jdx_err::Result;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(super) struct Cache(PathBuf);
@@ -48,6 +49,41 @@ impl Cache {
     }
 }
 
+/// Give `file`, which has no name, the name `path` on the same disk. It takes no more space.
+#[cfg(target_os = "linux")]
+fn name(file: &File, path: &Path) -> io::Result<()> {
+    use rustix::fs::{AtFlags, CWD, linkat};
+    use std::os::fd::AsRawFd;
+    let open = format!("/proc/self/fd/{}", file.as_raw_fd());
+    linkat(CWD, open, CWD, path, AtFlags::SYMLINK_FOLLOW)?;
+    Ok(())
+}
+
+/// As on Linux, but `path` is a clone, which shares the blocks of `file`.
+#[cfg(target_os = "macos")]
+fn name(file: &File, path: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, CloneFlags, fclonefileat};
+    fclonefileat(file, CWD, path, CloneFlags::empty())?;
+    Ok(())
+}
+
+/// Copy a file that is in use. Its position belongs to the user, so leave that alone.
+fn copy(from: &File, to: &mut File) -> io::Result<()> {
+    let mut buf = vec![0; 256 << 10];
+    let mut offset = 0;
+    loop {
+        match from.read_at(&mut buf, offset) {
+            Ok(0) => return Ok(()),
+            Ok(read) => {
+                to.write_all(&buf[..read])?;
+                offset += read as u64;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// A cache that holds nothing and is never created, for tests. Leaked so it can
 /// outlive any fixture.
 // Only the build and import tests use it, which run on x86_64 Linux.
@@ -70,6 +106,30 @@ impl SourceCache for Cache {
         temp.write_all(bytes)?;
         temp.persist(self.path(hash))?;
         Ok(())
+    }
+
+    // With these three, jdix reads a large input from a file instead of keeping it in
+    // memory. It checks every block that it reads against the verified contents.
+    fn open_file(&self, hash: &str) -> io::Result<Option<File>> {
+        Self::open_regular(&self.path(hash))
+    }
+
+    fn spool(&self) -> Option<Spool> {
+        Some(Spool::new(&self.0))
+    }
+
+    fn store_file(&self, hash: &str, nar: &File) -> io::Result<()> {
+        let dir = tempfile::tempdir_in(&self.0)?;
+        let path = dir.path().join("nar");
+        if name(nar, &path).is_err() {
+            let mut temp = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            copy(nar, &mut temp)?;
+        }
+        fs::rename(path, self.path(hash))
     }
 
     // Records of fetches the evaluated code locks itself. mise-pkg needs
@@ -123,6 +183,39 @@ mod tests {
         assert!(cache.open("other").is_err());
         symlink(&cache.0, dir.path().join("link"))?;
         assert!(Cache::new(dir.path().join("link")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_large_input_moves_from_its_temporary_file_into_the_cache() -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let dir = tempfile::tempdir()?;
+        let cache = Cache::new(dir.path().join("inputs"))?;
+        let spool = cache.spool().unwrap();
+        assert_eq!(spool.dir(), cache.0);
+        let hash = "sha256-ab/c+de=";
+        assert!(cache.open_file(hash)?.is_none());
+        cache.store(hash, b"damaged")?;
+        // More than one buffer of a copy.
+        let nar = [b'x'; 600 << 10];
+        let mut file = tempfile::tempfile_in(spool.dir())?;
+        file.write_all(&nar)?;
+        file.seek(SeekFrom::Start(3))?;
+        cache.store_file(hash, &file)?;
+        assert_eq!(file.stream_position()?, 3);
+        let mut bytes = Vec::new();
+        let mut stored = cache.open_file(hash)?.unwrap();
+        stored.read_to_end(&mut bytes)?;
+        assert!(bytes == nar);
+        assert_eq!(fs::read_dir(&cache.0)?.count(), 1);
+
+        let copied = dir.path().join("copied");
+        copy(&file, &mut File::create(&copied)?)?;
+        assert!(fs::read(copied)? == nar);
+        assert_eq!(file.stream_position()?, 3);
+
+        symlink(cache.path(hash), cache.path("other"))?;
+        assert!(cache.open_file("other").is_err());
         Ok(())
     }
 
