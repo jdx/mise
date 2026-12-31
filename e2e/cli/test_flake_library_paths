@@ -172,10 +172,13 @@ assert_not_contains "mise env -s bash" "PYTHONPATH"
 rm "$shared"
 mv "$shared.old" "$shared"
 
-# In paranoid mode only an approved hook applies it.
+# In paranoid mode, also with its `config` category alone, only an approved hook applies it.
 prepare "$own"
-assert_contains "MISE_PARANOID=1 mise hook-env -s bash 2>&1 || true" "PYTHONPATH"
-assert_not_contains "MISE_PARANOID=1 mise hook-env -s bash 2>/dev/null || true" "PYTHONPATH"
+for paranoid in 1 config; do
+  assert_contains "MISE_PARANOID=$paranoid mise hook-env -s bash 2>&1 >/dev/null" "--hook: PYTHONPATH, PYTHONSTARTUP"
+  assert_not_contains "MISE_PARANOID=$paranoid mise hook-env -s bash 2>/dev/null" "PYTHONPATH"
+done
+assert_contains "MISE_PARANOID=plugins mise hook-env -s bash 2>/dev/null" "PYTHONPATH=$own"
 
 # Nothing is applied for a project that isn't trusted.
 export MISE_TRUSTED_CONFIG_PATHS=/nonexistent MISE_STATE_DIR="$PWD/../untrusted" MISE_YES=0
