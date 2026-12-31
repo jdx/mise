@@ -1,7 +1,7 @@
 use super::*;
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
-use jdix_nix_build::Installable;
+use jdix_nix_build::{Installable, check_sandbox};
 use jdix_store::source::nar_from_files;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;

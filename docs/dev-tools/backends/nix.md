@@ -1435,7 +1435,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | Missing or stale `flake.lock`                 | Run `mise nix lock` (or `mise nix update` to refresh pinned inputs) and stage it with `git add flake.lock`.                                             |
 | Flake cannot find a newly created file        | Inside a Git repository, flakes see only tracked files; run `git add` on `flake.nix`, `flake.lock`, and imported files.                                 |
 | Flake rejected as untrusted                   | Review the flake and run `mise trust .` (in paranoid `config` mode, add and trust a `mise.toml` instead).                                               |
-| Linux dev shell or local build fails to start | Install [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) via your distribution's package manager.                                       |
+| Linux dev shell or local build fails to start | Run `mise doctor` in the project. It says if [Bubblewrap](https://github.com/containers/bubblewrap) is missing or can't start, and what to do.          |
 | Unfree, broken, or uncached `nix:` package    | Use another [backend](/dev-tools/backends/), or allow an [unfree package](#unfree-packages) in a flake. mise can [build](#build-tools) an uncached one. |
 | Path too long / `prefix cannot fit`           | Set `MISE_NIX_ROOT` to a short private directory you own outside `/nix` and mise's directories (for example `/mise`).                                   |
 | Tool cannot find files in its own `share`     | Installs from mise 2026.12.20 and earlier link only `bin`. Run `mise install nix:<tool>` once to add the other folders. It doesn't reinstall.           |

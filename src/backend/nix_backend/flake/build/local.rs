@@ -2,12 +2,13 @@ use super::super::asked;
 use super::super::generation::{Entry, OFFLINE_MISS, Origin, RetainedBuild, from_scratch};
 use super::super::inputs;
 use super::super::runtime::Lease;
+use super::super::sandbox;
 use super::go;
 use super::{Local, output};
 use jdix_lib::nix::{Client, Report};
 use jdix_nix_build::{
     BuildDirs, BuildError, FetchedSources, LocalPackage, MissingOfflineInput, PlanOptions,
-    ResolvedInstallable, SandboxCheck, check_sandbox,
+    ResolvedInstallable, SandboxCheck,
 };
 use jdx_err::{Result, WrapErr, ensure, err};
 use sha2::{Digest, Sha256};
@@ -412,7 +413,7 @@ impl Local<'_> {
         }
         ensure!(!offline, OFFLINE_MISS);
         ensure!(
-            check_sandbox()? == SandboxCheck::Verified,
+            sandbox::check()? == SandboxCheck::Verified,
             "could not verify the build sandbox"
         );
         let inputs = inputs(offline)?;

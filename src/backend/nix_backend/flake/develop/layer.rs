@@ -279,6 +279,7 @@ pub async fn prepare_layer(
         config,
         request,
         Target::Layer,
+        true,
         Vec::new(),
         move |root| go::Approvals::for_develop(root, &approvals),
         move |selection, system, project, snapshot, (fetched, cache), go| {
