@@ -218,6 +218,15 @@ impl std::fmt::Display for Lingering {
     }
 }
 
+/// Single-valued attributes of a user that an update may write; None is left
+/// as it is.
+struct UserAttributes {
+    home: Option<PathBuf>,
+    shell: Option<PathBuf>,
+    comment: Option<String>,
+    hidden: Option<bool>,
+}
+
 #[derive(Clone, Debug)]
 enum UserInspection {
     Missing,
@@ -288,6 +297,10 @@ enum AccountAction {
         comment: Option<String>,
         move_home: bool,
         primary_gid: Option<u32>,
+        /// The user already has `group` as its primary group, so the macOS
+        /// helper checks the group but does not write it again.
+        #[serde(default)]
+        keep_primary_group: bool,
         hidden: Option<bool>,
         #[serde(default)]
         subordinate_ids: Vec<(subordinate_ids::Kind, IdRange)>,
@@ -1195,41 +1208,78 @@ impl UserRequest {
                 defer_default_subordinate_ids: false,
                 linger: self.linger,
             })),
-            ResourceAction::Update => Ok(Some(AccountAction::UpdateUser {
-                name: self.name.clone(),
-                uid: self.update_uid(),
-                group: self
-                    .group
-                    .clone()
-                    .expect("present user has a primary group"),
-                groups: self.update_groups(),
-                exclusive_groups: self.exclusive_groups,
-                home: self.home.clone(),
-                shell: self.shell.clone(),
-                comment: self.comment.clone(),
-                move_home: self.move_home,
-                primary_gid: self.primary_gid,
-                hidden: self.hidden,
-                subordinate_ids: self.declared_subordinate_ids(),
-                planned_uid: match &self.inspection {
-                    UserInspection::Present { uid, .. } => self.uid.or(Some(*uid)),
-                    _ => self.uid,
-                },
-                inspected_uid: match &self.inspection {
-                    UserInspection::Present { uid, .. } => Some(*uid),
-                    _ => None,
-                },
-                linger: self.linger.filter(|desired| match &self.inspection {
-                    UserInspection::Present { linger, .. } => !linger.converged(*desired),
-                    _ => true,
-                }),
-            })),
+            ResourceAction::Update => {
+                let changed = self.changed_attributes();
+                Ok(Some(AccountAction::UpdateUser {
+                    name: self.name.clone(),
+                    uid: self.update_uid(),
+                    group: self
+                        .group
+                        .clone()
+                        .expect("present user has a primary group"),
+                    groups: self.update_groups(),
+                    exclusive_groups: self.exclusive_groups,
+                    home: changed.home,
+                    shell: changed.shell,
+                    comment: changed.comment,
+                    move_home: self.move_home,
+                    primary_gid: self.primary_gid,
+                    keep_primary_group: matches!(
+                        &self.inspection,
+                        UserInspection::Present { primary_group, .. }
+                            if self.group.as_ref() == Some(primary_group)
+                    ),
+                    hidden: changed.hidden,
+                    subordinate_ids: self.declared_subordinate_ids(),
+                    planned_uid: match &self.inspection {
+                        UserInspection::Present { uid, .. } => self.uid.or(Some(*uid)),
+                        _ => self.uid,
+                    },
+                    inspected_uid: match &self.inspection {
+                        UserInspection::Present { uid, .. } => Some(*uid),
+                        _ => None,
+                    },
+                    linger: self.linger.filter(|desired| match &self.inspection {
+                        UserInspection::Present { linger, .. } => !linger.converged(*desired),
+                        _ => true,
+                    }),
+                }))
+            }
             ResourceAction::Remove => Ok(Some(AccountAction::RemoveUser {
                 name: self.name.clone(),
                 remove_home: self.remove_home,
             })),
             ResourceAction::Run => unreachable!("accounts are never `run` resources"),
         }
+    }
+
+    /// The attributes an update writes. On macOS, only those that differ from
+    /// the inspected user: each is a `dscl` write of its own, and macOS refuses
+    /// one to NFSHomeDirectory from a LaunchDaemon even when the value stays the
+    /// same, which would keep the others from ever being written. Linux passes
+    /// every declared one to `usermod`, which skips those already set.
+    fn changed_attributes(&self) -> UserAttributes {
+        let mut changed = UserAttributes {
+            home: self.home.clone(),
+            shell: self.shell.clone(),
+            comment: self.comment.clone(),
+            hidden: self.hidden,
+        };
+        if self.platform == Platform::Macos
+            && let UserInspection::Present {
+                home,
+                shell,
+                comment,
+                hidden,
+                ..
+            } = &self.inspection
+        {
+            changed.home.take_if(|desired| desired == home);
+            changed.shell.take_if(|desired| desired == shell);
+            changed.comment.take_if(|desired| desired == comment);
+            changed.hidden.take_if(|desired| desired == hidden);
+        }
+        changed
     }
 
     /// Supplementary groups for an update: every declared group. Linux passes
@@ -2198,6 +2248,7 @@ impl AccountAction {
                 comment,
                 move_home,
                 primary_gid: _,
+                keep_primary_group: _,
                 hidden: _,
                 subordinate_ids: _,
                 planned_uid: _,
@@ -2364,6 +2415,7 @@ impl AccountAction {
                 shell,
                 comment,
                 primary_gid,
+                keep_primary_group,
                 hidden,
                 uid,
                 exclusive_groups: _,
@@ -2402,12 +2454,14 @@ impl AccountAction {
                 // run was planned.
                 let current = directory.memberships(&name)?;
                 groups.retain(|group| !current.contains(group));
-                steps.push(dscl(&[
-                    "-create",
-                    &record,
-                    "PrimaryGroupID",
-                    &gid.to_string(),
-                ]));
+                if !keep_primary_group {
+                    steps.push(dscl(&[
+                        "-create",
+                        &record,
+                        "PrimaryGroupID",
+                        &gid.to_string(),
+                    ]));
+                }
                 if let Some(home) = home {
                     steps.push(dscl(&[
                         "-create",
@@ -3491,7 +3545,7 @@ mod tests {
             ..EMPTY_DIRECTORY
         };
         let steps = action.clone().macos_steps(&left_developer).unwrap();
-        assert_eq!(steps.len(), 3, "PrimaryGroupID and both groups: {steps:?}");
+        assert_eq!(steps.len(), 2, "both groups: {steps:?}");
 
         // The name now belongs to another account, with another UID.
         let recreated = FakeDirectory {
@@ -3509,27 +3563,75 @@ mod tests {
         let steps = action.macos_steps(&existing).unwrap();
         assert_eq!(
             steps,
-            vec![
-                run(
-                    "dscl",
-                    &[".", "-create", "/Users/example", "PrimaryGroupID", "450"]
-                ),
-                run(
-                    "dseditgroup",
-                    &[
-                        "-o",
-                        "edit",
-                        "-n",
-                        ".",
-                        "-a",
-                        "example",
-                        "-t",
-                        "user",
-                        "com.apple.access_ssh"
-                    ]
-                ),
-            ]
+            vec![run(
+                "dseditgroup",
+                &[
+                    "-o",
+                    "edit",
+                    "-n",
+                    ".",
+                    "-a",
+                    "example",
+                    "-t",
+                    "user",
+                    "com.apple.access_ssh"
+                ]
+            )]
         );
+    }
+
+    #[test]
+    fn macos_update_writes_only_what_differs() {
+        let existing = FakeDirectory {
+            existing_records: vec!["/Users/example"],
+            id_holders: vec!["example"],
+            ..EMPTY_DIRECTORY
+        };
+        let steps = |request: &UserRequest| {
+            request
+                .action()
+                .unwrap()
+                .unwrap()
+                .macos_steps(&existing)
+                .unwrap()
+        };
+        let write = |attribute: &str, value: &str| {
+            run(
+                "dscl",
+                &[".", "-create", "/Users/example", attribute, value],
+            )
+        };
+        // Declares every attribute, each with the value the user has.
+        let mut converged = user(Platform::Macos, present_user(4450, &[]));
+        converged.primary_gid = Some(450);
+        converged.home = Some(PathBuf::from("/var/empty"));
+        converged.shell = Some(PathBuf::from("/usr/bin/false"));
+        converged.comment = Some(String::new());
+        converged.hidden = Some(false);
+        assert_eq!(converged.plan().action, ResourceAction::Noop);
+
+        let mut request = converged.clone();
+        request.comment = Some("Example".to_string());
+        assert_eq!(steps(&request), vec![write("RealName", "Example")]);
+
+        let mut request = converged.clone();
+        request.home = Some(PathBuf::from("/Users/example"));
+        assert_eq!(
+            steps(&request),
+            vec![write("NFSHomeDirectory", "/Users/example")]
+        );
+
+        let mut request = converged.clone();
+        request.shell = Some(PathBuf::from("/bin/zsh"));
+        assert_eq!(steps(&request), vec![write("UserShell", "/bin/zsh")]);
+
+        let mut request = converged.clone();
+        request.hidden = Some(true);
+        assert_eq!(steps(&request), vec![write("IsHidden", "1")]);
+
+        let mut request = converged;
+        request.group = Some("other".to_string());
+        assert_eq!(steps(&request), vec![write("PrimaryGroupID", "450")]);
     }
 
     #[test]

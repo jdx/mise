@@ -1473,6 +1473,9 @@ pub fn merges_of_groups(config: &Config, groups: &[String]) -> Vec<EditRequest> 
 
 /// Forget what merges wrote that the loaded config files no longer declare.
 pub fn forget_undeclared_keys(config: &Config) -> Result<()> {
+    for merge in declared_merges(config) {
+        merge_records::adopt_unidentified(&merge.target, &merge.id, &merge.config)?;
+    }
     let (configs, declared) = declared_records(config);
     merge_records::forget_undeclared(&configs, &declared)
 }

@@ -1173,6 +1173,15 @@ pub(crate) fn bootstrap_env(
         }
     }
     argv.push(format!("MISE_TRUSTED_CONFIG_PATHS={project}"));
+    if ceiling {
+        // the staging directory is new in every run, so what mise records about
+        // the project's config files names the project instead
+        argv.push(format!(
+            "{}={}",
+            crate::merge_records::PROJECT_ENV,
+            crate::merge_records::project_identity(&session.host.source)
+        ));
+    }
     // One `env` word, quoted with the rest of the command, so no value in the
     // inventory entry is ever read by the host's shell.
     argv.push(format!(

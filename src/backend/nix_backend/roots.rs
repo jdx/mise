@@ -367,7 +367,9 @@ pub(super) fn installation_root(output: &super::Output, dry_run: bool) -> Result
         .ok_or_else(|| {
             jdx_err::err!("Nix catalog prefix limit is too short for a private installation")
         })?;
-    select_root(Some((output.name(), limit)), dry_run)
+    or_again(&dirs::DATA, || {
+        select_root(Some((output.name(), limit)), dry_run)
+    })
 }
 
 // Evaluated outputs have no catalog prefix budget. Always use the short
@@ -493,9 +495,8 @@ pub(super) fn lock_publication(data: &Path) -> Result<File> {
 
 #[cfg(nix_store)]
 pub(super) fn prepare(output: &super::Output) -> Result<(PathBuf, File)> {
-    let root = installation_root(output, false)?;
     let data = dirs::DATA.canonicalize()?;
-    let guard = open_root(&root, &data, true)?;
+    let (root, guard) = open_selected(&data, || installation_root(output, false))?;
     // Only publish the short-store link for a catalog install. Evaluated
     // outputs always use the short root, but a later catalog output may
     // fit only under DATA/nix and must be free to create that directory.
@@ -503,6 +504,32 @@ pub(super) fn prepare(output: &super::Output) -> Result<(PathBuf, File)> {
         link_short_root(&data, &root)?;
     }
     Ok((root, guard))
+}
+
+/// Open the root that `select` returns, and create it if it is missing.
+#[cfg(nix_store)]
+fn open_selected(data: &Path, select: impl Fn() -> Result<PathBuf>) -> Result<(PathBuf, File)> {
+    or_again(data, || {
+        let root = select()?;
+        let guard = open_root(&root, data, true)?;
+        Ok((root, guard))
+    })
+}
+
+/// Run `choose`, which chooses a root and checks it.
+///
+/// Another first install can need the short root at the same time, and make DATA/nix a link to
+/// it after `choose` found that path free for a directory. Then choose once more, as an install
+/// that starts now would. The link itself is never followed, and the other root gets every check.
+#[cfg(nix_store)]
+fn or_again<T>(data: &Path, choose: impl Fn() -> Result<T>) -> Result<T> {
+    match choose() {
+        Err(err) if data.join("nix").is_symlink() => {
+            debug!("choosing the Nix root again: {err:#}");
+            choose()
+        }
+        chosen => chosen,
+    }
 }
 
 fn open_root(root: &Path, data: &Path, create: bool) -> Result<File> {

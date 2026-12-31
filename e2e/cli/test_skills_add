@@ -3,6 +3,7 @@
 # `mise skills add` writes a `[skills]` entry from a GitHub URL, once the skill
 # it names has been fetched. The fixture is a skill this repository held at a
 # release.
+use_saved_github_commits
 sha=0fcd81954543cce79e4777fda01ad3d32872efcf
 skill=.agents/skills/registry-submission
 url=https://github.com/jdx/mise/tree/v2026.12.2/$skill

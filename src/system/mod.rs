@@ -11,3 +11,6 @@ pub mod packages_host;
 
 // Deleted with the cleanup it guards, which lives in `mise_system::packages::apt_sources`.
 crate::remove_by!("2027.10.0", "apt-legacy-keyring-cleanup");
+
+// Deleted with `adopt_unidentified` in `mise_system::merge_records`.
+crate::remove_by!("2028.1.0", "merge-records-without-project");

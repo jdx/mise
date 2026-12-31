@@ -29,6 +29,7 @@
 
 use std::path::Path;
 
+use super::not_found::AttestationLookup;
 use mise_sigstore::sources::github::GitHubSource;
 use mise_sigstore::{ArtifactRef, AttestationClient, AttestationSource, FetchParams, RetryConfig};
 
@@ -206,7 +207,7 @@ pub async fn verify_attestation(
     use_versions_host: bool,
 ) -> AttestationResult<bool> {
     if !mise_settings::Settings::get().generate_lockfiles() {
-        return verify_attestation_uncached(
+        return Box::pin(verify_attestation_uncached(
             artifact_path,
             owner,
             repo,
@@ -214,16 +215,18 @@ pub async fn verify_attestation(
             expected_workflow,
             api_url,
             use_versions_host,
-        )
+        ))
         .await;
     }
     let digest = mise_sigstore::calculate_file_digest(artifact_path).await?;
     let key = format!(
         "github:{owner}/{repo}:{tags:?}:{digest}:{expected_workflow:?}:{api_url:?}:{use_versions_host}"
     );
+    // Boxed: every caller up to the install holds this large future inline,
+    // which overflows a debug build's stack.
     shared_verification(
         key,
-        verify_attestation_uncached(
+        Box::pin(verify_attestation_uncached(
             artifact_path,
             owner,
             repo,
@@ -231,7 +234,7 @@ pub async fn verify_attestation(
             expected_workflow,
             api_url,
             use_versions_host,
-        ),
+        )),
     )
     .await
 }
@@ -278,12 +281,17 @@ async fn verify_attestation_uncached(
         }
         digest = Some(artifact_digest);
     }
+    let digest = match digest {
+        Some(digest) => digest,
+        None => mise_sigstore::calculate_file_digest(artifact_path).await?,
+    };
 
     let (base_url, token) = routed_api_url(
         api_url.unwrap_or(crate::github::API_URL),
         resolve_token_for_wrapper(api_url),
     )?;
-    let result = verify_with_tuf_mirror(
+    // Boxed, as below, so that the lookup does not hold copies of it inline.
+    let ask = Box::pin(verify_with_tuf_mirror(
         mise_sigstore::verify_github_attestation_with_base_url_and_digest(
             mise_sigstore::GithubAttestationRequest {
                 artifact_path,
@@ -293,12 +301,20 @@ async fn verify_attestation_uncached(
                 token: token.as_deref(),
                 signer_workflow: expected_workflow,
                 base_url: Some(&base_url),
-                digest: digest.as_deref(),
+                digest: Some(&digest),
                 retry_config: mise_retry_config(),
             },
         ),
-    )
-    .await;
+    ));
+    // An answer from before mise-versions' set was rejected cannot confirm
+    // the rejection, so that is always asked.
+    let result = if rejected.is_some() {
+        ask.await
+    } else {
+        AttestationLookup::new(api_url, owner, repo, &digest, None)
+            .verify(ask)
+            .await
+    };
     let result = accept_renamed_repository(owner, repo, api_url, result).await;
     if let Some(kept) = &confirming {
         kept.settle(&result);
@@ -409,16 +425,28 @@ pub async fn verify_attestation_with_predicate_type(
         }
     }
     let client = attestation_client(api_url.unwrap_or(crate::github::API_URL))?;
-    let result = match client
-        .fetch_attestations(FetchParams {
-            owner: owner.to_string(),
-            repo: Some(format!("{owner}/{repo}")),
-            digest: format!("sha256:{artifact_digest}"),
-            limit: 30,
-            predicate_type: Some(predicate_type.to_string()),
-        })
-        .await
-    {
+    let ask = Box::pin(async {
+        let attestations = client
+            .fetch_attestations(FetchParams {
+                owner: owner.to_string(),
+                repo: Some(format!("{owner}/{repo}")),
+                digest: format!("sha256:{artifact_digest}"),
+                limit: 30,
+                predicate_type: Some(predicate_type.to_string()),
+            })
+            .await
+            .map_err(|err| after_mirror_failure(err, owner, repo, mirror_err.as_ref()))?;
+        Ok(attestations)
+    });
+    // As in `verify_attestation_uncached`, a rejection is always confirmed anew.
+    let fetched = if rejected.is_some() {
+        ask.await
+    } else {
+        AttestationLookup::new(api_url, owner, repo, &artifact_digest, Some(predicate_type))
+            .fetch(ask)
+            .await
+    };
+    let result = match fetched {
         Ok(attestations) => {
             let result =
                 verify_with_tuf_mirror(mise_sigstore::verify_github_attestation_with_attestations(
@@ -432,10 +460,7 @@ pub async fn verify_attestation_with_predicate_type(
                 .await;
             accept_renamed_repository(owner, repo, api_url, result).await
         }
-        Err(err) => Err(rejection_stands(
-            after_mirror_failure(err, owner, repo, mirror_err.as_ref()),
-            rejected,
-        )),
+        Err(err) => Err(rejection_stands(err, rejected)),
     };
     if let Some(kept) = &confirming {
         kept.settle(&result);
@@ -500,7 +525,7 @@ pub async fn detect_attestations(
         }
     }
 
-    let found = async {
+    let ask = Box::pin(async {
         let (base_url, token) = routed_api_url(api_url, resolve_token_for_wrapper(Some(api_url)))
             .map_err(DetectError::SourceCreation)?;
         let source = GitHubSource::with_base_url(owner, repo, token.as_deref(), &base_url)
@@ -513,8 +538,14 @@ pub async fn detect_attestations(
                 DetectError::Fetch(after_mirror_failure(err, owner, repo, mirror_err.as_ref()))
             })?;
         Ok(!attestations.is_empty())
-    }
-    .await;
+    });
+    let found = if rejected.is_some() {
+        ask.await
+    } else {
+        AttestationLookup::new(Some(api_url), owner, repo, digest, None)
+            .detect(ask)
+            .await
+    };
     github_probe_verdict(found, rejected, None)
 }
 
@@ -594,7 +625,7 @@ pub async fn detect_attestations_with_predicate_type(
         }
     }
 
-    let found = async {
+    let ask = Box::pin(async {
         let client = attestation_client(api_url).map_err(DetectError::SourceCreation)?;
         let attestations = client
             .fetch_attestations(FetchParams {
@@ -609,8 +640,14 @@ pub async fn detect_attestations_with_predicate_type(
                 DetectError::Fetch(after_mirror_failure(err, owner, repo, mirror_err.as_ref()))
             })?;
         Ok(!attestations.is_empty())
-    }
-    .await;
+    });
+    let found = if rejected.is_some() {
+        ask.await
+    } else {
+        AttestationLookup::new(Some(api_url), owner, repo, digest, Some(predicate_type))
+            .detect(ask)
+            .await
+    };
     github_probe_verdict(found, rejected, Some(predicate_type))
 }
 

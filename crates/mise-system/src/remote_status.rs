@@ -52,7 +52,8 @@ pub enum DriftState {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct StepDrift {
-    /// Resources a bootstrap would create, update, or remove.
+    /// Resources a bootstrap would create, update, or remove, and `on_change`
+    /// commands it would run.
     pub pending: usize,
     pub unchanged: usize,
     /// Resources whose state could not be determined.
@@ -78,13 +79,13 @@ impl Drift {
                 .get("action")
                 .and_then(|value| value.as_str())
                 .unwrap_or("unknown");
-            if action == "run" {
+            if action == "run" && kind != mise_bootstrap::ON_CHANGE_KIND {
                 // hooks run on every bootstrap; they are not drift
                 continue;
             }
             let step = steps.entry(kind.to_string()).or_default();
             match action {
-                "create" | "update" | "remove" => step.pending += 1,
+                "create" | "update" | "remove" | "run" => step.pending += 1,
                 "noop" => step.unchanged += 1,
                 _ => {
                     step.unknown += 1;
@@ -266,6 +267,19 @@ mod tests {
             drift.describe(),
             "2 pending (package 1, service 1); unknown: file 1 (needs sudo)"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_due_on_change_command_is_drift() -> Result<()> {
+        let drift = Drift::from_plan_json(
+            r#"{"resources": [
+              {"id": {"kind": "file", "name": "/etc/x"}, "current": "file", "action": "noop"},
+              {"id": {"kind": "on-change", "name": "post-packages:1"}, "current": "failed or not run earlier", "action": "run"}
+            ]}"#,
+        )?;
+        assert_eq!(drift.state, DriftState::Drifted);
+        assert_eq!(drift.describe(), "1 pending (on-change 1)");
         Ok(())
     }
 

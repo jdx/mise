@@ -204,10 +204,10 @@ fn expand_block(
                 .any(|command| contains_template_syntax(command))
         };
         for file in parsed.files.values_mut() {
-            file.on_change_rendered = templated(&file.on_change);
+            file.on_change.rendered = templated(&file.on_change.commands);
         }
         for directory in parsed.directories.values_mut() {
-            directory.on_change_rendered = templated(&directory.on_change);
+            directory.on_change.rendered = templated(&directory.on_change.commands);
         }
         // the rest is rendered: rendering it again would evaluate template syntax that a
         // value, such as an item's text, carries as data

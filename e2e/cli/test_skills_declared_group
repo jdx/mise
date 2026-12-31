@@ -3,6 +3,7 @@
 # A `[skills]` entry whose `path` ends in `*` declares every skill in a
 # directory of a repository. The fixtures are this repository's own skills:
 # early in September 2026 it held one of them, and by the end of the month four.
+use_saved_github_commits
 export MISE_SKILLS_AUTO_SYNC=1
 
 mkdir project

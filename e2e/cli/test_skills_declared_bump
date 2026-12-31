@@ -2,6 +2,9 @@
 
 # `--bump` moves a `[skills]` `version` to the newest release line, keeping its
 # precision, as it does for tools.
+use_saved_github_commits
+# The newest release as of this date, so that the commit it names is a saved one.
+export MISE_MINIMUM_RELEASE_AGE=2026-12-29
 skill=.agents/skills/registry-submission
 
 mkdir project

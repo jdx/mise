@@ -1,4 +1,4 @@
-pub use mise_config::managed_files::{ManagedDirectoryTomlConfig, ManagedFileTomlConfig};
+pub use mise_config::managed_files::{ManagedDirectoryTomlConfig, ManagedFileTomlConfig, OnChange};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -42,27 +42,16 @@ pub struct ManagedFileRequest {
     inspection: Option<PathInspection>,
 }
 
-/// The `on_change` commands of an entry.
-#[derive(Clone, Debug, Default)]
-pub struct OnChange {
-    pub commands: Vec<String>,
-    /// `[bootstrap.repeat]` rendered them: rendering again would evaluate
-    /// template syntax that an item carries as data.
-    pub rendered: bool,
-}
-
-/// The `on_change` commands of the entry at `path`, without empty ones.
-fn commands(path: &Path, on_change: Vec<String>) -> Vec<String> {
+/// `on_change` of the entry at `path`, without empty commands.
+fn without_empty_commands(path: &Path, mut on_change: OnChange) -> OnChange {
+    on_change.commands.retain_mut(|command| {
+        *command = command.trim().to_string();
+        if command.is_empty() {
+            warn!("{}: empty on_change command, ignoring it", path.display());
+        }
+        !command.is_empty()
+    });
     on_change
-        .into_iter()
-        .map(|command| command.trim().to_string())
-        .filter(|command| {
-            if command.is_empty() {
-                warn!("{}: empty on_change command, ignoring it", path.display());
-            }
-            !command.is_empty()
-        })
-        .collect()
 }
 
 /// The marker comments of a `block` entry, which `content` fills.
@@ -180,20 +169,40 @@ pub struct ApplyReport {
 
 impl ApplyReport {
     fn skip_on_change(&mut self, path: &Path, origin: &ResourceOrigin) {
-        self.skipped.push(crate::on_change::Entry {
-            config: origin.config.clone(),
-            path: path.to_path_buf(),
-        });
+        self.skipped
+            .push(crate::on_change::Entry::new(&origin.config, path));
     }
 
     fn note_on_change(&mut self, path: &Path, origin: &ResourceOrigin, on_change: &OnChange) {
         if !on_change.commands.is_empty() {
-            self.changed.push(crate::on_change::Entry {
-                config: origin.config.clone(),
-                path: path.to_path_buf(),
-            });
+            self.changed
+                .push(crate::on_change::Entry::new(&origin.config, path));
         }
     }
+}
+
+/// The entries with `on_change` that an apply would change, and those whose
+/// target it would report and leave, without previewing anything else.
+pub(crate) fn preview_on_change(
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+) -> Result<ApplyReport> {
+    let mut report = ApplyReport::default();
+    for directory in directories {
+        if directory.plan()?.action.is_change() {
+            report.note_on_change(&directory.path, &directory.origin, &directory.on_change);
+        }
+    }
+    for file in files {
+        if file.is_metadata_only()
+            && (file.is_missing_metadata_only_target() || file.refusal().is_some())
+        {
+            report.skip_on_change(&file.path, &file.origin);
+        } else if file.plan()?.action.is_change() {
+            report.note_on_change(&file.path, &file.origin, &file.on_change);
+        }
+    }
+    Ok(report)
 }
 
 pub fn pending_notifications(
@@ -903,10 +912,7 @@ impl ManagedFileRequest {
             state,
             replace: config.replace,
             notify: config.notify,
-            on_change: OnChange {
-                commands: commands(&path, config.on_change),
-                rendered: config.on_change_rendered,
-            },
+            on_change: without_empty_commands(&path, config.on_change),
             origin,
             rendered_empty,
             block,
@@ -1247,10 +1253,7 @@ impl ManagedDirectoryRequest {
             recursive: config.recursive,
             replace: config.replace,
             notify: config.notify,
-            on_change: OnChange {
-                commands: commands(&path, config.on_change),
-                rendered: config.on_change_rendered,
-            },
+            on_change: without_empty_commands(&path, config.on_change),
             origin,
             inspection: None,
         })

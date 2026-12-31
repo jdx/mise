@@ -74,6 +74,9 @@ pub enum Proxy {
 pub struct ProxySettings {
     pub https: bool,
     pub port: u16,
+    /// Pitchfork's `proxy.advertised_port`: the port URLs carry when something
+    /// forwards it to the listener. `None` when it is unset, or in LAN mode.
+    pub advertised_port: Option<u16>,
     pub tld: String,
     /// Pitchfork's `general.worktree`. When off, its proxy routes no linked
     /// worktree, so none can take a name from the primary checkout.
@@ -88,6 +91,7 @@ impl Default for ProxySettings {
         Self {
             https: true,
             port: 443,
+            advertised_port: None,
             tld: "localhost".into(),
             worktree_discovery: true,
         }
@@ -98,14 +102,16 @@ impl ProxySettings {
     /// The URL for a hostname. Mirrors pitchfork's own derivation: the scheme
     /// follows `proxy.https`, and the port is written out only when it is not
     /// the standard one for that scheme, so the common setup yields a bare
-    /// `https://api.main.shop.localhost`.
+    /// `https://api.main.shop.localhost`. `proxy.advertised_port` stands in for
+    /// the listener's port when it is set.
     pub fn url(&self, host: &str) -> String {
         let scheme = if self.https { "https" } else { "http" };
         let standard = if self.https { 443 } else { 80 };
-        if self.port == standard {
+        let port = self.advertised_port.unwrap_or(self.port);
+        if port == standard {
             format!("{scheme}://{host}")
         } else {
-            format!("{scheme}://{host}:{}", self.port)
+            format!("{scheme}://{host}:{port}")
         }
     }
 
@@ -121,6 +127,16 @@ impl ProxySettings {
     pub fn project_url(&self, labels: &RootLabels) -> Option<String> {
         let project = labels.project.as_deref()?;
         self.page_url(&format!("{project}.{}", self.tld))
+    }
+
+    /// Apply LAN mode, once every layer has been read. Pitchfork then serves the
+    /// mDNS TLD and ignores the advertised port, which other devices cannot
+    /// reach.
+    fn settle_lan(&mut self, lan: &Lan) {
+        if lan.on() {
+            self.tld = "local".into();
+            self.advertised_port = None;
+        }
     }
 
     /// A page's URL, held to the same length a daemon's hostname is. Printing
@@ -211,6 +227,12 @@ fn read_proxy_settings() -> ProxySettings {
         {
             settings.port = port;
         }
+        if let Some(port) = proxy
+            .get("advertised_port")
+            .and_then(toml::Value::as_integer)
+        {
+            settings.advertised_port = advertised_port(port);
+        }
         if let Some(tld) = proxy.get("tld").and_then(toml::Value::as_str) {
             settings.tld = tld.to_string();
         }
@@ -228,10 +250,14 @@ fn read_proxy_settings() -> ProxySettings {
     // later file's `tld` undo an earlier layer's LAN mode, which pitchfork
     // resolves the other way round: it settles the settings first, then the
     // proxy forces the mDNS TLD.
-    if lan.on() {
-        settings.tld = "local".into();
-    }
+    settings.settle_lan(&lan);
     settings
+}
+
+/// A `proxy.advertised_port` value as pitchfork reads it: `0` unsets one from
+/// an earlier layer, and a number that is no port falls back to the listener's.
+fn advertised_port(value: i64) -> Option<u16> {
+    u16::try_from(value).ok().filter(|p| *p > 0)
 }
 
 /// The machine-wide file in each of [`settings_dirs`].
@@ -244,10 +270,11 @@ fn settings_dirs() -> [PathBuf; 2] {
 
 /// The environment variables [`proxy_settings`] reads. An exported URL depends
 /// on them, so whatever keeps one has to notice when they change.
-pub const PROXY_ENV: [&str; 8] = [
+pub const PROXY_ENV: [&str; 9] = [
     "PITCHFORK_CONFIG_DIR",
     "PITCHFORK_PROXY_HTTPS",
     "PITCHFORK_PROXY_PORT",
+    "PITCHFORK_PROXY_ADVERTISED_PORT",
     "PITCHFORK_PROXY_TLD",
     "PITCHFORK_PROXY_LAN",
     "PITCHFORK_PROXY_LAN_IP",
@@ -298,6 +325,9 @@ fn apply_proxy_env(
         .filter(|p| *p > 0)
     {
         settings.port = port;
+    }
+    if let Some(port) = var("PITCHFORK_PROXY_ADVERTISED_PORT").and_then(|p| p.trim().parse().ok()) {
+        settings.advertised_port = advertised_port(port);
     }
     if let Some(tld) = var("PITCHFORK_PROXY_TLD").filter(|t| !t.trim().is_empty()) {
         settings.tld = tld.trim().to_string();
@@ -999,6 +1029,43 @@ mod tests {
             ..ProxySettings::default()
         };
         assert_eq!(http_custom.url(host), "http://api.shop.localhost:8088");
+    }
+
+    #[test]
+    fn a_url_carries_the_advertised_port() {
+        let host = "api.shop.localhost";
+        let redirected = ProxySettings {
+            port: 8443,
+            advertised_port: Some(443),
+            ..ProxySettings::default()
+        };
+        assert_eq!(redirected.url(host), "https://api.shop.localhost");
+        let other = ProxySettings {
+            advertised_port: Some(9443),
+            ..redirected.clone()
+        };
+        assert_eq!(other.url(host), "https://api.shop.localhost:9443");
+
+        // `0` and unusable numbers in a later layer bring the listener's back.
+        for unset in ["0", "-1", "70000"] {
+            let mut settings = redirected.clone();
+            apply_proxy_env(&mut settings, Lan::default(), |key| {
+                (key == "PITCHFORK_PROXY_ADVERTISED_PORT").then(|| unset.to_string())
+            });
+            assert_eq!(
+                settings.url(host),
+                "https://api.shop.localhost:8443",
+                "{unset}"
+            );
+        }
+
+        // Other devices cannot use this machine's redirect.
+        let mut lan = redirected;
+        lan.settle_lan(&Lan {
+            enabled: true,
+            ip: String::new(),
+        });
+        assert_eq!(lan.url("api.shop.local"), "https://api.shop.local:8443");
     }
 
     #[test]

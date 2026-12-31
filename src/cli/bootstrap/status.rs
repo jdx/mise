@@ -35,8 +35,9 @@ use crate::ui::table::MiseTable;
 /// The rest of `[bootstrap.settings]` is not checked yet: use
 /// `mise bootstrap settings status`.
 ///
-/// `--missing` exits with status 1 if anything differs from the config; it
-/// still lists every entry.
+/// `--missing` exits with status 1 if anything differs from the config, or if
+/// an `on_change` command of a file or directory is due; it still lists every
+/// entry.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     visible_alias = "ls",
@@ -235,7 +236,15 @@ impl BootstrapStatus {
         self.collect_command_line_tools(config, &mut report);
         self.collect_packages(config, &mut report).await?;
         self.collect_accounts(&accounts, &mut report);
+        let on_change = system::on_change::plans(
+            config,
+            &files,
+            &directories,
+            system::managed_files::ApplyBatches::PerPhase,
+            super::bootstrap_hooks_enabled(),
+        )?;
         self.collect_files(files, directories, unavailable_files, &mut report)?;
+        self.collect_on_change(&on_change, &mut report);
         self.collect_ssh(config, &mut report)?;
         self.collect_services(&service_requests, &notified_services, &mut report);
         self.collect_user_services(config, &mut report).await?;
@@ -394,6 +403,31 @@ impl BootstrapStatus {
         }
         report.json.insert("files".to_string(), json!(resources));
         Ok(())
+    }
+
+    /// The `on_change` commands of files and directories that are due.
+    fn collect_on_change(
+        &self,
+        resources: &[system::resources::ResourcePlan],
+        report: &mut BootstrapStatusReport,
+    ) {
+        for resource in resources {
+            // a command says more than its place in the run
+            let item = match resource.action {
+                ResourceAction::Run => &resource.desired,
+                _ => &resource.id.name,
+            };
+            report.row(
+                resource.id.kind.clone(),
+                item.clone(),
+                resource.current.clone(),
+                resource.action.to_string(),
+                true,
+            );
+        }
+        report
+            .json
+            .insert("on_change".to_string(), json!(resources));
     }
 
     fn collect_services(
