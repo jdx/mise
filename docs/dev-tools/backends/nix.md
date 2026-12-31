@@ -767,16 +767,16 @@ through them. To run the hook, ask for it for one command with
 works in the shell. In a trusted project, mise sets these variables if every
 directory or file in them is in a package of this shell:
 
-| Language   | Variables                                                            |
-| ---------- | -------------------------------------------------------------------- |
-| Java       | `CLASSPATH`                                                          |
-| Lua        | `LUA_PATH` and `LUA_CPATH`, also with a version, as `LUA_PATH_5_4`   |
-| Node.js    | `NODE_PATH`                                                          |
-| Perl       | `PERL5LIB`                                                           |
-| Python     | `PYTHONPATH`                                                         |
-| R          | `R_LIBS_SITE`                                                        |
-| Ruby       | `RUBYLIB` and `GEM_PATH`                                             |
-| Tcl and Tk | `TCLLIBPATH`, `TCL_LIBRARY`, `TK_LIBRARY`, and as `TCL8_6_TM_PATH`   |
+| Language   | Variables                                                          |
+| ---------- | ------------------------------------------------------------------ |
+| Java       | `CLASSPATH`                                                        |
+| Lua        | `LUA_PATH` and `LUA_CPATH`, also with a version, as `LUA_PATH_5_4` |
+| Node.js    | `NODE_PATH`                                                        |
+| Perl       | `PERL5LIB`                                                         |
+| Python     | `PYTHONPATH`                                                       |
+| R          | `R_LIBS_SITE`                                                      |
+| Ruby       | `RUBYLIB` and `GEM_PATH`                                           |
+| Tcl and Tk | `TCLLIBPATH`, `TCL_LIBRARY`, `TK_LIBRARY`, and as `TCL8_6_TM_PATH` |
 
 While you are in the shell, the variable replaces your own value, as with `--hook`.
 
