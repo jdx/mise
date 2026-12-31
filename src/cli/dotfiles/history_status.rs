@@ -63,6 +63,10 @@ pub(crate) struct SyncReport {
     /// When the current run of failed syncs began, and how many so far.
     pub failing_since: Option<String>,
     pub consecutive_failures: u32,
+    /// Why saved versions may not be published. Also the last error, unless
+    /// a later sync failed for another reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_refusal: Option<crate::system::history::sync::run::PublishRefusal>,
     pub application_failure: Option<String>,
     pub validation_error: Option<String>,
     /// Paths sync neither applies nor removes, with why.
@@ -83,11 +87,26 @@ pub(crate) fn sync_report(
         return Ok(None);
     };
     let status = run::read_status(store.state_dir())?;
+    let mode = SyncMode::current()?;
+    let publish_refusal = status.refusal_in(mode).cloned();
+    let (last_error, failing_since, consecutive_failures) =
+        match (&status.last_error, &publish_refusal) {
+            (None, Some(refusal)) => (
+                Some(refusal.error.clone()),
+                Some(refusal.since.clone()),
+                refusal.attempts,
+            ),
+            (error, _) => (
+                error.clone(),
+                status.failing_since.clone(),
+                status.consecutive_failures,
+            ),
+        };
     let roots = crate::system::history::sync::layout::Roots::current();
     Ok(Some(SyncReport {
         origin: origin.url,
         branch: origin.branch,
-        mode: SyncMode::current()?.as_str().to_string(),
+        mode: mode.as_str().to_string(),
         last_publish: status.last_publish.clone(),
         last_fetch: status.last_fetch.clone(),
         last_apply: status.last_apply.clone(),
@@ -108,9 +127,10 @@ pub(crate) fn sync_report(
             .collect(),
         conflicts: apply::describe_conflicts(&status.conflicts),
         declarations_changed: status.declarations_changed,
-        last_error: status.last_error.clone(),
-        failing_since: status.failing_since.clone(),
-        consecutive_failures: status.consecutive_failures,
+        last_error,
+        failing_since,
+        consecutive_failures,
+        publish_refusal,
         application_failure: status.application_failure.clone(),
         validation_error: status.validation_error.clone(),
         skipped: status
@@ -414,6 +434,16 @@ fn print_repository(
             ),
             None => miseprintln!("  {BAD} last error: {error}"),
         }
+    }
+    if let Some(refusal) = &sync.publish_refusal
+        && sync.last_error.as_ref() != Some(&refusal.error)
+    {
+        miseprintln!(
+            "  {BAD} {} (refused since {}, {} attempt(s))",
+            refusal.error,
+            local_time(&refusal.since),
+            refusal.attempts
+        );
     }
     if let Some(error) = &sync.application_failure {
         miseprintln!("  {BAD} sync paused: {error}");

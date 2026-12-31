@@ -230,6 +230,7 @@ fn filter_repos(
 
 impl BootstrapReposStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let repos = system::repos_from_config(&config);
         let mut any_missing = false;

@@ -1320,6 +1320,7 @@ impl BootstrapRemoteExec {
 
 impl BootstrapRemoteStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(!self.no_fail);
         use futures_util::StreamExt as _;
 
         crate::ui::ctrlc::exit_on_ctrl_c(false);

@@ -75,6 +75,15 @@ impl Resolution {
     }
 }
 
+/// Why saved versions may not be published. Unlike a failure to reach the
+/// origin, trying again does not help: something has to change first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishRefusal {
+    pub error: String,
+    pub since: String,
+    pub attempts: u32,
+}
+
 /// Derived from the repository after every sync; rebuilt when it
 /// disagrees.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -120,6 +129,11 @@ pub struct SyncStatus {
     pub failing_since: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub consecutive_failures: u32,
+    /// Kept until the saved versions pass the check or are published anyway:
+    /// a sync that only fetches says nothing about it. Reported through
+    /// [`Self::refusal_in`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_refusal: Option<PublishRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backoff_until: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,6 +153,59 @@ pub struct SyncStatus {
     /// in for a declaration.
     #[serde(default)]
     pub disconnected: bool,
+}
+
+impl SyncStatus {
+    /// The refusal to report in `mode`. Where nothing is to be published,
+    /// nothing is refused; the record stays for when the mode changes back,
+    /// which may be the next command.
+    pub fn refusal_in(&self, mode: SyncMode) -> Option<&PublishRefusal> {
+        self.publish_refusal.as_ref().filter(|_| mode.publishes())
+    }
+
+    /// Records `error` if it says that the saved versions may not be
+    /// published, rather than that checking them failed.
+    fn note_refusal(&mut self, error: &jdx_err::Report) {
+        if error.downcast_ref::<publish::Refused>().is_none() {
+            return;
+        }
+        let previous = self.publish_refusal.take();
+        self.publish_refusal = Some(PublishRefusal {
+            error: format!("{error:#}"),
+            attempts: previous
+                .as_ref()
+                .map_or(0, |refusal| refusal.attempts)
+                .saturating_add(1),
+            since: previous.map_or_else(hstore::now_rfc3339, |refusal| refusal.since),
+        });
+    }
+
+    /// Records a sync that finished. A refusal it did not check again stays.
+    fn record_success(&mut self) {
+        self.last_error = None;
+        self.failing_since = None;
+        self.consecutive_failures = 0;
+        self.backoff_until = None;
+    }
+
+    /// Records a sync that failed. A refusal to publish has its own record,
+    /// so that neither kind of failure hides or ages the other.
+    fn record_failure(&mut self, error: &jdx_err::Report) {
+        let error = format!("{error:#}");
+        if self
+            .publish_refusal
+            .as_ref()
+            .is_some_and(|refusal| refusal.error == error)
+        {
+            self.last_error = None;
+            self.failing_since = None;
+            self.consecutive_failures = 0;
+            return;
+        }
+        self.last_error = Some(error);
+        self.failing_since.get_or_insert_with(hstore::now_rfc3339);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+    }
 }
 
 fn no_directories(count: &usize) -> bool {
@@ -214,6 +281,9 @@ pub struct SyncOutcome {
     pub pending_directories: usize,
     pub conflicts: usize,
     pub fetched_upstream: Option<String>,
+    /// Why this machine may not publish, when an earlier sync was refused
+    /// and this one did not check again.
+    pub publish_refusal: Option<String>,
 }
 
 pub struct SyncRequest {
@@ -372,7 +442,7 @@ pub(crate) fn sync_locked(
             && !allow_plaintext_history
             && let Some(head) = repo.ref_oid(crate::history::shadow::HistoryRepo::HISTORY_REF)?
         {
-            audit_publication(repo, &head, tracked)?;
+            audit_publication(repo, &head, tracked).inspect_err(|err| status.note_refusal(err))?;
         }
         let mut plans;
         let mut attempts = 0;
@@ -421,14 +491,19 @@ pub(crate) fn sync_locked(
                 .filter(|plan| plan.conflict.is_none() && plan.apply.is_none())
                 .map(|plan| plan.branch_path.clone())
                 .collect();
-            let Some(commit) = publish::build(
+            let built = publish::build(
                 repo,
                 upstream_commit.as_deref(),
                 shared.checkpoint.as_deref(),
                 &accepted,
                 allow_plaintext_history,
-            )?
-            else {
+            )
+            .inspect_err(|err| status.note_refusal(err))?;
+            // With the check skipped, only a finished push settles it.
+            if !allow_plaintext_history || built.is_none() {
+                status.publish_refusal = None;
+            }
+            let Some(commit) = built else {
                 break;
             };
             // The candidate may be our own new merge commit. A rejected
@@ -441,6 +516,7 @@ pub(crate) fn sync_locked(
                 PushOutcome::Done => {
                     outcome.published = Some(commit.clone());
                     status.last_publish = Some(hstore::now_rfc3339());
+                    status.publish_refusal = None;
                     repo.update_ref(UPSTREAM_REF, &commit, upstream_commit.as_deref())?;
                     repo.delete_ref(PUSHING_REF)?;
                     upstream_commit = Some(commit);
@@ -495,10 +571,8 @@ pub(crate) fn sync_locked(
         outcome.pending_repository = status.pending_repository;
         outcome.pending_directories = status.pending_directories;
         outcome.conflicts = status.conflicts.len();
-        status.last_error = None;
-        status.failing_since = None;
-        status.consecutive_failures = 0;
-        status.backoff_until = None;
+        status.record_success();
+        outcome.publish_refusal = status.refusal_in(mode).map(|refusal| refusal.error.clone());
         if !request.dry_run {
             notify_new_conflicts(&mut status);
         }
@@ -510,9 +584,7 @@ pub(crate) fn sync_locked(
     }
     if let Err(err) = &result {
         status.pending_applications.clear();
-        status.last_error = Some(format!("{err:#}"));
-        status.failing_since.get_or_insert_with(hstore::now_rfc3339);
-        status.consecutive_failures = status.consecutive_failures.saturating_add(1);
+        status.record_failure(err);
         if !request.dry_run {
             notify_new_conflicts(&mut status);
         }
@@ -1765,6 +1837,44 @@ mod status_tests {
             remote: None,
             base: None,
         }
+    }
+
+    #[test]
+    fn a_refused_publication_and_a_failed_sync_are_recorded_apart() {
+        let refuse = |status: &mut SyncStatus, text: &str| {
+            let err = jdx_err::Report::new(publish::Refused(text.to_string()));
+            status.note_refusal(&err);
+            status.record_failure(&err);
+        };
+        let unreachable = jdx_err::err!("origin unavailable");
+        let mut status = SyncStatus::default();
+        status.note_refusal(&unreachable);
+        status.record_failure(&unreachable);
+        assert_eq!(status.publish_refusal, None);
+        assert_eq!(status.consecutive_failures, 1);
+
+        // the earlier failures do not count towards the refusal
+        refuse(&mut status, "a secret");
+        let refusal = status.publish_refusal.clone().unwrap();
+        assert_eq!(refusal.error, "cannot publish: a secret");
+        assert_eq!(refusal.attempts, 1);
+        assert_eq!(status.last_error, None);
+        assert_eq!(status.failing_since, None);
+        assert_eq!(status.consecutive_failures, 0);
+
+        // nor does a sync that fails otherwise, or works, touch it
+        status.record_failure(&unreachable);
+        assert_eq!(status.last_error.as_deref(), Some("origin unavailable"));
+        assert_eq!(status.consecutive_failures, 1);
+        assert_eq!(status.publish_refusal.as_ref(), Some(&refusal));
+        status.record_success();
+        assert_eq!(status.last_error, None);
+        assert_eq!(status.publish_refusal.as_ref(), Some(&refusal));
+
+        refuse(&mut status, "another secret");
+        let next = status.publish_refusal.unwrap();
+        assert_eq!(next.error, "cannot publish: another secret");
+        assert_eq!((next.since, next.attempts), (refusal.since, 2));
     }
 
     #[test]
