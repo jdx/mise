@@ -4,34 +4,39 @@ description: "Install nixpkgs tools and build, run, or develop local Nix flakes 
 
 # nix backend <Badge type="warning" text="experimental" />
 
-Powered by [jdix](https://github.com/jdx/jdix), mise's native Nix support lets
-you install tools from [nixpkgs](https://search.nixos.org/packages) and work
-with local Nix flakes without installing Nix, creating `/nix`, running a daemon,
-or using root.
+[nixpkgs](https://search.nixos.org/packages) is a very large collection of ready-built programs, made
+for the package manager Nix. mise can install programs from it, and use the development shell that a
+project describes in a `flake.nix` file. You don't need Nix, a `/nix` folder, a daemon, or root:
+[jdix](https://github.com/jdx/jdix), a library in mise, does the work.
 
-Check [platform support](#requirements) and enable experimental features
-below before choosing a path.
+Try it with `jq`:
 
-- **I need one package.** [Install jq](#install-tools) from nixpkgs on
-  Linux x64/arm64 or Apple Silicon macOS. You don't need a flake.
-- **Our repository has a flake.** [Try its development shell](#try-flake)
+```sh
+mise settings experimental=true # once: this backend and `mise nix` may still change
+mise use nix:jq                 # install it and add it to mise.toml
+mise exec -- jq --version
+```
+
+With [`mise activate`](/cli/activate.html) in your shell, `jq` works without `mise exec --`.
+
+Where to go from here:
+
+- **I need a program.** [Install it](#install-tools) by its name in nixpkgs. You don't need a flake.
+- **Our repository has a `flake.nix`.** [Try its development shell](#try-flake)
   for one command before making it part of the project environment.
-- **A binary refers to `/nix/store`.** See how [jdix relocates packages](#private-store)
-  and when a [system store](#system-store) is useful.
+- **I want to undo it.** [Remove a tool, or everything](#cleanup).
+
+What doesn't work:
+
+- Windows, and `nix:` tools on Intel Macs. On Linux, flake shells need Bubblewrap. See the
+  [requirements](#requirements).
+- Choosing any version: there is usually [only one](#versions) of each program.
+- [Some packages](#unsupported-packages). Unfree ones and others that are not in the public cache need
+  `build = true`.
 
 To manage packages inside an existing Nix installation's user profile or export
 a NixOS module, use the [`nix` package manager](/bootstrap/packages/nix.html) of
 `mise bootstrap` instead.
-
-::: warning Experimental
-This backend and the `mise nix` commands may change. Enable experimental
-features before using them:
-
-```sh
-mise settings experimental=true
-```
-
-:::
 
 ## Requirements and platform support {#requirements}
 
@@ -49,6 +54,34 @@ uses the built-in Seatbelt sandbox and needs no extra tools.
 Standard Linux and macOS release builds of mise, including static musl builds,
 include the `nix` feature. Custom builds compiled without the `nix` feature do
 not support this backend.
+
+### Disk space and network {#footprint}
+
+A package brings all libraries that it needs, but packages share them. So the first tool of a kind
+takes the most space. Examples from Linux x64 on ext4, in December 2026:
+
+| What you install                            | Space on disk |
+| ------------------------------------------- | ------------- |
+| `nix:jq`                                    | 45 MB         |
+| `nix:ripgrep`, `fd`, `fzf` and `just` too   | 210 MB        |
+| `nix:jdk`                                   | 1.2 GB        |
+| A flake shell with Node.js                  | 1.2 GB        |
+| The same without a compiler (`mkShellNoCC`) | 560 MB        |
+
+Flakes, and tools that are not in the [signed catalog](#versions), also need the package descriptions
+of nixpkgs, about 210 MB in mise's cache.
+
+mise downloads from these servers:
+
+- `nix.jdx.dev`, for the signed catalog of `nix:` tools
+- `cache.nixos.org`, for the packages
+- GitHub, for nixpkgs
+- the servers that a package or a flake names, for [flake inputs](#input-hosts) and for sources if
+  mise [builds something](#local-builds), and `proxy.golang.org` for the modules of [Go tools](#build-tools)
+
+A prompt, and a flake shell that is ready and has not changed, downloads nothing.
+
+[Remove tools and reclaim space](#cleanup) says how to get the space back.
 
 ## Install nixpkgs tools {#install-tools}
 
@@ -69,8 +102,8 @@ config):
 "nix:jq" = "latest"
 ```
 
-The name after `nix:` is the package's attribute path in nixpkgs, including
-nested attributes. Look up attribute names at
+The name after `nix:` is the package's name in nixpkgs, which can have several parts with dots (Nix
+calls it the attribute path). Look it up at
 [search.nixos.org](https://search.nixos.org/packages):
 
 ```toml
@@ -88,8 +121,8 @@ To try a tool once without editing `mise.toml`:
 mise exec nix:tree -- tree --version
 ```
 
-`nix:` tools always install into your private user store and cannot use
-`--system`, `--shared`, or an explicit install directory.
+`nix:` tools always install into mise's [private store](#private-store), a folder of your user,
+and cannot use `--system`, `--shared`, or an explicit install directory.
 
 If `mise install --force nix:<tool>` fails, or you stop it with Ctrl+C, the tool that was installed
 before stays, except with [`always_keep_install`](/configuration/settings.html#always_keep_install).
@@ -572,9 +605,13 @@ set -a fish_complete_path (mise where nix:ripgrep)/share/fish/vendor_completions
 
 ## Use a local flake {#flakes}
 
+A flake is a folder with a `flake.nix` file. It describes packages, programs to run and development
+shells (the tools and variables for working on a project), and names its inputs, usually nixpkgs.
+`flake.lock` pins their exact revisions.
+
 mise can evaluate, build, run, and open development shells from a `flake.nix`
-in a local directory. For a remote flake on GitHub or another host, clone the
-repository first.
+in a local directory. If you don't have one yet, start with
+[this example](#extensions). For a remote flake on GitHub or another host, clone the repository first.
 
 You can use a flake in three ways:
 
@@ -926,7 +963,7 @@ mise shell --unset --flake  # back to what the project selects
 - mise keeps each package as downloaded and a copy adapted to its folder. So on a file system
   that can't share the unchanged files between them, such as ext4, a shell takes about twice the
   size of its packages, which is often several gigabytes.
-- A prepared shell keeps its inputs on disk until its flake is gone or nothing
+- A prepared shell keeps its packages on disk until its flake is gone or nothing
   used it for 30 days. The [cleanup](#cleanup) then removes them. If the flake is
   only out of reach, such as on a disk that isn't connected, they stay for those 30 days. If you prepare
   more shells than mise has room for, the ones that were prepared earlier can need another `mise install`.
@@ -970,7 +1007,7 @@ itself is built again if its files are missing or not as they were after the bui
 Offline that isn't possible, so mise stops and says so.
 
 An edit that doesn't change the shell, such as one in a README, doesn't prepare
-it again. The shell is the same if the evaluation gives the same derivation, so
+it again. The shell is the same if the evaluation gives the same derivation (Nix's build recipe), so
 this also covers everything that the shell takes from the project. `mise install`
 after such an edit checks all files, but doesn't build or download the packages again.
 If the edit does change the shell, it builds only the packages whose derivation is
@@ -1064,7 +1101,7 @@ from an activated mise shell.
 | [`mise nix lock`](/cli/nix/lock.html)     | Create or complete `flake.lock`, or verify it with `--check`             |
 | [`mise nix update`](/cli/nix/update.html) | Update all or named inputs in `flake.lock`                               |
 
-Common examples:
+Common examples, for a flake that has these packages and shells:
 
 ```sh
 # Build the default package and keep a ./result symlink
@@ -1259,6 +1296,7 @@ and outside mise's data, config, and state directories (for example, `/mise` on
 a single-user machine):
 
 ```sh
+sudo install -d -m 700 -o "$(id -u)" /mise # on Linux
 export MISE_NIX_ROOT=/mise
 ```
 
@@ -1312,98 +1350,119 @@ On macOS, the empty `/nix` mountpoint disappears on the next reboot.
 
 <span id="remove-tools-and-free-space"></span>
 
-Uninstalling a tool removes its tool slot but leaves shared Nix store objects
-in place:
+#### Free space now {#cleanup-now}
+
+To remove a tool and free its space:
 
 ```sh
-mise uninstall nix:jq@1.8.2
-mise nix store gc --dry-run
-mise nix store gc
-```
-
-mise cleans up unused store data automatically in the background:
-
-- After Nix installs and tool removals, mise checks eligible stores it created
-  and removes up to 8 unreferenced objects per store per day after a 7-day
-  grace period.
-- After Nix installs, tool removals and `mise nix build`, and before
-  `mise nix dev`, `mise nix run` or a [flake shell](#flake-layer) starts, mise
-  also cleans up after flakes:
-  - At most once a day, it removes up to 8 build outputs that have gone unused
-    for 7 days and have no tracked `--out-link` pointing into them. Use `-o` /
-    `--out-link` to keep a build output; a printed path or a symlink you created
-    or moved yourself is not tracked.
-  - It removes up to 8 old local builds. mise keeps the sources, tools and
-    libraries of each local build, often several gigabytes, and every change
-    to a project makes another set (for a development shell, every change of the
-    shell itself). A set goes after 7 unused days if you have
-    since used a build of the same package or shell from other sources, or if
-    the project's folder is gone. While the project is there, the build you used
-    last stays, and so does one whose output has a tracked `--out-link`.
-  - At most once a day, it removes the [flake shells](#flake-layer) of deleted projects, and those
-    without a project, such as of `mise nix dev`, once nothing has used them for 7 days.
-  - It also removes packages that mise downloaded for flakes. mise keeps
-    each as the binary cache sent it, beside the copy that a shell, program or build output uses,
-    to set that up again without a network. They go once every shell, program and output that
-    needs them has gone unused for 7 days. To keep commands fast, mise deletes shells and these
-    packages for only about 0.2 seconds a day. On a busy disk that can be a single package, so after
-    a large project this can take months. `mise nix store gc` does it all at once. Those of prepared shells and of outputs that are
-    still there stay.
-  - If mise can't read its record of a flake shell, because the file is damaged or a newer mise
-    wrote it, mise warns at most once a day and says what to do. What the record may be for stays.
-
-If you go back to sources whose set is gone, mise downloads and builds them
-again. The same happens after you move or rename a project. If the folder may only be
-missing because its disk isn't connected, mise keeps the build until nothing has used it for 30
-days, also with `--now`. The same goes for a deleted project if a restart changed the numbers of your
-disks. But if you mounted a folder of the same disk there, mise takes the project for deleted. Sets that
-mise 2026.12.21 or older made stay until a newer mise uses them again.
-
-So the first cleanup after you remove a tool usually frees nothing. It only notes which
-objects are unused, and a cleanup at least 7 days later removes them.
-
-Cleanup of store objects needs a store on ext4, XFS, Btrfs, ZFS, F2FS, tmpfs or APFS. On another file
-system, such as NFS or the overlay of a container, `mise nix store gc` stops with an error, and the
-automatic cleanup only removes old build outputs and local builds. Tools install and run there as usual, but
-unused packages stay on disk. In a container, put mise's data directory
-and `~/.mpkg` on a volume.
-
-[`mise nix store gc`](/cli/nix/store/gc.html) runs store cleanup on demand with
-the same 7-day grace period, removing up to 32 objects per store per run. It also removes and
-lists everything else that the automatic cleanup would remove over time: unused build outputs,
-old local builds, flake shells and their downloads, and the inputs of [built tools](#build-tools).
-`--dry-run` only counts the objects and lists the builds, without deleting anything or advancing
-the grace timer. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
-
-If you need the space now, `--now` removes everything that nothing uses at this moment, without
-the 7 days and the limit:
-
-```sh
-mise nix store gc --now --dry-run
+mise unuse nix:jq
 mise nix store gc --now
 ```
 
-The first command lists each package with its size, and old builds without one. If a package is
-damaged, it only counts them. Installed tools can share files with the packages, so
-less can become free. `--now` uses the same locks and checks as the other cleanups: what installed tools, projects
-and flake shells need stays, and it stops with an error while another mise command or a program in a flake shell is
-running. Exit programs that you started from a tool before you uninstalled it, as they
-can stop working. It also removes old local builds without the 7 days, but keeps the last one of each project.
-Every output of `mise nix build` without an `--out-link` goes too, even one that you just built.
-Outputs from mise versions that kept no record of them stay.
+`mise unuse` takes the tool out of `mise.toml`. If no other project that mise knows needs it, mise then
+asks whether to uninstall it. If you say no, it only stays installed. mise knows a project once it has
+loaded its config; another one just installs the tool again.
+`mise uninstall nix:jq@1.8.2` keeps it in `mise.toml`, so mise can install it again. Both leave
+the packages in mise's store, since other tools can share them. The second command deletes those that
+nothing uses. `mise nix store gc --now --dry-run` only lists them, most with their size. Installed
+tools can share files with them, so less can become free.
 
-The shells of deleted projects go, and so does what `mise nix dev` and `mise nix run` downloaded:
-their next start needs the network. What a command used with `--flake` in the last 7 days stays while
-its flake is there. A shell of `--hook`, and one that a new version of the flake replaced, stay for a
-day after their last use, as open terminals can still use them. First close terminals, editors and daemons that you started from the shell of a project
-that you have deleted: their programs can stop working.
+If you have deleted a project with a flake, the same command frees all that only this flake used. On a
+Mac that is often 2.5 GB or more, even for a shell with a single small tool, as nixpkgs adds a compiler
+and Apple's SDK. First close terminals, editors and daemons that you started from its shell, or from a
+tool that you uninstalled: their programs can stop working.
 
-After you delete a project, this frees all that only its flake used, unless mise can't tell for sure
-that it was deleted. Then it goes after 30 days without use. That is also so if only mise 2026.12.23
-or older used the project. On a Mac that is often 2.5 GB or
-more, even for a shell with a single small tool, as nixpkgs adds a compiler and Apple's SDK. What
-stays are the sources of nixpkgs (about 210 MB for each version) and saved evaluations in mise's
-[cache folder](/cache-behavior.html).
+`--now` also removes:
+
+- every output of `mise nix build` without an `--out-link`, even one that you just built
+- old local builds, except the last one of each project
+- what `mise nix dev` and `mise nix run` downloaded, so their next start may need the network
+
+These stay:
+
+- what installed tools, prepared shells and existing projects need
+- a shell used with `--flake` in the last 7 days, while its flake is there
+- a shell of `--hook`, and one that a new version of the flake replaced, for a day after their last
+  use, as open terminals can still use them
+- the shell and builds of a project if mise [can't tell that it was deleted](#deleted-projects), until
+  nothing has used them for 30 days
+- outputs of `mise nix build` from mise versions that kept no record of them
+- the sources of nixpkgs (about 210 MB for each version) and saved evaluations in mise's
+  [cache folder](/cache-behavior.html), until `mise cache clear`
+
+The command stops with an error while another mise command or a program in a flake shell is running.
+
+#### Remove everything from Nix {#remove-everything}
+
+This keeps mise and your other tools:
+
+1. Run [`mise doctor`](/cli/doctor.html) in a project that uses Nix. It shows which
+   [Nix folder](#private-store) mise uses.
+2. Uninstall every `nix:` tool that `mise ls` shows, for example with `mise uninstall --all nix:jq`.
+   Remove them, `[flake]`, and the `nix:` entries of `[packages]` and of `packages` in tasks from your
+   config files. Otherwise mise installs them again.
+3. Close the programs and shells that came from them, and let other mise commands finish.
+4. Delete the folder and mise's cache. By default, the folder is one of the two in the commands below,
+   or both. Before you run them:
+   - If you set `MISE_NIX_ROOT` or `MISE_DATA_DIR`, use the folder that `mise doctor` showed instead.
+   - If you use more than one mise data directory, look at `~/.mpkg/.mise-data`. It names the one that
+     `~/.mpkg` belongs to. If that isn't the one you are removing, leave `~/.mpkg` out of both commands.
+
+   The files are read-only, so `rm` alone fails:
+
+   ```sh
+   chmod -R u+w ~/.local/share/mise/nix ~/.mpkg
+   rm -rf ~/.local/share/mise/nix ~/.mpkg
+   mise cache clear
+   ```
+
+If you ran `mise nix store setup`, also run [`mise nix store teardown`](#system-store). To remove mise
+itself with everything that it installed, use [`mise implode`](/cli/implode.html).
+
+#### Automatic cleanup {#automatic-cleanup}
+
+mise also cleans up by itself, after it installs, removes or builds something from Nix, and before a
+flake's shell or program starts. It removes what nothing has used for 7 days, a little at a time to
+keep commands fast:
+
+- **Packages of removed tools:** up to 8 per store and day. The first cleanup after you remove a tool
+  only notes which packages are unused, so it usually frees nothing.
+- **Outputs of `mise nix build`:** up to 8 a day. Use `-o` / `--out-link` to keep one; a printed path,
+  or a symlink you created or moved yourself, is not tracked.
+- **Local builds:** up to 8 old ones. mise keeps the sources, tools and libraries of each local build,
+  often several gigabytes, and every change to a project makes another set (for a development shell,
+  every change of the shell itself). A set goes if you have since used a build of the same package or
+  shell from other sources, or if the project's folder is gone. While the project is there, the build
+  you used last stays, and so does one whose output has a tracked `--out-link`. If you go back to
+  sources whose set is gone, mise downloads and builds them again, also after you move or rename a project.
+- **[Flake shells](#flake-layer)** of deleted projects, and those without a project, such as of
+  `mise nix dev`.
+- **Packages that mise downloaded for flakes.** mise keeps each as the binary cache sent it, beside the
+  copy that a shell, program or build output uses, to set that up again without a network. They go once
+  nothing that needs them was used for 7 days. Those of prepared shells and of outputs that are still
+  there stay.
+
+mise deletes shells and their downloads for only about 0.2 seconds a day. On a busy disk that can be a
+single package, so after a large project this can take months.
+[`mise nix store gc`](/cli/nix/store/gc.html) does all of the above on demand, with the same 7 days, but
+for up to 32 packages of removed tools per store, and for everything else at once. With `--dry-run` it
+only counts the packages and lists the rest. `--now` [skips the 7 days and the limit](#cleanup-now). Set
+`MISE_NIX_AUTO_GC=0` to disable the automatic cleanup.
+
+<span id="deleted-projects"></span>
+
+**Deleted projects.** If a project's folder may only be missing because its disk isn't connected, mise
+keeps its shell and builds until nothing has used them for 30 days. The same goes for a deleted project
+if a restart changed the numbers of your disks, or if only mise 2026.12.23 or older used it. But if you
+mounted a folder of the same disk there, mise takes the project for deleted. Local builds that mise
+2026.12.21 or older made stay until a newer mise uses them again.
+
+**File systems.** Cleanup of packages needs a store on ext4, XFS, Btrfs, ZFS, F2FS, tmpfs or APFS. On
+another one, such as NFS or the overlay of a container, `mise nix store gc` stops with an error, and the
+automatic cleanup only removes old build outputs and local builds. Tools install and run there as usual,
+but unused packages stay on disk. In a container, put mise's data directory and `~/.mpkg` on a volume.
+
+#### After an interruption or damage {#cleanup-blocked}
 
 If mise is killed, or the computer loses power, while a Nix build, program or shell runs, mise
 can't know whether parts of it still run and use the store. Cleanup then stops until you delete
@@ -1447,6 +1506,9 @@ removed as usual, and a warning names it and says [what to do](#repair). The sam
 a package that only a newer mise can check. If mise can't tell what is still needed, for example
 because it can't read a file of a damaged package or a record of the store, it removes nothing
 and stops with an error.
+
+If mise can't read its record of a flake shell, because the file is damaged or a newer mise
+wrote it, mise warns at most once a day and says what to do. What the record may be for stays.
 
 ### Repair damaged objects and receipts {#repair}
 
@@ -1496,22 +1558,23 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 
 ## Troubleshooting {#troubleshooting}
 
-| Symptom                                       | What to check                                                                                                                                           |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Experimental feature error                    | Enable experimental mode with `mise settings experimental=true`.                                                                                        |
-| Missing or stale `flake.lock`                 | Run `mise nix lock` (or `mise nix update` to refresh pinned inputs) and stage it with `git add flake.lock`.                                             |
-| Flake cannot find a newly created file        | Inside a Git repository, flakes see only tracked files; run `git add` on `flake.nix`, `flake.lock`, and imported files.                                 |
-| Flake rejected as untrusted                   | Review the flake and run `mise trust .` (in paranoid `config` mode, add and trust a `mise.toml` instead).                                               |
-| Linux dev shell or local build fails to start | Install [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) via your distribution's package manager.                                       |
-| Unfree, broken, or uncached `nix:` package    | Use another [backend](/dev-tools/backends/), or allow an [unfree package](#unfree-packages) in a flake. mise can [build](#build-tools) an uncached one. |
-| Path too long / `prefix cannot fit`           | Set `MISE_NIX_ROOT` to a short private directory you own outside `/nix` and mise's directories (for example `/mise`).                                   |
-| Tool cannot find files in its own `share`     | Installs from mise 2026.12.20 and earlier link only `bin`. Run `mise install nix:<tool>` once to add the other folders. It doesn't reinstall.           |
-| `other users can write to` a folder           | A Nix store needs parent folders that only you or root can change. Run the `chmod` from the message, or use a folder elsewhere.                         |
-| No space left                                 | Run `mise nix store gc --now` to delete what nothing uses. It can't clean up a [`MISE_NIX_ROOT`](#private-store), so free space on its disk instead.    |
-| Cleanup removes nothing                       | Unused store objects stay for 7 days, and their cleanup doesn't work on every file system. See [Remove tools and reclaim space](#cleanup).              |
-| Flake `is too large for mise to evaluate`     | No option raises [the limits](#evaluation-limits). Move what you need into a smaller flake, or use Nix for this one.                                    |
-| Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.                  |
-| Store `is not owned by` this installation     | `rm -rf` on mise's data leaves read-only packages. The message has a command to remove them. `mise implode` deletes all data properly.                  |
-| Flake receipt verification failed             | Confirm the failure is expected, then run `mise nix store forget-receipt <SELECTION>` with the selection printed in the error and rerun online.         |
+| Symptom                                       | What to check                                                                                                                                                                  |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Experimental feature error                    | Enable experimental mode with `mise settings experimental=true`.                                                                                                               |
+| Missing or stale `flake.lock`                 | Run `mise nix lock` (or `mise nix update` to refresh pinned inputs) and stage it with `git add flake.lock`.                                                                    |
+| Flake cannot find a newly created file        | Inside a Git repository, flakes see only tracked files; run `git add` on `flake.nix`, `flake.lock`, and imported files.                                                        |
+| Flake rejected as untrusted                   | Review the flake and run `mise trust .` (in paranoid `config` mode, add and trust a `mise.toml` instead).                                                                      |
+| Linux dev shell or local build fails to start | Install [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) via your distribution's package manager.                                                              |
+| Unfree or uncached `nix:` package             | Let mise [build it](#build-tools) with `build = true`, or use another [backend](/dev-tools/backends/).                                                                         |
+| Broken or insecure `nix:` package             | Use another [backend](/dev-tools/backends/).                                                                                                                                   |
+| Path too long / `prefix cannot fit`           | Set `MISE_NIX_ROOT` to a short private directory you own outside `/nix` and mise's directories (for example `/mise`).                                                          |
+| Tool cannot find files in its own `share`     | Installs from mise 2026.12.20 and earlier link only `bin`. Run `mise install nix:<tool>` once to add the other folders. It doesn't reinstall.                                  |
+| `other users can write to` a folder           | A Nix store needs parent folders that only you or root can change. Run the `chmod` from the message, or use a folder elsewhere.                                                |
+| No space left                                 | Run `mise nix store gc --now` to delete what nothing uses, also of deleted projects. It can't clean up a [`MISE_NIX_ROOT`](#private-store), so free space on its disk instead. |
+| Cleanup removes nothing                       | Unused store objects stay for 7 days, and their cleanup doesn't work on every file system. See [Remove tools and reclaim space](#cleanup).                                     |
+| Flake `is too large for mise to evaluate`     | No option raises [the limits](#evaluation-limits). Move what you need into a smaller flake, or use Nix for this one.                                                           |
+| Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.                                         |
+| Store `is not owned by` this installation     | `rm -rf` on mise's data leaves read-only packages. The message has a command to remove them. `mise implode` deletes all data properly.                                         |
+| Flake receipt verification failed             | Confirm the failure is expected, then run `mise nix store forget-receipt <SELECTION>` with the selection printed in the error and rerun online.                                |
 
 Implementation: [`src/backend/nix_backend.rs`](https://github.com/jdx/mise/blob/main/src/backend/nix_backend.rs).
