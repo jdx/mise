@@ -1,25 +1,15 @@
 //! How much memory this process can still use without swapping, to bound
 //! concurrent nixpkgs evaluations.
 
-/// Bytes available now, or `None` when the system does not say, or not how much of it this
-/// process may use.
-pub(super) fn available() -> Option<u64> {
-    let system = system()?;
-    #[cfg(target_os = "linux")]
-    return super::cgroup::available(system);
-    #[cfg(target_os = "macos")]
-    Some(system)
-}
-
-/// The same without the limits on this process.
+/// Bytes available now, or `None` when the system does not say.
 #[cfg(target_os = "linux")]
-pub(super) fn system() -> Option<u64> {
-    meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)
+pub(super) fn available() -> Option<u64> {
+    super::cgroup::available(meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)?)
 }
 
-/// The same without the limits on this process.
+/// Bytes available now, or `None` when the system does not say.
 #[cfg(target_os = "macos")]
-pub(super) fn system() -> Option<u64> {
+pub(super) fn available() -> Option<u64> {
     let out = std::process::Command::new("/usr/bin/vm_stat")
         .env_clear()
         .stdin(std::process::Stdio::null())
@@ -61,8 +51,11 @@ mod tests {
 
     #[test]
     fn this_system_says() {
-        // Not `available`: a sandbox may hide its cgroup limits.
-        let bytes = system();
+        // Not all of `available`: a sandbox may hide its cgroup limits.
+        #[cfg(target_os = "linux")]
+        let bytes = meminfo(&std::fs::read_to_string("/proc/meminfo").unwrap());
+        #[cfg(target_os = "macos")]
+        let bytes = available();
         assert!(bytes.is_some_and(|bytes| bytes > 0));
     }
 

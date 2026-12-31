@@ -115,13 +115,17 @@ mod tests {
     #[test]
     fn a_turn_comes_when_another_ends() {
         let tmp = tempfile::tempdir().unwrap();
-        let take = || take_in(tmp.path(), LIMIT, || None).unwrap();
-        let first = take();
+        let first = take_in(tmp.path(), LIMIT, || None).unwrap();
         assert!(!first.waited);
+        // Asked only while another turn is taken.
+        let (saw_first, seen) = std::sync::mpsc::channel();
+        let available = move || {
+            let _ = saw_first.send(());
+            None
+        };
         std::thread::scope(|scope| {
-            let second = scope.spawn(take);
-            sleep(Duration::from_millis(50));
-            assert!(!second.is_finished());
+            let second = scope.spawn(|| take_in(tmp.path(), LIMIT, available).unwrap());
+            seen.recv().unwrap();
             drop(first);
             assert!(second.join().unwrap().waited);
         });

@@ -53,7 +53,7 @@ echo "=== the others never end ==="
 hold 600
 # A saved evaluation needs no turn, and neither does the prompt.
 assert_not_contains "mise nix eval 2>&1" "$said"
-assert_succeed "mise hook-env -s bash"
+assert_contains "MISE_FLAKE=. timeout 10 mise hook-env -s bash 2>&1" "is not prepared"
 flake second
 export MISE_NIX_TEST_TURN_LIMIT=4
 SECONDS=0

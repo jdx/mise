@@ -16,10 +16,10 @@ struct Gate {
     finished: Condvar,
 }
 
-/// Bytes this process can still use without swapping, or `None` if the system doesn't say. A
-/// container can hide whether it has a limit. This is what the system has then.
+/// Bytes this process can still use without swapping, or `None` if that isn't known. A
+/// container without a limit of its own can't see whether a group around it has one.
 pub(crate) fn available_memory() -> Option<u64> {
-    memory::available().or_else(memory::system)
+    memory::available()
 }
 
 /// The right to run one evaluation, until dropped.
