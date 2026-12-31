@@ -145,6 +145,17 @@ several revisions, and mise downloads each one it needs. A platform that is miss
 entry is added from the revision of that entry. With `MISE_NIX_INDEX=hosted`, an existing
 entry from `nixpkgs` keeps its build too, but a missing platform comes from the catalog.
 
+Commands that change another tool, such as `mise use` and `mise unuse`, keep a complete entry
+from `nixpkgs` as it is, without evaluating it again, unless it doesn't fit the tool's `build`
+option. They still look up entries from the catalog. `mise lock` and `mise upgrade` check all of
+them.
+
+So `mise use` of another tool does not repair a wrong entry, for example after a bad merge. After
+resolving a conflict in `mise.lock`, run `mise lock`. `mise lock --check` works offline and does
+not find such an entry. When mise installs the tool, it refuses a wrong entry for your platform
+and names the command that corrects it. A tool that is already installed can hide one, for example
+if only its man pages differ.
+
 If your mise does not know a locked revision, `mise install` fails. `mise lock` warns and
 locks the tool as if it had no entry, and fails if the version is not available that way.
 To take a newer build of the same version, remove the tool's entry from `mise.lock` and
@@ -572,9 +583,50 @@ these limits in mind when locking with mise:
   its URL in `flake.nix`.
 - Requests use HTTPS without credentials and, unless a proxy is configured,
   reach only public hosts (private repositories cannot be locked).
-- Locking accepts more input kinds than mise can evaluate (for example, a
-  GitLab input can be locked, while `mise nix build` evaluates GitHub inputs
-  and NixOS release archives).
+- mise cannot create or update the lock of a `gitlab:` or `sourcehut:` input yet.
+  Lock those with Nix. mise can [use them](#input-hosts) once they are locked.
+
+#### Where inputs come from {#input-hosts}
+
+mise can evaluate and build flakes with inputs from GitHub, GitLab, SourceHut,
+FlakeHub, Codeberg or any other public host: `github:`, `gitlab:`,
+`sourcehut:`, `git+https:`, and archives and files with an `https:` URL. An
+archive or file URL with a port, such as `https://example.org:8443/a.tar.gz`, doesn't
+work yet. `git+https:` URLs with a port do.
+
+mise downloads an input only for a [trusted](#prepare-flake) project, and only if
+`flake.lock` pins it with a hash. A download that doesn't match the hash is an
+error. After that, the input is in mise's cache and works offline. Going into a
+folder with a [`[flake]`](#project-flake) shell never downloads anything. Some
+commands, such as `mise exec` and `mise install`, [trust the config of the
+project you run them in](/security.html#implicit-trust) without a question.
+
+By trusting a project you also accept that its `flake.lock` chooses which
+servers mise asks. Such a server, and any that it redirects to, sees your IP
+address, which file you ask for, and mise's version. mise tells them nothing
+else about you:
+
+- It uses HTTPS only and sends no credentials: no tokens, cookies or logins from
+  `.netrc`, even if you have some for that host. So private repositories don't
+  work. A URL with a login, or with a parameter that could be a token, is refused.
+- It refuses these addresses, also if a name or a redirect leads there:
+  - private, local and reserved ones, such as `127.0.0.1`, `192.168.0.1` or `fd00::1`
+  - your computer's own addresses, and all others in the address ranges of its
+    network interfaces, even if they are public. This includes VPN interfaces and
+    the address at the other end of a point-to-point connection. On Linux, mise can't
+    see the other end if your address also has a broadcast address.
+
+  Public addresses that your network reaches through a router or a VPN route,
+  without being in the range of one of your interfaces, look like any other public
+  address to mise. If it can't read the network interfaces, it doesn't connect.
+  No setting allows a refused address. If it is in the range of an interface, the
+  error names both.
+
+- Behind an HTTP proxy, mise can't see which address the proxy connects to. So
+  it then downloads only archives of a GitHub commit, as for `github:` inputs, and
+  releases from `releases.nixos.org`. Git inputs from GitHub never use the proxy.
+  If your computer can reach another host directly, add that host to `no_proxy`.
+  `mise nix lock` does use the proxy, and the proxy then decides what it reaches.
 
 #### Separate pins below a dependency {#separate-pins}
 
@@ -655,12 +707,51 @@ network therefore leave your terminal as it was. Commands that may not install
 missing tools, because [`auto_install`](/configuration/settings.html#auto_install)
 is off or because they run through a shim, behave like the prompt.
 
-**Code never runs on entry.** mise does nothing with the flake before you trust
-the project. The flake's `shellHook` does not run, and variables and functions
-that make programs load code, such as `BASH_ENV`, `PAGER`, and `LD_PRELOAD`, are
-left out. mise lists them when it prepares the shell and when you enter the
-project. To run the hook, ask for it for one command with
+**mise runs none of the flake's code on entry.** It does nothing with the flake
+before the project is trusted, and doesn't run the `shellHook`. It leaves out the
+variables and functions it knows to make programs load code, such as `BASH_ENV`, `PAGER`,
+and `LD_PRELOAD`, and applies any other. It lists what it left out when it prepares the
+shell and when you enter the project. The variables for libraries, explained next, are
+an exception: programs that you or your prompt start can load the shell's packages
+through them. To run the hook, ask for it for one command with
 [`mise exec --flake --hook`](#flake-layer).
+
+<span id="flake-libraries"></span>
+
+**Libraries of the shell's packages work.** With
+`packages = [ pkgs.python3 pkgs.python3Packages.requests ]`, `import requests`
+works in the shell. In a trusted project, mise sets `PYTHONPATH`, `PERL5LIB`,
+`RUBYLIB`, `GEM_PATH`, and `R_LIBS_SITE` if every directory in the variable is in a
+package of this shell. While you are in the shell, the variable replaces your own
+value, as with `--hook`.
+
+If one entry is anything else, such as a directory of the project, mise leaves the
+whole variable out and lists it, and only `--hook` sets it. mise checks this each time
+it sets the variable, and warns if one that it set before is left out now. An activated
+terminal keeps its value until the next prompt. A copy of project files
+in the Nix store, as in `PYTHONPATH = "${./src}"`, counts as a package of the shell, so
+your edits there show only after mise has prepared the shell again.
+
+::: warning
+Every Python, Perl, Ruby, and R program that starts in the shell looks in these
+packages first, not only the shell's own programs. That includes tools of your system and
+what your prompt runs. On Ubuntu, for example, even a mistyped command starts a
+Python program, `command-not-found`.
+
+- Such a program can load a module from the flake instead of its own, and can fail if
+  that one doesn't fit.
+- A package can have code that runs at every start: `sitecustomize` in Python,
+  `strict` in nearly every Perl program, and `rubygems` in Ruby.
+- A root shell that keeps these variables runs that code as root. `sudo` normally
+  removes them, but a container where you are root doesn't.
+
+:::
+
+Trust a project only if you would run its packages. `mise exec`, `mise run`,
+`mise install`, `mise watch`, and `mise daemons start`
+[trust the project themselves](/security.html#implicit-trust), without a question, and
+in CI every project is trusted. In [paranoid mode's `config` category](/paranoid.html#config),
+these variables need `--hook` even if every directory is in a package of the shell.
 
 `MISE_FLAKE` selects a shell for a whole terminal, whatever project you are in.
 It takes the same reference as `--flake` and, like it, goes
@@ -758,7 +849,8 @@ project's own tools and variables instead.
 
 By default, mise runs `stdenv` setup in the sandbox and skips the flake's
 `shellHook` (and drops shell-code variables such as `BASH_ENV` and mise trust
-variables such as `MISE_PARANOID`). To run `shellHook` on the host before your
+variables such as `MISE_PARANOID`). [Library paths](#flake-libraries) such as
+`PYTHONPATH` are set if they only name the shell's own packages. To run `shellHook` on the host before your
 command, pass `--hook` to `mise exec`:
 
 ```sh
@@ -912,7 +1004,8 @@ request, a wrong signature or certificate, or a damaged file is still an error,
 and `--no-build` never uses your own builds.
 
 Flake downloads honor the same [HTTP proxy settings](/faq.html#how-do-i-use-mise-with-http-proxies)
-as other mise downloads and verify each download against its pinned hash.
+as other mise downloads and verify each download against its pinned hash. Most
+inputs that are not GitHub archives [need a direct connection](#input-hosts).
 
 ## Store management {#store-management}
 

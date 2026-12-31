@@ -7715,6 +7715,7 @@ dependencies = [
  "path-absolutize",
  "pathdiff",
  "plist",
+ "pulldown-cmark",
  "rand 0.10.5",
  "regex",
  "rmp-serde",

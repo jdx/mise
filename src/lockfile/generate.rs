@@ -1238,6 +1238,10 @@ pub struct Retained<'a> {
     /// Output that is not redrawn then has one line in total, not one per target. What
     /// can't be checked without a network is a warning (see [`Unchecked`]).
     pub after_install: bool,
+    /// Resolve every entry again, also after an install, as `mise upgrade` does. Otherwise an
+    /// install keeps the entries that would only come out the same
+    /// ([`kept_lock_info`](crate::backend::Backend::kept_lock_info)).
+    pub recheck: bool,
     /// Where to say which platforms the lockfile lacks, since their lookup after an install
     /// did not tell whether they have the version
     pub not_known: Option<&'a NotKnown>,
@@ -1262,6 +1266,7 @@ impl Retained<'static> {
             lockfile_version: None,
             config: None,
             after_install: false,
+            recheck: false,
             not_known: None,
             refresh_rolling: false,
         }
@@ -1276,6 +1281,7 @@ impl Retained<'static> {
             lockfile_version: None,
             config: None,
             after_install: false,
+            recheck: false,
             not_known: None,
             refresh_rolling: false,
         }
@@ -1300,8 +1306,8 @@ impl Retained<'_> {
 /// `mise lock`.
 #[derive(Default)]
 struct Unchecked {
-    /// Platforms for which mise can't tell whether they have the version, whether an entry
-    /// was kept for them, and the first error
+    /// Platforms for which mise can't tell whether they have the version, or can't install
+    /// it with what it needs, whether an entry was kept for them, and the first error
     not_known: BTreeMap<(String, bool), (Vec<String>, String)>,
     /// Platforms whose entry stays as it was
     kept: BTreeMap<String, Vec<String>>,
@@ -1816,13 +1822,23 @@ pub async fn generate(
             ));
             continue;
         }
-        // The other backends reused their entry above.
-        if ba.backend_type() == BackendType::Nix
-            && actual.is_none()
-            && retained.after_install
-            && Settings::get().offline()
-            && let Some(info) = Unchecked::keep(&tv, &platform.to_key(), previous_info.as_ref())
-        {
+        // The other backends reused their entry above. An install that did not touch this tool
+        // does not evaluate it again, which takes a good part of a second for each platform.
+        let kept = previous_info
+            .as_ref()
+            .filter(|_| {
+                ba.backend_type() == BackendType::Nix && actual.is_none() && retained.after_install
+            })
+            .and_then(|info| {
+                let platform = platform.to_key();
+                let unchanged = || tv.backend().ok()?.kept_lock_info(&tv, &platform, info);
+                (!retained.recheck).then(unchanged).flatten().or_else(|| {
+                    (Settings::get().offline())
+                        .then(|| Unchecked::keep(&tv, &platform, Some(info)))
+                        .flatten()
+                })
+            });
+        if let Some(info) = kept {
             resolved.push((
                 ordinal,
                 tv.request.clone(),
@@ -1953,7 +1969,22 @@ pub async fn generate(
     for (_, request, resolution) in resolved {
         let specifier = request.version();
         let (short, version, backend, platform, mut info, options, conda, status) = resolution;
+        // Whether the lockfile already has the platform for this very version.
+        let already_locked = previous.tools_for(&short).into_iter().flatten().any(|old| {
+            old.version == version
+                && old.options == options
+                && old.backend.as_deref() == Some(backend.as_str())
+                && old.platforms.contains_key(&platform.to_key())
+        });
         if status == LockResolutionStatus::Unsupported {
+            // A conda channel can remove a build. The entry has the only record of it.
+            if already_locked
+                && request.backend()?.get_type() == BackendType::Conda
+                && let Err(error) = &info
+            {
+                report.abandon();
+                bail!("{error}, but the lockfile has an entry for it");
+            }
             unsupported.record(&short, &version, &platform.to_key());
             candidate.set_unsupported_platform(
                 &short,
@@ -1993,6 +2024,20 @@ pub async fn generate(
                 continue;
             };
             info = Ok(kept);
+        }
+        // The tool works here, and `mise lock` still reports it. The platform mise runs on
+        // must be locked, and an entry it has already must not get lost.
+        if retained.after_install
+            && status == LockResolutionStatus::Unsolvable
+            && let Err(error) = &info
+        {
+            let key = platform.to_key();
+            let own = request.backend()?.get_platform_key() == key;
+            if !own && !already_locked {
+                unchecked.not_known(&short, &version, &key, false, error);
+                not_unsupported.push((short, version, options, key));
+                continue;
+            }
         }
         if retained.after_install && status == LockResolutionStatus::Unreachable {
             let key = platform.to_key();
@@ -3995,6 +4040,7 @@ mod tests {
                 lockfile_version: None,
                 config: None,
                 after_install: false,
+                recheck: false,
                 not_known: None,
                 refresh_rolling: false,
             },
@@ -5705,6 +5751,7 @@ mod tests {
                     lockfile_version: None,
                     config: None,
                     after_install: false,
+                    recheck: false,
                     not_known: None,
                     refresh_rolling: false,
                 },

@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+
+# Inputs that flake.lock pins on any public host are downloaded for a trusted
+# project, without credentials, and never from a private address. A local proxy
+# stands in for the hosts, so nothing here reaches the network.
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64) system=x86_64-linux ;;
+  linux-arm64) system=aarch64-linux ;;
+  macos-x64) system=x86_64-darwin ;;
+  macos-arm64) system=aarch64-darwin ;;
+  *) exit 0 ;;
+esac
+# Only debug builds let a proxy carry these inputs.
+if [[ "$(mise --version)" != *-DEBUG* ]]; then
+  echo "skipping: the stand-in for the hosts needs a debug build of mise"
+  exit 0
+fi
+require_cmd python3
+require_cmd openssl
+require_cmd git
+require_cmd jq
+export MISE_EXPERIMENTAL=1 MISE_CACHE_DIR="$PWD/cache"
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+chmod 700 "$MISE_DATA_DIR"
+
+mkdir -p proxy project src/data
+hosts=(api.flakehub.com files.example.org gitlab.com git.sr.ht codeberg.org github.com codeload.github.com)
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout proxy/ca.key -out proxy/ca.pem \
+  -subj "/CN=mise e2e" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -keyout proxy/key -out proxy/csr -subj "/CN=hosts" 2>/dev/null
+openssl x509 -req -in proxy/csr -CA proxy/ca.pem -CAkey proxy/ca.key -CAcreateserial -days 2 \
+  -extfile <(
+    names=$(printf 'DNS:%s,' "${hosts[@]}")
+    printf "%s\n" "subjectAltName=${names%,}" "extendedKeyUsage=serverAuth"
+  ) -out proxy/cert 2>/dev/null
+python3 "$TEST_ROOT/fixtures/flake_hosts.py" proxy/cert proxy/key proxy &
+proxy=$!
+trap 'kill $proxy; chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+wait_for_file proxy/port "the proxy" 20 "$proxy"
+port=$(cat proxy/port)
+MISE_EXTRA_CA_CERTS="$PWD/proxy/ca.pem"
+export MISE_EXTRA_CA_CERTS HTTPS_PROXY="http://127.0.0.1:$port" NO_PROXY=localhost,127.0.0.1
+
+# What the hosts have.
+www="$PWD/proxy/www"
+rev=$(printf 'a%.0s' {1..40})
+archive() {
+  mkdir -p "$(dirname "$www/$1")"
+  echo "$2" >src/data/value
+  tar -C src -czf "$www/$1" data
+}
+hub=f/pinned/demo/data/1.0.0/01a024fa-8efd-7f73-ab14-d020d0f08bde/source.tar.gz
+archive "files.example.org/store/hub.tar.gz" hub
+mkdir -p "$(dirname "$www/api.flakehub.com/$hub")"
+# As FlakeHub does. The signature is the server's own, so it is no reason to refuse.
+echo "https://files.example.org/store/hub.tar.gz?signature=made-by-the-server" \
+  >"$www/api.flakehub.com/$hub.redirect"
+archive "files.example.org/data.tar.gz" tarball
+archive "gitlab.com/api/v4/projects/demo/data/repository/archive.tar.gz" gitlab
+archive "git.sr.ht/~demo/data/archive/$rev.tar.gz" sourcehut
+archive "codeload.github.com/demo/data/tar.gz/$rev" github
+# Locking asks here first.
+mkdir -p "$www/github.com/demo/data/archive"
+echo "https://codeload.github.com/demo/data/tar.gz/$rev" \
+  >"$www/github.com/demo/data/archive/$rev.tar.gz.redirect"
+echo -n file >"$www/files.example.org/value"
+repo="$www/codeberg.org/demo/data.git"
+git init -q "$repo"
+echo git >"$repo/value"
+git -C "$repo" add value
+git -C "$repo" -c user.name=e2e -c user.email=e2e@example.org commit -qm data
+gitrev=$(git -C "$repo" rev-parse HEAD)
+# As GitLab does for a URL without `.git`. Only the first request is redirected.
+mkdir -p "$www/codeberg.org/demo/data/info"
+echo "https://codeberg.org/demo/data.git/info/refs?service=git-upload-pack" \
+  >"$www/codeberg.org/demo/data/info/refs.redirect"
+
+cd project || exit
+project=$(pwd -P)
+cat >flake.nix <<NIX
+{
+  inputs = {
+    hub = { url = "https://flakehub.com/f/demo/data/1.tar.gz"; flake = false; };
+    tarball = { url = "https://files.example.org/data.tar.gz"; flake = false; };
+    file = { url = "file+https://files.example.org/value"; flake = false; };
+    gitlab = { url = "gitlab:demo/data/$rev"; flake = false; };
+    sourcehut = { url = "sourcehut:~demo/data/$rev"; flake = false; };
+    github = { url = "github:demo/data/$rev"; flake = false; };
+    git = { url = "git+https://codeberg.org/demo/data?rev=$gitrev"; flake = false; };
+  };
+  outputs = { self, hub, tarball, file, gitlab, sourcehut, github, git }:
+    let
+      read = path: builtins.replaceStrings [ "\n" ] [ "" ] (builtins.readFile path);
+      # The same way for what the code itself fetches.
+      fetched = builtins.fetchTree {
+        type = "git";
+        url = "https://codeberg.org/demo/data";
+        rev = "$gitrev";
+        ref = "HEAD";
+        shallow = true;
+      };
+      package = derivation {
+        name = builtins.concatStringsSep "-"
+          ([ "from" (read file) ] ++ map (input: read "\${input}/value")
+            [ hub tarball gitlab sourcehut github git fetched ]);
+        system = "$system";
+        builder = "/never-built";
+      };
+    in {
+      packages.$system.default = package;
+      devShells.$system.default = package;
+    };
+}
+NIX
+export MISE_TRUSTED_CONFIG_PATHS="$project" MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION
+# Lock the archives behind these three, and then name them as Nix does: mise cannot
+# lock the last two yet, and FlakeHub's links need more of its answers.
+cp flake.nix ../good.nix
+gitlab="https://gitlab.com/api/v4/projects/demo%2Fdata/repository/archive.tar.gz?sha=$rev"
+sed -i.bak -e "s|https://flakehub.com/f/demo/data/1.tar.gz|https://api.flakehub.com/$hub|" -e "s|gitlab:demo/data/$rev|$gitlab|" \
+  -e "s|sourcehut:~demo/data/$rev|https://git.sr.ht/~demo/data/archive/$rev.tar.gz|" flake.nix
+rm flake.nix.bak
+assert_succeed "mise nix lock path:."
+jq --arg rev "$rev" '
+  def forge(kind; owner): {type: kind, owner: owner, repo: "data", rev: $rev} as $source
+    | .original = $source
+    | .locked = $source + {lastModified: 1000000000, narHash: .locked.narHash};
+  .nodes.hub.original.url = "https://flakehub.com/f/demo/data/1.tar.gz"
+    | .nodes.hub.locked += {rev: $rev, revCount: 1} | .nodes.gitlab |= forge("gitlab"; "demo") | .nodes.sourcehut |= forge("sourcehut"; "~demo")
+' flake.lock >../good.lock
+cp ../good.nix flake.nix
+cp ../good.lock flake.lock
+
+requests="cat ../proxy/requests"
+forget() {
+  rm -rf "$MISE_CACHE_DIR"
+  : >../proxy/requests
+  : >../proxy/headers
+}
+# Give the locked source of an input other attributes, with a jq program.
+change() {
+  jq "$1" ../good.lock >flake.lock
+  forget
+}
+from="from-file-hub-tarball-gitlab-sourcehut-github-git-git"
+
+# Not for an untrusted project.
+forget
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS= mise nix eval path:." "untrusted flake project"
+assert_empty "$requests"
+# The prompt never downloads.
+printf '[flake]\nshell = "default"\n' >mise.toml
+assert_contains "mise hook-env -s bash --force 2>&1" "mise install"
+assert_empty "$requests"
+rm mise.toml
+
+# Every kind works, and no host gets a login, though there is one for each.
+export MISE_NIX_TEST_PROXIED_INPUTS=1
+for host in "${hosts[@]}"; do
+  echo "machine $host login someone password hunter2"
+done >"$HOME/.netrc"
+chmod 600 "$HOME/.netrc"
+export MISE_NETRC=1 GITLAB_TOKEN=hunter2 MISE_GITLAB_TOKEN=hunter2 GITHUB_TOKEN=hunter2
+export MISE_GITHUB_TOKEN=hunter2 FORGEJO_TOKEN=hunter2 MISE_FORGEJO_TOKEN=hunter2 FLAKEHUB_TOKEN=hunter2
+assert_contains "mise nix eval path:." "$from"
+for url in "api.flakehub.com/$hub" "files.example.org/store/hub.tar.gz?signature=made-by-the-server" \
+  files.example.org/data.tar.gz files.example.org/value \
+  "gitlab.com/api/v4/projects/demo%2Fdata/repository/archive.tar.gz?sha=$rev" \
+  "git.sr.ht/~demo/data/archive/$rev.tar.gz" "codeload.github.com/demo/data/tar.gz/$rev" \
+  "codeberg.org/demo/data/info/refs?service=git-upload-pack"; do
+  assert_contains "$requests" "GET https://$url"
+done
+assert_contains "$requests" "POST https://codeberg.org/demo/data.git/git-upload-pack"
+assert_contains "cat ../proxy/headers" "host: codeberg.org"
+# Some hosts refuse a request that doesn't name its program.
+assert_contains "cat ../proxy/headers" "user-agent: mise/"
+assert_fail "grep -iE 'hunter2|c29tZW9uZT|^(proxy-)?authorization|token|cookie' ../proxy/headers"
+
+# Then nothing is downloaded again, and it works offline.
+: >../proxy/requests
+assert_contains "mise nix eval path:." "$from"
+assert_contains "MISE_OFFLINE=1 HTTPS_PROXY= mise nix eval path:." "$from"
+assert_empty "$requests"
+forget
+assert_fail_contains "MISE_OFFLINE=1 mise nix eval path:." "offline mode"
+assert_empty "$requests"
+
+# The other commands go the same way. The builder does not exist.
+for command in "nix build path:." "nix dev path:. -- true" "exec --flake=path:. -- true"; do
+  forget
+  assert_fail "mise $command"
+  assert_contains "$requests" "GET https://git.sr.ht/"
+done
+
+# Something else than the lock says is an error, for each way of downloading.
+other="sha256-$(printf 'A%.0s' {1..43})="
+for input in tarball gitlab git file; do
+  change ".nodes.$input.locked.narHash = \"$other\""
+  assert_fail_contains "mise nix eval path:. 2>&1" "mismatch"
+done
+change 'del(.nodes.tarball.locked.narHash)'
+assert_fail "mise nix eval path:."
+assert_empty "$requests"
+
+# Refused before there is a request.
+set_url() { change ".nodes.tarball |= (.locked.url = \"$1\" | .original.url = \"$1\")"; }
+for url in http://files.example.org/data.tar.gz https://someone:hunter2@files.example.org/data.tar.gz \
+  "https://files.example.org/data.tar.gz?token=hunter2" "https://127.0.0.1:$port/data.tar.gz" \
+  "https://localhost:$port/data.tar.gz" "https://[::ffff:127.0.0.1]:$port/data.tar.gz"; do
+  set_url "$url"
+  assert_fail "mise nix eval path:. >../output 2>&1"
+  assert_not_contains "cat ../output" "hunter2"
+  assert_not_contains "$requests" "data.tar.gz?"
+  assert_not_contains "$requests" "GET https://files.example.org/data.tar.gz"
+  assert_not_contains "$requests" "direct"
+done
+set_url "https://localhost:$port/data.tar.gz"
+assert_fail_contains "mise nix eval path:. 2>&1" "localhost has no public network address"
+set_url "https://files.example.org/data.tar.gz?token=hunter2"
+assert_fail_contains "mise nix eval path:. 2>&1" "flake input 'tarball'"
+
+# A redirect is checked like the first URL.
+cp ../good.lock flake.lock
+moved="$www/files.example.org/data.tar.gz.redirect"
+redirected() {
+  forget
+  echo "$1" >"$moved"
+  assert_fail "mise nix eval path:. >../output 2>&1"
+  assert_contains "cat ../output" "$2"
+  assert_not_contains "cat ../output" "hunter2"
+  assert_contains "$requests" "GET https://files.example.org/data.tar.gz"
+  assert_not_contains "$requests" "direct"
+}
+redirected "https://127.0.0.1:$port/x" "private network destination"
+redirected "https://169.254.169.254/latest/meta-data" "private network destination"
+redirected "https://localhost:$port/x" "no public network address"
+redirected "http://files.example.org/value" "not an HTTPS URL"
+redirected "https://someone:hunter2@files.example.org/value" "contains credentials"
+redirected "https://files.example.org/data.tar.gz" "too many redirects"
+rm "$moved"
+
+# Without the variable for tests, a proxy gets no such request, as mise can't see
+# what it connects to.
+unset MISE_NIX_TEST_PROXIED_INPUTS
+forget
+assert_fail_contains "mise nix eval path:. 2>&1" "through a proxy"
+assert_not_contains "$requests" "files.example.org"
+
+# GitHub still works through one.
+mkdir ../github
+cat >../github/flake.nix <<NIX
+{
+  inputs.github = { url = "github:demo/data/$rev"; flake = false; };
+  outputs = { self, github }: {
+    packages.$system.default = derivation {
+      name = "from-\${builtins.replaceStrings [ "\n" ] [ "" ] (builtins.readFile "\${github}/value")}";
+      system = "$system";
+      builder = "/never-built";
+    };
+  };
+}
+NIX
+jq '.nodes |= {github, root: {inputs: {github: "github"}}}' ../good.lock >../github/flake.lock
+cd ../github || exit
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+forget
+assert_contains "mise nix eval path:." "from-github"
+assert_contains "$requests" "codeload.github.com"
+
+# What the flake's own code fetches fails with the reason too.
+mkdir ../fetching
+cat >../fetching/flake.nix <<NIX
+{
+  outputs = { self }: {
+    packages.$system.default = derivation {
+      name = builtins.readFile (builtins.fetchTarball {
+        url = "https://localhost:$port/data.tar.gz";
+        sha256 = "$other";
+      } + "/value");
+      system = "$system";
+      builder = "/never-built";
+    };
+  };
+}
+NIX
+cd ../fetching || exit
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+assert_fail_contains "mise nix eval path:. 2>&1" "localhost has no public network address"

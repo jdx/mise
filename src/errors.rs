@@ -70,6 +70,13 @@ pub(crate) struct Unreachable;
 #[error("{0}")]
 pub(crate) struct NotKnown(pub(crate) String);
 
+/// Why the packages a tool needs can't be installed together on a platform. The tool has a
+/// build there, so it is not an [`Error::UnsupportedTarget`]: another version of a dependency,
+/// or a setting such as `CONDA_OVERRIDE_GLIBC`, can make it installable.
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub(crate) struct Unsolvable(pub(crate) String);
+
 /// Why a config file is refused, carried by [`Error::UntrustedConfig`] so the places that skip an
 /// untrusted config can say what to do about it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

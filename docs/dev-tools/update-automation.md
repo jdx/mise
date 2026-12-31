@@ -23,16 +23,19 @@ Prerequisites and safeguards:
   mergeable, so mise merges that pull request directly. If branch protection
   requires no status checks, that happens immediately; make your CI checks
   required so pull requests wait for them.
-- A breaking update split off by `breaking = "separate"` waits for review. Set
-  `automerge_breaking = true` next to `automerge = true`, under `[upgrade_prs]`
-  or on a group, to merge those once their required checks pass too.
+- A pull request with an update that its package manager's version rules call
+  breaking, such as a new major version, waits for review. Set
+  [`breaking`](/dev-tools/update-groups.html#breaking-updates) to keep those apart, so
+  that the group's other updates still merge. To merge them too, set
+  `automerge_breaking = true` next to `automerge = true`, under `[upgrade_prs]` or on a
+  group. mise cannot tell which tool versions are breaking, nor which releases are that
+  arrive with a lockfile refresh, so those do not wait.
 - [Fixup commits](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request) count as commits besides
   mise's, so a run that keeps them turns auto-merge off until a new update
   replaces them.
-- Removing `automerge = true` or setting `automerge = false` does not turn
-  auto-merge off on a pull request that already has it, because someone may
-  have enabled it manually. Turn it off on the pull request to hold it for
-  review.
+- When you remove `automerge = true`, or a pull request gets a breaking update, the
+  next run that takes its group turns auto-merge off. If someone turns it on after that,
+  it stays on, also when a later run changes the update.
 
 ### On GitLab {#auto-merge-gitlab}
 
@@ -77,7 +80,7 @@ chore(deps): update cargo dependencies
 Set `commit_message` under `[upgrade_prs]` or on an individual group to change
 it. It is a [Tera](/templates.html) template with three variables: `summary`
 (what mise changed, starting in lowercase), `group` (the group name), and
-`breaking` (`true` in a split-off breaking pull request):
+`breaking` (`true` in a pull request that `breaking = "separate"` or `"grouped"` splits off):
 
 ```toml [mise.toml]
 [upgrade_prs]
@@ -268,6 +271,7 @@ The fixes go in a pull request of their own, on another branch:
 | The group's regular updates   | `mise/upgrade-deps`                     |
 | Its security fixes            | `mise/upgrade-deps--security`           |
 | A breaking fix that was split | `mise/upgrade-deps--security--npm/vite` |
+| Breaking fixes that share one | `mise/upgrade-deps--security--breaking` |
 
 The branch is separate so that a fix can merge without the rest of the group,
 and so that neither run replaces what the other one opened. New ones get the

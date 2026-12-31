@@ -75,7 +75,7 @@ mod usage_spec;
 #[allow(dead_code)]
 pub mod workspace;
 
-pub(crate) use decl::TaskTomlBoolPresence;
+pub(crate) use decl::TaskBoolSources;
 use file_task::name_from_path;
 pub(crate) use file_task::{
     file_declares_secrets, file_has_decoded_template, file_may_declare_packages,
@@ -264,7 +264,7 @@ pub struct Task {
     /// as `overlay_env`.
     pub overlay_vars: Vec<(EnvDirective, PathBuf)>,
     /// Boolean fields explicitly present in a structured TOML task definition.
-    pub(crate) toml_bool_presence: TaskTomlBoolPresence,
+    pub(crate) bool_sources: TaskBoolSources,
     pub dir: Option<String>,
     /// `dir` is the output of a template render, not a template.
     ///
@@ -815,7 +815,7 @@ impl Default for Task {
             inherited_env: Default::default(),
             overlay_env: vec![],
             overlay_vars: vec![],
-            toml_bool_presence: Default::default(),
+            bool_sources: Default::default(),
             dir: None,
             dir_rendered: false,
             env_selection: None,

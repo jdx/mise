@@ -12,7 +12,7 @@ use super::super::{
 use super::{DevelopOptions, GoApprovals, Session, prepared, shared, signed_transport, slots};
 use crate::config::Config;
 use crate::flake::Notice;
-use crate::toolset::FlakeEnv;
+use crate::toolset::{FlakeEnv, FlakePosition};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{BuildError, DevShellEnv, DevShellPlan};
 use jdix_relocate::SharedObjects;
@@ -122,7 +122,7 @@ pub fn last_layer(
     };
     prepared::note_use(&path);
     record.note_build(root.path());
-    let notices = record.notices(&shell);
+    let mut notices = record.notices(&shell);
     let needs_warning = !record.separate.is_empty();
     // With `nix.local_builds` turned off, a shell that needed a local build is refused.
     let conditions = conditions(super::super::system()?, local_builds_enabled(false), None)?;
@@ -133,9 +133,10 @@ pub fn last_layer(
     let unchanged = record.is_unchanged(&shell) && same_conditions;
     let exact = unchanged && !record.needs_evaluation();
     let (attribute, dir) = (record.attribute.clone(), record.dir.clone());
-    let env = record.env(shell.position(selection));
-    // What is left out of it was said when it was prepared.
-    if let Some(left_out) = prepared::left_out(&attribute, &env.variables) {
+    let env = record.env(root.path(), shell.position(selection));
+    // What else is left out of it was said when it was prepared.
+    notices.extend(record.lost(&env));
+    if let Some(left_out) = prepared::left_out(&attribute, &env) {
         debug!("{left_out}");
     }
     Ok(Ok(LastLayer {
@@ -266,32 +267,32 @@ pub async fn prepare_layer(
                     "flake shell {} is the one prepared before",
                     closure.attribute
                 );
+                let position = prepared::position(last.dir(), &selected);
+                let env = last.env(root.path(), position);
                 if let Some(left_out) =
-                    prepared::left_out(&closure.attribute, last.variables()).map(Notice::from)
+                    prepared::left_out(&closure.attribute, &env).map(Notice::from)
                     && !crate::flake::already_shown(&left_out)
                 {
-                    // It was said when the shell was prepared.
-                    match record && !repeat {
-                        true => debug!("{}", left_out.text),
-                        false => warn!("{}", left_out.text),
-                    }
+                    say_left_out(&left_out, (record && !repeat).then_some(&last), &env);
                 }
+                let told = last.told_with(&env, separate::can_warn());
                 if last.is_unchanged(&shell)
                     && last.has_reads(&shell, &reads)
                     && last.separate == warnings
+                    && (!record || last.has_told(&told))
                 {
                     prepared::note_use(&path);
                 } else if record {
                     // Another edit can have got the slot meanwhile. Then its record stays.
                     let is_ours = || Ok(slots::is_filled(root.path(), last.slot(), &last.drv));
                     last.read_again(&shell, &source(reads)?, warnings)
+                        .with_told(told)
                         .save_with(&path, &shell, is_ours)
                         .wrap_err("recording the flake development shell")?;
                 }
                 let dir = last.dir().to_owned();
-                let position = prepared::position(&dir, &selected);
                 return Ok(FlakeLayer {
-                    env: Arc::new(last.env(position)),
+                    env: Arc::new(env),
                     hook: None,
                     functions: String::new(),
                     function_names: Vec::new(),
@@ -352,9 +353,9 @@ pub async fn prepare_layer(
                 (wanted.identity, wanted.inputs) = (&shared_identity, &shared_digest);
             }
             let made_before = record
-                && !repeat
-                && prepared::Prepared::load_for(&path, &shell)
-                    .is_some_and(|last| last.is_of_derivation(&closure.drv_path));
+                .then(|| prepared::Prepared::load_for(&path, &shell))
+                .flatten()
+                .filter(|last| last.is_of_derivation(&closure.drv_path));
             let mut tries = 0;
             let (hold, env) = loop {
                 let acquired = slots::acquire(root.path(), wanted, |inputs, fill| {
@@ -386,9 +387,15 @@ pub async fn prepare_layer(
                     &env.variables,
                     warnings.clone(),
                 )
-                .made_with(conditions.clone(), session.local_build()?)
-                .save_with(&path, &shell, || slots::claim(&hold, &wanted))
-                .wrap_err("recording the flake development shell")?;
+                .made_with(conditions.clone(), session.local_build()?);
+                let told = made_before.as_ref().unwrap_or(&saved).told_with(
+                    &saved.env(root.path(), FlakePosition::Top),
+                    separate::can_warn(),
+                );
+                let saved = saved
+                    .with_told(told)
+                    .save_with(&path, &shell, || slots::claim(&hold, &wanted))
+                    .wrap_err("recording the flake development shell")?;
                 // Another project's shell can have got the slot meanwhile. The
                 // command can use it, but the record needs one of its own.
                 tries += 1;
@@ -410,32 +417,30 @@ pub async fn prepare_layer(
             if hook && !runs_hook {
                 debug!("flake shell {} has no shellHook", closure.attribute);
             }
+            let dir = project.root.join(&project.flake_dir);
+            let layer = FlakeEnv {
+                root: dir.clone(),
+                shell: wanted.identity.to_string(),
+                variables: env.variables,
+                trusted: runs_hook,
+                inputs: hold.inputs().to_owned(),
+                position: prepared::position(&dir, &selected),
+            };
             if !runs_hook
                 && let Some(left_out) =
-                    prepared::left_out(&closure.attribute, &env.variables).map(Notice::from)
+                    prepared::left_out(&closure.attribute, &layer).map(Notice::from)
                 && !crate::flake::already_shown(&left_out)
             {
                 // A shell that is evaluated for every command gets here each time.
-                match made_before {
-                    true => debug!("{}", left_out.text),
-                    false => warn!("{}", left_out.text),
-                }
+                say_left_out(&left_out, made_before.as_ref().filter(|_| !repeat), &layer);
             }
             debug!(
                 "flake shell {} uses inputs in {}",
                 closure.attribute,
                 hold.inputs().display()
             );
-            let dir = project.root.join(&project.flake_dir);
-            let position = prepared::position(&dir, &selected);
             Ok(FlakeLayer {
-                env: Arc::new(FlakeEnv {
-                    root: dir.clone(),
-                    shell: wanted.identity.to_string(),
-                    variables: env.variables,
-                    trusted: runs_hook,
-                    position,
-                }),
+                env: Arc::new(layer),
                 hook: env.hook,
                 functions: env.functions,
                 function_names: env.function_names,
@@ -448,6 +453,16 @@ pub async fn prepare_layer(
         },
     )
     .await
+}
+
+/// Warn about what is left out of `env`. If the user was told when `last` was recorded, only
+/// about what was not left out then.
+fn say_left_out(all: &Notice, last: Option<&prepared::Prepared>, env: &FlakeEnv) {
+    match last.map(|last| last.lost(env)) {
+        None => warn!("{}", all.text),
+        Some(Some(lost)) => warn!("{}", lost.text),
+        Some(None) => debug!("{}", all.text),
+    }
 }
 
 /// Whether a shell with its own copy of all inputs could do without this error of one that

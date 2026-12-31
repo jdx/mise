@@ -92,6 +92,9 @@ pub struct BackendResolution {
     /// The backend was chosen by mise for this request, not by the user, so it
     /// is not recorded in the install manifest as the tool's backend.
     forced: bool,
+    /// The backend is the one an existing installation came from. `MISE_BACKENDS_*`
+    /// chooses what to install, so it does not change this.
+    recorded: bool,
 }
 
 impl BackendResolution {
@@ -99,6 +102,7 @@ impl BackendResolution {
         Self {
             explicit,
             forced: false,
+            recorded: false,
         }
     }
 
@@ -109,6 +113,7 @@ impl BackendResolution {
         Self {
             explicit: true,
             forced: true,
+            recorded: false,
         }
     }
 }
@@ -449,6 +454,20 @@ impl BackendArg {
         let resolution = BackendResolution::new(full.is_some());
         let (short, tool_name, opts) = parse_backend_components(&short, full.as_ref());
         Self::new_raw(short, full, tool_name, opts, resolution)
+    }
+
+    /// The backend `full` that an existing installation of `short` came from, whatever
+    /// the environment says `short` is now.
+    #[requires(!short.is_empty())]
+    pub(crate) fn recorded(short: String, full: String) -> Self {
+        let mut ba = Self::new(short, Some(full));
+        ba.resolution.recorded = true;
+        ba
+    }
+
+    /// Whether this names where an existing installation came from (see [`Self::recorded`]).
+    pub(crate) fn is_recorded(&self) -> bool {
+        self.resolution.recorded
     }
 
     pub(crate) fn new_raw(
@@ -1260,6 +1279,9 @@ impl BackendArg {
     }
 
     fn env_backend_override(&self) -> Option<String> {
+        if self.resolution.recorded {
+            return None;
+        }
         env_backend_override(&self.short)
     }
 
@@ -2092,6 +2114,9 @@ mod tests {
         assert_eq!(ba.env_backend_override().as_deref(), Some("pipx:legacy"));
         crate::env::set_var("MISE_BACKENDS_PYPI_ENV_OVERRIDE_REREAD", "pypi:current");
         assert_eq!(ba.env_backend_override().as_deref(), Some("pypi:current"));
+        let recorded = BackendArg::recorded(ba.short.clone(), "npm:recorded".into());
+        assert_eq!(recorded.env_backend_override(), None);
+        assert_eq!(recorded.full(), "npm:recorded");
         crate::env::remove_var("MISE_BACKENDS_PYPI_ENV_OVERRIDE_REREAD");
         crate::env::remove_var("MISE_BACKENDS_PIPX_ENV_OVERRIDE_REREAD");
         assert_eq!(ba.env_backend_override(), None);

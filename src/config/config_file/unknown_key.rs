@@ -12,6 +12,7 @@ use std::path::Path;
 use toml_edit::{Item, TableLike, Value};
 
 use super::diagnostic::Positions;
+use crate::config::schema;
 use crate::file::display_path;
 
 /// The key path serde skipped, as the table keys and array indices that lead to it.
@@ -64,11 +65,11 @@ impl<'a> UnknownKeys<'a> {
                 format!(":{line}:{column}")
             })
             .unwrap_or_default();
-        let suggestion = suggestion(segments)
-            .map(|key| format!(" (did you mean {key}?)"))
+        let hint = hint(segments)
+            .map(|hint| format!(" ({hint})"))
             .unwrap_or_default();
         format!(
-            "unknown field in {}{location}: {}{suggestion}",
+            "unknown field in {}{location}: {}{hint}",
             display_path(self.file),
             segments.join(".")
         )
@@ -111,11 +112,18 @@ impl<'a> UnknownKeys<'a> {
     }
 }
 
-/// The known key closest to the unknown one, among those its table may hold.
-fn suggestion(segments: &[String]) -> Option<&'static str> {
-    let (unknown, parent) = segments.split_last()?;
-    let parent: Vec<&str> = parent.iter().map(String::as_str).collect();
-    crate::fuzzy::nearest(unknown, crate::config::schema::known_keys(&parent))
+/// How to fix the unknown key: where a task key belongs, else the known key closest to it among
+/// those its table may hold.
+fn hint(segments: &[String]) -> Option<String> {
+    let path: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let (unknown, parent) = path.split_last()?;
+    if schema::is_task_only(&path) {
+        return Some(format!(
+            "task templates and defaults do not accept {unknown}; set it on the task"
+        ));
+    }
+    crate::fuzzy::nearest(unknown, schema::known_keys(parent))
+        .map(|key| format!("did you mean {key}?"))
 }
 
 #[cfg(test)]
@@ -179,6 +187,31 @@ mod tests {
         assert_eq!(
             keys.message(&["tool".to_string()]),
             "unknown field in mise.toml: tool (did you mean tools?)"
+        );
+    }
+
+    #[test]
+    fn says_where_a_task_key_belongs_that_a_template_cannot_set() {
+        for table in ["task_templates.x", "monorepo.task_defaults.x"] {
+            assert_eq!(
+                warn(&format!("[{table}]\nextends = \"y\"\n")),
+                [format!(
+                    "unknown field in mise.toml:2:1: {table}.extends (task templates and \
+                     defaults do not accept extends; set it on the task)"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn does_not_suggest_a_key_the_table_turns_off() {
+        assert_eq!(
+            warn("[task_templates.x]\nsecret = []\n"),
+            ["unknown field in mise.toml:2:1: task_templates.x.secret"]
+        );
+        assert_eq!(
+            warn("[task_templates.x]\ndepend = []\n"),
+            ["unknown field in mise.toml:2:1: task_templates.x.depend (did you mean depends?)"]
         );
     }
 

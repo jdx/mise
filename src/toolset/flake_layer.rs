@@ -9,11 +9,14 @@
 //! tools of global and other outer config, and below the project's own tools
 //! and every `[env]`.
 use jdx_err::Result;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::ToolSource;
+#[cfg(nix_store)]
+use crate::config::Settings;
 
 type EnvMap = BTreeMap<String, String>;
 
@@ -40,11 +43,112 @@ pub struct FlakeEnv {
     /// What stdenv setup exported, naming host-visible inputs.
     pub variables: EnvMap,
     /// Whether the command runs the shell's hook. Only then does the layer
-    /// apply variables that carry code (see [needs_hook]). Otherwise it is
+    /// apply all variables that carry code (see [needs_hook]). Otherwise it is
     /// data only.
     pub trusted: bool,
+    /// The directory in the Nix root that holds the shell's packages or lists them.
+    pub inputs: PathBuf,
     pub position: FlakePosition,
 }
+
+/// Where one language looks for its libraries. The layer applies these without the hook if
+/// each entry is in one of the shell's own packages: see [FlakeEnv::library_path]. Other
+/// programs of that language then load those too, some of them as they start.
+///
+/// Each is only a list of directories that `:` separates, so that every entry can be
+/// checked. `LD_LIBRARY_PATH` and the like are left out since they reach every program, and
+/// `PERLLIB` since nixpkgs doesn't set it. `NODE_PATH` and `LUA_PATH` never needed the hook.
+#[cfg(nix_store)]
+const LIBRARY_PATHS: &[&str] = &[
+    // nixpkgs' Ruby sets it to the gems among the packages.
+    "GEM_PATH",
+    // nixpkgs' Perl: the modules among them.
+    "PERL5LIB",
+    // nixpkgs' Python: the `site-packages` of each.
+    "PYTHONPATH",
+    // nixpkgs' R: the `library` of each. R replaces `%` and a letter in it.
+    "R_LIBS_SITE",
+    // nixpkgs' Ruby: the `lib` of each gem.
+    "RUBYLIB",
+];
+
+/// Variables with which the start-up of a language runs code from a place that nobody
+/// checked, so that they would get around the check of [LIBRARY_PATHS]. So do those that
+/// make a tool which comes with the language run a file, or name the pager, editor or
+/// browser of only that language. jdix doesn't list them. A `python3.withPackages` or a
+/// `bundlerEnv` of nixpkgs sets what it needs of these in its own programs, not in the shell.
+const LANGUAGE_STARTUP: &[&str] = &[
+    // The `sitecustomize` of nixpkgs' Python runs the `.pth` files in the first and takes
+    // the other two for where Python is.
+    "NIX_PYTHONPATH",
+    "NIX_PYTHONPREFIX",
+    "NIX_PYTHONEXECUTABLE",
+    // Python loads compiled modules from below the first, and its standard library from the
+    // second.
+    "PYTHONPYCACHEPREFIX",
+    "PYTHONPLATLIBDIR",
+    // Python's `sysconfig` runs a module of the first, and takes the second for the source it
+    // was built from. nixpkgs only sets `_PYTHON_SYSCONFIGDATA_NAME`, which is looked up as
+    // any other module.
+    "_PYTHON_SYSCONFIGDATA_PATH",
+    "_PYTHON_PROJECT_BASE",
+    // A debug build of Python imports it before anything else.
+    "PYTHON_PRESITE",
+    // On macOS, the virtual environment that Python starts in.
+    "PYTHONEXECUTABLE",
+    "__PYVENV_LAUNCHER__",
+    // Adds the working directory to where Perl looks for modules.
+    "PERL_USE_UNSAFE_INC",
+    // Options of `perl -d`, which can name a command, and of `perldoc`, and its pagers.
+    "PERLDB_OPTS",
+    "PERLDOC",
+    "PERLDOC_PAGER",
+    "PERLDOC_SRC_PAGER",
+    // RubyGems loads the first at every start of Ruby, the second in Bundler's program, and
+    // runs the third, a Gemfile, in every gem's program.
+    "BUNDLER_SETUP",
+    "BUNDLE_BIN_PATH",
+    "RUBYGEMS_GEMDEPS",
+    // The config of RubyGems can name another place for gems, whose plugins `gem` runs. irb
+    // runs the second as it starts.
+    "GEMRC",
+    "IRBRC",
+    // Where `ruby -S` finds programs, and Rake its tasks. The debugger runs the commands.
+    "RUBYPATH",
+    "RAKEOPT",
+    "RAKE_SYSTEM",
+    "RUBY_DEBUG_COMMANDS",
+    "RUBY_DEBUG_INIT_SCRIPT",
+    "RUBY_DEBUG_OPT",
+    "RI_PAGER",
+    "RUBY_PAGER",
+    // Node runs the compiled code there instead of the module it belongs to.
+    "NODE_COMPILE_CACHE",
+    // The start script of R sources a file below the first and puts the next two into
+    // `LD_LIBRARY_PATH`. `Rscript` starts the R in the last.
+    "R_ARCH",
+    "R_JAVA_LD_LIBRARY_PATH",
+    "R_LD_LIBRARY_PATH",
+    "RHOME",
+    // R runs the file at every start, even with `--vanilla`.
+    "R_TESTS",
+    // Options of `R CMD BATCH`, which can name another file to run.
+    "R_BATCH_OPTIONS",
+    // As `R_DEFAULT_PACKAGES` and `R_ENVIRON` in jdix's list, for `Rscript` and `R CMD`.
+    "R_SCRIPT_DEFAULT_PACKAGES",
+    "R_BUILD_ENVIRON",
+    "R_CHECK_ENVIRON",
+    // Makefiles for each package that R compiles.
+    "R_MAKEVARS_SITE",
+    "R_MAKEVARS_USER",
+    "R_BROWSER",
+    "R_PDFVIEWER",
+    // Options of `javac`, which can name a processor to run, and of the JVM that writes an
+    // AOT cache.
+    "JDK_AOT_VM_OPTIONS",
+    "JDK_JAVAC_OPTIONS",
+    "JSHELLEDITOR",
+];
 
 /// The directories mise keeps its config, trust records and tools under.
 /// `HOME` and `XDG_CONFIG_HOME` are in jdix's own list.
@@ -166,6 +270,8 @@ const SHELL_OWNED: &[&str] = &[
 ///
 /// This is no boundary against the flake's programs: they come first on
 /// `PATH`, and whoever runs one runs the flake's code.
+///
+/// [LIBRARY_PATHS] are among these, and [FlakeEnv::library_path] decides about them.
 fn needs_hook(name: &str, value: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     ["MISE_", "__MISE_", "__USAGE", "JDIX_"]
@@ -173,13 +279,13 @@ fn needs_hook(name: &str, value: &str) -> bool {
         .any(|prefix| upper.starts_with(prefix))
         || MISE_DIRS.contains(&upper.as_str())
         || CI_MARKERS.contains(&upper.as_str())
+        || LANGUAGE_STARTUP.contains(&upper.as_str())
         || mise_util::env::is_agent_signal(&upper)
         || jdix_core::carries_code(name, value)
 }
 
-/// The names of the variables that only a command with the shell's hook gets,
-/// for a warning or an approval. Those in [SHELL_OWNED] never apply, so they
-/// are left out.
+/// The names of the variables that carry code, for the approval of a hook, with which all
+/// of them apply. Those in [SHELL_OWNED] never do, so they are left out.
 #[cfg(nix_store)]
 pub(crate) fn held_back(variables: &EnvMap) -> Vec<&str> {
     variables
@@ -208,6 +314,76 @@ impl FlakeEnv {
         };
         let dir = crate::file::canonicalize_or_self(path.parent().unwrap_or(path));
         crate::config::is_global_config(path) || !roots.iter().any(|root| dir.starts_with(root))
+    }
+
+    /// What the layer sets `name` to, if it applies the shell's `value` for it.
+    fn applied<'a>(&self, name: &str, value: &'a str) -> Option<Cow<'a, str>> {
+        if SHELL_OWNED.contains(&name) {
+            None
+        } else if self.trusted || !needs_hook(name, value) {
+            Some(value.into())
+        } else {
+            self.library_path(name, value).map(Cow::from)
+        }
+    }
+
+    /// The names of the variables that only a command with the shell's hook gets, for a
+    /// warning.
+    #[cfg(nix_store)]
+    pub(crate) fn left_out(&self) -> Vec<&str> {
+        held_back(&self.variables)
+            .into_iter()
+            .filter(|name| self.applied(name, &self.variables[*name]).is_none())
+            .collect()
+    }
+
+    /// The directories of the [LIBRARY_PATHS] that the layer applies without the hook, for
+    /// whoever uses its environment again without this check.
+    #[cfg(nix_store)]
+    pub(crate) fn libraries(&self) -> Vec<PathBuf> {
+        if self.trusted {
+            return vec![];
+        }
+        LIBRARY_PATHS
+            .iter()
+            .filter_map(|name| self.library_path(name, self.variables.get(*name)?))
+            .flat_map(|value| value.split(':').map(PathBuf::from).collect::<Vec<_>>())
+            .collect()
+    }
+
+    /// The value of one of [LIBRARY_PATHS] with every link resolved, if each entry is in a
+    /// package of this shell. The project is trusted by now: there is no layer for one that
+    /// is not. But in paranoid mode's `config` category the user approves what a hook
+    /// applies, so there these need the hook too.
+    ///
+    /// This looks at the files as they are now, also for a shell that was recorded before.
+    #[cfg(nix_store)]
+    fn library_path(&self, name: &str, value: &str) -> Option<String> {
+        use crate::backend::nix_backend::flake::develop::Packages;
+        use std::path::Component;
+        if !LIBRARY_PATHS.contains(&name) || Settings::get().paranoid.config() {
+            return None;
+        }
+        let packages = Packages::of(&self.inputs).ok()?;
+        let resolve = |entry: &str| {
+            let entry = Path::new(entry);
+            // Before the file system is asked: the prompt must not wait for another one.
+            if !packages.contain(entry) || entry.components().any(|c| c == Component::ParentDir) {
+                return None;
+            }
+            let real = entry.canonicalize().ok()?;
+            let is_own = packages.contain(&real);
+            // A `:` in a name would make two entries of it.
+            let real = real.into_os_string().into_string().ok()?;
+            (is_own && !real.contains([':', '%'])).then_some(real)
+        };
+        let entries: Option<Vec<String>> = value.split(':').map(resolve).collect();
+        Some(entries?.join(":"))
+    }
+
+    #[cfg(not(nix_store))]
+    fn library_path(&self, _name: &str, _value: &str) -> Option<String> {
+        None
     }
 
     /// Tell a mise in the environment `env` that this explicit shell is in it
@@ -266,14 +442,13 @@ impl FlakeEnv {
         let variables: EnvMap = self
             .variables
             .iter()
-            .filter(|(name, value)| {
-                !SHELL_OWNED.contains(&name.as_str()) && (self.trusted || !needs_hook(name, value))
+            .filter_map(|(name, value)| {
+                Some((name.clone(), self.applied(name, value)?.into_owned()))
             })
-            .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
-        // jdix's policy knows only names, so name the plain numbers that
-        // [needs_hook] let through.
-        let numbers: Vec<&str> = variables
+        // jdix's policy knows only names, so name the plain numbers and the
+        // library paths that [Self::applied] let through.
+        let checked: Vec<&str> = variables
             .keys()
             .map(String::as_str)
             .filter(|name| jdix_core::is_code_bearing(name))
@@ -284,7 +459,7 @@ impl FlakeEnv {
             hook_path_prepend: None,
             hook_path_remove: None,
             hook_removed: &[],
-            policy: (!self.trusted).then_some(jdix_core::EnvPolicy::DenylistExcept(&numbers)),
+            policy: (!self.trusted).then_some(jdix_core::EnvPolicy::DenylistExcept(&checked)),
         };
         for (key, value) in jdix_env::dev_shell_layer(layer, &below)?.variables {
             if key == "PATH" {
@@ -356,6 +531,7 @@ mod tests {
                 ("XDG_DATA_DIRS", "/s/share"),
             ]),
             trusted: false,
+            inputs: PathBuf::from("/s"),
             position: FlakePosition::Top,
         }
     }
@@ -505,5 +681,256 @@ mod tests {
             assert!(!env.contains_key(name), "{name}");
         }
         Ok(())
+    }
+
+    /// A shell in a slot of its own Nix root, with packages in the slot and shared ones.
+    #[cfg(nix_store)]
+    struct Placed {
+        shell: FlakeEnv,
+        root: PathBuf,
+        _tmp: tempfile::TempDir,
+        _settings: crate::test::SettingsGuard,
+    }
+
+    #[cfg(nix_store)]
+    const OWN: &str = "runtime/l/00/r/ABCDEFGHIJ-own/lib";
+    #[cfg(nix_store)]
+    const SHARED: &str = "runtime/i/KLMNOPQRST-shared/lib";
+
+    #[cfg(nix_store)]
+    impl Placed {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            for dir in [
+                OWN,
+                SHARED,
+                "runtime/l/00/r/ABCDEFGHIJ-own/a:b",
+                "runtime/l/00/r/ABCDEFGHIJ-own/%V",
+                "runtime/l/00/new-x/ABCDEFGHIJ-own/lib",
+                "runtime/l/01/r/ABCDEFGHIJ-own/lib",
+                "runtime/i/ABCDEFGHIJ-other/lib",
+                "runtime/i/.jdix",
+                "store/00000000000000000000000000000000-tool/lib",
+                "project/lib",
+            ] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            std::fs::write(root.join("runtime/l/00/shared"), "KLMNOPQRST-shared\n").unwrap();
+            let mut shell = layer();
+            shell.inputs = root.join("runtime/l/00");
+            Self {
+                shell,
+                root,
+                _tmp: tmp,
+                _settings: crate::test::SettingsGuard::lock(),
+            }
+        }
+
+        fn at(&self, path: &str) -> String {
+            self.root.join(path).to_str().unwrap().to_string()
+        }
+
+        /// The variable `name` in the shell's environment, over one of the user's.
+        fn set(&mut self, name: &str, value: &str) -> Option<String> {
+            self.shell.variables.insert(name.into(), value.into());
+            let mut env = EnvMap::new();
+            let applied = self
+                .shell
+                .apply_variables(&mut env, &mut BTreeSet::new())
+                .map(|()| env.remove(name))
+                .unwrap();
+            let left_out = self.shell.left_out().contains(&name);
+            assert_eq!(applied.is_none(), left_out, "{name}={value}");
+            self.shell.variables.remove(name);
+            applied
+        }
+    }
+
+    #[cfg(nix_store)]
+    #[test]
+    fn library_paths_in_the_shells_packages_apply_without_the_hook() {
+        let mut placed = Placed::new();
+        let value = format!("{}:{}", placed.at(OWN), placed.at(SHARED));
+        for name in LIBRARY_PATHS {
+            assert_eq!(placed.set(name, &value).as_deref(), Some(&*value), "{name}");
+        }
+        // The user's own value is replaced, as with the hook.
+        placed
+            .shell
+            .variables
+            .insert("PYTHONPATH".into(), value.clone());
+        for trusted in [false, true] {
+            placed.shell.trusted = trusted;
+            let mut env = map(&[("PYTHONPATH", "/home/me/lib")]);
+            placed
+                .shell
+                .apply_variables(&mut env, &mut BTreeSet::new())
+                .unwrap();
+            assert_eq!(env["PYTHONPATH"], value);
+        }
+        // An approval of the hook still names them.
+        assert_eq!(held_back(&placed.shell.variables), ["PYTHONPATH"]);
+    }
+
+    #[cfg(nix_store)]
+    #[test]
+    fn a_library_path_with_any_other_entry_needs_the_hook() {
+        let mut placed = Placed::new();
+        let own = placed.at(OWN);
+        let link = |to: &str, name: &str| {
+            let link = placed.root.join("runtime/l/00/r/ABCDEFGHIJ-own").join(name);
+            std::os::unix::fs::symlink(placed.root.join(to), &link).unwrap();
+            link.to_str().unwrap().to_string()
+        };
+        let in_own = link(SHARED, "in");
+        std::os::unix::fs::symlink(&own, placed.root.join("project/link")).unwrap();
+        let refused = [
+            ("empty", String::new()),
+            ("relative", "lib".into()),
+            ("a link out", link("project/lib", "out")),
+            (
+                "a link to another shell's",
+                link("runtime/i/ABCDEFGHIJ-other/lib", "other"),
+            ),
+            (
+                "a link to a colon",
+                link("runtime/l/00/r/ABCDEFGHIJ-own/a:b", "colon"),
+            ),
+            (
+                "what R replaces",
+                placed.at("runtime/l/00/r/ABCDEFGHIJ-own/%V"),
+            ),
+            ("missing", format!("{own}/missing")),
+            ("up and back", format!("{own}/../lib")),
+            ("the project", placed.at("project/lib")),
+            ("a link in from the project", placed.at("project/link")),
+            (
+                "not of this shell",
+                placed.at("runtime/i/ABCDEFGHIJ-other/lib"),
+            ),
+            (
+                "another shell's",
+                placed.at("runtime/l/01/r/ABCDEFGHIJ-own/lib"),
+            ),
+            (
+                "unfinished",
+                placed.at("runtime/l/00/new-x/ABCDEFGHIJ-own/lib"),
+            ),
+            (
+                "another store",
+                placed.at("store/00000000000000000000000000000000-tool/lib"),
+            ),
+            ("no package", placed.at("runtime/l/00/r")),
+            ("the slot", placed.at("runtime/l/00")),
+            ("the list", placed.at("runtime/l/00/shared")),
+            ("all shared ones", placed.at("runtime/i")),
+            ("jdix's state", placed.at("runtime/i/.jdix")),
+            ("the root", placed.at("")),
+            ("home", "~/lib".into()),
+        ];
+        for (what, entry) in refused {
+            for value in [
+                entry.clone(),
+                format!("{own}:{entry}"),
+                format!("{entry}:{own}"),
+            ] {
+                assert_eq!(placed.set("PYTHONPATH", &value), None, "{what}: {value}");
+            }
+        }
+        // A link to another package of the shell is applied as where it leads.
+        let shared = placed.at(SHARED);
+        assert_eq!(placed.set("PYTHONPATH", &in_own), Some(shared));
+        // Looked up again each time.
+        assert!(placed.set("PYTHONPATH", &own).is_some());
+        std::fs::remove_dir(&own).unwrap();
+        assert_eq!(placed.set("PYTHONPATH", &own), None);
+    }
+
+    #[cfg(nix_store)]
+    #[test]
+    fn library_paths_need_an_approved_hook_in_paranoid_mode() {
+        use crate::config::settings::{SettingsExt, SettingsPartial};
+        use confique::Layer;
+        use mise_settings::Paranoid;
+        let mut placed = Placed::new();
+        let own = placed.at(OWN);
+        for (paranoid, applies) in [("config", false), ("true", false), ("plugins", true)] {
+            let mut partial = SettingsPartial::empty();
+            partial.paranoid = Some(paranoid.parse::<Paranoid>().unwrap());
+            Settings::reset(Some(partial));
+            let applied = placed.set("PYTHONPATH", &own).is_some();
+            assert_eq!(applied, applies, "{paranoid}");
+        }
+    }
+
+    #[test]
+    fn startup_code_of_a_language_needs_the_hook() {
+        let mut layer = layer();
+        // By name, so that none can get lost from the list.
+        for name in [
+            "R_TESTS",
+            "IRBRC",
+            "GEMRC",
+            "NODE_COMPILE_CACHE",
+            "NIX_PYTHONPATH",
+        ] {
+            assert!(LANGUAGE_STARTUP.contains(&name), "{name}");
+        }
+        for name in LANGUAGE_STARTUP {
+            assert!(needs_hook(name, "1"), "{name}");
+            // In a package of the shell or not: nothing checks what it leads to.
+            layer.variables.insert(name.to_string(), "/s/go".into());
+        }
+        // What the setup hooks of nixpkgs set in ordinary shells.
+        let ordinary = [
+            "PYTHONNOUSERSITE",
+            "PYTHONHASHSEED",
+            "DETERMINISTIC_BUILD",
+            "CC",
+            "_PYTHON_SYSCONFIGDATA_NAME",
+            "CLASSPATH",
+            "JAVA_HOME",
+            "NODE_PATH",
+            "TCLLIBPATH",
+        ];
+        for name in ordinary {
+            layer.variables.insert(name.into(), "1".into());
+        }
+        let mut env = EnvMap::new();
+        layer
+            .apply_variables(&mut env, &mut BTreeSet::new())
+            .unwrap();
+        for name in LANGUAGE_STARTUP {
+            assert!(!env.contains_key(*name), "{name}");
+        }
+        for name in ordinary {
+            assert_eq!(env[name], "1");
+        }
+    }
+
+    #[cfg(nix_store)]
+    #[test]
+    fn other_variables_that_name_a_package_need_the_hook() {
+        let mut placed = Placed::new();
+        let own = placed.at(OWN);
+        for name in [
+            "BASH_ENV",
+            "DYLD_LIBRARY_PATH",
+            "GEM_HOME",
+            "LD_LIBRARY_PATH",
+            "LD_PRELOAD",
+            "NODE_OPTIONS",
+            "PERL5OPT",
+            "PERLLIB",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "QT_PLUGIN_PATH",
+            "RUBYOPT",
+            "R_LIBS_USER",
+            "pythonpath",
+        ] {
+            assert_eq!(placed.set(name, &own), None, "{name}");
+        }
     }
 }

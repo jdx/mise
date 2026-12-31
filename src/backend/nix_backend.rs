@@ -546,6 +546,29 @@ impl Backend for NixBackend {
         Ok(output.lock())
     }
 
+    /// An entry from a pinned nixpkgs names its revision and a digest of what was selected
+    /// there, so evaluating that revision again gives the same entry. If the digest is wrong,
+    /// installs refuse the entry and `mise lock` corrects it. The signed catalog can supersede
+    /// its entries, so those are looked up again, which needs no evaluation.
+    #[cfg(nix_store)]
+    fn kept_lock_info(
+        &self,
+        tv: &ToolVersion,
+        platform: &str,
+        locked: &PlatformInfo,
+    ) -> Option<PlatformInfo> {
+        // The lockfile does not have the `build` option among those that an entry must match.
+        // With it, an entry that is not a build becomes one if the cache lost the package.
+        if may_build(tv).ok()? != catalog::is_build(Some(locked))
+            || self
+                .locked_entry_error(tv, platform, Some(locked))
+                .is_some()
+        {
+            return None;
+        }
+        catalog::unevaluated(locked)
+    }
+
     fn locked_entry_error(
         &self,
         _tv: &ToolVersion,
@@ -769,6 +792,75 @@ mod tests {
     }
 
     #[test]
+    fn only_a_complete_entry_from_nixpkgs_is_kept_without_evaluation() {
+        use confique::Layer;
+        let _guard = crate::test::SettingsGuard::lock();
+        // Another test sets the variables that choose the index and nixpkgs.
+        let _env = mise_util::testing::EnvVarGuard::new();
+        let mut settings = crate::config::settings::SettingsPartial::empty();
+        settings.experimental = Some(true);
+        Settings::reset(Some(settings));
+        let backend = NixBackend::from_arg("nix:sample".into());
+        let tv = |build: bool| {
+            let mut options = crate::toolset::ToolVersionOptions::default();
+            if build {
+                options.opts.insert("build".into(), true.into());
+            }
+            let request = crate::toolset::ToolRequest::new_with_options(
+                Arc::new("nix:sample".into()),
+                "1.0",
+                options,
+                crate::toolset::ToolSource::Argument,
+            )
+            .unwrap();
+            ToolVersion::new(request, "1.0".into())
+        };
+        let digest = "0".repeat(64);
+        let source = nixpkgs::source_hash().unwrap();
+        let checksum = hex::encode(nixpkgs::digest(&source).unwrap());
+        let source = nixpkgs::locked_source(&source).unwrap();
+        let entry = |prefix: &str| PlatformInfo {
+            url: source.url(),
+            checksum: Some(format!("sha256:{checksum}")),
+            nix_record: Some(format!("{prefix}{digest}")),
+            ..Default::default()
+        };
+        let kept = |build, info: &PlatformInfo| {
+            (backend.kept_lock_info(&tv(build), "macos-arm64", info)).map(|kept| kept.nix_record)
+        };
+        let (signed, built) = (
+            entry("nixpkgs-v1-sha256:"),
+            entry("nixpkgs-build-v1-sha256:"),
+        );
+        assert_eq!(kept(false, &signed), Some(signed.nix_record.clone()));
+        assert_eq!(kept(true, &built), Some(built.nix_record.clone()));
+        // The `build` option changed.
+        assert_eq!(kept(true, &signed), None);
+        assert_eq!(kept(false, &built), None);
+        // The signed catalog can have another record by now.
+        assert_eq!(kept(false, &entry("v1-sha256:")), None);
+        // An incomplete entry, or one that no install accepts.
+        let changed = |change: fn(&mut PlatformInfo)| {
+            let mut info = signed.clone();
+            change(&mut info);
+            kept(false, &info)
+        };
+        assert_eq!(changed(|info| info.nix_record = None), None);
+        assert_eq!(changed(|info| info.checksum = None), None);
+        assert_eq!(
+            changed(|info| info.checksum = Some(format!("sha256:{}", "0".repeat(64)))),
+            None
+        );
+        assert_eq!(
+            changed(|info| info.url = Some("https://example.invalid/nixpkgs".into())),
+            None
+        );
+        assert_eq!(changed(|info| info.nix_man = Some("wrong".into())), None);
+        // There is no such package for this platform.
+        assert!((backend.kept_lock_info(&tv(false), "windows-x64", &signed)).is_none());
+    }
+
+    #[test]
     fn only_accepts_the_indexed_narinfo() {
         let output = Output::lookup("jq", "linux-x64").unwrap();
         assert!(output.check_lock(None).is_err());
@@ -776,8 +868,15 @@ mod tests {
         output.check_lock(Some(&lock)).unwrap();
         lock.url = None;
         output.check_lock(Some(&lock)).unwrap();
+        for record in [None, Some(format!("v1-sha256:{}", "0".repeat(64)))] {
+            lock.nix_record = record;
+            let error = output.check_lock(Some(&lock)).unwrap_err().to_string();
+            assert!(error.contains("run `mise lock nix:jq`"), "{error}");
+        }
+        lock = output.lock();
         lock.checksum = Some(format!("sha256:{}", "0".repeat(64)));
-        assert!(output.check_lock(Some(&lock)).is_err());
+        let error = output.check_lock(Some(&lock)).unwrap_err().to_string();
+        assert!(error.contains("run `mise lock nix:jq`"), "{error}");
         lock = output.lock();
         lock.url = Some("https://example.invalid/cache".into());
         assert!(output.check_lock(Some(&lock)).is_err());
