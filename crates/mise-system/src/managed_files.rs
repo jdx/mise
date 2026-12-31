@@ -1,9 +1,12 @@
-pub use mise_config::managed_files::{ManagedDirectoryTomlConfig, ManagedFileTomlConfig, OnChange};
+pub use mise_config::managed_files::{
+    Acl, AclAccess, ManagedDirectoryTomlConfig, ManagedFileTomlConfig, OnChange,
+};
 use std::fs;
+#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use std::collections::HashSet;
 
 use indexmap::IndexMap;
@@ -18,6 +21,9 @@ pub use mise_bootstrap::ManagedFilePhase;
 
 pub use mise_bootstrap::ManagedState;
 
+#[cfg(windows)]
+mod windows;
+
 #[derive(Clone, Debug)]
 pub struct ManagedFileRequest {
     pub phase: ManagedFilePhase,
@@ -27,6 +33,8 @@ pub struct ManagedFileRequest {
     pub group: Option<String>,
     /// `None` only for a metadata-only file that leaves its mode unmanaged.
     pub mode: Option<u32>,
+    /// The complete access list on Windows, where `group` and `mode` are not used.
+    pub acl: Option<Acl>,
     pub state: ManagedState,
     pub replace: bool,
     pub notify: Vec<String>,
@@ -68,6 +76,8 @@ pub struct ManagedDirectoryRequest {
     pub owner: Option<String>,
     pub group: Option<String>,
     pub mode: u32,
+    /// The complete access list on Windows, where `group` and `mode` are not used.
+    pub acl: Option<Acl>,
     pub state: ManagedState,
     pub recursive: bool,
     pub replace: bool,
@@ -86,6 +96,8 @@ pub(crate) enum PrivilegedAction {
         owner: Option<String>,
         group: Option<String>,
         mode: u32,
+        #[serde(default)]
+        acl: Option<Acl>,
         replace: bool,
     },
     /// Put a marked block in a file mise does not own: read the file, splice
@@ -98,6 +110,8 @@ pub(crate) enum PrivilegedAction {
         owner: Option<String>,
         group: Option<String>,
         mode: Option<u32>,
+        #[serde(default)]
+        acl: Option<Acl>,
     },
     RemoveFile {
         path: PathBuf,
@@ -109,12 +123,16 @@ pub(crate) enum PrivilegedAction {
         owner: Option<String>,
         group: Option<String>,
         mode: Option<u32>,
+        #[serde(default)]
+        acl: Option<Acl>,
     },
     CreateDirectory {
         path: PathBuf,
         owner: Option<String>,
         group: Option<String>,
         mode: u32,
+        #[serde(default)]
+        acl: Option<Acl>,
         replace: bool,
     },
     RemoveDirectory {
@@ -147,7 +165,18 @@ pub(crate) enum PrivilegedAction {
 
 /// The current state of a resource that only root can inspect, in a plan
 /// that may not ask for a password.
-pub const NEEDS_SUDO: &str = "unknown (needs sudo)";
+pub const NEEDS_SUDO: &str = if cfg!(windows) {
+    "unknown (needs administrator)"
+} else {
+    "unknown (needs sudo)"
+};
+
+/// How a dry run marks a change the current user cannot make.
+const WITH_ELEVATION: &str = if cfg!(windows) {
+    "as administrator"
+} else {
+    "with sudo"
+};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct PrivilegedPlan {
@@ -245,6 +274,8 @@ struct PrivilegedPathInspection {
     owner: Option<String>,
     group: Option<String>,
     mode: Option<u32>,
+    #[serde(default)]
+    acl: Option<Acl>,
     check_metadata: bool,
     /// Whether a change made as root must reach the path without following
     /// untrusted parent symlinks; see [`untrusted_parent_symlink`].
@@ -383,7 +414,7 @@ pub fn prepare_requests_from_config(
     Ok((files, directories))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn ignore_unsupported_account_principals(
     _config: &Config,
     _files: &mut [ManagedFileRequest],
@@ -391,7 +422,7 @@ fn ignore_unsupported_account_principals(
 ) {
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn ignore_unsupported_account_principals(
     config: &Config,
     files: &mut [ManagedFileRequest],
@@ -408,7 +439,7 @@ fn ignore_unsupported_account_principals(
     clear_ignored_principals(files, directories, &users, &groups);
 }
 
-#[cfg(any(not(any(target_os = "linux", target_os = "macos")), test))]
+#[cfg(any(not(any(target_os = "linux", target_os = "macos", windows)), test))]
 fn clear_ignored_principals(
     files: &mut [ManagedFileRequest],
     directories: &mut [ManagedDirectoryRequest],
@@ -794,6 +825,7 @@ impl ManagedFileRequest {
             content: Some(content),
             owner,
             group,
+            acl: None,
             state: ManagedState::Present,
             replace: false,
             notify: vec![],
@@ -820,6 +852,15 @@ impl ManagedFileRequest {
             && config.content.is_none();
         if metadata_only {
             validate_metadata_only(&path, &config)?;
+        }
+        if config.state == ManagedState::Present {
+            validate_platform_permissions(
+                "files",
+                &path,
+                config.mode.is_some(),
+                config.group.is_some(),
+                config.acl.as_ref(),
+            )?;
         }
         let owner = nonempty("owner", config.owner)?;
         let group = nonempty("group", config.group)?;
@@ -909,6 +950,7 @@ impl ManagedFileRequest {
             owner,
             group,
             mode,
+            acl: config.acl,
             state,
             replace: config.replace,
             notify: config.notify,
@@ -976,6 +1018,7 @@ impl ManagedFileRequest {
             .with_needs_sudo(needs_sudo))
     }
 
+    #[cfg(unix)]
     fn batch_change(&self, plan: &ResourcePlan) -> Result<BatchChange> {
         let removes = plan.action == ResourceAction::Remove;
         Ok(BatchChange {
@@ -1033,9 +1076,13 @@ impl ManagedFileRequest {
         })
     }
 
-    #[cfg(not(unix))]
-    fn needs_sudo_in_own_directory(&self, _action: ResourceAction) -> Result<bool> {
-        Ok(false)
+    #[cfg(windows)]
+    fn batch_change(&self, plan: &ResourcePlan) -> Result<BatchChange> {
+        Ok(BatchChange {
+            request: self.inspection_request(),
+            inspection: self.inspection.clone().unwrap_or(PathInspection::Missing),
+            needs_sudo: plan.needs_sudo,
+        })
     }
 
     fn inspection_request(&self) -> PrivilegedPathInspection {
@@ -1047,6 +1094,7 @@ impl ManagedFileRequest {
             owner: self.owner.clone(),
             group: self.group.clone(),
             mode: self.mode,
+            acl: self.acl.clone(),
             check_metadata: self.state == ManagedState::Present,
             check_parent_symlinks: true,
             directory: false,
@@ -1063,10 +1111,17 @@ impl ManagedFileRequest {
         }
     }
 
+    /// Fail for a target this user may not read, which only a preview leaves uninspected on
+    /// Unix.
+    fn refuse_uninspected(&self) -> Result<()> {
+        refuse_uninspected(self.inspection.as_ref(), &self.path)
+    }
+
     fn operation(&self) -> Result<Option<PrivilegedAction>> {
         match self.plan()?.action {
             ResourceAction::Noop => return Ok(None),
             ResourceAction::Unknown => {
+                self.refuse_uninspected()?;
                 if let Some(reason) = self.refusal() {
                     bail!(
                         "refusing to {} {}: {reason}",
@@ -1107,6 +1162,7 @@ impl ManagedFileRequest {
                 owner: self.owner.clone(),
                 group: self.group.clone(),
                 mode: self.mode,
+                acl: self.acl.clone(),
             },
             (ManagedState::Present, Some(content), None) => PrivilegedAction::WriteFile {
                 path: self.path.clone(),
@@ -1114,6 +1170,7 @@ impl ManagedFileRequest {
                 owner: self.owner.clone(),
                 group: self.group.clone(),
                 mode: self.mode.unwrap_or(DEFAULT_FILE_MODE),
+                acl: self.acl.clone(),
                 replace: self.replace,
             },
             (ManagedState::Present, None, _) => PrivilegedAction::SetFileMetadata {
@@ -1121,6 +1178,7 @@ impl ManagedFileRequest {
                 owner: self.owner.clone(),
                 group: self.group.clone(),
                 mode: self.mode,
+                acl: self.acl.clone(),
             },
             (ManagedState::Absent, _, _) => PrivilegedAction::RemoveFile {
                 path: self.path.clone(),
@@ -1130,6 +1188,34 @@ impl ManagedFileRequest {
 }
 
 const DEFAULT_FILE_MODE: u32 = 0o644;
+
+/// Refuse the permission keys this platform has no equivalent for. Ignoring one could leave a
+/// file open that the config closes.
+fn validate_platform_permissions(
+    section: &str,
+    path: &Path,
+    mode: bool,
+    group: bool,
+    acl: Option<&Acl>,
+) -> Result<()> {
+    let label = format!("[bootstrap.{section}].\"{}\"", path.display());
+    if acl.is_some_and(Acl::is_empty) {
+        bail!("{label}: acl must name at least one account");
+    }
+    if acl.is_some() && !cfg!(windows) {
+        bail!(
+            "{label}: acl works only on Windows; set mode, owner, and group, or os = \"windows\" for a Windows path"
+        );
+    }
+    for (declared, key) in [(mode, "mode"), (group, "group")] {
+        if declared && cfg!(windows) {
+            bail!(
+                "{label}: Windows has no {key}; list the accounts that may access it in acl, or set os = \"unix\""
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Check a `block` entry and turn its body into the entry's content, so the
 /// rest of the file pipeline sees a file with content to compare and write.
@@ -1167,9 +1253,13 @@ fn block_edit(path: &Path, config: &mut ManagedFileTomlConfig) -> Result<Option<
 /// declares, so it must declare some, and must not ask for anything that
 /// would write or replace the file.
 fn validate_metadata_only(path: &Path, config: &ManagedFileTomlConfig) -> Result<()> {
-    if config.mode.is_none() && config.owner.is_none() && config.group.is_none() {
+    if config.mode.is_none()
+        && config.owner.is_none()
+        && config.group.is_none()
+        && config.acl.is_none()
+    {
         bail!(
-            "[bootstrap.files].\"{}\": present files require source, content, or at least one of mode, owner, or group",
+            "[bootstrap.files].\"{}\": present files require source, content, or at least one of mode, owner, group, or acl",
             path.display()
         );
     }
@@ -1208,6 +1298,16 @@ fn resolve_source_path(base: &Path, source: &str) -> PathBuf {
 }
 
 impl ManagedDirectoryRequest {
+    /// Whether applying it puts a directory in the place of a link or file.
+    fn replaces_other_type(&self) -> bool {
+        self.state == ManagedState::Present
+            && self.replace
+            && matches!(
+                &self.inspection,
+                Some(PathInspection::Present { kind, .. }) if *kind != ManagedPathKind::Directory
+            )
+    }
+
     /// A directory another bootstrap section needs, such as `~/.ssh` for `[bootstrap.ssh]`.
     pub(crate) fn generated(
         path: PathBuf,
@@ -1222,6 +1322,7 @@ impl ManagedDirectoryRequest {
             owner,
             group,
             mode,
+            acl: None,
             state: ManagedState::Present,
             recursive: false,
             replace: false,
@@ -1243,12 +1344,22 @@ impl ManagedDirectoryRequest {
                 path.display()
             );
         }
+        if config.state == ManagedState::Present {
+            validate_platform_permissions(
+                "directories",
+                &path,
+                config.mode.is_some(),
+                config.group.is_some(),
+                config.acl.as_ref(),
+            )?;
+        }
         Ok(Self {
             path: path.clone(),
             phase: config.phase,
             owner: nonempty("owner", config.owner)?,
             group: nonempty("group", config.group)?,
             mode: parse_mode(config.mode.as_deref(), 0o755)?,
+            acl: config.acl,
             state: config.state,
             recursive: config.recursive,
             replace: config.replace,
@@ -1268,6 +1379,7 @@ impl ManagedDirectoryRequest {
             .with_needs_sudo(needs_sudo))
     }
 
+    #[cfg(unix)]
     fn batch_change(&self, plan: &ResourcePlan) -> Result<BatchChange> {
         let creates = plan.action == ResourceAction::Create;
         let present = self.state == ManagedState::Present;
@@ -1320,9 +1432,13 @@ impl ManagedDirectoryRequest {
             || entry.mode & 0o400 == 0)
     }
 
-    #[cfg(not(unix))]
-    fn needs_sudo_in_own_directory(&self) -> Result<bool> {
-        Ok(false)
+    #[cfg(windows)]
+    fn batch_change(&self, plan: &ResourcePlan) -> Result<BatchChange> {
+        Ok(BatchChange {
+            request: self.inspection_request(),
+            inspection: self.inspection.clone().unwrap_or(PathInspection::Missing),
+            needs_sudo: plan.needs_sudo,
+        })
     }
 
     fn inspection_request(&self) -> PrivilegedPathInspection {
@@ -1333,6 +1449,7 @@ impl ManagedDirectoryRequest {
             owner: self.owner.clone(),
             group: self.group.clone(),
             mode: Some(self.mode),
+            acl: self.acl.clone(),
             check_metadata: self.state == ManagedState::Present,
             check_parent_symlinks: true,
             directory: true,
@@ -1351,6 +1468,7 @@ impl ManagedDirectoryRequest {
 
     fn operation(&self) -> Result<Option<PrivilegedAction>> {
         let action = self.plan()?.action;
+        refuse_uninspected(self.inspection.as_ref(), &self.path)?;
         if action == ResourceAction::Unknown
             && let Some(PathInspection::UntrustedParent { symlink }) = &self.inspection
         {
@@ -1382,6 +1500,7 @@ impl ManagedDirectoryRequest {
                 owner: self.owner.clone(),
                 group: self.group.clone(),
                 mode: self.mode,
+                acl: self.acl.clone(),
                 replace: self.replace,
             },
             ManagedState::Absent => PrivilegedAction::RemoveDirectory {
@@ -1421,6 +1540,7 @@ impl PrivilegedPlan {
     }
 }
 
+#[cfg(unix)]
 /// One change of a batch, as [`runs_with_sudo`] sees it.
 #[derive(Clone, Debug)]
 struct BatchChange {
@@ -1449,6 +1569,7 @@ struct BatchChange {
     needs_sudo_in_own_directory: bool,
 }
 
+#[cfg(unix)]
 /// Which of one batch's changes, in apply order, go through sudo: the first
 /// that needs it and every change after it, which
 /// [`PrivilegedPlan::apply_until_elevation_required`] sends to the privileged
@@ -1488,6 +1609,41 @@ fn runs_with_sudo(changes: &[BatchChange]) -> Vec<bool> {
         .collect()
 }
 
+/// One change of a batch, as [`runs_with_sudo`] sees it.
+#[cfg(windows)]
+struct BatchChange {
+    request: PrivilegedPathInspection,
+    inspection: PathInspection,
+    /// Whether this user is refused the change, judged by what is on disk now.
+    needs_sudo: bool,
+}
+
+/// Which of one batch's changes this user is refused, and every change after the first of them.
+/// Each is judged with the directories that earlier changes create, and with the access lists
+/// they set.
+#[cfg(windows)]
+fn runs_with_sudo(changes: &[BatchChange]) -> Vec<bool> {
+    if crate::windows_security::is_elevated() {
+        return vec![false; changes.len()];
+    }
+    let mut planned = windows::PlannedDirectories::default();
+    let mut refused = false;
+    changes
+        .iter()
+        .map(|change| {
+            refused |=
+                windows::change_needs_elevation(&change.request, &change.inspection, &planned)
+                    .unwrap_or_else(|error| {
+                        debug!("cannot predict a change in its batch: {error}");
+                        change.needs_sudo
+                    });
+            planned.add(&change.request, &change.inspection);
+            refused
+        })
+        .collect()
+}
+
+#[cfg(unix)]
 /// A directory an earlier change in the batch creates or changes as the
 /// user, as that change leaves it.
 #[derive(Clone, Copy, Debug)]
@@ -1498,6 +1654,7 @@ struct PlannedDirectory<P> {
     created: bool,
 }
 
+#[cfg(unix)]
 /// The deepest of `directories` above a path, from [`planned_parent`].
 #[derive(Clone, Copy, Debug)]
 struct PlannedParent {
@@ -1512,6 +1669,7 @@ struct PlannedParent {
     missing_below: bool,
 }
 
+#[cfg(unix)]
 impl PlannedParent {
     /// Whether its owner can make a change that needs `access` on the
     /// parent directory, for a directory when `directory`.
@@ -1531,6 +1689,7 @@ impl PlannedParent {
     }
 }
 
+#[cfg(unix)]
 /// The mode a directory gets when apply creates it along the way to another:
 /// `0777` less the umask. Linux reports the umask without changing it;
 /// elsewhere mise assumes it leaves the owner's bits, as nearly all do.
@@ -1547,6 +1706,7 @@ fn implicit_directory_mode() -> u32 {
     0o777 & !umask
 }
 
+#[cfg(unix)]
 /// The deepest of `directories` above `path`, if any.
 fn planned_parent<P: AsRef<Path>>(
     path: &Path,
@@ -1582,6 +1742,7 @@ fn planned_parent<P: AsRef<Path>>(
         })
 }
 
+#[cfg(unix)]
 /// The permission bits the owner needs on a parent directory for apply to
 /// change an entry in it: write to add or remove one, read too for a file
 /// write, which opens the parent to sync it, and search, plus what the
@@ -1593,6 +1754,7 @@ fn parent_access(directory: bool, write: bool, adds_or_removes: bool) -> u32 {
     search | write | add
 }
 
+#[cfg(unix)]
 /// The permission bits [`open_or_create_directory_tree`] needs on each
 /// directory it passes: search on Linux, where it opens them with `O_PATH`,
 /// and read too elsewhere, where it opens them for reading.
@@ -1842,7 +2004,7 @@ pub(crate) fn apply_labeled(
         for (action, needs_sudo) in plan.actions.iter().zip(predicted_sudo) {
             let description = action.description();
             if needs_sudo && elevate {
-                miseprintln!("would {description} (with sudo)");
+                miseprintln!("would {description} ({WITH_ELEVATION})");
             } else {
                 miseprintln!("would {description}");
             }
@@ -1912,6 +2074,7 @@ impl PrivilegedPlan {
     /// [`Self::run`], given what plans predict for each action
     /// ([`runs_with_sudo`]), which also knows the changes that need sudo only
     /// because the user is refused once they are tried.
+    #[cfg(unix)]
     pub(crate) fn run_predicted(self, predicted_sudo: &[bool]) -> Result<()> {
         // When a change is known to need root, find out whether the
         // privileged helper will run before changing anything as the user: a
@@ -1930,8 +2093,33 @@ impl PrivilegedPlan {
         let (program, args) = helper_command()?;
         crate::sudo::run_with_input(&program, &args, &input)
     }
+
+    /// [`Self::run`], given which actions plans predict this user is refused. Then nothing is
+    /// changed: Windows has no `sudo` to retry them with.
+    #[cfg(windows)]
+    pub(crate) fn run_predicted(self, predicted_refusals: &[bool]) -> Result<()> {
+        let refused = self
+            .actions
+            .iter()
+            .zip(predicted_refusals)
+            .find_map(|(action, refused)| refused.then_some(action));
+        if let Some(action) = refused {
+            bail!(
+                "cannot {}: {}",
+                action.description(),
+                windows::ELEVATION_HINT
+            );
+        }
+        for action in &self.actions {
+            action
+                .apply()
+                .map_err(|error| windows::explain_refusal(error, &action.description()))?;
+        }
+        Ok(())
+    }
 }
 
+#[cfg(unix)]
 impl PrivilegedPlan {
     /// Whether some action is known to need root after an earlier one would
     /// change something as the user. With nothing before it, the helper run
@@ -1957,6 +2145,7 @@ impl PrivilegedPlan {
 }
 
 /// The command [`PrivilegedPlan::run`] elevates to apply its plan.
+#[cfg(unix)]
 fn helper_command() -> Result<(String, Vec<String>)> {
     let executable = std::env::current_exe()?.to_string_lossy().to_string();
     let args = [
@@ -1989,6 +2178,7 @@ impl SystemFile {
                 owner: Some(owner.to_string()),
                 group: Some(group.to_string()),
                 mode: Some(mode),
+                acl: None,
                 state: ManagedState::Present,
                 replace: false,
                 notify: vec![],
@@ -2061,7 +2251,6 @@ pub enum PlannedPrincipals {
     CheckedByFilesStep,
 }
 
-#[cfg(unix)]
 pub fn validate_principals(
     files: &[ManagedFileRequest],
     directories: &[ManagedDirectoryRequest],
@@ -2080,7 +2269,6 @@ pub fn validate_principals(
 /// Refuse owners and groups that name a `[bootstrap.users]` or
 /// `[bootstrap.groups]` entry that is absent or cannot be converged, before
 /// any step runs. Whether other names exist is left to the files step.
-#[cfg(unix)]
 pub fn validate_account_principals(
     files: &[ManagedFileRequest],
     directories: &[ManagedDirectoryRequest],
@@ -2088,16 +2276,6 @@ pub fn validate_account_principals(
     allow_pending_accounts: bool,
 ) -> Result<()> {
     missing_principals(files, directories, accounts, allow_pending_accounts).map(|_| ())
-}
-
-#[cfg(not(unix))]
-pub fn validate_account_principals(
-    files: &[ManagedFileRequest],
-    directories: &[ManagedDirectoryRequest],
-    accounts: Option<&super::accounts::AccountRequests>,
-    allow_pending_accounts: bool,
-) -> Result<()> {
-    validate_principals(files, directories, accounts, allow_pending_accounts)
 }
 
 /// An all-digit owner or group that no account can have is never made usable
@@ -2209,7 +2387,6 @@ fn missing_principals(
     Ok(missing)
 }
 
-#[cfg(unix)]
 fn check_principals(
     files: &[ManagedFileRequest],
     directories: &[ManagedDirectoryRequest],
@@ -2231,17 +2408,6 @@ fn check_principals(
             Ok(())
         }
     }
-}
-
-#[cfg(not(unix))]
-fn check_principals(
-    files: &[ManagedFileRequest],
-    directories: &[ManagedDirectoryRequest],
-    accounts: Option<&super::accounts::AccountRequests>,
-    allow_pending_accounts: bool,
-    _missing: MissingPrincipals,
-) -> Result<()> {
-    validate_principals(files, directories, accounts, allow_pending_accounts)
 }
 
 /// Check that the account `name` exists, or, with `allow_pending_accounts`,
@@ -2340,17 +2506,39 @@ fn group_must_exist(
     }
 }
 
-#[cfg(not(unix))]
-pub fn validate_principals(
+/// The owners and `acl` accounts that managed entries name but that Windows does not know, one
+/// message each. mise creates no accounts on Windows, so none is pending.
+#[cfg(windows)]
+fn missing_principals(
     files: &[ManagedFileRequest],
     directories: &[ManagedDirectoryRequest],
     _accounts: Option<&super::accounts::AccountRequests>,
     _allow_pending_accounts: bool,
-) -> Result<()> {
-    if files.is_empty() && directories.is_empty() {
-        return Ok(());
+) -> Result<Vec<String>> {
+    let files = files
+        .iter()
+        .filter(|request| request.state == ManagedState::Present)
+        .map(|request| ("file", &request.path, &request.owner, &request.acl));
+    let directories = directories
+        .iter()
+        .filter(|request| request.state == ManagedState::Present)
+        .map(|request| ("directory", &request.path, &request.owner, &request.acl));
+    let mut missing = vec![];
+    for (kind, path, owner, acl) in files.chain(directories) {
+        let named = owner
+            .iter()
+            .map(|owner| (owner, "as its owner"))
+            .chain(acl.iter().flat_map(Acl::keys).map(|name| (name, "in acl")));
+        for (name, role) in named {
+            if crate::windows_security::Sid::lookup(name)?.is_none() {
+                missing.push(format!(
+                    "account '{name}' does not exist; managed {kind} {} names it {role}",
+                    path.display()
+                ));
+            }
+        }
     }
-    bail!("managed system files are only supported on Unix")
+    Ok(missing)
 }
 
 impl PrivilegedAction {
@@ -2393,6 +2581,7 @@ impl PrivilegedAction {
                 owner,
                 group,
                 mode,
+                ..
             } => declared_ownership_needs_privilege(
                 path,
                 owner.as_deref(),
@@ -2406,6 +2595,7 @@ impl PrivilegedAction {
                 group,
                 mode,
                 replace,
+                ..
             } => Ok(declared_ownership_needs_privilege(
                 path,
                 owner.as_deref(),
@@ -2432,6 +2622,7 @@ impl PrivilegedAction {
     /// [`Self::requires_preemptive_elevation`] before the batch runs, where
     /// `created` are the directories earlier actions create as the user: a
     /// path inside one depends only on the identity it declares.
+    #[cfg(unix)]
     fn requires_preemptive_elevation_after(
         &self,
         directories: &[PlannedDirectory<PathBuf>],
@@ -2486,6 +2677,7 @@ impl PrivilegedAction {
                 owner,
                 group,
                 mode,
+                ..
             } => Some((path, owner, group, *mode, false)),
             Self::CreateDirectory {
                 path,
@@ -2556,9 +2748,9 @@ fn is_root() -> bool {
     nix::unistd::geteuid().is_root()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn is_root() -> bool {
-    false
+    crate::windows_security::is_elevated()
 }
 
 /// Whether giving `path` its declared owner, group, and mode takes root.
@@ -2591,7 +2783,7 @@ fn declared_ownership_needs_privilege(
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.uid() != uid.as_raw() => return Ok(true),
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if is_absent(&error) => {}
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(true),
         Err(error) => return Err(error.into()),
     }
@@ -2638,27 +2830,18 @@ fn declared_identity_needs_privilege(
     Ok(mode.is_some_and(|mode| mode_needs_privilege(mode, directory, group.is_some())))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn declared_ownership_needs_privilege(
     _path: &Path,
     owner: Option<&str>,
-    group: Option<&str>,
+    _group: Option<&str>,
     _mode: Option<u32>,
     _directory: bool,
 ) -> Result<bool> {
-    Ok(owner.is_some() || group.is_some())
+    windows::owner_needs_elevation(owner)
 }
 
-#[cfg(not(unix))]
-fn declared_identity_needs_privilege(
-    owner: Option<&str>,
-    group: Option<&str>,
-    _mode: Option<u32>,
-    _directory: bool,
-) -> Result<bool> {
-    Ok(owner.is_some() || group.is_some())
-}
-
+#[cfg(unix)]
 /// Whether `path`'s parent lists it, which a parent the user may read but
 /// not search still answers; `None` when the user cannot tell. A lookup may
 /// ignore case (as on macOS by default), so any listed name that differs
@@ -2684,7 +2867,7 @@ fn listed_in_parent(path: &Path) -> Option<bool> {
 fn own_directory_entry(path: &Path) -> Result<Option<EntryMetadata>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(Some(EntryMetadata::from_metadata(&metadata))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if is_absent(&error) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
@@ -2702,7 +2885,7 @@ fn keeps_a_group_the_user_lacks(path: &Path) -> Result<bool> {
         Ok(metadata) => Ok(!mise_util::unix_accounts::process_has_group(
             nix::unistd::Gid::from_raw(metadata.gid()),
         )?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) if is_absent(&error) => Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(true),
         Err(error) => Err(error.into()),
     }
@@ -2733,7 +2916,7 @@ fn nearest_existing_ancestor_owner(path: &Path) -> Result<Option<u32>> {
     for ancestor in path.ancestors().skip(1) {
         match fs::metadata(ancestor) {
             Ok(metadata) => return Ok(Some(metadata.uid())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if is_absent(&error) => {}
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 return Ok(None);
             }
@@ -2746,7 +2929,7 @@ fn nearest_existing_ancestor_owner(path: &Path) -> Result<Option<u32>> {
 fn replacement_is_not(path: &Path, expected: ManagedPathKind) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(ManagedPathKind::from_metadata(&metadata) != expected),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) if is_absent(&error) => Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(true),
         Err(error) => Err(error.into()),
     }
@@ -2772,6 +2955,7 @@ pub fn write_root_owned_file_quietly(
             owner: Some("root".to_string()),
             group: None,
             mode: 0o755,
+            acl: None,
             replace: false,
         })
         .collect::<Vec<_>>();
@@ -2781,6 +2965,7 @@ pub fn write_root_owned_file_quietly(
         owner: Some("root".to_string()),
         group: None,
         mode: 0o644,
+        acl: None,
         replace: true,
     });
     if runs_as_root() {
@@ -2823,6 +3008,7 @@ pub fn inspect_privileged_files_from_stdin() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 impl PrivilegedAction {
     fn apply(&self) -> Result<()> {
         match self {
@@ -2833,6 +3019,7 @@ impl PrivilegedAction {
                 group,
                 mode,
                 replace,
+                ..
             } => write_file(
                 &validate_privileged_target(path)?,
                 content.as_bytes(),
@@ -2848,6 +3035,7 @@ impl PrivilegedAction {
                 owner,
                 group,
                 mode,
+                ..
             } => edit_block(
                 &validate_privileged_target(path)?,
                 block,
@@ -2862,6 +3050,7 @@ impl PrivilegedAction {
                 owner,
                 group,
                 mode,
+                ..
             } => set_file_metadata(
                 &validate_privileged_target(path)?,
                 owner.as_deref(),
@@ -2874,6 +3063,7 @@ impl PrivilegedAction {
                 group,
                 mode,
                 replace,
+                ..
             } => create_directory(
                 &validate_privileged_target(path)?,
                 owner.as_deref(),
@@ -2904,6 +3094,7 @@ fn plan_file(request: &ManagedFileRequest) -> Result<ResourcePlan> {
                 request.mode,
                 request.owner.as_deref(),
                 request.group.as_deref(),
+                request.acl.as_ref(),
             )
         ),
         ManagedState::Present => desired_metadata(
@@ -2911,6 +3102,7 @@ fn plan_file(request: &ManagedFileRequest) -> Result<ResourcePlan> {
             request.mode,
             request.owner.as_deref(),
             request.group.as_deref(),
+            request.acl.as_ref(),
         ),
         ManagedState::Absent if request.rendered_empty => {
             "absent (template rendered empty)".to_string()
@@ -3005,6 +3197,39 @@ fn inspect_paths(
     files: &mut [ManagedFileRequest],
     directories: &mut [ManagedDirectoryRequest],
 ) -> Result<()> {
+    inspect_kept_paths(files, directories)?;
+    // The helper may have found more directories that replace something.
+    let replaced: Vec<PathBuf> = directories
+        .iter()
+        .filter(|directory| directory.replaces_other_type())
+        .map(|directory| directory.path.clone())
+        .collect();
+    for file in files.iter_mut() {
+        if is_below_any(&file.path, &replaced) {
+            file.inspection = Some(PathInspection::Missing);
+        }
+    }
+    for directory in directories.iter_mut() {
+        if is_below_any(&directory.path, &replaced) {
+            directory.inspection = Some(PathInspection::Missing);
+        }
+    }
+    Ok(())
+}
+
+fn is_below_any(path: &Path, directories: &[PathBuf]) -> bool {
+    path.ancestors()
+        .skip(1)
+        .any(|parent| directories.iter().any(|directory| directory == parent))
+}
+
+/// Inspect what is on disk, except below a link or file that a declared
+/// directory replaces. What is found there goes away with it, so the new
+/// directory needs each entry again, even one that matched: it is missing.
+fn inspect_kept_paths(
+    files: &mut [ManagedFileRequest],
+    directories: &mut [ManagedDirectoryRequest],
+) -> Result<()> {
     enum Target {
         File(usize),
         Directory(usize),
@@ -3012,7 +3237,42 @@ fn inspect_paths(
 
     let mut privileged = vec![];
     let mut targets = vec![];
+    let mut replaced = vec![];
+    let mut order: Vec<usize> = (0..directories.len()).collect();
+    order.sort_by_key(|index| directories[*index].path.components().count());
+    for index in order {
+        let directory = &mut directories[index];
+        if is_below_any(&directory.path, &replaced) {
+            directory.inspection = Some(PathInspection::Missing);
+            continue;
+        }
+        let request = directory.inspection_request();
+        match inspect_path(request.clone()) {
+            Ok(inspection) => directory.inspection = Some(inspection),
+            Err(error) if is_permission_denied(&error) => {
+                privileged.push(request);
+                targets.push(Target::Directory(index));
+                // What is there may show even if it cannot be opened.
+                if directory.state == ManagedState::Present
+                    && directory.replace
+                    && fs::symlink_metadata(&directory.path)
+                        .is_ok_and(|metadata| !metadata.is_dir())
+                {
+                    replaced.push(directory.path.clone());
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+        if directory.replaces_other_type() {
+            replaced.push(directory.path.clone());
+        }
+    }
     for (index, file) in files.iter_mut().enumerate() {
+        if is_below_any(&file.path, &replaced) {
+            file.inspection = Some(PathInspection::Missing);
+            continue;
+        }
         let request = file.inspection_request();
         match inspect_path(request.clone()) {
             Ok(inspection) => file.inspection = Some(inspection),
@@ -3023,21 +3283,11 @@ fn inspect_paths(
             Err(error) => return Err(error),
         }
     }
-    for (index, directory) in directories.iter_mut().enumerate() {
-        let request = directory.inspection_request();
-        match inspect_path(request.clone()) {
-            Ok(inspection) => directory.inspection = Some(inspection),
-            Err(error) if is_permission_denied(&error) => {
-                privileged.push(request);
-                targets.push(Target::Directory(index));
-            }
-            Err(error) => return Err(error),
-        }
-    }
     if privileged.is_empty() {
         return Ok(());
     }
-    if crate::sudo::inspection_needs_prompt() {
+    // Windows has no helper to read them with.
+    if cfg!(windows) || crate::sudo::inspection_needs_prompt() {
         for target in targets {
             match target {
                 Target::File(index) => {
@@ -3100,6 +3350,7 @@ fn plan_directory(request: &ManagedDirectoryRequest) -> Result<ResourcePlan> {
             Some(request.mode),
             request.owner.as_deref(),
             request.group.as_deref(),
+            request.acl.as_ref(),
         ),
         ManagedState::Absent => "absent".to_string(),
     };
@@ -3170,9 +3421,24 @@ fn plan_directory(request: &ManagedDirectoryRequest) -> Result<ResourcePlan> {
     }
 }
 
+/// Fail for a target that was not inspected because this user may not read it.
+fn refuse_uninspected(inspection: Option<&PathInspection>, path: &Path) -> Result<()> {
+    if !matches!(inspection, Some(PathInspection::NeedsElevation)) {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    let reason = windows::ELEVATION_HINT;
+    #[cfg(not(windows))]
+    let reason = "it needs root";
+    bail!("cannot read {}: {reason}", path.display())
+}
+
+#[cfg(windows)]
+use windows::inspect_path;
+
+#[cfg(unix)]
 fn inspect_path(request: PrivilegedPathInspection) -> Result<PathInspection> {
     let path = validate_privileged_target(&request.path)?;
-    #[cfg(unix)]
     if request.check_parent_symlinks && runs_as_root() {
         return inspect_path_strictly(&request, &path);
     }
@@ -3269,6 +3535,7 @@ fn inspect_path_strictly(
     describe_inspection(request, Some(&entry), content_matches)
 }
 
+#[cfg(unix)]
 fn describe_inspection(
     request: &PrivilegedPathInspection,
     entry: Option<&EntryMetadata>,
@@ -3390,16 +3657,6 @@ fn directory_change_runs_elevated(
     })
 }
 
-#[cfg(not(unix))]
-fn change_runs_elevated(
-    _request: &PrivilegedPathInspection,
-    _path: &Path,
-    _entry: Option<&EntryMetadata>,
-    _inspection: &PathInspection,
-) -> Result<bool> {
-    Ok(false)
-}
-
 /// Whether apply makes this change through sudo, for plans and dry runs to
 /// say so. It predicts [`PrivilegedPlan::run`]: a change runs as the current
 /// user unless it needs root from the start
@@ -3422,7 +3679,7 @@ fn change_needs_sudo(
     let path = &request.path;
     let entry = match fs::symlink_metadata(path) {
         Ok(metadata) => Some(EntryMetadata::from_metadata(&metadata)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) if is_absent(&error) => None,
         // Only root could inspect it, so only root can change it.
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(true),
         Err(error) => return Err(error.into()),
@@ -3434,12 +3691,12 @@ fn change_needs_sudo(
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn change_needs_sudo(
-    _request: &PrivilegedPathInspection,
-    _inspection: &PathInspection,
+    request: &PrivilegedPathInspection,
+    inspection: &PathInspection,
 ) -> Result<bool> {
-    Ok(false)
+    windows::change_needs_elevation(request, inspection, &windows::PlannedDirectories::default())
 }
 
 /// [`change_needs_sudo`] for a `[bootstrap.directories]` entry. A directory
@@ -3535,15 +3792,6 @@ fn unreadable_file_is_rewritten_by_user(
         && untrusted_parent_symlink(path)?.is_some())
 }
 
-#[cfg(not(unix))]
-fn unreadable_file_is_rewritten_by_user(
-    _request: &PrivilegedPathInspection,
-    _path: &Path,
-    _entry: &EntryMetadata,
-) -> Result<bool> {
-    Ok(false)
-}
-
 /// Whether the current user can create, replace, or remove `path` in its
 /// parent directory, resolving the parent as that user's own lookups do.
 #[cfg(unix)]
@@ -3587,6 +3835,15 @@ fn user_can_write_entry(path: &Path, entry: Option<&EntryMetadata>, uid: u32) ->
     })
 }
 
+/// Whether nothing is at a path, which is also so when a file is where one of
+/// its parent directories would be.
+fn is_absent(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
 pub(crate) fn is_permission_denied(error: &jdx_err::Report) -> bool {
     error.chain().any(|error| {
         let io_permission_denied = error
@@ -3621,7 +3878,14 @@ impl ManagedPathKind {
 
 pub(crate) fn absolute_target(path: &str) -> Result<PathBuf> {
     let path = mise_util::file::replace_path(Path::new(path));
-    validate_privileged_target(&path)
+    Ok(one_spelling(validate_privileged_target(&path)?))
+}
+
+/// The path as this process spells it everywhere. Only Windows has more than one spelling.
+pub(crate) fn one_spelling(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    let path = windows::one_spelling(&path);
+    path
 }
 
 fn validate_privileged_target(path: &Path) -> Result<PathBuf> {
@@ -3629,7 +3893,8 @@ fn validate_privileged_target(path: &Path) -> Result<PathBuf> {
         bail!("managed system path must be absolute: {}", path.display());
     }
     let path = path.absolutize()?.to_path_buf();
-    if path == Path::new("/") {
+    // `/` on Unix; a drive such as `C:\\` or a network share on Windows
+    if path.parent().is_none() {
         bail!("refusing to manage the filesystem root");
     }
     Ok(path)
@@ -3661,9 +3926,12 @@ fn desired_metadata(
     mode: Option<u32>,
     owner: Option<&str>,
     group: Option<&str>,
+    acl: Option<&Acl>,
 ) -> String {
     let mut desired = kind.to_string();
-    if let Some(mode) = mode {
+    if let Some(mode) = mode
+        && !cfg!(windows)
+    {
         desired.push_str(&format!(" mode {mode:04o}"));
     }
     if let Some(owner) = owner {
@@ -3671,6 +3939,13 @@ fn desired_metadata(
     }
     if let Some(group) = group {
         desired.push_str(&format!(" group {group}"));
+    }
+    if let Some(acl) = acl {
+        let accounts = acl
+            .iter()
+            .map(|(account, access)| format!("{account}={}", access.as_str()))
+            .collect::<Vec<_>>();
+        desired.push_str(&format!(" acl {}", accounts.join(", ")));
     }
     desired
 }
@@ -3694,32 +3969,20 @@ fn metadata_matches(
     Ok(mode_matches && owner_matches && group_matches)
 }
 
-#[cfg(not(unix))]
-fn metadata_matches(
-    _entry: &EntryMetadata,
-    _mode: Option<u32>,
-    _owner: Option<&str>,
-    _group: Option<&str>,
-) -> Result<bool> {
-    bail!("managed system files are only supported on Unix")
-}
-
 /// A path's own metadata, never a symlink target's, read by path or relative
 /// to an open parent directory.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 struct EntryMetadata {
     kind: ManagedPathKind,
     /// Permission bits, including setuid, setgid, and sticky.
-    #[cfg(unix)]
     mode: u32,
-    #[cfg(unix)]
     uid: u32,
-    #[cfg(unix)]
     gid: u32,
 }
 
+#[cfg(unix)]
 impl EntryMetadata {
-    #[cfg(unix)]
     fn from_metadata(metadata: &fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
 
@@ -3731,14 +3994,6 @@ impl EntryMetadata {
         }
     }
 
-    #[cfg(not(unix))]
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
-        Self {
-            kind: ManagedPathKind::from_metadata(metadata),
-        }
-    }
-
-    #[cfg(unix)]
     fn from_stat(stat: &nix::sys::stat::FileStat) -> Self {
         use nix::sys::stat::SFlag;
 
@@ -3759,7 +4014,6 @@ impl EntryMetadata {
         }
     }
 
-    #[cfg(unix)]
     fn describe(&self) -> String {
         format!(
             "{} mode {:04o} uid {} gid {}",
@@ -3768,11 +4022,6 @@ impl EntryMetadata {
             self.uid,
             self.gid,
         )
-    }
-
-    #[cfg(not(unix))]
-    fn describe(&self) -> String {
-        self.kind.as_str().to_string()
     }
 }
 
@@ -3835,16 +4084,7 @@ fn lookup_group(name: &str) -> Result<Option<u32>> {
         .and_then(|group| usable_id(group.gid.as_raw())))
 }
 
-#[cfg(not(unix))]
-fn set_metadata(
-    _path: &Path,
-    _owner: Option<&str>,
-    _group: Option<&str>,
-    _mode: u32,
-) -> Result<()> {
-    bail!("managed system files are only supported on Unix")
-}
-
+#[cfg(unix)]
 fn write_file(
     path: &Path,
     content: &[u8],
@@ -3853,7 +4093,6 @@ fn write_file(
     mode: u32,
     replace: bool,
 ) -> Result<()> {
-    #[cfg(unix)]
     if runs_as_root() {
         return write_file_strictly(path, content, owner, group, mode, replace);
     }
@@ -3903,50 +4142,6 @@ fn write_file_as_user(parent: &Path, path: &Path, write: &FileWrite<'_>) -> Resu
     )
     .wrap_err_with(|| format!("failed to open {}", parent.display()))?;
     write_file_at(&parent, name, path, write)
-}
-
-#[cfg(not(unix))]
-fn write_file_as_user(parent: &Path, path: &Path, write: &FileWrite<'_>) -> Result<()> {
-    let FileWrite {
-        content,
-        owner,
-        group,
-        mode,
-        replace,
-    } = *write;
-    // Prepare the complete replacement before mutating the destination. In
-    // particular, a metadata permission error must leave the old path intact.
-    // Opened for the sync below before anything changes: a parent the user
-    // can write but not read would otherwise refuse it only after the file is
-    // replaced.
-    let parent_directory = fs::File::open(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(content)?;
-    set_metadata(temporary.path(), owner, group, mode)?;
-    temporary.as_file_mut().sync_all()?;
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-        Ok(metadata) if metadata.file_type().is_file() => {}
-        Ok(_) if !replace => {
-            bail!("refusing to replace non-file path: {}", path.display())
-        }
-        Ok(metadata) if metadata.file_type().is_dir() => {
-            fs::remove_dir(path).wrap_err_with(|| {
-                format!(
-                    "refusing to replace non-empty directory with file: {}",
-                    path.display()
-                )
-            })?
-        }
-        Ok(_) => fs::remove_file(path)?,
-    }
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .wrap_err_with(|| format!("failed to atomically replace {}", path.display()))?;
-    parent_directory.sync_all()?;
-    Ok(())
 }
 
 /// Whether a file's `content` already is what a request declares: the whole
@@ -4025,18 +4220,6 @@ fn edit_block(
         mode.unwrap_or(entry.mode),
         false,
     )
-}
-
-#[cfg(not(unix))]
-fn edit_block(
-    _path: &Path,
-    _block: &BlockEdit,
-    _body: &str,
-    _owner: Option<&str>,
-    _group: Option<&str>,
-    _mode: Option<u32>,
-) -> Result<()> {
-    bail!("managed system files are only supported on Unix")
 }
 
 /// The text of the regular file at `path`, or `None` when it is missing, read
@@ -4123,8 +4306,8 @@ fn read_file_for_edit(path: &Path) -> Result<Option<(String, EntryMetadata)>> {
         .wrap_err_with(|| format!("failed to read {}", path.display()))?;
     Ok(Some((text, entry)))
 }
+#[cfg(unix)]
 fn remove_file(path: &Path) -> Result<()> {
-    #[cfg(unix)]
     if runs_as_root() {
         return remove_file_strictly(path);
     }
@@ -4166,6 +4349,7 @@ fn write_file_strictly(
     )
 }
 
+#[cfg(unix)]
 /// What [`write_file_at`] writes.
 #[derive(Clone, Copy)]
 struct FileWrite<'a> {
@@ -4328,6 +4512,7 @@ fn remove_file_strictly(path: &Path) -> Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn create_directory(
     path: &Path,
     owner: Option<&str>,
@@ -4335,7 +4520,6 @@ fn create_directory(
     mode: u32,
     replace: bool,
 ) -> Result<()> {
-    #[cfg(unix)]
     if runs_as_root() {
         return create_directory_strictly(path, owner, group, mode, replace);
     }
@@ -4363,21 +4547,10 @@ fn create_directory(
         }
     }
 
-    #[cfg(unix)]
-    {
-        let directory = open_or_create_directory_tree(path)
-            .wrap_err_with(|| format!("failed to create directory {}", path.display()))?;
-        set_descriptor_metadata(&directory, owner, group, Some(mode))
-            .wrap_err_with(|| format!("failed to set metadata on directory {}", path.display()))
-    }
-
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(path)
-            .wrap_err_with(|| format!("failed to create directory {}", path.display()))?;
-        set_metadata(path, owner, group, mode)
-            .wrap_err_with(|| format!("failed to set metadata on directory {}", path.display()))
-    }
+    let directory = open_or_create_directory_tree(path)
+        .wrap_err_with(|| format!("failed to create directory {}", path.display()))?;
+    set_descriptor_metadata(&directory, owner, group, Some(mode))
+        .wrap_err_with(|| format!("failed to set metadata on directory {}", path.display()))
 }
 
 /// Create a directory as root without following untrusted parent symlinks.
@@ -4456,9 +4629,14 @@ fn untrusted_symlink(error: &jdx_err::Report) -> Option<&Path> {
 }
 
 fn untrusted_parent_reason(symlink: &Path) -> String {
+    let refusal = if cfg!(windows) {
+        "link {}, which another account can change, so a run as administrator does not follow it"
+    } else {
+        "symlink {}, which root does not follow outside a root-owned directory no other user can write"
+    };
     format!(
-        "its path crosses symlink {}, which root does not follow outside a root-owned directory no other user can write; declare the resolved path instead",
-        symlink.display()
+        "its path crosses {}; declare the resolved path instead",
+        refusal.replace("{}", &symlink.display().to_string())
     )
 }
 
@@ -4752,11 +4930,6 @@ fn untrusted_parent_symlink(path: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-#[cfg(not(unix))]
-fn untrusted_parent_symlink(_path: &Path) -> Result<Option<PathBuf>> {
-    Ok(None)
-}
-
 /// Classify a failed strict walk: the symlink it refused, `None` when a
 /// component is missing, or the error itself.
 #[cfg(unix)]
@@ -4968,16 +5141,6 @@ fn set_unreadable_file_metadata(
     result.wrap_err_with(|| format!("failed to set metadata on file {}", path.display()))
 }
 
-#[cfg(not(unix))]
-fn set_file_metadata(
-    _path: &Path,
-    _owner: Option<&str>,
-    _group: Option<&str>,
-    _mode: Option<u32>,
-) -> Result<()> {
-    bail!("managed system files are only supported on Unix")
-}
-
 /// Change ownership, then mode, of an open file or directory. A `None` mode
 /// leaves the permission bits as they are, apart from any setuid or setgid
 /// bits the operating system clears on an ownership change.
@@ -5047,8 +5210,8 @@ const MODE_BITS: [(u32, nix::sys::stat::Mode); 12] = [
     (0o0001, nix::sys::stat::Mode::S_IXOTH),
 ];
 
+#[cfg(unix)]
 fn remove_directory(path: &Path, recursive: bool) -> Result<()> {
-    #[cfg(unix)]
     if runs_as_root() {
         return remove_directory_strictly(path, recursive);
     }
@@ -5116,6 +5279,7 @@ mod tests {
             rendered_empty: false,
             block: None,
             inspection: None,
+            acl: None,
         }
     }
 
@@ -5138,6 +5302,7 @@ mod tests {
                 source: None,
             },
             inspection: None,
+            acl: None,
         }
     }
 
@@ -5207,6 +5372,7 @@ mod tests {
             group: None,
             mode: 0o755,
             replace: true,
+            acl: None,
         };
         assert!(
             replace_file_with_directory
@@ -5221,6 +5387,7 @@ mod tests {
             group: None,
             mode: 0o644,
             replace: true,
+            acl: None,
         };
         assert!(
             replace_directory_with_file
@@ -5241,6 +5408,7 @@ mod tests {
             group: None,
             mode: 0o644,
             replace: false,
+            acl: None,
         };
         assert!(!ordinary_write.requires_preemptive_elevation().unwrap());
     }
@@ -5288,6 +5456,7 @@ mod tests {
                 group,
                 mode,
                 replace: false,
+                acl: None,
             }
         };
 
@@ -5298,6 +5467,7 @@ mod tests {
             group: group_name.clone(),
             mode: 0o750,
             replace: false,
+            acl: None,
         };
         let file = write(path.join("tool"), owner.clone(), group_name.clone(), 0o750);
         let metadata = PrivilegedAction::SetFileMetadata {
@@ -5305,6 +5475,7 @@ mod tests {
             owner: owner.clone(),
             group: group_name.clone(),
             mode: Some(0o700),
+            acl: None,
         };
         let block = PrivilegedAction::EditBlock {
             path: temp.path().join("profile"),
@@ -5316,6 +5487,7 @@ mod tests {
             owner: owner.clone(),
             group: group_name.clone(),
             mode: None,
+            acl: None,
         };
         for action in [&directory, &file, &metadata, &block] {
             assert!(
@@ -5521,6 +5693,7 @@ mod tests {
             group: None,
             mode: 0o644,
             replace: false,
+            acl: None,
         };
         let pending = PrivilegedPlan {
             actions: vec![
@@ -5639,6 +5812,7 @@ mod tests {
     /// A change after one that goes through sudo goes with it, so plans
     /// mark it too. A change inside a directory created earlier as the user
     /// is judged with that directory in place.
+    #[cfg(unix)]
     #[test]
     fn changes_after_a_sudo_change_are_marked() {
         let change = |path: &str, needs_sudo: bool, in_new_directory: bool| BatchChange {
@@ -5809,6 +5983,7 @@ mod tests {
                 group: None,
                 mode,
                 replace: false,
+                acl: None,
             };
             let plan = PrivilegedPlan {
                 actions: vec![create(top.clone(), mode), create(top.join("a/b"), 0o755)],
@@ -5863,6 +6038,7 @@ mod tests {
     /// The helper is checked first when a change predicted to need sudo,
     /// even one that would only be refused once tried, follows a change made
     /// as the user, and not when it comes first.
+    #[cfg(unix)]
     #[test]
     fn helper_is_checked_when_sudo_follows_user_changes() {
         let temp = tempfile::tempdir().unwrap();
@@ -5901,6 +6077,7 @@ mod tests {
             group: Some(group.clone()),
             mode: 0o644,
             replace: false,
+            acl: None,
         };
         assert!(write(&owner).requires_preemptive_elevation().unwrap());
         assert!(
@@ -5975,6 +6152,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn recursive_removal_must_be_explicit() {
         let temp = tempfile::tempdir().unwrap();
@@ -6067,7 +6245,13 @@ mod tests {
         });
         let plan = drifted.plan().unwrap();
         assert_eq!(plan.action, ResourceAction::Update);
-        assert_eq!(plan.desired, "file mode 0600 (content unmanaged)");
+        // mode means nothing on Windows, where declaring it is an error
+        let desired = if cfg!(windows) {
+            "file (content unmanaged)"
+        } else {
+            "file mode 0600 (content unmanaged)"
+        };
+        assert_eq!(plan.desired, desired);
         let Some(PrivilegedAction::SetFileMetadata { mode, .. }) = drifted.operation().unwrap()
         else {
             panic!("expected a metadata-only update");
@@ -6095,6 +6279,35 @@ mod tests {
             let error = wrong_type.operation().unwrap_err().to_string();
             assert!(!error.contains("replace"), "unexpected error: {error}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paths_that_differ_in_case_are_the_same() {
+        let path = |path: &str| absolute_target(path).unwrap();
+        assert_eq!(path(r"C:\mise-Case\Ä"), path("c:/MISE-case/ä"));
+        assert_ne!(path(r"C:\mise-case\a"), path(r"C:\mise-case\b"));
+
+        let mut removed = directory("/unused", ManagedState::Absent);
+        removed.path = path(r"C:\mise-managed");
+        let mut kept = file("/unused", ManagedState::Present);
+        kept.path = path(r"C:\MISE-MANAGED\keep");
+        let error = validate_requests(&[kept], &[removed]).unwrap_err();
+        assert!(error.to_string().contains("cannot be present"), "{error}");
+    }
+
+    #[test]
+    fn permission_keys_of_another_platform_are_refused() {
+        let check = |mode, group, acl: Option<&Acl>| {
+            validate_platform_permissions("files", Path::new("/opt/x"), mode, group, acl)
+                .map_err(|error| error.to_string())
+        };
+        let acl = Acl::from([("Administrators".to_string(), AclAccess::Full)]);
+        assert_eq!(check(false, false, None), Ok(()));
+        assert!(check(false, false, Some(&Acl::new())).is_err());
+        assert_eq!(check(false, false, Some(&acl)).is_ok(), cfg!(windows));
+        assert_eq!(check(true, false, None).is_ok(), cfg!(unix));
+        assert_eq!(check(false, true, None).is_ok(), cfg!(unix));
     }
 
     #[test]
@@ -6303,6 +6516,7 @@ mod tests {
                 directory: false,
                 recursive: false,
                 block: None,
+                acl: None,
             })
             .unwrap(),
         );
@@ -6378,6 +6592,11 @@ mod tests {
         let mut metadata_only = metadata_only(PathInspection::Missing);
         metadata_only.inspection = untrusted();
 
+        let crosses = if cfg!(windows) {
+            "crosses link /home/user/linked, which another account can change"
+        } else {
+            "crosses symlink /home/user/linked, which root does not follow"
+        };
         for (request, verb) in [
             (&write, "refusing to write file"),
             (&remove, "refusing to remove file"),
@@ -6385,12 +6604,7 @@ mod tests {
         ] {
             let plan = request.plan().unwrap();
             assert_eq!(plan.action, ResourceAction::Unknown);
-            assert!(
-                plan.current
-                    .contains("crosses symlink /home/user/linked, which root does not follow"),
-                "{}",
-                plan.current
-            );
+            assert!(plan.current.contains(crosses), "{}", plan.current);
             let error = request.operation().unwrap_err().to_string();
             assert!(error.contains(verb), "{error}");
             assert!(error.contains("declare the resolved path"), "{error}");
@@ -6405,10 +6619,7 @@ mod tests {
             assert_eq!(request.plan().unwrap().action, ResourceAction::Unknown);
             let error = request.operation().unwrap_err().to_string();
             assert!(error.contains(verb), "{error}");
-            assert!(
-                error.contains("crosses symlink /home/user/linked"),
-                "{error}"
-            );
+            assert!(error.contains(crosses), "{error}");
             assert!(error.contains("declare the resolved path"), "{error}");
         }
     }
@@ -6448,6 +6659,7 @@ mod tests {
                     directory: false,
                     recursive: false,
                     block: None,
+                    acl: None,
                 })
                 .unwrap()
             };
@@ -6568,6 +6780,7 @@ mod tests {
             directory: false,
             recursive: false,
             block: None,
+            acl: None,
         })
         .unwrap_err();
         assert!(is_permission_denied(&error), "{error:#}");
@@ -6646,6 +6859,7 @@ mod tests {
                 directory: false,
                 recursive: false,
                 block: None,
+                acl: None,
             },
             &through_link,
         )
@@ -6686,6 +6900,7 @@ mod tests {
                     directory: false,
                     recursive: false,
                     block: None,
+                    acl: None,
                 },
                 &path,
             )
@@ -6705,6 +6920,7 @@ mod tests {
                     directory: false,
                     recursive: false,
                     block: None,
+                    acl: None,
                 },
                 &temp.path().join("missing/config"),
             )
@@ -6825,6 +7041,7 @@ mod tests {
             directory: true,
             recursive,
             block: None,
+            acl: None,
         }
     }
 
@@ -7086,6 +7303,7 @@ mod tests {
                 owner: Some("root".to_string()),
                 group: None,
                 mode: None,
+                acl: None,
             }],
         };
         let json = serde_json::to_value(&plan).unwrap();
@@ -7097,6 +7315,7 @@ mod tests {
             PrivilegedAction::SetFileMetadata { owner: Some(owner), mode: None, .. } if owner == "root"
         ));
         // Ownership changes are sent to the helper without a first attempt.
+        #[cfg(unix)]
         assert!(action.requires_preemptive_elevation().unwrap());
         assert_eq!(action.description(), "set permissions on file /etc/example");
     }
@@ -7119,6 +7338,63 @@ mod tests {
         let notifications = pending_notifications(&[changed, unsafe_change], &[]).unwrap();
         assert!(notifications.contains("example"));
         assert!(!notifications.contains("ignored"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_directory_replaces_is_missing_below_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (real, top) = (temp.path().join("real"), temp.path().join("top"));
+        fs::create_dir_all(real.join("directory")).unwrap();
+        fs::write(real.join("file"), "content").unwrap();
+        fs::set_permissions(real.join("file"), fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&real, &top).unwrap();
+
+        let path = |name: &str| top.join(name).to_string_lossy().into_owned();
+        let mut files = [
+            file(&path("file"), ManagedState::Present),
+            file(&path("absent"), ManagedState::Absent),
+        ];
+        let mut directories = [
+            directory(&top.to_string_lossy(), ManagedState::Present),
+            directory(&path("directory"), ManagedState::Present),
+        ];
+        for (replace, action) in [
+            (false, ResourceAction::Noop),
+            (true, ResourceAction::Create),
+        ] {
+            directories[0].replace = replace;
+            inspect_requests(&mut files, &mut directories).unwrap();
+            assert_eq!(files[0].plan().unwrap().action, action);
+            assert_eq!(directories[1].plan().unwrap().action, action);
+            assert_eq!(files[1].plan().unwrap().action, ResourceAction::Noop);
+        }
+
+        // Nothing can be looked up below a file, which it may replace too.
+        fs::remove_file(&top).unwrap();
+        fs::write(&top, "").unwrap();
+        let me = nix::unistd::User::from_uid(nix::unistd::geteuid())
+            .unwrap()
+            .unwrap()
+            .name;
+        files[0].owner = Some(me.clone());
+        directories[1].owner = Some(me);
+        // The order in the config does not matter.
+        directories.reverse();
+        inspect_requests(&mut files, &mut directories).unwrap();
+        assert_eq!(files[0].plan().unwrap().action, ResourceAction::Create);
+        assert_eq!(files[1].plan().unwrap().action, ResourceAction::Noop);
+        assert_eq!(
+            directories[0].plan().unwrap().action,
+            ResourceAction::Create
+        );
+        assert_eq!(
+            directories[1].plan().unwrap().action,
+            ResourceAction::Update
+        );
+        apply_labeled(&files, &directories, "files", &[], true, true, false).unwrap();
     }
 
     #[cfg(target_os = "linux")]

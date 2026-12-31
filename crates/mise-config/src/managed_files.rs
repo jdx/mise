@@ -1,11 +1,35 @@
+use indexmap::IndexMap;
 use mise_bootstrap::{ManagedFilePhase, ManagedState};
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::schema::refs;
 
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
 // to users. Notes for Rust readers go in plain comments.
+
+/// The accounts that may access a file or directory on Windows, by account name or SID.
+pub type Acl = IndexMap<String, AclAccess>;
+
+/// what an account may do: read (and execute), modify (also write and delete), or full (also change the owner and the access list)
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, JsonSchema, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[schemars(inline)]
+pub enum AclAccess {
+    Read,
+    Modify,
+    Full,
+}
+
+impl AclAccess {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Modify => "modify",
+            Self::Full => "full",
+        }
+    }
+}
 
 /// file whose content, owner, group, and mode mise manages, keyed by an absolute or ~/ target path
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, JsonSchema)]
@@ -50,7 +74,8 @@ use crate::schema::refs;
                 {"required": ["mode"]},
                 {"required": ["permissions"]},
                 {"required": ["owner"]},
-                {"required": ["group"]}
+                {"required": ["group"]},
+                {"required": ["acl"]}
             ],
             "properties": {"template": {"const": false}, "replace": {"const": false}}
         }
@@ -74,12 +99,15 @@ pub struct ManagedFileTomlConfig {
     pub id: Option<String>,
     /// user that should own the file; left as it is when unset
     pub owner: Option<String>,
-    /// group that should own the file; left as it is when unset
+    /// group that should own the file; left as it is when unset. Not for Windows: use acl
     pub group: Option<String>,
-    /// octal permissions such as "0640"; defaults to "0644" for a file with source or content, or one a block creates, otherwise left as it is
+    /// octal permissions such as "0640"; defaults to "0644" for a file with source or content, or one a block creates, otherwise left as it is. Not for Windows: use acl
     // `permissions` is the key [dotfiles] uses for the same thing.
     #[serde(alias = "permissions")]
     pub mode: Option<String>,
+    /// Windows only: every account that may access the file, by name or SID, with "read", "modify", or "full"; no other account gets access and nothing is inherited from the parent directory. Left as it is when unset, and a new file inherits its access
+    #[schemars(extend("minProperties" = 1))]
+    pub acl: Option<Acl>,
     /// render source or content with mise's template engine; without it, template syntax is written unchanged
     #[serde(default)]
     pub template: bool,
@@ -123,11 +151,14 @@ pub struct ManagedDirectoryTomlConfig {
     pub phase: ManagedFilePhase,
     /// user that should own the directory; left as it is when unset, and parents mise creates get the system defaults
     pub owner: Option<String>,
-    /// group that should own the directory; left as it is when unset, and parents mise creates get the system defaults
+    /// group that should own the directory; left as it is when unset, and parents mise creates get the system defaults. Not for Windows: use acl
     pub group: Option<String>,
-    /// octal permissions such as "0755"; defaults to "0755"
+    /// octal permissions such as "0755"; defaults to "0755". Not for Windows: use acl
     #[serde(alias = "permissions")]
     pub mode: Option<String>,
+    /// Windows only: every account that may access the directory and what is inside it, by name or SID, with "read", "modify", or "full"; no other account gets access and nothing is inherited from the parent directory. Left as it is when unset, and a new directory inherits its access
+    #[schemars(extend("minProperties" = 1))]
+    pub acl: Option<Acl>,
     /// present creates the directory with any missing parents; absent removes it, which must then be empty unless recursive is set
     #[serde(default)]
     #[schemars(schema_with = "managed_state")]
@@ -303,6 +334,21 @@ mod tests {
         assert!(parse("{ run = 'a', run-as = 'root' }").is_err());
         assert!(parse("{ run_as = 'root' }").is_err());
         assert!(parse("1").is_err());
+    }
+
+    #[test]
+    fn acl_names_accounts_and_their_access() {
+        let file: ManagedFileTomlConfig =
+            toml::from_str(r#"acl = { Administrators = "full", 'NT SERVICE\sshd' = "read" }"#)
+                .unwrap();
+        assert_eq!(
+            file.acl,
+            Some(Acl::from([
+                ("Administrators".to_string(), AclAccess::Full),
+                (r"NT SERVICE\sshd".to_string(), AclAccess::Read),
+            ]))
+        );
+        assert!(toml::from_str::<ManagedFileTomlConfig>(r#"acl = { me = "write" }"#).is_err());
     }
 
     #[test]
