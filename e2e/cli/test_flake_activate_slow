@@ -75,6 +75,11 @@ done
 # What is left out is said when the shell is prepared, not for each command.
 assert_not_contains "mise x -- true 2>&1" "PAGER"
 assert_not_contains "mise run show 2>&1" "PAGER"
+# What is left out since then is said until the shell is prepared again.
+lost="no longer sets PYTHONPATH without --hook"
+assert_contains "MISE_PARANOID=config mise x -- true 2>&1" "$lost"
+assert_contains "MISE_PARANOID=config mise install 2>&1" "applied only with --hook: PAGER, PYTHONPATH"
+assert_not_contains "MISE_PARANOID=config mise x -- true 2>&1" "PYTHONPATH"
 assert_contains "mise install 2>&1" "applied only with --hook: PAGER"
 assert_fail "mise x --no-flake -- printenv FLAKE_ONLY"
 assert "mise x --flake -- printenv MIXED" "flake"
@@ -181,6 +186,14 @@ assert_contains "mise x -- true 2>&1" "applied only with --hook: PAGER"
 assert_not_contains "mise x -- true 2>&1" "PAGER"
 echo "# edit" >>flake.nix
 assert_not_contains "mise x -- true 2>&1" "PAGER"
+# After an edit, a command records the shell again, and with it what it has said, unless
+# warnings are hidden.
+echo "# edit" >>flake.nix
+assert_not_contains "MISE_PARANOID=config mise -q x -- true 2>&1" "PYTHONPATH"
+echo "# edit" >>flake.nix
+assert_contains "MISE_PARANOID=config mise x -- true 2>&1" "$lost"
+assert_not_contains "MISE_PARANOID=config mise x -- true 2>&1" "PYTHONPATH"
+assert_not_contains "mise x -- true 2>&1" "PYTHONPATH"
 cp ../flake.nix flake.nix
 
 # A broken flake fails the commands that need it, not the prompt.

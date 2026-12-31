@@ -674,7 +674,8 @@ package of this shell. While you are in the shell, the variable replaces your ow
 value, as with `--hook`.
 
 If one entry is anything else, such as a directory of the project, mise leaves the
-whole variable out and lists it, and only `--hook` sets it. A copy of project files
+whole variable out and lists it, and only `--hook` sets it. mise checks this each time,
+and warns if a variable that it set before is left out now. A copy of project files
 in the Nix store, as in `PYTHONPATH = "${./src}"`, counts as a package of the shell, so
 your edits there show only after mise has prepared the shell again.
 
@@ -696,8 +697,8 @@ Python program, `command-not-found`.
 Trust a project only if you would run its packages. `mise exec`, `mise run`,
 `mise install`, `mise watch`, and `mise daemons start`
 [trust the project themselves](/security.html#implicit-trust), without a question, and
-in CI every project is trusted. In [paranoid mode's](/paranoid.html) `config` category,
-these variables need `--hook` too.
+in CI every project is trusted. In [paranoid mode's `config` category](/paranoid.html#config),
+these variables need `--hook` even if every directory is in a package of the shell.
 
 `MISE_FLAKE` selects a shell for a whole terminal, whatever project you are in.
 It takes the same reference as `--flake` and, like it, goes

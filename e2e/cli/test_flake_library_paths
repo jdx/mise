@@ -45,7 +45,8 @@ PY
 printf '#!/bin/sh\npython3 "$project/../import"\n' >../tool/bin/try-import
 chmod +x ../tool/bin/try-import
 
-# prepare PYTHONPATH: the record of a prepared shell of this project.
+# prepare PYTHONPATH: the record of a prepared shell of this project. TOLD is the list of
+# variables that the user was told are left out. Older mises don't record it.
 prepare() {
   python3 - "$MISE_NIX_ROOT" "$project" "$1" "$(mise version --json | jq -r '.version | split("[ -]"; "")[0]')" <<'PY'
 import hashlib, json, os, sys
@@ -65,6 +66,8 @@ record = dict(
     index=None, variables=dict(PYTHONPATH=pythonpath, FLAKE_ONLY='flake', PYTHONSTARTUP='/x'))
 if os.environ.get('VARIABLE'):
     record['variables'][os.environ['VARIABLE']] = project + '/lib'
+if os.environ.get('TOLD'):
+    record['told'] = os.environ['TOLD'].split()
 key = digest(project.encode() + b'\0\0')[:32]
 (Path(root) / f'runtime/shells/{key}.json').write_text(json.dumps(record))
 PY
@@ -163,14 +166,48 @@ prepare "$own:$project/lib"
 ways "none none mine"
 assert_contains "cat ../messages" "applied only with --hook: PYTHONPATH, PYTHONSTARTUP"
 
-# The files count as they are now, not as they were when the shell was prepared.
-prepare "$shared"
+# The files count as they are now, not as they were when the shell was prepared. What is
+# left out since then is said on stderr, unless the prompt has said it.
+lost="no longer sets PYTHONPATH without --hook"
+says() {
+  assert_contains "mise env -s bash 2>&1 >/dev/null" "$lost"
+  assert_contains "mise x -- true 2>&1 >/dev/null" "$lost"
+  assert_contains "mise run import 2>&1 >/dev/null" "$lost"
+  assert_contains "$shim 2>&1 >/dev/null" "$lost"
+  assert "$shim 2>/dev/null" "none none none"
+  assert_not_contains "mise env -s bash 2>&1" "PYTHONSTARTUP"
+}
+says_nothing() {
+  for command in "mise env -s bash" "mise x -- true" "$shim"; do
+    assert_not_contains "$command 2>&1 >/dev/null" "--hook"
+  done
+}
+TOLD=PYTHONSTARTUP prepare "$shared"
 assert_contains "mise env -s bash" "PYTHONPATH=$shared"
+says_nothing
 mv "$shared" "$shared.old"
 ln -s "$project/lib" "$shared"
-assert_not_contains "mise env -s bash" "PYTHONPATH"
+assert_not_contains "mise env -s bash 2>/dev/null" "PYTHONPATH"
+says
+cat >../prompt.sh <<'SH'
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash)"
+echo "then:" >&2
+mise x -- true
+"$shim"
+SH
+assert_contains "bash ../prompt.sh 2>&1 >/dev/null | sed '/^then:/,\$d'" "--hook: PYTHONPATH, PYTHONSTARTUP"
+assert_not_contains "bash ../prompt.sh 2>&1 >/dev/null | sed '1,/^then:/d'" "--hook"
+# Not if it was said when the shell was prepared, or if that isn't known.
+TOLD="PYTHONPATH PYTHONSTARTUP" prepare "$shared"
+says_nothing
+prepare "$shared"
+says_nothing
+TOLD=PYTHONSTARTUP prepare "$shared"
 rm "$shared"
+says
 mv "$shared.old" "$shared"
+says_nothing
 
 # In paranoid mode, also with its `config` category alone, only an approved hook applies it.
 prepare "$own"
@@ -178,6 +215,11 @@ for paranoid in 1 config; do
   assert_contains "MISE_PARANOID=$paranoid mise hook-env -s bash 2>&1 >/dev/null" "--hook: PYTHONPATH, PYTHONSTARTUP"
   assert_not_contains "MISE_PARANOID=$paranoid mise hook-env -s bash 2>/dev/null" "PYTHONPATH"
 done
+TOLD=PYTHONSTARTUP prepare "$own"
+says_nothing
+assert_contains "MISE_PARANOID=config mise env -s bash 2>&1 >/dev/null" "$lost"
+assert_contains "MISE_PARANOID=config $shim 2>&1 >/dev/null" "$lost"
+says_nothing
 assert_contains "MISE_PARANOID=plugins mise hook-env -s bash 2>/dev/null" "PYTHONPATH=$own"
 
 # Nothing is applied for a project that isn't trusted.

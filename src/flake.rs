@@ -160,7 +160,7 @@ fn reference(root: &Path, shell: &FlakeShell) -> Option<String> {
 pub struct Notice {
     pub text: String,
     /// Tells the terminal's session that it was shown.
-    mark: String,
+    pub(crate) mark: String,
 }
 
 impl From<String> for Notice {

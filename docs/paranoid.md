@@ -105,6 +105,9 @@ in these ways:
   asks you to approve it, and asks again when its text changes, but not when a
   script or program it calls does. Without this category, trust in the project
   is enough to run it.
+- A flake shell's [library paths](/dev-tools/backends/nix.html#flake-libraries), such
+  as `PYTHONPATH`, need an approved hook too, even if they only name the shell's own
+  packages.
 - Trusting a monorepo root trusts only that file. Trust each subproject's config
   separately.
 
