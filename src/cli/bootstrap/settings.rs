@@ -190,6 +190,7 @@ impl BootstrapSettingsApply {
 
 impl BootstrapSettingsStatus {
     async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
         let sections = selected_settings_sections(&config, &self.plugins, true)?;
         ensure_settings_experimental(&sections)?;
