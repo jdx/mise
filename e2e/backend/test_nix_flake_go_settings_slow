@@ -96,14 +96,21 @@ rm -r project/mise.toml scripts
 
 # Nor can a project's `[env]` hide the user's config from a mise that starts with it.
 env_of "$private" >"$MISE_CONFIG_DIR/config.toml"
-hides='the `[env]` of a project sets MISE_'
 for variable in 'NO_CONFIG = "1"' 'CONFIG_DIR = "/none"' "IGNORED_CONFIG_PATHS = \"$MISE_CONFIG_DIR/config.toml\""; do
   env_of "MISE_$variable" >project/mise.toml
   printf '[tasks]\nbuild = "mise nix build"\n' >>project/mise.toml
+  # The message names the file, unless that is hidden too.
+  hides="\`[env]\` in $(shown "$project/mise.toml") sets MISE_${variable%% *}, which can hide"
+  [[ $variable != NO_CONFIG* ]] || hides='the `[env]` of a mise config sets MISE_NO_CONFIG, which can hide'
   refuses "" "$hides" "mise x -- mise nix build" "mise run build" \
     "bash -c 'eval \"\$(mise hook-env -s bash 2>/dev/null)\"; mise nix build'"
 done
-rm project/mise.toml "$MISE_CONFIG_DIR/config.toml"
+rm project/mise.toml
+# It can also be the user's own.
+env_of 'MISE_CEILING_PATHS = "/none"' >"$MISE_CONFIG_DIR/config.toml"
+refuses "" "\`[env]\` in $(shown "$MISE_CONFIG_DIR/config.toml") sets MISE_CEILING_PATHS" "mise x -- mise nix build"
+rm "$MISE_CONFIG_DIR/config.toml"
+
 # Somebody whose own private names are others is not stopped, also in a nested mise.
 echo "export OTHER=1" >x.sh
 cat >project/mise.toml <<TOML

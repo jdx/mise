@@ -139,8 +139,17 @@ pub(super) fn of_flake(config: &Arc<Config>, flake: &Path) -> Result<Vec<Layer>>
         open: None,
     };
     if let Some(name) = user_go::changed_config() {
+        let sets =
+            |entry: &EnvDirective| matches!(entry, EnvDirective::Val(other, ..) if other == name);
+        let file = (config.config_files.iter())
+            .find(|(_, file)| file.env_entries().is_ok_and(|all| all.iter().any(sets)));
+        // One that it hides itself is not known here.
+        let whose = match file {
+            Some((path, _)) => format!("`[env]` in {}", display_path(path)),
+            None => "the `[env]` of a mise config".into(),
+        };
         found.open(format!(
-            "the `[env]` of a project sets {name}, which can hide your own mise config. Remove it"
+            "{whose} sets {name}, which can hide your own mise config. Remove it"
         ));
     }
     tokio::runtime::Handle::current().block_on(async {

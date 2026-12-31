@@ -67,7 +67,7 @@ pub fn replaced() -> bool {
     VALUE.is_some() && *VALUE != fingerprint(&crate::env::pristine_vars(&NAMES))
 }
 
-/// A variable that chooses configs, if the `[env]` of a project changed it for this process. This
+/// A variable that chooses configs, if the `[env]` of a config changed it for this process. This
 /// doesn't see what a task or `deny_env` does.
 pub fn changed_config() -> Option<&'static str> {
     let before = crate::env::pristine_vars(&CONFIGS);
