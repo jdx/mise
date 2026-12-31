@@ -51,14 +51,27 @@ class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
-def interrupt(env, *args, after):
+def looking_up(mise):
+    """Whether mise evaluates by now. Until then it needs less than 0.1 s of CPU time, however
+    long it takes on a busy machine or while macOS checks a new binary."""
+    deadline = time.monotonic() + 60
+    while mise.poll() is None and time.monotonic() < deadline:
+        # [hours:]minutes:seconds, on macOS with a fraction.
+        used = subprocess.run(["ps", "-o", "time=", "-p", str(mise.pid)], capture_output=True, text=True).stdout
+        if used.strip() and sum(float(n) * 60**i for i, n in enumerate(reversed(used.split(":")))) >= 1:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def interrupt(env, *args, when):
     env = dict(os.environ, RUST_BACKTRACE="0", **env)
     # A script starts its background jobs with SIGINT ignored.
     default = lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)
     mise = subprocess.Popen(["mise", *args], env=env, stderr=subprocess.PIPE, text=True, preexec_fn=default)
-    after()
-    time.sleep(0.3)
-    assert mise.poll() is None, mise.communicate()
+    if not when(mise):
+        mise.kill()
+        raise AssertionError((args, "never got that far", mise.communicate()))
     mise.send_signal(signal.SIGINT)
     sent = time.monotonic()
     _, errors = mise.communicate(timeout=60)
@@ -74,7 +87,7 @@ root = pathlib.Path(os.environ["MISE_NIX_ROOT"])
 slow = nixpkgs("slow.nar", """builtins.foldl' (version: n: builtins.seq (search n) version) "1" (numbers 100000)""")
 slow["MISE_OFFLINE"] = "1"
 for command in ["lock", "install"]:
-    interrupt(slow, command, after=lambda: time.sleep(1))
+    interrupt(slow, command, when=looking_up)
     assert not pathlib.Path("mise.lock").exists() and not root.exists()
 
 fast = nixpkgs("fast.nar", '"1"')
@@ -86,7 +99,7 @@ with Server(("127.0.0.1", 0), Silent) as server:
     fast.update({name: proxy for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]}, NO_PROXY="", no_proxy="")
     for _ in range(2):
         asked.clear()
-        interrupt(fast, "install", after=lambda: asked.wait(60))
+        interrupt(fast, "install", when=lambda _: asked.wait(60))
         assert root.exists() and not list(root.glob("p???")), list(root.iterdir())
     server.shutdown()
 assert pathlib.Path("mise.lock").read_text() == lock
