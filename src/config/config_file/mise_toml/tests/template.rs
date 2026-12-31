@@ -451,3 +451,65 @@ async fn test_npm_table_syntax_preserves_aube_install_options() {
         )]))
     );
 }
+
+/// A request keeps what its config renders per platform, so `mise lock` reads the options of the
+/// platform it locks, with conditions, filters and values of the config as an install there does.
+#[tokio::test]
+async fn test_options_render_for_the_locked_platform() {
+    use crate::backend::platform_target::PlatformTarget;
+    use crate::platform::Platform;
+
+    let _config = Config::get().await.unwrap();
+    let p = CWD.as_ref().unwrap().join(".test.mise.toml");
+    file::write(
+        &p,
+        r#"
+        [env]
+        EXT = "zip"
+
+        [tools."github:example/tool"]
+        version = "1.0.0"
+        matching = "{{ env.EXT }}"
+        asset_pattern = "tool-{{ version }}-{{ os(macos='darwin') }}-{{ arch() | upper }}{% if os() == 'windows' %}.exe{% endif %}.{{ env.EXT }}"
+        platforms.windows-arm64.bin_path = "{{ os() }}/bin"
+        "#,
+    )
+    .unwrap();
+    let cf = MiseToml::from_file(&p).unwrap();
+    let trs = cf.to_tool_request_set().unwrap();
+    file::remove_file(&p).unwrap();
+    let request = trs.tools.values().next().unwrap()[0].clone();
+    let host = request.options();
+    let pattern = |request: &crate::toolset::ToolRequest, platform: &str| {
+        let target = PlatformTarget::new(Platform::parse(platform).unwrap());
+        let options = request.for_target(&target).unwrap().options();
+        assert_eq!(options.opts["matching"].as_str(), Some("zip"));
+        options.opts["asset_pattern"].as_str().unwrap().to_string()
+    };
+    for (platform, expected) in [
+        ("linux-x64", "tool-{{ version }}-linux-X64.zip"),
+        ("macos-arm64", "tool-{{ version }}-darwin-ARM64.zip"),
+        ("windows-arm64", "tool-{{ version }}-windows-ARM64.exe.zip"),
+    ] {
+        assert_eq!(pattern(&request, platform), expected, "{platform}");
+        // Also once the options were resolved another way.
+        let request = request.without_registry_options();
+        assert_eq!(pattern(&request, platform), expected, "{platform}");
+    }
+    let windows = PlatformTarget::new(Platform::parse("windows-arm64").unwrap());
+    let options = request.for_target(&windows).unwrap().options();
+    assert_eq!(
+        options.get_nested_string("platforms.windows-arm64.bin_path"),
+        Some("windows/bin".to_string())
+    );
+    // The request itself still has this machine's options.
+    assert_eq!(request.options(), host);
+
+    // A value that did not come from the config is not replaced.
+    let mut overridden = request.clone();
+    overridden
+        .options_mut()
+        .opts
+        .insert("asset_pattern".into(), "mine-*".into());
+    assert_eq!(pattern(&overridden, "macos-arm64"), "mine-*");
+}

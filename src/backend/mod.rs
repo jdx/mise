@@ -112,6 +112,7 @@ pub use self::enablement::{
     is_disabled_backend_type, removed_backend_error,
 };
 pub(crate) use self::idiomatic::normalize_idiomatic_contents;
+pub use self::install::check_request_options;
 pub(crate) use self::install::{
     default_operation_weights, ensure_provenance_setting_enabled, http_install_operation_count,
     install_lock_wait_message, removes_with_sudo,
@@ -578,7 +579,7 @@ pub trait Backend: Debug + Send + Sync {
         target: &PlatformTarget,
     ) -> Result<BTreeMap<String, String>> {
         Ok(crate::lockfile::strip_lock_options_credentials(
-            self.resolve_lockfile_options(request, target)?,
+            self.resolve_lockfile_options(request.for_target(target)?.as_ref(), target)?,
         ))
     }
 

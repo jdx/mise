@@ -1,11 +1,16 @@
 //! Rendering the Tera templates in a `mise.toml`, and turning its `[tools]` into a
 //! [`ToolRequestSet`].
 
+use std::path::Path;
+use std::sync::Arc;
+
 use indexmap::IndexMap;
 use jdx_err::{WrapErr, err};
 use tera::Context as TeraContext;
 
 use crate::args::BackendArg;
+use crate::backend::platform_target::PlatformTarget;
+use crate::backend::static_helpers::{install_target, tera_for};
 use crate::config::config_file::{ConfigFile, ToolOptionTemplate};
 use crate::config::env_directive::{EnvDirective, EnvValue};
 use crate::config::{Config, Settings, SettingsExt, is_global_config};
@@ -13,6 +18,7 @@ use crate::env;
 use crate::env_diff::EnvMap;
 use crate::file::display_path;
 use crate::tera::{contains_template_syntax, get_tera, render_config_str};
+use crate::toolset::platform_options::{PlatformOptions, written_for_platform};
 use crate::toolset::{ToolRequest, ToolRequestSet, ToolSource, ToolVersionOptions};
 
 use super::super::ensure_tool_request_count;
@@ -116,13 +122,14 @@ impl MiseToml {
         context
     }
 
-    /// Render the templates in a tool's backend options and `install_env`.
+    /// Render the templates in a tool's backend options and `install_env`. Returns the options
+    /// that depend on the platform, for [`ToolRequest::for_target`] to render for another one.
     pub(super) fn render_tool_options(
         &self,
         context: &TeraContext,
         ba: &BackendArg,
         options: &mut ToolVersionOptions,
-    ) -> jdx_err::Result<()> {
+    ) -> jdx_err::Result<Option<Arc<PlatformOptions>>> {
         // Add placeholder for version since it's not available at config load time
         // This preserves {{ version }} in the output for install-time rendering
         let mut opts_context = context.clone();
@@ -132,7 +139,8 @@ impl MiseToml {
         // lock`), so only those two options defer os()/arch() instead of
         // resolving them now. Every other option (here and for other
         // backends) is resolved at config load, for the platform installs
-        // download for (`MISE_OS`, `MISE_ARCH`). Most are consumed
+        // download for (`MISE_OS`, `MISE_ARCH`), and again for each other
+        // platform `mise lock` locks (`PlatformOptions`). Most are consumed
         // verbatim, so deferring them would leak raw `{{ os() }}`
         // fragments into consumers that never render again (e.g.
         // checksum_expr). `headers` are rendered again, but a deferred
@@ -153,13 +161,42 @@ impl MiseToml {
         install_env_context.insert("version", "{{version}}");
         for value in options.core.install_env.values_mut() {
             if let EnvValue::String(s) = value {
-                *s = self.parse_tool_option_template(&install_env_context, s, false)?;
+                *s = render_option_template(
+                    &self.path,
+                    &install_env_context,
+                    s,
+                    false,
+                    &install_target(),
+                )?;
             }
         }
+        let target = install_target();
+        let written = written_for_platform(&options.opts);
         for (k, v) in options.opts.iter_mut() {
-            self.parse_tool_option_value_template(&opts_context, Some(k), v, defer_os_arch)?;
+            render_option_value(
+                &self.path,
+                &opts_context,
+                Some(k),
+                v,
+                defer_os_arch,
+                &target,
+            )?;
         }
-        Ok(())
+        let path = self.path.clone();
+        Ok(PlatformOptions::new(
+            written,
+            |key| options.opts.get(key),
+            move |key, value, target| {
+                render_option_value(
+                    &path,
+                    &opts_context,
+                    Some(key),
+                    value,
+                    defer_os_arch,
+                    target,
+                )
+            },
+        ))
     }
 
     /// The templates `replace_versions` can write back for `ba`: this file's, and those of the
@@ -227,7 +264,8 @@ impl MiseToml {
                 // taken before `ba` is consumed below
                 let short = ba.short.clone();
                 let tvr = if let Some(mut options) = tool.options.clone() {
-                    self.render_tool_options(&context, ba, &mut options)
+                    let platform_options = self
+                        .render_tool_options(&context, ba, &mut options)
                         .wrap_err_with(|| {
                             let p = display_path(&self.path);
                             format!("in the options of tool {short} in {p}")
@@ -276,8 +314,13 @@ impl MiseToml {
                     ba_opts.depends = options.depends.clone();
                     ba_opts.install_env = options.install_env.clone();
                     ba.set_opts(Some(ba_opts.clone()));
-                    ToolRequest::new_with_options(ba.into(), &version, ba_opts, source.clone())
-                        .wrap_err_with(|| self.tool_request_error_context(&short, tool, &version))?
+                    let mut request =
+                        ToolRequest::new_with_options(ba.into(), &version, ba_opts, source.clone())
+                            .wrap_err_with(|| {
+                                self.tool_request_error_context(&short, tool, &version)
+                            })?;
+                    request.set_platform_options(platform_options);
+                    request
                 } else {
                     ToolRequest::new(ba.clone().into(), &version, source.clone())
                         .wrap_err_with(|| self.tool_request_error_context(&short, tool, &version))?
@@ -338,71 +381,67 @@ impl MiseToml {
             context.insert("vars", &config.vars);
         }
     }
+}
 
-    /// Render a tool-option template at config-load time. `os()`/`arch()` are those of the
-    /// platform installs download for (`MISE_OS`, `MISE_ARCH`), as they are where a backend
-    /// renders an option, so a `bin_path` names the directory of the build its `url` does.
-    ///
-    /// With `defer_os_arch`, env/vars are resolved but `os()`/`arch()` are deferred
-    /// (re-emitted as `{{ os() }}`/`{{ arch() }}`) so backends can render them at install
-    /// time or for an arbitrary target during cross-platform `mise lock`.
-    fn parse_tool_option_template(
-        &self,
-        context: &TeraContext,
-        input: &str,
-        defer_os_arch: bool,
-    ) -> jdx_err::Result<String> {
-        if !contains_template_syntax(input) {
-            return Ok(input.to_string());
-        }
-        let dir = self.path.parent();
-        let mut tera = if defer_os_arch {
-            crate::tera::get_tera_preserving_os_arch(dir)
-        } else {
-            crate::backend::static_helpers::install_tera(dir)
-        };
-        let output =
-            render_config_str(&mut tera, input, context, &self.path).wrap_err_with(|| {
-                let p = display_path(&self.path);
-                err!("failed to parse template {input} in {p}")
-            })?;
-        Ok(output)
+/// Render a tool-option template of the config at `path` for `target`: at config load the
+/// platform installs download for (`MISE_OS`, `MISE_ARCH`), as where a backend renders an
+/// option, so a `bin_path` names the directory of the build its `url` does.
+///
+/// With `defer_os_arch`, env/vars are resolved but `os()`/`arch()` are deferred
+/// (re-emitted as `{{ os() }}`/`{{ arch() }}`) so backends can render them at install
+/// time or for an arbitrary target during cross-platform `mise lock`.
+fn render_option_template(
+    path: &Path,
+    context: &TeraContext,
+    input: &str,
+    defer_os_arch: bool,
+    target: &PlatformTarget,
+) -> jdx_err::Result<String> {
+    if !contains_template_syntax(input) {
+        return Ok(input.to_string());
     }
+    let dir = path.parent();
+    let mut tera = if defer_os_arch {
+        crate::tera::get_tera_preserving_os_arch(dir)
+    } else {
+        tera_for(dir, target)
+    };
+    let output = render_config_str(&mut tera, input, context, path).wrap_err_with(|| {
+        let p = display_path(path);
+        err!("failed to parse template {input} in {p}")
+    })?;
+    Ok(output)
+}
 
-    fn parse_tool_option_value_template(
-        &self,
-        context: &TeraContext,
-        key: Option<&str>,
-        value: &mut toml::Value,
-        defer_os_arch: bool,
-    ) -> jdx_err::Result<()> {
-        match value {
-            toml::Value::String(s) => {
-                let preserve_os_arch = defer_os_arch && matches!(key, Some("url" | "checksum_url"));
-                *s = render_option_for_backend(shield_version_expressions(s), |shielded| {
-                    self.parse_tool_option_template(context, shielded, preserve_os_arch)
-                })
-                .wrap_err_with(|| format!("in tool option {}", key.unwrap_or("value")))?;
-            }
-            toml::Value::Array(values) => {
-                for value in values {
-                    self.parse_tool_option_value_template(context, key, value, defer_os_arch)?;
-                }
-            }
-            toml::Value::Table(table) => {
-                for (key, value) in table.iter_mut() {
-                    self.parse_tool_option_value_template(
-                        context,
-                        Some(key),
-                        value,
-                        defer_os_arch,
-                    )?;
-                }
-            }
-            _ => {}
+fn render_option_value(
+    path: &Path,
+    context: &TeraContext,
+    key: Option<&str>,
+    value: &mut toml::Value,
+    defer_os_arch: bool,
+    target: &PlatformTarget,
+) -> jdx_err::Result<()> {
+    match value {
+        toml::Value::String(s) => {
+            let preserve_os_arch = defer_os_arch && matches!(key, Some("url" | "checksum_url"));
+            *s = render_option_for_backend(shield_version_expressions(s), |shielded| {
+                render_option_template(path, context, shielded, preserve_os_arch, target)
+            })
+            .wrap_err_with(|| format!("in tool option {}", key.unwrap_or("value")))?;
         }
-        Ok(())
+        toml::Value::Array(values) => {
+            for value in values {
+                render_option_value(path, context, key, value, defer_os_arch, target)?;
+            }
+        }
+        toml::Value::Table(table) => {
+            for (key, value) in table.iter_mut() {
+                render_option_value(path, context, Some(key), value, defer_os_arch, target)?;
+            }
+        }
+        _ => {}
     }
+    Ok(())
 }
 
 /// Whether anything that selects or configures a tool is a template: its version,

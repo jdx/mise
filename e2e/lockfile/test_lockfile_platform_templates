@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+
+# `mise lock` renders the templates in a tool's options for the platform it locks, not for the
+# machine it runs on, and refuses the options an install refuses.
+# https://github.com/jdx/mise/discussions/17624
+
+export MISE_LOCKFILE=1
+export MISE_GITHUB_ATTESTATIONS=0
+export MISE_SLSA=0
+
+detect_platform
+base="https://github.com/jdx/tiny/releases/download/v2.0.0/tiny-2.0.0"
+platforms="linux-x64 linux-arm64 macos-x64 macos-arm64"
+
+assert_own_urls() {
+  for platform in $platforms; do
+    assert_contains "grep -A6 'platforms.$platform\"' mise.lock" "$base-$platform.tar.gz"
+  done
+}
+
+# A plain call.
+cat <<'EOF' >mise.toml
+[tools]
+"github:jdx/tiny" = { version = "2.0.0", asset_pattern = "tiny-{{ version }}-{{ os() }}-{{ arch() }}.tar.gz" }
+EOF
+mise lock --platform "${platforms// /,}"
+assert_own_urls
+
+# The entry of this machine is the one an install uses.
+if [[ " $platforms " == *" $MISE_PLATFORM "* ]]; then
+  assert_contains "mise install --locked --dry-run 2>&1" "would install"
+  # An entry locked for another platform is one a locked install there finds.
+  assert_succeed "mise lock --check --platform '${platforms// /,}'"
+  # Locking again changes nothing.
+  cp mise.lock before.lock
+  mise lock --platform "${platforms// /,}"
+  assert_succeed "diff before.lock mise.lock"
+fi
+
+# A condition, a filter, and a value from the config beside the call.
+rm mise.lock
+cat <<'EOF' >mise.toml
+[vars]
+ext = "tar.gz"
+
+[tools."github:jdx/tiny"]
+version = "2.0.0"
+asset_pattern = "tiny-{{ version }}-{% if os() == 'macos' %}macos{% else %}linux{% endif %}-{{ arch() | upper | lower }}.{{ vars.ext }}"
+EOF
+mise lock --platform "${platforms// /,}"
+assert_own_urls
+
+# The options of an http tool that its backend does not render again, unlike `url`.
+rm mise.lock
+cat <<'EOF' >mise.toml
+[tools."http:tiny"]
+version = "2.0.0"
+url = "https://github.com/jdx/tiny/releases/download/v{{ version }}/tiny-{{ version }}-{{ os() }}-{{ arch() }}.tar.gz"
+checksum = "{% if os() == 'macos' %}sha256:1111111111111111111111111111111111111111111111111111111111111111{% else %}sha256:2222222222222222222222222222222222222222222222222222222222222222{% endif %}"
+EOF
+mise lock --platform linux-x64,macos-arm64
+assert_contains "grep -A3 'platforms.linux-x64\"' mise.lock" "sha256:2222"
+assert_contains "grep -A3 'platforms.macos-arm64\"' mise.lock" "sha256:1111"
+
+# `matching` applies to every platform. An install refuses it for one, and so does `mise lock`.
+rm mise.lock
+cat <<'EOF' >mise.toml
+[tools."github:jdx/tiny"]
+version = "2.0.0"
+platforms.linux-x64.matching = "tiny"
+EOF
+assert_fail_contains "mise install 2>&1" "is not used by the github backend"
+assert_fail_contains "mise lock --platform linux-x64 2>&1" "is not used by the github backend"
+assert_fail "test -s mise.lock"
+
+# The tools of a task are locked in the same way.
+cat <<'EOF' >mise.toml
+[tasks.build]
+run = "true"
+tools."github:jdx/tiny" = { version = "2.0.0", asset_pattern = "tiny-2.0.0-{% if os() == 'macos' %}macos{% else %}linux{% endif %}-{{ arch() }}.tar.gz" }
+EOF
+mise lock --platform "${platforms// /,}"
+assert_own_urls
+assert_succeed "mise lock --check --platform '${platforms// /,}'"

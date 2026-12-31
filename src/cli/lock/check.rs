@@ -343,12 +343,10 @@ impl Lock {
                 let Some(request) = tool.tvr.as_ref() else {
                     continue;
                 };
-                let request = as_locked(ToolRequest::new_with_options(
-                    tool.ba.clone(),
-                    &request.version(),
-                    request.options(),
-                    ToolSource::MiseToml(config_path.clone()),
-                )?)?;
+                let request = as_locked(
+                    request
+                        .declared_in(tool.ba.clone(), ToolSource::MiseToml(config_path.clone()))?,
+                )?;
                 select_python(&tool.ba, &request)?;
                 if named(&tool.ba) {
                     push(request);
@@ -576,6 +574,13 @@ impl Lock {
                     continue;
                 }
                 let target = PlatformTarget::new(platform);
+                let tv = match tv.for_target(&target) {
+                    Ok(on_target) => on_target.into_owned(),
+                    Err(err) => {
+                        check.push_unresolved(&request, Some(key.clone()), first_line(&err));
+                        continue;
+                    }
+                };
                 let problem = tv
                     .backend()
                     .ok()

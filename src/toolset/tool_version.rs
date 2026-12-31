@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -136,6 +137,18 @@ pub struct ToolVersion {
 }
 
 impl ToolVersion {
+    /// This version with its options as the config has them on `target`; see
+    /// [`ToolRequest::for_target`].
+    pub fn for_target(&self, target: &PlatformTarget) -> Result<Cow<'_, Self>> {
+        Ok(match self.request.for_target(target)? {
+            Cow::Borrowed(_) => Cow::Borrowed(self),
+            Cow::Owned(request) => Cow::Owned(Self {
+                request,
+                ..self.clone()
+            }),
+        })
+    }
+
     /// A lazy request with no version of the tool installed: it is waiting for
     /// its first run, so a bare `mise upgrade` leaves it alone. A backend that
     /// fails to resolve is not waiting for anything, so it reports `false`.

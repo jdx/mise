@@ -7945,8 +7945,12 @@ pub async fn resolve_tool_lock_info(
     };
 
     let (info, options, conda_packages) = if let Some(backend) = backend {
-        let options = match backend.lockfile_options(&tv.request, &target) {
-            Ok(options) => options,
+        let resolved = tv.for_target(&target).and_then(|on_target| {
+            let options = backend.lockfile_options(&tv.request, &target)?;
+            Ok((on_target.into_owned(), options))
+        });
+        let (tv, options) = match resolved {
+            Ok(resolved) => resolved,
             Err(e) => {
                 return (
                     ba.short.clone(),

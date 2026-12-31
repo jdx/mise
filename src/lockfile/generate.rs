@@ -526,10 +526,14 @@ fn names_configured_url(
     info: &PlatformInfo,
 ) -> bool {
     let target = PlatformTarget::new(platform.clone());
+    // Options that do not render for the platform name no URL there.
+    let Ok(tv) = tv.for_target(&target) else {
+        return false;
+    };
     info.url
         .as_deref()
         .is_none_or(|url| backend.locked_url_suits_platform(&target, url))
-        && backend.configured_lock_url(tv, &target).is_none_or(|url| {
+        && backend.configured_lock_url(&tv, &target).is_none_or(|url| {
             crate::backend::static_helpers::is_lock_url(info.url.as_deref(), &url)
         })
 }
@@ -542,7 +546,11 @@ fn needs_install_tree(
     platform: &Platform,
     info: &PlatformInfo,
 ) -> bool {
-    let options = crate::install_tree::options_fingerprint(tv);
+    let target = PlatformTarget::new(platform.clone());
+    let Ok(tv) = tv.for_target(&target) else {
+        return false;
+    };
+    let options = crate::install_tree::options_fingerprint(&tv);
     !info
         .tree
         .as_deref()
@@ -550,7 +558,7 @@ fn needs_install_tree(
         && info.url.is_some()
         && !crate::install_tree::built(info)
         && crate::install_tree::enabled(false)
-        && crate::install_tree::recordable(backend, tv, &PlatformTarget::new(platform.clone()))
+        && crate::install_tree::recordable(backend, &tv, &target)
 }
 
 /// With install verification on, record in `info`, the entry resolved for
@@ -580,7 +588,11 @@ async fn record_install_tree(
     if !needs_install_tree(backend.as_ref(), tv, platform, info) {
         return;
     }
-    let options = crate::install_tree::options_fingerprint(tv);
+    let target = PlatformTarget::new(platform.clone());
+    let Ok(tv) = tv.for_target(&target) else {
+        return;
+    };
+    let options = crate::install_tree::options_fingerprint(&tv);
     if let Some(old) = previous
         && old
             .tree
@@ -597,10 +609,9 @@ async fn record_install_tree(
         info.tree_source = old.tree_source;
         return;
     }
-    let target = PlatformTarget::new(platform.clone());
     // The backend unpacks the entry `mise lock` just resolved. Some backends
     // read the recorded URL back from the tool version, as an install does.
-    let mut tv = tv.clone();
+    let mut tv = tv.into_owned();
     tv.lock_platforms.insert(target.to_key(), info.clone());
     let unpacked = async {
         let dir = crate::install_tree::scratch_dir()?;

@@ -1086,7 +1086,7 @@ pub(crate) fn template_string_for_target(
 
 /// The template engine whose `os()`, `arch()`, `libc()` and `avx2()` answer for `target`.
 /// `dir` is where its functions run commands and read files.
-fn tera_for(dir: Option<&Path>, target: &PlatformTarget) -> crate::tera::TeraEngine {
+pub(crate) fn tera_for(dir: Option<&Path>, target: &PlatformTarget) -> crate::tera::TeraEngine {
     crate::tera::get_tera_for_target(
         dir,
         target.os_name(),

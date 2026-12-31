@@ -1848,6 +1848,13 @@ impl Lock {
                 .filter_map(|tool| Some((tool.ba.full(), tool.tvr.as_ref()?.version())))
                 .collect();
             reject_unverified_versions(&tools, &cli_versions)?;
+            // After an install, only what it installed was checked: an option of another tool,
+            // which was installed before, is not this command's to refuse.
+            if installed.is_none() {
+                for (_, tv) in &tools {
+                    crate::backend::check_request_options(tv.backend()?.as_ref(), &tv.request)?;
+                }
+            }
             for (_, tv) in &tools {
                 tv.ba()
                     .warn_if_locked_backend_superseded(
@@ -4688,10 +4695,8 @@ impl Lock {
                     // tools it does not name select.
                     if let Some(request) = &tool.tvr {
                         // Read the task's own lockfile, as the named branch does.
-                        let request = ToolRequest::new_with_options(
+                        let request = request.declared_in(
                             tool.ba.clone(),
-                            &request.version(),
-                            request.options(),
                             ToolSource::MiseToml(config_path.clone()),
                         )?;
                         match crate::backend::pipx::selected_python_dependency(&request) {
@@ -4719,18 +4724,14 @@ impl Lock {
                 if crate::backend::url_logins::tool_key_login_url(&tool.ba.full()).is_some() {
                     trust_check(&config_path)?;
                 }
-                let request = ToolRequest::new_with_options(
-                    tool.ba.clone(),
-                    &request.version(),
-                    request.options(),
-                    ToolSource::MiseToml(config_path.clone()),
-                )
-                .map_err(|err| {
-                    err.wrap_err(format!(
-                        "failed to prepare tool `{}` for task `{}`",
-                        tool.ba.short, task.name
-                    ))
-                })?;
+                let request = request
+                    .declared_in(tool.ba.clone(), ToolSource::MiseToml(config_path.clone()))
+                    .map_err(|err| {
+                        err.wrap_err(format!(
+                            "failed to prepare tool `{}` for task `{}`",
+                            tool.ba.short, task.name
+                        ))
+                    })?;
                 let mut resolve_options = request
                     .resolve_options(context.resolve_options)
                     .map_err(|err| {

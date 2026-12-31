@@ -1,4 +1,5 @@
 use crate::config::SettingsExt;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::{
@@ -19,6 +20,7 @@ use crate::lockfile::LockfileTool;
 use crate::path::PathExt;
 use crate::runtime_symlinks::is_runtime_symlink;
 use crate::toolset::install_state;
+use crate::toolset::platform_options::PlatformOptions;
 use crate::toolset::tool_version::ResolveOptions;
 use crate::toolset::{
     ResolvedToolOptions, ToolOptionSource, ToolSource, ToolVersion, ToolVersionOptions,
@@ -294,7 +296,7 @@ impl ToolRequest {
         options.apply_registry(&backend.registry_opts(), &backend.full_without_opts());
         self.resolved_options()
             .extend_without_registry(&mut options);
-        *self.resolved_options_mut() = options;
+        self.replace_options(options);
         *self.ba_mut() = Arc::new(backend);
         self
     }
@@ -311,7 +313,7 @@ impl ToolRequest {
             Some(written(ToolOptionSource::Config)),
             Some(written(ToolOptionSource::Request)),
         );
-        *self.resolved_options_mut() = options;
+        self.replace_options(options);
         *self.ba_mut() = Arc::new(backend);
         self
     }
@@ -347,7 +349,7 @@ impl ToolRequest {
     pub fn provided_by(mut self, other: &Self) -> Self {
         let mut options = other.resolved_options().clone();
         options.copy_eligibility(self.resolved_options());
-        *self.resolved_options_mut() = options;
+        self.replace_options(options);
         let backend = other.ba().with_os_limit_of(self.ba());
         *self.ba_mut() = Arc::new(backend);
         self
@@ -448,13 +450,47 @@ impl ToolRequest {
         let resolved = self
             .ba()
             .resolve_opts_with_config_and_request(None, Some(options));
-        *self.resolved_options_mut() = resolved;
+        self.replace_options(resolved);
         self
     }
 
     /// The effective options, to rewrite a value without changing where it came from.
     pub(crate) fn options_mut(&mut self) -> &mut ToolVersionOptions {
         self.resolved_options_mut().effective_mut()
+    }
+
+    /// Take `options`, the same options resolved another way. What the config that declares the
+    /// tool renders per platform is still what [`Self::for_target`] goes by.
+    fn replace_options(&mut self, mut options: ResolvedToolOptions) {
+        options.set_platform_options(self.resolved_options().platform_options().cloned());
+        *self.resolved_options_mut() = options;
+    }
+
+    /// This request, made of `ba` by a task, as one that the config of `source` makes.
+    pub fn declared_in(&self, ba: Arc<BackendArg>, source: ToolSource) -> Result<Self> {
+        let mut request = Self::new_with_options(ba, &self.version(), self.options(), source)?;
+        request.set_platform_options(self.resolved_options().platform_options().cloned());
+        Ok(request)
+    }
+
+    /// Say which of the options the config renders another way for another platform.
+    pub(crate) fn set_platform_options(&mut self, options: Option<Arc<PlatformOptions>>) {
+        self.resolved_options_mut().set_platform_options(options);
+    }
+
+    /// This request as the config it comes from asks for it on `target`: its options are
+    /// rendered for the platform installs download for, where `{{ os() }}` or `{{ arch() }}`
+    /// in one, such as `asset_pattern`, names this machine's build. Whatever resolves or
+    /// locks for a platform that can be another one has to read the options from this.
+    pub(crate) fn for_target(&self, target: &PlatformTarget) -> Result<Cow<'_, Self>> {
+        if self.resolved_options().platform_options().is_none()
+            || *target == PlatformTarget::from_current()
+        {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut request = self.clone();
+        request.resolved_options_mut().render_for_target(target)?;
+        Ok(Cow::Owned(request))
     }
 
     fn resolved_options_mut(&mut self) -> &mut ResolvedToolOptions {
@@ -591,7 +627,7 @@ impl ToolRequest {
         let mut options = ResolvedToolOptions::default();
         self.resolved_options()
             .extend_without_registry(&mut options);
-        *request.resolved_options_mut() = options;
+        request.replace_options(options);
         request
     }
 
@@ -655,7 +691,7 @@ impl ToolRequest {
         let resolved = self
             .ba()
             .resolve_opts_with_config_and_request(Some(config_options), Some(request_options));
-        *self.resolved_options_mut() = resolved;
+        self.replace_options(resolved);
         self
     }
 

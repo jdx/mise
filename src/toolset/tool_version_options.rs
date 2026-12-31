@@ -3,8 +3,11 @@ use std::collections::BTreeSet;
 use std::fmt::Formatter;
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
+use crate::backend::platform_target::PlatformTarget;
 use crate::config::env_directive::EnvValue;
+use crate::toolset::platform_options::PlatformOptions;
 
 /// Option keys that are only relevant during initial installation and should not
 /// be persisted in the manifest or serialized into task/backend option specs.
@@ -334,6 +337,8 @@ pub struct ResolvedToolOptions {
     /// The backend whose registry entry supplied the `Registry` options. They
     /// are that backend's settings, and no other backend should read them.
     registry_backend: Option<String>,
+    /// The options a config's templates render another way for another platform.
+    platform_options: Option<Arc<PlatformOptions>>,
 }
 
 impl std::fmt::Debug for ResolvedToolOptions {
@@ -400,6 +405,22 @@ impl ResolvedToolOptions {
             } else if let Some(value) = self.options.opts.get_mut(key) {
                 remove_credential_opts(value);
             }
+        }
+    }
+
+    pub(super) fn set_platform_options(&mut self, options: Option<Arc<PlatformOptions>>) {
+        self.platform_options = options;
+    }
+
+    pub(super) fn platform_options(&self) -> Option<&Arc<PlatformOptions>> {
+        self.platform_options.as_ref()
+    }
+
+    /// Render the options that depend on the platform for `target`.
+    pub(super) fn render_for_target(&mut self, target: &PlatformTarget) -> jdx_err::Result<()> {
+        match self.platform_options.clone() {
+            Some(options) => options.apply(&mut self.options, target),
+            None => Ok(()),
         }
     }
 

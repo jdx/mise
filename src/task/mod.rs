@@ -305,6 +305,10 @@ pub struct Task {
     /// The dependencies left as they were written because they call `exec()` where no command
     /// runs ([`crate::tera::without_exec`]). They name no task to look up.
     pub(crate) exec_refused_deps: Vec<TaskDep>,
+    /// What the templates in the options of `tools` render another way for another platform,
+    /// by tool. For `mise lock`.
+    pub(crate) platform_tool_options:
+        BTreeMap<String, Arc<crate::toolset::platform_options::PlatformOptions>>,
     pub watch: Option<TaskWatchOptions>,
     pub outputs: TaskOutputs,
     /// Experimental local artifact cache configuration.
@@ -836,6 +840,7 @@ impl Default for Task {
             raw_path_env: None,
             loaded_tera_ctx: None,
             exec_refused_deps: vec![],
+            platform_tool_options: BTreeMap::new(),
             watch: None,
             outputs: Default::default(),
             cache: Default::default(),

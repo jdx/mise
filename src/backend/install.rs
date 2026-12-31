@@ -254,6 +254,31 @@ fn replaced_through_elevation(tv: &ToolVersion) -> bool {
             || crate::tool_purgatory::needs_sudo_to_remove(&tv.install_path()))
 }
 
+/// Reports the options of `request` that `backend` does not read: an error, or a warning for a
+/// backend that only warns. `mise lock` checks them too, so that it does not lock a tool that
+/// no install accepts.
+pub fn check_request_options<B: Backend + ?Sized>(
+    backend: &B,
+    request: &crate::toolset::ToolRequest,
+) -> jdx_err::Result<()> {
+    let Some(spec) = backend.option_spec() else {
+        return Ok(());
+    };
+    // A tool stub file adds its own `bin` field to the tool's options.
+    let stub_keys: &[&str] = if matches!(request.source(), crate::toolset::ToolSource::ToolStub(_))
+    {
+        &["bin"]
+    } else {
+        &[]
+    };
+    spec.check(
+        &crate::install_layout::resolver::redact_credentials(&backend.ba().short),
+        &backend.get_type(),
+        &request.options(),
+        stub_keys,
+    )
+}
+
 /// The default [`Backend::install_version`]: everything around a backend's own
 /// [`Backend::install_version_`], from validating the request to recording the install.
 pub(super) async fn install_version<B: Backend + ?Sized>(
@@ -291,21 +316,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     } else {
         backend.prepare_install_version(&ctx, tv).await?
     };
-    if let Some(spec) = backend.option_spec() {
-        // A tool stub file adds its own `bin` field to the tool's options.
-        let stub_keys: &[&str] =
-            if matches!(tv.request.source(), crate::toolset::ToolSource::ToolStub(_)) {
-                &["bin"]
-            } else {
-                &[]
-            };
-        spec.check(
-            &crate::install_layout::resolver::redact_credentials(&backend.ba().short),
-            &backend.get_type(),
-            &tv.request.options(),
-            stub_keys,
-        )?;
-    }
+    check_request_options(backend, &tv.request)?;
 
     // Check for --locked mode: if enabled and no lockfile URL exists, fail early
     // Exempt tool stubs from lockfile requirements since they are ephemeral
