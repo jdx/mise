@@ -305,7 +305,8 @@ impl Found {
         }
         // It has to be the value that counts in the end, as only that is known.
         let known = |name: &str, path: &Path| {
-            let value = all.iter().find_map(|env| env.env.get(name));
+            let last = all.iter().find(|env| is_set(env, name));
+            let value = last.and_then(|env| env.env.get(name));
             value.is_some_and(|(value, from)| from == path && !value.is_empty())
         };
         let mut unknown = vec![];
@@ -441,6 +442,7 @@ fn dotenv(path: &Path) -> Result<Dotenv> {
     let text = decode_text(&std::fs::read(path)?)?;
     let ext = path.extension().and_then(|ext| ext.to_str());
     if ext.is_some_and(|ext| ["json", "yaml", "toml"].contains(&ext)) {
+        let text = user_go::without_escapes(&text);
         return Ok(Dotenv::Unread(user_go::assigned_in(&text)));
     }
     let names = user_go::assigned_in(&user_go::without_comments(&text));

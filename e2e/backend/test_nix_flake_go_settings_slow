@@ -62,6 +62,29 @@ if [[ $(id -u) != 0 ]]; then
 fi
 rm -f project/.env
 
+# A template that an entry after the tools takes away is not known.
+cat >project/mise.toml <<'TOML'
+[env]
+GOPRIVATE = "{{ 'github.com/google/*' }}"
+TOML
+printf '[env]\nGOPROXY = { value = "", tools = true }\nGOPRIVATE = { value = false, tools = true }\n' >project/mise.local.toml
+unreadable "$project/mise.toml" ""
+rm project/mise.toml project/mise.local.toml
+
+# A script can depend on a tool that can't say which variables it sets.
+plugin="$MISE_DATA_DIR/plugins/flaky/bin"
+mkdir -p "$plugin" flaky/bin
+printf '#!/bin/sh\necho 1.0.0\n' >"$plugin/list-all"
+printf '#!/bin/sh\n' >"$plugin/install"
+printf '#!/bin/sh\nexit 1\n' >"$plugin/exec-env"
+chmod +x "$plugin"/*
+assert_succeed "mise link flaky@1.0.0 '$PWD/flaky'"
+echo 'export GOPRIVATE=$NAMES' >x.sh
+env_of "_.source = { path = \"$PWD/x.sh\", tools = true }" >project/mise.toml
+printf '[tools]\nflaky = "1.0.0"\n' >>project/mise.toml
+asks "a tool can't say which variables it sets" ""
+rm project/mise.toml
+
 # Without `[env]`, a plain value still counts, and mise runs no script.
 for config in "$MISE_CONFIG_DIR/config.toml" project/mise.toml; do
   env_of "$private" >"$config"
@@ -193,6 +216,12 @@ rm project/mise.toml
 env_of 'MISE_CEILING_PATHS = "/none"' >"$MISE_CONFIG_DIR/config.toml"
 refuses "" "\`[env]\` in $(shown "$MISE_CONFIG_DIR/config.toml") sets MISE_CEILING_PATHS" "mise x -- mise nix build"
 rm "$MISE_CONFIG_DIR/config.toml"
+
+# Nor can it hide another config of the project.
+env_of "$private" >project/mise.local.toml
+env_of 'MISE_OVERRIDE_CONFIG_FILENAMES = "mise.toml"' >project/mise.toml
+refuses "" "sets MISE_OVERRIDE_CONFIG_FILENAMES, which can hide" "mise x -- mise nix build"
+rm project/mise.toml project/mise.local.toml
 
 # Somebody whose own private names are others is not stopped, also in a nested mise.
 echo "export OTHER=1" >x.sh

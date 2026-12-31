@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-use jdx_err::Result;
+use jdx_err::{Result, ensure};
 
 use crate::backend::backend_type::BackendType;
 use crate::config::config_file::is_project_dir_trusted;
@@ -1125,7 +1125,12 @@ impl Toolset {
         {
             return Ok(None);
         }
-        Ok(Some(toolset.final_env(config).await?.1))
+        let late = toolset.final_env(config).await?.1;
+        ensure!(
+            !TOOL_ENV_FAILED.load(Ordering::Relaxed),
+            "a tool can't say which variables it sets"
+        );
+        Ok(Some(late))
     }
 
     /// `final_env` as the env cache keeps it, whose key does not cover the certificates.

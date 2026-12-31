@@ -6,6 +6,7 @@
 //! [crate::env::PRISTINE_ENV], from which it builds each environment that doesn't inherit its
 //! own. A mise that finds another fingerprint than its own settings give sends no name.
 use crate::env_diff::EnvMap;
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::LazyLock as Lazy;
 
@@ -29,7 +30,7 @@ pub const NAMES: [&str; 6] = [
 ];
 
 /// Variables that choose which mise configs count, and with them the Go settings of the user's.
-const CONFIGS: [&str; 9] = [
+const CONFIGS: [&str; 11] = [
     "MISE_NO_CONFIG",
     "MISE_CONFIG_DIR",
     "MISE_GLOBAL_CONFIG_FILE",
@@ -39,6 +40,8 @@ const CONFIGS: [&str; 9] = [
     "MISE_IGNORED_CONFIG_PATHS",
     "MISE_CEILING_PATHS",
     "MISE_ENV_FILE",
+    "MISE_OVERRIDE_CONFIG_FILENAMES",
+    "MISE_DEFAULT_CONFIG_FILENAME",
 ];
 
 /// [HANDED_ON] for whatever this process starts. None if the user has no Go settings.
@@ -154,6 +157,27 @@ pub fn assigned_in(text: &str) -> Vec<&'static str> {
     (ASSIGNED.captures_iter(text))
         .filter_map(|found| NAMES.into_iter().find(|name| *name == &found[1]))
         .collect()
+}
+
+/// The text of a JSON, YAML or TOML file with the characters that it has as numbers, since a name
+/// can be written that way, too.
+pub fn without_escapes(text: &str) -> Cow<'_, str> {
+    static ESCAPE: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r"\\(?:x([[:xdigit:]]{2})|u([[:xdigit:]]{4})|U([[:xdigit:]]{8}))")
+            .unwrap()
+    });
+    ESCAPE.replace_all(text, |found: &regex::Captures| {
+        let number = found
+            .iter()
+            .skip(1)
+            .flatten()
+            .next()
+            .map_or("", |hex| hex.as_str());
+        let char = u32::from_str_radix(number, 16)
+            .ok()
+            .and_then(char::from_u32);
+        char.map_or_else(|| found[0].to_string(), String::from)
+    })
 }
 
 /// The text of a dotenv file without the lines that assign one of [NAMES] a value of ordinary
@@ -311,6 +335,23 @@ mod tests {
             "GOPRIVATE_X=1",
         ] {
             assert!(assigned_in(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_characters_as_numbers_is_found() {
+        for text in [
+            r#"{"\u0047OPRIVATE": "a"}"#,
+            r#"{"GO\u0050\u0052IVATE": "a"}"#,
+            r#""\x47OPRIVATE": a"#,
+            r#""\U00000047OPRIVATE" = "a""#,
+        ] {
+            assert!(assigned_in(text).is_empty(), "{text}");
+            assert_eq!(assigned_in(&without_escapes(text)), ["GOPRIVATE"], "{text}");
+        }
+        // Nothing that is a character.
+        for text in [r"\ud800", r"\u12", r"\Uffffffff", "a"] {
+            assert_eq!(without_escapes(text), text);
         }
     }
 
