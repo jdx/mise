@@ -14,9 +14,10 @@ on:
 
 permissions: {}
 
-# A deploy can wait for days to be confirmed. A newer one replaces it.
+# A deploy can wait for days to be confirmed. A newer one replaces it. A run of another
+# branch deploys nothing, so it has a group of its own and can't cancel one of main.
 concurrency:
-  group: cloudflare-deploy
+  group: cloudflare-deploy-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
