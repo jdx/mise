@@ -4267,6 +4267,21 @@ mod tests {
     }
 
     #[test]
+    fn the_auto_merge_note_is_no_edit_of_the_description() {
+        use forge::{with_review_marker, without_review_marker};
+        let body = format!("- [x] {REBASE_MARKER} Tick\n\n{BODY_MARKER}\n");
+        let noted = with_review_marker(&body);
+        assert!(noted.contains(REVIEW_MARKER));
+        assert!(rebase_ticked(&noted));
+        assert!(untick_rebase(&noted).contains(REVIEW_MARKER));
+        assert_eq!(without_review_marker(&noted), without_review_marker(&body));
+        assert_eq!(with_review_marker(&noted), noted);
+        // Someone else's edit still is one.
+        let edited = noted.replace("Tick", "Tack");
+        assert_ne!(without_review_marker(&edited), without_review_marker(&body));
+    }
+
+    #[test]
     fn rebase_box_comment_is_found() {
         let comment = rebase_box("main", "needs a workflow");
         assert!(comment.contains("from the latest `main`"));

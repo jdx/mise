@@ -425,6 +425,17 @@ pub(super) fn is_mise_body(body: &str) -> bool {
     body.contains(BODY_MARKER)
 }
 
+/// The description `body` without the note that mise turned auto-merge off.
+pub(super) fn without_review_marker(body: &str) -> &str {
+    let body = body.trim_end();
+    body.strip_suffix(REVIEW_MARKER).unwrap_or(body).trim_end()
+}
+
+/// The description `body` with that note.
+pub(super) fn with_review_marker(body: &str) -> String {
+    format!("{}\n{REVIEW_MARKER}\n", without_review_marker(body))
+}
+
 /// A pull request with where it comes from and goes to.
 pub(super) struct PullBranches {
     pub open: bool,
@@ -479,7 +490,7 @@ impl dyn Forge + '_ {
             return Ok(());
         }
         let body = pull.body.unwrap_or_default();
-        let body = format!("{}\n{REVIEW_MARKER}\n", body.trim_end());
+        let body = with_review_marker(&body);
         let edit = PullEdit {
             body: Some(&body),
             ..Default::default()
@@ -498,7 +509,8 @@ impl dyn Forge + '_ {
         let Some(body) = pull.body.as_deref().filter(|body| rebase_ticked(body)) else {
             return Ok(());
         };
-        if body != seen {
+        // This run can have added its own note to the description since.
+        if without_review_marker(body) != without_review_marker(seen) {
             debug!(
                 "the description of {} changed during the run, so its rebase box was left as it is",
                 self.label(number)
