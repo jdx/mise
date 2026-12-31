@@ -1193,29 +1193,38 @@ pub(crate) fn progress_label(args: &[String]) -> Option<&'static str> {
         .collect::<Vec<_>>();
     let mut parser = usage_rs::Parser::new(cmd, &argv);
     let mut label = None;
+    let mut quiet = crate::env::var_is_true("MISE_QUIET");
+    let mut hidden_output = false;
     while let Some(event) = parser.next_event() {
         match event.ok()? {
-            Event::Command(command) if label.is_none() => {
-                label = Some(match command.name {
-                    "run"
-                        if !crate::env::var_is_true("MISE_SILENT")
-                            && !matches!(
-                                std::env::var("MISE_TASK_OUTPUT").as_deref(),
-                                Ok("silent" | "quiet")
-                            ) =>
-                    {
-                        "mise run"
-                    }
-                    "bootstrap" => "mise bootstrap",
-                    _ => return None,
-                });
-            }
+            Event::Command(command) if label.is_none() => match command.name {
+                "run" => {
+                    label = Some("mise run");
+                    quiet |= crate::env::var_is_true("MISE_SILENT");
+                    hidden_output = matches!(
+                        std::env::var("MISE_TASK_OUTPUT").as_deref(),
+                        Ok("silent" | "quiet")
+                    );
+                }
+                "bootstrap" => label = Some("mise bootstrap"),
+                _ => return None,
+            },
             Event::Flag { flag, value, .. } => {
                 let names = flag.longs();
-                if ["quiet", "silent", "raw", "help", "version"]
+                // CLI values override environment defaults. Global logging
+                // flags override one another, independently of task style.
+                if names.contains("output") {
+                    hidden_output = matches!(value, Some(b"silent" | b"quiet"));
+                } else if names.contains("quiet") || names.contains("silent") {
+                    quiet = true;
+                } else if ["verbose", "debug", "trace", "log-level"]
                     .iter()
                     .any(|&name| names.contains(name))
-                    || (names.contains("output") && matches!(value, Some(b"silent" | b"quiet")))
+                {
+                    quiet = false;
+                } else if names.contains("raw")
+                    || names.contains("help")
+                    || names.contains("version")
                 {
                     return None;
                 }
@@ -1223,7 +1232,7 @@ pub(crate) fn progress_label(args: &[String]) -> Option<&'static str> {
             _ => {}
         }
     }
-    label
+    label.filter(|_| !quiet && !hidden_output)
 }
 
 /// Recognize the query path before configuration loading, even when query arguments are invalid.

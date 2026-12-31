@@ -71,6 +71,12 @@ MISE_TASK_OUTPUT=silent mise run stale
 assert_fail "test -e unexpected"
 unset MISE_CLX MISE_CLX_EVENTS
 
+# Explicit flags override environment defaults for logging and task style.
+MISE_TASK_OUTPUT=silent MISE_CLX=ci MISE_CLX_EVENTS=visible mise run -o interleave check >out
+assert_contains "cat visible" '"label":"Tests"'
+MISE_QUIET=1 MISE_CLX=ci MISE_CLX_EVENTS=verbose mise -v run check >out 2>err
+assert_contains "cat verbose" '"label":"Tests"'
+
 # Refuse to truncate an existing event log.
 assert_fail "MISE_CLX=ci MISE_CLX_EVENTS=events mise run check"
 assert_contains "cat events" '"label":"Tests"'

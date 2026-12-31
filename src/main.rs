@@ -79,7 +79,6 @@ fn progress_host(args: &[String]) -> std::io::Result<Option<u8>> {
             .first()
             .is_some_and(|arg| env::is_mise_path(arg.as_ref()))
         || clx::progress::is_disabled()
-        || env::var_is_true("MISE_QUIET")
     {
         return Ok(None);
     }
