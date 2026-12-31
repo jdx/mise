@@ -320,8 +320,8 @@ pub(super) async fn plan_group(
     Ok((changes, planned))
 }
 
-/// Plans and prints the update. With `--pr` or `--all` it returns the edits for
-/// the caller to write; otherwise it writes them, or only previews.
+/// Plans and prints the update. With `--pr`, or as one of several providers, it
+/// returns the edits for the caller to write; otherwise it writes them, or only previews.
 pub(super) async fn run(
     planner: &dyn Planner,
     opts: &DepsUpgrade,
@@ -352,7 +352,8 @@ pub(super) async fn run(
         let Change { name, from, to, .. } = change;
         miseprintln!("{path}: {name} {from} -> {to}");
     }
-    if opts.all {
+    // A preview of several providers also checks that they fit together.
+    if opts.all || opts.listed {
         return Ok(Some(plan.into_planned(planner.name())));
     }
     if opts.dry_run {

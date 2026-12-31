@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+
+# A tool linked by its full backend ID gets a shim, like one linked by its registry name.
+# Regression test for https://github.com/jdx/mise/issues/17916
+
+shims="$MISE_DATA_DIR/shims"
+installs="$MISE_DATA_DIR/installs"
+
+mkdir -p build
+printf '#!/bin/sh\necho "hello from linked build"\n' >build/linked-gh
+chmod +x build/linked-gh
+
+cat >mise.toml <<'EOF'
+[tools]
+"github:cli/cli" = "mybuild"
+EOF
+
+mise link github:cli/cli@mybuild build
+assert "$shims/linked-gh" "hello from linked build"
+assert "mise ls -i --json | jq -r 'keys[]'" "github:cli/cli"
+
+# The shim outlives a rebuild from scratch, also where no config names the tool.
+assert_succeed "mise reshim --force"
+assert "$shims/linked-gh" "hello from linked build"
+mkdir -p "$HOME/elsewhere"
+(
+  cd "$HOME/elsewhere" || exit 1
+  assert_succeed "mise reshim --force"
+  assert "test -e '$shims/linked-gh'"
+)
+
+# Linking again repairs a link made by a mise that recorded nothing.
+rm "$installs/github-cli-cli/.mise.backend.toml" "$installs/.mise-installs.toml"
+assert_succeed "mise reshim --force"
+assert_fail "test -e '$shims/linked-gh'"
+mise link github:cli/cli@mybuild build
+assert "$shims/linked-gh" "hello from linked build"
+
+# What an install recorded about the tool stays as it was.
+cat >"$installs/github-cli-cli/.mise.backend.toml" <<'EOF'
+short = "github:cli/cli"
+full = "github:cli/cli"
+explicit_backend = true
+
+[opts]
+bin_path = "bin"
+EOF
+cp "$installs/github-cli-cli/.mise.backend.toml" recorded
+mise link github:cli/cli@other build
+assert_succeed "diff recorded '$installs/github-cli-cli/.mise.backend.toml'"
+
+# A tool named like its directory needs no record.
+mise link gh@mybuild build
+assert_fail "test -e '$installs/gh/.mise.backend.toml'"
+
+# Unlinking the last version takes the record and the shim with it.
+rm mise.toml
+mise uninstall github:cli/cli@mybuild github:cli/cli@other gh@mybuild
+assert_fail "test -e '$installs/github-cli-cli'"
+assert_fail "test -e '$shims/linked-gh'"
+
+# A record written by an older mise counts too.
+mkdir -p "$installs/github-acme-legacy/1.0.0"
+printf 'github:acme/legacy\ngithub:acme/legacy\n1\n' >"$installs/github-acme-legacy/.mise.backend"
+rm -f "$installs/.mise-installs.toml"
+mise link github:acme/legacy@mybuild build
+assert_succeed "test -e '$shims/linked-gh'"
+assert "mise ls -i --json github:acme/legacy | jq -r '.[].version' | sort | xargs" "1.0.0 mybuild"
+
+# Two names can make the same directory name. While one tool has versions there, a link of
+# the other is refused before anything changes.
+mise link github:acme/foo-bar@2.0.0 build
+for version in 2.0.0 3.0.0; do
+  assert_fail_contains "mise link --force github:acme-foo/bar@$version ." "belongs to github:acme/foo-bar"
+done
+assert_fail_contains "mise link github:acme-foo/bar@2.0.0 build" "belongs to github:acme/foo-bar"
+assert "readlink '$installs/github-acme-foo-bar/2.0.0'" "$PWD/build"
+assert_fail "test -L '$installs/github-acme-foo-bar/3.0.0'"
+assert_contains "cat '$installs/github-acme-foo-bar/.mise.backend.toml'" 'short = "github:acme/foo-bar"'
+
+# Also when both are linked at once: one of them gets the directory. The processes can have
+# caches of their own.
+for i in {1..10}; do
+  mise link "github:race$i/foo-bar@1.0.0" build &
+  first=$!
+  MISE_CACHE_DIR="$HOME/other-cache" mise link "github:race$i-foo/bar@2.0.0" build &
+  second=$!
+  linked=0
+  wait "$first" && linked=$((linked + 1))
+  wait "$second" && linked=$((linked + 1))
+  assert "echo $linked" "1"
+  assert "find '$installs/github-race$i-foo-bar' -type l -name '[12].0.0' | wc -l | xargs" "1"
+done
+
+# An install that is still running its postinstall hook has a record but no finished version.
+busy="$installs/github-acme-busy-tool"
+marker="$MISE_STATE_DIR/incomplete-installs/github-acme-busy-tool/1.0.0"
+mkdir -p "$busy/1.0.0" "$marker"
+touch "$marker/incomplete"
+printf 'short = "github:acme/busy-tool"\nfull = "github:acme/busy-tool"\n' >"$busy/.mise.backend.toml"
+assert_fail_contains "mise link github:acme-busy/tool@2.0.0 build" "belongs to github:acme/busy-tool"
+
+# A link into the identity layout without a receipt is stale. When the receipt cannot be
+# read, the installation may be another user's. Root can read everything.
+hidden="$installs/github-acme-hidden-tool"
+mkdir -p "$hidden" "$installs/.mise-receipts"
+printf 'short = "github:acme/hidden-tool"\nfull = "github:acme/hidden-tool"\n' >"$hidden/.mise.backend.toml"
+ln -s ../github-acme-hidden-tool-abcd2345 "$hidden/1.0.0"
+if [[ "$(id -u)" != 0 ]]; then
+  chmod 000 "$installs/.mise-receipts"
+  assert_fail_contains "mise link github:acme-hidden/tool@2.0.0 build" "belongs to github:acme/hidden-tool"
+  chmod 755 "$installs/.mise-receipts"
+fi
+assert_succeed "mise link github:acme-hidden/tool@2.0.0 build"
+
+# When the record cannot be written, nothing changes: no link is left to get in the way of
+# the next try, and --force keeps the version it was going to replace. Files and links to files
+# are not versions.
+stale="$installs/github-acme-stale-tool"
+mkdir -p "$stale"
+printf 'short = "github:acme/stale-tool"\nfull = "github:acme/stale-tool"\n' >"$stale/.mise.backend.toml"
+echo "../elsewhere" >"$stale/latest"
+ln -s "$PWD/build/linked-gh" "$stale/file"
+mkdir -p "$installs/github-acme-forced/1.0.0"
+touch "$installs/github-acme-forced/1.0.0/sentinel"
+mv "$installs/.mise-installs.toml" saved.toml
+mkdir "$installs/.mise-installs.toml"
+assert_fail "mise link github:acme-stale/tool@2.0.0 build"
+assert_fail "test -L '$stale/2.0.0'"
+assert_fail "mise link --force github:acme/forced@1.0.0 build"
+assert_succeed "test -f '$installs/github-acme-forced/1.0.0/sentinel'"
+rmdir "$installs/.mise-installs.toml"
+mv saved.toml "$installs/.mise-installs.toml"
+assert_succeed "mise link github:acme-stale/tool@2.0.0 build"
+assert_succeed "mise link --force github:acme/forced@1.0.0 build"
+assert "readlink '$installs/github-acme-forced/1.0.0'" "$PWD/build"
+
+# A name of its own works.
+printf '[tool_alias]\nmy-bar = "github:acme-foo/bar"\n' >mise.toml
+mise link my-bar@3.0.0 build
+assert "mise exec my-bar@3.0.0 -- linked-gh" "hello from linked build"
+rm mise.toml
+
+# Once its versions are gone, what is left of its record does not stop the other tool.
+mise uninstall github:acme/foo-bar@2.0.0
+assert_contains "cat '$installs/.mise-installs.toml'" 'short = "github:acme/foo-bar"'
+mise link github:acme-foo/bar@2.0.0 build
+assert "mise exec github:acme-foo/bar@2.0.0 -- linked-gh" "hello from linked build"
+
+# The identity layout finds a link by its full backend ID too.
+export MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity
+mise link github:acme/identity@1.0.0 build
+assert "mise exec github:acme/identity@1.0.0 -- linked-gh" "hello from linked build"

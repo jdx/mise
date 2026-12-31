@@ -83,3 +83,54 @@ sed -i 's/^itoa = "1"$/itoa = "0.4"/' Cargo.toml
 sed -i 's/^version = "1.0.0"$/version = "0.4.8"/' Cargo.lock
 assert "$plan" "mise/upgrade-cargo serde,serde_derive
 mise/upgrade-cargo--cargo/itoa itoa@1"
+
+# bump_when holds back the bump of a group until its condition is true.
+cat >mise.toml <<'TOML'
+[env]
+_.path = ["./bin"]
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+bump_when = 'semver(rust_version, ">1.97")'
+breaking = "separate"
+TOML
+sed -i 's/^version = "0.1.0"$/&\nrust-version = "1.97"/' Cargo.toml
+assert "$plan" "mise/upgrade-cargo *"
+assert_contains "mise upgrade --pr --dry-run" 'no bump until semver(rust_version, ">1.97")'
+assert "mise upgrade --pr --dry-run --json | jq -r '.[0].bump_waits_for'" 'semver(rust_version, ">1.97")'
+
+# 1.100 is newer than 1.97, though not as text.
+sed -i 's/^rust-version = .*/rust-version = "1.100"/' Cargo.toml
+assert "$plan" "mise/upgrade-cargo serde,serde_derive
+mise/upgrade-cargo--cargo/itoa itoa@1"
+assert_not_contains "mise upgrade --pr --dry-run" "no bump until"
+
+# A condition that says nothing fails its group instead of waiting forever.
+sed -i '/^rust-version = /d' Cargo.toml
+assert_fail "mise upgrade --pr --dry-run" "sets no rust-version"
+sed -i 's/^bump_when = .*/bump_when = "rust_verson == nil"/' mise.toml
+assert_fail "mise upgrade --pr --dry-run" "unknown variable: rust_verson"
+sed -i -e 's/^bump_when = .*/bump_when = "true"/' -e '/^bump = true$/d' mise.toml
+assert_fail "mise upgrade --pr --dry-run" "sets neither bump nor pin"
+
+# Safe mode evaluates no expression.
+sed -i 's/^bump_when = .*/bump_when = "true"\nbump = true/' mise.toml
+assert "$plan" "mise/upgrade-cargo serde,serde_derive
+mise/upgrade-cargo--cargo/itoa itoa@1"
+assert_fail "MISE_SAFE=1 mise upgrade --pr --dry-run" "bump_when is disabled in safe mode"
+
+# npm refreshes its lockfile as a whole, so a group that takes some packages
+# leaves them as they are while it waits, instead of failing.
+echo '{"name": "demo", "version": "0.1.0", "dependencies": {"vite": "^7", "vue": "^3"}}' >package.json
+echo '{"name": "demo", "version": "0.1.0", "lockfileVersion": 3, "packages": {}}' >package-lock.json
+cat >mise.toml <<'TOML'
+[upgrade_prs.groups.vite]
+npm = ["vite"]
+bump = true
+bump_when = "false"
+TOML
+assert "mise upgrade --pr --dry-run" "mise/upgrade-vite (group vite, in .)
+  nothing to update
+  no bump until false"
+assert_contains "mise upgrade --pr --dry-run 2>&1" "leaves its npm packages as they are"

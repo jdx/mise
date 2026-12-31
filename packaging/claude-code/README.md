@@ -13,7 +13,8 @@ because a raw GitHub address returns a symlink's target path instead of the
 file. Change both files together; the e2e test fails when they differ.
 
 - A change reaches users only when `version` in `plugin.json` goes up, so raise
-  it with every change to the plugin.
+  it with every change to the plugin. CI fails a pull request that forgets,
+  except when only the plugin's `README.md` changed.
 - Merging publishes a plugin change. A marketplace change reaches people
   who added `jdx/mise` on merge, but waits for the next release on the docs site.
 - Keep instructions about mise out of the plugin. They belong in `skills/mise`,

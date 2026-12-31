@@ -104,7 +104,8 @@ impl<'a> Generator<'a> {
             logical,
         ))?);
         // Release the writer lock before serializing this single generation.
-        let lease = Runtime::open(path, request)?.lease;
+        // The generator has a store of its own, so nix.system_store changes nothing here.
+        let lease = Runtime::open_private(path, request)?.lease;
         let missing = format!("missing pinned generated input for {request} in offline mode");
         let entry = Entry::lock(
             data,

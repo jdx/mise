@@ -70,7 +70,7 @@ relocks `.github/workflows/actions.lock` with `gh-actions-lock` when the
 repository tracks one. mise installs the latest release of both when the project
 has neither; `mise use arbitre gh-actions-lock` picks the versions.
 
-Run specific groups by glob, or preview all groups:
+Run specific groups by glob, on any day, or preview what a run would do today:
 
 ```sh
 mise upgrade --pr --group 'cargo*'
@@ -233,18 +233,20 @@ anything. It does not fall back to an earlier version or to the built-in groups.
 
 ### Top-level `[upgrade_prs]` keys
 
-| Key                   | Type     | Default                                         | What it does                                                                                                                            |
-| --------------------- | -------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `extends`             | string   |                                                 | A [shared file](#extends) to take groups and settings from: a `git::` URL of a `.toml` file, with an optional `?ref=`                   |
-| `minimum_release_age` | string   |                                                 | Minimum release age (such as `"7d"`) or cutoff date for every group that does not set its own                                           |
-| `branch_prefix`       | string   | `"mise/upgrade-"`                               | Prefix for every group's branch name; the group name follows it                                                                         |
-| `commit_message`      | string   | <code v-pre>"chore(deps): {{ summary }}"</code> | [Tera](/templates.html) template for each group's commit subject and PR title                                                           |
-| `fixup_authors`       | string[] | `[]`                                            | Commit author emails treated as [fixups](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request), matched case-insensitively |
-| `automerge`           | bool     | `false`                                         | Turn on [auto-merge](/dev-tools/update-automation.html#auto-merge) for every group that does not set its own `automerge`                |
-| `automerge_breaking`  | bool     | `false`                                         | With `automerge`, also turn it on for breaking updates split off by `breaking = "separate"`, in every group that does not set its own   |
-| `release_notes`       | bool     | `true`                                          | [Comment the release notes](/dev-tools/upgrade-prs.html#release-notes) of the new versions on each pull request                         |
-| `dashboard`           | bool     | `false`                                         | Keep [one issue](/dev-tools/update-automation.html#dependency-dashboard) with the state of each group                                   |
-| `groups`              | table    | `{}`                                            | Named groups under `[upgrade_prs.groups.<name>]`, matched in the order written                                                          |
+| Key                   | Type               | Default                                         | What it does                                                                                                                                               |
+| --------------------- | ------------------ | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `extends`             | string             |                                                 | A [shared file](#extends) to take groups and settings from: a `git::` URL of a `.toml` file, with an optional `?ref=`                                      |
+| `minimum_release_age` | string             |                                                 | Minimum release age (such as `"7d"`) or cutoff date for every group that does not set its own                                                              |
+| `schedule`            | string or string[] | `"daily"`                                       | The days, in UTC, on which groups [run their regular updates](/dev-tools/update-automation.html#schedule), such as `"tuesday"` or `["monday", "thursday"]` |
+| `security`            | bool               | `true`                                          | On the other days, take [only security fixes](/dev-tools/update-automation.html#security-only)                                                             |
+| `branch_prefix`       | string             | `"mise/upgrade-"`                               | Prefix for every group's branch name; the group name follows it                                                                                            |
+| `commit_message`      | string             | <code v-pre>"chore(deps): {{ summary }}"</code> | [Tera](/templates.html) template for each group's commit subject and PR title                                                                              |
+| `fixup_authors`       | string[]           | `[]`                                            | Commit author emails treated as [fixups](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request), matched case-insensitively                    |
+| `automerge`           | bool               | `false`                                         | Turn on [auto-merge](/dev-tools/update-automation.html#auto-merge) for every group that does not set its own `automerge`                                   |
+| `automerge_breaking`  | bool               | `false`                                         | With `automerge`, also turn it on for breaking updates split off by `breaking = "separate"`, in every group that does not set its own                      |
+| `release_notes`       | bool               | `true`                                          | [Comment the release notes](/dev-tools/upgrade-prs.html#release-notes) of the new versions on each pull request                                            |
+| `dashboard`           | bool               | `false`                                         | Keep [one issue](/dev-tools/update-automation.html#dependency-dashboard) with the state of each group                                                      |
+| `groups`              | table              | `{}`                                            | Named groups under `[upgrade_prs.groups.<name>]`, matched in the order written                                                                             |
 
 ### Group keys
 
@@ -257,7 +259,10 @@ contain letters and digits with a single `.`, `_`, or `-` between them.
 | `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                                                                                                                      |
 | `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                                                                                                                             |
 | `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `poetry`, `uv`, `composer`, `nuget`, `maven`, `gradle`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule`, `nix`, `terraform`, `pip`, or a custom `[deps.<name>.upgrade]` provider           |
+| `schedule`            | Overrides `upgrade_prs.schedule` for this group                                                                                                                                                                                                                                                               |
+| `security`            | Overrides `upgrade_prs.security` for this group                                                                                                                                                                                                                                                               |
 | `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `composer`, `nuget`, `maven`, `gradle`, `go`, `bundler`, `poetry`, `uv`, `docker`, `kubernetes`, `helm`, `github-actions`, `git-submodule`, `terraform`, and `plan` providers |
+| `bump_when`           | A condition that `bump` and `pin` [wait for](#bump-when), such as `'semver(rust_version, ">1.97")'`; while it is false, the group updates only within the configured ranges                                                                                                                                   |
 | `pin`                 | Write the exact resolved version for each tool; implies `bump` for tools                                                                                                                                                                                                                                      |
 | `breaking`            | `"together"` (default) or `"separate"` to open a dedicated pull request for each breaking package update                                                                                                                                                                                                      |
 | `dir`                 | Run the group in this directory, relative to the project of the config declaring `[upgrade_prs]`; its tools are those that directory's config declares                                                                                                                                                        |
@@ -358,6 +363,50 @@ mise reads repository URLs with `cargo metadata --locked --all-features` (which
 downloads any uncached crates). Matching ignores case, a `git+` prefix, a
 `.git` suffix, and a trailing `/`. A crate locked from multiple repositories
 matches only when every one matches. `source_urls` applies only to `cargo`.
+
+#### Bump on a condition {#bump-when}
+
+Some updates have to wait for something else in the project. A release can need
+a newer Rust than the project supports, for example, without its metadata saying
+so. `bump_when` holds back only the bump:
+
+```toml [mise.toml]
+[upgrade_prs.groups.cargo-rattler]
+cargo = ["rattler", "rattler_*"]
+bump = true
+bump_when = 'semver(rust_version, ">1.97")'
+```
+
+While the project's `rust-version` is 1.97, this group stays within the
+requirements in `Cargo.toml`. Once you raise it, the next run proposes the
+releases past them. A dry run, the run's log and the
+[dashboard](/dev-tools/update-automation.html#dependency-dashboard) show the
+condition while it is false.
+
+The condition is an [expr-lang](https://expr-lang.org/docs/language-definition)
+expression that is true or false. Besides the language's own functions, it has:
+
+- `rust_version`: the `rust-version` in the `Cargo.toml` of the group's
+  directory, or the one it inherits from its workspace. It is `nil` without one.
+- `semver(version, range)`: whether a version is in a range, written as
+  [Cargo](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html)
+  writes one. Use it to compare versions: `rust_version > "1.97"` compares text,
+  which puts 1.100 before 1.97.
+
+Things to know:
+
+- A condition that cannot be evaluated, for example because of a misspelled name
+  or a missing `rust-version`, fails its group. The other groups still run.
+- While the condition is false, the group is matched like one without `bump` and
+  `pin`, so it can take tools that a later group would refresh.
+- npm lockfiles are refreshed as a whole, so a group that takes only some `npm`
+  packages leaves them as they are while the condition is false.
+- A pull request that `breaking = "separate"` already opened stays open when the
+  condition turns false. Close it if you do not want it.
+- [Security fixes](/dev-tools/update-automation.html#security-only) on days without
+  regular updates follow the condition too. mise warns about one that needs the bump.
+- [Safe mode](/security.html#safe-mode) does not evaluate the expression, so the
+  group fails there.
 
 #### Breaking updates
 
@@ -575,7 +624,7 @@ is and compares the versions itself, so it sends no names. If
 [`url_replacements`](/configuration/settings.html#url_replacements) sends these
 lookups to a mirror, its answers decide which releases skip the wait.
 
-To take fixes more often than other updates, add
-[a daily run for them](/dev-tools/update-automation.html#security-only).
+To take fixes every day and other updates less often,
+[set a schedule](/dev-tools/update-automation.html#schedule).
 
 Return to [automated updates](/dev-tools/upgrade-prs.html).

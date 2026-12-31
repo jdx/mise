@@ -2,7 +2,8 @@
 
 use indexmap::IndexMap;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::de::value::{SeqAccessDeserializer, StrDeserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
 // to users. Notes for Rust readers go in plain comments.
@@ -26,6 +27,12 @@ pub struct UpgradePrsConfig {
     pub extends: Option<String>,
     /// only upgrade to releases older than this duration (7d) or published before this date, in every group that does not set its own
     pub minimum_release_age: Option<String>,
+    /// the days, in UTC, on which `mise upgrade --pr` runs the regular updates of every group that does not set its own schedule: "daily", a day such as "monday", or a list of days. On the other days a group takes only security fixes. An empty list leaves only those. A group that --group names runs on any day
+    #[schemars(extend("default" = "daily"))]
+    pub schedule: Option<Schedule>,
+    /// on the days a group's schedule leaves out, open a pull request with only the updates that fix a known vulnerability; set to false to do nothing on those days
+    #[schemars(extend("default" = true))]
+    pub security: Option<bool>,
     /// what each group's branch name starts with; the group's name follows it
     #[schemars(extend("default" = DEFAULT_BRANCH_PREFIX))]
     pub branch_prefix: Option<String>,
@@ -127,6 +134,26 @@ impl UpgradePrsConfig {
             .is_some()
     }
 
+    /// The days `group`'s regular updates run.
+    pub fn schedule<'a>(&'a self, group: &'a UpgradePrGroup) -> &'a Schedule {
+        const DAILY: &Schedule = &Schedule::One(ScheduleDay::Daily);
+        group
+            .schedule
+            .as_ref()
+            .or(self.schedule.as_ref())
+            .unwrap_or(DAILY)
+    }
+
+    /// Whether `group` takes security fixes on the days its schedule leaves out.
+    pub fn security(&self, group: &UpgradePrGroup) -> bool {
+        group.security.or(self.security).unwrap_or(true)
+    }
+
+    /// Whether the table says on which days groups run.
+    pub fn is_scheduled(&self) -> bool {
+        self.schedule.is_some() || self.groups.values().any(|group| group.schedule.is_some())
+    }
+
     /// Whether pull requests get a comment with release notes.
     pub fn release_notes(&self) -> bool {
         self.release_notes.unwrap_or(true)
@@ -156,9 +183,16 @@ pub struct UpgradePrGroup {
     /// globs of tools this group leaves to a later group
     #[serde(default)]
     pub exclude_tools: Vec<String>,
+    /// the days, in UTC, on which `mise upgrade --pr` runs this group's regular updates: "daily", a day such as "monday", or a list of days; overrides upgrade_prs.schedule
+    pub schedule: Option<Schedule>,
+    /// whether the group takes security fixes on the days its schedule leaves out; overrides upgrade_prs.security
+    pub security: Option<bool>,
     /// upgrade past the configured ranges and write the new versions, as `mise upgrade --bump` and `mise deps upgrade --bump` do
     #[serde(default)]
     pub bump: bool,
+    /// an expr-lang condition that bump and pin wait for, such as `semver(rust_version, ">1.97")`: while it is false, the group updates only within the configured ranges. It sees `rust_version`, the rust-version of the Cargo.toml in the group's directory, and `semver(version, range)` compares a version with a range as Cargo writes one
+    #[schemars(example = "semver(rust_version, \">1.97\")")]
+    pub bump_when: Option<String>,
     /// write the exact version each tool resolves to, as `mise upgrade --bump --pin` does; implies bump for tools
     #[serde(default)]
     pub pin: bool,
@@ -195,6 +229,109 @@ pub struct UpgradePrGroup {
     /// globs of package names, keyed by dependency provider
     #[serde(flatten)]
     pub providers: IndexMap<String, Vec<String>>,
+}
+
+// Deserialized by hand: `#[serde(untagged)]` reports only that no variant matched, not which
+// days there are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum Schedule {
+    One(ScheduleDay),
+    /// each day in the list; none when it is empty
+    Many(Vec<ScheduleDay>),
+}
+
+impl Schedule {
+    fn days(&self) -> &[ScheduleDay] {
+        match self {
+            Self::One(day) => std::slice::from_ref(day),
+            Self::Many(days) => days,
+        }
+    }
+
+    /// Whether `today`, a day of the week, is in it.
+    pub fn includes(&self, today: ScheduleDay) -> bool {
+        self.days()
+            .iter()
+            .any(|day| *day == ScheduleDay::Daily || *day == today)
+    }
+}
+
+impl std::fmt::Display for Schedule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, day) in self.days().iter().enumerate() {
+            let comma = if i > 0 { ", " } else { "" };
+            write!(f, "{comma}{}", day.name())?;
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for Schedule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Schedule;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("\"daily\", a day such as \"monday\", or a list of days")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, day: &str) -> Result<Schedule, E> {
+                ScheduleDay::deserialize(StrDeserializer::new(day)).map(Schedule::One)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                days: A,
+            ) -> Result<Schedule, A::Error> {
+                Vec::deserialize(SeqAccessDeserializer::new(days)).map(Schedule::Many)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// a day of the week in UTC, or "daily" for all of them
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleDay {
+    Daily,
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+impl ScheduleDay {
+    /// The days of a week, which starts on Monday.
+    pub const WEEK: [Self; 7] = [
+        Self::Monday,
+        Self::Tuesday,
+        Self::Wednesday,
+        Self::Thursday,
+        Self::Friday,
+        Self::Saturday,
+        Self::Sunday,
+    ];
+
+    /// The day as a config spells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Daily => "daily",
+            Self::Monday => "monday",
+            Self::Tuesday => "tuesday",
+            Self::Wednesday => "wednesday",
+            Self::Thursday => "thursday",
+            Self::Friday => "friday",
+            Self::Saturday => "saturday",
+            Self::Sunday => "sunday",
+        }
+    }
 }
 
 /// whether a group's breaking package updates stay in its pull request or get one each
@@ -285,6 +422,68 @@ mod tests {
         assert!(aube.bump);
         assert!(!aube.providers.contains_key("bump"));
         assert_eq!(config.groups["cargo"].breaking, Breaking::Separate);
+    }
+
+    #[test]
+    fn a_group_overrides_the_schedule() {
+        let config: UpgradePrsConfig = toml::from_str(
+            r#"
+            schedule = "tuesday"
+            security = false
+            [groups.weekly]
+            cargo = ["a"]
+            [groups.daily]
+            cargo = ["b"]
+            schedule = "daily"
+            security = true
+            [groups.twice]
+            cargo = ["c"]
+            schedule = ["monday", "thursday"]
+            [groups.never]
+            cargo = ["d"]
+            schedule = []
+            "#,
+        )
+        .unwrap();
+        let days = |name: &str| -> Vec<&str> {
+            let schedule = config.schedule(&config.groups[name]);
+            let week = ScheduleDay::WEEK.into_iter();
+            week.filter(|day| schedule.includes(*day))
+                .map(ScheduleDay::name)
+                .collect()
+        };
+        assert_eq!(days("weekly"), ["tuesday"]);
+        assert_eq!(days("daily").len(), 7);
+        assert_eq!(days("twice"), ["monday", "thursday"]);
+        assert!(days("never").is_empty());
+        assert!(!config.security(&config.groups["weekly"]));
+        assert!(config.security(&config.groups["daily"]));
+        assert!(config.is_scheduled());
+        let schedule = config.schedule(&config.groups["twice"]);
+        assert_eq!(schedule.to_string(), "monday, thursday");
+    }
+
+    #[test]
+    fn without_a_schedule_every_day_is_due() {
+        let config: UpgradePrsConfig = toml::from_str("[groups.a]\ncargo = [\"a\"]").unwrap();
+        let schedule = config.schedule(&config.groups["a"]);
+        assert!(ScheduleDay::WEEK.iter().all(|day| schedule.includes(*day)));
+        assert!(config.security(&config.groups["a"]));
+        assert!(!config.is_scheduled());
+    }
+
+    #[test]
+    fn a_wrong_day_names_the_right_ones() {
+        for toml in ["schedule = \"weekly\"", "schedule = [\"weekly\"]"] {
+            let err = toml::from_str::<UpgradePrsConfig>(toml).unwrap_err();
+            let err = err.to_string();
+            assert!(
+                err.contains("`weekly`") && err.contains("`monday`"),
+                "{err}"
+            );
+        }
+        let err = toml::from_str::<UpgradePrsConfig>("schedule = 1").unwrap_err();
+        assert!(err.to_string().contains("a list of days"), "{err}");
     }
 
     #[test]

@@ -472,11 +472,52 @@ mise deps upgrade uv         # update only uv.lock
 mise deps upgrade            # update all detected lockfiles
 ```
 
+### Choose the default providers {#upgrade-providers}
+
+Some providers, such as `github-actions`, `docker` and `terraform`, run only when
+you name them. To have a plain `mise deps upgrade` run them, list every provider
+it should use in the project's `mise.toml`:
+
+```toml
+[deps]
+upgrade_providers = ["npm", "uv", "github-actions", "docker"]
+```
+
+```sh
+mise deps upgrade --dry-run         # preview all four
+mise deps upgrade --bump            # also raise requirements and take new majors
+mise deps upgrade --pr              # one pull request with all of them
+mise deps upgrade docker            # only docker, whatever the list has
+```
+
+The list replaces detection: a provider that is not in it does not run, and
+neither does a `[deps.<name>.upgrade]` one. `mise upgrade --deps` uses the
+list too, without `--bump`. It upgrades the project's tools before it plans these
+updates, so the tool upgrades stay if planning fails, with any change `--bump`
+made to `mise.toml`. With `--dry-run` or `--pr`, install the tools a provider needs
+first. When several config files of the project have a list, the one with the
+[highest precedence](/configuration.html) is used whole. A list in the global
+config has no effect.
+
+Each provider works as it does when you name it, so one with no files to update in
+the project can stop the run. mise plans them all before it changes a file. A package manager or custom `run`
+command has no plan: if it fails, updates that ran before it stay. With `--bump`, a
+provider that has nothing to bump, such as `nix`, `pip` or a custom `run` command,
+updates as usual. `--minimum-release-age` stops the run if a listed provider cannot
+enforce it, as `nix` and custom `run` commands cannot. `--package`, `--exclude-package`,
+`--exclude-path`, `--allowed-version`, `--age-exclude` and `--json` need a provider on the
+command line.
+
+mise releases without this setting cannot read a config file that has it. Set
+[`min_version`](/configuration.html#minimum-mise-version) if others use the project. To give providers
+pull requests of their own, use [update groups](/dev-tools/update-groups.html).
+
 ### Every provider at once {#upgrade-all}
 
-Without a name, `mise deps upgrade` updates the lockfiles in the table and runs your
-custom providers. Others, such as `docker`, `github-actions` and `terraform`, run
-only when named. Use `--all` to run each one that the project has something for:
+Without a name or a [list](#upgrade-providers), `mise deps upgrade` updates the
+lockfiles in the table and runs your custom providers. Others, such as `docker`,
+`github-actions` and `terraform`, run only when named. Use `--all` to run each one
+that the project has something for, whatever `upgrade_providers` lists:
 
 ```sh
 mise deps upgrade --all --bump --dry-run  # preview
@@ -1101,7 +1142,7 @@ mise upgrade --bump --deps --pr --pr-verify test
 ### Open a pull request for one provider {#pull-requests}
 
 `mise deps upgrade --pr` opens a pull request for any provider, including the
-ones you have to name, such as `composer`, `nuget`, `maven`, `gradle`, `docker`, `github-actions`, `git-submodule` and
+ones you have to name or [list](#upgrade-providers), such as `composer`, `nuget`, `maven`, `gradle`, `docker`, `github-actions`, `git-submodule` and
 `nix`, and `--bump`, which `mise upgrade --deps` does not run. Each provider gets
 its own branch, `mise/deps-<provider>`, so separate updates can land separately:
 
@@ -1109,7 +1150,7 @@ its own branch, `mise/deps-<provider>`, so separate updates can land separately:
 mise deps upgrade github-actions --minimum-release-age 7d --pr
 mise deps upgrade docker --minimum-release-age 7d --pr
 mise deps upgrade cargo --bump --package serde --pr --pr-branch mise/deps-serde
-mise deps upgrade --pr      # every detected lockfile, on mise/deps
+mise deps upgrade --pr      # every detected lockfile, or upgrade_providers, on mise/deps
 mise deps upgrade --all --pr  # every provider the project uses, on mise/all-deps
 ```
 
@@ -1166,10 +1207,15 @@ mise deps upgrade docker --exclude-path tests --exclude-package postgres:16
 
 By default, mise keeps the tag. `--bump` can also advance numeric tags with the
 same number of components, such as `1.27` or `v1.27`, and date tags with the same
-codename. A tag that starts with `v` moves only to others that do, and tags with
-a suffix, such as `3.14-slim`, stay. Ubuntu LTS tags stay on the LTS series. Repeat `--package` with
-an image name or `name:tag` to limit the scan. An image without a tag uses
-`latest` to resolve its digest.
+codename. A tag that starts with `v` moves only to others that do. Ubuntu LTS tags
+stay on the LTS series. Repeat `--package` with an image name or `name:tag` to
+limit the scan. An image without a tag uses `latest` to resolve its digest.
+
+A tag with a suffix moves only to tags with exactly the same one:
+`26.10.0-alpine` can become `26.12.0-alpine`, but not `26.12.0` or
+`26.12.0-alpine3.24`. If mise sees a newer version that only has other suffixes,
+it keeps the tag and says so. Pre-releases, such as `1.2.0-rc.1`, and other
+versions that mise cannot compare keep their tag too, with a message.
 
 An image the registry does not have, or does not show without a login, is kept
 and marked as `deferred`, with a warning, while the others are updated. So is an
@@ -1375,6 +1421,12 @@ A pull request does not need the submodules checked out. A `--pr-verify` task
 that uses them does: pass `submodules: true` to `actions/checkout`, and mise
 checks out the new commits before it runs the task. A private submodule also
 needs a token that can read it.
+
+With `--all` or [`upgrade_providers`](#upgrade-providers), submodules move before
+the package managers run, so a lockfile that covers packages in one gets their new
+versions. A single pull request cannot do that: `--pr` stops when a lockfile covers
+packages in a submodule that moves. Update the submodule in a pull request of its
+own first.
 
 ### Nix flakes {#nix-flakes}
 

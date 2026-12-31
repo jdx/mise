@@ -995,7 +995,11 @@ impl Bootstrap {
         let mut managed_compose = if skip.contains(&BootstrapPart::Compose) {
             None
         } else {
-            Some(system::compose::prepare_requests_from_config(&config)?)
+            let projects = system::compose::prepare_requests_from_config(&config)?;
+            if !self.dry_run {
+                system::compose::preflight_secrets(&config, &secrets, &projects)?;
+            }
+            Some(projects)
         };
         let dry_run_compose_actions = if self.dry_run
             && managed_compose
@@ -1007,6 +1011,7 @@ impl Bootstrap {
                 &secrets,
                 !skip.contains(&BootstrapPart::Firewall),
                 !skip.contains(&BootstrapPart::Settings) && !in_user_part,
+                true,
                 system::managed_files::PlannedPrincipals::CheckedByFilesStep,
             )
             .await?;
@@ -1322,7 +1327,7 @@ impl Bootstrap {
         }
 
         if let Some(projects) = &mut managed_compose {
-            system::compose::inspect_requests(projects);
+            system::compose::inspect_requests(&config, &secrets, projects);
             if projects.is_empty() {
                 debug!("bootstrap: no [bootstrap.compose] configured");
             } else {

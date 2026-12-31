@@ -1,4 +1,6 @@
-use super::glob::{expand_glob_braces, is_ancestor_link, keep_trailing_space};
+use super::glob::{
+    expand_glob_braces, expand_source_braces, is_ancestor_link, keep_trailing_space,
+};
 use super::matcher::{
     SourceMatcher, lexical_normalize, normalize_parts, normalize_pattern, split_negation,
 };
@@ -82,7 +84,7 @@ impl DirPruner {
                 expand_glob_braces(&normalize_pattern(match_root, task_cwd, entry))
             } else {
                 let (prefix, body) = split_negation(entry);
-                expand_glob_braces(body).map(|alternatives| {
+                expand_source_braces(task_cwd, body).map(|alternatives| {
                     alternatives
                         .into_iter()
                         .map(|alternative| match prefix {

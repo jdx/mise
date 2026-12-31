@@ -1206,14 +1206,7 @@ pub(crate) const FORWARDED_SECRETS_SCRIPT: &str = r#"set -eu; __mise_forwarded_s
 /// The text of the file [`FORWARDED_SECRETS_SCRIPT`] reads: one
 /// `export NAME='value'` line per secret.
 pub(crate) fn forwarded_secrets_file(values: &[(String, String)]) -> String {
-    let mut contents = String::new();
-    for (name, value) in values {
-        // always single-quoted: an unquoted `{a,b}` would be brace-expanded
-        // by a bash `sh`
-        let quoted = value.replace('\'', r#"'\''"#);
-        contents.push_str(&format!("export {name}='{quoted}'\n"));
-    }
-    contents
+    crate::sudo::export_lines(values)
 }
 
 /// Write `values` to `file` on the host as `export NAME='value'` lines, through

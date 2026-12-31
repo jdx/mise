@@ -14,7 +14,7 @@ use crate::file::display_path;
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::install_before::{
     effective_minimum_release_age_for_tool, format_hidden_release_details,
-    resolve_cli_minimum_release_age,
+    resolve_cli_minimum_release_age, set_cli_minimum_release_age_cutoff,
 };
 use crate::install_context::install_dependency_declarations;
 use crate::lockfile::generate::LockfilesPreserved;
@@ -388,20 +388,6 @@ pub(crate) struct Upgrade {
     /// push to the default branch.
     #[usage(long, requires = "pr", conflicts = ["pr_rebase"])]
     pr_conflicts: bool,
-
-    /// With --pr, only update packages that have a known vulnerability
-    ///
-    /// Each group opens a pull request with the packages that an advisory on
-    /// OSV.dev affects and a release fixes, on a branch of its own that ends in
-    /// `--security`, or in `--security--<provider>/<package>` for a breaking
-    /// update that the group separates. The group's regular pull requests stay as they are, and an
-    /// update one of them has already is left out. The group's settings apply,
-    /// and a fix that one of them holds back is reported. Only cargo, npm, uv,
-    /// bundler, go, composer, nuget and github-actions packages are looked up; for
-    /// tools, see `--vulnerable`. The workflow `mise generate github-action --upgrade-pr
-    /// --daily-security` writes runs this every day.
-    #[usage(long, requires = "pr", conflicts = ["pr_rebase", "pr_conflicts"])]
-    pr_security: bool,
 
     /// Branch the pull request targets [default: the current branch]
     #[usage(long, requires = "pr", value_name = "BRANCH")]
@@ -813,7 +799,6 @@ impl Upgrade {
                     rebase: self.pr_rebase.take(),
                     rebase_report: self.pr_rebase_report.take(),
                     conflicts: self.pr_conflicts,
-                    security: self.pr_security,
                     base: self.pr_base.take(),
                     dry_run: self.dry_run,
                     json: self.json,
@@ -853,12 +838,8 @@ impl Upgrade {
             self.check_group_flags()?;
             return Ok(declared);
         }
-        if !self.group.is_empty() || self.json || self.pr_security {
-            let flag = match self.json {
-                true => "--json",
-                false if self.pr_security => "--pr-security",
-                false => "--group",
-            };
+        if !self.group.is_empty() || self.json {
+            let flag = if self.json { "--json" } else { "--group" };
             jdx_err::bail!(
                 "{flag} works on groups, and {} asks for one pull request instead",
                 self.group_flag().unwrap_or("this run")
@@ -910,11 +891,21 @@ impl Upgrade {
                 return Ok(());
             }
         }
-        let upgrades = if self.deps {
-            self.no_global = true;
-            deps_upgrade::discover(None, self.minimum_release_age.as_deref()).await?
+        self.no_global |= self.deps;
+        let age = self.minimum_release_age.clone();
+        // Planning the listed providers runs the project's tools, which this
+        // upgrade can install. A pull request needs its files known before.
+        let plans_after = self.deps && !self.pr && deps_upgrade::has_listed().await?;
+        let upgrades = if self.deps && !plans_after {
+            // Planning runs tools the project picks. Keep them from reading the
+            // token from this process's environment.
+            #[cfg(target_os = "linux")]
+            if self.pr {
+                mise_util::sandbox::hide_environment_from_children()?;
+            }
+            deps_upgrade::prepare_default(age.clone(), self.is_dry_run(), self.pr).await?
         } else {
-            Default::default()
+            None
         };
         if self.pr {
             // Only project config goes into the pull request, and the checkout
@@ -931,7 +922,7 @@ impl Upgrade {
                 scope: Some(self.scope()),
                 defer_lazy: self.defers_missing_lazy(),
                 tools: true,
-                upgrades,
+                upgrades: upgrades.unwrap_or_default(),
                 retire: false,
                 resolved: false,
                 label: None,
@@ -950,13 +941,28 @@ impl Upgrade {
                 .await
                 .map(drop);
         }
-        let deps = self.deps;
         let dry_run = self.is_dry_run();
         Box::pin(self.run_tools()).await?;
-        if deps {
-            deps_upgrade::update(&upgrades, dry_run).await?;
+        if !plans_after {
+            return match upgrades {
+                Some(upgrades) => deps_upgrade::update(&upgrades, dry_run).await,
+                None => Ok(()),
+            };
         }
-        Ok(())
+        Config::reset().await?;
+        let updated = async {
+            match deps_upgrade::prepare_default(age, dry_run, false).await? {
+                Some(upgrades) => deps_upgrade::update(&upgrades, dry_run).await,
+                None => Ok(()),
+            }
+        };
+        let updated = Box::pin(updated).await;
+        if dry_run && updated.is_err() {
+            warn!(
+                "cannot preview the dependency updates. A dry run installs no tools, so if one is missing, run `mise install` first"
+            );
+        }
+        updated
     }
 
     pub(super) async fn run_tools(mut self) -> Result<()> {
@@ -1122,6 +1128,10 @@ impl Upgrade {
         }
         // Compute before_date once to ensure consistency when using relative durations
         let before_date = self.get_before_date()?;
+        if let Some(cutoff) = before_date {
+            // The cutoff alone doesn't tell the flag from the built-in default.
+            set_cli_minimum_release_age_cutoff(cutoff);
+        }
         let opts = ResolveOptions {
             use_locked_version: false,
             latest_versions: true,

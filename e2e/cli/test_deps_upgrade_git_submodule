@@ -133,7 +133,67 @@ commit branch five 2026-03-01T00:00:00Z
 git -C lib/branch checkout -q HEAD~1
 assert_fail_contains "$upgrade --package lib/branch" "commit that or run"
 assert_empty "git diff --cached --name-only"
+# Nor does another provider write anything before that is noticed.
+echo old >own.lock
+printf '\n[deps]\nupgrade_providers = ["own", "git-submodule"]\n[deps.own.upgrade]\nfiles = ["own.lock"]\nrun = "echo new >own.lock"\n' >>mise.toml
+assert_fail_contains "mise deps upgrade" "commit that or run"
+assert "cat own.lock" "old"
+rm own.lock
+git checkout -q mise.toml
 git submodule --quiet update lib/branch
+
+# As one of the providers the project lists, it moves the checkout too.
+printf '\n[deps]\nupgrade_providers = ["git-submodule"]\n' >>mise.toml
+mise deps upgrade
+assert "git ls-files --stage lib/branch | cut -d' ' -f2" "$(at branch main)"
+assert "git -C lib/branch rev-parse HEAD" "$(at branch main)"
+git reset -q
+git submodule --quiet update lib/branch
+# Another provider cannot update a file in a submodule that moves.
+git checkout -q mise.toml
+printf '\n[deps]\nupgrade_providers = ["own", "git-submodule"]\n[deps.own.upgrade]\nfiles = ["lib/branch/file"]\nrun = "echo mine >lib/branch/file"\n' >>mise.toml
+for args in "" --all; do
+  assert_fail_contains "mise deps upgrade $args" "is in the submodule lib/branch"
+  assert_fail_contains "mise deps upgrade $args --dry-run" "is in the submodule lib/branch"
+done
+assert_empty "git diff --cached --name-only"
+assert_empty "git -C lib/branch status --porcelain"
+git checkout -q mise.toml
+
+# A lockfile can cover packages in a submodule, so a package manager runs once
+# the submodule has moved. A pull request leaves the checkout alone, and cannot
+# hold both.
+mkdir bin
+cat >bin/cargo <<'SH'
+#!/bin/sh
+case "$1" in
+  locate-project) echo "$PWD/Cargo.toml" ;;
+  update) cp lib/branch/file seen ;;
+esac
+SH
+chmod +x bin/cargo
+printf '[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\ndep = { path = "lib/branch" }\n' >Cargo.toml
+echo 'version = 4' >Cargo.lock
+printf '[package]\nname = "dep"\nversion = "0.1.0"\n' >lib/branch/Cargo.toml
+for providers in upgrade_providers all; do
+  git checkout -q mise.toml
+  printf '_.path = ["{{ config_root }}/bin"]\n' >>mise.toml
+  args=--all
+  if [ $providers = upgrade_providers ]; then
+    args=
+    printf '[deps]\nupgrade_providers = ["cargo", "git-submodule"]\n' >>mise.toml
+  fi
+  assert_fail "grep -qx five lib/branch/file"
+  assert_fail_contains "mise deps upgrade $args --pr" "covers packages in the submodule lib/branch"
+  assert_fail "test -e seen"
+  mise deps upgrade $args
+  assert "cat seen" "five"
+  rm seen
+  git reset -q
+  git submodule --quiet update lib/branch
+done
+git checkout -q mise.toml
+rm -r bin Cargo.toml Cargo.lock lib/branch/Cargo.toml
 
 # `branch` can name a tag, which git submodule cannot follow either.
 git config --file .gitmodules submodule.followed.branch v1

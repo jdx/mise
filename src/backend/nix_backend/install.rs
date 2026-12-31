@@ -739,9 +739,16 @@ fn check_program(package: &Path, main: &str) -> Result<()> {
 }
 
 /// Write to `slot`, which can be on another disk than the store. An error about a full disk
-/// names the slot then.
+/// or missing permission names the slot then.
 fn in_slot(slot: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
-    write().map_err(|error| super::nixpkgs::explain_full_disk(error, slot))
+    write().map_err(|error| {
+        let denied = |cause: &io::Error| cause.kind() == io::ErrorKind::PermissionDenied;
+        if error.downcast_ref().is_some_and(denied) {
+            let slot = crate::file::display_path(slot);
+            return error.wrap_err(format!("no permission to write in {slot}"));
+        }
+        super::nixpkgs::explain_full_disk(error, slot)
+    })
 }
 
 /// Link what the package has beside `bin` into the slot. Programs such as

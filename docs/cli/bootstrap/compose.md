@@ -33,8 +33,8 @@ mise bootstrap compose apply --dry-run
 
 ## Subcommands
 
-- [`mise bootstrap compose apply [-n --dry-run] [-y --yes]`](/cli/bootstrap/compose/apply.html)
-- [`mise bootstrap compose status [-J --json] [--missing]`](/cli/bootstrap/compose/status.html)
+- [`mise bootstrap compose apply [FLAGS]`](/cli/bootstrap/compose/apply.html)
+- [`mise bootstrap compose status [FLAGS]`](/cli/bootstrap/compose/status.html)
 
 <!-- generated reference navigation -->
 

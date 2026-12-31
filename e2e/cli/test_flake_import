@@ -63,6 +63,8 @@ assert_fail_contains "MISE_NIX_LOCAL_BUILDS=0 mise nix eval --build-import '$drv
 assert_fail "test -e ../data/nix-local-pins"
 assert_fail_contains "mise nix eval --build-import '$drv^out' --build-import '$drv^dev'" "missing pinned generated input for $drv^dev in offline mode"
 assert_fail "test -e ../data/nix-local-pins"
+# It needs no /nix/store, so one that isn't set up doesn't matter.
+assert_fail_contains "MISE_NIX_SYSTEM_STORE=1 mise nix build --build-import '$drv^dev'" "missing pinned generated input for $drv^dev in offline mode"
 # A larger evaluation budget grants no additional execution permissions.
 assert_fail_contains "mise nix build --large-eval" "--build-import '$drv^dev'"
 assert_fail_contains "mise nix dev --large-eval -- true" "--build-import '$drv^dev'"

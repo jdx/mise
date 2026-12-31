@@ -2084,6 +2084,9 @@ Show what would change without changing anything
 \fB\-y, \-\-yes\fR
 Skip the confirmation prompt
 .TP
+\fB\-\-prompt\-secrets\fR
+Prompt securely for missing bootstrap secret inputs
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBExamples:\fR
@@ -2112,6 +2115,9 @@ Output in JSON format
 .TP
 \fB\-\-missing\fR
 Exit with status 1 if any Compose project differs from the config (all are still listed)
+.TP
+\fB\-\-prompt\-secrets\fR
+Prompt securely for missing bootstrap secret inputs
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -4364,8 +4370,9 @@ mise bootstrap repos update ~/src/mise
 Inspect bootstrap secret inputs without revealing their values
 
 Secret inputs are values declared in `[bootstrap.secrets]` that file and
-dotfile templates read with `secret()`. mise reads them from environment
-variables, or prompts for missing ones with `\-\-prompt\-secrets`.
+dotfile templates read with `secret()`, and Compose projects list in
+`secrets`. mise reads them from environment variables or fnox, or prompts
+for missing ones with `\-\-prompt\-secrets`.
 .PP
 \fBUsage:\fR mise bootstrap secrets [OPTIONS] <COMMAND>
 .PP
@@ -8226,9 +8233,10 @@ committing the workflow.
 With \-\-upgrade\-pr, the workflow instead runs `mise upgrade \-\-pr` every Monday
 and on manual dispatch, through jdx/mise\-action/upgrade. That opens pull requests for the project's tools, each
 package manager's dependencies, GitHub Actions and Docker images, or for the
-`[upgrade_prs]` groups when mise.toml has some, and \-\-daily\-group runs some
-groups on the other days too. \-\-daily\-security adds a daily run that only
-updates packages with a known vulnerability. With \-\-task, for a mise.toml without groups,
+`[upgrade_prs]` groups when mise.toml has some. With a `schedule` there, it
+runs every day, and mise updates the groups whose day it is and looks for
+security fixes for the others, except those with `security = false`. With \-\-task,
+which ignores `schedule` and runs every week, for a mise.toml without groups,
 it keeps one pull request open with the newest versions of the tools
 instead, and of the dependencies with \-\-deps, which the task must pass
 before it is opened or updated.
@@ -8265,14 +8273,6 @@ The repository secret holding the token mise opens pull requests with [default: 
 
 GitHub starts no workflows for pull requests opened with the workflow's own GITHUB_TOKEN, so CI does not run on them, and that token cannot change workflow files, so GitHub Actions are not updated. A GitHub App token or a fine\-grained personal access token with contents, pull requests and workflows write access does both.
 .TP
-\fB\-\-daily\-group\fR \fI<GLOB>\fR
-Also run the `[upgrade_prs]` groups whose names match this glob, or a comma\-separated list of them, on the other days of the week (repeatable)
-.TP
-\fB\-\-daily\-security\fR
-Also run every day for packages with a known vulnerability only, which get pull requests of their own
-
-That run is `mise upgrade \-\-pr \-\-pr\-security`.
-.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBExamples:\fR
@@ -8295,7 +8295,7 @@ Save a workflow that runs the lint task as .github/workflows/lint.yml
 mise generate github\-action \-\-task lint \-\-name lint \-\-write
 .RE
 .PP
-Save a weekly workflow that opens upgrade pull requests as .github/workflows/mise\-upgrade.yml
+Save a scheduled workflow that opens upgrade pull requests as .github/workflows/mise\-upgrade.yml
 .PP
 .RS 4
 mise generate github\-action \-\-upgrade\-pr \-\-write
@@ -10230,11 +10230,13 @@ The store path from the error, as /nix/store/... or in mise's store
 [experimental] Set up a /nix/store of your own, with no relocation
 
 mise keeps Nix objects in its own private store by default and needs no
-root. With a /nix/store that you own, flake commands keep inputs at their
-original paths, so macOS development shells run without copying or
-re\-signing their inputs. Installed `nix:` tools (`mise install nix:<tool>`)
-still use mise's private store. Setup prints each root command, asks, then
-runs it through sudo. Steps that are already done are skipped, so after an
+root. With a /nix/store that you own, `mise nix dev` uses inputs at their
+original paths, on macOS without copying or re\-signing them. Shells from
+`[flake]` or `\-\-flake` still run from a private copy. `mise nix build`,
+`mise nix run` (without `\-\-sandbox`) and installed `nix:` tools
+(`mise install nix:<tool>`) still use mise's private store. Setup prints
+each root command, asks, then runs it through sudo. Steps that are already
+done are skipped, so after an
 interruption, a reboot or a macOS update, run it again to finish. It refuses
 a /nix that belongs to a Nix installation or to someone else.
 
@@ -11646,6 +11648,8 @@ write theirs again, and uv does so without pip.
 Use \-\-all to run every provider the project has something for, except
 kubernetes and pip, whose files can be copies or examples.
 Configure additional providers with [deps.<name>.upgrade] in mise.toml.
+List providers in upgrade_providers under [deps] to run those, and no others,
+when you name none.
 Looks for each manifest and lockfile together in the current directory.
 Go updates go.mod and go.sum together, with workspace mode disabled.
 Bundler, Cargo, Go, Poetry and uv run in the mise environment. The npm provider uses embedded
@@ -11666,6 +11670,8 @@ Run every provider that has something to update in this project
 Covers the lockfiles found without it, custom providers, and the providers that otherwise have to be named, such as docker, github\-actions and terraform. Leaves out kubernetes and pip, which still have to be named, since a project can hold manifests and requirements files that are not its own to update.
 
 Options apply to the providers that take them: one with nothing to bump updates as it does without \-\-bump. When a minimum release age is set, a provider that cannot enforce it is skipped with a warning. Everything is planned before a file is changed, so an update that cannot be planned leaves the project as it was.
+
+Runs them all, whatever upgrade_providers under [deps] lists.
 .TP
 \fB\-\-minimum\-release\-age\fR \fI<MINIMUM_RELEASE_AGE>\fR
 Limit updates to releases older than a duration (7d) or published by a date (2026\-01\-01)
@@ -11675,7 +11681,7 @@ Uses the age policies of uv, Poetry and embedded aube. Checks new Cargo.lock ent
 \fB\-\-bump\fR
 Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
 
-Requires an explicit provider or \-\-all. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and Poetry and uv can run the build code of a package that has no wheel, also with \-\-dry\-run. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
+Requires an explicit provider, \-\-all, or upgrade_providers under [deps]. With the last two, providers with nothing to bump update as usual. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and Poetry and uv can run the build code of a package that has no wheel, also with \-\-dry\-run. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
 .TP
 \fB\-\-package\fR \fI<NAME>\fR
 Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, Gradle, Poetry, uv, submodules, Nix inputs, Terraform, planners or \-\-bump (repeatable)
@@ -11734,7 +11740,7 @@ Print help
 Update only this provider
 \fBExamples:\fR
 .PP
-Update all supported lockfiles here
+Update all supported lockfiles here, or what upgrade_providers lists
 .PP
 .RS 4
 mise deps upgrade
@@ -15469,11 +15475,6 @@ A file the run in a group's `dir` writes once it has published the `\-\-pr\-reba
 With \-\-pr, only redo open pull requests that have merge conflicts
 
 Update pull requests can change the same files, so merging one can leave another with conflicts. This redoes those from the checkout and leaves every other pull request as it is. It opens none. As in any run, a branch with commits mise did not make is left alone. The workflow `mise generate github\-action \-\-upgrade\-pr` writes runs this after each push to the default branch.
-.TP
-\fB\-\-pr\-security\fR
-With \-\-pr, only update packages that have a known vulnerability
-
-Each group opens a pull request with the packages that an advisory on OSV.dev affects and a release fixes, on a branch of its own that ends in `\-\-security`, or in `\-\-security\-\-<provider>/<package>` for a breaking update that the group separates. The group's regular pull requests stay as they are, and an update one of them has already is left out. The group's settings apply, and a fix that one of them holds back is reported. Only cargo, npm, uv, bundler, go, composer, nuget and github\-actions packages are looked up; for tools, see `\-\-vulnerable`. The workflow `mise generate github\-action \-\-upgrade\-pr \-\-daily\-security` writes runs this every day.
 .TP
 \fB\-\-pr\-base\fR \fI<BRANCH>\fR
 Branch the pull request targets [default: the current branch]

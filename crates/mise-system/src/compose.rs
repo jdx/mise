@@ -1,5 +1,5 @@
 use crate::templating::TemplatedExt;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -9,6 +9,7 @@ use serde::Deserialize;
 
 use crate::host::{Config, ConfigMap};
 use crate::resources::{ResourceAction, ResourceId, ResourceOrigin, ResourcePlan};
+use crate::secrets::SecretValues;
 #[cfg(test)]
 use crate::templating::Templated;
 pub use mise_config::compose::{
@@ -22,6 +23,7 @@ pub struct ComposeRequest {
     project_dir: PathBuf,
     files: Vec<PathBuf>,
     env_files: Vec<PathBuf>,
+    secrets: ComposeSecrets,
     project_name: Option<String>,
     profiles: Vec<String>,
     services: Vec<String>,
@@ -44,6 +46,27 @@ pub struct ComposeRequest {
     path_dependencies: Vec<ResourceId>,
     origin: Option<ResourceOrigin>,
     inspection: Option<ComposeInspection>,
+}
+
+/// The `[bootstrap.secrets]` inputs a project's Compose commands get.
+#[derive(Clone, Default)]
+struct ComposeSecrets {
+    /// Input name to the environment variable it is set in.
+    inputs: IndexMap<String, String>,
+    /// The variables and their values, once [`inspect_requests`] has read them.
+    env: Vec<(String, String)>,
+    /// Why the values could not be read.
+    unavailable: Option<String>,
+}
+
+impl std::fmt::Debug for ComposeSecrets {
+    // never the values
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComposeSecrets")
+            .field("inputs", &self.inputs)
+            .field("unavailable", &self.unavailable)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -93,12 +116,53 @@ pub fn prepare_requests_from_config(config: &Config) -> Result<Vec<ComposeReques
             composed.insert(name, declaration);
         }
     }
+    // read only when a project uses them
+    let secret_envs: HashMap<String, String> = if composed
+        .values()
+        .any(|(project, _)| !project.secrets.is_empty())
+    {
+        crate::secrets::declarations_from_config(config)?
+            .into_iter()
+            .map(|declaration| (declaration.name, declaration.env))
+            .collect()
+    } else {
+        HashMap::new()
+    };
     composed
         .into_iter()
         .map(|(name, (config, origin))| {
-            ComposeRequest::from_toml_with_origin(name, config, Some(origin))
+            let inputs = secret_inputs(&name, &config.secrets, &secret_envs)?;
+            let mut request = ComposeRequest::from_toml_with_origin(name, config, Some(origin))?;
+            request.secrets.inputs = inputs;
+            Ok(request)
         })
         .collect()
+}
+
+/// The environment variable of each input in a project's `secrets`.
+fn secret_inputs(
+    project: &str,
+    names: &[String],
+    declared: &HashMap<String, String>,
+) -> Result<IndexMap<String, String>> {
+    let mut inputs: IndexMap<String, String> = IndexMap::new();
+    for name in names {
+        if inputs.contains_key(name) {
+            continue;
+        }
+        let Some(env) = declared.get(name) else {
+            bail!(
+                "bootstrap compose project '{project}' uses secret '{name}', which is not declared in [bootstrap.secrets]"
+            );
+        };
+        if let Some((other, _)) = inputs.iter().find(|(_, used)| *used == env) {
+            bail!(
+                "bootstrap compose project '{project}' uses secrets '{other}' and '{name}', which are both set in {env}"
+            );
+        }
+        inputs.insert(name.clone(), env.clone());
+    }
+    Ok(inputs)
 }
 
 /// Whether the declaration that wins for `name` sets `skip = true`.
@@ -149,19 +213,48 @@ fn compose_from_config_files(
         .collect()
 }
 
-pub fn requests_from_config(config: &Config) -> Result<Vec<ComposeRequest>> {
+pub fn requests_from_config(
+    config: &Config,
+    secrets: &SecretValues,
+) -> Result<Vec<ComposeRequest>> {
     let mut requests = prepare_requests_from_config(config)?;
-    inspect_requests(&mut requests);
+    inspect_requests(config, secrets, &mut requests);
     Ok(requests)
 }
 
-pub fn inspect_requests(requests: &mut [ComposeRequest]) {
+/// Read or prompt for every secret `requests` use, so that a run which changes
+/// something stops at a missing one before it starts.
+pub fn preflight_secrets(
+    config: &Config,
+    secrets: &SecretValues,
+    requests: &[ComposeRequest],
+) -> Result<()> {
+    let names: BTreeSet<String> = requests
+        .iter()
+        .flat_map(|request| request.secrets.inputs.keys().cloned())
+        .collect();
+    if !names.is_empty() {
+        secrets.resolve_names(config, &names)?;
+    }
+    Ok(())
+}
+
+/// Compose needs a project's secrets to inspect it, since they are part of the
+/// model that it hashes. A project whose secrets are unavailable is unknown.
+pub fn inspect_requests(config: &Config, secrets: &SecretValues, requests: &mut [ComposeRequest]) {
     for request in requests {
-        request.inspection = Some(
-            request
-                .inspect()
-                .unwrap_or_else(|error| ComposeInspection::Unavailable(error.to_string())),
-        );
+        request.secrets.unavailable = request
+            .read_secrets(config, secrets)
+            .err()
+            .map(|error| error.to_string());
+        let inspection = match &request.secrets.unavailable {
+            Some(reason) => ComposeInspection::Unavailable(reason.clone()),
+            // Compose can quote an interpolated value in its error
+            None => request.inspect().unwrap_or_else(|error| {
+                ComposeInspection::Unavailable(config.redact(&error.to_string()))
+            }),
+        };
+        request.inspection = Some(inspection);
     }
 }
 
@@ -183,9 +276,17 @@ pub fn apply_with_dry_run_actions(
     yes: bool,
 ) -> Result<()> {
     let mut changes = vec![];
+    let mut not_inspected = false;
     for request in requests {
         let action = apply_action(request, dry_run_actions, dry_run);
         match action {
+            // a dry run changes nothing, so it goes on to preview the rest
+            ResourceAction::Unknown
+                if dry_run && let Some(reason) = &request.secrets.unavailable =>
+            {
+                warn!("compose project '{}' not inspected: {reason}", request.name);
+                not_inspected = true;
+            }
             ResourceAction::Unknown => bail!(
                 "refusing unsafe change to bootstrap compose project '{}'; inspect `mise bootstrap plan`",
                 request.name
@@ -198,7 +299,9 @@ pub fn apply_with_dry_run_actions(
         }
     }
     if changes.is_empty() {
-        info!("compose projects: already converged");
+        if !not_inspected {
+            info!("compose projects: already converged");
+        }
         return Ok(());
     }
     if dry_run {
@@ -232,7 +335,8 @@ fn apply_action(
     dry_run: bool,
 ) -> ResourceAction {
     let action = request.plan().action;
-    if !dry_run {
+    // no earlier step of the run provides a missing secret
+    if !dry_run || request.secrets.unavailable.is_some() {
         return action;
     }
     dry_run_actions
@@ -327,6 +431,7 @@ impl ComposeRequest {
             name,
             files,
             env_files,
+            secrets: ComposeSecrets::default(),
             project_dir: config.project_dir,
             project_name: config.project_name,
             profiles: dedupe(config.profiles),
@@ -351,6 +456,22 @@ impl ComposeRequest {
             origin,
             inspection: None,
         })
+    }
+
+    fn read_secrets(&mut self, config: &Config, secrets: &SecretValues) -> Result<()> {
+        self.secrets.env.clear();
+        if self.secrets.inputs.is_empty() {
+            return Ok(());
+        }
+        let values =
+            secrets.resolve_names(config, &self.secrets.inputs.keys().cloned().collect())?;
+        self.secrets.env = self
+            .secrets
+            .inputs
+            .iter()
+            .filter_map(|(name, env)| Some((env.clone(), values.get(name)?.clone())))
+            .collect();
+        Ok(())
     }
 
     pub(crate) fn explicit_dependencies(&self) -> &[ResourceId] {
@@ -445,7 +566,8 @@ impl ComposeRequest {
         if dependency_changed && self.state == ComposeState::Running {
             match plan.action {
                 ResourceAction::Noop => plan.action = ResourceAction::Update,
-                ResourceAction::Unknown => {
+                // the dependency does not provide a missing secret
+                ResourceAction::Unknown if self.secrets.unavailable.is_none() => {
                     plan.current = format!("{}; pending bootstrap dependency change", plan.current);
                     plan.action = ResourceAction::Create;
                 }
@@ -638,8 +760,13 @@ impl ComposeRequest {
     }
 
     fn run_action(&self) -> Result<()> {
-        for (program, args) in self.action_commands()? {
-            self.run_command(&program, &args)?;
+        let mut commands = self.action_commands()?.into_iter();
+        if let Some((program, args)) = commands.next() {
+            self.run_command(&program, &args, &self.secrets.env)?;
+        }
+        // the rest are engine commands, which use no secrets
+        for (program, args) in commands {
+            self.run_command(&program, &args, &[])?;
         }
         Ok(())
     }
@@ -672,8 +799,16 @@ impl ComposeRequest {
         commands
     }
 
-    fn run_command(&self, program: &str, args: &[String]) -> Result<()> {
-        if self.sudo {
+    fn run_command(
+        &self,
+        program: &str,
+        args: &[String],
+        secrets: &[(String, String)],
+    ) -> Result<()> {
+        if !secrets.is_empty() {
+            let env = with_compose_env(secrets);
+            crate::sudo::run_with_private_env(program, args, &env, self.sudo)
+        } else if self.sudo {
             crate::sudo::run(program, args, &compose_env())
         } else {
             info!("$ {} {}", program, shell_words::join(args));
@@ -813,7 +948,7 @@ impl ComposeRequest {
     fn compose_output(&self, command_args: &[String]) -> Result<String> {
         let (program, mut args) = self.compose_command()?;
         args.extend(command_args.iter().cloned());
-        command_output(&program, &args, self.sudo)
+        command_output(&program, &args, self.sudo, &self.secrets.env)
     }
 
     fn engine_output(&self, args: &[String]) -> Result<String> {
@@ -823,7 +958,7 @@ impl ComposeRequest {
             .ok_or_else(|| err!("resolved engine command is empty"))?;
         let mut command_args = prefix.to_vec();
         command_args.extend(args.iter().cloned());
-        command_output(program, &command_args, self.sudo)
+        command_output(program, &command_args, self.sudo, &[])
     }
 
     fn compose_command(&self) -> Result<(String, Vec<String>)> {
@@ -951,9 +1086,16 @@ fn engine_command_from_compose_command(command: &[String]) -> Option<&[String]> 
     (compose > 0).then_some(&command[..compose])
 }
 
-fn command_output(program: &str, args: &[String], sudo: bool) -> Result<String> {
-    let env = compose_env();
-    let output = if sudo {
+fn command_output(
+    program: &str,
+    args: &[String],
+    sudo: bool,
+    secrets: &[(String, String)],
+) -> Result<String> {
+    let env = with_compose_env(secrets);
+    let output = if sudo && !secrets.is_empty() {
+        crate::sudo::output_with_private_env(program, args, &env)?
+    } else if sudo {
         crate::sudo::output(program, args, &env)?
     } else {
         info!("$ {} {}", program, shell_words::join(args));
@@ -1209,6 +1351,12 @@ fn compose_env() -> Vec<(String, String)> {
     ]
 }
 
+fn with_compose_env(secrets: &[(String, String)]) -> Vec<(String, String)> {
+    let mut env = secrets.to_vec();
+    env.extend(compose_env());
+    env
+}
+
 fn default_compose_command() -> Vec<String> {
     vec!["docker".to_string(), "compose".to_string()]
 }
@@ -1226,6 +1374,7 @@ mod tests {
                 project_dir: std::env::temp_dir().join("mise-cache"),
                 files: vec![PathBuf::from("compose.yaml")],
                 env_files: vec![],
+                secrets: vec![],
                 project_name: Some("mise-cache".to_string()),
                 profiles: vec![],
                 services: vec![],
@@ -1514,6 +1663,61 @@ mod tests {
 
         request.services = vec!["api".to_string()];
         assert!(!request.action_args().iter().any(|i| i == "api"));
+    }
+
+    #[test]
+    fn secrets_name_declared_inputs_with_distinct_variables() {
+        let declared = HashMap::from([
+            ("api_key".to_string(), "API_KEY".to_string()),
+            ("other_key".to_string(), "API_KEY".to_string()),
+        ]);
+        let inputs = |names: &[&str]| {
+            let names = names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>();
+            secret_inputs("app", &names, &declared).map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            inputs(&["api_key", "api_key"]).unwrap(),
+            IndexMap::from([("api_key".to_string(), "API_KEY".to_string())])
+        );
+        assert!(
+            inputs(&["typo"])
+                .unwrap_err()
+                .contains("not declared in [bootstrap.secrets]")
+        );
+        assert!(
+            inputs(&["api_key", "other_key"])
+                .unwrap_err()
+                .contains("both set in API_KEY")
+        );
+    }
+
+    #[test]
+    fn a_dependency_change_does_not_provide_a_missing_secret() {
+        let mut request = request(ComposeState::Running);
+        request.inspection = Some(ComposeInspection::Unavailable("no compose file".into()));
+        let action = |request: &ComposeRequest| request.plan_with_dependency_change(true).action;
+        let predicted = HashMap::from([(request.name.clone(), ResourceAction::Create)]);
+        assert_eq!(action(&request), ResourceAction::Create);
+        assert_eq!(
+            apply_action(&request, &predicted, true),
+            ResourceAction::Create
+        );
+        request.secrets.unavailable = Some("api_key (API_KEY)".to_string());
+        assert_eq!(action(&request), ResourceAction::Unknown);
+        assert_eq!(
+            apply_action(&request, &predicted, true),
+            ResourceAction::Unknown
+        );
+    }
+
+    #[test]
+    fn debug_output_hides_secret_values() {
+        let mut request = request(ComposeState::Running);
+        request.secrets.env = vec![("API_KEY".to_string(), "sensitive".to_string())];
+        assert!(!format!("{request:?}").contains("sensitive"));
     }
 
     #[test]
