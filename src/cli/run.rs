@@ -1648,7 +1648,13 @@ impl Run {
                 // reaches the underlying command instead of mise.
                 if !task.raw_args {
                     // Get usage spec to check if task has defined args/flags
-                    let spec = task.parse_usage_spec_for_display(&config).await?;
+                    // A script that is not fetched has no spec to read, but its TOML can.
+                    let toml_only = crate::task::task_fetcher::TaskFetcher::toml_only(task);
+                    let spec = toml_only
+                        .as_ref()
+                        .unwrap_or(task)
+                        .parse_usage_spec_for_display(&config)
+                        .await?;
 
                     // A spec that only turns help off still controls what `-h` means.
                     let opts_out_of_help =
