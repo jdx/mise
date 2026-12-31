@@ -6594,7 +6594,7 @@ If you cannot identify it, leave it in place.
         example "mise nix dev '.#ci' -- jq --version" help="Use the ci shell"
         example "mise nix dev --snapshot -- make test" help="Run tests with disposable project files"
         example "mise nix dev --shell-hook '.#ci' -- cc --version" help="Run the reviewed ci hook first on Linux"
-        example "mise nix dev --snapshot --no-build -- cargo test" help="Build no inputs, and fail if the signed cache lacks one"
+        example "mise nix dev --snapshot --no-build -- cargo test" help="Build nothing, and fail if an input would have to be built"
         example "mise nix dev --snapshot --public-go-module github.com/pkg/errors@v0.9.1 -- go build" help="Allow one reviewed public Go module download"
     }
     cmd eval help="[experimental] Resolve a package, app or development shell to its Nix store paths" {

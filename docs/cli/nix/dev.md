@@ -110,7 +110,7 @@ Run the reviewed ci hook first on Linux
 mise nix dev --shell-hook '.#ci' -- cc --version
 ```
 
-Build no inputs, and fail if the signed cache lacks one
+Build nothing, and fail if an input would have to be built
 
 ```
 mise nix dev --snapshot --no-build -- cargo test

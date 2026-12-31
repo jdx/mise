@@ -75,7 +75,7 @@ use jdx_err::Result;
     ),
     example(
         "mise nix dev --snapshot --no-build -- cargo test",
-        help = "Build no inputs, and fail if the signed cache lacks one"
+        help = "Build nothing, and fail if an input would have to be built"
     ),
     example(
         "mise nix dev --snapshot --public-go-module github.com/pkg/errors@v0.9.1 -- go build",

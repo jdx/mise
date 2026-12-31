@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 
 # With --no-build or nix.local_builds = false, evaluating a trusted flake still downloads the
-# sources that its code pins by hash or Git commit, if the contents are checked. It gets nothing else. A local proxy stands in for all
-# hosts and counts the requests, so nothing here reaches the network.
+# sources that its code pins by hash or Git commit, if the contents are checked. It gets
+# nothing else. A local proxy stands in for all hosts and counts the requests, so nothing
+# here reaches the network.
 detect_platform
 case $MISE_PLATFORM in
   linux-x64) system=x86_64-linux ;;
@@ -10,6 +11,9 @@ case $MISE_PLATFORM in
   macos-arm64) system=aarch64-darwin ;;
   *) exit 0 ;;
 esac
+# How mise refuses to build something for evaluation. macOS has no option that allows it.
+no_import="--build-import"
+[[ $MISE_PLATFORM != macos-* ]] || no_import="mise can't do that on macOS"
 require_cmd python3
 require_cmd openssl
 export MISE_EXPERIMENTAL=1 MISE_CACHE_DIR="$PWD/cache"
@@ -131,7 +135,7 @@ requests() {
   shift 2
   : >../proxy/requests
   assert_fail_contains "$command" "$text"
-  assert "sed 's| HTTP/.*||; s|/[a-z0-9]*[.]narinfo|/narinfo|' ../proxy/requests | sort | paste -sd, - | sed 's/^$/none/'" \
+  assert "sed 's| HTTP/.*||; s|/[a-z0-9]*[.]narinfo|/narinfo|' ../proxy/requests | sort | paste -sd, - | grep . || echo none" \
     "$(printf '%s\n' "$@" | sort | paste -sd, -)"
 }
 # git_requests NAME...: set $git to what downloading each repository o/NAME once requests.
@@ -191,7 +195,7 @@ for build in "${no_build[@]}"; do
   requests "$build""git-branch" "doesn't fetch unlocked input" none
   # A fixed output is a build, also for evaluation.
   requests "$build""fixed" "fixed is missing from the signed Nix cache" "GET /narinfo"
-  requests "$build""import" "--build-import" none
+  requests "$build""import" "$no_import" none
 done
 rm -rf "$MISE_CACHE_DIR"
 assert_contains "MISE_NIX_LOCAL_BUILDS=0 mise nix eval path:.#tree" "e2e-two"
