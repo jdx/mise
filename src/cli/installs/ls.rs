@@ -10,9 +10,11 @@ use crate::ui::table::MiseTable;
 ///
 /// Every installation is listed separately, so variants of one version (made
 /// with different options, or pinned to different artifacts by lockfiles) can
-/// be told apart. The Status column marks the installation mise uses when no
-/// lockfile pins one (`selected`), installations a lockfile pins (`pinned`), and
-/// installations in a read-only shared installs directory (`shared`).
+/// be told apart. The Backend column names the backend that made the
+/// installation, which can differ from the one its tool uses now. The Status
+/// column marks the installation mise uses when no lockfile pins one
+/// (`selected`), installations a lockfile pins (`pinned`), and installations in
+/// a read-only shared installs directory (`shared`).
 #[derive(Debug, Default, usage_rs::Args)]
 #[usage(
     visible_alias = "list",
@@ -56,12 +58,20 @@ impl InstallsLs {
         }
         let mut table = MiseTable::new(
             self.no_header,
-            &["Installation", "Tool", "Version", "Platform", "Status"],
+            &[
+                "Installation",
+                "Tool",
+                "Backend",
+                "Version",
+                "Platform",
+                "Status",
+            ],
         );
         for i in &installations {
             table.add_row(vec![
                 Cell::new(&i.name),
                 Cell::new(tool_label(i)),
+                Cell::new(&i.backend),
                 Cell::new(&i.version),
                 Cell::new(&i.platform),
                 Cell::new(status(i)),
