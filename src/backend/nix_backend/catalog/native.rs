@@ -1,6 +1,6 @@
 //! The source SRI is the artifact checksum. The record also binds the
 //! attribute, system, derivation, output, version and predicted main program.
-use super::super::{admission::admit, did_you_mean, hosted, install, nixpkgs};
+use super::super::{admission::admit, did_you_mean, flake::shown, hosted, install, nixpkgs};
 use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, target};
 use crate::backend::version_match::fuzzy_match_versions;
 use crate::ui::resolve_progress;
@@ -741,7 +741,7 @@ pub(super) async fn evaluate(
     let locked = locked.cloned();
     let has_version = version.is_some();
     let wanted = version.filter(|_| suggest).map(str::to_owned);
-    let ((found, named, instead), url) = resolve_progress::spawn_blocking(move || -> Result<_> {
+    let selection = resolve_progress::spawn_blocking(move || -> Result<_> {
         let lookup = |source: &LargeSource<'_>| {
             static TOOLS: Tools = Tools::new();
             let selected = TOOLS.select(source, system, &attr)?;
@@ -779,8 +779,8 @@ pub(super) async fn evaluate(
             let url = nixpkgs::locked_source(pin)?.url();
             Ok((found, url))
         }
-    })
-    .await??;
+    });
+    let ((found, named, instead), url) = super::answer(selection).await?;
     let mut output = from_tool(found.tool, platform, version, url, instead.as_ref())?;
     output.unfree = found.unfree;
     output.named = named;
@@ -858,24 +858,55 @@ pub(in super::super) fn not_known(error: jdx_err::Report, platform: &str) -> jdx
     )))
 }
 
-/// What to say if `error` is that the package has a file jdix can't adapt to mise's own store,
-/// such as the memory image of Emacs. That is a limit of mise, and trying again doesn't help.
+/// A file that jdix can't adapt to mise's own store, such as the memory image of Emacs. That is a
+/// limit of mise, and trying again doesn't help.
+#[derive(Debug, PartialEq)]
+pub(in super::super) struct Immovable {
+    file: String,
+    /// The package with the file, as `emacs-30.2`, if its store path is in the error.
+    pub(in super::super) package: Option<String>,
+}
+
+impl Immovable {
+    /// The file that `error`, a message of jdix, is about.
+    pub(in super::super) fn find(error: &str) -> Option<Self> {
+        let (place, _) = error.split_once(": store reference in an unsupported binary format")?;
+        // Each step puts its path in front. The last one is the file, and one before it the package.
+        // Only that one: another folder above, such as MISE_NIX_ROOT, can be named like a package.
+        let mut steps: Vec<_> = place.split(": ").collect();
+        let path = steps.pop()?;
+        let package = steps.into_iter().find_map(|step| {
+            // A package can also be a single file.
+            let below = path.strip_prefix(step)?;
+            (below.is_empty() || below.starts_with('/')).then_some(())?;
+            let (hash, name) = step.rsplit('/').next()?.split_once('-')?;
+            let hashed = hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_alphanumeric());
+            (hashed && !name.is_empty()).then(|| shown(name))
+        });
+        Some(Self {
+            file: shown(path.rsplit('/').next()?),
+            package,
+        })
+    }
+
+    /// That mise can't do `what` because of the file, and what the user can do `instead`.
+    pub(in super::super) fn message(&self, what: &str, instead: &str) -> String {
+        format!(
+            "mise cannot {what} yet: its file {} refers to /nix/store in a format that mise \
+             cannot change. {instead}",
+            self.file
+        )
+    }
+}
+
+/// What to say if `error` is that the package has an [Immovable] file.
 fn not_movable(output: &Output, error: &jdx_err::Report) -> Option<String> {
     let Some(InstallError::Local(cause)) = error.downcast_ref() else {
         return None;
     };
-    let cause = cause.to_string();
-    let (place, _) = cause.split_once(": store reference in an unsupported binary format")?;
-    // Each step puts its path in front. The last one is the file.
-    let file = place
-        .rsplit(": ")
-        .next()
-        .and_then(|p| p.rsplit('/').next())?;
-    Some(format!(
-        "mise cannot install nix:{}@{} yet: its file {file} refers to /nix/store in a format \
-         that mise cannot change. Use another backend for it",
-        output.name(),
-        output.version()
+    Some(Immovable::find(&cause.to_string())?.message(
+        &format!("install nix:{}@{}", output.name(), output.version()),
+        "Use another backend for it",
     ))
 }
 

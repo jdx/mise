@@ -706,12 +706,12 @@ impl Session<'_> {
             planned - plan.builds().len(),
             plan.reused().len()
         );
-        runtime::announce(plan);
+        runtime::announce(plan, &self.resolved.ignored_nix_config);
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         work.disable_cleanup(true);
         let realized = super::build_output::reported(|| {
-            recorded.realize_dev_shell_trusted_with_downloads(
+            recorded.realize_dev_shell_trusted_with_requests(
                 closure,
                 // Only reviewed public modules reach the Go proxy. Every
                 // other fixed output is downloaded by its pinned hash.
@@ -721,7 +721,9 @@ impl Session<'_> {
         if running.finish_if_stopped(&realized)? {
             work.disable_cleanup(false);
         }
-        let (shell, receipt) = realized.wrap_err("building development shell inputs locally")?;
+        let (shell, receipt) = realized
+            .map_err(|err| super::git_source::explain(err, closure))
+            .wrap_err("building development shell inputs locally")?;
         let work = work.keep();
         if rebuild {
             // Before, so that a kill in between leaves nothing old to use beside the new one.

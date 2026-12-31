@@ -580,7 +580,8 @@ mise settings add disable_hints '*'
 ```
 
 Hint IDs include `tools_missing`, `python_multi`, `python_precompiled`,
-`ruby_precompiled`, `upgrade_auto_prune` and `skills`.
+`ruby_precompiled`, `upgrade_auto_prune`, `skills`, `flake_apple_git` and
+`flake_apple_git_missing`.
 """
 env = "MISE_DISABLE_HINTS"
 parse_env = "set_by_comma"

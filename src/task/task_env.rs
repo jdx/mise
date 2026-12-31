@@ -390,7 +390,7 @@ impl Task {
         } = ts.full_env_for_task(config).await?;
         let mut tera_ctx = ts.tera_ctx_without_env(config);
         let mut template_env = env.clone();
-        ts.certificates(config)
+        ts.nixpkgs_fallbacks(config)
             .decide(&mut template_env, &mut env_remove.clone());
         tera_ctx.insert("env", &template_env);
         if let Some(root) = &config.project_root {

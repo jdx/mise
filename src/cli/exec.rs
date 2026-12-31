@@ -564,10 +564,10 @@ impl Exec {
             }
         }
         // Run auto-enabled deps steps (unless --no-deps or deps.auto = false)
-        let mut certificates = ts.certificates(&config);
+        let mut fallbacks = ts.nixpkgs_fallbacks(&config);
         if !self.no_deps && Settings::get().deps.auto {
             let (mut env, mut env_remove) = (env.clone(), env_remove.clone());
-            { certificates }.decide(&mut env, &mut env_remove);
+            { fallbacks }.decide(&mut env, &mut env_remove);
             let engine = DepsEngine::new(&config)?;
             engine
                 .run(DepsOptions {
@@ -618,7 +618,7 @@ impl Exec {
             .filter_map(|(key, _)| env.remove_entry(*key))
             .collect();
         env.remove("__MISE_DIFF");
-        certificates.decide(&mut env, &mut env_remove);
+        fallbacks.decide(&mut env, &mut env_remove);
         // Not mise-managed env: a hook-env in the child would revert it from the diff and the
         // child's descendants would apply the running wrapper again.
         let active_wrappers_marker = env.remove(crate::shims::ACTIVE_WRAPPERS_ENV);
@@ -627,7 +627,11 @@ impl Exec {
         // A nested mise cannot compose an explicit flake shell again, so it
         // inherits the shell's values rather than undoing them.
         let pristine = match ts.explicit_flake() {
-            Some(layer) => std::borrow::Cow::Owned(layer.over(&env::PRISTINE_ENV)?),
+            Some(layer) => {
+                let mut pristine = layer.over(&env::PRISTINE_ENV)?;
+                fallbacks.pass_on(layer, &mut pristine);
+                std::borrow::Cow::Owned(pristine)
+            }
             None => std::borrow::Cow::Borrowed(&*env::PRISTINE_ENV),
         };
         let serialized = child_env_diff(&pristine, &env_remove, &env);
@@ -659,7 +663,7 @@ impl Exec {
             crate::secrets::ExecSecretsRequest {
                 keys: &self.secrets,
                 all: self.secrets_all,
-                base_env: &certificates.without(&env),
+                base_env: &fallbacks.without(&env),
                 sandbox: &sandbox,
             },
         )
@@ -695,7 +699,7 @@ impl Exec {
         // or diff. `mise x` keeps its inherited environment, so the marker names what this
         // command was handed and what it already held.
         let mut scrub_on_failure: Vec<String> = vec![];
-        certificates.retract(&mut env, &mut env_remove, sandbox.effective_deny_env());
+        fallbacks.retract(&mut env, &mut env_remove, sandbox.effective_deny_env());
         if let Some(secrets) = &secrets {
             secrets.apply(&mut env, &mut env_remove);
             env.insert(
@@ -704,7 +708,7 @@ impl Exec {
             );
             scrub_on_failure = secrets.scrub_keys();
         }
-        certificates.decide(&mut env, &mut env_remove);
+        fallbacks.decide(&mut env, &mut env_remove);
 
         // With --hook, fish starts after the hook, which may set what is
         // re-applied below: each value it leaves is copied into the
@@ -834,6 +838,20 @@ impl Exec {
         // does not wait for it instead: it would be between every command of
         // the project and the signals sent to it.
         let flake_paths = ts.explicit_flake().map(|flake| flake.path());
+        #[cfg(all(nix_store, target_os = "macos"))]
+        if let Some(flake) = &ts.flake
+            && !*env::IS_RUNNING_AS_SHIM
+            && env::MISE_SHIM_PATH.read().unwrap().is_none()
+            && crate::toolset::apple_git::may_hint(flake)
+        {
+            let path = env.get("PATH").or_else(|| env::PRISTINE_ENV.get("PATH"));
+            let path = path.map(std::env::split_paths).into_iter().flatten();
+            crate::toolset::apple_git::hint(
+                flake,
+                flake_paths.iter().flatten().cloned().chain(path),
+                env.get("DEVELOPER_DIR").map(String::as_str),
+            );
+        }
         // shell_body_mode: true only for the `-c`/`--command` path, where
         // parse_command synthesized `shell + [flags.., body]`. A positional
         // command must not be reinterpreted as a shell body.

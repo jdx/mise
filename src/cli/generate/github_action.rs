@@ -349,8 +349,9 @@ jobs:
 
 /// The remote's default branch as the clone recorded it, or else `main`.
 fn default_branch() -> String {
-    Command::new("git")
-        .args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+    let mut cmd = Command::new("git");
+    crate::git::without_nix_libraries(&mut cmd);
+    cmd.args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
         .output()
         .ok()
         .filter(|out| out.status.success())

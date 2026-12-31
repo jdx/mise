@@ -436,7 +436,6 @@ pub fn request(selection: &Selection, prompt_trust: bool) -> crate::backend::nix
     use crate::backend::nix_flake;
     nix_flake::Request {
         reference: selection.reference.clone(),
-        large_eval: false,
         build_import: Vec::new(),
         downloads: nix_flake::local_builds_enabled(false),
         prompt_trust,

@@ -21,6 +21,8 @@ static GUARDS: AtomicUsize = AtomicUsize::new(0);
 static PROGRAMS: AtomicUsize = AtomicUsize::new(0);
 /// The guards that [`replacement`] made.
 static REPLACEMENTS: AtomicUsize = AtomicUsize::new(0);
+/// The guards that [`installation`] made.
+static INSTALLATIONS: AtomicUsize = AtomicUsize::new(0);
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 /// mise exits once the guards are gone, and [`leave`] was called for that.
 static ENDING: AtomicBool = AtomicBool::new(false);
@@ -45,6 +47,11 @@ pub fn guard() -> Guard {
 /// back. mise waits for this without a limit, as exiting earlier would lose it.
 pub fn replacement() -> Guard {
     start(Some(&REPLACEMENTS))
+}
+
+/// Something new is installed now, and an interrupt has to remove what there is of it.
+pub fn installation() -> Guard {
+    start(Some(&INSTALLATIONS))
 }
 
 /// A program of the user starts now. Whoever makes this passes SIGTERM and SIGHUP on to it.
@@ -116,10 +123,18 @@ pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }
 
-/// After an error of guarded work: if a signal caused it and also ends mise, this doesn't
-/// return, and mise exits meanwhile.
+/// After an error of guarded work, or of other work while there is some: if a signal caused it
+/// and also ends mise, this doesn't return, and mise exits meanwhile.
 pub async fn wait_for_exit() {
-    if interrupted() && (ending() || termination_signal().is_some()) {
+    if !interrupted() && !(active() && requested()) {
+        return;
+    }
+    // As when a guard is dropped: the one who waits for the signal can be a moment behind.
+    let started = std::time::Instant::now();
+    while !ending() && started.elapsed() < Duration::from_millis(50) {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    if ending() || termination_signal().is_some() {
         std::future::pending::<()>().await;
     }
 }
@@ -127,6 +142,11 @@ pub async fn wait_for_exit() {
 /// Whether mise waits for a program that got the signal too.
 fn awaits_program() -> bool {
     PROGRAMS.load(Ordering::SeqCst) != 0 && termination_signal().is_some()
+}
+
+/// Whether nothing but new installations still has to end in order.
+pub fn only_installations() -> bool {
+    GUARDS.load(Ordering::SeqCst) == INSTALLATIONS.load(Ordering::SeqCst)
 }
 
 /// Before mise exits, wait until no guard is left, up to [`LIMIT`]. Returns whether that is so.
@@ -158,6 +178,8 @@ async fn finished_within(limit: Duration) -> bool {
             told = true;
             let work = if replaces {
                 "putting the installed version back"
+            } else if only_installations() {
+                "removing the unfinished installation"
             } else {
                 "stopping a build"
             };
@@ -437,6 +459,11 @@ mod tests {
         assert!(block_on(finished_within(limit)));
         assert!(started.elapsed() >= limit * 4);
         work.join().unwrap();
+        let install = installation();
+        assert!(only_installations() && !block_on(finished_within(limit)));
+        let build = guard();
+        assert!(!only_installations());
+        drop((build, install));
     }
 
     // One test, as the state is that of the process.

@@ -107,9 +107,9 @@ struct Source {
     #[usage(value_name = "FLAKE")]
     reference: Option<String>,
 
-    /// Raise evaluation limits for large nixpkgs expressions. Each attempt
-    /// can use over 4 GiB of memory. Trust and build approvals still apply.
-    #[usage(long)]
+    /// Has no effect. mise always evaluates a trusted flake with the limits
+    /// that this option used to set.
+    #[usage(long, hide = true)]
     large_eval: bool,
 
     /// Allow one generated input during evaluation on Linux. Review the
@@ -130,9 +130,11 @@ impl Source {
             self.build_import.is_empty() || !no_build && Settings::get().nix.local_builds,
             "--build-import can build its generator locally, which --no-build and nix.local_builds = false disallow"
         );
+        if self.large_eval {
+            debug!("--large-eval has no effect any more");
+        }
         Ok(crate::backend::nix_flake::Request {
             reference: self.reference.unwrap_or_default(),
-            large_eval: self.large_eval,
             build_import: self.build_import,
             downloads: crate::backend::nix_flake::local_builds_enabled(no_build),
             prompt_trust: false,
