@@ -188,7 +188,8 @@ pub async fn resolve(
 
 /// Ask to trust `root` as `mise trust` would. Only outside paranoid mode,
 /// where trusting the directory is enough, and only on a terminal: a line on
-/// a piped stdin is the command's input, not an answer. The prompt says that
+/// a piped stdin is the command's input, not an answer. Enter alone means no,
+/// as `mise trust`'s own prompt has it for config. The prompt says that
 /// the grant is the same one, which also covers the directory's mise config
 /// and tasks.
 fn trust_on_prompt(root: &Path) -> Result<bool> {
@@ -204,14 +205,13 @@ fn trust_on_prompt(root: &Path) -> Result<bool> {
     }
     let answer = prompt::confirm_on_terminal(
         format!(
-            "{} runs the stdenv setup of the flake in {path}, in a sandbox, and puts its \
-         development shell in this command's environment. Trust {path}, as `mise trust` \
-         does? That also trusts, now and after they change, its mise config files and \
-         tasks, and the shellHook that --hook runs on this host with your permissions.",
+            "Trust {path}, as `mise trust` does? {} runs the setup of its flake in a sandbox and \
+             uses its environment for this command. Its mise config, tasks and, with --hook, shellHook \
+             then run with your permissions, also after they change.",
             style::eyellow("mise"),
             path = style::epath(root)
         ),
-        true,
+        false,
     )?;
     if answer != Confirmation::Yes {
         return Ok(false);
