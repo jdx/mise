@@ -706,7 +706,7 @@ const OWN_FLAKE: &str = r#"{
       shell = "${boot}/bin/sh";
       stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
       make = name: text: derivation {
-        inherit name system;
+        inherit name system stdenv;
         builder = shell;
         LD_LIBRARY_PATH = boot;
         args = [ "-ec" "read -r id </proc/sys/kernel/random/uuid; echo ${text} $id >$out" ];
@@ -718,6 +718,8 @@ const OWN_FLAKE: &str = r#"{
         one = make "own-one" "one";
         two = make "own-two" "two";
       };
+      packages.SYSTEM.one = make "own-one" "one";
+      packages.SYSTEM.three = make "own-three" "three";
     };
 }"#;
 
@@ -817,6 +819,54 @@ impl Own {
         Ok(())
     }
 
+    /// What the signed cache has: the shell and the setup script that `closure` needs.
+    fn signed(&self, closure: &jdix_nix_build::FlakeClosure) -> Result<BTreeMap<String, Vec<u8>>> {
+        let env = &closure.derivations[&closure.drv_path].json["env"];
+        let boot = env["LD_LIBRARY_PATH"].as_str().unwrap();
+        let mut files = BTreeMap::new();
+        sign(&mut files, &self.key, boot, bash(boot)?, boot);
+        let setup = nar_from_files([("setup", b"export READY=yes\n".as_slice(), false)])?;
+        let stdenv = env["stdenv"].as_str().unwrap();
+        sign(&mut files, &self.key, stdenv, setup, boot);
+        Ok(files)
+    }
+
+    /// What the package `name` has, with the project as it is now.
+    fn package(&self, name: &str) -> Result<String> {
+        let snapshot = LocalFlake::snapshot(&self.checkout, |_| true)?;
+        let resolved = snapshot.resolve_installable(
+            &snapshot.fetch(no_fetch)?,
+            super::super::system()?,
+            Installable::Package(name),
+        )?;
+        let files = self.signed(&resolved.closure)?;
+        let path = super::super::build::realize(
+            &resolved,
+            "out",
+            &self.root,
+            &self.client,
+            false,
+            Some(super::super::build::Local {
+                snapshot: &snapshot,
+                project: &self.checkout,
+                flake_dir: b"",
+                data: &self.data,
+                go: None,
+                trees: None,
+                fetched: super::super::fetches::none(),
+                cache: super::super::cache::none(),
+            }),
+            |key| {
+                let missing = || {
+                    let status = reqwest::StatusCode::NOT_FOUND;
+                    io::Error::other(super::super::super::install::HttpStatus(status))
+                };
+                files.get(key).map(Vec::as_slice).ok_or_else(missing)
+            },
+        )?;
+        Ok(fs::read_to_string(path)?)
+    }
+
     /// What the shell has in `one` and `two`, with the project as it is now.
     fn enter(&self, rebuild: bool, offline: bool) -> Result<[String; 2]> {
         let project = Project::discover(&self.checkout, true, |_, _| Ok(()))?;
@@ -829,17 +879,7 @@ impl Own {
         )?;
         let closure = &resolved.closure;
         let env = &closure.derivations[&closure.drv_path].json["env"];
-        let boot = env["LD_LIBRARY_PATH"].as_str().unwrap();
-        let mut files = BTreeMap::new();
-        sign(&mut files, &self.key, boot, bash(boot)?, boot);
-        let setup = nar_from_files([("setup", b"export READY=yes\n".as_slice(), false)])?;
-        sign(
-            &mut files,
-            &self.key,
-            env["stdenv"].as_str().unwrap(),
-            setup,
-            boot,
-        );
+        let files = self.signed(closure)?;
         let mode = super::super::fetches::Mode::new(true, true);
         let fetched = super::super::fetches::locked(&self.input_cache, mode);
         let session = Session {
@@ -948,6 +988,51 @@ fn an_edit_builds_only_what_changed_or_is_damaged() -> Result<()> {
     assert!(last[0] != forced[0] && last[1] != forced[1]);
     own.edit()?;
     assert_eq!(own.enter(false, false)?, last);
+    Ok(())
+}
+
+#[test]
+fn packages_and_shells_of_a_project_take_over_each_others_builds() -> Result<()> {
+    let Some(own) = Own::new()? else {
+        return Ok(());
+    };
+    // The package first, then the shell.
+    let one = own.package("one")?;
+    assert!(one.starts_with("one "));
+    let shell = own.enter(false, false)?;
+    assert_eq!(shell[0], one);
+    // The package after an edit, and one that no shell needs.
+    let three = own.package("three")?;
+    own.edit()?;
+    assert_eq!(own.package("one")?, one);
+    assert_eq!(own.package("three")?, three);
+
+    // Another derivation is built.
+    own.write(&own.changed())?;
+    let changed = own.enter(false, false)?;
+    assert!(changed[0].starts_with("new ") && changed[1] == shell[1]);
+    // The shell first, then the package.
+    assert_eq!(own.package("one")?, changed[0]);
+    own.write(&own.flake)?;
+
+    // No copy that was altered is taken, and one of another version of mise isn't either.
+    for copy in built(&own.root, "own-one") {
+        overwrite(&copy, &fs::read_to_string(&copy)?.replace("one", "bad"))?;
+    }
+    own.edit()?;
+    let second = own.package("one")?;
+    assert!(second.starts_with("one ") && second != one);
+    own.set_makers("version", "2026.1.0")?;
+    own.edit()?;
+    let third = own.package("one")?;
+    assert!(third.starts_with("one ") && third != second);
+
+    // A shell that is built again takes nothing, and then packages don't have older builds
+    // for it or for themselves.
+    let forced = own.enter(true, false)?;
+    assert!(forced[0].starts_with("one ") && forced[0] != third);
+    own.edit()?;
+    assert_eq!(own.package("one")?, forced[0]);
     Ok(())
 }
 

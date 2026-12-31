@@ -2,7 +2,7 @@
 //! independent pin published by this installation authorizes local replay.
 use super::super::{gc, roots};
 use super::runtime;
-use jdix_nix_build::LocalBuildReceipt;
+use jdix_nix_build::{EarlierBuilds, FinishedBuilds, LocalBuildReceipt};
 use jdx_err::{Result, WrapErr, ensure};
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
@@ -20,7 +20,8 @@ const NAME_MAX: usize = 255;
 pub(super) const TRANSFORM: &str = "transform";
 /// The extension of the record of which mise made a finished build.
 pub(super) const MAKER: &str = "mise";
-/// How many finished builds [Entry::finished_before] looks at, as each edit makes one.
+/// How many finished builds [Entry::finished_before] looks at, as each edit makes one: so many
+/// of the same package or shell, and as many others of the project.
 const MAX_EARLIER: usize = 8;
 /// The folder below mise's data with the flakes that mise writes to build tools.
 pub(super) const TOOLS: &str = "nix-tools";
@@ -431,6 +432,16 @@ impl Origin {
         self
     }
 
+    /// Whether this is of the same flake in the same project, whichever package or shell.
+    fn is_same_flake(&self, other: &Self) -> bool {
+        self.project == other.project && self.flake == other.flake
+    }
+
+    /// Whether this is of a package and not of a shell.
+    fn is_package(&self) -> bool {
+        self.output.is_some()
+    }
+
     /// Whether mise built this for a `nix:` tool, with a flake that nobody else uses.
     pub(super) fn is_tool(&self, data: &Path) -> bool {
         Path::new(&self.project).parent() == Some(&data.join(TOOLS))
@@ -520,7 +531,17 @@ pub(super) struct Entry {
     origin: Option<Origin>,
 }
 
-/// A finished build of the same package or shell, maybe of other derivations.
+/// What a new build can take from finished ones instead of downloading or building it.
+#[derive(Default)]
+pub(super) struct Reusable {
+    /// Every byte is compared with the pinned hash.
+    pub(super) downloads: EarlierBuilds,
+    /// Every byte is compared with the hash in the authenticated receipt. Only builds that this
+    /// version of mise made.
+    pub(super) finished: FinishedBuilds,
+}
+
+/// A finished build of the same project, maybe of other derivations.
 pub(super) struct Earlier {
     /// Authenticated by its pin. It has the hash of every output.
     pub(super) receipt: LocalBuildReceipt,
@@ -637,9 +658,9 @@ impl Entry {
         }
     }
 
-    /// The folders of all builds of the same package or shell in this root, with their last
-    /// use. One whose record can't be read is left out.
-    fn of_selection(&self) -> Vec<(SystemTime, PathBuf)> {
+    /// The folders of all builds in this root that `is_wanted` for the origin of this one, and
+    /// their origins, the last used first. One whose record can't be read is left out.
+    fn builds_where(&self, is_wanted: impl Fn(&Origin, &Origin) -> bool) -> Vec<(Origin, PathBuf)> {
         let (Some(origin), Some(local)) = (&self.origin, self.generations.parent()) else {
             return Vec::new();
         };
@@ -650,22 +671,30 @@ impl Entry {
                 continue;
             }
             match Origin::read(&dir) {
-                Ok(Some((other, used))) if other.selection == origin.selection => {
-                    found.push((used, dir));
+                Ok(Some((other, used))) if is_wanted(origin, &other) => {
+                    found.push((used, dir, other));
                 }
                 Ok(_) => {}
                 Err(err) => debug!("not looking at a finished build: {err:#}"),
             }
         }
+        found.sort_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
         found
+            .into_iter()
+            .map(|(_, dir, origin)| (origin, dir))
+            .collect()
     }
 
-    /// Everything of this package or shell is built again, so let the project's other states,
-    /// such as the one before an edit, not use what was built for them before. This removes
-    /// only the record that [Self::is_for] needs. The builds stay for whatever runs from
-    /// them, and an install that is running has read the record, or makes a new one.
+    /// Everything of this shell is built again, so let the project's other states, such as the
+    /// one before an edit, not use what was built for them before. Nor may they take it from the
+    /// project's packages, which is where a build can have come from. This removes only the
+    /// record that [Self::is_for] needs. The builds stay for whatever runs from them, and an
+    /// install that is running has read the record, or makes a new one.
     pub(super) fn retire_others(&self) -> Result<()> {
-        for (_, dir) in self.of_selection() {
+        let is_wanted = |own: &Origin, other: &Origin| {
+            own.selection == other.selection || (own.is_same_flake(other) && other.is_package())
+        };
+        for (_, dir) in self.builds_where(is_wanted) {
             if dir == self.generations {
                 continue;
             }
@@ -686,12 +715,44 @@ impl Entry {
         Ok(())
     }
 
-    /// The finished builds of the same package or shell in this root, the last used first. The
-    /// caller holds the root, so that no cleanup removes them. One that can't be read is left
-    /// out: then more has to be built.
-    pub(super) fn finished_before(&self) -> Vec<Earlier> {
-        let mut found = self.of_selection();
-        found.sort_by(|a, b| b.cmp(a));
+    /// What the project's finished builds have. The caller holds the root, so that no cleanup
+    /// removes them.
+    pub(super) fn reusable(&self) -> Reusable {
+        let earlier = self.finished_before();
+        let places = || earlier.iter().map(|earlier| earlier.builds.clone());
+        let mut finished = FinishedBuilds::default();
+        for earlier in earlier.iter().filter(|earlier| earlier.is_ours) {
+            finished.add(&earlier.receipt, &earlier.builds);
+        }
+        Reusable {
+            downloads: EarlierBuilds::new(places()).with_finished(places()),
+            finished,
+        }
+    }
+
+    /// The finished builds of the same package or shell in this root, the last used first, and
+    /// then those of others that this one can have derivations in common with: the project's
+    /// packages, and for a package its shells too. A shell doesn't take from other shells, as
+    /// [Self::retire_others] leaves those alone. Never those of another project, as only the
+    /// hash of a download would then decide who gets it. One that can't be read is left out:
+    /// then more has to be built.
+    fn finished_before(&self) -> Vec<Earlier> {
+        let own = self.builds_where(|own, other| own.selection == other.selection);
+        let others = self.builds_where(|own, other| {
+            own.selection != other.selection
+                && own.is_same_flake(other)
+                && (own.is_package() || other.is_package())
+        });
+        // The newest of each before an older one of any.
+        let mut seen = std::collections::BTreeMap::<String, usize>::new();
+        let mut ranked = Vec::new();
+        for build in others {
+            let rank = seen.entry(build.0.selection.clone()).or_default();
+            ranked.push((*rank, build));
+            *rank += 1;
+        }
+        ranked.sort_by_key(|(rank, _)| *rank);
+        let others = ranked.into_iter().map(|(_, build)| build).collect();
         let read = |dir: PathBuf| match self.read_earlier(&dir) {
             Ok(earlier) => earlier,
             Err(err) => {
@@ -702,10 +763,13 @@ impl Entry {
                 None
             }
         };
-        (found.into_iter())
-            .filter_map(|(_, dir)| read(dir))
-            .take(MAX_EARLIER)
-            .collect()
+        let read_all = |found: Vec<(Origin, PathBuf)>| {
+            let builds = found.into_iter().filter_map(|(_, dir)| read(dir));
+            builds.take(MAX_EARLIER).collect::<Vec<_>>()
+        };
+        let mut earlier = read_all(own);
+        earlier.extend(read_all(others));
+        earlier
     }
 
     fn read_earlier(&self, generations: &Path) -> Result<Option<Earlier>> {

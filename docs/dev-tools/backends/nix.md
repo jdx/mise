@@ -868,6 +868,11 @@ new. To build all packages again that are not in the cache, run
 `mise install --force`, which also reinstalls the project's tools. After an update of
 mise, the first edit builds them again, too.
 
+What `mise nix run` or `mise nix build` built in the same project isn't built again for
+the shell, and the other way round. mise checks every file against its hash from the
+build first, and takes nothing that another version of mise built. Other projects and
+`nix:` tools with `build = true` build for themselves.
+
 ### Add a flake dev shell to one command {#flake-layer}
 
 <span id="add-the-development-shell-to-your-commands"></span>
