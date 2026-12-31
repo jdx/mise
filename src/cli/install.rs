@@ -254,10 +254,14 @@ impl Install {
             set_cli_minimum_release_age_cutoff(cutoff);
         }
         super::lock::skip_lockfile_updates_when_tasks_fail();
-        if self.tool.is_none() && !self.system && self.shared.is_none() && !self.is_dry_run() {
+        let prepares_flake = self.tool.is_none() && self.may_prepare_flake();
+        if prepares_flake {
             super::flake_args::forget_commands();
         }
         let mut config = Config::get().await?;
+        if prepares_flake {
+            super::flake_args::forget_commands_of_selected(&config);
+        }
         if self.tool.is_none() && !self.monorepo {
             // Plugins decide which idiomatic version files map to their tool, so
             // install them before the tool requests are built.

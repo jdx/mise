@@ -6,8 +6,10 @@
 use super::super::super::{catalog::Immovable, certificates, roots::NixRoot, status};
 use super::super::build::{go, local_builds_enabled};
 use super::super::evaluations::Reads;
+use super::super::project::Location;
 use super::super::{
-    Request, Selection, Settings, SettingsExt, Target, evaluate_with_trees, separate,
+    Request, Selection, Settings, SettingsExt, Target, evaluate_with_trees, parse_reference,
+    separate,
 };
 use super::{DevelopOptions, GoApprovals, Session, prepared, shared, signed_transport, slots};
 use crate::config::Config;
@@ -149,6 +151,21 @@ pub fn last_command_layer(
             debug!("not using the last flake shell of {reference}: {err:#}");
             None
         }
+    }
+}
+
+/// [forget_command_layers] for the project of the flake that `selection` names, which can be
+/// elsewhere. This reads nothing of it.
+pub fn forget_selected_command_layers(selection: &crate::flake::Selection) {
+    let found = parse_reference(&selection.reference)
+        .and_then(|(named, explicit_path, _)| Location::find(named, explicit_path));
+    match found {
+        Ok(found) => forget_command_layers(&found.flake),
+        // The command says so when it prepares the shell.
+        Err(err) => debug!(
+            "not looking for the shells of {}: {err:#}",
+            selection.reference
+        ),
     }
 }
 

@@ -161,6 +161,25 @@ for selected in "" '[flake]\nshell = "ci"\n'; do
   cp ../kept.toml mise.toml
 done
 
+# Nor is one of a flake elsewhere that [flake] selects another shell of.
+mkdir ../other
+printf '[flake]\nshell = "../project#ci"\n' >../other/mise.toml
+export MISE_TRUSTED_CONFIG_PATHS="$PWD:$PWD/../other"
+cd ../other
+shell=../project
+flag
+flag
+as_it_is
+file=$(readlink -f "$(tail -1 ../out)")
+chmod u+w "$(dirname "$file")" "$file"
+echo damaged >"$file"
+assert_succeed "mise install"
+flag
+prepared
+assert "mise x --flake=../project -- sh -c 'echo 4 | jq .'" "4"
+unset shell
+cd ../project
+
 # Inputs that are gone are prepared again.
 rm "$MISE_NIX_ROOT"/runtime/l/*.id
 flag
