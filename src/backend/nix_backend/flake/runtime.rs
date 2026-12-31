@@ -2,7 +2,7 @@
 //! Execution stays separate from cache publication and holds no writer lock.
 use super::super::{gc, roots};
 use jdx_err::{Result, ensure};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -179,7 +179,17 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
+    /// Over the store that `nix.system_store` selects.
     pub(super) fn open(root: &Path, identity: &str) -> Result<Self> {
+        Self::open_in(root, identity, system_store()?)
+    }
+
+    /// Over mise's private store, whatever `nix.system_store` says.
+    pub(super) fn open_private(root: &Path, identity: &str) -> Result<Self> {
+        Self::open_in(root, identity, false)
+    }
+
+    fn open_in(root: &Path, identity: &str, system: bool) -> Result<Self> {
         let cache = root.join("runtime");
         private_dir(&cache)?;
         let guard = File::options()
@@ -195,7 +205,7 @@ impl Runtime {
         // original paths in the user's own /nix/store instead. Receipts are
         // kept per store: one recorded for the other store would replay
         // objects this one lacks.
-        let (store, key) = if system_store()? {
+        let (store, key) = if system {
             let key = format!("system-store:{identity}");
             (PathBuf::from(jdix_store::system::STORE), key)
         } else {
@@ -215,21 +225,7 @@ impl Runtime {
     }
 
     pub(super) fn read<T: DeserializeOwned>(&self) -> Result<Option<T>> {
-        let file = match File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(&self.metadata)
-        {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        let meta = file.metadata()?;
-        ensure!(
-            meta.is_file() && meta.len() <= MAX_RECEIPT_BYTES,
-            "invalid Nix runtime receipt"
-        );
-        Ok(Some(serde_json::from_reader(file.take(MAX_RECEIPT_BYTES))?))
+        read_receipt(&self.metadata)
     }
 
     pub(super) fn publish(&self, receipt: &impl Serialize) -> Result<()> {
@@ -243,6 +239,24 @@ impl Runtime {
         temp.persist(&self.metadata)?;
         gc::sync_dir(self.metadata.parent().unwrap())
     }
+}
+
+fn read_receipt<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let file = match File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= MAX_RECEIPT_BYTES,
+        "invalid Nix runtime receipt"
+    );
+    Ok(Some(serde_json::from_reader(file.take(MAX_RECEIPT_BYTES))?))
 }
 
 pub(super) fn receipt_file(cache: &Path, key: &str) -> PathBuf {
@@ -293,7 +307,8 @@ fn receipt_keys(selection: &str) -> Result<Vec<String>> {
     }
 }
 
-fn forget_receipt_keys(root: &Path, keys: &[String]) -> Result<bool> {
+/// The directory with the receipts of `root` and its writer lock, if it exists.
+fn lock_receipts(root: &Path) -> Result<Option<(PathBuf, File)>> {
     let cache = root.join("runtime");
     let guard = match File::options()
         .read(true)
@@ -301,14 +316,17 @@ fn forget_receipt_keys(root: &Path, keys: &[String]) -> Result<bool> {
         .open(&cache)
     {
         Ok(guard) => guard,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
     roots::private(&cache)?;
     guard.lock()?;
+    Ok(Some((cache, guard)))
+}
+
+fn remove_receipts(cache: &Path, paths: impl IntoIterator<Item = PathBuf>) -> Result<bool> {
     let mut removed = false;
-    for key in keys {
-        let path = receipt_file(&cache, key);
+    for path in paths {
         match fs::remove_file(&path) {
             Ok(()) => removed = true,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -316,9 +334,93 @@ fn forget_receipt_keys(root: &Path, keys: &[String]) -> Result<bool> {
         }
     }
     if removed {
-        gc::sync_dir(&cache)?;
+        gc::sync_dir(cache)?;
     }
     Ok(removed)
+}
+
+fn forget_receipt_keys(root: &Path, keys: &[String]) -> Result<bool> {
+    let Some((cache, _guard)) = lock_receipts(root)? else {
+        return Ok(false);
+    };
+    remove_receipts(&cache, keys.iter().map(|key| receipt_file(&cache, key)))
+}
+
+/// In `mise nix store teardown`, once the user's own /nix/store is closed: forget its receipts.
+/// If its removal stops halfway and setup reopens it, a receipt could miss objects.
+pub fn forget_system_receipts() -> Result<()> {
+    let Some(root) = roots::NixRoot::existing()? else {
+        return Ok(());
+    };
+    forget_system_receipts_in(root.path())
+}
+
+fn forget_system_receipts_in(root: &Path) -> Result<()> {
+    let Some((cache, _guard)) = lock_receipts(root)? else {
+        return Ok(());
+    };
+    remove_system_receipts(&cache)
+}
+
+/// After `mise nix store setup`: forget the receipts for the user's own /nix/store if it has
+/// no objects, as after a teardown by an older mise. Each of them would only stop its command.
+pub fn forget_lost_receipts() -> Result<()> {
+    let Some(root) = roots::NixRoot::existing()? else {
+        return Ok(());
+    };
+    forget_lost_receipts_in(root.path(), Path::new(jdix_store::system::STORE))
+}
+
+fn forget_lost_receipts_in(root: &Path, store: &Path) -> Result<()> {
+    // Commands add objects and their receipt under this lock.
+    let Some((cache, _guard)) = lock_receipts(root)? else {
+        return Ok(());
+    };
+    for entry in fs::read_dir(store)? {
+        // Locks, markers and what macOS leaves on a volume start with a dot.
+        if !entry?.file_name().as_encoded_bytes().starts_with(b".") {
+            return Ok(());
+        }
+    }
+    remove_system_receipts(&cache)
+}
+
+/// Only while the caller holds the lock of [lock_receipts].
+fn remove_system_receipts(cache: &Path) -> Result<()> {
+    let mut receipts = Vec::new();
+    for entry in fs::read_dir(cache)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json") && is_system_receipt(cache, &path) {
+            receipts.push(path);
+        }
+    }
+    remove_receipts(cache, receipts)?;
+    Ok(())
+}
+
+/// Whether the receipt at `path` is for the user's own /nix/store. Only its name tells the
+/// store, as a digest of the key that [Runtime::open_in] makes from what it holds.
+fn is_system_receipt(cache: &Path, path: &Path) -> bool {
+    /// What a `DevShellReceipt` or a `SubstitutionReceipt` is for.
+    #[derive(Deserialize)]
+    struct Selected {
+        drv_path: Option<String>,
+        root: Option<String>,
+    }
+    let selected = match read_receipt::<Selected>(path) {
+        Ok(Some(selected)) => selected,
+        Ok(None) => return false,
+        Err(err) => {
+            debug!("can't read {}: {err:#}", path.display());
+            return false;
+        }
+    };
+    let shell = selected.drv_path.map(|drv| format!("shell:{drv}"));
+    let output = selected.root.map(|root| format!("output:{root}"));
+    [shell, output]
+        .into_iter()
+        .flatten()
+        .any(|identity| receipt_file(cache, &format!("system-store:{identity}")) == path)
 }
 
 #[cfg(test)]
@@ -348,7 +450,10 @@ pub(super) fn replay_error(err: impl Into<jdx_err::Report>, selection: &str) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{forget_receipt_in, is_go_proxy, receipt_file, redirect, replay_error};
+    use super::{
+        forget_lost_receipts_in, forget_receipt_in, forget_system_receipts_in, is_go_proxy,
+        receipt_file, redirect, replay_error,
+    };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
@@ -461,6 +566,52 @@ mod tests {
             );
         }
         assert!(!root.path().join("runtime").exists());
+    }
+
+    #[test]
+    fn a_removed_system_store_loses_only_its_own_receipts() {
+        let root = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        // Nothing to do without a runtime directory.
+        forget_system_receipts_in(root.path()).unwrap();
+        forget_lost_receipts_in(root.path(), store.path()).unwrap();
+        let runtime = root.path().join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        let shell = format!(r#"{{"drv_path":"{SHELL_DRV}","narinfos":{{}}}}"#);
+        let output = format!(r#"{{"root":"{OUTPUT_A}","narinfos":{{}},"transform_version":0}}"#);
+        let receipt = |key: String, text: &str| {
+            let path = receipt_file(&runtime, &key);
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let system = [
+            receipt(format!("system-store:shell:{SHELL_DRV}"), &shell),
+            receipt(format!("system-store:output:{OUTPUT_A}"), &output),
+        ];
+        let others = [
+            receipt(format!("shell:{SHELL_DRV}"), &shell),
+            receipt(format!("output:{OUTPUT_A}"), &output),
+            receipt(format!("output:{OUTPUT_B}"), "{truncated"),
+        ];
+
+        let object = store.path().join(&OUTPUT_A["/nix/store/".len()..]);
+        fs::write(&object, "").unwrap();
+        forget_lost_receipts_in(root.path(), store.path()).unwrap();
+        assert!(system.iter().chain(&others).all(|path| path.exists()));
+
+        fs::remove_file(&object).unwrap();
+        fs::write(store.path().join(".lock"), "").unwrap();
+        forget_lost_receipts_in(root.path(), store.path()).unwrap();
+        assert!(system.iter().all(|path| !path.exists()));
+        assert!(others.iter().all(|path| path.exists()));
+
+        // Teardown forgets them whatever the store holds.
+        fs::write(&system[0], &shell).unwrap();
+        fs::write(&system[1], &output).unwrap();
+        forget_system_receipts_in(root.path()).unwrap();
+        assert!(system.iter().all(|path| !path.exists()));
+        assert!(others.iter().all(|path| path.exists()));
     }
 
     #[test]

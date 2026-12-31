@@ -920,9 +920,9 @@ uninstalls. mise never runs automatic cleanup, `mise nix store gc`, or
 
 ### Optional `/nix/store` without relocation {#system-store}
 
-If you do not have Nix installed and want flake commands to keep inputs at
-their original `/nix/store` paths, you can let mise create a `/nix/store` owned
-by your user:
+If you do not have Nix installed and want `mise nix dev` to use inputs at their
+original `/nix/store` paths, you can let mise create a `/nix/store` owned by
+your user:
 
 ```sh
 mise nix store setup --dry-run
@@ -937,17 +937,19 @@ before running it, refuses any `/nix` owned by an existing Nix installation or
 another user, and enables [`nix.system_store = true`](/dev-tools/backends/nix.html#nix.system_store) in
 your global config.
 
-Using `/nix/store` lets macOS flake development shells run without copying or
-re-signing their inputs. Keep three caveats in mind:
+On macOS, `mise nix dev` then runs without copying or re-signing its inputs, unless
+it builds some of them locally. Keep these caveats in mind:
 
-- Installed `nix:` tools (`mise install nix:<tool>`) still use mise's private
-  store, and `mise nix build` and `mise nix run` still relocate their published
-  outputs.
-- Receipts are stored per store, so an offline flake command that previously
-  ran from the private store needs one online run after switching to
-  `/nix/store`.
-- If `nix.system_store = true` is set when `/nix/store` is not ready, mise
-  fails rather than falling back silently.
+- Shells from [`[flake]` or `--flake`](#flake-layer) download into `/nix/store`
+  too, but still run from a relocated copy in mise's private folder. For them the
+  setting saves neither time nor space.
+- `mise nix build`, `mise nix run` and installed `nix:` tools
+  (`mise install nix:<tool>`) still use mise's private store and relocate what
+  they run or publish. On Linux, `mise nix run --sandbox` uses `/nix/store`.
+- Receipts are stored per store, so an offline shell that previously ran from
+  the private store needs one online run after switching to `/nix/store`.
+- If `nix.system_store = true` is set when `/nix/store` is not ready, commands
+  that use it fail rather than falling back silently.
 
 To remove a mise-created `/nix/store` and unset `nix.system_store`:
 
