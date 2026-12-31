@@ -62,6 +62,20 @@ embedded in the script. Any other `MISE_VERSION` is checked against
 `SHASUMS256.txt` from GitHub Releases. The script stops without installing if it
 cannot get that checksum or if the archive does not match it.
 
+#### Install and run a command {#install-and-run}
+
+Arguments after `sh -s --` go to mise, which runs them right after installing.
+For example, set up a new machine from a repository that has a mise config:
+
+```sh
+curl -fsSL https://mise.run | sh -s -- bootstrap --from https://github.com/OWNER/REPO.git
+```
+
+mise runs in the directory where you started the script. It reads its answers
+from the terminal, not from the pipe, and gets no input if there is no terminal,
+such as in CI. The script ends with mise's exit code and does not print the
+activation hint. With arguments, mise also runs if it was already installed.
+
 #### Install and activate in one step {#shell-specific-installation-activation}
 
 The shell-specific endpoints install mise and append activation to that shell's
@@ -397,6 +411,16 @@ after checking the zip against the `SHASUMS256.txt` published on GitHub
 Releases. It adds that directory to your user `Path` (no admin rights needed).
 Re-running it upgrades mise. In MSYS2 or Git Bash, run it through
 `powershell.exe -NoProfile -Command "irm https://mise.run/powershell | iex"`.
+
+To [run a mise command](#install-and-run) right after installing, pass it as
+arguments. `iex` cannot do that, so create a script block instead:
+
+```powershell
+& ([scriptblock]::Create((irm https://mise.run/powershell))) use -g node@24
+```
+
+PowerShell removes a bare `--` from the arguments. Quote it where mise needs it,
+as in `exec node@24 '--' node --version`.
 
 Like the [install script](#mise-run), it selects the newest stable release
 published at least 24 hours before it runs unless you set `MISE_VERSION`. It

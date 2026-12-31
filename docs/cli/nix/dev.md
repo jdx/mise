@@ -35,10 +35,10 @@ access, and its result is checked too. Later runs, including offline,
 verify and reuse the result. Use --no-build or nix.local_builds = false to
 only substitute: a missing input then fails and is named.
 
-A missing input that Nix fetches from proxy.golang.org, such as a
-gomod2nix module, needs the same reviewed approval as mise nix build:
---public-go-module for each exact module version, or --public-go-sum for
-every module in the reviewed root go.sum. Repeat the approval offline.
+Go modules that no cache has come from proxy.golang.org, which learns their
+names, unless GOPRIVATE, GONOPROXY or GOPROXY say otherwise. To allow only
+modules that you reviewed, use --public-go-module for each exact version, or
+--public-go-sum for all in the root go.sum. Repeat these options offline.
 
 On Linux, --shell-hook runs the flake's shellHook as Bash code after setup.
 Review it first. It can read project files and stdin, change the
@@ -77,7 +77,7 @@ If you cannot identify it, leave it in place.
 ## Flags
 - **`--build-import <DRV^OUTPUT>`** — Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 - **`--no-build`** — Never build: use the signed cache, and fail, naming what is missing. Like nix.local_builds = false. To evaluate the flake, mise still downloads pinned sources if it can check their contents, from hosts that the flake's code chooses
-- **`--public-go-module <MODULE@VERSION>`** — For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing shell input, such as a gomod2nix module (.zip file). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git
+- **`--public-go-module <MODULE@VERSION>`** — For local builds, allow only this exact public Go module and version to be sent to proxy.golang.org for a missing shell input, such as a gomod2nix module (.zip file). A buildGoModule package can't be built with this option. Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git
 - **`--public-go-sum <SHA256>`** — Approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod-only entries. Only versions a missing shell input needs are downloaded. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum (on macOS, shasum -a 256 go.sum) and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with --public-go-module
 - **`--shell-hook`** — Run the trusted shellHook before this command (Linux only)
 - **`--snapshot`** — Run in a writable copy of the flake source and discard changes on exit
@@ -116,7 +116,7 @@ Build nothing, and fail if an input would have to be built
 mise nix dev --snapshot --no-build -- cargo test
 ```
 
-Allow one reviewed public Go module download
+Allow only one reviewed public Go module download
 
 ```
 mise nix dev --snapshot --public-go-module github.com/pkg/errors@v0.9.1 -- go build

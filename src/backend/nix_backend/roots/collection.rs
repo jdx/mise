@@ -121,9 +121,13 @@ fn total(found: &Collected) -> String {
     )
 }
 
-/// With both errors in one, as a warning is not shown with --quiet.
+/// With both errors in one, as a warning is not shown with --quiet. What stops both, such as a
+/// marker in the store, is said once, as the command in it only works once.
 fn both(first: Result<()>, second: Result<()>) -> Result<()> {
     match (first, second) {
+        (Err(first), Err(second)) if format!("{first:#}").contains(&format!("{second:#}")) => {
+            Err(first)
+        }
         (Err(first), Err(second)) => Err(err!("{first:#}\n{second:#}")),
         (first, second) => first.and(second),
     }

@@ -535,6 +535,11 @@ impl TaskExecutor {
                     .insert_injected_tasks(parent, &children);
             }
         }
+        // These can run at the same time, as the tasks of the run's own graph.
+        #[cfg(nix_store)]
+        if sub_deps.all().nth(1).is_some() {
+            crate::backend::nix_flake::share_terminal();
+        }
         let sub_deps = Arc::new(Mutex::new(sub_deps));
 
         // Pump subgraph into scheduler and signal completion via oneshot when done

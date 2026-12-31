@@ -523,7 +523,29 @@ after_finish_help() {
   esac
 }
 
+# Replaces this script with the installed mise, given the script's arguments.
+run_mise() {
+  debug ">" "$install_path"
+  # In `curl ... | sh`, stdin is the script itself, so mise must not read it.
+  # Give mise the terminal for its questions, or no input if there is none.
+  # `$0` is this script when it was started as a file. In a pipe it is the shell,
+  # which can be a file too, as in `| /bin/sh`. `$-` would not do: bash 3.2, the
+  # `sh` of macOS, does not say there that it reads stdin.
+  if [ -f "$0" ] && grep -q '^run_mise() {' -- "$0" 2>/dev/null; then
+    exec "$install_path" "$@"
+  elif (: </dev/tty) 2>/dev/null; then
+    exec "$install_path" "$@" </dev/tty
+  else
+    exec "$install_path" "$@" </dev/null
+  fi
+}
+
+# without arguments, a deleted working directory is no reason to stop
+[ "$#" -eq 0 ] || start_dir="$(pwd)"
 install_mise
-if [ "${MISE_INSTALL_HELP-}" != 0 ]; then
+if [ "$#" -gt 0 ]; then
+  cd "$start_dir" # install_mise leaves it
+  run_mise "$@"
+elif [ "${MISE_INSTALL_HELP-}" != 0 ]; then
   after_finish_help
 fi
