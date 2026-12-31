@@ -248,3 +248,23 @@ unset MISE_NIX_TEST_PROXIED_INPUTS
 forget
 assert_fail_contains "mise nix eval path:. 2>&1" "through a proxy"
 assert_not_contains "$requests" "files.example.org"
+
+# What the flake's own code fetches fails with the reason too.
+mkdir ../fetching
+cat >../fetching/flake.nix <<NIX
+{
+  outputs = { self }: {
+    packages.$system.default = derivation {
+      name = builtins.readFile (builtins.fetchTarball {
+        url = "https://localhost:$port/data.tar.gz";
+        sha256 = "$other";
+      } + "/value");
+      system = "$system";
+      builder = "/never-built";
+    };
+  };
+}
+NIX
+cd ../fetching || exit
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+assert_fail_contains "mise nix eval path:. 2>&1" "localhost has no public network address"

@@ -580,7 +580,8 @@ these limits in mind when locking with mise:
 mise can evaluate and build flakes with inputs from GitHub, GitLab, SourceHut,
 FlakeHub, Codeberg or any other public host: `github:`, `gitlab:`,
 `sourcehut:`, `git+https:`, and archives and files with an `https:` URL. An
-archive URL with a port, such as `https://example.org:8443/a.tar.gz`, doesn't work yet.
+archive or file URL with a port, such as `https://example.org:8443/a.tar.gz`, doesn't
+work yet. `git+https:` URLs with a port do.
 
 mise downloads an input only for a [trusted](#prepare-flake) project, and only if
 `flake.lock` pins it with a hash. A download that doesn't match the hash is an
@@ -601,11 +602,14 @@ else about you:
   - private, local and reserved ones, such as `127.0.0.1`, `192.168.0.1` or `fd00::1`
   - your computer's own addresses, and all others in the address ranges of its
     network interfaces, even if they are public. This includes VPN interfaces and
-    the address at the other end of a point-to-point connection.
+    the address at the other end of a point-to-point connection. On Linux, mise can't
+    see the other end if your address also has a broadcast address.
 
   Public addresses that your network reaches through a router or a VPN route,
   without being in the range of one of your interfaces, look like any other public
   address to mise. If it can't read the network interfaces, it doesn't connect.
+  No setting allows a refused address. If it is in the range of an interface, the
+  error names both.
 
 - Behind an HTTP proxy, mise can't see which address the proxy connects to. So
   it then downloads only archives of a GitHub commit, as for `github:` inputs, and
