@@ -28,7 +28,7 @@ members = [
 
 [package]
 name = "mise"
-version = "2026.12.22"
+version = "2026.12.23"
 edition = "2024"
 description = "Dev tools, env vars, and tasks in one CLI"
 authors = ["Jeff Dickey (@jdx)"]

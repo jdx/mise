@@ -276,7 +276,7 @@ fn reason(text: &str) -> &str {
 
 /// `text` that can quote a flake, without the secrets in its URLs and without
 /// characters that would change what the terminal shows.
-pub(super) fn shown(text: &str) -> String {
+pub(in super::super) fn shown(text: &str) -> String {
     printable_text(&jdix_core::redact::text(text))
 }
 

@@ -249,7 +249,8 @@ impl Staged {
         let mut command = workers::command(&self.program);
         command.args(args);
         // The app gets mise's own environment, without that of the config.
-        crate::toolset::certificates::Fallback::apply_to(&mut command);
+        let packages = crate::backend::nix_backend::packages_in(self.dir.path.join("r"));
+        crate::toolset::nixpkgs_env::Fallbacks::apply_to(&mut command, packages);
         command
     }
 }

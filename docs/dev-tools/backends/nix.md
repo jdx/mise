@@ -96,6 +96,12 @@ before stays, except with [`always_keep_install`](/configuration/settings.html#a
 If you press Ctrl+C twice, mise is killed or the computer loses power meanwhile, the tool can be
 missing until you run `mise install` again, which also removes what was left behind.
 
+If you stop the first install of a tool with Ctrl+C, mise removes what there is of it and exits. On a
+busy disk this can take about a minute, and an unfinished copy can stay. The same can happen after a second
+Ctrl+C, a kill or a power loss. Such a copy never counts as installed and doesn't stop the
+[cleanup](#cleanup), which names it. `mise install` completes the tool, and `mise uninstall` removes
+what is left.
+
 ### Versions, the signed catalog, and lockfiles {#versions}
 
 When you resolve a `nix:` tool, mise checks two sources in order:
@@ -332,6 +338,44 @@ If you use Xcode, give its path instead, such as `/Applications/Xcode.app`.
 
 Without administrator rights, add `pkgs.git` to the shell's packages, or use
 `mkShellNoCC` if you don't need a compiler from nixpkgs.
+
+### Fonts on macOS {#macos-fonts}
+
+Programs from nixpkgs that find fonts with Fontconfig, such as ImageMagick,
+FFmpeg, and Inkscape, look for its configuration in `/etc/fonts`, which a Mac
+doesn't have. Without it they know a single font. So while a `nix:` tool or a
+flake shell with that library is active, mise sets `FONTCONFIG_FILE` to
+`nix-fonts/fonts.conf` in [mise's data directory](/directories.html).
+
+- That file names the font folders of the Mac: `/System/Library/Fonts`,
+  `/Library/Fonts`, and `~/Library/Fonts`. The font that nixpkgs uses otherwise,
+  DejaVu Sans, is there too. A program that asks for no font, or for
+  `sans-serif`, gets Helvetica.
+- Your rules in `~/.config/fontconfig/fonts.conf` and
+  `~/.config/fontconfig/conf.d` come first. Put changes there, since mise writes
+  its own file again.
+- The first program that uses it reads all fonts once, which takes a second or
+  two. Fontconfig keeps the result in `~/.cache/fontconfig`.
+
+**Other programs with Fontconfig read the variable too.** For example, Poppler
+from Homebrew, started in the same terminal, then uses mise's file and not the
+one in Homebrew's `etc/fonts`. It still finds the Mac's fonts by name. If a font
+is missing or none is named, it uses Helvetica or Menlo instead of Verdana or
+Andale Mono, and other fonts for Chinese and Japanese. What you changed in
+Homebrew's file has no effect then. Homebrew's ImageMagick doesn't use
+Fontconfig.
+
+mise leaves the variable alone if you set `FONTCONFIG_FILE` or `FONTCONFIG_PATH`
+yourself, in your shell, in `[env]`, or in the flake's shell, and if
+`/etc/fonts/fonts.conf` exists. To turn it off, set it to `false`:
+
+```toml
+[env]
+FONTCONFIG_FILE = false
+```
+
+`mise nix run` sets the variable too, but doesn't read `[env]`. `mise nix dev`
+never sets it.
 
 ### Packages that do not work {#unsupported-packages}
 
@@ -1224,6 +1268,10 @@ there that everything the program started has ended. This is the case for `mise 
 and `mise nix store gc` prints it too. After a restart, mise removes the file by itself as described
 above. The copy of the program that `mise nix run` made stays as well, in the folder that it names.
 mise doesn't remove that folder later, so delete it when nothing uses it any more.
+
+If the receipt of an installed tool is missing in mise's store, the cleanup keeps the tool and every
+package that it may need, removes the rest, and warns with the command that repairs it. If mise doesn't
+know whether something uses a copy of a tool, it keeps the copy and its packages too, and names its path.
 
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
 removed as usual, and a warning names it and says [what to do](#repair). The same happens to

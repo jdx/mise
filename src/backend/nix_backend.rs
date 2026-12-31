@@ -53,6 +53,22 @@ const CACHE: &str = "https://cache.nixos.org";
 /// cleanup. It goes with the folder, and then a later cleanup removes the build.
 const BUILT_LINK: &str = ".mise-nix-build";
 
+/// The packages of the tool installed at `slot`, its own and those that it needs.
+pub(crate) fn tool_packages(
+    slot: &std::path::Path,
+) -> impl Iterator<Item = std::path::PathBuf> + use<> {
+    [".mise-nix", BUILT_LINK]
+        .map(|link| slot.join(link).join("r"))
+        .into_iter()
+        .flat_map(packages_in)
+}
+
+/// What is in `dir`, which holds packages. Nothing if it can't be read.
+pub(crate) fn packages_in(dir: std::path::PathBuf) -> impl Iterator<Item = std::path::PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten();
+    entries.filter_map(|entry| Some(entry.ok()?.path()))
+}
+
 /// Ask whether the user meant one of `names`, which is not empty.
 #[cfg(nix_store)]
 fn did_you_mean(names: &[String]) -> String {
@@ -642,15 +658,26 @@ impl Backend for NixBackend {
                 tv.lock_platforms.insert(platform, lock);
                 return Ok(tv);
             }
+            // Ctrl+C, SIGTERM and SIGHUP wait until this has stopped and removed what it made.
+            let guard = mise_util::wind_down::installation();
             // A detached blocking task would outlive the slot and publication
             // guards if the caller cancelled this future. Keep the write in
             // this poll while allowing Tokio to schedule other tasks.
             let installed = tokio::task::block_in_place(|| {
+                install::check_wanted()?;
                 status::shown_in(_ctx.pr.clone(), || install::install(&output, &path))?;
                 // An interrupted reinstall keeps the previous installation, also if it is done.
                 Ok(install::check_wanted()?)
             });
             if let Err(err) = installed {
+                // With a previous installation, the caller puts that back instead.
+                if install::check_wanted().is_err() && !super::previous_install::is_set_aside(&path)
+                {
+                    self.cleanup_install_dirs_on_error(&tv);
+                    drop(guard);
+                    // As above, this is no failure to report.
+                    mise_util::wind_down::wait_for_exit().await;
+                }
                 let root = roots::installation_root(&output, true)
                     .unwrap_or_else(|_| crate::dirs::DATA.to_path_buf());
                 let err = nixpkgs::explain_full_disk(err, &root);
