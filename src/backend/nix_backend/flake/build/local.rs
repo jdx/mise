@@ -503,7 +503,7 @@ impl Local<'_> {
         recorded
             .take_finished(&reusable.finished)
             .wrap_err("reusing earlier local builds of the project")?;
-        super::super::runtime::announce(recorded.plan());
+        super::super::runtime::announce(recorded.plan(), &resolved.ignored_nix_config);
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         work.disable_cleanup(true);
@@ -517,7 +517,7 @@ impl Local<'_> {
                 &mut modules,
                 super::super::runtime::download,
             ),
-            None => recorded.realize_trusted_with_downloads(go::upstream(
+            None => recorded.realize_trusted_with_requests(go::upstream(
                 self.go.filter(|_| !has_vendor),
                 &builds,
                 &mut modules,
@@ -528,7 +528,8 @@ impl Local<'_> {
         if running.finish_if_stopped(&realized)? {
             work.disable_cleanup(false);
         }
-        let (package, receipt) = realized?;
+        let (package, receipt) =
+            realized.map_err(|err| super::super::git_source::explain(err, closure))?;
         let result = select(&entry, package)?;
         let work = work.keep();
         entry.publish(&work, &receipt, false)?;

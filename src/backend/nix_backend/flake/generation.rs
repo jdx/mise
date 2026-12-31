@@ -20,6 +20,10 @@ const NAME_MAX: usize = 255;
 pub(super) const TRANSFORM: &str = "transform";
 /// The extension of the record of which mise made a finished build.
 pub(super) const MAKER: &str = "mise";
+/// Beside the builds of a root, after the [Origin::selection] of a package or shell that was
+/// built again on request. Its builds of mise 2026.12.23 and older are not used any more. They
+/// have no [Maker] to remove, and those before 2026.12.22 don't say what they are of.
+const REBUILT: &str = "rebuilt";
 /// How many finished builds [Entry::finished_before] looks at, as each edit makes one: so many
 /// of the same package or shell, and as many others of the project.
 const MAX_EARLIER: usize = 8;
@@ -427,6 +431,16 @@ impl Origin {
         })
     }
 
+    /// Where [REBUILT] is, with `local` as the folder of all builds.
+    fn rebuilt(&self, local: &Path) -> PathBuf {
+        local.join(&self.selection).with_extension(REBUILT)
+    }
+
+    /// Whether [Entry::retire_others] was called for this package or shell in `root`.
+    pub(super) fn is_rebuilt(&self, root: &Path) -> io::Result<bool> {
+        self.rebuilt(&root.join("runtime/local")).try_exists()
+    }
+
     pub(super) fn with_output(mut self, output: String) -> Self {
         self.output = Some(output);
         self
@@ -685,12 +699,20 @@ impl Entry {
             .collect()
     }
 
-    /// Everything of this shell is built again, so let the project's other states, such as the
-    /// one before an edit, not use what was built for them before. Nor may they take it from the
-    /// project's packages, which is where a build can have come from. This removes only the
-    /// record that [Self::is_for] needs. The builds stay for whatever runs from them, and an
-    /// install that is running has read the record, or makes a new one.
+    /// Everything of this package or shell is built again, so let the project's other states,
+    /// such as the one before an edit, not use what was built for them before. Nor may they take
+    /// it from the project's packages, which is where a build can have come from. This removes
+    /// only the record that [Self::is_for] needs, and makes the mark for builds without one.
+    /// The builds stay for whatever runs from them, and an install that is running has read
+    /// the record, or makes a new one.
     pub(super) fn retire_others(&self) -> Result<()> {
+        if let (Some(origin), Some(local)) = (&self.origin, self.generations.parent()) {
+            let mark = origin.rebuilt(local);
+            File::create(&mark)
+                .map_err(jdx_err::Report::from)
+                .and_then(|_| gc::sync_dir(local))
+                .wrap_err_with(|| format!("could not write {}", mark.display()))?;
+        }
         let is_wanted = |own: &Origin, other: &Origin| {
             own.selection == other.selection || (own.is_same_flake(other) && other.is_package())
         };

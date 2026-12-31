@@ -64,9 +64,32 @@ pub(crate) fn has_nixpkgs_list() -> bool {
     cfg!(target_os = "macos") && NIX_CERTIFICATES.is_file()
 }
 
-/// mise's `NIX_SSL_CERT_FILE` in the environment of one child.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Fallback {
+/// A variable that mise sets for programs from nixpkgs unless the user chose something.
+#[derive(Debug)]
+pub(super) struct Variable {
+    pub(super) name: &'static str,
+    /// The variables with which the user chooses, `name` among them.
+    pub(super) chosen_by: &'static [&'static str],
+    /// Whether `name` with this value comes from mise or jdix.
+    pub(super) is_own: fn(&OsStr) -> bool,
+    /// What a child of a jdix shell gets if the caller has this value from jdix.
+    pub(super) keep: fn(&str) -> Option<&'static str>,
+}
+
+static CERTIFICATES: Variable = Variable {
+    name: NIX_SSL_CERT_FILE,
+    chosen_by: &CHOSEN_BY,
+    is_own: is_own_certificates,
+    keep: |value| {
+        // jdix names the file of macOS. Another mise may not be in `__MISE_DIFF`.
+        only_system_file().then(|| if value == SYSTEM { SYSTEM } else { best_file() })
+    },
+};
+
+/// mise's value of one [Variable] in the environment of one child.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Fallback {
+    variable: &'static Variable,
     /// The file, if the child needs one.
     file: Option<&'static str>,
     supplied: bool,
@@ -87,42 +110,54 @@ struct Inherited<'a> {
     keep: Option<&'static str>,
 }
 
+impl Default for Fallback {
+    fn default() -> Self {
+        Self::of(&CERTIFICATES, None)
+    }
+}
+
 impl Fallback {
     /// `programs`: whether the child can run programs from nixpkgs.
-    pub(crate) fn new(programs: bool) -> Self {
+    pub(super) fn new(programs: bool) -> Self {
+        Self::of(
+            &CERTIFICATES,
+            (programs && only_system_file()).then(best_file),
+        )
+    }
+
+    pub(super) fn of(variable: &'static Variable, file: Option<&'static str>) -> Self {
         Self {
-            file: (programs && only_system_file()).then(best_file),
-            ..Self::default()
+            variable,
+            file,
+            supplied: false,
+            unset: false,
+            denied: false,
         }
     }
 
     /// Sets the variable in the child's complete `env` unless the user chose
-    /// certificates there, and else keeps the child from inheriting it.
-    pub fn decide(&mut self, env: &mut EnvMap, removed: &mut BTreeSet<String>) {
+    /// something there, and else keeps the child from inheriting it.
+    pub(super) fn decide(&mut self, env: &mut EnvMap, removed: &mut BTreeSet<String>) {
         if !cfg!(target_os = "macos") {
             return;
         }
+        let Variable { name, keep, .. } = self.variable;
         let caller = &env::PRISTINE_ENV;
         let ours = caller
-            .get(NIX_SSL_CERT_FILE)
-            .filter(|value| !is_choice(NIX_SSL_CERT_FILE, value));
-        let keep = ours.filter(|_| only_system_file()).map(|value| {
-            // jdix names the file of macOS. Another mise may not be in `__MISE_DIFF`.
-            if value == SYSTEM { SYSTEM } else { best_file() }
-        });
+            .get(*name)
+            .filter(|value| !self.variable.is_choice(name, value));
         self.decide_with(
             env,
             removed,
             Inherited {
                 // A value that is no text is in neither map.
                 caller_has: &|name| {
-                    caller.get(name).is_some_and(|value| is_choice(name, value))
+                    (caller.get(name)).is_some_and(|value| self.variable.is_choice(name, value))
                         || env::var_os(name).is_some_and(|value| value.to_str().is_none())
                 },
-                supplied: env::var_os(NIX_SSL_CERT_FILE)
-                    .is_some_and(|value| is_own_certificates(&value)),
+                supplied: env::var_os(name).is_some_and(|value| (self.variable.is_own)(&value)),
                 jdix: ours.is_some(),
-                keep,
+                keep: ours.and_then(|value| keep(value)),
             },
         );
     }
@@ -133,89 +168,74 @@ impl Fallback {
         removed: &mut BTreeSet<String>,
         inherited: Inherited<'_>,
     ) {
-        let is_own = |value: &String| is_own_certificates(OsStr::new(value));
+        let variable = self.variable;
+        let is_own = |value: &String| (variable.is_own)(OsStr::new(value));
         // From jdix by way of the pristine environment, or copied by a sandbox although it was
         // removed. Otherwise `[env]` or a flake chose this file.
-        let not_chosen =
-            inherited.jdix || (inherited.supplied && removed.contains(NIX_SSL_CERT_FILE));
-        if not_chosen && env.get(NIX_SSL_CERT_FILE).is_some_and(is_own) {
-            env.remove(NIX_SSL_CERT_FILE);
+        let not_chosen = inherited.jdix || (inherited.supplied && removed.contains(variable.name));
+        if not_chosen && env.get(variable.name).is_some_and(is_own) {
+            env.remove(variable.name);
         }
         // The shell of jdix keeps what jdix chose.
         let file = inherited.keep.or(self.file).filter(|_| !self.denied);
-        let chosen = CHOSEN_BY.iter().any(|name| {
+        let chosen = variable.chosen_by.iter().any(|name| {
             env.contains_key(*name) || ((inherited.caller_has)(name) && !removed.contains(*name))
         });
         if let Some(file) = file
             && !chosen
-            && !removed.contains(NIX_SSL_CERT_FILE)
+            && !removed.contains(variable.name)
         {
-            env.insert(NIX_SSL_CERT_FILE.into(), file.into());
+            env.insert(variable.name.into(), file.into());
             self.supplied = true;
-        } else if inherited.supplied && !env.contains_key(NIX_SSL_CERT_FILE) {
-            self.unset = removed.insert(NIX_SSL_CERT_FILE.into());
+        } else if inherited.supplied && !env.contains_key(variable.name) {
+            self.unset = removed.insert(variable.name.into());
         }
     }
 
     /// Takes back what [Self::decide] did, to decide again after another layer.
     /// If that layer is a sandbox that denies variables (`filtered`), what it took out
     /// stays out.
-    pub fn retract(&mut self, env: &mut EnvMap, removed: &mut BTreeSet<String>, filtered: bool) {
+    pub(super) fn retract(
+        &mut self,
+        env: &mut EnvMap,
+        removed: &mut BTreeSet<String>,
+        filtered: bool,
+    ) {
         // With `unset`, a sandbox can have copied it from mise's environment.
-        let kept = (self.supplied || self.unset) && env.remove(NIX_SSL_CERT_FILE).is_some();
+        let kept = (self.supplied || self.unset) && env.remove(self.variable.name).is_some();
         if self.unset {
-            removed.remove(NIX_SSL_CERT_FILE);
+            removed.remove(self.variable.name);
         }
         *self = Self {
-            file: self.file,
             denied: self.denied || (filtered && !kept),
-            ..Self::default()
+            ..Self::of(self.variable, self.file)
         };
     }
 
-    /// `env` without mise's own value, to compare what others set.
-    pub fn without(&self, env: &EnvMap) -> EnvMap {
-        let mut env = env.clone();
-        if self.supplied {
-            env.remove(NIX_SSL_CERT_FILE);
-        }
-        env
-    }
-
-    /// Decides for a `command` that inherits mise's whole environment.
-    #[cfg(nix_store)]
-    pub(crate) fn apply_to(command: &mut std::process::Command) {
-        if !cfg!(target_os = "macos") {
-            return;
-        }
-        let mut env: EnvMap = env::vars_safe()
-            .filter(|(key, _)| !inherited_from_mise(key))
-            .collect();
-        let mut removed = BTreeSet::new();
-        let mut fallback = Self::new(true);
-        fallback.decide(&mut env, &mut removed);
-        if fallback.supplied {
-            command.env(NIX_SSL_CERT_FILE, &env[NIX_SSL_CERT_FILE]);
-        }
-        for key in removed {
-            command.env_remove(key);
-        }
+    /// Whether the value in the child's environment is mise's own.
+    pub(super) fn supplied(&self) -> Option<&'static str> {
+        self.supplied.then_some(self.variable.name)
     }
 }
 
-/// Whether the caller's shell chose certificates with this variable. Only mise and jdix
-/// set `NIX_SSL_CERT_FILE` to [SYSTEM] or [NIX_CERTIFICATES]; the others never come from them.
-fn is_choice(name: &str, value: &str) -> bool {
-    name != NIX_SSL_CERT_FILE || !is_own_certificates(OsStr::new(value))
+impl Variable {
+    /// Whether the caller's shell chose something with the variable `name`. Only mise and jdix
+    /// set [Self::name] to their own values; the others never come from them.
+    fn is_choice(&self, name: &str, value: &str) -> bool {
+        name != self.name || !(self.is_own)(OsStr::new(value))
+    }
+
+    /// Whether this process got the variable from another mise: only what mise set is in the
+    /// process environment and not in the pristine one.
+    pub(super) fn is_inherited_from_mise(&self) -> bool {
+        cfg!(target_os = "macos")
+            && !env::PRISTINE_ENV.contains_key(self.name)
+            && env::var_os(self.name).is_some_and(|value| (self.is_own)(&value))
+    }
 }
 
-/// Whether `key` is the variable and this process got it from another mise: only
-/// what mise set is in the process environment and not in the pristine one.
-pub(crate) fn inherited_from_mise(key: &str) -> bool {
-    cfg!(target_os = "macos")
-        && key == NIX_SSL_CERT_FILE
-        && !env::PRISTINE_ENV.contains_key(key)
-        && env::var_os(key).is_some_and(|value| is_own_certificates(&value))
+pub(super) fn inherited_from_mise(key: &str) -> bool {
+    key == NIX_SSL_CERT_FILE && CERTIFICATES.is_inherited_from_mise()
 }
 
 #[cfg(test)]
@@ -331,10 +351,10 @@ mod tests {
 
     #[test]
     fn the_file_of_macos_is_a_choice_in_other_variables() {
-        assert!(!is_choice(NIX_SSL_CERT_FILE, SYSTEM));
-        assert!(is_choice(NIX_SSL_CERT_FILE, "/own.pem"));
-        assert!(is_choice(SSL_CERT_FILE, SYSTEM));
-        assert!(is_choice(SSL_CERT_DIR, SYSTEM));
+        assert!(!CERTIFICATES.is_choice(NIX_SSL_CERT_FILE, SYSTEM));
+        assert!(CERTIFICATES.is_choice(NIX_SSL_CERT_FILE, "/own.pem"));
+        assert!(CERTIFICATES.is_choice(SSL_CERT_FILE, SYSTEM));
+        assert!(CERTIFICATES.is_choice(SSL_CERT_DIR, SYSTEM));
     }
 
     #[test]
@@ -342,7 +362,7 @@ mod tests {
         let list = NIX_CERTIFICATES.to_str().unwrap();
         assert_eq!(best_file_if(true), list);
         assert_eq!(best_file_if(false), SYSTEM);
-        assert!(!is_choice(NIX_SSL_CERT_FILE, list));
+        assert!(!CERTIFICATES.is_choice(NIX_SSL_CERT_FILE, list));
         let ours = (NIX_SSL_CERT_FILE, list);
         let decide = |mac: &Mac, env: &[(&str, &str)], removed: &[&str]| {
             let (mut env, mut removed) = (map(env), names(removed));

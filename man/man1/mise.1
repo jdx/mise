@@ -8753,7 +8753,7 @@ default `~/.local/share/mise/installs/<TOOL>/<VERSION>`.
 Reinstall even if already installed
 
 With no TOOL arguments, reinstalls every configured tool.
-It also builds the packages of a `[flake]` shell again that are in no cache.
+It also builds the packages of a `[flake]` shell again that the binary caches don't have.
 .TP
 \fB\-j, \-\-jobs\fR \fI<JOBS>\fR
 How many tools to install in parallel; defaults to the `jobs` setting
@@ -9741,7 +9741,7 @@ version, or set MISE_NIX_AUTO_GC=0.
 .PP
 .TP
 \fB\-\-large\-eval\fR
-Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply.
+Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
 Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
@@ -9864,7 +9864,7 @@ If you cannot identify it, leave it in place.
 .PP
 .TP
 \fB\-\-large\-eval\fR
-Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply.
+Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
 Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
@@ -9953,7 +9953,7 @@ Neither flake.lock nor mise.lock is written.
 .PP
 .TP
 \fB\-\-large\-eval\fR
-Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply.
+Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
 Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
@@ -10070,7 +10070,7 @@ A sandbox error stops the command without retrying it on the host.
 .PP
 .TP
 \fB\-\-large\-eval\fR
-Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply.
+Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
 Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.

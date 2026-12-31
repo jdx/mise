@@ -1036,7 +1036,7 @@ fn packages_and_shells_of_a_project_take_over_each_others_builds() -> Result<()>
     Ok(())
 }
 
-/// mise 2026.12.22 and older put the sources in the key, and recorded no version.
+/// mise 2026.12.23 and older put the sources in the key, and recorded no version.
 #[test]
 fn a_build_of_an_older_mise_is_used_until_the_next_edit() -> Result<()> {
     let Some(own) = Own::new()? else {
@@ -1064,6 +1064,45 @@ fn a_build_of_an_older_mise_is_used_until_the_next_edit() -> Result<()> {
     assert!(pin.exists() && old_pin.exists());
     own.edit()?;
     assert_eq!(own.enter(false, true)?, second);
+    Ok(())
+}
+
+/// Such a build of the project as it was before an edit isn't used after `--force` either.
+#[test]
+fn a_forced_build_also_replaces_those_of_an_older_mise() -> Result<()> {
+    // mise 2026.12.21 and older didn't record either what a build was made from.
+    for has_origin in [true, false] {
+        let Some(own) = Own::new()? else {
+            return Ok(());
+        };
+        assert!(own.enter(false, true).is_err());
+        let old_key = own.keys.borrow()[1].clone();
+        let old_pin = own.pin(&old_key);
+        super::runtime::private_dir(old_pin.parent().unwrap())?;
+        fs::write(&old_pin, [b'a'; 16 + 32])?;
+        fs::set_permissions(&old_pin, fs::Permissions::from_mode(0o600))?;
+        let first = own.enter(false, false)?;
+        fs::remove_file(old_pin.with_extension(super::super::generation::MAKER))?;
+        if !has_origin {
+            let builds = own.root.join("runtime/local").join(&old_key);
+            fs::remove_file(builds.join(super::super::generation::Origin::FILE))?;
+        }
+
+        own.write(&own.changed())?;
+        let forced = own.enter(true, false)?;
+        assert_ne!(forced[1], first[1]);
+        own.write(&own.flake)?;
+        assert!(own.enter(false, true).is_err());
+        let last = own.enter(false, false)?;
+        assert!(last[0].starts_with("one ") && last[0] != first[0]);
+        assert_eq!(last[1], forced[1]);
+        assert_eq!(own.enter(false, true)?, last);
+        // A shell can still run from it.
+        let old = built(&own.root, "own-one")
+            .into_iter()
+            .map(fs::read_to_string);
+        assert!(old.flatten().any(|one| one == first[0]));
+    }
     Ok(())
 }
 

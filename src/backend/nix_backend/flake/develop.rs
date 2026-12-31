@@ -459,6 +459,11 @@ fn digest(value: &impl serde::Serialize) -> serde_json::Result<[u8; 32]> {
 const OFFLINE_LOCAL_MISS: &str =
     "missing local development shell receipt and no independent local build pin in offline mode";
 
+// Guards the builds that mise 2026.12.23 and older named after the sources too: `old` in
+// [Session::local_keys], [LocalKey::has_source] and the mark `REBUILT` in generation.rs.
+// Remove them, and every other remove_by! with this id.
+remove_by!("2027.12.0", "legacy-dev-shell-builds");
+
 /// The name of a shell's local build.
 struct LocalKey {
     digest: [u8; 32],
@@ -472,20 +477,17 @@ impl Session<'_> {
     fn local_key(&self) -> Result<LocalKey> {
         let [key, old] = self.local_keys()?;
         let pinned = |key| super::generation::Entry::pinned(self.data, key);
-        Ok(match (pinned(key), pinned(old)) {
-            // One that is built again can be for all sources.
-            (Ok(false), Ok(true)) if !self.options.rebuild => LocalKey {
-                digest: old,
-                has_source: true,
-            },
-            _ => LocalKey {
-                digest: key,
-                has_source: false,
-            },
+        // One that is built again can be for all sources.
+        let is_old = !self.options.rebuild
+            && matches!((pinned(key), pinned(old)), (Ok(false), Ok(true)))
+            && !self.origin()?.is_rebuilt(self.root)?;
+        Ok(LocalKey {
+            digest: if is_old { old } else { key },
+            has_source: is_old,
         })
     }
 
-    /// The name of this shell's build, and the one that mise 2026.12.22 and older gave it.
+    /// The name of this shell's build, and the one that mise 2026.12.23 and older gave it.
     /// They made one for each version of the sources.
     fn local_keys(&self) -> Result<[[u8; 32]; 2]> {
         let closure = &self.resolved.closure;
@@ -698,12 +700,12 @@ impl Session<'_> {
             planned - plan.builds().len(),
             plan.reused().len()
         );
-        runtime::announce(plan);
+        runtime::announce(plan, &self.resolved.ignored_nix_config);
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         work.disable_cleanup(true);
         let realized = super::build_output::reported(|| {
-            recorded.realize_dev_shell_trusted_with_downloads(
+            recorded.realize_dev_shell_trusted_with_requests(
                 closure,
                 // Only reviewed public modules reach the Go proxy. Every
                 // other fixed output is downloaded by its pinned hash.
@@ -713,7 +715,9 @@ impl Session<'_> {
         if running.finish_if_stopped(&realized)? {
             work.disable_cleanup(false);
         }
-        let (shell, receipt) = realized.wrap_err("building development shell inputs locally")?;
+        let (shell, receipt) = realized
+            .map_err(|err| super::git_source::explain(err, closure))
+            .wrap_err("building development shell inputs locally")?;
         let work = work.keep();
         if rebuild {
             // Before, so that a kill in between leaves nothing old to use beside the new one.

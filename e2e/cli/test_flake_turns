@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# mise commands that evaluate flakes take turns, but one never waits for longer than a limit.
+# Another command can be stopped with Ctrl+Z, or wait for a server that never answers.
+
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64 | linux-arm64 | macos-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+require_cmd python3
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_CACHE_DIR="$PWD/cache" MISE_STATE_DIR="$PWD/state"
+mkdir project
+cd project
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+# Another name is another evaluation.
+flake() {
+  cat >flake.nix <<NIX
+{
+  outputs = { self }: {
+    packages = builtins.listToAttrs (map (system: {
+      name = system;
+      value.default = derivation { inherit system; name = "$1"; builder = "/never-built"; };
+    }) [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ]);
+  };
+}
+NIX
+}
+said="waiting up to a minute for other mise commands"
+
+flake first
+assert_contains "mise nix eval 2>&1" "first"
+assert_not_contains "mise nix eval 2>&1" "$said"
+
+cat >../hold.py <<'PY'
+"""Take every turn until this is killed, or for some seconds."""
+import fcntl, sys, time
+from pathlib import Path
+files = [open(Path(sys.argv[1]) / str(n), "r+") for n in range(32)]
+for file in files:
+    fcntl.flock(file, fcntl.LOCK_EX)
+Path(sys.argv[2]).touch()
+time.sleep(float(sys.argv[3]))
+PY
+hold() {
+  rm -f ../held
+  python3 ../hold.py "$MISE_STATE_DIR/nix-turns" ../held "$1" &
+  holder=$!
+  trap 'kill "$holder" 2>/dev/null || true' EXIT
+  wait_for_file ../held "the turns" 20 "$holder"
+}
+
+echo "=== the others never end ==="
+hold 600
+# A saved evaluation needs no turn, and neither does the prompt.
+assert_not_contains "mise nix eval 2>&1" "$said"
+# Not in an assertion's own shell, which lacks the timeout function for macOS.
+out=$(MISE_FLAKE=. timeout 10 mise hook-env -s bash 2>&1) || fail "the prompt failed: $out"
+assert_contains_text "$out" "is not prepared"
+flake second
+export MISE_NIX_TEST_TURN_LIMIT=4
+SECONDS=0
+out=$(mise nix eval 2>&1) || fail "it failed: $out"
+((SECONDS >= 3)) || fail "it only waited for $SECONDS s"
+[[ $out == *"$said"* && $out == *second* ]] || fail "it said: $out"
+kill "$holder"
+wait "$holder" || true
+
+echo "=== another one ends ==="
+flake third
+hold 6
+export MISE_NIX_TEST_TURN_LIMIT=600
+out=$(mise nix eval 2>&1) || fail "it failed: $out"
+[[ $out == *"$said"* && $out == *third* ]] || fail "it said: $out"

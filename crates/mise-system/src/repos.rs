@@ -561,7 +561,7 @@ fn clone_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
     // clone is one this clone made
     let had_git_dir = request.path.join(".git").exists();
     let had_bare_repo = request.bare && is_bare_repo(&request.path);
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     for arg in clone_command_parts(request).into_iter().skip(1) {
         cmd.arg(arg);
     }
@@ -1099,7 +1099,7 @@ fn is_bare_repo(path: &Path) -> bool {
 /// at another repository whatever `-C` says, so [`GIT_LOCATION_VARS`] are
 /// cleared.
 fn bare_git(path: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     for var in GIT_LOCATION_VARS {
         cmd.env_remove(var);
     }
@@ -1304,9 +1304,15 @@ fn git_failure(message: String) -> jdx_err::Report {
     jdx_err::Report::new(GitFailure(message))
 }
 
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    mise_util::git::without_nix_libraries(&mut cmd);
+    cmd
+}
+
 /// `git -C <path>`, for a checkout with a working tree.
 fn git_at(path: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.arg("-C").arg(path);
     cmd
 }
@@ -1340,9 +1346,7 @@ fn describe_command(cmd: &Command) -> String {
 }
 
 fn git_success(path: &Path, args: &[&str]) -> Result<bool> {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(path)
+    let status = git_at(path)
         .args(args)
         .status()
         .map_err(|err| git_failure(format!("git failed: {err:#}")))?;
@@ -1350,7 +1354,7 @@ fn git_success(path: &Path, args: &[&str]) -> Result<bool> {
 }
 
 fn git_run(path: &Path, args: &[&str]) -> Result<()> {
-    run_command(Command::new("git").arg("-C").arg(path).args(args))
+    run_command(git_at(path).args(args))
 }
 
 fn run_command(cmd: &mut Command) -> Result<()> {

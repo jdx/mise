@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+
+# On a Mac, a tool that brings the Fontconfig of nixpkgs finds the Mac's fonts: mise sets
+# FONTCONFIG_FILE while it is active, unless somebody else chose a configuration. The tools
+# here are only folders, so nothing is downloaded and no package code runs.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | linux-arm64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="$PWD"
+# Its versions of `sample` and `jq`.
+# shellcheck source=e2e/fixtures/nixpkgs.sh
+source "$ROOT/e2e/fixtures/nixpkgs.sh"
+unset FONTCONFIG_FILE FONTCONFIG_PATH
+conf="$MISE_DATA_DIR/nix-fonts/fonts.conf"
+
+# tool NAME VERSION [PACKAGE...]: an installed `nix:` tool that brings these packages.
+tool() {
+  local slot="$MISE_DATA_DIR/installs/nix-$1/$2" prefix="$PWD/packages/$1" package
+  mkdir -p "$slot" "$prefix/r/A-$1-$2/bin"
+  printf '#!/bin/sh\necho "fonts ${FONTCONFIG_FILE-none}"\n' >"$prefix/r/A-$1-$2/bin/$1"
+  chmod +x "$prefix/r/A-$1-$2/bin/$1"
+  ln -s "$prefix" "$slot/.mise-nix"
+  ln -s "$prefix/r/A-$1-$2/bin" "$slot/bin"
+  for package in "${@:3}"; do
+    mkdir -p "$prefix/r/$package/share/fonts/truetype"
+    echo "$package" >"$prefix/r/$package/share/fonts/truetype/DejaVuSans.ttf"
+  done
+}
+tool sample 2.3 B-fontconfig-2.18.3-lib C-dejavu-fonts-minimal-2.37
+tool jq 1.8.2 B-python3.14-fontconfig-1.0
+mkdir outside with without
+echo '[tools]
+"nix:sample" = "2.3"
+[tasks]
+fonts = "sample"
+own = { run = "sample", env.FONTCONFIG_FILE = "/own.conf" }' >with/mise.toml
+echo '[tools]
+"nix:jq" = "1.8.2"' >without/mise.toml
+
+# `mise reshim` needs the record of an installation.
+mkdir -p "$MISE_DATA_DIR/shims"
+ln -sf "$(command -v mise)" "$MISE_DATA_DIR/shims/sample"
+
+if [[ $MISE_PLATFORM == linux-* || -e /etc/fonts/fonts.conf ]]; then
+  assert "mise -C with x -- sample" "fonts none"
+  assert "cd with && '$MISE_DATA_DIR/shims/sample'" "fonts none"
+  assert_fail "test -e '$conf'"
+  exit 0
+fi
+
+# Without Fontconfig nothing is set or written.
+assert "mise -C without x -- jq" "fonts none"
+assert_fail "test -e '$conf'"
+
+assert "mise -C with x -- sample" "fonts $conf"
+assert "cat '$MISE_DATA_DIR/nix-fonts/DejaVuSans.ttf'" "C-dejavu-fonts-minimal-2.37"
+assert_contains "cat '$conf'" "<dir>/System/Library/Fonts</dir>"
+if command -v xmllint >/dev/null; then
+  assert_succeed "xmllint --noout --nonet '$conf'"
+fi
+assert "mise -C with run fonts" "fonts $conf"
+assert_contains "mise -C with env -s bash" "FONTCONFIG_FILE=$conf"
+assert "cd with && '$MISE_DATA_DIR/shims/sample'" "fonts $conf"
+
+# A choice of the user or the project.
+assert "FONTCONFIG_FILE=/own.conf mise -C with x -- sample" "fonts /own.conf"
+assert "FONTCONFIG_PATH=/own mise -C with x -- sample" "fonts none"
+assert "mise -C with run own" "fonts /own.conf"
+cp with/mise.toml plain.toml
+for choice in 'FONTCONFIG_FILE = "/own.conf"' 'FONTCONFIG_FILE = false' 'FONTCONFIG_PATH = "/own"'; do
+  { cat plain.toml && printf '[env]\n%s\n' "$choice"; } >with/mise.toml
+  expected=none
+  [[ $choice != *own.conf* ]] || expected=/own.conf
+  assert "mise -C with x -- sample" "fonts $expected"
+done
+# The project takes back what the user chose. The variable itself stays off.
+{ cat plain.toml && printf '[env]\nFONTCONFIG_PATH = false\n'; } >with/mise.toml
+assert "FONTCONFIG_PATH=/old mise -C with x -- sample" "fonts $conf"
+assert "FONTCONFIG_PATH=/old mise -C with x -- printenv FONTCONFIG_PATH || echo none" "none"
+{ cat plain.toml && printf '[env]\nFONTCONFIG_PATH = false\nFONTCONFIG_FILE = false\n'; } >with/mise.toml
+assert "FONTCONFIG_PATH=/old mise -C with x -- sample" "fonts none"
+cp plain.toml with/mise.toml
+
+# A mise in a command doesn't keep it from a tool around it.
+assert "mise -C with x -- mise -C ../without x -- jq" "fonts none"
+
+# At the prompt it comes and goes with the tool, and after a change by the user.
+cat >steps.sh <<'SH'
+set -eu
+prompt() { eval "$(mise hook-env -s "$MISE_TEST_SHELL")"; }
+is() { [ "${FONTCONFIG_FILE-none}" = "$1" ] || { echo "expected '$1', got '${FONTCONFIG_FILE-none}'"; exit 1; }; }
+cd outside; prompt; is none
+cd ../with; prompt; is "$conf"
+# A mise in this shell, with a tool that doesn't need the variable, and one that does.
+[ "$(mise -C ../without x -- jq)" = "fonts none" ]
+[ "$(mise -C ../with x -- sample)" = "fonts $conf" ]
+[ "$(FONTCONFIG_PATH=/own mise x -- sample)" = "fonts none" ]
+export FONTCONFIG_PATH=/own; prompt; is none
+unset FONTCONFIG_PATH; prompt; is "$conf"
+# The file is written again.
+rm "$conf"; prompt; is "$conf"; [ -e "$conf" ]
+cd ../without; prompt; is none
+cd ../with; prompt; is "$conf"
+export FONTCONFIG_FILE=/own.conf; prompt; is /own.conf
+cd ../outside; prompt; is /own.conf
+SH
+export conf
+for shell in bash zsh; do
+  command -v $shell >/dev/null || continue
+  assert_succeed "MISE_TEST_SHELL=$shell $shell ./steps.sh"
+done

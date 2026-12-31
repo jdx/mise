@@ -3,7 +3,7 @@
 //! evaluate, realize the inputs, then keep them in place on the host and
 //! capture what stdenv setup exports, in the sandbox, as data. The command
 //! runs on the host with that environment. Nothing here runs the hook.
-use super::super::super::{certificates, roots::NixRoot};
+use super::super::super::{catalog::Immovable, certificates, roots::NixRoot};
 use super::super::build::{go, local_builds_enabled};
 use super::super::evaluations::Reads;
 use super::super::{
@@ -14,9 +14,9 @@ use crate::config::Config;
 use crate::flake::Notice;
 use crate::toolset::{FlakeEnv, FlakePosition};
 use jdix_lib::nix::Client;
-use jdix_nix_build::{BuildError, DevShellEnv, DevShellPlan};
+use jdix_nix_build::{BuildError, DevShellEnv, DevShellPlan, SandboxCheck, check_sandbox};
 use jdix_relocate::SharedObjects;
-use jdx_err::{Result, WrapErr, bail};
+use jdx_err::{Report, Result, WrapErr, bail, err};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -172,6 +172,7 @@ fn conditions(
         system,
         build_local,
         go.map(go::Approvals::key),
+        super::super::evaluations::READS,
     );
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(
         &conditions,
@@ -325,7 +326,7 @@ pub async fn prepare_layer(
             // An installed shell asks the cache for nothing.
             let fetched = AtomicBool::new(false);
             let signed = signed_transport(closure, build_local);
-            let (plan, lease, _) = session
+            let (plan, lease, in_system_store) = session
                 .plan(&client, Settings::get().offline(), |key: &str| {
                     fetched.store(true, Ordering::Relaxed);
                     signed(key)
@@ -375,7 +376,13 @@ pub async fn prepare_layer(
                         wanted.shared = false;
                         continue;
                     }
-                    acquired => acquired.wrap_err("preparing the flake development shell")?,
+                    Err(err) => {
+                        return Err(explain_immovable(err, || {
+                            runs_unchanged(in_system_store)
+                                .then(|| go::shell_command(project, name, ""))
+                        }));
+                    }
+                    Ok(acquired) => acquired,
                 };
                 if !record {
                     break (hold, env);
@@ -476,6 +483,58 @@ fn can_avoid(err: &jdx_err::Report) -> bool {
     })
 }
 
+/// Whether `mise nix dev` runs a command with the inputs as they are here, where no file has to
+/// be adapted. On macOS that needs them in the user's own /nix/store, and on Linux a Bubblewrap
+/// that can mount the project.
+fn runs_unchanged(in_system_store: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    let possible = {
+        let _ = in_system_store;
+        mounts_project(std::process::Command::new(
+            jdix_core::host_program::BUBBLEWRAP.path(),
+        ))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let possible = in_system_store;
+    possible && matches!(check_sandbox(), Ok(SandboxCheck::Verified))
+}
+
+/// Whether this Bubblewrap has the option that `mise nix dev` mounts the project with. Releases
+/// before 0.10 don't, such as those of Debian 12 and Ubuntu 24.04, and [check_sandbox] accepts them.
+#[cfg(target_os = "linux")]
+fn mounts_project(mut bwrap: std::process::Command) -> bool {
+    bwrap
+        .arg("--help")
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("--ro-bind-fd "))
+}
+
+/// `err` from preparing the inputs. If mise can't adapt a file of one, that is the whole message,
+/// with the command that works without it, if there is one here.
+fn explain_immovable(err: Report, instead: impl FnOnce() -> Option<String>) -> Report {
+    let found = err
+        .chain()
+        .find_map(|cause| Immovable::find(&cause.to_string()));
+    let Some(found) = found else {
+        return err.wrap_err("preparing the flake development shell");
+    };
+    // With the whole paths.
+    debug!("{err:#}");
+    let package = found.package.as_deref().unwrap_or("a package");
+    let instead = match instead() {
+        Some(command) => format!(
+            "To run a command with it, in a sandbox without network access, use `{command}`"
+        ),
+        None => "Take it out of the shell to use the other packages".into(),
+    };
+    err!(
+        "{}",
+        found.message(&format!("use {package} in a flake shell"), &instead)
+    )
+}
+
 /// Whether later commands can verify the inputs decides how they are kept. Shared ones they
 /// always can.
 fn check_verifiable(fill: slots::Fill) -> std::io::Result<()> {
@@ -550,6 +609,77 @@ mod tests {
     use super::*;
     use jdix_nix_build::SandboxError;
     use std::io;
+
+    #[test]
+    fn a_file_that_cannot_be_adapted_is_named_once() {
+        let failed =
+            |reason: &str| Report::from(BuildError::from(io::Error::other(reason.to_owned())));
+        let object = "/m/builds/0a/1b2k2ifsbgykzjl8y8jq0yifvs0q691j-wrap-demo-1.0";
+        let reason = format!(
+            "{object}: {object}/lib/stub.bin: store reference in an unsupported binary format"
+        );
+        let said = |command: Option<&str>| {
+            let error = explain_immovable(failed(&reason), || command.map(Into::into));
+            format!("{error:#}")
+        };
+        let what = "mise cannot use wrap-demo-1.0 in a flake shell yet: its file stub.bin refers \
+                    to /nix/store in a format that mise cannot change. ";
+        assert_eq!(
+            said(Some("mise nix dev /p -- <COMMAND>")),
+            format!(
+                "{what}To run a command with it, in a sandbox without network access, use \
+                 `mise nix dev /p -- <COMMAND>`"
+            )
+        );
+        assert_eq!(
+            said(None),
+            format!("{what}Take it out of the shell to use the other packages")
+        );
+        // Everything else stays as it is.
+        let other = explain_immovable(failed("disk full"), || unreachable!());
+        assert!(other.is::<BuildError>());
+        let text = format!("{other:#}");
+        assert!(
+            text.starts_with("preparing the flake development shell: "),
+            "{text}"
+        );
+        assert!(text.contains("disk full"), "{text}");
+    }
+
+    #[test]
+    fn only_the_package_itself_is_named() {
+        let hash = "1b2k2ifsbgykzjl8y8jq0yifvs0q691j";
+        let end = "store reference in an unsupported binary format";
+        let named = |steps: &str| Immovable::find(&format!("{steps}: {end}")).unwrap().package;
+        // MISE_NIX_ROOT and a folder in the package can look like a package too.
+        let object = format!("/m/{hash}-work/builds/{hash}-demo-1.0");
+        let file = format!("{object}/lib/{hash}-other/stub.bin");
+        assert_eq!(named(&format!("{object}: {file}")).unwrap(), "demo-1.0");
+        assert_eq!(
+            named(&format!("copying: {object}: {file}")).unwrap(),
+            "demo-1.0"
+        );
+        let single = format!("/m/{hash}-demo.bin");
+        assert_eq!(named(&format!("{single}: {single}")).unwrap(), "demo.bin");
+        // Rather none than a wrong one.
+        assert_eq!(named(&file), None);
+        assert_eq!(named(&format!("/m/{hash}-de: {file}")), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_old_bubblewrap_cannot_mount_the_project() {
+        let bwrap = |options: &str| {
+            let mut help = std::process::Command::new("/bin/echo");
+            help.arg(options);
+            mounts_project(help)
+        };
+        assert!(bwrap("--ro-bind SRC DEST --ro-bind-fd FD DEST"));
+        assert!(!bwrap("--ro-bind SRC DEST"));
+        assert!(!mounts_project(std::process::Command::new(
+            "/missing/bwrap"
+        )));
+    }
 
     #[test]
     fn a_private_copy_replaces_shared_inputs_that_do_not_work_here() {
