@@ -900,7 +900,8 @@ fn origin_matches_config(origin: Option<&str>, config_url: &str) -> bool {
 pub(crate) fn origin_identity(origin: &str) -> Option<String> {
     let url = mise_util::redactions::strip_url_credentials(origin.trim());
     let absolute = url.contains("://")
-        || url.starts_with('/')
+        || url.starts_with(['/', '~'])
+        || url.starts_with(r"\\")
         || is_scp_like_url(&url)
         || is_windows_absolute_path(&url);
     absolute.then(|| {

@@ -471,6 +471,9 @@ mod tests {
         assert_eq!(project_identity(&ssh), project_identity(&https));
         assert_ne!(project_identity(&ssh), project_identity(&other));
         assert_ne!(project_identity(&local), project_identity(&second));
+        for origin in ["~/fleet/infra", r"\\server\share\infra", "/srv/infra"] {
+            assert!(crate::repos::origin_identity(origin).is_some(), "{origin}");
+        }
         // a relative origin is another repository in another place
         let (one, two) = (
             project("one/project", Some("../upstream")),
