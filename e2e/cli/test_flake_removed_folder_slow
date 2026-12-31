@@ -33,7 +33,8 @@ shells=$(
         other = pkgs.mkShell { SAYS = if builtins.pathExists ./untracked then "yes" else "no"; };
 NIX
 )
-awk -v shells="$shells" '{ print } /devShells\..* = \{/ { print shells }' flake.nix >../flake.nix
+# macOS's awk takes no line breaks in -v.
+shells="$shells" awk '{ print } /devShells\..* = \{/ { print ENVIRON["shells"] }' flake.nix >../flake.nix
 cp ../flake.nix flake.nix
 mkdir -p dir deep/er untracked
 echo '"imported"' >dir/default.nix
