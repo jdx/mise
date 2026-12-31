@@ -152,11 +152,21 @@ fn is_structural_key(line: &str, key_start: usize, key_end: usize) -> bool {
 /// lines), heuristic assignment matches are not flagged, while approved whole
 /// values still cover embedded tokens and unapproved provider token formats and
 /// private key blocks are still flagged.
-fn find_suspicious(line: &str, allowed: &[String], flag_assignments: bool) -> Option<Finding> {
+///
+/// `markdown` is whether backticks on the line are Markdown code spans, which
+/// end an approved value. Elsewhere a backtick can be part of a longer secret.
+fn find_suspicious(
+    line: &str,
+    allowed: &[String],
+    flag_assignments: bool,
+    markdown: bool,
+) -> Option<Finding> {
+    let mut code_spans = markdown.then(|| CodeSpans::new(line));
     // a shell line is several commands; judge each in turn, without nesting
     let mut offset = 0;
     loop {
-        match scan(&line[offset..], allowed, flag_assignments) {
+        let spans = code_spans.as_mut().map(|spans| (spans, offset));
+        match scan(&line[offset..], allowed, flag_assignments, spans) {
             Scan::Flagged(finding) => {
                 let mut finding = finding.shift(offset);
                 if let Some(key_len) = finding.assignment_key_len
@@ -174,7 +184,12 @@ fn find_suspicious(line: &str, allowed: &[String], flag_assignments: bool) -> Op
 
 #[cfg(test)]
 fn suspicious(line: &str, allowed: &[String]) -> bool {
-    find_suspicious(line, allowed, true).is_some()
+    find_suspicious(line, allowed, true, false).is_some()
+}
+
+#[cfg(test)]
+fn suspicious_in_markdown(line: &str, allowed: &[String]) -> bool {
+    find_suspicious(line, allowed, true, true).is_some()
 }
 
 /// Whether what follows a captured value ends it: nothing, or whitespace.
@@ -182,19 +197,29 @@ fn ends_value(rest: &str) -> bool {
     rest.chars().next().is_none_or(char::is_whitespace)
 }
 
-/// The Markdown code spans of a line, read from left to right.
-#[derive(Default)]
-struct CodeSpans {
+/// The Markdown code spans of a line, read from left to right. It is always the
+/// whole line: from the middle, a closing backtick would look like an opening one.
+struct CodeSpans<'a> {
+    line: &'a str,
     /// How far the line was read.
     at: usize,
     /// How many backticks opened the span that is not closed at `at`.
     open: Option<usize>,
 }
 
-impl CodeSpans {
+impl<'a> CodeSpans<'a> {
+    fn new(line: &'a str) -> Self {
+        Self {
+            line,
+            at: 0,
+            open: None,
+        }
+    }
+
     /// The number of backticks that close the span `at` is in, if it is in one.
     /// Calls must not go back in the line, so that a long one is read once.
-    fn closing_at(&mut self, line: &str, at: usize) -> Option<usize> {
+    fn closing_at(&mut self, at: usize) -> Option<usize> {
+        let line = self.line;
         while let Some(start) = line
             .get(self.at..at)
             .and_then(|rest| rest.find('`'))
@@ -329,7 +354,14 @@ enum Scan {
     Next(usize),
 }
 
-fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
+/// Scans `line`. `code_spans` are those of the whole line it is part of, if that is
+/// Markdown, and where in it `line` starts.
+fn scan(
+    line: &str,
+    allowed: &[String],
+    flag_assignments: bool,
+    mut code_spans: Option<(&mut CodeSpans<'_>, usize)>,
+) -> Scan {
     let approved = |found: &str| allowed.iter().any(|value| value == found);
     // When assignments are not flagged and nothing is allowlisted, no covered
     // ranges can be produced; skip straight to the high-confidence token scan.
@@ -347,7 +379,6 @@ fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
     // `line`, advanced monotonically so repeated bare structured assignments
     // avoid rescanning both the comment and any trailing whitespace.
     let mut next_comment: Option<(usize, usize)> = None;
-    let mut code_spans = CodeSpans::default();
     for found in ASSIGNMENT.captures_iter(line) {
         let Some(value) = ["dq", "sq", "bare"]
             .iter()
@@ -387,7 +418,9 @@ fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
         let quote = line[..value.start()].chars().next_back().unwrap_or('"');
         // An approved value stands where it is all that a code span has left. This
         // only approves: what is flagged is still judged with the backtick and all.
-        if let Some(backticks) = code_spans.closing_at(line, whole.start) {
+        if let Some((spans, offset)) = &mut code_spans
+            && let Some(backticks) = spans.closing_at(*offset + whole.start)
+        {
             let rest = &line[value.start()..];
             let in_span = allowed.iter().find(|value| {
                 rest.strip_prefix(value.as_str())
@@ -445,7 +478,9 @@ fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
         if let Some(path) = templated {
             // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. The
             // match may have been cut short, so judge what is inside it.
-            if let Some(inner) = find_suspicious(&line[path.clone()], allowed, flag_assignments) {
+            if let Some(inner) =
+                find_suspicious(&line[path.clone()], allowed, flag_assignments, false)
+            {
                 return Scan::Flagged(inner.shift(path.start));
             }
             // judged whole, token formats inside included
@@ -563,17 +598,86 @@ fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
 /// assignments. High-confidence token formats and private key blocks are still
 /// checked on those lines.
 fn is_minified_candidate_path(path: &str) -> bool {
-    let file_name = path.rsplit('/').next().unwrap_or(path);
-    if !file_name.trim_start_matches('.').contains('.') {
-        return false;
-    }
-    let Some(ext) = file_name.rsplit('.').next() else {
-        return false;
-    };
     matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "js" | "mjs" | "cjs" | "css" | "map"
+        extension(path).as_deref(),
+        Some("js" | "mjs" | "cjs" | "css" | "map")
     )
+}
+
+/// The lowercase extension of a saved path. A dotfile such as `.map` has none.
+fn extension(path: &str) -> Option<String> {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    file_name
+        .trim_start_matches('.')
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+}
+
+/// How the lines of a file are read, by its name. Only `Full` flags all that the
+/// others do.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ScanMode {
+    Full,
+    /// Long lines are checked only for tokens and private keys.
+    Minified,
+    /// A code span ends an approved value.
+    Markdown,
+}
+
+impl ScanMode {
+    fn of(path: &str) -> Self {
+        if is_minified_candidate_path(path) {
+            Self::Minified
+        } else if matches!(extension(path).as_deref(), Some("md" | "markdown")) {
+            Self::Markdown
+        } else {
+            Self::Full
+        }
+    }
+}
+
+/// Which lines of a Markdown file are text, where backticks make code spans. Front
+/// matter and fenced code blocks hold config and code, which are read as such.
+#[derive(Default)]
+struct MarkdownText {
+    started: bool,
+    front_matter: bool,
+    /// The character and length of the fence that opened the code block.
+    fence: Option<(char, usize)>,
+}
+
+impl MarkdownText {
+    /// Whether `line`, the next of the file, is text.
+    fn next_is_text(&mut self, line: &str) -> bool {
+        let first = !std::mem::replace(&mut self.started, true);
+        if first && line.trim_end() == "---" {
+            self.front_matter = true;
+            return false;
+        }
+        if self.front_matter {
+            self.front_matter = !matches!(line.trim_end(), "---" | "...");
+            return false;
+        }
+        // a fence can be in a quote or a list
+        let line = line.trim_start_matches([' ', '\t', '>', '-', '*', '+']);
+        let marker = line.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let length = marker.map_or(0, |c| line.len() - line.trim_start_matches(c).len());
+        let info = &line[length..];
+        match (self.fence, marker) {
+            (Some((open, least)), marker) => {
+                if marker == Some(open) && length >= least && info.trim().is_empty() {
+                    self.fence = None;
+                }
+                false
+            }
+            // "```code```" is a span, not a fence
+            (None, Some(marker)) if length >= 3 && !(marker == '`' && info.contains('`')) => {
+                self.fence = Some((marker, length));
+                false
+            }
+            (None, _) => true,
+        }
+    }
 }
 
 struct AllowedPaths {
@@ -661,10 +765,10 @@ pub(crate) fn audit_unpublished(
         Some(upstream) => repo.reachable_objects(upstream)?,
         None => BTreeSet::new(),
     };
-    // Track local scans by (blob OID, minified_candidate) so a minified-mode
-    // scan on a `.js` copy never suppresses a full scan on a `.json` copy with
-    // identical content.
-    let mut scanned: BTreeSet<(String, bool)> = BTreeSet::new();
+    // Track local scans by (blob OID, mode) so a minified-mode scan on a `.js`
+    // copy, or a Markdown one on a `.md` copy, never suppresses a full scan on a
+    // `.json` copy with identical content.
+    let mut scanned: BTreeSet<(String, ScanMode)> = BTreeSet::new();
     // Oldest first, so the report names the commit that introduced the secret.
     for commit in commits.iter().rev() {
         for entry in repo.ls_tree(commit)? {
@@ -676,9 +780,9 @@ pub(crate) fn audit_unpublished(
             {
                 continue;
             }
-            let minified_candidate = is_minified_candidate_path(&entry.path);
-            if scanned.contains(&(entry.oid.clone(), false))
-                || !scanned.insert((entry.oid.clone(), minified_candidate))
+            let mode = ScanMode::of(&entry.path);
+            if scanned.contains(&(entry.oid.clone(), ScanMode::Full))
+                || !scanned.insert((entry.oid.clone(), mode))
             {
                 continue;
             }
@@ -687,11 +791,13 @@ pub(crate) fn audit_unpublished(
                 continue;
             }
             let text = String::from_utf8_lossy(&bytes);
+            let mut markdown = MarkdownText::default();
             if let Some((line_idx, column, reason)) =
                 text.lines().enumerate().find_map(|(i, line)| {
                     let flag_assignments =
-                        !(minified_candidate && line.len() > MINIFIED_LINE_BYTES);
-                    find_suspicious(line, allowed_values, flag_assignments).map(|finding| {
+                        !(mode == ScanMode::Minified && line.len() > MINIFIED_LINE_BYTES);
+                    let spans = mode == ScanMode::Markdown && markdown.next_is_text(line);
+                    find_suspicious(line, allowed_values, flag_assignments, spans).map(|finding| {
                         let column = line[..finding.offset].chars().count() + 1;
                         (i, column, finding.reason)
                     })
@@ -1032,7 +1138,7 @@ mod tests {
     #[test]
     fn an_allowed_value_in_a_code_span_ends_at_its_backtick() {
         let line = "sealed with `systemd-creds --user --with-key=host+tpm2`, and a drop-in";
-        assert!(suspicious(line, &[]));
+        assert!(suspicious_in_markdown(line, &[]));
         let allowed = vec!["host+tpm2".to_string()];
         for line in [
             line,
@@ -1045,11 +1151,13 @@ mod tests {
             "`WITH_KEY=\"host+tpm2\"`, and a drop-in",
             "`WITH_KEY='host+tpm2'`, and a drop-in",
             "`--with-key=host+tpm2`; and `--other-key=host+tpm2`.",
+            // the span goes on after the `;` that splits two commands
+            "`API_KEY=a;systemd-creds --with-key=host+tpm2`",
         ] {
-            assert!(!suspicious(line, &allowed), "{line}");
+            assert!(!suspicious_in_markdown(line, &allowed), "{line}");
         }
         // what a config already allows, the backtick and comma included, still works
-        assert!(!suspicious(line, &["host+tpm2`,".to_string()]));
+        assert!(!suspicious_in_markdown(line, &["host+tpm2`,".to_string()]));
         // the value is only part of the word, or there is no span for the backtick to end
         for line in [
             "--with-key=host+tpm2`, and a drop-in",
@@ -1066,7 +1174,7 @@ mod tests {
             "`WITH_KEY=\"host+tpm2`actual-secret\"`, and",
             "`with-key: host+tpm2 actual-secret`, and",
         ] {
-            assert!(suspicious(line, &allowed), "{line}");
+            assert!(suspicious_in_markdown(line, &allowed), "{line}");
         }
         // an approved span hides nothing else on its line
         for line in [
@@ -1075,8 +1183,10 @@ mod tests {
             "`DB_PASSWORD=hunter2hunter2`, then `--with-key=host+tpm2`",
             "`--with-key=host+tpm2`, `ghp_abcdefghijklmnopqrstuvwxyz0123456789`",
             "`with-key: host+tpm2`, password: hunter2hunter2",
+            // the span is closed by the time the second command starts
+            "`API_KEY=test;echo ready` DB_PASSWORD=host+tpm2`!!!",
         ] {
-            assert!(suspicious(line, &allowed), "{line}");
+            assert!(suspicious_in_markdown(line, &allowed), "{line}");
         }
     }
 
@@ -1097,7 +1207,58 @@ mod tests {
             "`API_KEY=a;DEPLOY_TOKEN=abcdefghijkl1234`",
         ] {
             assert!(suspicious(line, &[]), "{line}");
+            assert!(suspicious_in_markdown(line, &[]), "{line}");
         }
+    }
+
+    #[test]
+    fn a_backtick_ends_an_allowed_value_only_in_markdown_text() {
+        let allowed = ["host+tpm2".to_string()];
+        let temporary = tempfile::tempdir().unwrap();
+        let repo = HistoryRepo::open_or_init_in(temporary.path())
+            .unwrap()
+            .unwrap();
+        let audit = |path: &str, body: &str| {
+            let saved = commit_path(&repo, None, path, body.as_bytes());
+            audit_unpublished(&repo, &saved, None, &allowed, &[])
+        };
+        let note = "sealed with `--with-key=host+tpm2`, and\n";
+        let yaml = "{note: '`', password: host+tpm2` actual-secret}\n";
+        audit("home/notes.md", note).unwrap();
+        audit("home/NOTES.MD", note).unwrap();
+        audit("home/notes.md", &format!("---\na: b\n---\n{note}")).unwrap();
+        audit("home/notes.md", &format!("```sh\nls\n```\n{note}")).unwrap();
+        audit("home/notes.md", &format!("```inline``` code\n{note}")).unwrap();
+        // in a config file a backtick is part of the value
+        for path in ["home/app.yaml", "home/.bashrc", "home/.md"] {
+            assert!(audit(path, note).is_err(), "{path}");
+            assert!(audit(path, yaml).is_err(), "{path}");
+        }
+        // and in the config a Markdown file holds
+        for body in [
+            format!("---\n{yaml}---\n"),
+            format!("```yaml\n{yaml}```\n"),
+            format!("````\n```\n{yaml}````\n"),
+            format!("- ~~~\n  {yaml}  ~~~\n"),
+        ] {
+            assert!(audit("home/notes.md", &body).is_err(), "{body}");
+        }
+
+        // a copy of a note under another name is still read in full
+        let oid = repo.hash_blob(note.as_bytes()).unwrap();
+        let file = |path: &str| Overlay {
+            path: path.into(),
+            object: Some(("100644".into(), oid.clone())),
+        };
+        let tree = repo
+            .compose(
+                &repo.empty_object("tree").unwrap(),
+                &[file("home/a.md"), file("home/b.yaml")],
+            )
+            .unwrap();
+        let copies = repo.commit_tree(&tree, vec![], "save").unwrap();
+        let err = audit_unpublished(&repo, &copies, None, &allowed, &[]).unwrap_err();
+        assert!(err.to_string().contains("home/b.yaml"), "{err}");
     }
 
     #[test]
@@ -1212,7 +1373,8 @@ mod tests {
             ),
         ];
         for (line, expected_col, expected_reason, secret) in cases {
-            let finding = find_suspicious(line, &[], true).unwrap_or_else(|| panic!("{line}"));
+            let finding =
+                find_suspicious(line, &[], true, false).unwrap_or_else(|| panic!("{line}"));
             let col = line[..finding.offset].chars().count() + 1;
             assert_eq!(col, expected_col, "{line}");
             assert_eq!(finding.reason, expected_reason, "{line}");

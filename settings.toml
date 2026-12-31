@@ -1834,8 +1834,8 @@ allow_secret_values = ["ctx7_api_key"]
 ```
 
 Each entry is matched literally and has to be the whole value after `=` or `:`,
-not the key name or part of a longer value. In a Markdown code span the value
-ends at the closing backtick. A line that also holds another suspicious value is still refused. Unlike
+not the key name or part of a longer value. In a code span of a Markdown
+file (`.md`, `.markdown`) the value ends at the closing backtick. A line that also holds another suspicious value is still refused. Unlike
 [`history.allow_plaintext_history`](#history.allow_plaintext_history), this does
 not skip the check for files that are now encrypted. mise ignores this setting
 in project config. See
