@@ -1155,7 +1155,7 @@ impl SkipWarnings {
                 self.unsupported.record(short, version, platform);
             }
             // Fatal errors are reported by failing the command.
-            LockResolutionStatus::Required => {}
+            LockResolutionStatus::Required | LockResolutionStatus::Unsolvable => {}
             LockResolutionStatus::Optional
             | LockResolutionStatus::Unreachable
             | LockResolutionStatus::NotKnown => {
@@ -4842,8 +4842,11 @@ impl Lock {
                     let version = resolution.1.clone();
                     let platform_key = resolution.3.to_key();
                     let resolution_error = resolution.4.as_ref().err().cloned();
-                    let error_is_fatal =
-                        resolution.7 == crate::lockfile::LockResolutionStatus::Required;
+                    let error_is_fatal = matches!(
+                        resolution.7,
+                        crate::lockfile::LockResolutionStatus::Required
+                            | crate::lockfile::LockResolutionStatus::Unsolvable
+                    );
                     let no_build =
                         resolution.7 == crate::lockfile::LockResolutionStatus::Unsupported;
                     if let Some(msg) = &resolution_error {

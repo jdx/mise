@@ -1300,8 +1300,8 @@ impl Retained<'_> {
 /// `mise lock`.
 #[derive(Default)]
 struct Unchecked {
-    /// Platforms for which mise can't tell whether they have the version, whether an entry
-    /// was kept for them, and the first error
+    /// Platforms for which mise can't tell whether they have the version, or can't install
+    /// it with what it needs, whether an entry was kept for them, and the first error
     not_known: BTreeMap<(String, bool), (Vec<String>, String)>,
     /// Platforms whose entry stays as it was
     kept: BTreeMap<String, Vec<String>>,
@@ -1993,6 +1993,25 @@ pub async fn generate(
                 continue;
             };
             info = Ok(kept);
+        }
+        // The tool works here, and `mise lock` still reports it. The platform mise runs on
+        // must be locked, and an entry it has already must not get lost.
+        if retained.after_install
+            && status == LockResolutionStatus::Unsolvable
+            && let Err(error) = &info
+        {
+            let key = platform.to_key();
+            let own = request.backend()?.get_platform_key() == key;
+            let locked = previous
+                .tools_for(&short)
+                .into_iter()
+                .flatten()
+                .any(|old| old.version == version && old.platforms.contains_key(&key));
+            if !own && !locked {
+                unchecked.not_known(&short, &version, &key, false, error);
+                not_unsupported.push((short, version, options, key));
+                continue;
+            }
         }
         if retained.after_install && status == LockResolutionStatus::Unreachable {
             let key = platform.to_key();
