@@ -148,6 +148,11 @@ fn digest(identity: &str) -> String {
     hex::encode(Sha256::digest(identity))
 }
 
+/// Where the inputs of slot `n` are.
+pub(super) fn inputs(root: &Path, n: usize) -> PathBuf {
+    Slot::new(&root.join(SLOTS), n).inputs
+}
+
 /// Whether slot `n` has the inputs of `identity`, without a promise that it
 /// keeps them.
 pub(super) fn is_filled(root: &Path, n: usize, identity: &str) -> bool {
