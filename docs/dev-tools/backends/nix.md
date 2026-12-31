@@ -298,6 +298,24 @@ Set `NIX_SSL_CERT_FILE = false` there to turn this off.
 
 `mise nix run` doesn't read `[env]`, so set the variable in your shell for it.
 
+### Compilers and apps on macOS {#macos-tools}
+
+Install Apple's Command Line Tools with `xcode-select --install` if you compile
+something. `nix:` tools install and run without them, but Rust, Go with cgo, native
+Ruby gems, and CMake look for Apple's compiler, linker, and SDK.
+
+Don't add `nix:clang` for them. It comes before Apple's compiler on `PATH`, and
+linking then fails with `library not found for -liconv` or `-lresolv`. If you need
+libraries or a compiler from nixpkgs, use a [flake's development shell](#flakes),
+where nixpkgs sets them up together.
+
+mise doesn't add apps to `/Applications`. If a package has one, open it from the
+tool's folder:
+
+```sh
+open "$(mise where nix:alacritty)/Applications/Alacritty.app"
+```
+
 ### Packages that do not work {#unsupported-packages}
 
 <span id="tools-that-do-not-work"></span>
@@ -307,6 +325,8 @@ Set `NIX_SSL_CERT_FILE = false` there to turn this off.
   unless you let mise [build them](#build-tools).
 - Very large expressions that exceed mise's evaluation limits. The error
   reports when a package hits this limit.
+- A few packages with a file that mise cannot adapt to its own store, such as
+  `nix:emacs`. The error names the file.
 
 Use another [backend](/dev-tools/backends/) for these tools.
 
@@ -456,7 +476,8 @@ such as `withPackages`. Use them in the development shell of a [flake](#flakes):
 }
 ```
 
-Create `flake.lock` with `mise nix lock`, then
+In a Git repository, stage `flake.nix` first. Then [trust the project](#prepare-flake), create
+`flake.lock` with `mise nix lock`, stage that too, and
 [select the shell in `mise.toml`](#project-flake). Remove `nix:python3` and
 `nix:postgresql` from the project's `[tools]`, since those win over the shell.
 
@@ -532,14 +553,16 @@ In a reviewed checkout with a committed `flake.lock` and Node in the default
 development shell, start at the directory containing `flake.nix`.
 
 ```sh
+mise trust .
 mise nix lock --check
 mise exec --flake -- node -p process.execPath
 ```
 
-The first command checks the inputs without rewriting the lock. If it
-fails, [review the input changes](#flake-lock) before proceeding. The
-second prints the Node executable in the combined environment. The flake
-applies to this invocation only. For a named shell, use
+The first command [trusts the project](#prepare-flake). The second checks the
+inputs without rewriting the lock. If it fails, [review the input
+changes](#flake-lock) before proceeding. The third prints the Node executable
+in the combined environment. The flake applies to this invocation only. For a
+named shell, use
 [`--flake=.#ci`](#flake-layer). To load it every time, configure
 [`[flake]`](#project-flake).
 
@@ -774,6 +797,9 @@ mise shell --unset --flake  # back to what the project selects
   in `runtime/i` of mise's [Nix folder](#private-store). A shell with one more package
   only adds that one and what it needs. `NIX_STORE` names the folder that holds
   these and the shell's other packages, such as those that mise built.
+- mise keeps each package as downloaded and a copy adapted to its folder. So on a file system
+  that can't share the unchanged files between them, such as ext4, a shell takes about twice the
+  size of its packages, which is often several gigabytes.
 - A prepared shell keeps its inputs on disk until its flake is gone or nothing
   used it for 30 days. If you prepare more shells than mise has room for, the
   ones that were prepared earlier can need another `mise install`.
@@ -1096,7 +1122,7 @@ mise cleans up unused store data automatically in the background:
     `--out-link` to keep a build output; a printed path or a symlink you created
     or moved yourself is not tracked.
   - It removes up to 8 old local builds. mise keeps the sources, tools and
-    libraries of each local build, often hundreds of megabytes, and every change
+    libraries of each local build, often several gigabytes, and every change
     to a project makes another set. A set goes after 7 unused days if you have
     since used a build of the same package or shell from other sources, or if
     the project's folder is gone. While the project is there, the build you used
@@ -1236,6 +1262,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | Path too long / `prefix cannot fit`           | Set `MISE_NIX_ROOT` to a short private directory you own outside `/nix` and mise's directories (for example `/mise`).                                   |
 | Tool cannot find files in its own `share`     | Installs from mise 2026.12.20 and earlier link only `bin`. Run `mise install nix:<tool>` once to add the other folders. It doesn't reinstall.           |
 | `other users can write to` a folder           | A Nix store needs parent folders that only you or root can change. Run the `chmod` from the message, or use a folder elsewhere.                         |
+| No space left                                 | Run `mise nix store gc --now` to delete what nothing uses, such as downloads of a failed install. See [Remove tools and reclaim space](#cleanup).       |
 | Cleanup removes nothing                       | Unused store objects stay for 7 days, and their cleanup doesn't work on every file system. See [Remove tools and reclaim space](#cleanup).              |
 | Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 4 GiB of memory).                                                    |
 | Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.                  |
