@@ -203,10 +203,9 @@ fn trust_on_prompt(root: &Path) -> Result<bool> {
     }
     let answer = prompt::confirm_on_terminal(
         format!(
-            "{} runs the stdenv setup of the flake in {path}, in a sandbox, and puts its \
-         development shell in this command's environment. Trust {path}, as `mise trust` \
-         does? That also trusts, now and after they change, its mise config files and \
-         tasks, and the shellHook that --hook runs on this host with your permissions.",
+            "Trust {path}, as `mise trust` does? {} runs the setup of its flake in a sandbox and \
+             uses the shell for this command. Its mise config, tasks and, with --hook, shellHook \
+             then run with your permissions, also after they change.",
             style::eyellow("mise"),
             path = style::epath(root)
         ),
