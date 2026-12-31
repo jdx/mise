@@ -8,8 +8,8 @@
 //! packages alone are only downloaded once more.
 use super::super::super::{develop, generation, runtime};
 use super::{
-    Errors, Pass, REMOVING, Records, delete_until, is_missing, is_not_found, is_stamp_due, older,
-    unused,
+    Errors, Pass, REMOVING, Records, delete_until, is_missing, is_not_found, is_older,
+    is_stamp_due, older, unused,
 };
 use crate::backend::nix_backend::{gc, roots};
 use crate::daemons::prune::dir_size;
@@ -42,6 +42,9 @@ pub(super) struct Removed {
 struct Needed {
     /// The derivations of recorded shells.
     shells: BTreeSet<String>,
+    /// For a dry run, when shells were last used that only records which keep nothing name.
+    /// Otherwise their receipts say so by now.
+    last_used: BTreeMap<String, SystemTime>,
     /// The store paths of outputs. `None` if it can't be told.
     outputs: Option<BTreeSet<String>>,
     /// The ids of those that a dry run has left, but that go as well.
@@ -78,8 +81,13 @@ impl Needed {
                 }
             }
         }
+        let (shells, mut last_used) = develop::recorded_shells(root, !pass.is_dry_run())?;
+        if !pass.is_dry_run() {
+            last_used.clear();
+        }
         Ok(Self {
-            shells: develop::recorded_shells(root, !pass.is_dry_run())?,
+            shells,
+            last_used,
             outputs,
             doomed,
         })
@@ -128,7 +136,10 @@ fn due(root: &Path, now: SystemTime, pass: Pass) -> Result<Due> {
         if receipt.in_system_store {
             continue;
         }
-        let is_old = grace.is_zero() || older(&path, now, grace)?;
+        let noted = receipt.drv_path.as_ref();
+        let noted = noted.and_then(|drv| needed.last_used.get(drv));
+        let is_old = grace.is_zero()
+            || older(&path, now, grace)? && noted.is_none_or(|used| is_older(*used, now, grace));
         if since && is_old && !needed.has(root, &receipt) {
             due.receipts.push((path, receipt.to_string()));
         } else {

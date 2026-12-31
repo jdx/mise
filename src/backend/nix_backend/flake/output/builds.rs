@@ -575,9 +575,11 @@ pub(in super::super::super) fn collect_local_builds(dry_run: bool, now: bool) ->
 }
 
 fn older(path: &Path, now: SystemTime, age: Duration) -> Result<bool> {
-    Ok(now
-        .duration_since(path.symlink_metadata()?.modified()?)
-        .is_ok_and(|elapsed| elapsed >= age))
+    Ok(is_older(path.symlink_metadata()?.modified()?, now, age))
+}
+
+fn is_older(time: SystemTime, now: SystemTime, age: Duration) -> bool {
+    now.duration_since(time).is_ok_and(|elapsed| elapsed >= age)
 }
 
 fn is_not_found(err: &jdx_err::Report) -> bool {

@@ -1030,10 +1030,12 @@ mise exec --flake --hook -- mise run test
 
 The next command with the same `--flake` uses the shell again if nothing that it
 depends on changed. As with [`[flake]`](#project-flake), it then evaluates,
-downloads, and checks nothing except that you trust the project. With `--hook`,
+downloads, and checks nothing except that you trust the project. A flake that depends
+on its whole folder or its Git revision is still evaluated each time, but if that
+gives the same shell, mise uses it as it is. With `--hook`,
 every command prepares the shell. What `--flake` prepares changes nothing for the
 project's `[flake]` or your prompt. It is kept until its flake is gone or no command
-used it for 7 days, and it makes room for the shells of `[flake]` first. If a
+used it for about 7 days, and it makes room for the shells of `[flake]` first. If a
 program of it stopped working, run `mise install` in the project, or in one whose
 `[flake]` selects a shell of that flake. The next command then checks all of the shell's files, unless the install did.
 

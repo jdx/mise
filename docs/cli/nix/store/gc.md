@@ -26,7 +26,8 @@ every output of `mise nix build` without an --out-link, even one that was
 just built, but not those of mise versions that kept no record of them. A
 tool or an old local build that you want back is downloaded or built again.
 Use --now --dry-run first to list packages with their sizes, and builds
-without. If a package is damaged, it only counts the packages.
+without. Downloads that only flakes used are listed by what needed them, with
+one total size. If a package is damaged, it only counts the packages.
 
 Also removes and lists build outputs that nothing used for seven days, what
 only building a `nix:` tool needed, and the sources and tools that mise kept
@@ -56,7 +57,7 @@ Count what could be reclaimed
 mise nix store gc --dry-run
 ```
 
-List what would go, with the sizes of packages
+List what would go, and the size of the packages
 
 ```
 mise nix store gc --now --dry-run
