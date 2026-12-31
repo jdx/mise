@@ -36,6 +36,10 @@ pub async fn run(
         !sandbox || cfg!(target_os = "linux"),
         "sandboxed Nix apps require Linux"
     );
+    if sandbox {
+        super::ensure_enabled()?;
+        super::sandbox::check()?;
+    }
     build::with_selection(
         config,
         request,

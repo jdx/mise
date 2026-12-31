@@ -872,7 +872,8 @@ struct Evaluation {
     profile: ClosureProfile,
     build_import: Vec<String>,
     local_builds: bool,
-    /// Whether the result needs the sandbox. If that doesn't work here, no input is downloaded.
+    /// Whether the result starts the sandbox in any case. If that doesn't work here, no input is
+    /// downloaded.
     sandboxed: bool,
     grants: Option<shallow::Grants>,
 }
@@ -926,7 +927,13 @@ fn evaluate_project<T, A>(
         "the flake input cache must be outside the project"
     );
     let cache = cache::Cache::new(cache_dir)?;
-    let verify_inputs = || inputs::fetch_for(&root, &cache, Settings::get().offline(), sandboxed);
+    if sandboxed {
+        sandbox::check()?;
+    }
+    let verify_inputs = || {
+        inputs::fetch(&root, &cache, Settings::get().offline())
+            .wrap_err("verifying locked flake inputs")
+    };
     // Sources the evaluated code locks itself (fetchTarball, fetchTree),
     // as pure Nix allows. Unlocked fetches stay refused. The same trees
     // are planned with any local build of this selection.

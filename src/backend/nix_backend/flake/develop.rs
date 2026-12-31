@@ -375,12 +375,15 @@ impl Session<'_> {
     /// keeps its inputs, and whether the plan is over the user's /nix/store.
     /// Only plans over the runtime store can run in place in the user's
     /// /nix/store. Local builds keep their own generation stores.
+    ///
+    /// Every shell with a plan starts the sandbox, so this fails if that doesn't work here.
     fn plan<R: Read>(
         &self,
         client: &Client,
         offline: bool,
         fetch: impl Fn(&str) -> io::Result<R> + Sync,
     ) -> Result<(jdix_nix_build::DevShellPlan, Arc<runtime::Lease>, bool)> {
+        sandbox::check()?;
         let closure = &self.resolved.closure;
         let key = format!("shell:{}", closure.drv_path);
         let cache = Runtime::open(self.root, &key)?;
@@ -442,7 +445,6 @@ impl Session<'_> {
                     } else {
                         cache
                     };
-                sandbox::check()?;
                 // Substitute first, as Nix does: a fully signed shell needs
                 // no local pin. Fall back to local builds only after the
                 // signed cache definitely lacks an input.
