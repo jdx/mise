@@ -824,6 +824,8 @@ mise shell --unset --flake  # back to what the project selects
 - A prepared shell keeps its inputs on disk until its flake is gone or nothing
   used it for 30 days. If you prepare more shells than mise has room for, the
   ones that were prepared earlier can need another `mise install`.
+- If you move mise's Nix folder or remove packages from it, commands prepare the shell again,
+  and the prompt says that it is not prepared.
 - Some flakes read or list a whole directory, such as `src = ./.`, or read their
   own Git revision. Commands compare the whole source for those on every run, and
   evaluate the flake again if it changed. The prompt can miss changes there. It
