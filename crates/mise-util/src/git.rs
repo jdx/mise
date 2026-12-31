@@ -955,14 +955,16 @@ fn library_path_for_git() -> Option<String> {
 /// it has none. The system's `git` can fail with their libraries. Those in `roots` are mise's own.
 /// Others stay if they are in `before`, the value from before mise changed the environment.
 fn libraries_for_git(value: &str, before: &str, roots: &[PathBuf]) -> Option<String> {
+    // The loader of glibc takes both.
+    let separators = [':', ';'];
     let is_added = |entry: &&str| {
         roots.iter().any(|root| Path::new(entry).starts_with(root))
             || (Path::new(entry).starts_with("/nix/store")
-                && !before.split(':').any(|b| b == *entry))
+                && !before.split(separators).any(|b| b == *entry))
     };
-    value.split(':').find(is_added)?;
+    value.split(separators).find(is_added)?;
     // An empty entry is the current folder. A shell can leave one behind.
-    let kept = value.split(':').filter(|e| !e.is_empty() && !is_added(e));
+    let kept = (value.split(separators)).filter(|e| !e.is_empty() && !is_added(e));
     Some(kept.collect::<Vec<_>>().join(":"))
 }
 

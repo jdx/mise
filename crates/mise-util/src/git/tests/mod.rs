@@ -779,7 +779,7 @@ fn a_sparse_checkout_is_told_from_the_config_files_and_the_index() {
 #[test]
 fn git_gets_no_libraries_that_a_flake_shell_or_env_added() {
     let roots = [PathBuf::from("/home/me/.mpkg")];
-    let git = |value, before| libraries_for_git(value, before, &roots);
+    let git = |value: &str, before: &str| libraries_for_git(value, before, &roots);
     let own = "/home/me/.mpkg/runtime/l/00/r/A-zlib/lib";
     let store = "/nix/store/a-zlib/lib";
     // Nothing of a Nix package: mise doesn't touch the value, not even an empty entry.
@@ -801,4 +801,11 @@ fn git_gets_no_libraries_that_a_flake_shell_or_env_added() {
     // The user had this one before.
     assert_eq!(git(store, store), None);
     assert_eq!(git(&format!("{own}:{store}"), store).unwrap(), store);
+    // The loader also takes a semicolon.
+    let mixed = format!("{own};/opt/oracle;{store}");
+    assert_eq!(git(&mixed, "").unwrap(), "/opt/oracle");
+    let before = format!("/opt/oracle;{store}");
+    assert_eq!(git(&before, &before), None);
+    let kept = format!("/opt/oracle:{store}");
+    assert_eq!(git(&mixed, &before).unwrap(), kept);
 }
