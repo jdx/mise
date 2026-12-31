@@ -27,6 +27,10 @@ pub(super) struct Termux {
     prefix: PathBuf,
     /// `~/.termux/shell`
     link: PathBuf,
+    /// Before termux-tools 1.48, `login` starts a linked shell that belongs to
+    /// the app's group, where later ones ask for a file they can execute.
+    /// They also differ in what a relative link is relative to.
+    checks_group: bool,
 }
 
 /// What is at `~/.termux/shell`.
@@ -56,13 +60,12 @@ impl Termux {
             .filter(|prefix| !prefix.is_empty())
             .map_or_else(|| PathBuf::from(DEFAULT_PREFIX), PathBuf::from);
         let login = std::fs::read(prefix.join("bin/login")).ok()?;
-        login
-            .windows(LINK.len())
-            .any(|bytes| bytes == LINK.as_bytes())
-            .then(|| Self {
-                prefix,
-                link: home.join(LINK),
-            })
+        let has = |text: &str| login.windows(text.len()).any(|b| b == text.as_bytes());
+        has(LINK).then(|| Self {
+            prefix,
+            link: home.join(LINK),
+            checks_group: has("-G ~/.termux/shell"),
+        })
     }
 
     pub(super) fn prompt(&self, shell: &str) -> String {
@@ -94,9 +97,6 @@ impl Termux {
     }
 
     pub(super) fn apply(&self, request: &LoginShellRequest, dry_run: bool) -> Result<()> {
-        let Some(shell) = self.resolve(request) else {
-            return super::apply_unresolved(request, dry_run);
-        };
         let link = self.link()?;
         if link == Link::Unexpected {
             bail!(
@@ -104,6 +104,9 @@ impl Termux {
                 display_path(&self.link)
             );
         }
+        let Some(shell) = self.resolve(request) else {
+            return super::apply_unresolved(request, dry_run);
+        };
         let problem = self.problem_with(Path::new(&shell));
         let dir = self.link.parent().expect("the link is below home");
         if dry_run {
@@ -169,11 +172,61 @@ impl Termux {
     fn current(&self) -> Result<PathBuf> {
         Ok(match self.link()? {
             Link::Unexpected => self.link.clone(),
-            // Termux's versions disagree about what this is relative to
-            Link::To(target) if target.is_relative() => target,
-            Link::To(target) if super::account_can_execute(&target) => target,
-            Link::To(_) | Link::Missing => self.default_shell(),
+            Link::To(target) => {
+                let target = self.link_base().join(target);
+                let starts = if self.checks_group {
+                    self.has_app_group(&target)
+                } else {
+                    super::account_can_execute(&target)
+                };
+                if starts { target } else { self.default_shell() }
+            }
+            Link::Missing => self.default_shell(),
         })
+    }
+
+    /// What a relative link is relative to for `login`: its own directory, or
+    /// since termux-tools 1.48 the directory a session starts in, which is
+    /// home by default.
+    fn link_base(&self) -> &Path {
+        let dir = self.link.parent().expect("the link is below home");
+        if self.checks_group {
+            dir
+        } else {
+            dir.parent().expect("~/.termux is below home")
+        }
+    }
+
+    /// Whether `path` belongs to the group of the app, which is the one that
+    /// Termux's own files have. mise's own group is another when it is root.
+    fn has_app_group(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let group = |path: &Path| std::fs::metadata(path).ok().map(|m| m.gid());
+        group(path).is_some_and(|gid| group(&self.prefix.join("bin/login")) == Some(gid))
+    }
+
+    /// Whether `path` is `~/.termux/shell`, or a link that leads through it.
+    fn leads_through_link(&self, path: &Path) -> bool {
+        // directories on the way can be links too
+        let place = |path: &Path| {
+            let dir = path.parent()?.canonicalize().ok()?;
+            Some(dir.join(path.file_name()?))
+        };
+        let Some(link) = place(&self.link) else {
+            return false;
+        };
+        let mut path = path.to_path_buf();
+        // as many links as Linux follows
+        for _ in 0..40 {
+            if place(&path).as_ref() == Some(&link) {
+                return true;
+            }
+            let Ok(target) = std::fs::read_link(&path) else {
+                return false;
+            };
+            path = path.parent().unwrap_or(Path::new("/")).join(target);
+        }
+        false
     }
 
     /// What `login` starts without a link, in its order.
@@ -185,11 +238,23 @@ impl Termux {
             .unwrap_or_else(|| PathBuf::from("/system/bin/sh"))
     }
 
-    /// Why Termux could not start `shell`, if it couldn't.
+    /// Why Termux could not start `shell` through the link, if it couldn't.
     fn problem_with(&self, shell: &Path) -> Option<String> {
+        if self.leads_through_link(shell) {
+            return Some(format!(
+                "{} is the link that names the login shell, not a shell",
+                shell.display()
+            ));
+        }
         if !super::account_can_execute(shell) {
             return Some(format!(
                 "{} is not a file that you can execute",
+                shell.display()
+            ));
+        }
+        if self.checks_group && !self.has_app_group(shell) {
+            return Some(format!(
+                "{} belongs to another group, and this version of Termux starts only a shell that belongs to your own",
                 shell.display()
             ));
         }
@@ -213,6 +278,15 @@ mod tests {
 
     impl Phone {
         fn new() -> Self {
+            Self::with_login("SHELL_FILE=~/.termux/shell\n")
+        }
+
+        /// With the check of termux-tools before 1.48.
+        fn old() -> Self {
+            Self::with_login("if [ -G ~/.termux/shell ]; then\n")
+        }
+
+        fn with_login(login: &str) -> Self {
             let root = tempfile::tempdir().unwrap();
             let bin = root.path().join("usr/bin");
             std::fs::create_dir_all(&bin).unwrap();
@@ -220,7 +294,7 @@ mod tests {
             for shell in ["bash", "sh", "fish"] {
                 executable(&bin.join(shell), "");
             }
-            executable(&bin.join("login"), "SHELL_FILE=~/.termux/shell\n");
+            executable(&bin.join("login"), login);
             let termux = Termux::at(
                 Some(root.path().join("usr").into()),
                 &root.path().join("home"),
@@ -326,6 +400,64 @@ mod tests {
     }
 
     #[test]
+    fn test_status_follows_a_relative_link_as_login_does() {
+        for (phone, target) in [
+            (Phone::new(), "home/fish"),
+            (Phone::old(), "home/.termux/fish"),
+        ] {
+            let bash = phone.path("usr/bin/bash");
+            phone.link_to("fish");
+            // nothing is there, so login starts the default
+            assert_eq!(phone.status(&bash).state, LoginShellState::Set);
+            executable(Path::new(&phone.path(target)), "");
+            assert_eq!(phone.status(&bash).state, differs(&phone.path(target)));
+        }
+    }
+
+    #[test]
+    fn test_old_login_starts_only_a_shell_of_its_group() {
+        let phone = Phone::old();
+        let fish = phone.path("usr/bin/fish");
+        phone.termux.apply(&request(&fish), false).unwrap();
+        assert_eq!(phone.status(&fish).state, LoginShellState::Set);
+        // the system's shell is root's, unless the tests are too
+        if !phone.termux.has_app_group(Path::new("/bin/sh")) {
+            let err = phone.termux.apply(&request("/bin/sh"), false).unwrap_err();
+            assert!(err.to_string().contains("another group"), "{err}");
+            assert_eq!(phone.target(), fish);
+            std::fs::remove_file(&phone.termux.link).unwrap();
+            phone.link_to("/bin/sh");
+            assert_eq!(
+                phone.status("/bin/sh").state,
+                differs(&phone.path("usr/bin/bash"))
+            );
+        }
+        let phone = Phone::new();
+        phone.termux.apply(&request("/bin/sh"), false).unwrap();
+        assert_eq!(phone.status("/bin/sh").state, LoginShellState::Set);
+    }
+
+    #[test]
+    fn test_apply_never_links_the_link_to_itself() {
+        let phone = Phone::new();
+        let fish = phone.path("usr/bin/fish");
+        phone.link_to(&fish);
+        symlink("home", phone.path("home-link")).unwrap();
+        symlink("home/.termux/shell", phone.path("indirect")).unwrap();
+        for shell in ["home/.termux/shell", "home-link/.termux/shell", "indirect"] {
+            let request = request(&phone.path(shell));
+            let err = phone.termux.apply(&request, false).unwrap_err();
+            assert!(err.to_string().contains("names the login shell"), "{err}");
+            assert_eq!(phone.target(), fish);
+        }
+        // another link to the shell is fine, as in mise's installs
+        symlink("usr/bin/fish", phone.path("latest")).unwrap();
+        let latest = phone.path("latest");
+        phone.termux.apply(&request(&latest), false).unwrap();
+        assert_eq!(phone.target(), latest);
+    }
+
+    #[test]
     fn test_apply_creates_the_link() {
         let phone = Phone::new();
         // a shell installed by mise, outside the prefix
@@ -375,8 +507,10 @@ mod tests {
             differs(&phone.path("home/.termux/shell"))
         );
         for dry_run in [true, false] {
-            let err = phone.termux.apply(&request(&fish), dry_run).unwrap_err();
-            assert!(err.to_string().contains("is not a symlink"), "{err}");
+            for shell in [&*fish, "mise-test-termux-shell"] {
+                let err = phone.termux.apply(&request(shell), dry_run).unwrap_err();
+                assert!(err.to_string().contains("is not a symlink"), "{err}");
+            }
         }
         assert_eq!(std::fs::read_to_string(link).unwrap(), "my wrapper");
 
