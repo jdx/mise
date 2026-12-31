@@ -327,6 +327,13 @@ impl DepsUpgrade {
         if pr.is_some() {
             mise_util::sandbox::hide_environment_from_children()?;
         }
+        // Before anything is updated, as it fails on a table this mise cannot read.
+        let release_notes = match pr {
+            Some(_) => Some(crate::cli::upgrade_groups::release_notes(
+                &*Config::get().await?,
+            )?),
+            None => None,
+        };
         // A preview, or a run that already wrote its edits, has nothing left.
         let prepared = match all {
             true => Some(self.prepare_all().await?),
@@ -377,7 +384,7 @@ impl DepsUpgrade {
             published: Default::default(),
             automerge: false,
             automerge_breaking: false,
-            release_notes: None,
+            release_notes,
         };
         crate::cli::upgrade_pr::run(&opts, async { Ok(()) })
             .await
