@@ -410,9 +410,31 @@ is "$(MISE_STATE_DIR=$PWD/../fonts-state mise exec -- printenv FONTCONFIG_FILE)"
 export FONTCONFIG_PATH=/own; prompt; is "${FONTCONFIG_FILE-none}" none
 unset FONTCONFIG_PATH; prompt; is "${FONTCONFIG_FILE-none}" "$fonts"
 cd ../outside; prompt; is "${FONTCONFIG_FILE-none}" none
+# A mise in a command with this shell can't compose it again, so it keeps the fonts, unless
+# somebody there chose others.
+inner() { (cd ../fonts && MISE_FLAKE="$project" mise "$@" 2>"$messages"); }
+nested="mise x -- printenv FONTCONFIG_FILE || echo none"
+is "$(inner x -- sh -c "$nested")" "$fonts"
+is "$(inner x -- mise x -- sh -c "$nested")" "$fonts"
+is "$(inner run nested)" "$fonts"
+is "$(inner x -- sh -c "FONTCONFIG_PATH=/own $nested")" none
+is "$(inner x -- sh -c "FONTCONFIG_FILE=/own.conf $nested")" /own.conf
+is "$(inner x -- sh -c "cd own; $nested")" /own.conf
+is "$(inner x -- sh -c "cd off; $nested")" none
+is "$(FONTCONFIG_FILE=/own.conf inner x -- sh -c "$nested")" /own.conf
+is "$(inner x --no-flake -- sh -c "$nested")" none
+# Not if a tool around it brought them.
 rm -r "$packages"
+is "$(inner x -- sh -c "$nested")" none
 SH
+  mkdir -p ../fonts/{own,off}
+  printf '[tasks.nested]\nrun = "mise x -- printenv FONTCONFIG_FILE || echo none"\n' >../fonts/mise.toml
+  printf '[env]\nFONTCONFIG_FILE = "/own.conf"\n' >../fonts/own/mise.toml
+  printf '[env]\nFONTCONFIG_FILE = false\n' >../fonts/off/mise.toml
+  fonts_trusted=$MISE_TRUSTED_CONFIG_PATHS
+  MISE_TRUSTED_CONFIG_PATHS=$project:$(cd ../fonts && pwd -P)
   in_shells
+  MISE_TRUSTED_CONFIG_PATHS=$fonts_trusted
 fi
 
 if command -v fish >/dev/null; then

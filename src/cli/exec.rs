@@ -627,7 +627,11 @@ impl Exec {
         // A nested mise cannot compose an explicit flake shell again, so it
         // inherits the shell's values rather than undoing them.
         let pristine = match ts.explicit_flake() {
-            Some(layer) => std::borrow::Cow::Owned(layer.over(&env::PRISTINE_ENV)?),
+            Some(layer) => {
+                let mut pristine = layer.over(&env::PRISTINE_ENV)?;
+                fallbacks.pass_on(layer, &mut pristine);
+                std::borrow::Cow::Owned(pristine)
+            }
             None => std::borrow::Cow::Borrowed(&*env::PRISTINE_ENV),
         };
         let serialized = child_env_diff(&pristine, &env_remove, &env);

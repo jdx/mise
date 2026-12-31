@@ -340,6 +340,9 @@ impl TaskExecutor {
         }
         let mut fallbacks = toolset.nixpkgs_fallbacks(config);
         fallbacks.decide(&mut env, &mut env_remove);
+        if let Some(layer) = &self.context_builder.flake {
+            fallbacks.pass_on(layer, pristine.to_mut());
+        }
         let env_for_diff = self.env_for_nested_mise_diff(&env, &nested_mise_diff_exclude_keys);
         if let Ok(serialized) = EnvDiff::from_final_env(&pristine, &env_for_diff).serialize() {
             env.insert("__MISE_DIFF".into(), serialized);

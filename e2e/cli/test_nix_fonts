@@ -75,7 +75,16 @@ for choice in 'FONTCONFIG_FILE = "/own.conf"' 'FONTCONFIG_FILE = false' 'FONTCON
   [[ $choice != *own.conf* ]] || expected=/own.conf
   assert "mise -C with x -- sample" "fonts $expected"
 done
+# The project takes back what the user chose. The variable itself stays off.
+{ cat plain.toml && printf '[env]\nFONTCONFIG_PATH = false\n'; } >with/mise.toml
+assert "FONTCONFIG_PATH=/old mise -C with x -- sample" "fonts $conf"
+assert "FONTCONFIG_PATH=/old mise -C with x -- printenv FONTCONFIG_PATH || echo none" "none"
+{ cat plain.toml && printf '[env]\nFONTCONFIG_PATH = false\nFONTCONFIG_FILE = false\n'; } >with/mise.toml
+assert "FONTCONFIG_PATH=/old mise -C with x -- sample" "fonts none"
 cp plain.toml with/mise.toml
+
+# A mise in a command doesn't keep it from a tool around it.
+assert "mise -C with x -- mise -C ../without x -- jq" "fonts none"
 
 # At the prompt it comes and goes with the tool, and after a change by the user.
 cat >steps.sh <<'SH'

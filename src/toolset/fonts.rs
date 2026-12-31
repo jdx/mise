@@ -14,7 +14,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use super::certificates::{Fallback, Variable};
-use crate::env;
+use crate::env_diff::EnvMap;
 use mise_util::env::{FONTCONFIG_FILE, FONTCONFIG_PATH, NIX_FONTS, is_own_fonts};
 
 /// The variables with which the user chooses the configuration.
@@ -27,14 +27,15 @@ static FONTS: Variable = Variable {
     name: FONTCONFIG_FILE,
     chosen_by: &CHOSEN_BY,
     is_own: is_own_fonts,
-    // jdix doesn't set it.
-    keep: |_| None,
+    // From a mise around this one, see [pass_on]. The file can be gone since.
+    keep: |_| needs_file().then(own_file).flatten(),
 };
 
-/// `packages`: those of the active tools and shell. They are only asked for if needed.
+/// `packages`: those of the active tools and shell. They are only asked for if needed. What
+/// the user or the project chose is known later, and then the file isn't named.
 pub(super) fn fallback(packages: impl Iterator<Item = PathBuf>) -> Fallback {
     let file = || {
-        if !needs_file() || is_chosen() {
+        if !needs_file() {
             return None;
         }
         let found = Found::among(packages)?;
@@ -63,13 +64,21 @@ pub(super) fn inherited_from_mise(key: &str) -> bool {
     key == FONTCONFIG_FILE && FONTS.is_inherited_from_mise()
 }
 
-/// The caller chose something, so that no file is needed. What the project chooses is only
-/// known later.
-fn is_chosen() -> bool {
-    CHOSEN_BY.iter().any(|name| {
-        (env::PRISTINE_ENV.get(*name))
-            .is_some_and(|value| *name != FONTCONFIG_FILE || !is_own_fonts(OsStr::new(value)))
-    })
+/// [NIX_FONTS], if it is there.
+fn own_file() -> Option<&'static str> {
+    NIX_FONTS.to_str().filter(|_| has_file())
+}
+
+/// Puts mise's value into `baseline`, the environment that a mise in the child starts from.
+/// That one can't compose an explicit flake shell again and keeps its programs, so it has to
+/// keep the fonts too. `packages`: those of that shell alone, since that mise takes back what
+/// the tools around it brought.
+pub(super) fn pass_on(packages: impl Iterator<Item = PathBuf>, baseline: &mut EnvMap) {
+    if let Some(file) = NIX_FONTS.to_str()
+        && Found::among(packages).is_some()
+    {
+        baseline.insert(FONTCONFIG_FILE.into(), file.into());
+    }
 }
 
 const FONT: &str = "DejaVuSans.ttf";
@@ -138,11 +147,13 @@ fn provide(file: &Path, found: &Found) -> io::Result<()> {
 
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::NotFound)?;
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644));
-    let mut pending = builder.tempfile_in(dir)?;
+    let mut pending = tempfile::NamedTempFile::new_in(dir)?;
     pending.write_all(bytes)?;
+    // Other users of the Mac may run the programs too.
+    #[cfg(unix)]
+    pending
+        .as_file()
+        .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
     pending.persist(path)?;
     Ok(())
 }
@@ -248,6 +259,23 @@ mod tests {
         ] {
             assert_eq!(among(names), None, "{names:?}");
         }
+    }
+
+    #[test]
+    fn a_mise_in_an_explicit_shell_keeps_the_fonts_that_the_shell_needs() {
+        let after = |package: &str| {
+            let mut baseline = EnvMap::new();
+            pass_on([Path::new("/r").join(package)].into_iter(), &mut baseline);
+            baseline
+        };
+        let file = NIX_FONTS.to_str().unwrap();
+        assert_eq!(after("C-fontconfig-2.18.3-lib")[FONTCONFIG_FILE], file);
+        // Only a tool around it brought the library.
+        assert_eq!(after("C-hello-2.12"), EnvMap::new());
+        // The value is mise's own there, not a choice, and stays while the file does.
+        assert!(is_own_fonts(OsStr::new(file)));
+        let kept = needs_file() && has_file();
+        assert_eq!((FONTS.keep)(file), kept.then_some(file));
     }
 
     #[test]

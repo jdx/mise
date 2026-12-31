@@ -3,8 +3,10 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use super::flake_layer::FlakeEnv;
 use super::{certificates, fonts};
 use crate::env_diff::EnvMap;
+use mise_util::env::FONTCONFIG_FILE;
 
 /// mise's own values in the environment of one child.
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +46,14 @@ impl Fallbacks {
             env.remove(name);
         }
         env
+    }
+
+    /// Adds to `baseline`, the environment that a mise in the child starts from, what the
+    /// programs of the explicit flake shell `shell` need, as far as this set it.
+    pub fn pass_on(&self, shell: &FlakeEnv, baseline: &mut EnvMap) {
+        if self.supplied().any(|name| name == FONTCONFIG_FILE) {
+            fonts::pass_on(shell.packages().into_iter(), baseline);
+        }
     }
 
     fn supplied(&self) -> impl Iterator<Item = &'static str> {
