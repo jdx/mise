@@ -3187,6 +3187,51 @@ fn inspect_paths(
     files: &mut [ManagedFileRequest],
     directories: &mut [ManagedDirectoryRequest],
 ) -> Result<()> {
+    inspect_present_paths(files, directories)?;
+    forget_what_is_replaced(files, directories);
+    Ok(())
+}
+
+/// Count everything below a link or file that a declared directory replaces as
+/// missing. What was found there goes away with it, so the new directory needs
+/// each entry again, even one that matched.
+fn forget_what_is_replaced(
+    files: &mut [ManagedFileRequest],
+    directories: &mut [ManagedDirectoryRequest],
+) {
+    let replaced: Vec<PathBuf> = directories
+        .iter()
+        .filter(|directory| {
+            directory.state == ManagedState::Present
+                && directory.replace
+                && matches!(
+                    &directory.inspection,
+                    Some(PathInspection::Present { kind, .. })
+                        if *kind != ManagedPathKind::Directory
+                )
+        })
+        .map(|directory| directory.path.clone())
+        .collect();
+    let is_replaced = |path: &Path| {
+        path.ancestors()
+            .skip(1)
+            .any(|parent| replaced.iter().any(|replaced| replaced == parent))
+    };
+    for file in files.iter_mut().filter(|file| is_replaced(&file.path)) {
+        file.inspection = Some(PathInspection::Missing);
+    }
+    for directory in directories
+        .iter_mut()
+        .filter(|directory| is_replaced(&directory.path))
+    {
+        directory.inspection = Some(PathInspection::Missing);
+    }
+}
+
+fn inspect_present_paths(
+    files: &mut [ManagedFileRequest],
+    directories: &mut [ManagedDirectoryRequest],
+) -> Result<()> {
     enum Target {
         File(usize),
         Directory(usize),
@@ -7262,6 +7307,39 @@ mod tests {
         let notifications = pending_notifications(&[changed, unsafe_change], &[]).unwrap();
         assert!(notifications.contains("example"));
         assert!(!notifications.contains("ignored"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_directory_replaces_is_missing_below_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (real, top) = (temp.path().join("real"), temp.path().join("top"));
+        fs::create_dir_all(real.join("directory")).unwrap();
+        fs::write(real.join("file"), "content").unwrap();
+        fs::set_permissions(real.join("file"), fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&real, &top).unwrap();
+
+        let path = |name: &str| top.join(name).to_string_lossy().into_owned();
+        let mut files = [
+            file(&path("file"), ManagedState::Present),
+            file(&path("absent"), ManagedState::Absent),
+        ];
+        let mut directories = [
+            directory(&top.to_string_lossy(), ManagedState::Present),
+            directory(&path("directory"), ManagedState::Present),
+        ];
+        for (replace, action) in [
+            (false, ResourceAction::Noop),
+            (true, ResourceAction::Create),
+        ] {
+            directories[0].replace = replace;
+            inspect_requests(&mut files, &mut directories).unwrap();
+            assert_eq!(files[0].plan().unwrap().action, action);
+            assert_eq!(directories[1].plan().unwrap().action, action);
+            assert_eq!(files[1].plan().unwrap().action, ResourceAction::Noop);
+        }
     }
 
     #[cfg(target_os = "linux")]

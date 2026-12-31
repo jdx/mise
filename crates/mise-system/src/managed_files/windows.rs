@@ -287,7 +287,8 @@ fn walk(path: &Path) -> Result<Walk> {
             directory = next;
             held.push(handle);
         } else {
-            bail!("{} is not a directory", next.display());
+            return Err(io::Error::from(io::ErrorKind::NotADirectory))
+                .wrap_err_with(|| format!("failed to open directory {}", next.display()));
         }
     }
     Ok(Walk {
@@ -702,10 +703,11 @@ fn edit_block(
 }
 
 fn set_file_security(path: &Path, owner: Option<&str>, acl: Option<&Acl>) -> Result<()> {
-    let security = resolve(owner, acl, false)?;
+    let mut security = resolve(owner, acl, false)?;
     let (parent, name) = Parent::of(path)?;
-    let Some(entry) = open_existing(&parent.directory.join(name), security_access(&security))?
-    else {
+    let target = parent.directory.join(name);
+    leave_out_current_owner(&target, &mut security)?;
+    let Some(entry) = open_existing(&target, security_access(&security))? else {
         bail!("{} does not exist", path.display());
     };
     if entry.kind != ManagedPathKind::File {
@@ -716,6 +718,19 @@ fn set_file_security(path: &Path, owner: Option<&str>, acl: Option<&Acl>) -> Res
     }
     set_security(&entry.file, &security)
         .wrap_err_with(|| format!("failed to set permissions on file {}", path.display()))
+}
+
+/// Leave out the owner that `path` has already, since setting it takes a right that the user may
+/// lack.
+fn leave_out_current_owner(path: &Path, security: &mut DesiredSecurity) -> Result<()> {
+    if security.owner.is_some()
+        && let Some(entry) = open_existing(path, 0)?
+    {
+        security
+            .owner
+            .take_if(|owner| entry.security.owner() == Some(&*owner));
+    }
+    Ok(())
 }
 
 /// The access a handle needs for [`set_security`].
@@ -731,7 +746,7 @@ fn create_directory(
     acl: Option<&Acl>,
     replace: bool,
 ) -> Result<()> {
-    let security = resolve(owner, acl, true)?;
+    let mut security = resolve(owner, acl, true)?;
     if let Some(parent) = path.parent() {
         Parent::create(parent)
             .wrap_err_with(|| format!("failed to create directory {}", parent.display()))?;
@@ -755,6 +770,7 @@ fn create_directory(
         .wrap_err_with(|| format!("failed to create directory {}", path.display()))?;
     }
     drop(existing);
+    leave_out_current_owner(&target, &mut security)?;
     let Some(entry) = open_existing(&target, security_access(&security))? else {
         bail!("{} disappeared while it was being created", path.display());
     };
@@ -777,10 +793,18 @@ fn open_for_removal(path: &Path) -> Result<Option<(Parent, Entry)>> {
 }
 
 fn is_not_found(error: &jdx_err::Report) -> bool {
+    has_kind(error, io::ErrorKind::NotFound)
+}
+
+fn is_not_a_directory(error: &jdx_err::Report) -> bool {
+    has_kind(error, io::ErrorKind::NotADirectory)
+}
+
+fn has_kind(error: &jdx_err::Report, kind: io::ErrorKind) -> bool {
     error.chain().any(|error| {
         error
             .downcast_ref::<io::Error>()
-            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+            .is_some_and(|error| error.kind() == kind)
     })
 }
 
@@ -864,11 +888,15 @@ fn open_to_remove(path: &Path) -> Result<File> {
 pub(super) fn inspect_path(request: PrivilegedPathInspection) -> Result<PathInspection> {
     let path = validate_privileged_target(&request.path)?;
     let _privileges = BackupPrivileges::enable();
+    // Held until the target has been read, so that it is the one inside them.
+    let mut held = None;
     let target = match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) if request.check_parent_symlinks && is_elevated() => {
             match walk(parent) {
-                Ok(walk) if walk.missing.is_empty() => walk.directory.join(name),
+                Ok(walk) if walk.missing.is_empty() => held.insert(walk).directory.join(name),
                 Ok(_) => return Ok(PathInspection::Missing),
+                // As without administrator rights: there is nothing below a file.
+                Err(error) if is_not_a_directory(&error) => return Ok(PathInspection::Missing),
                 Err(error) => {
                     return match error
                         .chain()
@@ -888,6 +916,15 @@ pub(super) fn inspect_path(request: PrivilegedPathInspection) -> Result<PathInsp
     let Some(entry) = open_existing(&target, access)? else {
         return Ok(PathInspection::Missing);
     };
+    if let Some(walk) = &held {
+        // An empty directory can become a link while it is held.
+        let directory = walk.held.last().expect("a walk opens the root");
+        if final_path(&entry.file)?.parent() != Some(final_path(directory)?.as_path()) {
+            return Ok(PathInspection::UntrustedParent {
+                symlink: walk.directory.clone(),
+            });
+        }
+    }
     let content_matches =
         match &request.expected_content {
             Some(expected) if entry.kind == ManagedPathKind::File => Some(
@@ -1113,9 +1150,13 @@ pub(super) fn change_needs_elevation(
                         || !removable()?
                         || !allows(path, read)?)
             } else if same_kind {
-                let access = request.owner.as_ref().map_or(0, |_| WRITE_OWNER)
-                    | request.acl.as_ref().map_or(0, |_| WRITE_DAC);
-                !metadata_matches && (owner_refused()? || !allows(path, access)?)
+                let access = || -> Result<u32> {
+                    let mut security =
+                        resolve(request.owner.as_deref(), request.acl.as_ref(), true)?;
+                    leave_out_current_owner(path, &mut security)?;
+                    Ok(security_access(&security))
+                };
+                !metadata_matches && (owner_refused()? || !allows(path, access()?)?)
             } else {
                 // Replaced by a directory
                 owner_refused()?

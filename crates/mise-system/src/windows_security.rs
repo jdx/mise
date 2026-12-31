@@ -26,16 +26,15 @@ use windows_sys::Win32::Security::Authorization::{
     SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
-    ACL, AccessCheck, AdjustTokenPrivileges, CreatePrivateObjectSecurityEx,
+    ACL, AccessCheck, AdjustTokenPrivileges, CheckTokenMembership, CreatePrivateObjectSecurityEx,
     DACL_SECURITY_INFORMATION, DestroyPrivateObjectSecurity, DuplicateToken, GENERIC_MAPPING,
     GROUP_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
     LUID_AND_ATTRIBUTES, LookupAccountNameW, LookupAccountSidW, LookupPrivilegeValueW,
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, SEF_AVOID_OWNER_CHECK, SEF_AVOID_PRIVILEGE_CHECK,
     SEF_DACL_AUTO_INHERIT, SecurityIdentification, SidTypeAlias, SidTypeGroup, SidTypeUser,
-    SidTypeWellKnownGroup, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_ELEVATION,
-    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
-    UNPROTECTED_DACL_SECURITY_INFORMATION,
+    SidTypeWellKnownGroup, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    TOKEN_USER, TokenUser, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
@@ -219,26 +218,27 @@ impl Sid {
 
 /// Whether this process has administrator rights: run "as administrator", as a service with
 /// them, or over SSH as an administrator.
+///
+/// `TokenElevation` does not say so: it is also set for a service that runs as a standard user,
+/// for the privilege to impersonate that Windows gives every service.
 pub(crate) fn is_elevated() -> bool {
     static ELEVATED: OnceLock<bool> = OnceLock::new();
-    *ELEVATED.get_or_init(|| {
-        let Ok(token) = ProcessToken::open(TOKEN_QUERY) else {
-            return false;
-        };
-        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut length = 0;
-        // SAFETY: the buffer is a TOKEN_ELEVATION and its size is passed
-        let read = unsafe {
-            GetTokenInformation(
-                token.0,
-                TokenElevation,
-                (&raw mut elevation).cast(),
-                size_of::<TOKEN_ELEVATION>() as u32,
-                &mut length,
-            )
-        };
-        read != 0 && elevation.TokenIsElevated != 0
-    })
+    *ELEVATED.get_or_init(|| is_administrator().unwrap_or(false))
+}
+
+/// Whether the Administrators group counts for this process. It does not for an administrator
+/// who did not confirm the prompt that Windows shows.
+fn is_administrator() -> io::Result<bool> {
+    let text = wide(OsStr::new("S-1-5-32-544"))?;
+    let mut sid = null_mut();
+    // SAFETY: the text is NUL-terminated and `sid` receives the result
+    check(unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) })?;
+    let mut member = 0;
+    // SAFETY: the SID is valid, and no token stands for the one this process runs with
+    let checked = check(unsafe { CheckTokenMembership(null_mut(), sid, &mut member) });
+    // SAFETY: allocated by ConvertStringSidToSidW
+    unsafe { LocalFree(sid) };
+    checked.map(|()| member != 0)
 }
 
 struct ProcessToken(HANDLE);

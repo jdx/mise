@@ -629,7 +629,8 @@ fn names_stay_apart_where_case_matters() {
     let insensitive = temp.path().join("Insensitive");
     let sensitive = temp.path().join("Sensitive");
     fs::create_dir(&insensitive).unwrap();
-    fs::create_dir(&sensitive).unwrap();
+    // Setting the attribute takes full access, which the temporary directory may not give.
+    create_directory(&sensitive, None, Some(&acl()), false).unwrap();
     let handle = open_no_follow(&sensitive, 0x100 | READ_ATTRIBUTES, SHARE_ALL).unwrap();
     let information = FILE_CASE_SENSITIVE_INFO {
         Flags: FILE_CS_FLAG_CASE_SENSITIVE_DIR,
@@ -870,4 +871,88 @@ fn what_a_new_directory_replaces_is_not_judged() {
     for request in [&file, &removal] {
         assert!(!refused(request, &planned));
     }
+}
+
+#[test]
+fn an_owner_that_is_right_already_takes_no_right_to_change_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("directory");
+    let modify = Acl::from([(me(), AclAccess::Modify)]);
+    create_directory(&directory, None, Some(&modify), false).unwrap();
+    let file = directory.join("file");
+    let child = directory.join("child");
+    fs::write(&file, "content").unwrap();
+    fs::create_dir(&child).unwrap();
+    let _privileges = BackupPrivileges::enable();
+    for path in [&file, &child] {
+        let mut change = request(path, None);
+        change.directory = path == &child;
+        change.owner = Some(me());
+        change.acl = Some(acl());
+        let inspection = inspect_path(change.clone()).unwrap();
+        assert!(!change_needs_elevation(&change, &inspection, &Default::default()).unwrap());
+    }
+    set_file_security(&file, Some(&me()), Some(&acl())).unwrap();
+    create_directory(&child, Some(&me()), Some(&acl()), false).unwrap();
+    for path in [&file, &child] {
+        let security = security(path);
+        assert!(
+            security
+                .matches(Some(&me()), Some(&acl()), path == &child)
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn nothing_is_below_a_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("file");
+    fs::write(&file, "content").unwrap();
+    let inspection = inspect_path(request(&file.join("child"), None)).unwrap();
+    assert!(matches!(inspection, PathInspection::Missing));
+}
+
+#[test]
+fn one_run_fills_the_directory_that_replaces_a_link() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("real");
+    let top = temp.path().join("top");
+    fs::create_dir(&real).unwrap();
+    fs::write(real.join("file"), "content").unwrap();
+    junction::create(&real, &top).unwrap();
+    if fs::read_dir(&top).is_err() {
+        // Some logons do not follow links that a standard user made.
+        assert!(!is_elevated());
+        return;
+    }
+    let mut directory = declared_directory(&top, None);
+    directory.replace = true;
+    let mut file = ManagedFileRequest {
+        phase: Default::default(),
+        path: top.join("file"),
+        content: Some("content".to_string()),
+        owner: None,
+        group: None,
+        mode: None,
+        state: ManagedState::Present,
+        replace: false,
+        notify: vec![],
+        on_change: Default::default(),
+        origin: origin(),
+        rendered_empty: false,
+        block: None,
+        inspection: None,
+        acl: None,
+    };
+    let (files, directories) = (
+        std::slice::from_mut(&mut file),
+        std::slice::from_mut(&mut directory),
+    );
+    crate::managed_files::inspect_requests(files, directories).unwrap();
+    crate::managed_files::apply_labeled(files, directories, "test", &[], false, true, true)
+        .unwrap();
+    assert!(!fs::symlink_metadata(&top).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(top.join("file")).unwrap(), "content");
+    assert_eq!(names(&real), ["file"]);
 }
