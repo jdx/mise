@@ -215,7 +215,7 @@ deploys, and leaves every other file in the target alone:
 ```sh
 mv conf.d/20-old.conf conf.d/20-new.conf
 mise dot apply --prune --dry-run  # copies 20-new.conf, then: rm ~/.config/app/conf.d/20-old.conf
-mise dot apply --prune            # asks before it removes anything, unless you pass --yes
+mise dot apply --prune            # asks before it removes anything, unless you pass --yes or there is no terminal
 mise bootstrap --prune-dotfiles   # the same, as part of a bootstrap run
 ```
 
@@ -227,6 +227,8 @@ mise bootstrap --prune-dotfiles   # the same, as part of a bootstrap run
   counts as mise's.
 - A copy that changed since stays, and mise says so each time. `--force`, which
   also replaces [conflicting files](#conflicts), removes it.
+- A file that an [edit](/dotfiles/edits.html) in your config manages a part of
+  stays.
 - A symlink that mise recreated is removed as a link. A path that is reached
   through a linked directory stays.
 - A directory goes with its last file if mise created it.

@@ -277,6 +277,31 @@ echo '[dotfiles]' >mise.toml
 assert_succeed "mise dot apply --prune --yes"
 assert "cat $out/old" "old"
 
+# Nor does it matter which entry the file was unapplied through.
+setup unapplied_file
+assert_succeed "mise dot apply --yes"
+cat <<EOF2 >mise.toml
+[dotfiles]
+"~/unapplied_file/old" = { source = "tree/old", mode = "copy" }
+EOF2
+assert_succeed "mise dot unapply --yes $out/old"
+echo old >"$out/old"
+echo '[dotfiles]' >mise.toml
+assert_succeed "mise dot apply --prune --yes"
+assert "ls $out" "old"
+
+# A file that an active edit manages a part of stays, also when the edit found
+# nothing to change in the copy.
+setup edit_entry
+assert_succeed "mise dot apply --yes"
+cat <<EOF2 >mise.toml
+[dotfiles]
+"~/edit_entry/old/line" = { line = "old" }
+EOF2
+assert_succeed "mise dot apply --prune --yes"
+assert "ls $out" "old"
+assert "cat $out/old" "old"
+
 # `mise bootstrap --prune-dotfiles` does the same.
 setup bootstrap
 assert_succeed "mise bootstrap --only dotfiles --yes"

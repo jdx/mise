@@ -220,7 +220,7 @@ impl DotfilesStatus {
             })
             .collect();
         let mut json_orphans = vec![];
-        for record in system::dotfile_groups::orphaned(&all_files) {
+        for record in system::dotfile_groups::orphaned(&all_files, &all_edits) {
             for path in &record.paths {
                 if path.target.symlink_metadata().is_err()
                     || !system::target_filter::names_path(&path.target, &self.targets)

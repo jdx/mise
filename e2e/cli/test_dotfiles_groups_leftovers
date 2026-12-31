@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+
+# What `mise dot apply --prune` does with files a group no longer deploys.
+
+# A leftover copy that was edited stays known after more applies: each prune
+# reports it, and --force removes it.
+mkdir tree
+echo keep >tree/keep
+echo old >tree/old
+echo same >tree/name
+cat <<EOF2 >mise.toml
+[dotfile_groups.leftovers]
+root = "$PWD/tree"
+target = "~/leftovers"
+mode = "copy"
+EOF2
+assert_succeed "mise dot apply --yes"
+echo edited >"$HOME/leftovers/old"
+rm tree/old
+assert_succeed "mise dot apply --yes"
+assert_contains "mise dot status" "orphaned (changed since applied)"
+assert_contains "mise dot apply --prune --yes 2>&1" "~/leftovers/old changed since mise deployed it"
+assert_contains "mise dot apply --prune --yes 2>&1" "~/leftovers/old changed since mise deployed it"
+assert "cat ~/leftovers/old" "edited"
+assert_succeed "mise dot apply --prune --force --yes"
+assert_fail "test -e ~/leftovers/old"
+
+# A rename that changes only case is one file where the file system ignores it.
+mv tree/name tree/moving
+mv tree/moving tree/NAME
+assert_succeed "mise dot apply --prune --yes"
+assert "cat ~/leftovers/NAME" "same"
+
+# A file that an active edit manages a part of stays, also when the edit found
+# nothing to change in what the group had deployed.
+rm tree/keep
+echo >>mise.toml
+echo '[dotfiles]' >>mise.toml
+echo '"~/leftovers/keep/line" = { line = "keep" }' >>mise.toml
+assert_succeed "mise dot apply --prune --yes"
+assert "cat ~/leftovers/keep" "keep"

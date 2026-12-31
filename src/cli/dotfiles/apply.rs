@@ -33,8 +33,10 @@ use crate::system;
 /// with a directory source deployed but no active entry deploys now: files of a
 /// group that is no longer selected or declared, of an entry removed from its
 /// config file, and files that are no longer deployed because of a new `exclude`
-/// or a deleted or renamed source. Files that mise did not deploy, or that
-/// changed since, stay.
+/// or a deleted or renamed source. Files that mise has not recorded stay, and
+/// so do files that changed since, unless `--force` is given. A file that
+/// already matched its source when it was applied counts as recorded. When the
+/// source directory of a `copy` entry has no files, its copies stay.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example("mise dot apply", help = "Deploy every entry that is out of date"),
@@ -286,8 +288,9 @@ pub(crate) fn prune_orphans(
     super::ensure_prune_sees_every_group(config)?;
     let active = system::files::files_from_config(config)?;
     let opts = system::dotfile_groups::RemoveOpts { dry_run, force };
-    let orphaned = system::dotfile_groups::orphaned(&active);
-    let copies = system::copied_dirs::orphaned(config, &active);
+    let edits = system::edits::edits_from_config(config)?;
+    let orphaned = system::dotfile_groups::orphaned(&active, &edits);
+    let copies = system::copied_dirs::orphaned(config, &active, &edits);
     let present = orphaned
         .iter()
         .flat_map(|record| &record.paths)
@@ -309,13 +312,18 @@ pub(crate) fn prune_orphans(
         info!("files: prune skipped");
         return Ok(());
     }
-    for record in orphaned {
+    // again, since a source can be back by the time that the user agreed
+    for record in system::dotfile_groups::orphaned(&active, &edits) {
+        let record = record.among(&orphaned);
+        if record.paths.is_empty() {
+            continue;
+        }
         written.extend(system::dotfile_groups::remove_recorded(&record, &opts)?);
     }
     // after the groups, so a file that a group took over is gone already
-    for record in copies {
-        written.extend(system::copied_dirs::remove(&record, &opts)?);
-    }
+    written.extend(system::copied_dirs::remove(
+        config, &active, &edits, &copies, &opts,
+    )?);
     Ok(())
 }
 

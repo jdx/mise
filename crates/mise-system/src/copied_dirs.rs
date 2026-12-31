@@ -23,7 +23,8 @@ use mise_util::path::PathExt;
 use mise_util::{dirs, file};
 use serde::{Deserialize, Serialize};
 
-use crate::dotfile_groups::{self, RecordedPath, RemoveOpts};
+use crate::dotfile_groups::{self, Claimed, RecordedPath, RemoveOpts};
+use crate::edits::EditRequest;
 use crate::files::{self, FileMode, FileRequest};
 use crate::host::BootstrapConfig;
 use crate::merge_records::config_identity;
@@ -194,8 +195,8 @@ fn try_record(req: &FileRequest, picked: impl Fn(&RecordedPath) -> bool) -> Resu
     save(&record)
 }
 
-/// Forget the files of `req` that are gone after an unapply: one made there later is the user's,
-/// even with the same content.
+/// Forget the files of `req` that are gone after an unapply, whichever entry copied them: one made
+/// there later is the user's, even with the same content.
 pub(crate) fn forget_missing(req: &FileRequest) {
     if !records_dir().exists() {
         return;
@@ -204,9 +205,9 @@ pub(crate) fn forget_missing(req: &FileRequest) {
         let _lock = lock()?;
         for mut record in load_all() {
             let known = record.paths.len();
-            if record.target == req.target {
-                record.paths.retain(|path| !is_gone(&path.target));
-            }
+            record
+                .paths
+                .retain(|path| !path.target.starts_with(&req.target) || !is_gone(&path.target));
             if record.paths.len() != known {
                 save(&record)?;
             }
@@ -232,16 +233,25 @@ fn is_gone(path: &Path) -> bool {
 /// Nothing is returned for an entry when it is not certain what it deploys: its source is missing
 /// or empty, as an unmounted disk looks, or the config file that declared it is not loaded, as one
 /// of another project.
-pub fn orphaned(config: &dyn BootstrapConfig, active: &[FileRequest]) -> Vec<CopiedDir> {
+pub fn orphaned(
+    config: &dyn BootstrapConfig,
+    active: &[FileRequest],
+    edits: &[EditRequest],
+) -> Vec<CopiedDir> {
+    find(config, active, edits, |reason| warn!("files: {reason}"))
+}
+
+fn find(
+    config: &dyn BootstrapConfig,
+    active: &[FileRequest],
+    edits: &[EditRequest],
+    explain: impl Fn(String),
+) -> Vec<CopiedDir> {
     let mut records = load_all();
     if records.is_empty() {
         return vec![];
     }
-    let claimed = dotfile_groups::claimed_paths(active);
-    let claimed_ids = claimed
-        .iter()
-        .filter_map(|path| file_id(path))
-        .collect::<HashSet<_>>();
+    let claimed = dotfile_groups::claimed_paths(active).with_edits(edits);
     let loaded = config
         .bootstrap_config_maps()
         .into_iter()
@@ -255,16 +265,15 @@ pub fn orphaned(config: &dyn BootstrapConfig, active: &[FileRequest]) -> Vec<Cop
         .flat_map(|record| &record.paths)
         .map(|path| path.target.clone())
         .collect::<HashSet<_>>();
+    let elsewhere = Claimed::new(elsewhere);
     records.retain_mut(|record| {
         let root = record.target.clone();
         record.paths.retain(|path| {
             path.root == root
                 && is_beneath(&path.target, &root)
                 && path.is_file_or_link()
-                && !elsewhere.contains(&path.target)
-                && !dotfile_groups::is_claimed(path, &claimed)
-                // `Old` and `old` are one file where case is ignored
-                && file_id(&path.target).is_none_or(|id| !claimed_ids.contains(&id))
+                && !elsewhere.has(path)
+                && !claimed.has(path)
         });
         if record.paths.is_empty() {
             return false;
@@ -273,10 +282,10 @@ pub fn orphaned(config: &dyn BootstrapConfig, active: &[FileRequest]) -> Vec<Cop
             Certainty::Certain => true,
             Certainty::Inactive => false,
             Certainty::Unknown(reason) => {
-                warn!(
-                    "files: not pruning {}: {reason}",
+                explain(format!(
+                    "not pruning {}: {reason}",
                     record.target.display_user()
-                );
+                ));
                 false
             }
         }
@@ -407,19 +416,6 @@ fn is_beneath(path: &Path, root: &Path) -> bool {
             .any(|component| component == Component::ParentDir)
 }
 
-/// What tells the file or link at `path` from others, following nothing.
-#[cfg(unix)]
-fn file_id(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    Some((meta.dev(), meta.ino()))
-}
-
-#[cfg(windows)]
-fn file_id(path: &Path) -> Option<(u32, u64)> {
-    file::windows_file_id(path, false)
-}
-
 impl CopiedDir {
     fn path(&self) -> PathBuf {
         record_path(&self.target, &self.config)
@@ -434,31 +430,48 @@ impl CopiedDir {
     }
 }
 
-/// Remove the copies in `orphan` that still hold what mise wrote, or any with `force`, and the
-/// directories mise made that this empties. Others stay, with a warning, and stay recorded.
-/// Returns the removed paths.
-pub fn remove(orphan: &CopiedDir, opts: &RemoveOpts) -> Result<Vec<PathBuf>> {
+/// Remove the copies in `asked`, which [`orphaned`] returned, that still hold what mise wrote, or
+/// any with `force`, and the directories mise made that this empties. Others stay, with a warning,
+/// and stay recorded. Returns the removed paths.
+///
+/// What is orphaned is worked out again, since the user may have taken a while to agree: a source
+/// can be back by then, or another entry can have copied the file.
+pub fn remove(
+    config: &dyn BootstrapConfig,
+    active: &[FileRequest],
+    edits: &[EditRequest],
+    asked: &[CopiedDir],
+    opts: &RemoveOpts,
+) -> Result<Vec<PathBuf>> {
     if opts.dry_run {
-        dotfile_groups::remove_paths(&orphan.paths, None, opts)?;
+        for record in asked {
+            dotfile_groups::remove_paths(&record.paths, None, opts)?;
+        }
+        return Ok(vec![]);
+    }
+    if asked.is_empty() {
         return Ok(vec![]);
     }
     let _lock = lock()?;
-    // another mise may have released or written them while this one waited for an answer
-    let Some(mut stored) = read(&orphan.path())? else {
-        return Ok(vec![]);
-    };
-    let paths = orphan
-        .paths
-        .iter()
-        .filter(|path| stored.paths.contains(path))
-        .cloned()
-        .collect::<Vec<_>>();
-    let (removed, _) = dotfile_groups::remove_paths(&paths, None, opts)?;
-    stored
-        .paths
-        .retain(|path| !removed.contains(&path.target) && !is_gone(&path.target));
-    save(&stored)?;
-    Ok(removed)
+    let mut all_removed = vec![];
+    // it said before why it leaves something out
+    for mut orphan in find(config, active, edits, |_| {}) {
+        let file = orphan.path();
+        orphan.paths.retain(|path| {
+            asked
+                .iter()
+                .any(|record| record.path() == file && record.paths.contains(path))
+        });
+        let (removed, _) = dotfile_groups::remove_paths(&orphan.paths, None, opts)?;
+        if let Some(mut stored) = read(&file)? {
+            stored
+                .paths
+                .retain(|path| !removed.contains(&path.target) && !is_gone(&path.target));
+            save(&stored)?;
+        }
+        all_removed.extend(removed);
+    }
+    Ok(all_removed)
 }
 
 #[cfg(test)]
@@ -496,26 +509,43 @@ mod tests {
         assert!(!is_beneath(Path::new("/home/me/out/../precious"), root));
     }
 
-    /// A source renamed only in case is deployed to the file that is already there on a file
-    /// system that ignores case, so removing the old name would remove the new copy. A second hard
-    /// link stands in for the second name.
     #[test]
-    fn another_name_of_a_deployed_file_has_its_id() -> Result<()> {
+    fn a_copy_whose_source_is_back_when_the_user_agrees_stays() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let [old, new, other, link] = ["Old", "new", "other", "link"].map(|n| dir.path().join(n));
-        std::fs::write(&old, "x")?;
-        std::fs::write(&other, "x")?;
-        std::fs::hard_link(&old, &new)?;
-        assert_eq!(file_id(&old), file_id(&new));
-        assert_ne!(file_id(&old), file_id(&other));
-        // a link is told from what it leads to, so a retired link to a live copy can go
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&old, &link)?;
-            assert_ne!(file_id(&old), file_id(&link));
+        let [tree, out] = ["tree", "out"].map(|name| dir.path().join(name));
+        for (name, text) in [("keep", "keep"), ("old", "old")] {
+            file::create_dir_all(&tree)?;
+            file::create_dir_all(&out)?;
+            file::write(tree.join(name), text)?;
+            file::write(out.join(name), text)?;
         }
-        assert_eq!(file_id(&dir.path().join("missing")), None);
-        let _ = link;
+        let config = crate::test_host::config_with_file(
+            &dir.path().join("mise.toml"),
+            &format!("[dotfiles]\n{out:?} = {{ source = {tree:?}, mode = \"copy\" }}"),
+        );
+        let active = files::files_from_config(&*config)?;
+        let [req] = active.as_slice() else {
+            panic!("expected one entry, got {active:?}");
+        };
+        record_applied(req);
+        let opts = RemoveOpts {
+            dry_run: false,
+            force: false,
+        };
+        let ours = |found: Vec<CopiedDir>| {
+            let found = found.into_iter().filter(|record| record.target == out);
+            found.collect::<Vec<_>>()
+        };
+        file::remove_file(tree.join("old"))?;
+        let asked = ours(orphaned(&*config, &active, &[]));
+        assert_eq!(asked.len(), 1);
+        file::write(tree.join("old"), "old")?;
+        assert!(remove(&*config, &active, &[], &asked, &opts)?.is_empty());
+        assert!(out.join("old").exists());
+        file::remove_file(tree.join("old"))?;
+        let removed = remove(&*config, &active, &[], &asked, &opts)?;
+        assert_eq!(removed, [out.join("old")]);
+        assert!(out.join("keep").exists());
         Ok(())
     }
 }

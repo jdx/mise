@@ -1296,7 +1296,11 @@ pub(crate) fn record_applied<'a>(requests: impl IntoIterator<Item = &'a FileRequ
         record.paths.retain(|path| {
             !deployed.iter().any(|p| p.target == path.target)
                 && path.safe_to_remove()
-                && (!applied(path) || path.is_owned() || path.is_replaced_link())
+                && (!applied(path)
+                    || path.is_owned()
+                    || path.is_replaced_link()
+                    // edited since: `--prune` reports it, and `--force` removes it
+                    || path.digest.is_some() && path.is_file_or_link())
         });
         record.paths.extend(deployed);
         save_record(&record);
@@ -1337,13 +1341,13 @@ pub(crate) fn record_written(req: &FileRequest, written: &[PathBuf]) {
 ///
 /// A path an active entry deploys is never orphaned, whichever group
 /// recorded it: a declaration moved from one group to another keeps its
-/// file.
-pub fn orphaned(active: &[FileRequest]) -> Vec<GroupRecord> {
+/// file. Nor is one that an active edit manages a part of.
+pub fn orphaned(active: &[FileRequest], edits: &[EditRequest]) -> Vec<GroupRecord> {
     let records = load_records();
     if records.is_empty() {
         return vec![];
     }
-    let claimed = claimed_paths(active);
+    let claimed = claimed_paths(active).with_edits(edits);
     records
         .into_iter()
         // a declared group that failed to expand still owns its files
@@ -1351,7 +1355,7 @@ pub fn orphaned(active: &[FileRequest]) -> Vec<GroupRecord> {
         .filter_map(|mut record| {
             record
                 .paths
-                .retain(|path| !is_claimed(path, &claimed) && !path.is_replaced_link());
+                .retain(|path| !claimed.has(path) && !path.is_replaced_link());
             (!record.paths.is_empty()).then_some(record)
         })
         .collect()
@@ -1369,32 +1373,72 @@ pub fn without_claimed(record: &GroupRecord, active: &[FileRequest]) -> GroupRec
         paths: record
             .paths
             .iter()
-            .filter(|path| !is_claimed(path, &claimed))
+            .filter(|path| !claimed.has(path))
             .cloned()
             .collect(),
         ..record.clone()
     }
 }
 
-/// Whether `path` is one of the `claimed` paths, or a recreated link that one
-/// of them lies beneath: apply puts a directory in its place, and until then
-/// removing the link would take the way to that file along.
-pub(crate) fn is_claimed(path: &RecordedPath, claimed: &HashSet<PathBuf>) -> bool {
-    claimed.contains(&path.target)
-        || path.link_text.is_some()
-            && claimed
-                .iter()
-                .any(|target| target.starts_with(&path.target))
+/// The paths that active entries deploy, see [`claimed_paths`].
+pub(crate) struct Claimed {
+    paths: HashSet<PathBuf>,
+    ids: HashSet<FileId>,
+}
+
+impl Claimed {
+    pub(crate) fn new(paths: HashSet<PathBuf>) -> Self {
+        let ids = paths.iter().filter_map(|path| file_id(path)).collect();
+        Self { paths, ids }
+    }
+
+    /// With the files that `edits` manage a part of: one of them may be there
+    /// only because the edit found nothing to change in what mise had deployed.
+    pub(crate) fn with_edits(mut self, edits: &[EditRequest]) -> Self {
+        self.paths
+            .extend(edits.iter().map(|edit| edit.path.clone()));
+        Self::new(self.paths)
+    }
+
+    /// Whether `path` is one of the claimed paths, or a recreated link that one
+    /// of them lies beneath: apply puts a directory in its place, and until then
+    /// removing the link would take the way to that file along.
+    pub(crate) fn has(&self, path: &RecordedPath) -> bool {
+        self.paths.contains(&path.target)
+            || path.link_text.is_some()
+                && self
+                    .paths
+                    .iter()
+                    .any(|target| target.starts_with(&path.target))
+            // `Old` and `old` are one file where case is ignored
+            || file_id(&path.target).is_some_and(|id| self.ids.contains(&id))
+    }
+}
+
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(windows)]
+type FileId = (u32, u64);
+
+/// What tells the file or link at `path` from others, following nothing.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn file_id(path: &Path) -> Option<FileId> {
+    file::windows_file_id(path, false)
 }
 
 /// Every target path an active entry deploys: its target, and each file of
 /// a tree it walks. Tracking only observes a file, a permissions-only entry
 /// only adjusts one, and an absent entry removes one, so none of them takes
 /// a file over from the group that deployed it.
-pub(crate) fn claimed_paths<'a>(
-    active: impl IntoIterator<Item = &'a FileRequest>,
-) -> HashSet<PathBuf> {
-    let mut claimed = HashSet::new();
+pub(crate) fn claimed_paths<'a>(active: impl IntoIterator<Item = &'a FileRequest>) -> Claimed {
+    let mut paths = HashSet::new();
     for req in active {
         if matches!(
             req.mode,
@@ -1402,9 +1446,9 @@ pub(crate) fn claimed_paths<'a>(
         ) {
             continue;
         }
-        claimed.insert(req.target.clone());
+        paths.insert(req.target.clone());
         if matches!(req.mode, FileMode::SymlinkEach | FileMode::Copy) && req.source.is_dir() {
-            claimed.extend(
+            paths.extend(
                 files::directory_source_files(req)
                     .unwrap_or_default()
                     .into_iter()
@@ -1412,7 +1456,7 @@ pub(crate) fn claimed_paths<'a>(
             );
         }
     }
-    claimed
+    Claimed::new(paths)
 }
 
 /// Whether `target` is reached through a symlinked directory below `root`:
@@ -1440,6 +1484,18 @@ fn inside_dotfiles_root(target: &Path) -> bool {
 pub struct RemoveOpts {
     pub dry_run: bool,
     pub force: bool,
+}
+
+impl GroupRecord {
+    /// Only the paths that `asked` holds for the same group.
+    pub fn among(mut self, asked: &[Self]) -> Self {
+        self.paths.retain(|path| {
+            asked
+                .iter()
+                .any(|record| record.group == self.group && record.paths.contains(path))
+        });
+        self
+    }
 }
 
 /// Remove what `record` deployed: links still pointing at their source and
@@ -2305,5 +2361,28 @@ mod tests {
             std::slice::from_ref(&pattern)
         ));
         assert!(!files::is_excluded(Path::new("dot-config/k1"), &[pattern]));
+    }
+
+    /// A source renamed only in case is deployed to the file that is already there on a file
+    /// system that ignores case, so removing the old name would remove the new copy. A second hard
+    /// link stands in for the second name.
+    #[test]
+    fn another_name_of_a_deployed_file_has_its_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let [old, new, other, link] = ["Old", "new", "other", "link"].map(|n| dir.path().join(n));
+        std::fs::write(&old, "x")?;
+        std::fs::write(&other, "x")?;
+        std::fs::hard_link(&old, &new)?;
+        assert_eq!(file_id(&old), file_id(&new));
+        assert_ne!(file_id(&old), file_id(&other));
+        // a link is told from what it leads to, so a retired link to a live copy can go
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&old, &link)?;
+            assert_ne!(file_id(&old), file_id(&link));
+        }
+        assert_eq!(file_id(&dir.path().join("missing")), None);
+        let _ = link;
+        Ok(())
     }
 }
