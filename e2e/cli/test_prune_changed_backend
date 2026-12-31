@@ -91,6 +91,9 @@ echo "=== a backend plugin that was uninstalled ==="
 mv "$plugins/one" one-plugin
 assert_contains "mise prune --dry-run 2>&1" "one:tool@1.0.0 is prunable"
 assert_not_contains "env MISE_DISABLE_BACKENDS=one mise prune --dry-run 2>&1" "$(basename "$old")"
+# what the tool is now does not change where the installation came from
+assert_contains "env MISE_BACKENDS_MYTOOL=two:tool mise prune --dry-run 2>&1" "one:tool@1.0.0 is prunable"
+assert_not_contains "env MISE_BACKENDS_MYTOOL=two:tool MISE_DISABLE_BACKENDS=one mise prune --dry-run 2>&1" "$(basename "$old")"
 # a project that still names it can use the installation once it has the plugin again
 mkdir names
 printf '[tools]\n"one:tool" = "1.0.0"\n' >names/mise.toml

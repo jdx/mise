@@ -2216,7 +2216,7 @@ fn unlisted_installs(listed: &[TVTuple]) -> Vec<UnlistedInstall> {
         })
         .filter_map(|install| {
             // Named by its backend, so that nothing the tool resolves to now is meant.
-            let ba = BackendArg::new(install.backend.clone(), Some(install.backend.clone()));
+            let ba = BackendArg::recorded(install.backend.clone(), install.backend.clone());
             let requested = install
                 .requested_as
                 .map_or_else(|| ba.clone(), BackendArg::from);
