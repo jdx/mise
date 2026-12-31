@@ -28,6 +28,19 @@ pub const NAMES: [&str; 6] = [
     "XDG_CONFIG_HOME",
 ];
 
+/// Variables that choose which mise configs count, and with them the Go settings of the user's.
+const CONFIGS: [&str; 9] = [
+    "MISE_NO_CONFIG",
+    "MISE_CONFIG_DIR",
+    "MISE_GLOBAL_CONFIG_FILE",
+    "MISE_GLOBAL_CONFIG_ROOT",
+    "MISE_SYSTEM_CONFIG_DIR",
+    "MISE_SYSTEM_CONFIG_FILE",
+    "MISE_IGNORED_CONFIG_PATHS",
+    "MISE_CEILING_PATHS",
+    "MISE_ENV_FILE",
+];
+
 /// [HANDED_ON] for whatever this process starts. None if the user has no Go settings.
 pub(crate) static VALUE: Lazy<Option<String>> = Lazy::new(|| {
     if cfg!(windows) {
@@ -54,6 +67,16 @@ pub fn replaced() -> bool {
     VALUE.is_some() && *VALUE != fingerprint(&crate::env::pristine_vars(&NAMES))
 }
 
+/// A variable that chooses configs, if the `[env]` of a project changed it for this process. This
+/// doesn't see what a task or `deny_env` does.
+pub fn changed_config() -> Option<&'static str> {
+    let before = crate::env::pristine_vars(&CONFIGS);
+    CONFIGS.into_iter().find(|name| {
+        let now = std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+        now.as_ref() != before.get(*name)
+    })
+}
+
 fn fingerprint(env: &EnvMap) -> Option<String> {
     let vars: Vec<_> = (SETTINGS.iter())
         .filter_map(|name| Some((name, env.get(*name).filter(|value| !value.is_empty())?)))
@@ -69,15 +92,18 @@ fn fingerprint(env: &EnvMap) -> Option<String> {
 }
 
 /// A value without the login of a URL in it. Even a hash could give a short one away. What is
-/// left still differs from any value without a login.
+/// left still says whether the public proxy comes first.
 fn without_login(value: &str) -> String {
-    const PUBLIC: &str = "https://proxy.golang.org";
     let Some((before, after)) = value.rsplit_once('@') else {
         return value.into();
     };
-    let rest = before.strip_prefix(PUBLIC);
-    let first = rest.filter(|rest| rest.starts_with([',', '|']));
-    format!("{}@{after}", first.map_or("", |_| PUBLIC))
+    let mut entries = before.split([',', '|']).map(str::trim);
+    let first = entries.find(|entry| !entry.is_empty()).unwrap_or("");
+    let first = first.trim_end_matches('/').to_ascii_lowercase();
+    // The last entry ends in the login.
+    let is_public = entries.next().is_some()
+        && first.strip_prefix("https://").unwrap_or(&first) == "proxy.golang.org";
+    format!("{}@{after}", if is_public { "public" } else { "" })
 }
 
 /// The file that `go env -w` writes in an environment, whether or not it is there.
@@ -173,8 +199,13 @@ mod tests {
             ("https://token@a.example,off", "@a.example,off"),
             (
                 "https://proxy.golang.org,https://u:p@a.example",
-                "https://proxy.golang.org@a.example",
+                "public@a.example",
             ),
+            (
+                "proxy.golang.org/|https://u:p@a.example",
+                "public@a.example",
+            ),
+            ("https://a.example,https://u:p@a.example", "@a.example"),
             ("https://proxy.golang.org", "https://proxy.golang.org"),
         ] {
             assert_eq!(without_login(value), left);

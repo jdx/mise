@@ -1021,6 +1021,8 @@ If mise can't be sure, it downloads no module and says why:
     that are not installed
   - a plugin or `_.source` script, if another entry or file has Go settings too
   - `_.file`, `_.source` and plugins with `MISE_NO_ENV=1` or in safe mode
+  - the `[env]` of a project that sets a variable such as `MISE_CONFIG_DIR`, which can hide your
+    config from a mise in a task or an activated shell
   - a project's [`.miserc.toml`](/configuration.html#miserc) that can hide configs. Your own
     `~/.config/mise/miserc.toml` may do that.
 
@@ -1033,8 +1035,10 @@ settings of that machine and of the config files that mise sends, so set `GOPRIV
 
 What mise can't notice, so keep these names private in your environment or with `go env -w`:
 
-- With `MISE_NO_CONFIG=1` or another `MISE_CONFIG_DIR`, mise doesn't read what your mise config
-  has.
+- With `MISE_NO_CONFIG=1`, another `MISE_CONFIG_DIR` and the like, mise doesn't read what your mise
+  config has. It notices if the `[env]` of a project sets one of these, but not if a task or
+  `deny_env` changes it. All of this is against accidents: a project that you trust runs with your
+  rights and can always change your settings.
 - After `eval "$(mise env)"`, mise can't tell which variables were yours before. A project's
   `GOPRIVATE` then replaces the one of your environment, but not the one of `go env -w`, unless
   the project's has a value. Use `mise activate` or `mise x` instead.

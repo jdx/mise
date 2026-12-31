@@ -130,6 +130,10 @@ mkdir -p project/shared
 env_of "$private" >project/shared/mise.toml
 printf 'include = ["shared/mise.toml"]\n[env]\n%s\n' "$empty" >project/mise.toml
 refuses "" "$(says "$project/mise.toml")" "mise nix build"
+# One that can't be decrypted there is not hidden by a value of the file itself.
+env_of 'GOPRIVATE = { age = "bm90IGFnZQ==" }' >project/shared/mise.toml
+printf 'include = ["shared/mise.toml"]\n[env]\nGOPRIVATE = "example.org/*"\n' >project/mise.toml
+unreadable "$project/mise.toml" "MISE_AGE_STRICT=false"
 rm -r project/mise.toml project/shared
 
 # What a script exports counts. If something else sets one too, it could replace that.
@@ -142,6 +146,24 @@ printf '[env]\n_.source = "%s"\n' "$PWD/x.sh" >project/mise.toml
 env_of "$empty" >project/mise.local.toml
 asks "\`_.source\` in $(shown "$project/mise.toml") can have Go settings that another entry or file replaces" ""
 rm project/mise.toml project/mise.local.toml
+# A glob can name several scripts.
+mkdir scripts
+mv x.sh scripts/a.sh
+echo "export GOPRIVATE=example.org" >scripts/b.sh
+env_of "_.source = \"$PWD/scripts/*.sh\"" >project/mise.toml
+asks "\`_.source\` in $(shown "$project/mise.toml") can have Go settings that another entry or file replaces" ""
+rm -r project/mise.toml scripts
+
+# Nor can a project's `[env]` hide the user's config from a mise that starts with it.
+env_of "$private" >"$MISE_CONFIG_DIR/config.toml"
+hides='the `[env]` of a project sets MISE_'
+for variable in 'NO_CONFIG = "1"' 'CONFIG_DIR = "/none"' "IGNORED_CONFIG_PATHS = \"$MISE_CONFIG_DIR/config.toml\""; do
+  env_of "MISE_$variable" >project/mise.toml
+  printf '[tasks]\nbuild = "mise nix build"\n' >>project/mise.toml
+  refuses "" "$hides" "mise x -- mise nix build" "mise run build" \
+    "bash -c 'eval \"\$(mise hook-env -s bash 2>/dev/null)\"; mise nix build'"
+done
+rm project/mise.toml "$MISE_CONFIG_DIR/config.toml"
 
 # A plugin that needs the tools first is asked if they are installed. If not, only the user can
 # say what is private.

@@ -132,12 +132,17 @@ pub(super) fn of_flake(config: &Arc<Config>, flake: &Path) -> Result<Vec<Layer>>
         !user_go::replaced(),
         "a task, a shell or `deny_env` changed or hid your own Go settings (GOPRIVATE, GONOPROXY, \
          GOPROXY, GOENV or the file of `go env -w`) for this command. Run it outside of that, or \
-         don't change them there"
+         don't change them there. If you changed them yourself, start this in a new shell"
     );
     let mut found = Found {
         layers: vec![Layer::new(Origin::User, user_var)?],
         open: None,
     };
+    if let Some(name) = user_go::changed_config() {
+        found.open(format!(
+            "the `[env]` of a project sets {name}, which can hide your own mise config. Remove it"
+        ));
+    }
     tokio::runtime::Handle::current().block_on(async {
         // As this command sees it, for example with a config that its options name.
         let cwd = dirs::CWD.clone().unwrap_or_default();
@@ -306,7 +311,10 @@ impl Found {
         };
         let any = (all.iter()).any(|env| user_go::SETTINGS.iter().any(|name| is_set(env, name)));
         // The value of a script or plugin counts, but not one that something else replaced.
-        if let Some(what) = ran.first().filter(|_| plain || any && ran.len() > 1) {
+        // A glob is one entry with several scripts.
+        let scripts: usize = all.iter().map(|env| env.env_scripts.len()).sum();
+        let several = ran.len() > 1 || scripts > 1;
+        if let Some(what) = ran.first().filter(|_| plain || any && several) {
             self.open(format!(
                 "{what} can have Go settings that another entry or file replaces"
             ));
