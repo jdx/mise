@@ -479,10 +479,33 @@ fn can_avoid(err: &jdx_err::Report) -> bool {
 }
 
 /// Whether `mise nix dev` runs a command with the inputs as they are here, where no file has to
-/// be adapted. On macOS that needs them in the user's own /nix/store.
+/// be adapted. On macOS that needs them in the user's own /nix/store, and on Linux a Bubblewrap
+/// that can mount the project.
 fn runs_unchanged(in_system_store: bool) -> bool {
-    (cfg!(target_os = "linux") || in_system_store)
-        && matches!(check_sandbox(), Ok(SandboxCheck::Verified))
+    #[cfg(target_os = "linux")]
+    let possible = {
+        let _ = in_system_store;
+        // Where jdix looks for it.
+        ["/usr/bin/bwrap", "/run/current-system/sw/bin/bwrap"]
+            .iter()
+            .find(|path| Path::new(path).exists())
+            .is_some_and(|path| mounts_project(std::process::Command::new(path)))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let possible = in_system_store;
+    possible && matches!(check_sandbox(), Ok(SandboxCheck::Verified))
+}
+
+/// Whether this Bubblewrap has the option that `mise nix dev` mounts the project with. Releases
+/// before 0.10 don't, such as those of Debian 12 and Ubuntu 24.04, and [check_sandbox] accepts them.
+#[cfg(target_os = "linux")]
+fn mounts_project(mut bwrap: std::process::Command) -> bool {
+    bwrap
+        .arg("--help")
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("--ro-bind-fd "))
 }
 
 /// `err` from preparing the inputs. If mise can't adapt a file of one, that is the whole message,
@@ -618,6 +641,39 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("disk full"), "{text}");
+    }
+
+    #[test]
+    fn only_the_package_itself_is_named() {
+        let hash = "1b2k2ifsbgykzjl8y8jq0yifvs0q691j";
+        let end = "store reference in an unsupported binary format";
+        let named = |steps: &str| Immovable::find(&format!("{steps}: {end}")).unwrap().package;
+        // MISE_NIX_ROOT and a folder in the package can look like a package too.
+        let object = format!("/m/{hash}-work/builds/{hash}-demo-1.0");
+        let file = format!("{object}/lib/{hash}-other/stub.bin");
+        assert_eq!(named(&format!("{object}: {file}")).unwrap(), "demo-1.0");
+        assert_eq!(
+            named(&format!("copying: {object}: {file}")).unwrap(),
+            "demo-1.0"
+        );
+        // Rather none than a wrong one.
+        assert_eq!(named(&file), None);
+        assert_eq!(named(&format!("/m/{hash}-de: {file}")), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_old_bubblewrap_cannot_mount_the_project() {
+        let bwrap = |options: &str| {
+            let mut help = std::process::Command::new("/bin/echo");
+            help.arg(options);
+            mounts_project(help)
+        };
+        assert!(bwrap("--ro-bind SRC DEST --ro-bind-fd FD DEST"));
+        assert!(!bwrap("--ro-bind SRC DEST"));
+        assert!(!mounts_project(std::process::Command::new(
+            "/missing/bwrap"
+        )));
     }
 
     #[test]
