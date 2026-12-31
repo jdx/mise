@@ -162,16 +162,17 @@ for selected in "" '[flake]\nshell = "ci"\n'; do
 done
 
 # Nor is one of a flake elsewhere that [flake] selects another shell of, also if only a hook of the
-# install selects it.
+# install selects it, and if a tool failed to install then.
 mkdir ../other
 printf '[flake]\nshell = "../project#ci"\n' >../other/selected
 export MISE_TRUSTED_CONFIG_PATHS="$PWD:$PWD/../other"
 cd ../other
 shell=../project
-for by in config hook; do
+for by in config hook failed; do
   if [ "$by" = config ]; then
     cp selected mise.toml
   else
+    rm -f mise.local.toml
     printf '[hooks]\npostinstall = "cp selected mise.local.toml"\n' >mise.toml
   fi
   flag
@@ -180,7 +181,14 @@ for by in config hook; do
   file=$(readlink -f "$(tail -1 ../out)")
   chmod u+w "$(dirname "$file")" "$file"
   echo damaged >"$file"
-  assert_succeed "mise install"
+  if [ "$by" = failed ]; then
+    cp mise.toml ../kept.toml
+    printf '[tools]\n"http:none" = { version = "1", url = "http://127.0.0.1:9/none" }\n' >>mise.toml
+    assert_fail "MISE_HTTP_RETRIES=0 mise install" "http:none"
+    cp ../kept.toml mise.toml
+  else
+    assert_succeed "mise install"
+  fi
   assert_contains "cat mise*.toml" "../project#ci"
   flag
   prepared
