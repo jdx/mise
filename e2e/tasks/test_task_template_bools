@@ -121,6 +121,9 @@ raw_args = false
 
 [monorepo.task_defaults.unreachable-usage]
 raw_args = false
+
+[monorepo.task_defaults.unreachable-raw]
+raw_args = true
 TOML
 cat <<TOML >stacks/e/mise.toml
 [tasks.gated]
@@ -134,6 +137,10 @@ file = "http://localhost:$HTTP_PORT/no-such-script"
 [tasks.unreachable-usage]
 file = "http://localhost:$HTTP_PORT/no-such-script"
 usage = 'flag "--from-toml" help="declared in TOML"'
+
+[tasks.unreachable-raw]
+file = "http://localhost:$HTTP_PORT/no-such-script"
+usage = 'flag "--from-toml" help="declared in TOML"'
 TOML
 export MISE_EXPERIMENTAL=0
 assert_contains "mise run //stacks/e:gated --help" "a gated script"
@@ -141,3 +148,4 @@ assert_fail "mise run //stacks/e:gated" "experimental"
 assert_contains "mise run //stacks/e:unreachable --help" "a missing script"
 assert_fail "mise run //stacks/e:unreachable"
 assert_contains "mise run //stacks/e:unreachable-usage --help" "--from-toml"
+assert_contains "mise run //stacks/e:unreachable-raw --help" "--from-toml"
