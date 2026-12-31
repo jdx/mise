@@ -89,6 +89,11 @@ cp mise.local.toml ../elsewhere/mise.toml
 assert_fail_contains "mise skills remove html --env staging" 'an `include` of ~/workdir/web/mise.staging.toml'
 assert_fail_contains "mise skills remove html --path ../elsewhere/mise.toml" "html in ~/.config/mise/skill-sets/later.toml"
 rm mise.staging.toml
+# one that is loaded has the includes it was loaded with
+mkdir -p ../templated/sub
+echo 'include = ["{{cwd}}/set.toml"]' >../templated/mise.toml
+cp "$sets/web.toml" ../templated/sub/set.toml
+assert_fail_contains "mise --cd ../templated/sub skills remove html --path ../mise.toml" "html in ~/workdir/templated/sub/set.toml"
 assert_fail_contains "mise skills remove nope" "not declared in [skills]: nope"
 assert "cat mise.local.toml $sets/*.toml" "$before"
 

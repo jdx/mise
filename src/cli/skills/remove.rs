@@ -88,10 +88,18 @@ impl SkillsRemove {
                         if cf.skills_to_lock().contains_key(name) {
                             Some(path.clone())
                         } else {
-                            // the file may be of another project or environment,
-                            // so it is not read from the loaded config
-                            let root = cf.config_root();
-                            let cf = Box::pin(apply_includes(cf, Some(&root))).await?;
+                            let loaded = config
+                                .config_files
+                                .iter()
+                                .find(|(loaded, _)| same_file(loaded, path));
+                            let cf = match loaded {
+                                Some((_, loaded)) => loaded.clone(),
+                                // one of another project or environment
+                                None => {
+                                    let root = cf.config_root();
+                                    Box::pin(apply_includes(cf, Some(&root))).await?
+                                }
+                            };
                             if let Some(include) = include_in(path, &cf) {
                                 included.push(include);
                                 continue;
