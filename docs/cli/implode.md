@@ -19,7 +19,7 @@ which other users on the machine may rely on. It asks before each removal;
 
 If a package manager such as Homebrew or apt installed mise, uninstall it with
 that package manager instead. Remove the `mise activate` line from your shell
-startup file yourself. See
+startup file yourself; the command lists the lines it finds. See
 <https://mise.jdx.dev/installing-mise.html#uninstalling>.
 
 ## Flags
