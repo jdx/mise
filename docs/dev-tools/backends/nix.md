@@ -583,9 +583,50 @@ these limits in mind when locking with mise:
   its URL in `flake.nix`.
 - Requests use HTTPS without credentials and, unless a proxy is configured,
   reach only public hosts (private repositories cannot be locked).
-- Locking accepts more input kinds than mise can evaluate (for example, a
-  GitLab input can be locked, while `mise nix build` evaluates GitHub inputs
-  and NixOS release archives).
+- mise cannot create or update the lock of a `gitlab:` or `sourcehut:` input yet.
+  Lock those with Nix. mise can [use them](#input-hosts) once they are locked.
+
+#### Where inputs come from {#input-hosts}
+
+mise can evaluate and build flakes with inputs from GitHub, GitLab, SourceHut,
+FlakeHub, Codeberg or any other public host: `github:`, `gitlab:`,
+`sourcehut:`, `git+https:`, and archives and files with an `https:` URL. An
+archive or file URL with a port, such as `https://example.org:8443/a.tar.gz`, doesn't
+work yet. `git+https:` URLs with a port do.
+
+mise downloads an input only for a [trusted](#prepare-flake) project, and only if
+`flake.lock` pins it with a hash. A download that doesn't match the hash is an
+error. After that, the input is in mise's cache and works offline. Going into a
+folder with a [`[flake]`](#project-flake) shell never downloads anything. Some
+commands, such as `mise exec` and `mise install`, [trust the config of the
+project you run them in](/security.html#implicit-trust) without a question.
+
+By trusting a project you also accept that its `flake.lock` chooses which
+servers mise asks. Such a server, and any that it redirects to, sees your IP
+address, which file you ask for, and mise's version. mise tells them nothing
+else about you:
+
+- It uses HTTPS only and sends no credentials: no tokens, cookies or logins from
+  `.netrc`, even if you have some for that host. So private repositories don't
+  work. A URL with a login, or with a parameter that could be a token, is refused.
+- It refuses these addresses, also if a name or a redirect leads there:
+  - private, local and reserved ones, such as `127.0.0.1`, `192.168.0.1` or `fd00::1`
+  - your computer's own addresses, and all others in the address ranges of its
+    network interfaces, even if they are public. This includes VPN interfaces and
+    the address at the other end of a point-to-point connection. On Linux, mise can't
+    see the other end if your address also has a broadcast address.
+
+  Public addresses that your network reaches through a router or a VPN route,
+  without being in the range of one of your interfaces, look like any other public
+  address to mise. If it can't read the network interfaces, it doesn't connect.
+  No setting allows a refused address. If it is in the range of an interface, the
+  error names both.
+
+- Behind an HTTP proxy, mise can't see which address the proxy connects to. So
+  it then downloads only archives of a GitHub commit, as for `github:` inputs, and
+  releases from `releases.nixos.org`. Git inputs from GitHub never use the proxy.
+  If your computer can reach another host directly, add that host to `no_proxy`.
+  `mise nix lock` does use the proxy, and the proxy then decides what it reaches.
 
 #### Separate pins below a dependency {#separate-pins}
 
@@ -963,7 +1004,8 @@ request, a wrong signature or certificate, or a damaged file is still an error,
 and `--no-build` never uses your own builds.
 
 Flake downloads honor the same [HTTP proxy settings](/faq.html#how-do-i-use-mise-with-http-proxies)
-as other mise downloads and verify each download against its pinned hash.
+as other mise downloads and verify each download against its pinned hash. Most
+inputs that are not GitHub archives [need a direct connection](#input-hosts).
 
 ## Store management {#store-management}
 

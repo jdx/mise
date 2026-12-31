@@ -447,7 +447,7 @@ pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
             );
             return None;
         }
-        Some(Declared {
+        Some(table.map(|table| Declared {
             root: spelled_project(path),
             built_in: false,
             default_age: false,
@@ -462,9 +462,9 @@ pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
             rebase_boxes: vec![],
             only_security: false,
             inherited: false,
-        })
+        }))
     });
-    let Some(mut declared) = closest else {
+    let Some(mut declared) = closest.transpose()? else {
         return Ok(None);
     };
     Box::pin(declared.extend()).await?;
@@ -484,14 +484,14 @@ pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
 /// Whether the closest project config wants release notes on its pull
 /// requests, for `mise deps upgrade --pr`, which does not read the file that
 /// config extends.
-pub(super) fn release_notes(config: &Config) -> bool {
-    config
+pub(super) fn release_notes(config: &Config) -> Result<bool> {
+    let table = config
         .config_files
         .values()
         .filter(|cf| !crate::config::is_global_config(cf.get_path()))
         .find_map(|cf| cf.upgrade_prs_config())
-        .unwrap_or_default()
-        .release_notes()
+        .transpose()?;
+    Ok(table.unwrap_or_default().release_notes())
 }
 
 /// The `[upgrade_prs]` a parent run handed to this one with `--upgrade-prs-json`.

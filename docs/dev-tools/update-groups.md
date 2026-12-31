@@ -248,6 +248,13 @@ anything. It does not fall back to an earlier version or to the built-in groups.
 | `dashboard`           | bool               | `false`                                         | Keep [one issue](/dev-tools/update-automation.html#dependency-dashboard) with the state of each group                                                      |
 | `groups`              | table              | `{}`                                            | Named groups under `[upgrade_prs.groups.<name>]`, matched in the order written                                                                             |
 
+A key or value that the installed mise does not know, such as one from a newer
+release, stops the commands that work on update pull requests, like
+`mise upgrade --pr`. Every other command ignores it. mise releases up to
+2026.12.22 refuse the whole `mise.toml` instead, so set
+[`min_version`](/configuration.html#minimum-mise-version) if contributors may
+still use one of those.
+
 ### Group keys
 
 Each `[upgrade_prs.groups.<name>]` table accepts these keys. A group name may
