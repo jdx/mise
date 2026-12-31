@@ -243,8 +243,27 @@ impl Lock {
                 message.push_str(&format!("  - {}\n", redact_output(problem)));
             }
         }
-        message.push_str("hint: run `mise lock` to update the lockfile");
+        message.push_str(&format!(
+            "hint: run `{}` to update the lockfile",
+            self.fix_command()
+        ));
         bail!(message)
+    }
+
+    /// The `mise lock` that fixes what this check reports: with the scope and the
+    /// platforms it was given, which a plain run would not touch.
+    pub(super) fn fix_command(&self) -> String {
+        let mut command = "mise lock".to_string();
+        if self.global {
+            command.push_str(" --global");
+        }
+        if self.local {
+            command.push_str(" --local");
+        }
+        if !self.platform.is_empty() {
+            command.push_str(&format!(" --platform {}", self.platform.join(",")));
+        }
+        command
     }
 
     /// The requests `mise lock` would lock into `lockfile_path`: the

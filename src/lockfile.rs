@@ -7349,6 +7349,14 @@ fn configured_target_platforms(
     Ok(Some(platforms))
 }
 
+/// The platforms a new lockfile gets when nothing narrows them, and what
+/// `mise lock --platform common` names: the common set plus the current platform.
+pub fn default_platforms() -> BTreeSet<Platform> {
+    let mut platforms: BTreeSet<Platform> = Platform::common_platforms().into_iter().collect();
+    platforms.insert(Platform::current());
+    platforms
+}
+
 /// Determine target platforms for auto-lock from the pre-install lockfile snapshot.
 ///
 /// If the lockfile had platform entries before this install run, those are authoritative
@@ -7365,7 +7373,7 @@ fn determine_target_platforms_from_lockfile(
     };
     if platforms.is_empty() {
         // Fresh lockfile (or no parseable keys) — populate common defaults.
-        platforms = Platform::common_platforms().into_iter().collect();
+        platforms = default_platforms();
     }
     platforms.insert(Platform::current());
     Ok(platforms.into_iter().collect())
@@ -7389,9 +7397,7 @@ pub fn determine_existing_platforms(lockfile_path: &Path) -> Result<Vec<Platform
         return Ok(platforms.into_iter().collect());
     }
     // No lockfile, no platforms yet, or no valid platform keys — use common defaults
-    let mut platforms: BTreeSet<Platform> = Platform::common_platforms().into_iter().collect();
-    platforms.insert(Platform::current());
-    Ok(platforms.into_iter().collect())
+    Ok(default_platforms().into_iter().collect())
 }
 
 /// After installing new tool versions, resolve checksums/URLs for all common platforms

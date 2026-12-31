@@ -138,6 +138,7 @@ tools:
 ```sh
 mise lock                                    # refresh the platforms already in the file
 mise lock --platform linux-x64,macos-arm64   # add or refresh specific platforms
+mise lock --platform common                  # add or refresh the common platforms
 ```
 
 Without `--platform`, `mise lock` uses
@@ -152,8 +153,11 @@ the lockfile is regenerated. One set only in your global or system config does
 not: it adds its platforms to the ones the project lockfile already has.
 
 A new lockfile has no platforms yet, so whoever runs `mise lock` first with a
-global list creates one with only those platforms plus their own. To ignore
-contributors' global lists in a shared project, set an empty list in its config:
+global list creates one with only those platforms plus their own. Create the
+lockfile of a shared project with
+[`mise lock --platform common`](/dev-tools/mise-lock.html#shared-lockfile-platforms)
+instead. To ignore contributors' global lists altogether, set an empty list in
+its config:
 
 ```toml
 # mise.toml

@@ -56,6 +56,11 @@ also updates the request in mise.toml to match.
   Defaults to the `lockfile_platforms` setting plus the current platform when
   that setting is configured, else the platforms already in the lockfile, else
   a common set for a new lockfile.
+
+  `common` stands for that common set plus the current platform, whatever
+  `lockfile_platforms` says. It can be combined with others, such as
+  `common,windows-arm64`. Use it for the first lock of a shared project.
+  Entries for platforms you don't name stay in the lockfile.
 - **`--bump`** — Re-resolve version requests against the latest available versions
 
   By default, `mise lock` refreshes metadata for the currently locked versions.
@@ -154,6 +159,12 @@ Lock only the linux-x64 platform
 
 ```
 mise lock --platform linux-x64
+```
+
+Lock the common platforms, whatever your lockfile_platforms setting lists
+
+```
+mise lock --platform common
 ```
 
 Show what would change

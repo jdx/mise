@@ -2578,17 +2578,23 @@ lockfile_platforms = ["macos-arm64", "linux-x64"]
 ```
 
 A new project lockfile has no platforms recorded yet, so a global list decides
-what it starts with. To stop contributors' global lists from affecting a shared
-project, set an empty list in the project config, which acts as if the setting
-were unset:
+what it starts with. For the first lock of a shared project, run
+`mise lock --platform common`. It locks the common platforms listed below,
+whatever this setting says, and later updates keep them.
+
+Contributors' global lists can still add platforms to that lockfile. To ignore
+those lists too, set an empty list in the project config, which acts as if the
+setting were unset:
 
 ```toml
 [settings]
 lockfile_platforms = []
 ```
 
-When unset or empty, mise keeps the platforms already recorded in the lockfile, and
-automatic locking also adds the current platform. A new lockfile gets
+When unset or empty, mise keeps the platforms already recorded in the lockfile:
+an update refreshes those and adds no platform the lockfile never had, even if a
+new version of a tool supports more. The exception is automatic locking, which
+also adds the current platform. A new lockfile gets
 `linux-x64`, `linux-x64-musl`, `linux-arm64`, `linux-arm64-musl`, `macos-x64`,
 `macos-arm64` and `windows-x64`, plus the current platform. Write platforms as
 `os-arch` or `os-arch-qualifier`, such as `linux-x64-musl`.
