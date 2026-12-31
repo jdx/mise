@@ -190,8 +190,29 @@ for path in files f; do
   assert "mise run //$path:t" 'toml-ran'
   assert "mise run //$path:taken" 'taken-ran'
   assert_contains "mise tasks info //$path:hello" '//files:hello'
+  # `mise <task>` finds the same names as `mise run <task>`.
+  assert "mise //$path:hello" 'hello-ran'
+  assert "mise //$path:sub:ping" 'ping-ran'
+  assert "mise //$path:hi" 'say-hi-ran'
+  assert "mise //$path:t" 'toml-ran'
   # A TOML task keeps the name it declares.
   assert_fail "mise run //$path:dotted" 'no task'
 done
 assert_contains 'mise run //f:caller' 'hello-ran'
 assert_contains 'mise run //f:caller' 'say-hi-ran'
+
+# Only a configured path alias drops the extension: an alias written by hand is matched as written,
+# so the root's `build.sh` does not join `//files:build`.
+mkdir -p mise-tasks
+cat >mise-tasks/build.sh <<'SH'
+#!/usr/bin/env bash
+#MISE alias="//files:build.sh"
+echo root-ran
+SH
+cat >files/mise-tasks/build.bash <<'SH'
+#!/usr/bin/env bash
+echo files-ran
+SH
+chmod +x mise-tasks/build.sh files/mise-tasks/build.bash
+assert 'mise run //files:build' 'files-ran'
+assert 'mise run //files:build.sh' 'root-ran'
