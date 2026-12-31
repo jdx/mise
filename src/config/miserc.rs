@@ -242,7 +242,8 @@ fn load_in(dir: &Path) -> Result<MisercSettings> {
 }
 
 /// The first project miserc file for `dir` that can hide config files, or that can't be read. One
-/// in the home folder is the user's own.
+/// in the home folder is the user's own. The environments that the user's own files select count
+/// where those apply, so here it is only about those of another project file.
 #[cfg(nix_store)]
 pub(crate) fn hiding_configs(dir: &Path) -> Option<PathBuf> {
     if super::Settings::no_config() {
@@ -254,19 +255,35 @@ pub(crate) fn hiding_configs(dir: &Path) -> Option<PathBuf> {
             settings.ceiling_paths.is_some()
                 || settings.ignored_config_paths.is_some()
                 || settings.override_config_filenames.is_some()
+                || settings.override_tool_versions_filenames.is_some()
                 || settings.env_conf_d.is_some()
         })
     };
-    let found = find_miserc_files(Some(dir))
+    let chosen_by_user = env::explicit_environment(&env::ARGS.read().unwrap()).is_some();
+    let environments = |files: &[PathBuf]| {
+        let settings = load_miserc_files(files.to_vec()).unwrap_or_default();
+        let names = settings.env.filter(|_| !chosen_by_user);
+        let mut names = expand_with(names.unwrap_or_default(), settings.env_sets.as_ref());
+        let auto = env::var_bool("MISE_AUTO_ENV").or(settings.auto_env);
+        if auto.unwrap_or_else(|| env::auto_env_default_for_version(&crate::version::V)) {
+            names.extend(env::platform_env_names());
+        }
+        names
+    };
+    let files: Vec<PathBuf> = find_miserc_files(Some(dir))
         .into_iter()
         .filter(|path| {
             let own = [dirs::HOME.to_path_buf(), dirs::HOME.join(".config")];
             !(path.parent())
                 .is_some_and(|dir| is_global_miserc_dir(dir) || own.iter().any(|own| own == dir))
         })
-        .find(hides);
+        .collect();
+    let found = (files.iter().enumerate()).find(|(i, path)| {
+        let with_it = environments(&files[*i..]);
+        hides(path) || (environments(&files[i + 1..]).iter()).any(|name| !with_it.contains(name))
+    });
     let _ = take_tera_accessed_files();
-    found
+    found.map(|(_, path)| path.clone())
 }
 
 /// Get the ceiling_paths value from miserc, if set.

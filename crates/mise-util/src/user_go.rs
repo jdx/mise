@@ -29,19 +29,39 @@ pub const NAMES: [&str; 6] = [
     "XDG_CONFIG_HOME",
 ];
 
-/// Variables that choose which mise configs count, and with them the Go settings of the user's.
-const CONFIGS: [&str; 11] = [
+/// Variables that choose which mise configs count, and with them the Go settings in those. A
+/// test in the Nix backend fails if one that mise reads for that is missing.
+pub const CONFIGS: [&str; 25] = [
+    "HOME",
+    "XDG_CONFIG_HOME",
     "MISE_NO_CONFIG",
     "MISE_CONFIG_DIR",
+    "MISE_CONFIG_FILE",
     "MISE_GLOBAL_CONFIG_FILE",
     "MISE_GLOBAL_CONFIG_ROOT",
+    "MISE_SYSTEM_DIR",
     "MISE_SYSTEM_CONFIG_DIR",
     "MISE_SYSTEM_CONFIG_FILE",
     "MISE_IGNORED_CONFIG_PATHS",
     "MISE_CEILING_PATHS",
     "MISE_ENV_FILE",
+    "MISE_ENV_CONF_D",
+    "MISE_AUTO_ENV",
     "MISE_OVERRIDE_CONFIG_FILENAMES",
     "MISE_DEFAULT_CONFIG_FILENAME",
+    // mise reads a config with such a name as `.tool-versions`.
+    "MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES",
+    "MISE_DEFAULT_TOOL_VERSIONS_FILENAME",
+    // These have the list of ignored configs.
+    "XDG_STATE_HOME",
+    "MISE_STATE_DIR",
+    // In what mise runs, the user's MISE_ENV wins over `[env]`, and mise doesn't record the one it
+    // sets as a change. So it differs only in an activated shell, where `[env]` replaces it.
+    "MISE_ENV",
+    "MISE_PROFILE",
+    "MISE_ENVIRONMENT",
+    // It lets a config count that the user once said no to.
+    "MISE_TRUSTED_CONFIG_PATHS",
 ];
 
 /// [HANDED_ON] for whatever this process starts. None if the user has no Go settings.
@@ -97,9 +117,22 @@ pub fn is_own(name: &str) -> bool {
 /// doesn't see what a task or `deny_env` does.
 pub fn changed_config() -> Option<&'static str> {
     let before = crate::env::pristine_vars(&CONFIGS);
+    let now = |name: &str| std::env::var_os(name).map(crate::env::text_of);
     CONFIGS.into_iter().find(|name| {
-        let now = std::env::var_os(name).map(crate::env::text_of);
-        now.as_ref() != before.get(*name)
+        let default = match *name {
+            "XDG_CONFIG_HOME" => ".config",
+            "XDG_STATE_HOME" => ".local/state",
+            // More trust hides nothing, and projects set this for their worktrees.
+            "MISE_TRUSTED_CONFIG_PATHS" if !before.contains_key(*name) => return false,
+            _ => return now(name).as_ref() != before.get(*name),
+        };
+        // Many set these to what they are anyway.
+        let folder = |value: Option<String>, home: Option<String>| {
+            (value.filter(|value| !value.is_empty()).map(PathBuf::from))
+                .or_else(|| Some(PathBuf::from(home?).join(default)))
+        };
+        let before = |name: &str| before.get(name).cloned();
+        folder(now(name), now("HOME")) != folder(before(name), before("HOME"))
     })
 }
 

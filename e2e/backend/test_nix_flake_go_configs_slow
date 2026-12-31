@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Variables that decide which configs mise loads can't hide Go settings.
+# shellcheck source=e2e/fixtures/nix_flake_go.sh
+source "$ROOT/e2e/fixtures/nix_flake_go.sh"
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+mkdir -p "$MISE_CONFIG_DIR" project
+echo proxy.golang.org >proxy/refused
+
+# A project's `[env]` can't hide the user's config from a mise that starts with it.
+hook="bash -c 'eval \"\$(mise hook-env -s bash 2>/dev/null)\"; mise nix build'"
+nested=("mise x -- mise nix build" "mise run build" "$hook")
+# hides CONFIG USER VARIABLE [COMMAND...]: with VARIABLE in `[env]`, the commands stop.
+hides() {
+  local name=${3%% *} text
+  mkdir -p "$(dirname "$1")"
+  echo "${written:-$(env_of "$private")}" >"$1"
+  env_of "$3" >project/mise.toml
+  printf '[tasks]\nbuild = "mise nix build"\n' >>project/mise.toml
+  # Without the variable, the file counts.
+  refuses "$2" "that the Go module $module@$version is private" "mise nix build"
+  # The message names the file, unless that is hidden too.
+  text="\`[env]\` in $(shown "$project/mise.toml") sets $name, which can hide"
+  [[ $name != MISE_NO_CONFIG ]] || text='the `[env]` of a mise config sets MISE_NO_CONFIG, which can hide'
+  # Another home changes how it shows a path.
+  [[ $2 != *HOME=* ]] || text="sets $name, which can hide"
+  if (($# > 3)); then refuses "$2" "$text" "${@:4}"; else refuses "$2" "$text" "${nested[@]}"; fi
+  rm "$1"
+}
+config="$MISE_CONFIG_DIR/config.toml"
+for variable in 'NO_CONFIG = "1"' 'CONFIG_DIR = "/none"' "IGNORED_CONFIG_PATHS = \"$config\""; do
+  hides "$config" "" "MISE_$variable"
+done
+hides "$MISE_CONFIG_DIR/conf.d/company.work.toml" "" 'MISE_ENV_CONF_D = "true"'
+hides "$MISE_CONFIG_DIR/config.linux.toml" "MISE_AUTO_ENV=1" 'MISE_AUTO_ENV = "0"'
+hides "$PWD/system/config.toml" "MISE_SYSTEM_DIR='$PWD/system'" 'MISE_SYSTEM_DIR = "/none"'
+hides "$PWD/own.toml" "MISE_CONFIG_FILE='$PWD/own.toml'" 'MISE_CONFIG_FILE = "/none"'
+# A command that mise starts has the user's environments, but an activated shell doesn't.
+for name in MISE_ENV MISE_PROFILE MISE_ENVIRONMENT; do
+  hides "$MISE_CONFIG_DIR/config.work.toml" "$name=work" "$name = \"other\"" "$hook"
+done
+env_of "$private" >"$MISE_CONFIG_DIR/config.work.toml"
+env_of 'MISE_ENV = "other"' >project/mise.toml
+printf '[tasks]\nbuild = "mise nix build"\n' >>project/mise.toml
+refuses "MISE_ENV=work" "is private" "${nested[@]:0:2}"
+rm "$MISE_CONFIG_DIR/config.work.toml"
+# Without MISE_CONFIG_DIR, these say where the user's config is. The project is not in that home.
+home="env -u MISE_CONFIG_DIR -u MISE_STATE_DIR HOME='$PWD/user'"
+hides "$PWD/user/.config/mise/config.toml" "$home" 'XDG_CONFIG_HOME = "/none"'
+hides "$PWD/user/.config/mise/config.toml" "$home" 'HOME = "/none"'
+# mise reads a config with such a name as `.tool-versions`, where this is a version of a tool.
+written='env.GOPRIVATE="github.com/google/*"'
+for name in MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES MISE_DEFAULT_TOOL_VERSIONS_FILENAME; do
+  hides "$config" "" "$name = \"config.toml\""
+done
+unset written
+# The state folder has the configs that the user said no to, and trusted paths win over that.
+env_of "$private" >mise.toml
+assert_succeed "MISE_TRUSTED_CONFIG_PATHS= MISE_STATE_DIR='$PWD/state' mise trust --ignore mise.toml"
+mkdir xdg
+cp -R state xdg/mise
+hides "$PWD/mise.toml" "MISE_TRUSTED_CONFIG_PATHS='$PWD/project'" "MISE_STATE_DIR = \"$PWD/state\""
+hides "$PWD/mise.toml" "env -u MISE_STATE_DIR MISE_TRUSTED_CONFIG_PATHS='$PWD/project'" "XDG_STATE_HOME = \"$PWD/xdg\""
+hides "$PWD/mise.toml" "MISE_STATE_DIR='$PWD/state'" "MISE_TRUSTED_CONFIG_PATHS = \"$PWD/project\""
+# What the user exports is no reason to stop, nor is a folder that is the same anyway.
+printf '[tasks]\nbuild = "mise nix build"\n' >project/mise.toml
+mkdir empty
+for own in MISE_ENV=dev MISE_PROFILE=dev MISE_AUTO_ENV=0 MISE_ENV_CONF_D=1 MISE_SYSTEM_DIR="$PWD/empty" \
+  MISE_CONFIG_FILE="$PWD/none.toml" MISE_STATE_DIR="$PWD/empty" MISE_DEFAULT_TOOL_VERSIONS_FILENAME=tools \
+  "env -u MISE_CONFIG_DIR HOME='$PWD/user' XDG_CONFIG_HOME='$PWD/empty'"; do
+  for command in "${nested[@]}"; do sent "$own $command"; done
+done
+sent "mise -E dev x -- mise nix build"
+printf '[env]\nXDG_CONFIG_HOME = "{{ env.HOME }}/.config"\nXDG_STATE_HOME = "{{ env.HOME }}/.local/state"\nMISE_TRUSTED_CONFIG_PATHS = "%s"\n' "$PWD" >project/mise.toml
+sent "env -u MISE_TRUSTED_CONFIG_PATHS mise x -- mise nix build"
+rm -r project/mise.toml state xdg empty user
+# It can also be the user's own.
+env_of 'MISE_CEILING_PATHS = "/none"' >"$MISE_CONFIG_DIR/config.toml"
+refuses "" "\`[env]\` in $(shown "$MISE_CONFIG_DIR/config.toml") sets MISE_CEILING_PATHS" "mise x -- mise nix build"
+rm "$MISE_CONFIG_DIR/config.toml"
+
+# It can't hide another config of the project.
+env_of "$private" >project/mise.local.toml
+env_of 'MISE_OVERRIDE_CONFIG_FILENAMES = "mise.toml"' >project/mise.toml
+refuses "" "sets MISE_OVERRIDE_CONFIG_FILENAMES, which can hide" "mise x -- mise nix build"
+rm project/mise.toml project/mise.local.toml

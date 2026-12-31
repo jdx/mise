@@ -627,6 +627,58 @@ mod tests {
         ("src/cli/nix/witness.rs", 1, "mise itself, which only waits"),
     ];
 
+    /// A variable that decides which configs load can hide one that keeps modules private.
+    #[test]
+    fn every_variable_that_chooses_configs_is_known() {
+        use mise_settings::SETTINGS_META;
+        // Only read before the configs, or about something else.
+        let others = [
+            "MISE_DEBUG",
+            "MISE_SWIFT_PLATFORM",
+            "MISE_SHELL",
+            "MISE_SELF_UPDATE_AVAILABLE",
+            // Where a MISE_ENV came from, which is known itself.
+            "__MISE_ENV_GIVEN",
+            "__MISE_ENV_SELECTED",
+        ];
+        let settings = (SETTINGS_META.values())
+            .filter(|meta| meta.rc || meta.env_only)
+            .filter_map(|meta| meta.env);
+        let name = regex::Regex::new(r#""((?:__)?MISE_[A-Z_]+|XDG_[A-Z_]+)""#).unwrap();
+        // The folders, among many other variables.
+        let folder = regex::Regex::new(r"(?s)static \w*(?:CONFIG|STATE)\w*: .*?;\r?\n").unwrap();
+        let folders: String = (folder.find_iter(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/crates/mise-util/src/env.rs"
+        ))))
+        .map(|found| found.as_str())
+        .collect();
+        let sources = [
+            &folders,
+            include_str!("../../../../../env.rs"),
+            include_str!("../../../../../config/miserc.rs"),
+            include_str!("../../../../../config/discovery.rs"),
+            include_str!("../../../../../config/filenames.rs"),
+            include_str!("../../../../../config/global_config.rs"),
+        ];
+        let read = (sources.iter()).flat_map(|text| {
+            let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+            name.captures_iter(code)
+                .map(|found| found.get(1).unwrap().as_str())
+        });
+        let found: BTreeSet<_> = settings.chain(read).collect();
+        for name in ["MISE_ENV_CONF_D", "MISE_SYSTEM_DIR", "XDG_CONFIG_HOME"] {
+            assert!(found.contains(name), "{name}");
+        }
+        let missing: Vec<_> = (found.into_iter())
+            .filter(|name| !user_go::CONFIGS.contains(name) && !others.contains(name))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "add {missing:?} to user_go::CONFIGS, or to `others` if they can't hide a config"
+        );
+    }
+
     /// The number of `.env_clear()` and duct's `.full_env(...)` outside of tests, by file.
     fn own_environments(root: &Path) -> BTreeMap<String, usize> {
         let mut found = BTreeMap::new();

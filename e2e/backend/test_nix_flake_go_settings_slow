@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# More places that can have Go settings, or hide them. test_nix_flake_go_settings has the usual ones.
+# More places that can have Go settings, or hide them. test_nix_flake_go_settings has the usual ones,
+# and test_nix_flake_go_configs_slow the variables that hide a config.
 # shellcheck source=e2e/fixtures/nix_flake_go.sh
 source "$ROOT/e2e/fixtures/nix_flake_go.sh"
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
@@ -13,6 +14,20 @@ for hide in "ignored_config_paths = [\"$above/mise.toml\"]" "ceiling_paths = [\"
   echo "$hide" >project/.miserc.toml
   asks "$(shown "$project/.miserc.toml") can hide a mise config" ""
 done
+rm mise.toml
+# Nor by another choice of environments, or by reading a config as `.tool-versions`.
+env_of "$private" >mise.linux.toml
+env_of "$private" >mise.work.toml
+for choice in "auto_env = true:auto_env = false" 'env = ["work"]:env = ["dev"]' ':override_tool_versions_filenames = ["mise.toml"]'; do
+  echo "${choice%%:*}" >.miserc.toml
+  echo "${choice#*:}" >project/.miserc.toml
+  asks "$(shown "$project/.miserc.toml") can hide a mise config" ""
+done
+# The user can choose them, too.
+echo 'env = ["work"]' >.miserc.toml
+echo 'env = ["dev"]' >project/.miserc.toml
+sent "MISE_ENV=other mise nix build"
+rm mise.linux.toml mise.work.toml .miserc.toml
 # One that hides nothing is no reason to stop, nor is the user's own.
 echo 'env = ["dev"]' >project/.miserc.toml
 env_of 'A = "1"' >mise.toml
@@ -199,29 +214,6 @@ sent "MISE_ENV_FILE=.env mise nix build"
 dotenv "KEY='" "a'" 'A=$HOME/x' "BROKEN line"
 sent "MISE_ENV_FILE=.env mise nix build"
 rm project/.env
-
-# Nor can a project's `[env]` hide the user's config from a mise that starts with it.
-env_of "$private" >"$MISE_CONFIG_DIR/config.toml"
-for variable in 'NO_CONFIG = "1"' 'CONFIG_DIR = "/none"' "IGNORED_CONFIG_PATHS = \"$MISE_CONFIG_DIR/config.toml\""; do
-  env_of "MISE_$variable" >project/mise.toml
-  printf '[tasks]\nbuild = "mise nix build"\n' >>project/mise.toml
-  # The message names the file, unless that is hidden too.
-  hides="\`[env]\` in $(shown "$project/mise.toml") sets MISE_${variable%% *}, which can hide"
-  [[ $variable != NO_CONFIG* ]] || hides='the `[env]` of a mise config sets MISE_NO_CONFIG, which can hide'
-  refuses "" "$hides" "mise x -- mise nix build" "mise run build" \
-    "bash -c 'eval \"\$(mise hook-env -s bash 2>/dev/null)\"; mise nix build'"
-done
-rm project/mise.toml
-# It can also be the user's own.
-env_of 'MISE_CEILING_PATHS = "/none"' >"$MISE_CONFIG_DIR/config.toml"
-refuses "" "\`[env]\` in $(shown "$MISE_CONFIG_DIR/config.toml") sets MISE_CEILING_PATHS" "mise x -- mise nix build"
-rm "$MISE_CONFIG_DIR/config.toml"
-
-# Nor can it hide another config of the project.
-env_of "$private" >project/mise.local.toml
-env_of 'MISE_OVERRIDE_CONFIG_FILENAMES = "mise.toml"' >project/mise.toml
-refuses "" "sets MISE_OVERRIDE_CONFIG_FILENAMES, which can hide" "mise x -- mise nix build"
-rm project/mise.toml project/mise.local.toml
 
 # Somebody whose own private names are others is not stopped, also in a nested mise.
 echo "export OTHER=1" >x.sh
