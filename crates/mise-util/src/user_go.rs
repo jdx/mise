@@ -19,6 +19,9 @@ pub const HANDED_ON: &str = "__MISE_USER_GO";
 /// The variables that decide.
 const SETTINGS: [&str; 4] = ["GOPROXY", "GOPRIVATE", "GONOPROXY", "GOENV"];
 
+/// Those of them that list private modules.
+pub const LISTS: [&str; 2] = [SETTINGS[1], SETTINGS[2]];
+
 /// Those with the ones that say where the file of `go env -w` is.
 pub const NAMES: [&str; 6] = [
     SETTINGS[0],
@@ -150,7 +153,7 @@ pub fn assigned_in(text: &str) -> Option<&'static str> {
 fn without_password(name: &str, value: &str) -> String {
     match name {
         "GOPROXY" => first_proxy(value),
-        "GOPRIVATE" | "GONOPROXY" => patterns(value),
+        name if LISTS.contains(&name) => patterns(value),
         _ => value.into(),
     }
 }
@@ -195,8 +198,9 @@ fn first_proxy(value: &str) -> String {
     format!("{scheme}://{host}{rest}")
 }
 
-/// A list of module paths. None of them has a `:` or `@`, so one that does is a URL.
-fn patterns(value: &str) -> String {
+/// A list of module paths. None of them has a `:` or `@`, so one that does is a URL. That
+/// becomes the path it has, or `*` if it isn't clear.
+pub fn patterns(value: &str) -> String {
     let entries: Vec<&str> = value.split(',').collect();
     let is_url = |entry: &&str| entry.contains([':', '@']);
     let Some(from) = entries.iter().position(is_url) else {

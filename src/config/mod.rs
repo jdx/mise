@@ -68,6 +68,8 @@ mod write_target;
 pub use bootstrap::DryRunChanges;
 use bootstrap::{BootstrapConfigMap, load_bootstrap_config_maps};
 pub(crate) use config_roots::sparse_checkout_skipped_files;
+#[cfg(nix_store)]
+pub(crate) use discovery::hidden_by_project;
 pub(crate) use discovery::load_config_hierarchy;
 use discovery::{RESET_HOOKS, load_config_glob, warn_on_dotted_conf_d_file};
 pub use discovery::{

@@ -955,6 +955,40 @@ pub(crate) async fn load_config_hierarchy(
     Ok((paths, idiomatic_files))
 }
 
+/// The TOML config files that a run from `dir` would also read if the `.miserc.toml` of a project
+/// didn't hide them. That loads without trust. What the user hides is not in here.
+#[cfg(nix_store)]
+pub(crate) async fn hidden_by_project(dir: &Path) -> Result<Vec<PathBuf>> {
+    if Settings::no_config() {
+        return Ok(vec![]);
+    }
+    let resolve = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.into());
+    let (loaded, _) = load_config_hierarchy_from_dir(dir).await?;
+    let loaded: HashSet<_> = loaded.iter().map(|path| resolve(path)).collect();
+    let dirs = file::all_dirs(dir, &env::global_ceiling_paths())?;
+    let names = super::filenames::config_filenames_despite_project();
+    // With another `env_conf_d`, other fragments of a `conf.d` count.
+    let find = match env::env_conf_d() == env::global_env_conf_d() {
+        true => load_config_glob,
+        false => config_glob,
+    };
+    let files: IndexSet<PathBuf> = (dirs.iter())
+        .flat_map(|dir| names.iter().flat_map(|name| find(dir, name)))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+        .filter(|path| !loaded.contains(&resolve(path)))
+        .collect();
+    Ok(config_file::with_global_ignored_config_paths(async {
+        let by_user = |path: &PathBuf| {
+            path.ancestors()
+                .skip(1)
+                .any(|dir| config_dir_is_ignored(dir, false))
+                || config_path_is_ignored(path, false)
+        };
+        files.into_iter().filter(|path| !by_user(path)).collect()
+    })
+    .await)
+}
+
 /// Returns true if the path should be filtered out due to MISE_CONFIG_DIR override.
 /// When MISE_CONFIG_DIR is set to a non-default location, this filters out configs
 /// found under the default location (~/.config/mise) during traversal.

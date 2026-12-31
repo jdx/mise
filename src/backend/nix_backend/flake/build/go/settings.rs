@@ -4,7 +4,7 @@
 use super::super::super::dirs;
 use crate::config::config_file::ConfigFile;
 use crate::config::env_directive::{EnvResults, is_env_module_installed, plain_files};
-use crate::config::{Config, is_global_config};
+use crate::config::{Config, hidden_by_project, is_global_config};
 use crate::env::PRISTINE_ENV;
 use crate::file::display_path;
 use crate::toolset::Toolset;
@@ -41,8 +41,9 @@ pub(super) struct Layer {
 
 impl Layer {
     pub(super) fn new(origin: Origin, var: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
-        let settings = GoSettings::from_vars(&var)?;
-        let private = has_private(&var)? || settings.check_proxy(1).is_err();
+        let var = |name: &str| Some(as_patterns(name, var(name)?));
+        let settings = GoSettings::from_vars(var)?;
+        let private = has_private(var)? || settings.check_proxy(1).is_err();
         Ok(Self {
             origin,
             settings,
@@ -65,6 +66,15 @@ impl Layer {
             origin: Origin::Config(path),
             ..Self::of_tool(settings)
         }
+    }
+}
+
+/// The value of a variable, with module paths instead of URLs in a list of private ones. Go
+/// ignores those, but whoever wrote one meant to keep something private.
+fn as_patterns(name: &str, value: OsString) -> OsString {
+    match value.to_str() {
+        Some(list) if user_go::LISTS.contains(&name) => user_go::patterns(list).into(),
+        _ => value,
     }
 }
 
@@ -116,6 +126,13 @@ pub(super) fn of_flake(config: &Arc<Config>, flake: &Path) -> Result<Vec<Layer>>
     let handle = tokio::runtime::Handle::current();
     let (views, unknown) = handle.block_on(views(config, flake))?;
     for view in views {
+        if let Some((name, path)) = view.env.go_undecrypted.first() {
+            bail!(
+                "{name} in {} can't be decrypted, so mise can't tell which Go modules are private. \
+                 With age.strict and sops.strict on, mise says why",
+                display_path(path)
+            );
+        }
         // Each env file by itself, as a later one can replace what it says.
         for (path, env) in &view.env.go_of_files {
             all.push(Layer::new(Origin::Config(path.clone()), |name| {
@@ -156,6 +173,7 @@ async fn views(config: &Arc<Config>, flake: &Path) -> Result<(Vec<View>, Vec<Str
     let mut views = vec![];
     let mut unknown = vec![];
     for (index, dir) in dirs.iter().enumerate() {
+        refuse_hidden(dir).await?;
         let reading = || format!("reading the mise config of {}", display_path(dir));
         let whole = config.seen_from_root_strict(dir, None).await;
         let whole = whole.wrap_err_with(reading)?;
@@ -211,6 +229,55 @@ fn is_no_env(config: &Config) -> Result<bool> {
         }
     }
     Ok(no_env)
+}
+
+/// Fail if a project's `.miserc.toml` hides Go settings of a folder above `dir`. This only looks at
+/// the text of these files, since nobody asked whether to trust them.
+async fn refuse_hidden(dir: &Path) -> Result<()> {
+    for path in hidden_by_project(dir).await? {
+        let Ok(text) = std::fs::read(&path) else {
+            continue;
+        };
+        if let Some(what) = set_in_config(&String::from_utf8_lossy(&text)) {
+            bail!(
+                "{what} in {} can have Go settings, but a project's `.miserc.toml` hides that file. \
+                 If that is right, hide it in {} instead",
+                display_path(&path),
+                display_path(dirs::CONFIG.join("miserc.toml"))
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What in the text of a mise config can set a variable for Go, if anything.
+fn set_in_config(text: &str) -> Option<String> {
+    let Ok(config) = toml::from_str::<toml::Table>(text) else {
+        return user_go::assigned_in(text).map(String::from);
+    };
+    // The setting, and older names of `_.file`.
+    let settings = config.get("settings").and_then(|value| value.as_table());
+    for name in ["env_file", "dotenv"] {
+        if config.contains_key(name) || settings.is_some_and(|table| table.contains_key(name)) {
+            return Some(format!("`{name}`"));
+        }
+    }
+    let env = config.get("env")?;
+    let tables = match env {
+        toml::Value::Array(tables) => tables.iter().collect(),
+        table => vec![table],
+    };
+    for (name, value) in tables.iter().filter_map(|table| table.as_table()).flatten() {
+        if user_go::NAMES.contains(&name.as_str()) {
+            return Some(name.clone());
+        }
+        let directives = value.as_table().filter(|_| name == "_");
+        let mut names = directives.into_iter().flat_map(|table| table.keys());
+        if let Some(name) = names.find(|name| !["path", "python"].contains(&name.as_str())) {
+            return Some(format!("`_.{name}`"));
+        }
+    }
+    None
 }
 
 /// Fail if this env file has Go settings, while nothing reads it. This only looks at its text.
@@ -285,6 +352,7 @@ async fn with_early(view: &Arc<Config>, late: EnvResults) -> Result<EnvResults> 
     env.env.extend(late.env);
     env.env_remove.extend(late.env_remove);
     env.go_of_files.extend(late.go_of_files);
+    env.go_undecrypted.extend(late.go_undecrypted);
     Ok(env)
 }
 
@@ -456,9 +524,44 @@ fn explain(refusal: &GoRefusal, origin: &Origin) -> String {
 
 #[cfg(test)]
 mod tests {
-    use mise_util::user_go;
+    use super::*;
     use std::collections::BTreeMap;
-    use std::path::Path;
+
+    #[test]
+    fn a_url_in_a_list_keeps_its_path_private() {
+        for (value, module) in [
+            ("https://a.example/x/*", "a.example/x/y"),
+            ("git@a.example:x/*", "a.example/x/y"),
+            ("b.example,https://u:p@a.example", "a.example/x"),
+        ] {
+            for name in user_go::LISTS {
+                let var = |asked: &str| (asked == name).then(|| value.into());
+                let layer = Layer::new(Origin::User, var).unwrap();
+                assert!(layer.private, "{value}");
+                let private = layer.settings.private_modules([(module, "v1.0.0")]);
+                assert_eq!(private.unwrap().len(), 1, "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_config_can_set_is_found_in_its_text() {
+        for (text, what) in [
+            ("[env]\nGOPRIVATE = 'a'", Some("GOPRIVATE")),
+            ("env.GOPROXY = { value = 'off' }", Some("GOPROXY")),
+            ("[[env]]\nA = '1'\n[[env]]\nGOENV = 'a'", Some("GOENV")),
+            ("[env]\n_.path = 'a'\n_.file = '.env'", Some("`_.file`")),
+            ("[env._.late]\ntools = true", Some("`_.late`")),
+            ("env_file = '.env'", Some("`env_file`")),
+            ("[settings]\nenv_file = '.env'", Some("`env_file`")),
+            ("not toml\nGOPRIVATE = a", Some("GOPRIVATE")),
+            ("[env]\n_.path = 'bin'\nA = 'GOPRIVATE'", None),
+            ("[tasks.a]\nenv.GOPRIVATE = 'a'", None),
+            ("[tools]\ngo = '1'", None),
+        ] {
+            assert_eq!(set_in_config(text).as_deref(), what, "{text}");
+        }
+    }
 
     /// Where a command gets an environment of its own instead of the one of mise, how often in
     /// that file, and why a mise that it starts still knows what the user keeps private.

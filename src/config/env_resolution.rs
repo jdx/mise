@@ -161,6 +161,7 @@ impl Config {
                 has_uncacheable: false,
                 from_cache: true,
                 go_of_files: Vec::new(),
+                go_undecrypted: Vec::new(),
             };
             // Keep only explicit wrappers in the non-tool environment. Tool-derived
             // wrappers are selected later, after sourced env and tool templates resolve.

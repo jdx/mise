@@ -76,6 +76,8 @@ pub struct EnvResults {
     /// The Go settings of each dotenv file, also those that a later one replaced, for
     /// [mise_util::user_go]
     pub(crate) go_of_files: Vec<(PathBuf, EnvMap)>,
+    /// The Go settings that are set, but could not be decrypted, and the files that have them.
+    pub(crate) go_undecrypted: Vec<(String, PathBuf)>,
 }
 
 pub(super) struct EnvDirectiveContext<'a> {
@@ -955,7 +957,6 @@ impl EnvResults {
         out
     }
 
-    /// Assign `key` over what the directives resolved to.
     /// Keep what the dotenv file `file` says about Go, whatever is assigned after it.
     pub(crate) fn note_go_settings<'a>(
         &mut self,
@@ -968,9 +969,17 @@ impl EnvResults {
             .collect();
         if !set.is_empty() {
             self.go_of_files.push((file.into(), set));
+        } else if !Settings::get().sops.strict
+            && let Ok(text) = std::fs::read_to_string(file)
+            && text.contains("sops")
+            && let Some(name) = user_go::assigned_in(&text)
+        {
+            // SOPS encrypts values, not names. Without `sops.strict` such a file sets nothing.
+            self.go_undecrypted.push((name.into(), file.into()));
         }
     }
 
+    /// Assign `key` over what the directives resolved to.
     pub(crate) fn assign_env(&mut self, key: String, value: String, source: PathBuf) {
         if key == user_go::HANDED_ON {
             return;
@@ -1353,6 +1362,11 @@ impl EnvResults {
                                 "[experimental] Age decryption failed for {} but continuing in non-strict mode: {}",
                                 k, e
                             );
+                            if user_go::NAMES.contains(&k.as_str()) {
+                                r.go_undecrypted.push((k.clone(), source.clone()));
+                                // A cached result doesn't have that.
+                                r.has_uncacheable = true;
+                            }
                             // continue to the next directive
                             continue;
                         }

@@ -259,6 +259,18 @@ pub(crate) fn get_global_ignored_config_paths() -> Option<&'static BTreeSet<Path
     global()?.ignored_config_paths.as_ref()
 }
 
+/// Get the ceiling_paths value from the system and global miserc files only.
+#[cfg(nix_store)]
+pub(crate) fn get_global_ceiling_paths() -> Option<&'static BTreeSet<PathBuf>> {
+    global()?.ceiling_paths.as_ref()
+}
+
+/// Get the override_config_filenames value from the system and global miserc files only.
+#[cfg(nix_store)]
+pub(crate) fn get_global_override_config_filenames() -> Option<&'static Vec<String>> {
+    global()?.override_config_filenames.as_ref()
+}
+
 /// Get the env_conf_d value from the system and global miserc files only. It
 /// decides how the fragments of the global and system `conf.d` directories
 /// load, which a project `.miserc.toml`, read without trust, must not change.

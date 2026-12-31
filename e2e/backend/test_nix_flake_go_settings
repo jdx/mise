@@ -27,6 +27,26 @@ env_of "$empty" >project/mise.toml
 refuses "" "$(says "$(pwd -P)/mise.toml")" "mise nix build"
 rm mise.toml project/mise.toml
 
+# A `.miserc.toml`, which needs no trust, can't hide what a folder above keeps private.
+env_of "$private" >mise.toml
+above=$(pwd -P)
+for hide in "ignored_config_paths = [\"$above/mise.toml\"]" "ceiling_paths = [\"$above\"]" 'override_config_filenames = ["other.toml"]'; do
+  echo "$hide" >project/.miserc.toml
+  refuses "" "GOPRIVATE in $(shown "$above/mise.toml") can have Go settings, but a project's \`.miserc.toml\` hides" "mise nix build"
+done
+rm project/.miserc.toml mise.toml
+# A URL is no module path, but it was meant to be one.
+refuses "GOPRIVATE=https://github.com/google/*" "GOPRIVATE says that the Go module" "mise nix build"
+env_of 'GOPRIVATE = "git@github.com:google/*"' >project/mise.toml
+refuses "" "$(says "$project/mise.toml")" "mise nix build"
+# Nor is a value nothing if it can't be decrypted.
+env_of 'GOPRIVATE = { age = "bm90IGFnZQ==" }' >project/mise.toml
+refuses "MISE_AGE_STRICT=false" "GOPRIVATE in $(shown "$project/mise.toml") can't be decrypted" "mise nix build"
+echo '{"GOPRIVATE": "ENC[AES256_GCM,data:YQ==,iv:YQ==,tag:YQ==,type:str]", "sops": {"mac": "x"}}' >project/x.json
+env_of '_.file = "x.json"' >project/mise.toml
+refuses "MISE_SOPS_STRICT=false" "GOPRIVATE in $(shown "$project/x.json") can't be decrypted" "mise nix build"
+rm project/mise.toml project/x.json
+
 # What needs the tools first is not known yet, also in a file that sets who knows what.
 echo "GOPRIVATE=github.com/google/*" >x.env
 for config in "$MISE_CONFIG_DIR/config.toml" project/mise.toml; do
@@ -89,6 +109,15 @@ sent() {
 echo proxy.golang.org >proxy/refused
 # None of these is private, so the module is asked for.
 sent "GOPRIVATE=none mise nix build"
+# Nor is one that the user hides, or one without Go settings that the project does.
+env_of "$private" >mise.toml
+echo "ignored_config_paths = [\"$above/mise.toml\"]" >"$MISE_CONFIG_DIR/miserc.toml"
+sent "GOPRIVATE=none mise nix build"
+rm "$MISE_CONFIG_DIR/miserc.toml"
+env_of 'A = "1"' >mise.toml
+echo "ceiling_paths = [\"$above\"]" >project/.miserc.toml
+sent "GOPRIVATE=none mise nix build"
+rm mise.toml project/.miserc.toml
 late "" 1.0.0
 sent "mise nix build"
 : >proxy/refused
