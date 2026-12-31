@@ -2,14 +2,17 @@
 //! own on macOS, so Ctrl-C doesn't reach it, and nothing ends it with mise.
 //!
 //! jdix kills the group and removes the folders of the build in /tmp. A process can have
-//! left the group, and then nothing connects it with the build. So the marker of the build
-//! stays, see [super::lease].
+//! left the group. So the marker of the build only goes if no process is left in a sandbox
+//! like that of a build, see [super::sandboxed_macos] and [super::lease].
 use jdx_err::{Result, ensure};
 use mise_util::wind_down;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(50);
+/// How long to wait for a process that has left its build. It is not killed, as nothing tells
+/// whose build it is of.
+const CONFIRM: Duration = Duration::from_secs(2);
 
 static BUILDS: Mutex<Builds> = Mutex::new(Builds {
     count: 0,
@@ -80,4 +83,14 @@ fn watch() {
             wind_down::exit_if_terminated();
         }
     }
+}
+
+/// Wait until no process that a build started is left. The error says why that is not known.
+/// Only once mise ends, as jdix can't build any more after this.
+pub(super) fn confirm_gone() -> Result<()> {
+    ensure!(
+        jdix_nix_build::stop_builds(wind_down::LIMIT),
+        "a build has not ended yet"
+    );
+    super::sandboxed_macos::confirm_none(CONFIRM)
 }

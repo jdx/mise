@@ -321,6 +321,10 @@ enum AccountAction {
     RemoveUser {
         name: String,
         remove_home: bool,
+        /// The plan declares the group of the same name present, so it must
+        /// outlive the user.
+        #[serde(default)]
+        keep_group: bool,
     },
     /// Turn lingering off for the account that has `uid`, and change nothing
     /// else. Linux only.
@@ -343,6 +347,12 @@ enum AccountStep {
         program: &'static str,
         args: Vec<String>,
     },
+    /// Remove a group with `groupdel`, unless it is already gone: `userdel`
+    /// can remove the group named after its user, too. Linux only.
+    RemoveGroup { name: String },
+    /// Remove a user with `userdel` and these arguments, and put the group of
+    /// the same name back if that removed it, too. Linux only.
+    RemoveUserKeepGroup { name: String, args: Vec<String> },
     /// Refuse to go on unless `user` has `uid`. Linux only.
     CheckUid { user: String, uid: u32 },
     /// Create a macOS home directory owned by the new user. `useradd` does
@@ -1248,6 +1258,8 @@ impl UserRequest {
             ResourceAction::Remove => Ok(Some(AccountAction::RemoveUser {
                 name: self.name.clone(),
                 remove_home: self.remove_home,
+                // `apply` sets this, since it depends on the declared groups.
+                keep_group: false,
             })),
             ResourceAction::Run => unreachable!("accounts are never `run` resources"),
         }
@@ -1730,6 +1742,7 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
             &mut unknown,
         )?;
     }
+    keep_declared_groups(&mut actions, &requests.groups);
     // A plain `useradd` gives a new user default ranges from the free space,
     // which could take one that another user in this plan declares or frees.
     // So when the plan declares any, every new user gets its defaults last.
@@ -1774,6 +1787,21 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
     run_privileged(actions)?;
     info!("accounts: applied changes");
     Ok(true)
+}
+
+/// Mark each removal of a user whose name is also that of a group declared
+/// present, which `userdel` would otherwise remove along with the user.
+fn keep_declared_groups(actions: &mut [AccountAction], groups: &[GroupRequest]) {
+    for action in actions {
+        if let AccountAction::RemoveUser {
+            name, keep_group, ..
+        } = action
+        {
+            *keep_group = groups
+                .iter()
+                .any(|group| group.state == AccountState::Present && group.name == *name);
+        }
+    }
 }
 
 impl HeldLinger {
@@ -2061,7 +2089,9 @@ impl AccountAction {
             Self::CreateUser { name, .. } => format!("create user {name}"),
             Self::UpdateUser { name, .. } => format!("update user {name}"),
             Self::DisableLinger { name, .. } => format!("turn lingering off for user {name}"),
-            Self::RemoveUser { name, remove_home } => format!(
+            Self::RemoveUser {
+                name, remove_home, ..
+            } => format!(
                 "remove user {name}{}",
                 if *remove_home { " and home" } else { "" }
             ),
@@ -2177,7 +2207,7 @@ impl AccountAction {
             Self::UpdateGroup { name, gid } => {
                 ("groupmod", vec!["--gid".to_string(), gid.to_string(), name])
             }
-            Self::RemoveGroup { name } => ("groupdel", vec![name]),
+            Self::RemoveGroup { name } => return AccountStep::RemoveGroup { name },
             Self::CreateUser {
                 name,
                 uid,
@@ -2286,12 +2316,19 @@ impl AccountAction {
             Self::DisableLinger { name, .. } => {
                 ("loginctl", vec!["disable-linger".to_string(), name])
             }
-            Self::RemoveUser { name, remove_home } => {
+            Self::RemoveUser {
+                name,
+                remove_home,
+                keep_group,
+            } => {
                 let mut args = vec![];
                 if remove_home {
                     args.push("--remove".to_string());
                 }
-                args.push(name);
+                args.push(name.clone());
+                if keep_group {
+                    return AccountStep::RemoveUserKeepGroup { name, args };
+                }
                 ("userdel", args)
             }
         };
@@ -2496,7 +2533,9 @@ impl AccountAction {
             Self::DisableLinger { name, .. } => {
                 bail!("bootstrap user '{name}' cannot have lingering on macOS")
             }
-            Self::RemoveUser { name, remove_home } => {
+            Self::RemoveUser {
+                name, remove_home, ..
+            } => {
                 if remove_home {
                     bail!(
                         "bootstrap user '{name}' sets remove_home, which mise does not support on macOS"
@@ -2610,6 +2649,8 @@ impl AccountStep {
     fn command_line(&self) -> String {
         match self {
             Self::Run { program, args } => format!("{program} {}", args.join(" ")),
+            Self::RemoveGroup { name } => format!("groupdel {name}"),
+            Self::RemoveUserKeepGroup { args, .. } => format!("userdel {}", args.join(" ")),
             Self::CreateHome { path, .. } => format!("creating home {}", path.display()),
             Self::CheckUid { user, uid } => format!("checking that {user} has UID {uid}"),
             Self::Linger { user, enable } => format!(
@@ -2644,6 +2685,18 @@ impl AccountStep {
     fn run_tracking_home(self) -> Result<Option<CreatedHome>> {
         match self {
             Self::Run { program, args } => run_account_command(program, &args).map(|()| None),
+            Self::RemoveGroup { name } => {
+                // Look now and not when planning, since an earlier step may
+                // have removed it. Any failure of `groupdel` is still an error.
+                if mise_util::unix_accounts::group_by_name(&name)?.is_none() {
+                    info!("group {name} is already gone");
+                    return Ok(None);
+                }
+                run_account_command("groupdel", &[name]).map(|()| None)
+            }
+            Self::RemoveUserKeepGroup { name, args } => {
+                remove_user_keep_group(&name, &args, group_gid, run_account_command).map(|()| None)
+            }
             Self::CreateHome { path, uid, gid } => create_home(&path, uid, gid),
             Self::CheckUid { user, uid } => {
                 let actual = mise_util::unix_accounts::user_by_name(&user)?
@@ -2908,6 +2961,48 @@ fn run_account_command(program: &str, args: &[String]) -> Result<()> {
         .into());
     }
     Ok(())
+}
+
+fn group_gid(name: &str) -> Result<Option<u32>> {
+    Ok(mise_util::unix_accounts::group_by_name(name)?.map(|group| group.gid.as_raw()))
+}
+
+/// Remove a user, but not the group of the same name. With `USERGROUPS_ENAB`
+/// in `/etc/login.defs`, `userdel` removes that group too, and has no option
+/// against it, so create the group again with the GID it had. It had no
+/// members to restore: `userdel` leaves a group that has other members or is
+/// another user's primary group.
+fn remove_user_keep_group(
+    name: &str,
+    args: &[String],
+    gid_of: impl Fn(&str) -> Result<Option<u32>>,
+    run: impl Fn(&str, &[String]) -> Result<()>,
+) -> Result<()> {
+    // Look now and not when planning, since an earlier step may have created
+    // or renumbered the group.
+    let gid = gid_of(name)?;
+    // `userdel` can remove the accounts and still fail, such as when it cannot
+    // delete the home directory, so check the group either way.
+    let removed = run("userdel", args);
+    let restored = match gid {
+        Some(gid) => gid_of(name).and_then(|now| match now {
+            Some(_) => Ok(()),
+            None => run(
+                "groupadd",
+                &["--gid".to_string(), gid.to_string(), name.to_string()],
+            ),
+        }),
+        None => Ok(()),
+    }
+    .map_err(|error| {
+        error.wrap_err(format!(
+            "failed to keep group {name}, which userdel can remove along with the user"
+        ))
+    });
+    match (removed, restored) {
+        (Err(error), Err(restore)) => Err(error.wrap_err(format!("{restore:#}"))),
+        (removed, restored) => removed.and(restored),
+    }
 }
 
 /// Turn lingering for `user` on or off. Enabling it only asks systemd to start
@@ -3764,6 +3859,7 @@ mod tests {
         let steps = AccountAction::RemoveUser {
             name: "example".to_string(),
             remove_home: false,
+            keep_group: false,
         }
         .macos_steps(&directory)
         .unwrap();
@@ -4244,6 +4340,90 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_group_that_userdel_took_along_is_not_an_error() {
+        let name = "mise-no-such-group".to_string();
+        // Never run `groupdel` on a group this host really has.
+        assert_eq!(
+            mise_util::unix_accounts::group_by_name(&name).unwrap(),
+            None
+        );
+        let action = AccountAction::RemoveGroup { name };
+        action.linux_step().run().unwrap();
+    }
+
+    #[test]
+    fn removing_a_user_keeps_a_declared_group_of_the_same_name() {
+        let mut absent = UserRequest::absent("example");
+        absent.platform = Platform::Linux;
+        absent.inspection = present_user(450, &[]);
+        let step = |groups: &[GroupRequest]| {
+            let mut actions = vec![absent.action().unwrap().unwrap()];
+            keep_declared_groups(&mut actions, groups);
+            actions.remove(0).linux_step()
+        };
+        let inspection = GroupInspection::Present {
+            gid: 450,
+            desired_gid_owner: None,
+        };
+        let declared = group(Platform::Linux, None, inspection);
+        assert_eq!(
+            step(std::slice::from_ref(&declared)),
+            AccountStep::RemoveUserKeepGroup {
+                name: "example".to_string(),
+                args: vec!["example".to_string()],
+            }
+        );
+        let plain = run("userdel", &["example"]);
+        assert_eq!(step(&[]), plain);
+        let mut other = declared.clone();
+        other.name = "other".to_string();
+        assert_eq!(step(&[other]), plain);
+        let mut removed = declared;
+        removed.state = AccountState::Absent;
+        assert_eq!(step(&[removed]), plain);
+    }
+
+    #[test]
+    fn a_group_userdel_removed_comes_back_with_its_gid() {
+        use std::cell::{Cell, RefCell};
+        // Returns the commands and whether it succeeded, for a userdel that
+        // does or does not take the group along, and does or does not fail.
+        let remove = |takes_group: bool, fails: bool| {
+            let gid = Cell::new(Some(450));
+            let commands = RefCell::new(vec![]);
+            let result = remove_user_keep_group(
+                "example",
+                &["example".to_string()],
+                |_| Ok(gid.get()),
+                |program, args| {
+                    commands
+                        .borrow_mut()
+                        .push(format!("{program} {}", args.join(" ")));
+                    if program == "userdel" {
+                        if takes_group {
+                            gid.set(None);
+                        }
+                        if fails {
+                            bail!("userdel failed");
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            (commands.into_inner(), result.is_ok())
+        };
+        let userdel = "userdel example".to_string();
+        let groupadd = "groupadd --gid 450 example".to_string();
+        assert_eq!(
+            remove(true, false),
+            (vec![userdel.clone(), groupadd.clone()], true)
+        );
+        assert_eq!(remove(true, true), (vec![userdel.clone(), groupadd], false));
+        assert_eq!(remove(false, false), (vec![userdel.clone()], true));
+        assert_eq!(remove(false, true), (vec![userdel], false));
+    }
+
+    #[test]
     fn rejects_two_accounts_with_one_id() {
         let groups = vec![
             group(Platform::Macos, Some(450), GroupInspection::Missing),
@@ -4296,6 +4476,7 @@ mod tests {
             AccountAction::RemoveUser {
                 name: "example".to_string(),
                 remove_home: false,
+                keep_group: false,
             }
             .macos_rollback(&EMPTY_DIRECTORY, &mut vec![])
             .is_empty()

@@ -1,15 +1,21 @@
 //! Downloads for sources that evaluated flake code locks itself
-//! (`fetchTarball`, `fetchTree`), as pure Nix allows. The code chooses the
+//! (such as `fetchTarball` and `fetchTree`), as pure Nix allows. The code chooses the
 //! URL, so the transport is the boundary: HTTPS only, no credentials, and
 //! no private network destination, also after a redirect. A proxy mise's
 //! other downloads would use carries the request too, and then the proxy
-//! resolves the name and decides where it goes. mise-pkg checks every
-//! archive against its pinned hash.
+//! resolves the name and decides where it goes. jdix checks every
+//! download against its pinned hash or Git commit, except the archive of a GitHub
+//! commit without a `narHash`. With --no-build or `nix.local_builds = false`,
+//! that one is not downloaded. Fixed-output derivations are builds and don't
+//! come this way.
 use super::super::install;
 use super::cache::Cache;
 use super::inputs;
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
-use jdix_nix_build::{LockedFetchPolicy, LockedFetches, Request};
+use jdix_nix_build::{
+    FetchedArchive, LockedFetch, LockedFetchPolicy, LockedFetcher, LockedFetches, Request,
+};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -19,35 +25,98 @@ use std::sync::OnceLock;
 pub(super) type Sender = Box<dyn FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> + Send>;
 
 /// The trees one resolution fetched, kept for planning its local builds.
-pub(super) type Fetches<'a> = LockedFetches<'a, Sender>;
+pub(super) struct Fetches<'a> {
+    sources: LockedFetches<'a, Sender>,
+}
+
+impl<'a> Fetches<'a> {
+    pub(super) fn sources(&self) -> &LockedFetches<'a, Sender> {
+        &self.sources
+    }
+}
+
+/// What is known about the request that [Fetches] makes on this thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Contents {
+    /// Nothing. A transport that needs to know sends nothing.
+    Unknown,
+    /// jdix checks what comes back.
+    Checked,
+    Unchecked,
+    /// It was unchecked, and the transport sent nothing.
+    Refused,
+}
+
+thread_local! {
+    // The transport sees only a URL, and that of a GitHub commit is the same with and
+    // without a hash. jdix calls it on the thread that asks for the source.
+    static CONTENTS: Cell<Contents> = const { Cell::new(Contents::Unknown) };
+}
+
+impl LockedFetcher for Fetches<'_> {
+    fn fetch(&self, request: &LockedFetch) -> Result<FetchedArchive<'_>, String> {
+        CONTENTS.set(contents(request));
+        let fetched = self.sources.fetch(request);
+        let refused = CONTENTS.replace(Contents::Unknown) == Contents::Refused;
+        fetched.map_err(|err| {
+            if !refused {
+                return err;
+            }
+            format!(
+                "{request} has no content hash, so mise couldn't check the download, and {}. \
+                 Add its hash to the flake's code, as `narHash = \"sha256-...\"` for \
+                 fetchTree or `?narHash=sha256-...` for getFlake, or allow local builds",
+                super::build::no_local_builds_reason()
+            )
+        })
+    }
+}
+
+/// Whether jdix checks what `request` gets. The ID of a Git commit covers every
+/// tree, file and submodule in it. GitHub's archive of a commit has nothing like it.
+fn contents(request: &LockedFetch) -> Contents {
+    match request {
+        LockedFetch::Tarball { .. }
+        | LockedFetch::File { .. }
+        | LockedFetch::Url { .. }
+        | LockedFetch::Git { .. }
+        | LockedFetch::GitHub {
+            nar_hash: Some(_), ..
+        } => Contents::Checked,
+        _ => Contents::Unchecked,
+    }
+}
 
 /// What the fetcher may do when a fetch has no recording in the cache.
 /// Recorded fetches always replay, offline too.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Mode {
     offline: bool,
-    downloads: bool,
+    local_builds: bool,
 }
 
 impl Mode {
-    /// `downloads` is false with --no-build or `nix.local_builds = false`.
-    pub(super) fn new(offline: bool, downloads: bool) -> Self {
-        Self { offline, downloads }
+    /// `local_builds` is false with --no-build or `nix.local_builds = false`. Then only
+    /// sources whose contents are checked are downloaded.
+    pub(super) fn new(offline: bool, local_builds: bool) -> Self {
+        Self {
+            offline,
+            local_builds,
+        }
     }
 
     fn refusal(self, url: &str) -> Option<io::Error> {
-        let message = if self.offline {
-            format!("fetching {url} for flake evaluation is disabled in offline mode")
-        } else if !self.downloads {
-            format!(
-                "fetching {url} for flake evaluation is disabled: like other downloads for \
-                 local builds, {}",
-                super::build::no_local_builds_reason()
-            )
+        let reason = if self.offline {
+            "offline mode"
+        } else if !self.local_builds && CONTENTS.get() != Contents::Checked {
+            CONTENTS.set(Contents::Refused);
+            "this mode without a content hash"
         } else {
             return None;
         };
-        Some(io::Error::other(message))
+        Some(io::Error::other(format!(
+            "fetching {url} for flake evaluation is disabled in {reason}"
+        )))
     }
 }
 
@@ -56,7 +125,9 @@ pub(super) fn locked(cache: &Cache, mode: Mode) -> Fetches<'_> {
     let mut send = sender(Transport::new(mode));
     // An evaluation error keeps only the text of this one.
     let send = move |request: &Request<'_>| send(request).map_err(with_causes);
-    LockedFetches::new(cache, LockedFetchPolicy::default(), Box::new(send))
+    Fetches {
+        sources: LockedFetches::new(cache, LockedFetchPolicy::default(), Box::new(send)),
+    }
 }
 
 /// `err` with its causes in its own text.
@@ -896,6 +967,36 @@ mod tests {
     }
 
     #[test]
+    fn only_a_github_commit_without_a_hash_has_unchecked_contents() {
+        let commit = |nar_hash| LockedFetch::GitHub {
+            owner: "o".into(),
+            repo: "r".into(),
+            rev: "0".repeat(40),
+            nar_hash,
+        };
+        let (url, hash) = ("https://example.com/a".to_string(), "sha256-x".to_string());
+        assert!(contents(&commit(None)) == Contents::Unchecked);
+        for checked in [
+            commit(Some(hash.clone())),
+            LockedFetch::git(&url, "0".repeat(40)).with_submodules(true),
+            LockedFetch::Url {
+                url: url.clone(),
+                sha256: hash.clone(),
+            },
+            LockedFetch::File {
+                url: url.clone(),
+                nar_hash: hash.clone(),
+            },
+            LockedFetch::Tarball {
+                url,
+                nar_hash: hash,
+            },
+        ] {
+            assert!(contents(&checked) == Contents::Checked, "{checked}");
+        }
+    }
+
+    #[test]
     fn git_endpoints_are_the_two_read_only_upload_pack_urls() {
         let endpoint = |url: &str| git_endpoint(&reqwest::Url::parse(url).unwrap());
         let refs = "https://example.com/repo.git/info/refs?service=git-upload-pack";
@@ -1472,14 +1573,14 @@ mod tests {
             None,
         );
         assert!(err.contains("disabled in offline mode"), "{err}");
-        // --no-build and nix.local_builds = false stop downloads too.
+        // Without local builds, a request needs to be known as a checked one.
         let err = send_in(
             Mode::new(false, false),
             "https://example.com/a.tar.gz",
             &[],
             None,
         );
-        assert!(err.contains("--no-build"), "{err}");
+        assert!(err.contains("without a content hash"), "{err}");
         let mut fail = |url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, offline| {
             send_in(Mode::new(offline, true), url, headers, body)
         };
