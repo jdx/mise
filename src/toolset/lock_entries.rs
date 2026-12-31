@@ -3,7 +3,7 @@
 //! Resolving leaves such a tool out, which is right for `mise ls` or a prompt. A command that
 //! starts without it would run another program of the same name on `PATH` instead.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -11,7 +11,7 @@ use itertools::Itertools;
 
 use crate::args::BackendArg;
 use crate::config::config_file::config_root::config_root;
-use crate::config::{Config, is_global_config};
+use crate::config::{Config, environment_by_name, is_global_config, miserc};
 use crate::env;
 use crate::file::display_path;
 use crate::lockfile::{self, Lockfile};
@@ -99,12 +99,12 @@ fn why_and_hint(config: &Arc<Config>, request: &ToolRequest) -> (String, String)
     (
         path.map(|path| format!(" {}", display_path(path)))
             .unwrap_or_default(),
-        hint(request, &lock_command(config, source)),
+        hint(request, &lock_command(config, source), ""),
     )
 }
 
-/// How `command` adds an entry for `request`.
-fn hint(request: &ToolRequest, command: &str) -> String {
+/// How `command`, with `options` after it, adds an entry for `request`.
+fn hint(request: &ToolRequest, command: &LockCommand, options: &str) -> String {
     // A version from the command line or the environment, or one a task's `tools` name. The
     // lockfile holds only what a config asks for.
     let when = match request.source() {
@@ -113,7 +113,11 @@ fn hint(request: &ToolRequest, command: &str) -> String {
         }
         _ => "Run",
     };
-    format!("{when} `{command}` to add it")
+    let with = match &command.unselected {
+        Some(file) => format!(" with an environment that loads {}", display_path(file)),
+        None => String::new(),
+    };
+    format!("{when} `{}{options}`{with} to add it", command.line)
 }
 
 /// The lockfile that lacks an entry of `request` for `platform`, `None` if no config owns the
@@ -125,16 +129,23 @@ pub(crate) fn missing_platform(
 ) -> (Option<String>, String) {
     let source = request.lockfile_source();
     let path = source.and_then(|source| lockfile::lockfile_path_for_tool_source(config, source));
-    let command = format!("{} --platform {platform}", lock_command(config, source));
+    let command = lock_command(config, source);
     (
         path.map(|(path, _)| display_path(path)),
-        hint(request, &command),
+        hint(request, &command, &format!(" --platform {platform}")),
     )
 }
 
-/// The `mise lock` that covers the config at `source`, to run where the user started this mise:
-/// with the directory and the environments that only its arguments, or a task, selected.
-fn lock_command(config: &Config, source: Option<&ToolSource>) -> String {
+struct LockCommand {
+    line: String,
+    /// The config that `line` does not load, as mise knows no name that selects its environment.
+    unselected: Option<PathBuf>,
+}
+
+/// The `mise lock` that covers the config at `source`, to run where the user started this mise.
+/// It repeats the environments that the user or a task selected, since `MISE_ENV` may be set for
+/// one command only, or else names the one that the file belongs to.
+fn lock_command(config: &Config, source: Option<&ToolSource>) -> LockCommand {
     let path = source.and_then(ToolSource::path);
     let global = path.is_some_and(is_global_config);
     let root = path
@@ -144,15 +155,29 @@ fn lock_command(config: &Config, source: Option<&ToolSource>) -> String {
     let elsewhere = config.is_dir_view()
         || config.project_root != root
         || env::original_cwd() != std::env::current_dir().ok();
-    let envs = match config.environment_names() {
-        Some(names) => env::unless_exported(names.to_vec()),
-        None => env::environments_only_in_args(&env::ARGS.read().unwrap()),
+    let dir = root.filter(|_| elsewhere && !global);
+    let selected = match config.task_environments() {
+        Some(task) => Some(task.selected.clone()),
+        None => env::explicit_environment(&env::ARGS.read().unwrap()),
     };
-    render_lock_command(
-        root.as_deref().filter(|_| elsewhere && !global),
-        &envs,
-        global,
-    )
+    let env_conf_d = if global {
+        env::global_env_conf_d()
+    } else {
+        env::env_conf_d()
+    };
+    let runs_in = dir.clone().or_else(env::original_cwd).unwrap_or_default();
+    let envs = match path.and_then(|path| environment_by_name(path, env_conf_d)) {
+        Some(name) => [selected, Some(vec![name.clone()])]
+            .into_iter()
+            .find(|names| miserc::selects_in(&runs_in, names.as_deref(), &name)),
+        None => Some(selected),
+    };
+    let unselected = path.filter(|_| envs.is_none()).map(Path::to_path_buf);
+    let envs = envs.flatten().unwrap_or_default();
+    LockCommand {
+        line: render_lock_command(dir.as_deref(), &envs, global),
+        unselected,
+    }
 }
 
 fn render_lock_command(dir: Option<&Path>, envs: &[String], global: bool) -> String {

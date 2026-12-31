@@ -318,8 +318,9 @@ does not cover this install or command:
 - `is not in the lockfile` means the lockfile records no version for the tool.
 - `No lockfile URL found for <tool> on platform <platform>` means the tool's
   entry has no download URL for this platform. For a [`nix:`](/dev-tools/backends/nix.html)
-  tool, the message is `<lockfile> has no entry for nix:<tool>@<version> on <platform>`,
-  or `no lockfile has an entry for …` if only the command line names the tool.
+  tool, the message is `<lockfile> has no entry for <tool> on <platform>`, or
+  `no lockfile has an entry for <tool> on <platform>` if only the command line
+  names the tool.
 
 Run the `mise lock` command that the `hint:` line under the message names, and
 commit the updated `mise.lock`. If the message says that the lockfile cannot be

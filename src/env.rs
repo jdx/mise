@@ -243,7 +243,7 @@ pub(crate) static MISE_ENV_WITH_AUTO: Lazy<Vec<String>> = Lazy::new(|| {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TaskEnvironments {
     /// The names as written in `mise_env`.
-    selected: Vec<String>,
+    pub(crate) selected: Vec<String>,
     /// `selected` with env sets expanded: what `MISE_ENV` holds.
     pub(crate) names: Vec<String>,
     /// Auto platform environments followed by `names`; see [`MISE_ENV_WITH_AUTO`].
@@ -521,20 +521,6 @@ fn arg_environment(args: &[String]) -> Option<Vec<String>> {
         values.iter().flat_map(|s| split_env_names(s)).collect()
     };
     (!from_args.is_empty()).then_some(from_args)
-}
-
-/// The environments `-E` names, unless `MISE_ENV` selects the same ones: what a command mise
-/// tells the user to run has to repeat.
-pub(crate) fn environments_only_in_args(args: &[String]) -> Vec<String> {
-    unless_exported(arg_environment(args).unwrap_or_default())
-}
-
-/// `names`, or none if `MISE_ENV` selects the same ones.
-pub(crate) fn unless_exported(names: Vec<String>) -> Vec<String> {
-    match env_var_environment() {
-        Some(exported) if exported == names => vec![],
-        _ => names,
-    }
 }
 
 /// The `MISE_ENV` value mise gave a command it started, set next to it.

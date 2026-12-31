@@ -192,7 +192,24 @@ for command in "mise -C '../a selected' -E ci x -- dummy --version" "mise -C '..
   assert_contains "$command" "$good"
 done
 : >"../a selected/mise.ci.lock"
-assert_fail_contains "cd '../a selected' && MISE_ENV=ci mise x -- dummy --version 2>&1" 'Run `mise lock` to add it'
+# It also repeats `MISE_ENV`, which may be set for that command only.
+assert_fail_contains "cd '../a selected' && MISE_ENV=ci mise x -- dummy --version 2>&1" 'Run `mise -E ci lock` to add it'
+
+# A set stands for its members, so a set's name may not select the environment that is called so.
+cat >"../a selected/.miserc.toml" <<'TOML'
+[env_sets]
+team = ["ci"]
+ci = ["dev"]
+TOML
+assert_fail_contains "cd '../a selected' && mise -E team x -- dummy --version 2>&1" 'Run `mise -E team lock` to add it'
+sed -i.bak 's/mise_env = "ci"/mise_env = "team"/' "../a selected/mise.toml"
+assert_fail_contains "mise -C '../a selected' run version 2>&1" "Run \`mise -C '$selected' -E team lock\` to add it"
+mkdir "../a selected/sub"
+echo 'env = ["team"]' >"../a selected/sub/.miserc.toml"
+assert_fail_contains "mise -C '../a selected/sub' x -- dummy --version 2>&1" "Run \`mise -C '$selected' lock\` with an environment that loads"
+assert_succeed "mise -C '$selected' -E team lock"
+assert_contains "mise -C '../a selected' run version" "$good"
+rm "../a selected/.miserc.toml"
 
 # A task's `mise_env` also replaces `-E` for a tool from the base file.
 printf '[tasks.base]\nmise_env = "ci"\nrun = "dummy --version"\n[tools]\ndummy = "2.0.0"\n' >"../a selected/mise.toml"

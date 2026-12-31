@@ -131,6 +131,16 @@ pub(crate) fn expand_env_sets(names: Vec<String>) -> Vec<String> {
     expand_with(names, get().env_sets.as_ref())
 }
 
+/// Whether a run from `dir` has the environment `name` active if the user selects `names`, or
+/// nothing. A set stands for its members, so `name` need not select itself.
+pub(crate) fn selects_in(dir: &Path, names: Option<&[String]>, name: &str) -> bool {
+    let settings = settings_in(dir).unwrap_or_default();
+    let names = names.map(<[_]>::to_vec).or(settings.env);
+    expand_with(names.unwrap_or_default(), settings.env_sets.as_ref())
+        .iter()
+        .any(|expanded| expanded == name)
+}
+
 fn expand_with(
     names: Vec<String>,
     sets: Option<&indexmap::IndexMap<String, Vec<String>>>,
