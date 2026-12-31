@@ -407,7 +407,7 @@ async fn delete(
     keep_runtimes_of_kept(&declined, &mut confirmed)?;
     // Environments and gems go before the Pythons and Rubies they run on, so a
     // removal that fails part way does not leave one without its interpreter.
-    confirmed.sort_by_key(|(_, tv)| crate::toolset::is_env_runtime(tv));
+    confirmed.sort_by_key(|(_, tv)| !crate::toolset::runs_on_another_tool(tv));
 
     for (backend, tv) in &confirmed {
         backend.check_install_resources(tv)?;

@@ -163,6 +163,10 @@ assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$stub_dir")"
 echo "=== a runtime that a kept tool is bound to ==="
 mv one-plugin "$plugins/one"
 rm stub
+# leave nothing from above that the hook below would run for
+: >"$global"
+assert "mise prune --yes"
+assert "mise installs ls --json | jq length" "0"
 # notes a runtime that is removed before the tool that runs on it
 cat >"$plugins/one/hooks/backend_uninstall.lua" <<'LUA'
 function PLUGIN:BackendUninstall(ctx)
@@ -219,7 +223,25 @@ for name in node ruby python py; do
   assert_fail "test -e '$old'"
   assert_fail "test -e '$bound/1.0.0'"
   assert "test -e '$HOME/hook-ran'"
-  # npm tools are not removed in any order
-  [[ $runtime == node ]] || assert_fail "test -e '$HOME/too-early'"
-  rm -f "$HOME/too-early"
+  assert_fail "test -e '$HOME/too-early'"
+done
+
+echo "=== a runtime that is still listed goes after what runs on it ==="
+for tool in one:python py; do
+  printf '[tool_alias]\npy = "one:org/cpython"\n[tools]\n"%s" = "1.0.0"\n' "$tool" >"$global"
+  assert "mise install"
+  old="$(mise where "$tool")"
+  bound="$installs/pypi-bound"
+  mkdir -p "$bound/1.0.0/.mise-uv"
+  printf 'short = "pypi:bound"\nfull = "pypi:bound"\n' >"$bound/.mise.backend.toml"
+  printf '["%s","system:python:1.0.0:test"]' "$old/plugin" >"$bound/1.0.0/.mise-uv/python.json"
+  touch "$bound/1.0.0/marker"
+  ln -sfn "$bound/1.0.0" "$HOME/bound"
+  printf '[tool_alias]\npy = "one:org/cpython"\n' >"$global"
+  rm -f "$HOME/hook-ran"
+  assert "mise prune --yes"
+  assert_fail "test -e '$old'"
+  assert_fail "test -e '$bound/1.0.0'"
+  assert "test -e '$HOME/hook-ran'"
+  assert_fail "test -e '$HOME/too-early'"
 done

@@ -341,7 +341,7 @@ pub async fn auto_prune() -> Result<()> {
     due.sort_by_key(|(_, entry)| {
         prunable_by_path
             .get(&entry.install_path)
-            .is_some_and(|(_, tv)| crate::toolset::is_env_runtime(tv))
+            .is_some_and(|(_, tv)| !crate::toolset::runs_on_another_tool(tv))
     });
 
     // What each due version runs on, read while it is still whole. If it stays

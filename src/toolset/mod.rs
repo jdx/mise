@@ -2448,23 +2448,32 @@ pub fn need_rubies_of_gems(
     Ok(())
 }
 
-/// Whether other installations can run on this tool, so that it has to be removed
-/// after them.
+/// Whether `tv` is a package that runs on another tool, so that it has to be removed before
+/// that. Any other tool can be what one runs on, whatever it is called.
+pub fn runs_on_another_tool(tv: &ToolVersion) -> bool {
+    use crate::backend::backend_type::BackendType;
+    matches!(
+        tv.ba().backend_type(),
+        BackendType::Pipx | BackendType::Gem | BackendType::Npm
+    )
+}
+
+/// Whether environments or gems may run on `tv`.
 pub fn is_env_runtime(tv: &ToolVersion) -> bool {
     may_be_runtime(tv, "python") || may_be_runtime(tv, "ruby")
 }
 
-/// Whether `tv` is, or may be, an installation of the tool `runtime`. One from a backend
-/// that its tool no longer resolves to can have been that under any name (an alias, a
-/// repository), so it counts unless it is a package, which itself needs a runtime.
+/// Whether `tv` is, or may be, an installation of the tool `runtime`, going by what its
+/// name resolves to (`python`, `asdf:python`, an alias of either). One from a backend that
+/// its tool no longer resolves to can have been that under any name, so it always counts.
 fn may_be_runtime(tv: &ToolVersion, runtime: &str) -> bool {
-    use crate::backend::backend_type::BackendType;
-    *tv.ba() == BackendArg::from(runtime)
-        || (tv.ba().is_recorded()
-            && !matches!(
-                tv.ba().backend_type(),
-                BackendType::Pipx | BackendType::Gem | BackendType::Npm
-            ))
+    if runs_on_another_tool(tv) {
+        return false;
+    }
+    let ba = tv.ba();
+    *ba == BackendArg::from(runtime)
+        || ba.is_recorded()
+        || (ba.full_without_opts().split_once(':')).is_some_and(|(_, name)| name == runtime)
 }
 
 /// The replaced environments in `needed` that are not among `deleting`.

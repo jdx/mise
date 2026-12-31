@@ -2520,7 +2520,7 @@ impl Upgrade {
 
             // Environments and gems go before Pythons and Rubies, so that one which
             // stays after all keeps its interpreter.
-            immediate.sort_by_key(crate::toolset::is_env_runtime);
+            immediate.sort_by_key(|tv| !crate::toolset::runs_on_another_tool(tv));
             let mut runs_on = BTreeMap::new();
             for tv in &immediate {
                 let runtimes = crate::toolset::runtimes_run_by(tv, &immediate)?;
