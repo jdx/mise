@@ -213,17 +213,12 @@ pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool>
             return Ok(!prepared);
         }
         // Everything is checked here, so a prepared shell is not used as it is.
-        let layer = prepare_and_record(config, &selection, false, true)
+        prepare_and_record(config, &selection, false, true)
             .await
             .wrap_err_with(|| format!("preparing the flake shell {}", selection.reference))?;
         if !prepared {
             info!("prepared flake shell {}", selection.reference);
         }
-        #[cfg(target_os = "macos")]
-        if let Err(err) = hint_apple_git(config, &layer).await {
-            debug!("cannot check Apple's git in the flake shell: {err:#}");
-        }
-        drop(layer);
         crate::backend::nix_flake::update_certificates();
         Ok(false)
     }
@@ -232,32 +227,6 @@ pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool>
         let _ = (dry_run, selection);
         Ok(false)
     }
-}
-
-/// [crate::toolset::apple_git] for the environment that the project's shell and tools get.
-/// That isn't composed here, as it can run scripts of the project and of plugins. If only
-/// they could tell whether there is another `git`, this says nothing.
-#[cfg(all(nix_store, target_os = "macos"))]
-async fn hint_apple_git(config: &Arc<Config>, layer: &FlakeLayer) -> Result<()> {
-    use crate::toolset::apple_git;
-    if !apple_git::may_hint(&layer.env) || !apple_git::is_plain_env(config)? {
-        return Ok(());
-    }
-    let ts = config.get_toolset().await?;
-    // A plugin's tool can only list its folders with a script.
-    let tools = ts.list_current_versions();
-    if tools.iter().any(|(tool, _)| tool.plugin().is_some()) {
-        return Ok(());
-    }
-    let caller = crate::env::PATH.iter().cloned();
-    let path = layer
-        .env
-        .path()
-        .into_iter()
-        .chain(ts.list_paths(config).await);
-    let sdk = layer.env.variables.get("DEVELOPER_DIR");
-    apple_git::hint(&layer.env, path.chain(caller), sdk.map(String::as_str));
-    Ok(())
 }
 
 /// Put the layer's environment into `ts`, above everything else in it.
