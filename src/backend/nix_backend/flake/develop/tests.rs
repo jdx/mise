@@ -928,6 +928,13 @@ fn an_edit_builds_only_what_changed_or_is_damaged() -> Result<()> {
     assert_eq!(own.enter(false, true)?, forced);
     own.edit()?;
     assert_eq!(own.enter(false, false)?, forced);
+    // Also for the project as it was before, which had its own build.
+    own.write(&own.flake)?;
+    let before = own.enter(false, false)?;
+    assert!(before[0].starts_with("one ") && before[0] != third[0]);
+    assert_eq!(before[1], forced[1]);
+    own.write(&changed)?;
+    assert_eq!(own.enter(false, true)?, forced);
     // It needs what is not there.
     assert!(own.enter(true, true).is_err());
     assert_eq!(own.enter(false, true)?, forced);
