@@ -150,7 +150,7 @@ fn show_activation_lines() {
         .flat_map(|path| {
             // A startup file that can't be read can't be reported either.
             let text = std::fs::read(path).unwrap_or_default();
-            activation_lines(&String::from_utf8_lossy(&text))
+            activation_lines(&decode(&text))
                 .map(|(number, line)| {
                     format!(
                         "  {}:{number}: {}",
@@ -168,6 +168,18 @@ fn show_activation_lines() {
             lines.join("\n")
         );
     }
+}
+
+/// The text of a startup file. Windows PowerShell often writes UTF-16 with a byte order mark.
+fn decode(bytes: &[u8]) -> String {
+    let unit: fn([u8; 2]) -> u16 = match bytes {
+        [0xff, 0xfe, ..] => u16::from_le_bytes,
+        [0xfe, 0xff, ..] => u16::from_be_bytes,
+        _ => return String::from_utf8_lossy(bytes).into_owned(),
+    };
+    let (pairs, _) = bytes[2..].as_chunks();
+    let units: Vec<u16> = pairs.iter().map(|pair| unit(*pair)).collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// The files that shells read at startup, if they exist.
@@ -325,6 +337,18 @@ mod tests {
         ] {
             assert_eq!(activation_lines(line).count(), 0, "{line}");
         }
+    }
+
+    #[test]
+    fn reads_profiles_in_utf_16() {
+        let text = "# é\r\n(&mise activate pwsh) | Out-String | Invoke-Expression\r\n";
+        for to_bytes in [u16::to_le_bytes, u16::to_be_bytes] {
+            let units = std::iter::once(0xfeff).chain(text.encode_utf16());
+            let bytes: Vec<u8> = units.flat_map(to_bytes).collect();
+            assert_eq!(decode(&bytes), text);
+            assert_eq!(activation_lines(&decode(&bytes)).count(), 1);
+        }
+        assert_eq!(decode(text.as_bytes()), text);
     }
 
     #[test]
