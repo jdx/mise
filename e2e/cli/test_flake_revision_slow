@@ -20,6 +20,7 @@ chmod 700 "$MISE_DATA_DIR"
 
 mkdir project
 cd project || exit
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
 source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
 commit() { git -c user.name=e2e -c user.email=e2e@example.invalid commit -qam "$1"; }
 shells=$(
