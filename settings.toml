@@ -5970,7 +5970,11 @@ docs = """
 ziglang.org offers no uptime or speed guarantees and asks automated downloads
 to use the [community mirrors](https://ziglang.org/download/community-mirrors/).
 Every download is verified against the Zig Software Foundation's signing key,
-so a mirror cannot alter it. When every mirror fails, mise downloads from
+so a mirror cannot alter it.
+
+mise tries the mirrors in random order, each one once, and moves on when one
+fails or sends almost nothing for a third of [`http_timeout`](#http_timeout)
+(10 seconds by default). When every mirror fails, mise downloads from
 ziglang.org.
 
 mise refreshes its cached mirror list daily. Without network access to the
