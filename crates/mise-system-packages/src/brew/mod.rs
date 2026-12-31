@@ -155,7 +155,6 @@ fn finish_package(
         total,
         mpr.use_tty_install_output(),
     ));
-    mpr.footer_inc(1);
 }
 
 fn package_completion(version: String, done: usize, total: usize, tty: bool) -> String {
@@ -430,7 +429,7 @@ impl BrewManager {
         let mpr = MultiProgressReport::get();
         // overall [cur/total] header above the per-formula clx jobs, same as
         // tool installs (no-op when only one formula is being installed)
-        mpr.init_package_footer("brew", to_pour.len());
+        let batch = mpr.init_package_footer("brew", to_pour.len());
         let pkg_versions = to_pour
             .iter()
             .map(|rf| rf.formula.pkg_version())
@@ -576,6 +575,7 @@ impl BrewManager {
                 }
             };
             finish_package(&mpr, &**pr, version, completed.len() + 1, to_pour.len());
+            batch.advance();
             completed.insert(index);
             caveats.add(
                 format!("brew:{}", rf.formula.name),
@@ -621,7 +621,7 @@ impl BrewManager {
             }
             // Render the final progress state so the propagated error is not
             // masked by live jobs.
-            mpr.footer_finish();
+            drop(batch);
             if let Err(runtime_err) = prefix::setup_linux_runtime() {
                 return Err(err.wrap_err(format!(
                     "failed to finish Linux runtime setup after a partial brew install: {runtime_err:#}"
@@ -629,7 +629,7 @@ impl BrewManager {
             }
             return Err(err);
         }
-        mpr.footer_finish();
+        batch.finish();
         // a glibc poured in this run repoints <prefix>/lib/ld.so at it
         prefix::setup_linux_runtime()?;
         Ok(())

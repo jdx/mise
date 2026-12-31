@@ -637,7 +637,7 @@ impl Toolset {
 
         // Finish the global footer before running hooks so output isn't masked
         if !opts.dry_run {
-            mpr.footer_finish();
+            mpr.footer_finish(all_failed.is_empty());
         }
 
         if opts.dry_run {

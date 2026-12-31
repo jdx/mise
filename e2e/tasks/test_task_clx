@@ -13,6 +13,16 @@ run = "exit 7"
 silent = true
 run = 'test -z "$CLX_PROGRESS_FD$CLX_PROTOCOL_VERSION$CLX_PARENT_ID"'
 
+[tasks.nested]
+run = "mise --quiet run stale"
+
+[tasks.quiet]
+quiet = true
+run = 'test -z "$CLX_PROGRESS_FD$CLX_PROTOCOL_VERSION$CLX_PARENT_ID" && echo result'
+
+[tasks.plain]
+run = "true"
+
 [tasks.stale]
 run = 'test -z "$CLX_PROGRESS_FD$CLX_PROTOCOL_VERSION$CLX_PARENT_ID"'
 TOML
@@ -53,6 +63,15 @@ assert_contains "cat failed" '"outcome":"failure"'
 MISE_CLX=ci MISE_CLX_EVENTS=silent mise run muted
 [[ ! -s silent ]]
 
+# Quiet tasks, including a nested mise with an inherited host, must not
+# publish activities or pass the protocol descriptor to their subprocesses.
+MISE_CLX=ci MISE_CLX_EVENTS=quiet mise run --output interleave quiet >out
+assert "cat out" "result"
+[[ ! -s quiet ]]
+MISE_CLX=ci MISE_CLX_EVENTS=tree mise run nested
+assert_contains "cat tree" '"label":"nested"'
+assert_not_contains "cat tree" '"label":"stale"'
+
 # A stale descriptor can refer to a log file by the time mise starts.
 CLX_PROTOCOL_VERSION=1 CLX_PROGRESS_FD=9 CLX_PARENT_ID=root mise run stale 9>regular
 [[ ! -s regular ]]
@@ -76,6 +95,10 @@ MISE_TASK_OUTPUT=silent MISE_CLX=ci MISE_CLX_EVENTS=visible mise run -o interlea
 assert_contains "cat visible" '"label":"Tests"'
 MISE_QUIET=1 MISE_CLX=ci MISE_CLX_EVENTS=verbose mise -v run check >out 2>err
 assert_contains "cat verbose" '"label":"Tests"'
+
+MISE_SILENT=1 MISE_CLX=ci MISE_CLX_EVENTS=before mise -v run plain >out 2>err
+MISE_SILENT=1 MISE_CLX=ci MISE_CLX_EVENTS=after mise run -v plain >out 2>err
+[[ -f before && -f after ]]
 
 # Refuse to truncate an existing event log.
 assert_fail "MISE_CLX=ci MISE_CLX_EVENTS=events mise run check"

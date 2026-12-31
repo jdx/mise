@@ -20,6 +20,35 @@ pub struct MultiProgressReport {
     header_job: Mutex<Option<Arc<progress::ProgressJob>>>,
 }
 
+/// Only the outer batch owns the shared counter. A cask may install its
+/// formula dependencies through a nested Brew batch.
+#[must_use]
+pub struct PackageBatch<'a> {
+    owner: Option<&'a MultiProgressReport>,
+}
+
+impl PackageBatch<'_> {
+    pub fn advance(&self) {
+        if let Some(report) = self.owner {
+            report.footer_inc(1);
+        }
+    }
+
+    pub fn finish(mut self) {
+        if let Some(report) = self.owner.take() {
+            report.footer_finish(true);
+        }
+    }
+}
+
+impl Drop for PackageBatch<'_> {
+    fn drop(&mut self) {
+        if let Some(report) = self.owner {
+            report.footer_finish(false);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct ProgressPauseState {
     count: usize,
@@ -355,28 +384,27 @@ impl MultiProgressReport {
         self.start_header(dry_run, None, total_count);
     }
 
-    pub fn init_package_footer(&self, manager: &str, total_count: usize) {
-        self.start_header(false, Some(manager), total_count);
+    pub fn init_package_footer(&self, manager: &str, total_count: usize) -> PackageBatch<'_> {
+        PackageBatch {
+            owner: self
+                .start_header(false, Some(manager), total_count)
+                .then_some(self),
+        }
     }
 
-    fn start_header(&self, dry_run: bool, manager: Option<&str>, total_count: usize) {
-        // Only create header once - check if already initialized
-        if self.header_job.lock().unwrap().is_some() {
-            return;
+    fn start_header(&self, dry_run: bool, manager: Option<&str>, total_count: usize) -> bool {
+        // Even a single cask without a visible header owns the display
+        // until its dependencies and its own install have finished.
+        let mut total = self.total_count.lock().unwrap();
+        if *total != 0 || total_count == 0 {
+            return false;
         }
-
-        // Set total count for progress tracking
-        *self.total_count.lock().unwrap() = total_count;
+        *total = total_count;
+        drop(total);
         progress_trace!("init_footer: total_count={}", total_count);
 
-        // Don't show header when there's only 1 tool - individual progress bar is sufficient
-        if total_count <= 1 {
-            return;
-        }
-
-        // Don't show header in quiet mode
-        if self.quiet {
-            return;
+        if total_count <= 1 || self.quiet {
+            return true;
         }
 
         // Create header job showing overall progress (only in progress UI mode)
@@ -411,6 +439,7 @@ impl MultiProgressReport {
                 .start();
             *self.header_job.lock().unwrap() = Some(job);
         }
+        true
     }
 
     pub fn footer_inc(&self, n: usize) {
@@ -432,17 +461,17 @@ impl MultiProgressReport {
         }
     }
 
-    pub fn footer_finish(&self) {
+    pub fn footer_finish(&self, success: bool) {
         let total = *self.total_count.lock().unwrap();
         let completed = *self.completed_count.lock().unwrap();
 
         progress_trace!("footer_finish: completed={}, total={}", completed, total);
 
         if let Some(job) = self.header_job.lock().unwrap().take() {
-            job.set_status(if completed < total {
-                progress::ProgressStatus::Failed
-            } else {
+            job.set_status(if success {
                 progress::ProgressStatus::Done
+            } else {
+                progress::ProgressStatus::Failed
             });
         }
         self.finish_progress();
@@ -477,6 +506,26 @@ impl MultiProgressReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_formula_batches_leave_cask_counts_alone() {
+        let report = MultiProgressReport::new();
+        for count in [1, 2] {
+            let casks = report.init_package_footer("cask", count);
+            let deps = report.init_package_footer("brew", 2);
+            deps.advance();
+            deps.advance();
+            deps.finish();
+            assert_eq!(*report.total_count.lock().unwrap(), count);
+            assert_eq!(*report.completed_count.lock().unwrap(), 0);
+            for _ in 0..count {
+                casks.advance();
+            }
+            assert_eq!(*report.completed_count.lock().unwrap(), count);
+            casks.finish();
+            assert_eq!(*report.total_count.lock().unwrap(), 0);
+        }
+    }
 
     #[tokio::test]
     async fn lookup_keeps_the_original_result_after_the_spinner_starts() {

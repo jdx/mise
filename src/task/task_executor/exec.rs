@@ -927,9 +927,7 @@ impl TaskExecutor {
             // A task may only check the protocol version before writing to
             // the descriptor. Never hand it a stale fd or a partial context.
             let fd = protocol::descriptor().filter(|_| {
-                protocol::attached()
-                    && output != TaskOutput::Silent
-                    && !task.silent.suppresses_stderr()
+                protocol::attached() && self.output_handler.show_progress(task, output)
             });
             if let Some(fd) = fd {
                 let activity = mise_ui::activity::Activity::start(&task.name, None);
