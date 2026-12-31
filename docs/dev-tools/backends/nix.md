@@ -666,12 +666,51 @@ network therefore leave your terminal as it was. Commands that may not install
 missing tools, because [`auto_install`](/configuration/settings.html#auto_install)
 is off or because they run through a shim, behave like the prompt.
 
-**Code never runs on entry.** mise does nothing with the flake before you trust
-the project. The flake's `shellHook` does not run, and variables and functions
-that make programs load code, such as `BASH_ENV`, `PAGER`, and `LD_PRELOAD`, are
-left out. mise lists them when it prepares the shell and when you enter the
-project. To run the hook, ask for it for one command with
+**mise runs none of the flake's code on entry.** It does nothing with the flake
+before the project is trusted, and doesn't run the `shellHook`. It leaves out the
+variables and functions it knows to make programs load code, such as `BASH_ENV`, `PAGER`,
+and `LD_PRELOAD`, and applies any other. It lists what it left out when it prepares the
+shell and when you enter the project. The variables for libraries, explained next, are
+an exception: programs that you or your prompt start can load the shell's packages
+through them. To run the hook, ask for it for one command with
 [`mise exec --flake --hook`](#flake-layer).
+
+<span id="flake-libraries"></span>
+
+**Libraries of the shell's packages work.** With
+`packages = [ pkgs.python3 pkgs.python3Packages.requests ]`, `import requests`
+works in the shell. In a trusted project, mise sets `PYTHONPATH`, `PERL5LIB`,
+`RUBYLIB`, `GEM_PATH`, and `R_LIBS_SITE` if every directory in the variable is in a
+package of this shell. While you are in the shell, the variable replaces your own
+value, as with `--hook`.
+
+If one entry is anything else, such as a directory of the project, mise leaves the
+whole variable out and lists it, and only `--hook` sets it. mise checks this each time
+it sets the variable, and warns if one that it set before is left out now. An activated
+terminal keeps its value until the next prompt. A copy of project files
+in the Nix store, as in `PYTHONPATH = "${./src}"`, counts as a package of the shell, so
+your edits there show only after mise has prepared the shell again.
+
+::: warning
+Every Python, Perl, Ruby, and R program that starts in the shell looks in these
+packages first, not only the shell's own programs. That includes tools of your system and
+what your prompt runs. On Ubuntu, for example, even a mistyped command starts a
+Python program, `command-not-found`.
+
+- Such a program can load a module from the flake instead of its own, and can fail if
+  that one doesn't fit.
+- A package can have code that runs at every start: `sitecustomize` in Python,
+  `strict` in nearly every Perl program, and `rubygems` in Ruby.
+- A root shell that keeps these variables runs that code as root. `sudo` normally
+  removes them, but a container where you are root doesn't.
+
+:::
+
+Trust a project only if you would run its packages. `mise exec`, `mise run`,
+`mise install`, `mise watch`, and `mise daemons start`
+[trust the project themselves](/security.html#implicit-trust), without a question, and
+in CI every project is trusted. In [paranoid mode's `config` category](/paranoid.html#config),
+these variables need `--hook` even if every directory is in a package of the shell.
 
 `MISE_FLAKE` selects a shell for a whole terminal, whatever project you are in.
 It takes the same reference as `--flake` and, like it, goes
@@ -766,7 +805,8 @@ project's own tools and variables instead.
 
 By default, mise runs `stdenv` setup in the sandbox and skips the flake's
 `shellHook` (and drops shell-code variables such as `BASH_ENV` and mise trust
-variables such as `MISE_PARANOID`). To run `shellHook` on the host before your
+variables such as `MISE_PARANOID`). [Library paths](#flake-libraries) such as
+`PYTHONPATH` are set if they only name the shell's own packages. To run `shellHook` on the host before your
 command, pass `--hook` to `mise exec`:
 
 ```sh

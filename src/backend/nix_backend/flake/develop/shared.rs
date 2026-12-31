@@ -62,6 +62,45 @@ pub(super) fn provide(root: &Path, shared: &SharedObjects, slot: &Path) -> io::R
     Ok(own)
 }
 
+/// Where the packages of one shell are: in its slot, or shared and in the slot's list.
+pub(crate) struct Packages {
+    slot: PathBuf,
+    shared: PathBuf,
+    names: BTreeSet<String>,
+}
+
+impl Packages {
+    /// Those of the shell whose slot is at `slot`.
+    pub(crate) fn of(slot: &Path) -> io::Result<Self> {
+        let slot = slot.canonicalize()?;
+        let root = slot.ancestors().nth(Path::new(SLOTS).iter().count() + 1);
+        let root = root.ok_or(io::ErrorKind::NotFound)?;
+        Ok(Self {
+            shared: root.join(DIR),
+            names: read_list(&slot.join(LIST))?,
+            slot,
+        })
+    }
+
+    /// Whether `path` is one of them or in one, going by the path alone.
+    pub(crate) fn contain(&self, path: &Path) -> bool {
+        fn first(path: &Path) -> Option<&str> {
+            path.iter().next()?.to_str()
+        }
+        if let Ok(rest) = path.strip_prefix(&self.shared) {
+            return first(rest).is_some_and(|name| self.names.contains(name));
+        }
+        let Ok(rest) = path.strip_prefix(&self.slot) else {
+            return false;
+        };
+        // jdix's name for a package starts with an uppercase base32 digit, at least one and as
+        // many as the length of the root leaves room for. mise's own names, such as [LIST],
+        // [OWN] and a [STAGE], start with a lowercase letter.
+        first(rest.strip_prefix(OWN).unwrap_or(rest))
+            .is_some_and(|name| name.starts_with(|c| matches!(c, 'A'..='Z' | '2'..='7')))
+    }
+}
+
 fn add(root: &Path, shared: &SharedObjects, slot: &Path) -> io::Result<()> {
     let dir = root.join(DIR);
     let state = dir.join(STATE);
@@ -356,6 +395,71 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
         fs::write(path, text).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    #[test]
+    fn packages_are_found_whatever_the_length_of_the_root() {
+        let tmp = Path::new("/tmp").canonicalize().unwrap();
+        for len in [12_usize, 14, 15, 16, 18, 19, 22, 30, 34] {
+            let Some(random) = len.checked_sub(tmp.as_os_str().len() + 1) else {
+                continue;
+            };
+            let root = tempfile::Builder::new()
+                .prefix("")
+                .rand_bytes(random)
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(&tmp)
+                .unwrap();
+            assert_eq!(root.path().as_os_str().len(), len);
+            let slot = |n: &str| root.path().join(SLOTS).join(n);
+            // Without and with shared ones.
+            for (slot, dir) in [(slot("00"), slot("00")), (slot("01"), slot("01").join(OWN))] {
+                for path in [
+                    &root.path().join("runtime"),
+                    slot.parent().unwrap(),
+                    &slot,
+                    &dir,
+                ] {
+                    private(path);
+                }
+                let names = [
+                    "python3-3.14-env",
+                    "newlib-4.5",
+                    "r-digest-0.6",
+                    "shared-mime-info-2",
+                ];
+                let closure: Vec<_> = (names.iter().enumerate())
+                    .map(|(n, name)| StoreObject {
+                        store_path: format!("/nix/store/{}-{name}", n.to_string().repeat(32)),
+                        nar_hash: format!("sha256:{}", "0".repeat(52)),
+                    })
+                    .collect();
+                let from = tempfile::tempdir().unwrap();
+                for object in &closure {
+                    let tree = object.store_path.trim_start_matches("/nix/store/");
+                    fs::create_dir_all(from.path().join(tree).join("lib")).unwrap();
+                }
+                jdix_relocate::relocate(from.path(), &dir, &dir, &closure).unwrap();
+                let packages = Packages::of(&slot).unwrap();
+                let found = dir.read_dir().unwrap().map(|entry| entry.unwrap().path());
+                let found: Vec<_> = found.collect();
+                assert_eq!(found.len(), names.len());
+                for package in found {
+                    assert!(packages.contain(&package.join("lib")), "{len}: {package:?}");
+                }
+                for other in [
+                    "",
+                    LIST,
+                    OWN,
+                    "new-x/AAAA-lib",
+                    "r/new-x",
+                    ".x",
+                    "../02/AAAA-lib",
+                ] {
+                    assert!(!packages.contain(&slot.join(other)), "{other}");
+                }
+            }
+        }
     }
 
     #[test]
