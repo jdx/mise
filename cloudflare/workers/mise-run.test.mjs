@@ -16,6 +16,7 @@ async function get(path, { headers = {}, upstream = 200 } = {}) {
     addEventListener: (_, listener) => (handler = listener),
     fetch: async (url) => {
       fetched.push(url);
+      if (typeof upstream === "function") return upstream();
       return new Response(installer, { status: upstream });
     },
     Response,
@@ -93,11 +94,21 @@ for (const path of [
   });
 }
 
-test("a failing download is an error, not half a script", async () => {
-  const { status, body } = await get("/gh/jdx/bootstrap", { upstream: 500 });
-  assert.equal(status, 502);
-  assert.equal(sh(body).status, 1);
-});
+const lost = () => Promise.reject(new Error("connection lost"));
+const failures = {
+  "an HTTP error": 500,
+  "no connection": lost,
+  "an interrupted download": () => ({ ok: true, status: 200, text: lost }),
+};
+for (const [name, upstream] of Object.entries(failures)) {
+  test(`${name} is an error, not half a script`, async () => {
+    const { status, body } = await get("/gh/jdx/bootstrap", { upstream });
+    assert.equal(status, 502);
+    const { status: exit, stderr } = sh(body);
+    assert.equal(exit, 1);
+    assert.match(stderr, /could not get the mise installer/);
+  });
+}
 
 test("PowerShell is told that there is no installer for it", async () => {
   const headers = { "user-agent": "Mozilla/5.0 WindowsPowerShell/5.1" };

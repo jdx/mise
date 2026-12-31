@@ -54,11 +54,15 @@ async function handleBootstrap(request, path) {
       headers: { "content-type": "text/plain", "cache-control": "no-store" },
     });
   }
-  const installer = await fetch(INSTALLER);
-  if (!installer.ok) {
+  let installer;
+  try {
+    const response = await fetch(INSTALLER);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    installer = await response.text();
+  } catch {
     return scriptError(502, "could not get the mise installer, try again");
   }
-  return new Response(args + (await installer.text()), {
+  return new Response(args + installer, {
     headers: {
       "content-type": "text/plain",
       "cache-control": "public, max-age=300, s-maxage=300",
