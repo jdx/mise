@@ -546,6 +546,9 @@ Before running any flake command in a local directory:
    mise trust .
    ```
 
+   If the flake is in a subfolder of a Git repository, trust the root of the
+   repository instead, as the flake can use all of it. The error names the folder.
+
    Trusting the directory works even when the repository has no `mise.toml`. In
    [paranoid mode](/paranoid.html#config) for `config`, trusting a directory is
    not enough: add a `mise.toml` to the project and trust that file instead.
@@ -562,7 +565,8 @@ mise nix lock --check
 mise exec --flake -- node -p process.execPath
 ```
 
-The first command [trusts the project](#prepare-flake). The second checks the
+The first command [trusts the project](#prepare-flake); for a flake in a
+subfolder, name the root of the repository there. The second checks the
 inputs without rewriting the lock. If it fails, [review the input
 changes](#flake-lock) before proceeding. The third prints the Node executable
 in the combined environment. The flake applies to this invocation only. For a
