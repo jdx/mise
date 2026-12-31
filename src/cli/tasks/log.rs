@@ -71,7 +71,7 @@ impl TasksLog {
             }
             Err(err) => bail!("failed to read {}: {err}", display_path(&path)),
         };
-        let mut stdout = std::io::stdout().lock();
+        let mut stdout = mise_util::output::stdout();
         stdout.write_all(&contents)?;
         stdout.flush()?;
         Ok(())

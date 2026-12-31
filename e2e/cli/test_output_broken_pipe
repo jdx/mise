@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+
+# `mise ... | head` ends quietly: a reader of mise's own output that goes away
+# is no error, unlike a connection that breaks (see test_broken_connection).
+
+cat >mise.toml <<'EOF'
+[env]
+GREETING = "hello"
+
+[tools]
+dummy = "1.0.0"
+
+[tasks.build]
+run = "echo built"
+
+[tasks.log]
+run = "echo logged"
+
+[tool_alias.dummy.versions]
+one = "1.0.0"
+
+[shell_alias]
+ll = "ls -l"
+EOF
+mise install
+MISE_TASK_LOGS=1 MISE_TASK_OUTPUT=prefix mise run log
+
+# mise starts only after the reader has closed its stdin (signalled through the
+# FIFO), so its first write always hits EPIPE. Under pipefail the pipeline's
+# status is mise's, since the reader succeeds.
+assert_quiet_on_closed_stdout() {
+  rm -f reader_closed
+  mkfifo reader_closed
+  local status=0
+  {
+    read -r _ <reader_closed
+    exec mise "$@" 2>stderr.txt <mise.toml
+  } | {
+    exec 0<&-
+    echo >reader_closed
+  } || status=$?
+  [[ $status == 0 ]] || fail "mise $* exited $status on a closed stdout: $(cat stderr.txt)"
+  [[ ! -s stderr.txt ]] || fail "mise $* wrote to stderr on a closed stdout: $(cat stderr.txt)"
+}
+
+while read -r args; do
+  # The same command does print something to a reader that stays open.
+  read -ra args <<<"$args"
+  [[ -n $(mise "${args[@]}" <mise.toml) ]] || fail "mise ${args[*]} printed nothing"
+  assert_quiet_on_closed_stdout "${args[@]}"
+done <<'EOF'
+alias ls
+backends ls
+bin-paths
+completion zsh
+config ls
+config ls --json
+doctor
+env
+env --json
+fmt --stdin
+hook-env --force --shell bash
+ls
+ls --json
+ls-remote dummy
+registry
+registry --json
+settings --all
+settings --json-extended
+shell-alias ls
+tasks ls
+tasks ls --json
+tasks ls --usage
+tasks deps
+tasks info build
+tasks log log
+version
+which dummy
+EOF
+
+# A reader that leaves in the middle: more than fits in a pipe.
+for args in registry "settings --all --json-extended"; do
+  read -ra args <<<"$args"
+  status=0
+  mise "${args[@]}" 2>stderr.txt | head -n 1 >first.txt || status=$?
+  [[ $status == 0 && -s first.txt && ! -s stderr.txt ]] ||
+    fail "mise ${args[*]} | head exited $status: $(cat stderr.txt)"
+done
