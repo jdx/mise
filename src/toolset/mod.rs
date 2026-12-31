@@ -2455,9 +2455,19 @@ pub fn is_env_runtime(tv: &ToolVersion) -> bool {
 }
 
 /// Whether `tv` is an installation of the tool `runtime`. One from a backend that the tool
-/// no longer resolves to is named by that backend, but its receipt says what it was for.
+/// no longer resolves to is named by that backend. Its receipt says what it was for, unless
+/// it was requested as an alias or by its backend, whose name for the tool tells it then.
 fn is_install_of_runtime(tv: &ToolVersion, runtime: &str) -> bool {
+    use crate::backend::backend_type::BackendType;
+    // A package of that name runs on a runtime and is none.
+    if matches!(
+        tv.ba().backend_type(),
+        BackendType::Pipx | BackendType::Gem | BackendType::Npm
+    ) {
+        return false;
+    }
     *tv.ba() == BackendArg::from(runtime)
+        || tv.ba().tool_name == runtime
         || crate::install_layout::catalog::requested_as(&tv.install_path())
             .is_some_and(|requested| requested == runtime)
 }
