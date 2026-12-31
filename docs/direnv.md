@@ -20,16 +20,17 @@ are not considered mise bugs.
 
 Each common `.envrc` line has a mise equivalent:
 
-| `.envrc`                            | `mise.toml`                                                             |
-| ----------------------------------- | ----------------------------------------------------------------------- |
-| `export NODE_ENV=development`       | `NODE_ENV = "development"` under `[env]`                                |
-| `dotenv` or `dotenv_if_exists`      | [`_.file = ".env"`](/environments/#env-file); a missing file is skipped |
-| `PATH_add bin`                      | [`_.path = "bin"`](/environments/#env-path)                             |
-| `source script.sh`                  | [`_.source = "script.sh"`](/environments/#env-source)                   |
-| `source_env_if_exists .envrc.local` | A `mise.local.toml` next to `mise.toml`, kept out of version control    |
-| `source_up`                         | Nothing; mise already merges the config files of parent directories     |
-| `layout python`                     | [`_.python.venv`](/lang/python.html#automatic-virtualenv-activation)    |
-| `layout node`                       | `_.path = "node_modules/.bin"`                                          |
+| `.envrc`                            | `mise.toml`                                                                       |
+| ----------------------------------- | --------------------------------------------------------------------------------- |
+| `export NODE_ENV=development`       | `NODE_ENV = "development"` under `[env]`                                          |
+| `dotenv` or `dotenv_if_exists`      | [`_.file = ".env"`](/environments/#env-file); a missing file is skipped           |
+| `PATH_add bin`                      | [`_.path = "bin"`](/environments/#env-path)                                       |
+| `source script.sh`                  | [`_.source = "script.sh"`](/environments/#env-source)                             |
+| `source_env_if_exists .envrc.local` | A `mise.local.toml` next to `mise.toml`, kept out of version control              |
+| `source_up`                         | Nothing; mise already merges the config files of parent directories               |
+| `layout python`                     | [`_.python.venv`](/lang/python.html#automatic-virtualenv-activation)              |
+| `layout node`                       | `_.path = "node_modules/.bin"`                                                    |
+| `use flake`                         | [`shell = "default"`](/dev-tools/backends/nix.html#project-flake) under `[flake]` |
 
 mise also does what direnv does not: it puts the project's tool versions on
 `PATH`, runs [hooks](/hooks.html) when you enter or leave a project, and sets

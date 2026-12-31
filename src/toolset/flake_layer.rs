@@ -205,6 +205,8 @@ const CI_MARKERS: &[&str] = &[
 /// numbers it keeps. The variables of a dev shell never set them, only a hook
 /// the user runs can. Every stdenv shell sets some, so there is no warning.
 const SHELL_OWNED: &[&str] = &[
+    // Only mise sets it.
+    mise_util::user_go::HANDED_ON,
     "BASH",
     "BASHPID",
     "BAUD",

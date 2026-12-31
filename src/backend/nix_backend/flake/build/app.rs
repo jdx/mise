@@ -88,7 +88,7 @@ pub(in super::super) fn sandbox_program<R: Read>(
         (root, &lease),
         client,
         offline,
-        (fetch, go::get),
+        (fetch, go::transport(policy.go)),
         |package| Ok(package.sandboxed_app(resolved)?),
     );
     let program = match no_answer {

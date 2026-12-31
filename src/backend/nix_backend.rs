@@ -35,6 +35,8 @@ pub(crate) mod nixpkgs;
 #[cfg(nix_platform)]
 mod roots;
 #[cfg(nix_store)]
+pub(crate) mod status;
+#[cfg(nix_store)]
 pub(crate) use install::transport as cache_transport;
 #[cfg(nix_store)]
 pub use roots::NixRoot;
@@ -647,8 +649,16 @@ impl Backend for NixBackend {
     }
 
     #[cfg(nix_store)]
-    fn lock_install_publication(&self) -> Result<Option<std::fs::File>> {
-        roots::lock_publication(&crate::dirs::DATA.canonicalize()?).map(Some)
+    fn lock_install_publication(
+        &self,
+        row: Option<&Arc<dyn crate::ui::progress_report::SingleReport>>,
+    ) -> Result<Option<std::fs::File>> {
+        let data = crate::dirs::DATA.canonicalize()?;
+        let lock = || roots::lock_publication(&data).map(Some);
+        match row {
+            Some(row) => status::shown_in(row.clone(), lock),
+            None => lock(),
+        }
     }
 
     async fn install_version_(
@@ -671,7 +681,7 @@ impl Backend for NixBackend {
                     env.insert(name, value.into_string().unwrap_or_default());
                 }
                 let is_reinstall = super::previous_install::is_set_aside(&path);
-                let built = install::install_built(&output, &path, env).await;
+                let built = install::install_built(&output, &path, env, _ctx.pr.clone()).await;
                 // As below. This also keeps the previous installation if the build is done.
                 let built = built.and_then(|()| Ok(install::check_wanted()?));
                 if let Err(err) = built {
@@ -692,7 +702,7 @@ impl Backend for NixBackend {
             // this poll while allowing Tokio to schedule other tasks.
             let installed = tokio::task::block_in_place(|| {
                 install::check_wanted()?;
-                install::install(&output, &path)?;
+                status::shown_in(_ctx.pr.clone(), || install::install(&output, &path))?;
                 // An interrupted reinstall keeps the previous installation, also if it is done.
                 Ok(install::check_wanted()?)
             });

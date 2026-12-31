@@ -140,13 +140,18 @@ impl Store {
 /// just built, but not those of mise versions that kept no record of them. A
 /// tool or an old local build that you want back is downloaded or built again.
 /// Use --now --dry-run first to list packages with their sizes, and builds
-/// without. If a package is damaged, it only counts the packages.
+/// without. Downloads that only flakes used are listed by what needed them, with
+/// one total size. If a package is damaged, it only counts the packages.
 ///
 /// Also removes and lists build outputs that nothing used for seven days, what
 /// only building a `nix:` tool needed, and the sources and tools that mise kept
 /// of old local flake builds. Those are old if nothing used them for seven
 /// days, and a build of the same package or shell from other sources was used
 /// later or the project's folder is gone. An --out-link to the output keeps them.
+/// Flake shells of deleted projects go after seven unused days, and so do
+/// downloads that no shell or output needs. With --now, what `mise nix dev` and
+/// `mise nix run` downloaded goes too, and programs that still run from the shell
+/// of a deleted project can stop working.
 ///
 /// After Nix installs and tool removals, mise also checks eligible stores
 /// it created, removing up to eight objects per store per day. Then, and
@@ -158,7 +163,7 @@ impl Store {
     example("mise nix store gc --dry-run", help = "Count what could be reclaimed"),
     example(
         "mise nix store gc --now --dry-run",
-        help = "List what would go, with the sizes of packages"
+        help = "List what would go, and the size of the packages"
     ),
     example(
         "mise nix store gc --now",
