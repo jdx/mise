@@ -364,7 +364,7 @@ jobs:
 
   unit:
     name: unit-macos
-    runs-on: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && fromJSON(inputs.check-job == 'unit-macos' && format('["self-hosted", "jdx-mac-trusted-v1", {0}]', toJSON(inputs.check-runner)) || '["self-hosted", "jdx-mac-trusted-v1"]') || (!inputs.trusted && 'macos-latest' || 'namespace-profile-endev-macos-arm64;overrides.cache-tag=cache') }}
+    runs-on: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && fromJSON(inputs.check-job == 'unit-macos' && format('["self-hosted", {0}]', toJSON(inputs.check-runner)) || '["self-hosted", "jdx-mac-trusted-v1"]') || (!inputs.trusted && 'macos-latest' || 'namespace-profile-endev-macos-arm64;overrides.cache-tag=cache') }}
     timeout-minutes: 180
     needs: [classify-changes]
     if: needs.classify-changes.outputs.full-ci == 'true' || inputs.check-job == 'unit-macos'
@@ -390,11 +390,12 @@ jobs:
       # .config/nextest.toml); the Namespace runner keeps the strict 1s.
       NEXTEST_PROFILE: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && 'ci-self-hosted-mac' || (inputs.trusted && 'ci' || 'ci-shared') }}
     steps:
-      # Another machine can take the job when `check-runner` is a label it shares.
+      # Another machine can take the job when `check-runner` is a label it shares. A machine
+      # with several runners names them <machine>, <machine>-2 and so on.
       - name: Confirm the machine of a runner check
-        if: inputs.check-job != '' && runner.name != inputs.check-runner
+        if: inputs.check-job != '' && runner.name != inputs.check-runner && !startsWith(runner.name, format('{0}-', inputs.check-runner))
         run: |
-          echo "This job did not run on the requested runner. Pass the runner's own name."
+          echo "This job did not run on the requested machine. Pass the label that only that machine has."
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -808,7 +809,7 @@ jobs:
         run: scripts/test-bootstrap-linux-host.sh target/debug/mise
 
   windows-unit:
-    runs-on: ${{ needs.classify-changes.outputs.windows-self-hosted == 'true' && fromJSON(inputs.check-job == 'windows-unit' && format('["self-hosted", "jdx-win-trusted-v1", {0}]', toJSON(inputs.check-runner)) || '["self-hosted", "jdx-win-trusted-v1"]') || 'windows-latest' }}
+    runs-on: ${{ needs.classify-changes.outputs.windows-self-hosted == 'true' && fromJSON(inputs.check-job == 'windows-unit' && format('["self-hosted", {0}]', toJSON(inputs.check-runner)) || '["self-hosted", "jdx-win-trusted-v1"]') || 'windows-latest' }}
     timeout-minutes: 60
     needs: [classify-changes]
     if: needs.classify-changes.outputs.full-ci == 'true' || inputs.check-job == 'windows-unit'
@@ -821,11 +822,12 @@ jobs:
       MBX_TARGET_VIEWS: "0"
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C link-arg=/STACK:8000000 -C target-feature=+crt-static -D warnings
     steps:
-      # Another machine can take the job when `check-runner` is a label it shares.
+      # Another machine can take the job when `check-runner` is a label it shares. A machine
+      # with several runners names them <machine>, <machine>-2 and so on.
       - name: Confirm the machine of a runner check
-        if: inputs.check-job != '' && runner.name != inputs.check-runner
+        if: inputs.check-job != '' && runner.name != inputs.check-runner && !startsWith(runner.name, format('{0}-', inputs.check-runner))
         run: |
-          echo "This job did not run on the requested runner. Pass the runner's own name."
+          echo "This job did not run on the requested machine. Pass the label that only that machine has."
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

@@ -3,10 +3,11 @@ name: runner check
 # Runs one platform job of the test workflow on one self-hosted machine, to check a new
 # runner before it takes jobs from the pool:
 #
-#   gh workflow run runner-check.yml -f runner=<name> -f job=unit-macos
+#   gh workflow run runner-check.yml -f runner=<machine> -f job=unit-macos
 #
-# The machine needs its own name as a label next to the pool's trusted label. The job is
-# the one in test-impl.yml, so it cannot differ from what a pull request runs.
+# The machine needs its own name as a label, on each of its runners. It doesn't need the
+# pool's trusted label, so it can be checked before it has that. The job is the one in
+# test-impl.yml, so it cannot differ from what a pull request runs.
 #
 # This is a workflow of its own rather than an input of test.yml: a run of one job there
 # would report the required `test-ci` check for the commit it was started on.
@@ -14,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: Name of the self-hosted runner, which is also one of its labels
+        description: Name of the self-hosted machine, which is also a label of its runners
         required: true
         type: string
       job:
