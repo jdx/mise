@@ -25,6 +25,7 @@ pub(crate) use mise_util::env_value::EnvValue;
 
 mod file;
 mod module;
+#[cfg(nix_store)]
 pub(crate) use module::is_env_module_installed;
 pub use module::skipped_env_modules;
 mod path;
@@ -642,15 +643,9 @@ impl SubstitutionMarks {
     }
 }
 
-/// The files `pattern` matches below `dir`, in name order. As in a shell, `*` stays within one
-/// directory and only `**` descends, so `.env.*` does not reach into a repository cloned below
-/// the config. `dir` is taken as it is named. The alternatives of a `{a,b}` group are matched
-/// together, so their files are in name order too, not in the order the group lists them.
-///
-/// Only a `**` the pattern writes descends. Expanding a group can put a `*` next to another, as
-/// `*{*,dev}` does, and each run of `*`s it forms is one `*`.
 /// The files of a `_.file` entry in the config `source`, found without running anything. None if
 /// its path is a template, or a glob, which is not looked up here.
+#[cfg(nix_store)]
 pub(crate) fn plain_files(directive: &EnvDirective, source: &Path) -> Option<Vec<PathBuf>> {
     let (inputs, options) = match directive {
         EnvDirective::File(input, options) => (std::slice::from_ref(input), options),
@@ -679,6 +674,13 @@ pub(crate) fn plain_files(directive: &EnvDirective, source: &Path) -> Option<Vec
     Some(files)
 }
 
+/// The files `pattern` matches below `dir`, in name order. As in a shell, `*` stays within one
+/// directory and only `**` descends, so `.env.*` does not reach into a repository cloned below
+/// the config. `dir` is taken as it is named. The alternatives of a `{a,b}` group are matched
+/// together, so their files are in name order too, not in the order the group lists them.
+///
+/// Only a `**` the pattern writes descends. Expanding a group can put a `*` next to another, as
+/// `*{*,dev}` does, and each run of `*`s it forms is one `*`.
 fn glob_files_in(dir: &Path, pattern: &str) -> Vec<PathBuf> {
     use crate::task::task_source_checker::{expand_glob_braces, expand_trailing_globstar};
     let shielded = mark_written_star_runs(pattern);

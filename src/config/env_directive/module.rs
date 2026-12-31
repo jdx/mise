@@ -88,6 +88,7 @@ fn env_plugin(name: &str) -> (VfoxPlugin, PathBuf) {
 }
 
 /// Whether the plugin of `[env] _.<name>` is there, so that asking it downloads nothing.
+#[cfg(nix_store)]
 pub(crate) fn is_env_module_installed(name: &str) -> bool {
     env_plugin(name).0.is_installed()
 }
