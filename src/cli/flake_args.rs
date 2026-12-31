@@ -235,21 +235,28 @@ pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool>
 }
 
 /// [crate::toolset::apple_git] for the environment that the project's shell and tools get.
+/// That isn't composed here, as it can run scripts of the project and of plugins. If only
+/// they could tell whether there is another `git`, this says nothing.
 #[cfg(all(nix_store, target_os = "macos"))]
 async fn hint_apple_git(config: &Arc<Config>, layer: &FlakeLayer) -> Result<()> {
-    use crate::toolset::{ToolsetBuilder, apple_git};
-    if !apple_git::may_hint(&layer.env) {
+    use crate::toolset::apple_git;
+    if !apple_git::may_hint(&layer.env) || !apple_git::is_plain_env(config)? {
         return Ok(());
     }
-    let mut ts = ToolsetBuilder::new().build(config).await?;
-    apply(layer, &mut ts);
-    let env = ts.full_env(config).await?;
-    let path = env.get("PATH").map(std::env::split_paths);
-    apple_git::hint(
-        &layer.env,
-        path.into_iter().flatten(),
-        env.get("DEVELOPER_DIR").map(String::as_str),
-    );
+    let ts = config.get_toolset().await?;
+    // A plugin's tool can only list its folders with a script.
+    let tools = ts.list_current_versions();
+    if tools.iter().any(|(tool, _)| tool.plugin().is_some()) {
+        return Ok(());
+    }
+    let caller = crate::env::PATH.iter().cloned();
+    let path = layer
+        .env
+        .path()
+        .into_iter()
+        .chain(ts.list_paths(config).await);
+    let sdk = layer.env.variables.get("DEVELOPER_DIR");
+    apple_git::hint(&layer.env, path.chain(caller), sdk.map(String::as_str));
     Ok(())
 }
 

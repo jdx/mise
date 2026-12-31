@@ -7,6 +7,7 @@
 //!
 //! mise keeps the shell as the flake has it and says how to select a developer folder.
 use super::FlakeEnv;
+use crate::config::env_directive::EnvDirective;
 use std::path::{Path, PathBuf};
 
 #[cfg(all(nix_store, target_os = "macos"))]
@@ -29,7 +30,7 @@ const DEVELOPER_DIRS: [(&str, &str); 2] = [
 /// problem is named again if it comes back.
 #[cfg(all(nix_store, target_os = "macos"))]
 pub fn may_hint(flake: &FlakeEnv) -> bool {
-    if !flake.variables.contains_key("DEVELOPER_DIR") {
+    if !(flake.variables.get("DEVELOPER_DIR")).is_some_and(|sdk| is_without_git(sdk)) {
         return false;
     }
     if is_selected(Path::new("/")) {
@@ -40,6 +41,29 @@ pub fn may_hint(flake: &FlakeEnv) -> bool {
     [HINT, NO_TOOLS_HINT]
         .into_iter()
         .any(crate::hint::hint_would_display)
+}
+
+/// Whether mise needn't resolve the project's `[env]` to know the `PATH` and `DEVELOPER_DIR` of
+/// its shell: nothing there can change them, or runs or reads something to find out.
+#[cfg(all(nix_store, target_os = "macos"))]
+pub fn is_plain_env(config: &crate::config::Config) -> jdx_err::Result<bool> {
+    use crate::config::{Settings, SettingsExt};
+    let mut entries = vec![];
+    for file in config.config_files.values() {
+        entries.extend(file.env_entries()?);
+    }
+    Ok(Settings::get().env_files().is_empty() && entries.iter().all(is_plain))
+}
+
+fn is_plain(entry: &EnvDirective) -> bool {
+    use EnvDirective::*;
+    let (Val(key, ..) | Default(key, ..) | Rm(key, _) | Required(key, _)) = entry else {
+        return false;
+    };
+    // A template can start commands.
+    let is_template =
+        matches!(entry, Val(_, value, _) | Default(_, value, _) if value.contains('{'));
+    !is_template && !entry.options().tools && !["PATH", "DEVELOPER_DIR"].contains(&key.as_str())
 }
 
 /// Show the hint, once, if Apple's `git` cannot start in a command's environment: with this
@@ -75,6 +99,13 @@ enum Missing {
     Tools,
 }
 
+/// Whether this is an SDK of nixpkgs. A shell can also name a real Xcode, which has its git. And
+/// without an `xcrun`, selecting a folder doesn't help.
+fn is_without_git(developer_dir: &str) -> bool {
+    let bin = Path::new(developer_dir).join("usr/bin");
+    !bin.join("git").exists() && bin.join("xcrun").exists()
+}
+
 fn is_selected(root: &Path) -> bool {
     SELECTED
         .iter()
@@ -94,10 +125,7 @@ fn missing(
     let sdk = developer_dir.filter(|dir| {
         !dir.is_empty() && flake.variables.get("DEVELOPER_DIR").map(String::as_str) == Some(*dir)
     })?;
-    // A shell can also name a real Xcode, which has its git. And without an `xcrun`, selecting
-    // a folder doesn't help.
-    let bin = Path::new(sdk).join("usr/bin");
-    if bin.join("git").exists() || !bin.join("xcrun").exists() || is_selected(root) {
+    if !is_without_git(sdk) || is_selected(root) {
         return None;
     }
     let cwd = crate::dirs::CWD.clone().unwrap_or_default();
@@ -120,6 +148,7 @@ fn missing(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::config::config_file::{ConfigFile, mise_toml::MiseToml};
     use crate::toolset::FlakePosition;
     use pretty_assertions::assert_eq;
 
@@ -241,5 +270,43 @@ mod tests {
         // A shell of `mkShellNoCC`.
         mac.flake.variables.clear();
         assert_eq!(mac.found(), None);
+    }
+
+    #[test]
+    fn only_plain_variables_need_no_environment() {
+        let all_plain = |env: &str| {
+            let file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+            std::fs::write(file.path(), format!("[env]\n{env}")).unwrap();
+            let config = MiseToml::from_file(file.path()).unwrap();
+            let entries = config.env_entries().unwrap();
+            assert!(!entries.is_empty(), "{env}");
+            entries.iter().all(is_plain)
+        };
+        for env in [
+            "A = 'plain'",
+            "A = 1",
+            "A = false",
+            "A = { default = 'x' }",
+            "A = { required = true }",
+        ] {
+            assert!(all_plain(env), "{env}");
+        }
+        for env in [
+            "_.source = 'env.sh'",
+            "_.source = { path = 'env.sh', tools = true }",
+            "_.path = 'bin'",
+            "_.file = '.env'",
+            "_.python.venv = '.venv'",
+            "_.my-plugin = { a = 1 }",
+            "A = \"{{ exec(command='touch x') }}\"",
+            "A = { default = \"{{ exec(command='touch x') }}\" }",
+            "A = { value = 'x', tools = true }",
+            "PATH = '/x'",
+            "DEVELOPER_DIR = '/x'",
+            "DEVELOPER_DIR = false",
+            "A = 'plain'\n_.source = 'env.sh'",
+        ] {
+            assert!(!all_plain(env), "{env}");
+        }
     }
 }
