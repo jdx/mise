@@ -1,4 +1,5 @@
 use crate::task::Task;
+use crate::task::decl::BoolSource;
 use crate::task::task_sources::TaskOutputs;
 
 pub(crate) use mise_config::task::TaskTemplate;
@@ -194,22 +195,28 @@ impl Task {
             self.shell = template.shell.clone();
         }
 
-        // Note: quiet, hide, raw, interactive, and raw_args are `bool` in Task (not
-        // Option<bool>), so we cannot distinguish between "not set" (defaults to false)
-        // and "explicitly set to false". Therefore, we do NOT merge these boolean
-        // fields from templates to avoid the case where a task explicitly sets
-        // `quiet = false` but gets overridden by a template's `quiet = true`. Users
-        // must explicitly set these in their task if needed.
-
-        // Preserve whether `silent = false` was explicitly selected. The resolved
-        // value alone cannot distinguish that from an omitted `silent` field, and
-        // overlays need the same provenance after a template is applied.
-        if !self.toml_bool_presence.silent
-            && let Some(ref silent) = template.silent
-        {
-            self.silent = silent.clone();
-            self.toml_bool_presence.silent = true;
-        }
+        // Booleans: use template only if local not set, so a task's explicit `false` wins. The
+        // source is kept because an overlay on a script inherits the same workspace default,
+        // which must not then replace what the script declares.
+        let source = match usage_merge {
+            UsageMerge::Compose => BoolSource::Declared,
+            UsageMerge::FillOnly => BoolSource::WorkspaceDefault,
+        };
+        let sources = &mut self.bool_sources;
+        sources.hide.inherit(&mut self.hide, &template.hide, source);
+        sources.raw.inherit(&mut self.raw, &template.raw, source);
+        sources
+            .raw_args
+            .inherit(&mut self.raw_args, &template.raw_args, source);
+        sources
+            .interactive
+            .inherit(&mut self.interactive, &template.interactive, source);
+        sources
+            .quiet
+            .inherit(&mut self.quiet, &template.quiet, source);
+        sources
+            .silent
+            .inherit(&mut self.silent, &template.silent, source);
 
         // usage: a task with no spec of its own takes the template's either way. A task that
         // has one keeps it, and additionally gets the template's declarations prepended when
@@ -293,6 +300,81 @@ mod tests {
             .to_string();
         assert!(e.contains(crate::secrets::G7_TEXT), "{e}");
         assert!(toml::from_str::<TaskTemplate>("run = \"x\"\n").is_ok());
+    }
+
+    /// The task a `[tasks.<name>]` table or a script's `#MISE` header declares.
+    fn declared(toml: &str) -> Task {
+        Task::from_decl(toml::from_str(toml).unwrap())
+    }
+
+    fn bools(value: bool) -> String {
+        ["hide", "raw", "raw_args", "interactive", "quiet", "silent"]
+            .map(|key| format!("{key} = {value}\n"))
+            .concat()
+    }
+
+    fn assert_bools(task: &Task, value: bool) {
+        let silent = task.silent != crate::task::Silent::Off;
+        let actual = [
+            task.hide,
+            task.raw,
+            task.raw_args,
+            task.interactive,
+            task.quiet,
+            silent,
+        ];
+        assert_eq!(actual, [value; 6]);
+    }
+
+    #[test]
+    fn test_merge_template_bools() {
+        let on: TaskTemplate = toml::from_str(&bools(true)).unwrap();
+        let off: TaskTemplate = toml::from_str(&bools(false)).unwrap();
+
+        let mut inherited = declared("");
+        inherited.merge_template(&on);
+        assert_bools(&inherited, true);
+
+        let mut explicit_false = declared(&bools(false));
+        explicit_false.merge_template(&on);
+        assert_bools(&explicit_false, false);
+
+        let mut explicit_true = declared(&bools(true));
+        explicit_true.merge_template(&off);
+        assert_bools(&explicit_true, true);
+
+        // a template named with `extends` wins over the workspace default
+        let mut extended = declared("");
+        extended.merge_extended_template(&off);
+        extended.merge_template(&on);
+        assert_bools(&extended, false);
+    }
+
+    /// A script and the `[tasks.<name>]` block over it both inherit the workspace default
+    /// before they are merged.
+    #[test]
+    fn test_overlay_keeps_script_bools_over_workspace_default() {
+        let merged = |script: &str, overlay: &str, default: bool| {
+            let default: TaskTemplate = toml::from_str(&bools(default)).unwrap();
+            let mut script = declared(script);
+            let mut overlay = declared(overlay);
+            script.merge_template(&default);
+            overlay.merge_template(&default);
+            script.merge_toml_overlay(overlay);
+            script
+        };
+        assert_bools(&merged(&bools(false), "", true), false);
+        assert_bools(&merged(&bools(true), "", false), true);
+        assert_bools(&merged("", "", true), true);
+        assert_bools(&merged("", &bools(false), true), false);
+        assert_bools(&merged(&bools(false), &bools(true), false), true);
+
+        // a default only the overlay's project has still fills what the script leaves unset
+        let mut script = declared("");
+        let mut overlay = declared("");
+        overlay.merge_template(&toml::from_str(&bools(true)).unwrap());
+        script.merge_toml_overlay(overlay);
+        assert_bools(&script, true);
     }
 
     #[test]
