@@ -7,6 +7,10 @@ if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null;
   echo "skipping: a flake shell needs a working Bubblewrap sandbox"
   exit 0
 fi
+if [[ $(bwrap --help 2>&1) != *"--ro-bind-fd "* ]]; then
+  echo "skipping: mise nix dev needs Bubblewrap 0.10 or newer"
+  exit 0
+fi
 export MISE_EXPERIMENTAL=1
 # Inputs relocate into the root, so it must be short.
 MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
