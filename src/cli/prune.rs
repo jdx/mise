@@ -398,11 +398,11 @@ async fn delete(
             Confirmation::Yes => confirmed.push((p, tv)),
             Confirmation::No | Confirmation::Unanswered => declined.push(tv),
             Confirmation::Unavailable if unavailable == UnavailableConfirmation::Decline => {
+                // No command for this version alone: its name and version may stand for
+                // several installs, and an unused tool may still run on it.
                 info!(
-                    "{} is kept: nobody was there to confirm its removal. To remove it, run `mise uninstall {}@{}`",
-                    tv.style(),
-                    tv.ba().short,
-                    tv.version
+                    "{} is kept: nobody was there to confirm its removal. `mise prune --tools` asks again about all versions that nothing uses",
+                    tv.style()
                 );
                 declined.push(tv)
             }
