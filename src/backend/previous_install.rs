@@ -195,6 +195,15 @@ fn hidden_path(install_path: &Path, suffix: &str) -> Option<PathBuf> {
     Some(install_path.with_file_name(format!(".{name}.{suffix}")))
 }
 
+/// Where the previous installation of `install_path` waits, and a failed one.
+#[cfg(nix_store)]
+pub(super) fn hidden_paths(install_path: &Path) -> Option<[PathBuf; 2]> {
+    Some([
+        hidden_path(install_path, PREVIOUS)?,
+        hidden_path(install_path, FAILED)?,
+    ])
+}
+
 /// Whether the installation at `install_path` waits for its replacement.
 #[cfg(nix_store)]
 pub(super) fn is_set_aside(install_path: &Path) -> bool {

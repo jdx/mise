@@ -5,7 +5,7 @@
 //! for a module that the Go settings keep private ([Approvals::for_tool] and
 //! [Approvals::for_flake]). With approvals on the command line, only those count.
 use super::super::super::{hosted, install};
-use super::super::fetches;
+use super::super::{fetches, project::Project, quoted};
 use super::{Config, Settings, SettingsExt};
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 #[cfg(target_os = "linux")]
@@ -30,6 +30,31 @@ pub(in super::super) use network::check_builders;
 
 /// What jdix says, too, about a module that nobody approved.
 const UNAPPROVED: &str = "public Go proxy fetch requires host approval";
+
+/// The `mise nix dev` command for the shell `name` of `project`, from any directory. `options`
+/// ends with a space if there are any.
+pub(in super::super) fn shell_command(project: &Project, name: &str, options: &str) -> String {
+    let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
+    dev_command(&dir.to_string_lossy(), project.explicit_path, name, options)
+}
+
+/// [shell_command] for the flake in `dir`. That is always a local directory, never a URL, so it
+/// holds no login.
+fn dev_command(dir: &str, explicit_path: bool, name: &str, options: &str) -> String {
+    let scheme = if explicit_path { "path:" } else { "" };
+    let name = match name {
+        "" | "default" => String::new(),
+        name => format!("#{name}"),
+    };
+    // A flake reference ends its path at either.
+    let (cd, dir) = if dir.contains(['#', '?']) {
+        (format!("cd {} && ", quoted(dir)), ".")
+    } else {
+        (String::new(), dir)
+    };
+    let flake = quoted(&format!("{scheme}{dir}{name}"));
+    format!("{cd}mise nix dev {options}{flake} -- <COMMAND>")
+}
 
 /// Explicit --public-go-module approvals on one command line.
 const MAX_MODULES: usize = 128;
@@ -597,7 +622,7 @@ impl Http {
                 response.status()
             )));
         }
-        Ok(install::body(response))
+        install::body(response)
     }
 
     fn send(&self, url: reqwest::Url) -> io::Result<reqwest::Response> {
@@ -626,7 +651,8 @@ impl Http {
         })
         .map_err(io::Error::other)?;
         let host = url.host_str().unwrap_or_default().to_owned();
-        install::wait(client.get(url).header("Accept-Encoding", "identity").send())?
+        let request = client.get(url).header("Accept-Encoding", "identity");
+        install::wait(async { request.send().await })?
             .map_err(|error| unreachable_host(&host, route.as_ref(), error))
     }
 }
@@ -726,6 +752,23 @@ mod tests {
         let mut bytes = Vec::new();
         archive.read_to_end(&mut bytes).unwrap();
         bytes
+    }
+
+    #[test]
+    fn the_command_for_a_shell_works_from_any_directory() {
+        let flake = |dir, explicit, name| {
+            let command = dev_command(dir, explicit, name, "--option ");
+            let (cd, rest) = command.split_once("mise nix dev --option ").unwrap();
+            format!("{cd}{}", rest.strip_suffix(" -- <COMMAND>").unwrap())
+        };
+        assert_eq!(flake("/p", false, ""), "/p");
+        assert_eq!(flake("/p", false, "default"), "/p");
+        assert_eq!(flake("/p", false, "go"), "'/p#go'");
+        assert_eq!(flake("/p", true, "go"), "'path:/p#go'");
+        assert_eq!(flake("/a b", false, "it's"), r"'/a b#it'\''s'");
+        assert_eq!(flake("/$(x)", false, ""), "'/$(x)'");
+        assert_eq!(flake("/a#b", false, "go"), "cd '/a#b' && '.#go'");
+        assert_eq!(flake("/a?b", true, ""), "cd '/a?b' && path:.");
     }
 
     #[test]
@@ -1107,13 +1150,7 @@ mod tests {
 
     const MODULE: &str = "https://proxy.golang.org/example.org/secret/@v/v1.0.0.zip";
 
-    /// As in a build, which runs on a thread that may block.
     fn get_module(http: &Http) -> io::Result<Vec<u8>> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()?;
-        let _entered = runtime.enter();
         let mut body = Vec::new();
         http.get(MODULE)?.read_to_end(&mut body)?;
         Ok(body)

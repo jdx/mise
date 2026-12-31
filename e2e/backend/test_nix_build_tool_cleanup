@@ -66,6 +66,8 @@ kill_build() {
   local config
   config=$(<mise.toml)
   tool endless ", build = true"
+  # The one of the last call also says that it runs, until the new process empties it.
+  : >killed.log
   mise install --verbose >killed.log 2>&1 &
   local pid=$!
   for _ in {1..300}; do

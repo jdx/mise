@@ -383,6 +383,17 @@ impl FlakeEnv {
         Some(entries?.join(":"))
     }
 
+    /// All packages of the shell.
+    pub(crate) fn packages(&self) -> Vec<PathBuf> {
+        #[cfg(nix_store)]
+        if let Ok(packages) =
+            crate::backend::nix_backend::flake::develop::Packages::of(&self.inputs)
+        {
+            return packages.paths().collect();
+        }
+        vec![]
+    }
+
     #[cfg(not(nix_store))]
     fn library_path(&self, _name: &str, _value: &str) -> Option<String> {
         None

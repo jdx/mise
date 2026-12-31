@@ -613,6 +613,11 @@ mod tests {
             "a system tool",
         ),
         (
+            "src/backend/nix_backend/flake/develop/layer.rs",
+            1,
+            "a system tool",
+        ),
+        (
             "src/backend/nix_backend/flake/run/cleanup.rs",
             1,
             "a system tool",

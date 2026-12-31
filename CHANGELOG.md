@@ -1,5 +1,83 @@
 # Changelog
 
+## [2026.12.23](https://github.com/jdx/mise/releases/tag/v2026.12.23) - 2026-12-31
+
+### 🚀 Features
+
+- **(bootstrap)** use a custom SSH config file for remote hosts by @jdx in [#17911](https://github.com/jdx/mise/pull/17911)
+- **(bootstrap)** pass declared secrets to Compose projects by @jdx in [#17956](https://github.com/jdx/mise/pull/17956)
+- **(bootstrap)** run hooks and on_change commands as root with run_as by @jdx in [#17977](https://github.com/jdx/mise/pull/17977)
+- **(completions)** regenerate a declared completion when its sources change by @jdx in [#17933](https://github.com/jdx/mise/pull/17933)
+- **(daemons)** use pitchfork's advertised_port in daemon URLs by @jdx in [#17976](https://github.com/jdx/mise/pull/17976)
+- **(deps)** add --all to run every applicable upgrade provider by @jdx in [#17937](https://github.com/jdx/mise/pull/17937)
+- **(deps)** choose the default providers of mise deps upgrade by @jdx in [#17938](https://github.com/jdx/mise/pull/17938)
+- **(deps)** bump Docker tags within the same suffix by @jdx in [#17953](https://github.com/jdx/mise/pull/17953)
+- **(nix)** install the part of a package that a nixpkgs name stands for by @jdx in [#17924](https://github.com/jdx/mise/pull/17924)
+- **(nix)** record which relocation rules made a tool's copy by @jdx in [#17928](https://github.com/jdx/mise/pull/17928)
+- **(nix)** apply PYTHONPATH and other library paths of a flake shell by @jdx in [#17967](https://github.com/jdx/mise/pull/17967)
+- **(nix)** use flake inputs from any public host by @jdx in [#17968](https://github.com/jdx/mise/pull/17968)
+- **(task)** accept raw, interactive and other boolean fields in task templates by @jdx in [#17962](https://github.com/jdx/mise/pull/17962)
+- **(upgrade)** let update groups bump only when a condition holds by @jdx in [#17941](https://github.com/jdx/mise/pull/17941)
+- **(upgrade)** **breaking** schedule update pull requests in mise.toml by @jdx in [#17949](https://github.com/jdx/mise/pull/17949)
+- **(upgrade)** **breaking** hold breaking updates back from automerge by default by @jdx in [#17966](https://github.com/jdx/mise/pull/17966)
+
+### 🐛 Bug Fixes
+
+- **(bootstrap)** run when ignored_config_paths covers global config by @jdx in [#17931](https://github.com/jdx/mise/pull/17931)
+- **(bootstrap)** keep failed on_change commands visible and retry them on remote hosts by @jdx in [#17972](https://github.com/jdx/mise/pull/17972)
+- **(bootstrap)** write only the macOS user attributes that differ by @jdx in [#17982](https://github.com/jdx/mise/pull/17982)
+- **(conda)** don't fail other tools' installs when a package lacks a build for another platform by @jdx in [#17963](https://github.com/jdx/mise/pull/17963)
+- **(config)** let an including file supply what an include requires by @jdx in [#17914](https://github.com/jdx/mise/pull/17914)
+- **(config)** read version files linked to their name without the leading dot by @jdx in [#17950](https://github.com/jdx/mise/pull/17950)
+- **(config)** show each unknown field warning once and say where task-only keys belong by @jdx in [#17961](https://github.com/jdx/mise/pull/17961)
+- **(direnv)** warn when an .envrc loads mise with `use mise` by @jdx in [#17939](https://github.com/jdx/mise/pull/17939)
+- **(dotfiles)** accept an allowed value inside a Markdown code span in the history secret scan by @jdx in [#17964](https://github.com/jdx/mise/pull/17964)
+- **(github)** ask once per command for a release or attestation that does not exist by @jdx in [#17974](https://github.com/jdx/mise/pull/17974)
+- **(hooks)** don't hang on a named pipe in place of .git by @jdx in [#17926](https://github.com/jdx/mise/pull/17926)
+- **(link)** create shims for tools linked by their full backend ID by @jdx in [#17932](https://github.com/jdx/mise/pull/17932)
+- **(nix)** keep the installed tool until a forced install is done by @jdx in [#17927](https://github.com/jdx/mise/pull/17927)
+- **(nix)** build and run flake outputs from mise's own store when /nix/store is set up by @jdx in [#17957](https://github.com/jdx/mise/pull/17957)
+- **(nix)** clearer messages for first-time users by @jdx in [#17958](https://github.com/jdx/mise/pull/17958)
+- **(nix)** notice when a flake's folder loses its last tracked file by @jdx in [#17973](https://github.com/jdx/mise/pull/17973)
+- **(nix)** let several first installs start at the same time by @jdx in [#17979](https://github.com/jdx/mise/pull/17979)
+- **(nix)** clearer errors for a full disk and for packages mise can't adapt, and docs that work as written by @jdx in [#17986](https://github.com/jdx/mise/pull/17986)
+- **(node)** report an invalid node.mirror_url instead of panicking by @jdx in [#17943](https://github.com/jdx/mise/pull/17943)
+- **(packslip)** keep a large future off the stack of its helper thread by @jdx in [#17960](https://github.com/jdx/mise/pull/17960)
+- **(prune)** remove installs left behind when a tool changes backends by @jdx in [#17955](https://github.com/jdx/mise/pull/17955)
+- **(shim)** don't create shims for directories linked into a tool's bin directory by @jdx in [#17930](https://github.com/jdx/mise/pull/17930)
+- **(shim)** stop fallback loops through launchers that spawn the shim by @jdx in [#17946](https://github.com/jdx/mise/pull/17946)
+- **(task)** find file tasks and task aliases under monorepo path aliases by @jdx in [#17984](https://github.com/jdx/mise/pull/17984)
+- **(upgrade)** keep mise.toml working when [upgrade_prs] is written for a newer mise by @jdx in [#17970](https://github.com/jdx/mise/pull/17970)
+- report a broken connection instead of exiting 0 without a word by @jdx in [#17980](https://github.com/jdx/mise/pull/17980)
+
+### 📚 Documentation
+
+- explain why min_version is a minimum and when to pin mise by @jdx in [#17940](https://github.com/jdx/mise/pull/17940)
+
+### ⚡ Performance
+
+- **(nix)** share the packages of flake shells between projects by @jdx in [#17912](https://github.com/jdx/mise/pull/17912)
+- **(nix)** don't evaluate unchanged tools again when another one changes by @jdx in [#17959](https://github.com/jdx/mise/pull/17959)
+
+### 🧪 Testing
+
+- **(nix)** fix rare failures of two tests by @jdx in [#17923](https://github.com/jdx/mise/pull/17923)
+- answer repeated GitHub lookups in e2e tests locally by @jdx in [#17987](https://github.com/jdx/mise/pull/17987)
+
+### 📦️ Dependency Updates
+
+- update jdix to 1.12.0 by @jdx in [#17919](https://github.com/jdx/mise/pull/17919)
+- upgrade aube tools and dependencies by @jdx-aube-lock[bot] in [#17920](https://github.com/jdx/mise/pull/17920)
+- update cargo-jdx dependencies by @jdx-aube-lock[bot] in [#17921](https://github.com/jdx/mise/pull/17921)
+- hold breaking updates for review by @jdx in [#17944](https://github.com/jdx/mise/pull/17944)
+
+### Ci
+
+- **(release)** sign in to Claude without a stored API key by @jdx in [#17965](https://github.com/jdx/mise/pull/17965)
+- require a new version when an agent plugin changes by @jdx in [#17945](https://github.com/jdx/mise/pull/17945)
+- send failure mails without a stored key by @jdx in [#17969](https://github.com/jdx/mise/pull/17969)
+- update facteur to v0.1.0 by @jdx in [#17985](https://github.com/jdx/mise/pull/17985)
+
 ## [2026.12.22](https://github.com/jdx/mise/releases/tag/v2026.12.22) - 2026-12-30
 
 ### 🚀 Features
