@@ -5,7 +5,7 @@ use std::path::Path;
 
 use jdx_err::{Result, bail};
 
-use super::{linked_worktree_root, registered_worktree_gitdir};
+use super::{linked_worktree_root, registered_worktree_gitdir, resolve_checkout_path};
 
 /// The name of a main checkout, and of a directory outside a linked worktree.
 const MAIN: &str = "main";
@@ -35,7 +35,7 @@ pub fn worktree_name(path: &Path, max_length: usize) -> Result<String> {
     if max_length < MIN_MAX_LENGTH {
         bail!("max_length must be at least {MIN_MAX_LENGTH}, not {max_length}");
     }
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let path = resolve_checkout_path(path);
     let Some(root) = linked_worktree_root(&path) else {
         return Ok(MAIN.to_string());
     };
@@ -174,7 +174,6 @@ mod tests {
         assert_eq!(name(&repo.base.join("repo/packages/api")), "main");
         assert_eq!(name(&repo.base), "main");
         assert_eq!(name(&repo.base.join("missing")), "main");
-        assert_eq!(name(Path::new("")), "main");
     }
 
     #[test]
@@ -294,5 +293,10 @@ mod tests {
         let link = repo.base.join("link");
         std::os::unix::fs::symlink(repo.base.join("fix_login"), &link).unwrap();
         assert_eq!(name(&link), hashed);
+        // also below it, where nothing exists yet
+        assert_eq!(name(&link.join("missing/dir")), hashed);
+        let slot = super::super::worktree_slot(&link.join("missing"));
+        std::fs::create_dir(link.join("missing")).unwrap();
+        assert_eq!(super::super::worktree_slot(&link.join("missing")), slot);
     }
 }

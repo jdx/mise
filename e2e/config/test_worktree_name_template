@@ -8,6 +8,7 @@ cat <<'TOML' >mise.toml
 [env]
 PGDATABASE = "app_{{ config_root | worktree_name }}"
 SHORT = "{{ config_root | worktree_name(max_length=16) }}"
+MISSING = "{{ 'missing' | worktree_name }}"
 TOML
 git add mise.toml
 git -c user.email=e2e@example.com -c user.name=e2e commit -qm init
@@ -22,6 +23,7 @@ git worktree add -q ../main -b main-worktree
 
 cd ../fix-login || exit 1
 assert "mise env --json | jq -r .PGDATABASE" "app_fix_login"
+assert "mise env --json | jq -r .MISSING" "fix_login"
 assert "MISE_TERA_V1=1 mise env --json | jq -r .PGDATABASE" "app_fix_login"
 
 cd ../fix_login || exit 1

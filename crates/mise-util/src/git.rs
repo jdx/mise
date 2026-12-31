@@ -1587,11 +1587,30 @@ pub const WORKTREE_SLOTS: u16 = 512;
 /// a stable value in `1..WORKTREE_SLOTS` derived from the canonical root path.
 /// Daemon `port = "auto"` and the `worktree_slot` template filter share it.
 pub fn worktree_slot(root: &Path) -> u16 {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root = resolve_checkout_path(root);
     if !in_linked_worktree(&root) {
         return 0;
     }
     hashed_worktree_slot(&root)
+}
+
+/// `path` as [`Path::canonicalize`] would give it if all of it existed. What
+/// does not exist yet is kept below the nearest directory that does, so
+/// creating it changes neither the checkout found for it nor its spelling.
+fn resolve_checkout_path(path: &Path) -> PathBuf {
+    if let Ok(path) = path.canonicalize() {
+        return path;
+    }
+    let Ok(path) = path.absolutize() else {
+        return path.to_path_buf();
+    };
+    path.ancestors()
+        .skip(1)
+        .find_map(|existing| {
+            let missing = path.strip_prefix(existing).ok()?;
+            Some(existing.canonicalize().ok()?.join(missing))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// The slot a canonical root hashes to, in `1..WORKTREE_SLOTS`. Two roots can
