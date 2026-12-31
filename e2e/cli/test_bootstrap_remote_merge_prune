@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+
+# Two projects sent to one host merge into the same file under the same id. mise
+# keeps what each of them wrote apart, so `prune` still removes a key that leaves
+# the source of one after the other was applied.
+
+mkdir -p fakebin one two ~/app
+mise_bin=$(command -v mise)
+
+cat >fakebin/ssh <<'SSH'
+#!/bin/sh
+while test "$#" -gt 0; do
+  case "$1" in
+  -o | -p | -i | -S)
+    shift 2
+    ;;
+  -tt | -T)
+    shift
+    ;;
+  -O)
+    exit 0
+    ;;
+  *)
+    shift
+    exec sh -c "$1"
+    ;;
+  esac
+done
+SSH
+chmod +x fakebin/ssh
+export PATH="$PWD/fakebin:$PATH"
+
+for project in one two; do
+  cat >$project/mise.toml <<TOML
+[bootstrap.remote.hosts.web]
+host = "web.test"
+remote_mise = "$mise_bin"
+
+[dotfiles]
+"~/app/config.toml/shared" = { source = "app.toml", merge = true, prune = true }
+TOML
+  printf '%s\n' "$project = 1" "${project}_old = 1" "${project}_older = 1" >$project/app.toml
+done
+apply() {
+  assert_succeed "mise --cd $1 bootstrap remote web --yes --only dotfiles"
+}
+
+# what a mise from before projects were told apart recorded is taken over, also
+# for a key that left the source since
+staging=$(mktemp -d /tmp/mise-bootstrap.XXXXXXXXXX)
+mkdir "$staging/project"
+cp one/* "$staging/project"
+assert_succeed "MISE_TRUSTED_CONFIG_PATHS=$staging mise --cd $staging/project bootstrap --yes --only dotfiles"
+rm -r "$staging"
+assert_contains "cat $MISE_STATE_DIR/dotfiles/merges/*.toml" 'config = "mise-bootstrap-remote/project/mise.toml"'
+
+assert_contains "cat ~/app/config.toml" "one_older = 1"
+sed -i.bak '/_older/d' one/app.toml
+assert_contains "mise --cd one bootstrap remote web --yes --only dotfiles --dry-run 2>&1" "remove one_older"
+apply one
+assert_not_contains "cat ~/app/config.toml" "one_older"
+assert_not_contains "cat $MISE_STATE_DIR/dotfiles/merges/*.toml" 'config = "mise-bootstrap-remote/project/mise.toml"'
+apply two
+assert_contains "cat ~/app/config.toml" "one_old = 1"
+assert_contains "cat ~/app/config.toml" "two_old = 1"
+
+echo "one = 1" >one/app.toml
+apply one
+assert_not_contains "cat ~/app/config.toml" "one_old"
+assert_contains "cat ~/app/config.toml" "two_old = 1"
+
+echo "two = 1" >two/app.toml
+apply two
+assert_not_contains "cat ~/app/config.toml" "two_old"
+assert_contains "cat ~/app/config.toml" "one = 1"

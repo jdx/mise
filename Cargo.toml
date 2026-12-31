@@ -124,7 +124,6 @@ aws-sdk-s3 = { version = "1", default-features = false, features = [
 ] }
 base64 = "0.23"
 bytesize = "2"
-calm_io = "0.1"
 usage_rs = { package = "usage-rs", version = "8", features = [
   "completions",
   "config",

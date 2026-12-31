@@ -347,6 +347,35 @@ pub enum Breaking {
     Grouped,
 }
 
+/// `[upgrade_prs]` as a mise.toml has it. Every command loads the file, and only
+/// the ones that work on update pull requests need this table, so one written for
+/// a newer mise stops those and nothing else.
+#[derive(Debug, Clone)]
+pub struct UpgradePrsTable(Result<toml::Value, String>);
+
+impl<'de> Deserialize<'de> for UpgradePrsTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Some TOML does not fit a `toml::Value`, such as an integer over 64
+        // bits. The file is parsed already, so the keys after it are still read.
+        let value = toml::Value::deserialize(deserializer);
+        Ok(Self(value.map_err(|err| err.to_string())))
+    }
+}
+
+impl UpgradePrsTable {
+    /// The table, or what this mise cannot read in it.
+    pub fn read(&self) -> Result<UpgradePrsConfig, toml::de::Error> {
+        let value = self.0.as_ref().map_err(serde::de::Error::custom)?;
+        let mut config: UpgradePrsConfig = value.clone().try_into()?;
+        if config.extends.is_some()
+            && let toml::Value::Table(table) = value
+        {
+            config.written = table.clone();
+        }
+        Ok(config)
+    }
+}
+
 fn take_groups(table: &mut toml::Table) -> toml::Table {
     match table.remove("groups") {
         Some(toml::Value::Table(groups)) => groups,
@@ -424,6 +453,36 @@ mod tests {
         assert!(aube.bump);
         assert!(!aube.providers.contains_key("bump"));
         assert_eq!(config.groups["cargo"].breaking, Breaking::Separate);
+    }
+
+    #[test]
+    fn a_table_for_a_newer_mise_fails_only_when_read() {
+        #[derive(Deserialize)]
+        struct File {
+            upgrade_prs: UpgradePrsTable,
+        }
+        let read = |body: &str| toml::from_str::<File>(body).unwrap().upgrade_prs.read();
+        for (body, error) in [
+            ("[upgrade_prs]\nnot_a_key = 1", "unknown field `not_a_key`"),
+            (
+                "[upgrade_prs.groups.a]\nbreaking = \"later\"",
+                "unknown variant `later`",
+            ),
+            ("upgrade_prs = 1", "invalid type"),
+            ("[upgrade_prs]\na = 99999999999999999999", "integer"),
+            (
+                "[upgrade_prs]\na = { \"$__toml_private_datetime\" = \"none\" }",
+                "",
+            ),
+        ] {
+            let err = read(body).unwrap_err().to_string();
+            assert!(err.contains(error), "{err}");
+        }
+        let config = read("[upgrade_prs]\n[upgrade_prs.groups.b]\n[upgrade_prs.groups.a]").unwrap();
+        assert_eq!(config.groups.keys().collect::<Vec<_>>(), ["b", "a"]);
+        assert!(config.written.is_empty());
+        let config = read("[upgrade_prs]\nextends = \"x\"\nautomerge = false").unwrap();
+        assert!(config.written.contains_key("automerge"));
     }
 
     #[test]

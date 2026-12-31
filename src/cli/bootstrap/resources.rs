@@ -143,8 +143,14 @@ struct BootstrapFilesApply {
 }
 
 /// Show the state of the configured system files and directories
+///
+/// Also lists each `on_change` command that is due with the action `run`:
+/// its file or directory would change, or an earlier apply changed it and not
+/// all of its commands have succeeded since. They all run again then, also the
+/// ones that did succeed.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
+    verbatim_doc_comment,
     example(
         "mise bootstrap files status",
         help = "Show the state of configured system files and directories"
@@ -159,7 +165,7 @@ struct BootstrapFilesStatus {
     #[usage(long, short = 'J')]
     json: bool,
 
-    /// Exit with status 1 if any file or directory differs from the config (all are still listed)
+    /// Exit with status 1 if any file or directory differs from the config or an `on_change` command is due (all are still listed)
     #[usage(long)]
     missing: bool,
 
@@ -876,6 +882,13 @@ impl BootstrapFilesStatus {
         )?;
         resources.extend(file_plans);
         resources.append(&mut unavailable);
+        resources.extend(system::on_change::plans(
+            &config,
+            &files,
+            &directories,
+            system::managed_files::ApplyBatches::One,
+            super::bootstrap_hooks_enabled(),
+        )?);
         let missing = resources
             .iter()
             .any(|resource| resource.action != system::resources::ResourceAction::Noop);

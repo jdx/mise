@@ -2,6 +2,7 @@
 
 # A skill whose SKILL.md is at the root of its repository is declared with
 # `path = "."`. The fixture is a single-skill repository at a fixed commit.
+use_saved_github_commits
 repo=spillwavesolutions/design-doc-mermaid
 sha=c36d83503d2ba9c1e51638dc2d8a34758a377dea
 

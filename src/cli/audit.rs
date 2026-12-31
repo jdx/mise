@@ -135,6 +135,7 @@ struct JsonReport<'a> {
 
 impl Audit {
     pub(crate) async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed();
         if self.monorepo {
             ensure!(
                 self.tool.iter().all(|t| t.tvr.is_none()),

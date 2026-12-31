@@ -84,7 +84,7 @@ pub(crate) use file_task::{
 pub use matching::{
     GetMatchingExt, TaskMapEntry, build_task_ref_map, extract_monorepo_path, resolve_task_pattern,
 };
-pub(crate) use matching::{strip_extension, strip_task_name_extension};
+pub(crate) use matching::{split_monorepo_name, strip_extension, strip_task_name_extension};
 use render::in_task_template_scope;
 pub(crate) use render::{
     RunEntryExt, TaskTemplateExtras, exec_was_refused, tera_template_has_usage_ref,
@@ -221,6 +221,10 @@ pub struct Task {
     pub display_name: String,
     pub description: String,
     pub aliases: Vec<String>,
+    /// The entries of `aliases` that are this task's own name with its project path shortened by
+    /// `[monorepo.path_aliases]`. A file task answers to these without its script extension, as
+    /// it does to its name. A slice, not a `Vec`, to keep `Task` small (see `parallel_parent`).
+    pub(crate) path_alias_names: Box<[String]>,
     /// What kind of task this is, such as `test` or `lint`; `--tag` selects tasks by them.
     pub tags: Vec<String>,
     pub config_source: PathBuf,
@@ -796,6 +800,7 @@ impl Default for Task {
             display_name: "".to_string(),
             description: "".to_string(),
             aliases: vec![],
+            path_alias_names: Box::default(),
             tags: vec![],
             config_source: PathBuf::new(),
             additional_config_sources: vec![],

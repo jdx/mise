@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+
+# A connection that breaks is a failure. mise used to take its broken pipe for
+# one of its own stdout, and exited 0 without a word and without a result.
+# test_output_broken_pipe has the other side, `mise ... | head`.
+
+proxy=$PWD/proxy
+mkdir "$proxy"
+python3 "$ROOT/e2e/fixtures/breaking_proxy.py" "$proxy" &
+trap 'kill %1' EXIT
+wait_for_file "$proxy/port"
+port=$(<"$proxy/port")
+export https_proxy=http://127.0.0.1:$port HTTPS_PROXY=http://127.0.0.1:$port
+export no_proxy='' NO_PROXY='' MISE_HTTP_RETRIES=0
+
+cat >mise.toml <<'EOF'
+[tools]
+"http:hello" = { version = "1.0.0", url = "https://tools.invalid/hello-{{version}}.tar.gz", version_list_url = "https://tools.invalid/versions" }
+EOF
+
+assert_says_broken_pipe() {
+  local status
+  # What mise sees depends on how far it got when the connection broke, so
+  # repeat it until that was a broken pipe.
+  for _ in {1..50}; do
+    status=0
+    mise "$@" >output.txt 2>&1 || status=$?
+    [[ $status == 1 ]] || fail "mise $* exited $status on a broken connection: $(cat output.txt)"
+    [[ -s output.txt ]] || fail "mise $* failed without a word"
+    if grep -qi "broken pipe" output.txt; then
+      return
+    fi
+  done
+  fail "the connection of mise $* never broke with a broken pipe: $(cat output.txt)"
+}
+
+assert_says_broken_pipe ls-remote http:hello
+assert_says_broken_pipe latest http:hello
+assert_says_broken_pipe generate tool-stub ./hello --url https://tools.invalid/hello.tar.gz
+[[ ! -e hello ]] || fail "generate tool-stub wrote a stub it has no checksum for"
+assert_says_broken_pipe plugins install hello https://tools.invalid/hello.zip
+assert_says_broken_pipe install
+assert_contains "cat '$proxy/requests'" "CONNECT tools.invalid:443"

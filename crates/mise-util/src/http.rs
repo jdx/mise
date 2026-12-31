@@ -3989,6 +3989,11 @@ pub fn error_code(e: &Report) -> Option<u16> {
     {
         return Some(status.as_u16());
     }
+    if e.downcast_ref::<crate::github::RememberedNotFound>()
+        .is_some()
+    {
+        return Some(StatusCode::NOT_FOUND.as_u16());
+    }
     // GitHub's 401 and 403 are never one, though the message has the URL, and an
     // owner or a repository can have 404 in its name.
     if e.downcast_ref::<GithubRefused>().is_some()

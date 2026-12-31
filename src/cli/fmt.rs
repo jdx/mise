@@ -2,7 +2,7 @@ use crate::Result;
 use crate::config::{ALL_TOML_CONFIG_FILES, TASK_INPUT_GROUP_PREFIX, is_glob_pattern};
 use crate::{config, dirs, file};
 use jdx_err::bail;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use taplo::formatter::Options;
 use toml_edit::{Array, DocumentMut, Item, RawString, TableLike, Value};
 
@@ -58,8 +58,7 @@ impl Fmt {
 
             let toml = sort(toml)?;
             let toml = format(toml)?;
-            let mut stdout = io::stdout();
-            write!(stdout, "{toml}")?;
+            mise_util::stdout!("{toml}")?;
 
             return Ok(());
         }
