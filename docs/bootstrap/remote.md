@@ -144,8 +144,10 @@ These rules decide each host's final settings:
   sends the selected files and revisions without the Git checkout or its
   credentials. Repeat runs reuse matching snapshots on the target without
   fetching them again. Pass `--update` to refresh selected folders.
-  An excluded miserc file contributes no folders. If an exclusion matches
-  part of a selected Git folder, mise stops before sending the folder.
+  When sending a project, an excluded miserc file contributes no folders.
+  If an exclusion matches part of a selected Git folder, mise stops before
+  sending the folder. `--adopt` sends the complete Git bundle. Project
+  exclusions do not apply to that bundle or its Git folders.
   With `--initial-user`, enable experimental features for both the initial
   account and the inventory user so the account and authorized key steps
   can use those folders. The target account handles its own global sources

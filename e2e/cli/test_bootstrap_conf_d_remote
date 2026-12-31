@@ -113,3 +113,33 @@ cat >remote/.config/mise/miserc.toml <<EOF
 personal = "git::file://$PWD/shared.git//personal?ref=main"
 EOF
 assert_succeed "$run --update --dry-run"
+
+# --adopt sends a complete bundle. An inventory exclusion cannot hide the
+# manifest from the controller, or filter a folder declared in the bundle.
+REAL_GIT=$(command -v git)
+export HOST_HOME="$PWD/adopted" REAL_GIT SHARED="$PWD/shared.git"
+mkdir -p adopted/bin setup shared.git/editor/target
+echo 'in the bundle' >shared.git/editor/target/data
+git -C shared.git add .
+git -C shared.git -c user.name=Test -c user.email=test@example.invalid commit -qm target
+git init -q -b main setup
+echo '[env]' >setup/config.toml
+printf '[conf.d]\neditor = "git::https://example.invalid/shared.git//editor?ref=main"\n' >setup/miserc.toml
+git -C setup add .
+git -C setup -c user.name=Test -c user.email=test@example.invalid commit -qm setup
+cat >fakebin/git <<'EOF'
+#!/bin/sh
+exec "$REAL_GIT" -c "url.file://$SHARED.insteadOf=https://example.invalid/shared.git" "$@"
+EOF
+cat >adopted/bin/git <<'EOF'
+#!/bin/sh
+case "$*" in
+*example.invalid/shared.git*) touch "$HOME/fetched"; exit 1 ;;
+esac
+exec "$REAL_GIT" "$@"
+EOF
+chmod +x fakebin/git adopted/bin/git
+printf '[bootstrap.remote]\nexclude = ["miserc.toml"]\n' >mise.toml
+assert_succeed "mise bootstrap remote --host test --adopt '$PWD/setup' --remote-mise '$binary' --only dotfiles --yes"
+assert "cat adopted/.profile-test" "hello"
+assert_fail "test -e adopted/fetched"

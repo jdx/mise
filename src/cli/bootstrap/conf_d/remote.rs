@@ -17,9 +17,7 @@ use tokio::sync::Mutex;
 struct HostFolders {
     sources: Declarations,
     envs: Vec<String>,
-    excludes: globset::GlobSet,
-    patterns: Vec<String>,
-    global: bool,
+    excludes: Option<ProjectExcludes>,
     fetches: Arc<Mutex<git::Fetches>>,
     yes: bool,
     update: bool,
@@ -47,21 +45,22 @@ pub(in crate::cli::bootstrap) fn archives(
         if !files.iter().any(|name| dir.join(name).exists()) {
             continue;
         }
-        // Ask the same tar that sends the project which names survive.
-        // Use empty files so excluded declarations are never read.
-        let markers = tempfile::tempdir()?;
-        for name in files {
-            let path = markers.path().join(name);
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            std::fs::File::create(path)?;
-        }
-        let listing = filtered_listing(markers.path(), &host.exclude)?;
-        let files: Vec<_> = files
-            .iter()
-            .copied()
-            .filter(|name| listing.lines().any(|s| s.trim_start_matches("./") == *name))
-            .collect();
-        let (sources, envs) = declarations(dir, &files, host.mise_env.as_deref())?;
+        // --adopt sends the whole Git bundle. Only the project archive
+        // honors inventory and command-line exclusions.
+        let excludes = if repository.is_none() {
+            Some(ProjectExcludes {
+                globs: archive_excludes(&host.exclude)?,
+                patterns: host.exclude.clone(),
+            })
+        } else {
+            None
+        };
+        let filtered = excludes.as_ref().map(|e| e.manifests(files)).transpose()?;
+        let (sources, envs) = declarations(
+            dir,
+            filtered.as_deref().unwrap_or(files),
+            host.mise_env.as_deref(),
+        )?;
         if sources.is_empty() {
             continue;
         }
@@ -74,9 +73,7 @@ pub(in crate::cli::bootstrap) fn archives(
             Arc::new(HostFolders {
                 sources,
                 envs,
-                excludes: archive_excludes(&host.exclude)?,
-                patterns: host.exclude.clone(),
-                global: repository.is_some(),
+                excludes,
                 yes,
                 update,
                 fetches: fetches.clone(),
@@ -109,25 +106,43 @@ fn platform_name(name: &str) -> bool {
     )
 }
 
-impl HostFolders {
+#[derive(Debug)]
+struct ProjectExcludes {
+    globs: globset::GlobSet,
+    patterns: Vec<String>,
+}
+
+impl ProjectExcludes {
+    fn manifests(&self, files: &[&'static str]) -> Result<Vec<&'static str>> {
+        // Ask the same tar that sends the project which names survive.
+        // Use empty files so excluded declarations are never read.
+        let markers = tempfile::tempdir()?;
+        for name in files {
+            let path = markers.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::File::create(path)?;
+        }
+        let listing = filtered_listing(markers.path(), &self.patterns)?;
+        Ok(files
+            .iter()
+            .copied()
+            .filter(|name| listing.lines().any(|s| s.trim_start_matches("./") == *name))
+            .collect())
+    }
+
     // Do not silently truncate a pinned tree. Check both its Git paths
     // and the names under which the host would see the imported files.
     fn check_tree(&self, root: &Path, name: &str, source: &str) -> Result<()> {
         let git = git::parse(source)?;
-        let mount = Path::new(if self.global {
-            "conf.d"
-        } else {
-            ".mise/conf.d"
-        })
-        .join(name);
+        let mount = Path::new(".mise/conf.d").join(name);
         let mut entries = 0;
         for item in walkdir::WalkDir::new(root) {
             entries += 1;
             let item = item?;
             let relative = item.path().strip_prefix(root)?;
-            if excluded_path(&self.excludes, &Path::new(&git.path).join(relative))
-                || excluded_path(&self.excludes, &mount.join(relative))
-                || excluded_path(&self.excludes, relative)
+            if excluded_path(&self.globs, &Path::new(&git.path).join(relative))
+                || excluded_path(&self.globs, &mount.join(relative))
+                || excluded_path(&self.globs, relative)
             {
                 bail!(
                     "a remote exclusion would omit part of conf.d/{name}; cannot send an incomplete snapshot"
@@ -206,7 +221,9 @@ impl FolderSource for HostFolders {
             package
                 .resolve(&mut fetches, &d.source, self.yes, false)
                 .await?;
-            self.check_tree(&package.tree(&d.source), name, &d.source)?;
+            if let Some(excludes) = &self.excludes {
+                excludes.check_tree(&package.tree(&d.source), name, &d.source)?;
+            }
         }
         drop(fetches);
         package.save()?;
