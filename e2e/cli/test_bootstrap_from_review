@@ -105,3 +105,15 @@ assert_fail "test -e ~/applied"
 output="$(answer yy "$review -E mac-ci")"
 assert_contains_text "$output" "second setup"
 assert_succeed "test -e ~/applied"
+
+# A checkout on another branch gets the review of that branch, and moves
+# to nothing else.
+git -C "$source_repo" branch dev
+git -C "$checkout" fetch -q origin
+git -C "$checkout" switch -q dev
+git -C "$source_repo" commit -q --allow-empty -m "third setup"
+git -C "$source_repo" switch -q dev
+git -C "$source_repo" commit -q --allow-empty -m "dev setup"
+output="$(answer yy "$review -E mac")"
+assert_contains_text "$output" "dev setup"
+assert "git -C '$checkout' log -1 --format=%s" "dev setup"

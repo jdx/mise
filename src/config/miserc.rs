@@ -163,7 +163,7 @@ fn expand_with(
 }
 
 /// Get the MISE_ENV value from the system and global miserc files only.
-pub fn get_global_env() -> Option<&'static Vec<String>> {
+pub(crate) fn get_global_env() -> Option<&'static Vec<String>> {
     global()?.env.as_ref()
 }
 
@@ -344,9 +344,31 @@ pub(crate) fn get_global_env_conf_d() -> Option<bool> {
 }
 
 /// The system and global miserc settings, without project files.
-/// The `[env_sets]` the system and global files define.
-pub fn get_global_env_sets() -> Option<&'static indexmap::IndexMap<String, Vec<String>>> {
-    global()?.env_sets.as_ref()
+/// What the miserc files outside any project say about environments.
+#[derive(Debug, Default)]
+pub struct MachineEnvironments {
+    pub env: Option<Vec<String>>,
+    pub env_sets: indexmap::IndexMap<String, Vec<String>>,
+    pub env_conf_d: Option<bool>,
+}
+
+/// [`MachineEnvironments`] of the system and global files, or of the system
+/// file alone for a run that gets another global config directory.
+pub fn machine_environments(system_only: bool) -> MachineEnvironments {
+    let settings = if super::Settings::no_config() {
+        MisercSettings::default()
+    } else if system_only {
+        let path = env::MISE_SYSTEM_CONFIG_DIR.join("miserc.toml");
+        load_miserc_files(vec![path]).unwrap_or_default()
+    } else {
+        load_global_miserc_settings()
+    };
+    let _ = take_tera_accessed_files();
+    MachineEnvironments {
+        env: settings.env,
+        env_sets: settings.env_sets.unwrap_or_default(),
+        env_conf_d: settings.env_conf_d,
+    }
 }
 
 fn global() -> Option<&'static MisercSettings> {

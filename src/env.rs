@@ -146,6 +146,13 @@ pub(crate) fn env_conf_d_default() -> bool {
     *DEFAULT
 }
 
+/// [`env_conf_d`] for miserc files that say `from_miserc`.
+pub fn env_conf_d_given(from_miserc: Option<bool>) -> bool {
+    MISE_ENV_CONF_D
+        .or(from_miserc)
+        .unwrap_or_else(env_conf_d_default)
+}
+
 /// [`env_conf_d`] as a run from `dir` would resolve it.
 pub(crate) fn env_conf_d_in(dir: &Path) -> bool {
     MISE_ENV_CONF_D

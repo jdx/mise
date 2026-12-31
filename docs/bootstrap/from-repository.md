@@ -135,16 +135,18 @@ mise bootstrap --from you/workstation --review
    changes anything.
 
 Only after a yes to the first question does mise create the checkout, or update
-the one from an earlier run, at the commit you reviewed. With `--dry-run`, mise
-asks only the first question, shows the changes, and leaves no checkout behind.
+the one from an earlier run. It moves only to the commit you reviewed: if the
+repository changed in between, mise stops. Without a ref, a checkout from an
+earlier run stays on the branch it is on. With `--dry-run`, mise asks only the
+first question, shows the changes, and leaves no checkout behind.
 
 A role is a [config environment](/configuration/environments.html) of the
 repository, such as `mac` for `mise.mac.toml`, or a set from `[env_sets]` in its
-`.miserc.toml`. If you don't select one with `-E` or `MISE_ENV`, and the
-repository has no default, mise offers a list. A name given with `-E` that the
-repository doesn't have is an error, so a typo can't quietly leave out part of
-the setup. If `.miserc.toml` uses templates, mise can't read it before you
-approve, so it doesn't check the role and says so.
+`.miserc.toml`. If you don't select one with `-E` or `MISE_ENV`, and neither the
+repository nor your own global config has a default, mise offers a list. A name
+given with `-E` that the repository doesn't have is an error, so a typo can't
+quietly leave out part of the setup. If `.miserc.toml` uses templates, mise
+can't read it before you approve, so it doesn't check the role and says so.
 
 The signature is what GitHub reports for the commit: whose key signed it, or
 that GitHub's own key did, as for commits made on the site or through its API.
