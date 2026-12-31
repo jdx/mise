@@ -13,7 +13,9 @@ use super::super::super::roots::{
 use super::super::evaluations::Reads;
 use super::super::generation::Origin;
 use super::super::project::{self, Location, Project};
-use super::super::{authorize, ensure_enabled, lock as flake_lock, parse_reference, separate};
+use super::super::{
+    authorize, ensure_enabled, lock as flake_lock, parse_reference, quoted, separate,
+};
 use super::{shared, slots};
 use crate::config::Config;
 use crate::file::display_path;
@@ -105,6 +107,32 @@ impl Shell {
     pub(super) fn position(&self, selection: &Selection) -> FlakePosition {
         position(&self.dir, selection)
     }
+
+    /// The flag that selects this shell for a command in the current directory, to copy into a
+    /// terminal. None if no such text is safe or possible.
+    fn flag(&self) -> Option<String> {
+        let nearest = || Location::find(Path::new("."), false).ok();
+        self.flag_from(nearest().map(|found| found.flake).as_deref())
+    }
+
+    /// [Self::flag], where `nearest` is the directory of the closest flake.
+    fn flag_from(&self, nearest: Option<&Path>) -> Option<String> {
+        let is_nearest = !self.explicit_path && nearest == Some(&self.dir);
+        let dir = match self.dir.to_str() {
+            _ if is_nearest => ".",
+            Some(dir) if !dir.contains(['#', '?']) => dir,
+            _ => return None,
+        };
+        let scheme = if self.explicit_path { "path:" } else { "" };
+        let reference = match &*self.name {
+            "" if is_nearest => return Some("--flake".into()),
+            "" => format!("{scheme}{dir}"),
+            name => format!("{scheme}{dir}#{name}"),
+        };
+        // Quotes don't help against these in a message with backticks.
+        let is_safe = |c: char| !c.is_control() && c != '`';
+        (reference.chars().all(is_safe)).then(|| format!("--flake={}", quoted(&reference)))
+    }
 }
 
 impl std::fmt::Display for Shell {
@@ -171,6 +199,9 @@ pub(super) struct Prepared {
     /// was first recorded if warnings were hidden then. None from a mise that did not record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     told: Option<Vec<String>>,
+    /// Whether the shell has a hook, also an empty one. None from a mise that did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) has_hook: Option<bool>,
     /// The Nix root it was saved in, which `variables` name. None from a mise that did not
     /// record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -424,6 +455,7 @@ impl Prepared {
             },
             separate,
             told: None,
+            has_hook: None,
             // Known when it is saved.
             store: None,
         }
@@ -432,6 +464,11 @@ impl Prepared {
     pub(super) fn made_with(mut self, conditions: String, build: Option<String>) -> Self {
         self.conditions = conditions;
         self.build = build;
+        self
+    }
+
+    pub(super) fn with_hook(mut self, has_hook: bool) -> Self {
+        self.has_hook = Some(has_hook);
         self
     }
 
@@ -456,20 +493,25 @@ impl Prepared {
     /// Says which variables `env`, this shell as it is now, lost since the user was told what
     /// is left out: a library path that names something else now, or paranoid mode. A
     /// terminal whose prompt has listed all that is left out does not need it.
-    pub(super) fn lost(&self, env: &FlakeEnv) -> Option<Notice> {
+    pub(super) fn lost(&self, shell: &Shell, env: &FlakeEnv) -> Option<Notice> {
         let told = self.told.as_ref()?;
         let is_new = |name: &&str| !told.iter().any(|told| told == name);
         let lost: Vec<&str> = env.left_out().into_iter().filter(is_new).collect();
         if lost.is_empty() {
             return None;
         }
-        let mark = Notice::from(left_out(&self.attribute, env)?).mark;
+        let mark = self.left_out(shell, env)?.mark;
         let text = format!(
             "flake shell {} no longer sets {} without --hook: not every path in it is in the shell's packages any more, or paranoid mode is on. Run `mise install` to prepare the shell again",
             self.attribute,
             lost.join(", ")
         );
         Some(Notice::marked(text, mark))
+    }
+
+    /// [left_out] of `env`, this shell as it is now.
+    pub(super) fn left_out(&self, shell: &Shell, env: &FlakeEnv) -> Option<Notice> {
+        left_out(shell, &self.attribute, self.has_hook, env)
     }
 
     /// Whether this is the shell that an evaluation gave now.
@@ -501,9 +543,11 @@ impl Prepared {
     /// evaluation, too.
     pub(super) fn read_again(&self, shell: &Shell, source: &Source, separate: Vec<String>) -> Self {
         let what = (&*self.drv, &*self.attribute, self.slot);
-        Self::new(shell, source, what, &self.variables, separate)
+        let mut again = Self::new(shell, source, what, &self.variables, separate)
             .made_with(self.conditions.clone(), self.build.clone())
-            .with_told(self.told.clone())
+            .with_told(self.told.clone());
+        again.has_hook = self.has_hook;
+        again
     }
 
     /// Note that the local build of this shell is in use, so that it is not cleaned up.
@@ -965,15 +1009,50 @@ pub(super) fn out_of_date(shell: &Shell, changed: &str) -> String {
     )
 }
 
-/// Which variables the shell sets that are left out of the environment.
-pub(super) fn left_out(attribute: &str, env: &FlakeEnv) -> Option<String> {
+/// Which variables `shell` sets that are left out of its environment `env`, and what to do
+/// if programs miss one. `attribute` is what the evaluation found for it, and `has_hook` whether
+/// that has a hook, if known: without one, --hook applies nothing.
+pub(super) fn left_out(
+    shell: &Shell,
+    attribute: &str,
+    has_hook: Option<bool>,
+    env: &FlakeEnv,
+) -> Option<Notice> {
     let code = env.left_out();
-    (!code.is_empty()).then(|| {
+    if code.is_empty() {
+        return None;
+    }
+    let what = |how: &str| {
         format!(
-            "flake shell {attribute} sets variables that run code or affect what mise trusts, applied only with --hook: {}",
+            "flake shell {attribute} sets variables that run code or affect what mise trusts, {how}: {}",
             code.join(", ")
         )
-    })
+    };
+    let with_hook = what("applied only with --hook");
+    // The rest depends on the current directory. It is not news in another one.
+    let mark = Notice::from(with_hook.clone()).mark;
+    let mut text = match has_hook {
+        Some(false) => what("which are left out"),
+        _ => with_hook,
+    };
+    // What fails without it says nothing of this shell.
+    if cfg!(target_os = "linux") && code.contains(&"LD_LIBRARY_PATH") {
+        text.push_str(". Without LD_LIBRARY_PATH, Python packages with compiled parts, such as numpy, may not find their libraries. ");
+        text.push_str(&match (has_hook, shell.flag()) {
+            (Some(false), _) => "The shell has no `shellHook`, so --hook doesn't set it either. To make --hook work, add `shellHook = \"\";` to the shell, or set LD_LIBRARY_PATH in [env]".into(),
+            (Some(true), Some(flag)) => {
+                format!("To set it for one command, run `mise exec {flag} --hook -- COMMAND`")
+            }
+            (None, Some(flag)) => format!(
+                "If the shell has a `shellHook`, `mise exec {flag} --hook -- COMMAND` sets it for one command"
+            ),
+            (Some(true), None) => {
+                "To set it for one command, use the same shell with `mise exec` and --hook".into()
+            }
+            (None, None) => "If the shell has a `shellHook`, `mise exec` with the same shell and --hook sets it for one command".into(),
+        });
+    }
+    Some(Notice::marked(text, mark))
 }
 
 /// The selected shell as last prepared, for the prompt. See
@@ -1020,7 +1099,7 @@ fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activa
     prepared.note_build(&root);
     let mut notices = prepared.notices(&shell);
     let env = prepared.env(&root, shell.position(selection));
-    notices.extend(left_out(&prepared.attribute, &env).map(Notice::from));
+    notices.extend(prepared.left_out(&shell, &env));
     let watch = watch.map(|watch| watch.with_libraries(env.libraries()));
     Ok(Activation {
         needs_warning: !prepared.separate.is_empty(),
@@ -1787,11 +1866,12 @@ mod tests {
             record.variables.insert(name.into(), "/x".into());
         }
         let env = record.env(&dir, FlakePosition::Top);
+        let shell = shell(&dir, true, "");
         let lost = |told: Option<&[&str]>| {
             let told = told.map(|told| told.iter().map(|name| name.to_string()).collect());
-            record.clone().with_told(told).lost(&env)
+            record.clone().with_told(told).lost(&shell, &env)
         };
-        let all = Notice::from(left_out(&record.attribute, &env).unwrap());
+        let all = record.left_out(&shell, &env).unwrap();
         let said = lost(Some(&["PYTHONSTARTUP"])).unwrap();
         assert!(said.text.contains("no longer sets PYTHONPATH without"));
         assert!(!said.text.contains("PYTHONSTARTUP"));
@@ -1803,11 +1883,14 @@ mod tests {
         let json = serde_json::to_string(&record).unwrap();
         assert!(!json.contains("told"));
 
-        let shell = shell(&dir, true, "");
         let project = project(&dir, true);
         let record = record.with_told(Some(vec!["PYTHONSTARTUP".into()]));
-        let again = record.read_again(&shell, &source(&project, reads(&[], &[])), vec![]);
-        assert_eq!(again.told, record.told);
+        let again = (record.clone().with_hook(true)).read_again(
+            &shell,
+            &source(&project, reads(&[], &[])),
+            vec![],
+        );
+        assert_eq!((&again.told, again.has_hook), (&record.told, Some(true)));
 
         // While warnings are hidden, what the user was told stays. The first record has what
         // was left out then, so that a library path that applied is missed later.
@@ -1815,6 +1898,86 @@ mod tests {
         assert_eq!(record.told_with(&env, true).unwrap().len(), 2);
         let first = record.with_told(None).told_with(&env, false).unwrap();
         assert_eq!(first, ["PYTHONPATH", "PYTHONSTARTUP"]);
+    }
+
+    #[test]
+    fn a_left_out_library_path_says_what_may_fail() {
+        let _guard = crate::test::SettingsGuard::lock();
+        let (_tmp, dir) = root();
+        write(&dir.join("flake.nix"), "{ }");
+        let mut record = prepared(&dir, reads(&[], &[]));
+        record.variables.insert("PYTHONSTARTUP".into(), "/x".into());
+        let said = |record: &Prepared| {
+            // Not the default shell of the test's own directory.
+            let shell = shell(&dir, false, "group.ci");
+            let env = record.env(&dir, FlakePosition::Top);
+            record.left_out(&shell, &env).unwrap()
+        };
+        let text = said(&record).text;
+        assert!(text.ends_with("only with --hook: PYTHONSTARTUP"));
+        record
+            .variables
+            .insert("LD_LIBRARY_PATH".into(), "/x".into());
+        // The variable does nothing on macOS.
+        let is_linux = cfg!(target_os = "linux");
+        let command = format!(
+            "`mise exec --flake='{}#group.ci' --hook -- COMMAND`",
+            dir.display()
+        );
+        let unknown = said(&record);
+        assert!(
+            (unknown.text).contains("only with --hook: LD_LIBRARY_PATH, PYTHONSTARTUP"),
+            "{}",
+            unknown.text
+        );
+        assert_eq!(unknown.text.contains("numpy"), is_linux);
+        assert_eq!(
+            unknown.text.contains("If the shell has a `shellHook`"),
+            is_linux
+        );
+        assert_eq!(unknown.text.contains(&command), is_linux);
+        let with = said(&record.clone().with_hook(true));
+        assert_eq!(with.text.ends_with(&command), is_linux, "{}", with.text);
+        // Without a hook, --hook applies nothing.
+        let without = said(&record.with_hook(false));
+        assert!(!without.text.contains("mise exec"), "{}", without.text);
+        assert!(
+            (without.text).contains("which are left out: LD_LIBRARY_PATH, PYTHONSTARTUP"),
+            "{}",
+            without.text
+        );
+        assert_eq!(
+            without.text.contains("or set LD_LIBRARY_PATH in [env]"),
+            is_linux
+        );
+        // A terminal says it once.
+        assert_eq!((&with.mark, &without.mark), (&unknown.mark, &unknown.mark));
+    }
+
+    #[test]
+    fn a_shell_has_the_flag_that_selects_it() {
+        let nearest = Path::new("/p");
+        let flag = |dir: &str, explicit, name: &str| {
+            shell(Path::new(dir), explicit, name).flag_from(Some(nearest))
+        };
+        for (dir, explicit, name, expected) in [
+            ("/p", false, "", "--flake"),
+            ("/p", false, "default", "--flake"),
+            ("/p", false, "ci", "--flake='.#ci'"),
+            ("/p", false, "group.default", "--flake='.#group.default'"),
+            ("/p", false, "it's", r"--flake='.#it'\''s'"),
+            ("/p", true, "", "--flake=path:/p"),
+            ("/p/nix", false, "", "--flake=/p/nix"),
+            ("/p/nix", false, "ci", "--flake='/p/nix#ci'"),
+            ("/p/a b", false, "", "--flake='/p/a b'"),
+        ] {
+            assert_eq!(flag(dir, explicit, name).as_deref(), Some(expected));
+        }
+        for (dir, name) in [("/p", "a`b"), ("/p/a#b", ""), ("/p/a\nb", "ci")] {
+            assert_eq!(flag(dir, false, name), None, "{dir}#{name}");
+        }
+        let elsewhere = shell(nearest, false, "").flag_from(None);
+        assert_eq!(elsewhere.as_deref(), Some("--flake=/p"));
     }
 
     #[test]

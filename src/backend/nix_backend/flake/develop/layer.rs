@@ -212,15 +212,15 @@ fn layer_of(
     let exact = unchanged && !record.needs_evaluation();
     let (attribute, dir) = (record.attribute.clone(), record.dir.clone());
     let env = record.env(root.path(), shell.position(selection));
-    let left_out = prepared::left_out(&attribute, &env);
+    let left_out = record.left_out(shell, &env);
     match kind {
         // Each command says all of it, since no prompt does.
-        Record::Command => notices.extend(left_out.map(Notice::from)),
+        Record::Command => notices.extend(left_out),
         // What else is left out of it was said when it was prepared.
         Record::No | Record::Project => {
-            notices.extend(record.lost(&env));
+            notices.extend(record.lost(shell, &env));
             if let Some(left_out) = left_out {
-                debug!("{left_out}");
+                debug!("{}", left_out.text);
             }
         }
     }
@@ -361,12 +361,12 @@ pub async fn prepare_layer(
                 );
                 let position = prepared::position(last.dir(), &selected);
                 let env = last.env(root.path(), position);
-                if let Some(left_out) =
-                    prepared::left_out(&closure.attribute, &env).map(Notice::from)
+                if let Some(left_out) = last.left_out(&shell, &env)
                     && !crate::flake::already_shown(&left_out)
                 {
                     let known = record != Record::No && !repeat;
-                    say_left_out(&left_out, known.then_some(&last), &env);
+                    let lost = known.then(|| last.lost(&shell, &env));
+                    say_left_out(&left_out, lost);
                 }
                 let told = last.told_with(&env, separate::can_warn());
                 if last.is_unchanged(&shell)
@@ -492,7 +492,8 @@ pub async fn prepare_layer(
                     &env.variables,
                     warnings.clone(),
                 )
-                .made_with(conditions.clone(), session.local_build()?);
+                .made_with(conditions.clone(), session.local_build()?)
+                .with_hook(env.hook.is_some());
                 let told = made_before.as_ref().unwrap_or(&prepared).told_with(
                     &prepared.env(root.path(), FlakePosition::Top),
                     separate::can_warn(),
@@ -541,11 +542,12 @@ pub async fn prepare_layer(
             };
             if !runs_hook
                 && let Some(left_out) =
-                    prepared::left_out(&closure.attribute, &layer).map(Notice::from)
+                    prepared::left_out(&shell, &closure.attribute, Some(env.hook.is_some()), &layer)
                 && !crate::flake::already_shown(&left_out)
             {
                 // A shell that is evaluated for every command gets here each time.
-                say_left_out(&left_out, made_before.as_ref().filter(|_| !repeat), &layer);
+                let last = made_before.as_ref().filter(|_| !repeat);
+                say_left_out(&left_out, last.map(|last| last.lost(&shell, &layer)));
             }
             debug!(
                 "flake shell {} uses inputs in {}",
@@ -579,10 +581,10 @@ fn recorded(record: Record, saved: Result<bool>) -> Result<bool> {
     }
 }
 
-/// Warn about what is left out of `env`. If the user was told when `last` was recorded, only
-/// about what was not left out then.
-fn say_left_out(all: &Notice, last: Option<&prepared::Prepared>, env: &FlakeEnv) {
-    match last.map(|last| last.lost(env)) {
+/// Warn about `all` that is left out of a shell. If the user was told when it was last recorded,
+/// only about `lost`, which was not left out then.
+fn say_left_out(all: &Notice, lost: Option<Option<Notice>>) {
+    match lost {
         None => warn!("{}", all.text),
         Some(Some(lost)) => warn!("{}", lost.text),
         Some(None) => debug!("{}", all.text),
