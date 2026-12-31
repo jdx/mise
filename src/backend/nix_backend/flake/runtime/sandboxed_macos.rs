@@ -253,6 +253,11 @@ impl Drop for Control {
 /// Wait until no process of a build of this user is left, for at most `limit`. A build of
 /// another mise counts too, as nothing tells them apart. The error says why that isn't known.
 pub(super) fn confirm_none(limit: Duration) -> Result<()> {
+    confirm_none_of(limit, |_| true)
+}
+
+/// As [confirm_none], but only for the processes that `counts` is true for.
+fn confirm_none_of(limit: Duration, counts: impl Fn(libc::pid_t) -> bool) -> Result<()> {
     let deadline = Instant::now() + limit;
     let seatbelt = Seatbelt::find()
         .ok_or_else(|| err!("this macOS can't tell which processes are in a sandbox"))?;
@@ -265,6 +270,7 @@ pub(super) fn confirm_none(limit: Duration) -> Result<()> {
             && let Some(at) = found.iter().position(|pid| *pid == control.pid())
         {
             found.swap_remove(at);
+            found.retain(|pid| counts(*pid));
             if found.is_empty() {
                 return Ok(());
             }
@@ -283,36 +289,59 @@ pub(super) fn confirm_none(limit: Duration) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Starts a process that leaves its group and its parent, and closes everything it has.
-    fn detach(seconds: &str) -> Result<()> {
-        const PERL: &str = "use POSIX; exit if fork; setsid(); exit if fork; \
-             POSIX::close($_) for 0..20; sleep $ARGV[0]";
-        // Without the folders of [READABLE], as for a build.
-        const PROFILE: &str = r#"(version 1)
+    /// A process that left its group and its parent, and closed everything it had.
+    struct Detached(libc::pid_t);
+
+    impl Detached {
+        fn start() -> Result<Self> {
+            // It says its number last, so it has done all that by then. It ends by itself if the
+            // test is killed.
+            const PERL: &str = "use POSIX; exit if fork; setsid(); exit if fork; \
+                 POSIX::close($_) for 0, 2..20; syswrite(STDOUT, $$); POSIX::close(1); sleep 60";
+            // Without the folders of [READABLE], as for a build.
+            const PROFILE: &str = r#"(version 1)
 (allow default)
 (deny file-read-data (literal "/usr/share") (literal "/System/Library/Fonts"))"#;
-        let status = Command::new("/usr/bin/sandbox-exec")
-            .args(["-p", PROFILE, "/usr/bin/perl", "-e", PERL, seconds])
-            .status()?;
-        ensure!(status.success(), "{status}");
-        Ok(())
+            let output = Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", PROFILE, "/usr/bin/perl", "-e", PERL])
+                .output()?;
+            ensure!(output.status.success(), "{output:?}");
+            Ok(Self(String::from_utf8(output.stdout)?.parse()?))
+        }
+
+        fn end(&self) {
+            // SAFETY: it sleeps for a minute, so the number is still its own.
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
     }
 
-    /// One test, as each would see what the other started.
+    impl Drop for Detached {
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+
+    /// Only looks at the process that it started: other tests, and other jobs of the same user on
+    /// a CI Mac, can have builds of their own.
     #[test]
     fn a_detached_process_of_a_build_is_found_until_it_ends() -> Result<()> {
-        confirm_none(Duration::from_secs(5))?;
-        detach("2")?;
-        let err = confirm_none(Duration::from_millis(300)).unwrap_err();
-        assert!(err.to_string().contains("still running"), "{err}");
-        confirm_none(Duration::from_secs(10))?;
+        const LONG: Duration = Duration::from_secs(20);
+        let detached = Detached::start()?;
+        let is_it = |pid| pid == detached.0;
+        let seatbelt = Seatbelt::find().ok_or_else(|| err!("no sandbox_check"))?;
+        assert!(seatbelt.is_builder(detached.0)?);
+        // However busy the computer is, this is never `Ok`.
+        assert!(confirm_none_of(Duration::from_millis(100), is_it).is_err());
+        detached.end();
+        confirm_none_of(LONG, is_it)?;
 
         // One that ended, but that nobody asks for its result, is no reason to be unsure.
         let mut child = Command::new("/usr/bin/true").spawn()?;
         let pid = child.id() as libc::pid_t;
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(started(pid)?.is_some_and(|process| process.has_ended));
-        confirm_none(Duration::from_secs(5))?;
+        while !started(pid)?.is_some_and(|process| process.has_ended) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        confirm_none_of(LONG, is_it)?;
         child.wait()?;
         assert!(started(pid)?.is_none());
         assert!(started(1)?.is_some_and(|process| process.time.is_none()));

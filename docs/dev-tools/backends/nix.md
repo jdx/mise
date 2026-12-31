@@ -1215,12 +1215,13 @@ it again to make mise exit without waiting (`SIGHUP` only after a second). The f
 Closing the terminal ends both in order as well. If the program leaves something running in the
 background on Linux, mise removes the file once that has ended too.
 
-For programs and shells on macOS, the file always stays after such a signal or a closed terminal, because mise can't be sure
-there that everything the program started has ended. This is the case for `mise nix run`, and for
-`mise nix dev` with your own `/nix/store`. `mise nix run` prints the command that deletes the file,
-and `mise nix store gc` prints it too. After a restart, mise removes the file by itself as described
-above. The copy of the program that `mise nix run` made stays as well, in the folder that it names.
-mise doesn't remove that folder later, so delete it when nothing uses it any more.
+For programs and shells on macOS, the file always stays after such a signal or a closed terminal,
+because mise can't be sure there that everything the program started has ended. This is the case for
+`mise nix run`, and for `mise nix dev` with your own `/nix/store`. `mise nix run` prints the command
+that deletes the file, and `mise nix store gc` prints it too. After a restart, mise removes the file
+by itself as described above. The copy of the program that `mise nix run` made stays as well, in the
+folder that it names. mise doesn't remove that folder later, so delete it when nothing uses it any
+more.
 
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
 removed as usual, and a warning names it and says [what to do](#repair). The same happens to
