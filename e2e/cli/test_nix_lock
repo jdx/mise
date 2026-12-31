@@ -95,20 +95,82 @@ run_printed() {
   git rm -q --cached flake.lock
 }
 run_printed
-# A project or a user can ignore the file, which needs -f.
+# A project or a user can ignore the file, which needs -f. mise asks Git, which has many rules.
+check_printed() {
+  rm flake.lock
+  mise nix lock >../output 2>&1
+  assert_contains "cat ../output" "git -C $project add $1"
+  run_printed
+}
 echo flake.lock >.git/info/exclude
-rm flake.lock
-mise nix lock >../output 2>&1
-assert_contains "cat ../output" "git -C $project add -f flake.lock"
-run_printed
+check_printed "-f flake.lock"
 : >.git/info/exclude
 mkdir -p ~/.config/git
 echo '*.lock' >~/.config/git/ignore
-rm flake.lock
-mise nix lock >../output 2>&1
-assert_contains "cat ../output" "git -C $project add -f flake.lock"
-run_printed
+check_printed "-f flake.lock"
+echo '!flake.lock' >.gitignore
+check_printed "flake.lock"
+rm .gitignore
+# From the top folder of the repository.
+echo /flake.lock >~/.config/git/ignore
+check_printed "-f flake.lock"
 rm ~/.config/git/ignore
+echo '*.lock' >../excludes
+git config core.excludesFile "$PWD/../excludes"
+check_printed "-f flake.lock"
+git config --unset core.excludesFile
+# The environment of a Git hook names another repository.
+git init -q ../another
+echo flake.lock >../another/.git/info/exclude
+rm flake.lock
+GIT_DIR="$PWD/../another/.git" GIT_WORK_TREE="$PWD/../another" mise nix lock >../output 2>&1
+assert_contains "cat ../output" "git -C $project add flake.lock"
+# Without Git, the command is the plain one.
+mkdir ../no-git
+printf '#!/bin/sh\nexit 127\n' >../no-git/git
+chmod +x ../no-git/git
+echo flake.lock >.git/info/exclude
+rm flake.lock
+PATH="$PWD/../no-git:$PATH" mise nix lock >../output 2>&1
+assert_contains "cat ../output" "git -C $project add flake.lock"
+: >.git/info/exclude
+# An ignored folder above the flake.
+mkdir -p ../above/generated
+cp flake.nix ../above/generated/
+cp -R dep ../above/generated/
+git init -q ../above
+git -C ../above add .
+echo generated/ >~/.config/git/ignore
+MISE_TRUSTED_CONFIG_PATHS=$(dirname "$PWD") mise -C ../above/generated nix lock >../output 2>&1
+assert_contains "cat ../output" "above/generated add -f flake.lock"
+eval "$(sed -n 's/.*Run `\(git [^`]*\)`.*/\1/p' ../output)"
+assert "git -C ../above diff --cached --name-only -- generated/flake.lock" "generated/flake.lock"
+rm ~/.config/git/ignore
+# No program from the project's config runs: neither to watch files, nor to fetch the
+# .gitignore that a sparse partial clone lacks.
+cp -R . ../origin
+echo flake.lock >../origin/.gitignore
+git -C ../origin add .gitignore dep flake.nix
+git -C ../origin rm -q --cached --ignore-unmatch flake.lock
+git -C ../origin commit -qm origin
+git -C ../origin config uploadpack.allowFilter true
+git clone -q --no-checkout --filter=blob:none "file://$(cd ../origin && pwd -P)" ../partial
+git -C ../partial sparse-checkout set --no-cone '/*' '!/.gitignore'
+git -C ../partial checkout -q
+assert_fail "test -e ../partial/.gitignore"
+printf '#!/bin/sh\necho ran >>"%s"\n' "$PWD/../ran" >../program
+chmod +x ../program
+program=$(cd .. && pwd -P)/program
+git -C ../partial config core.fsmonitor "$program"
+git -C ../partial config remote.origin.url "ext::$program"
+git -C ../partial config protocol.ext.allow always
+rm -f ../partial/flake.lock
+MISE_TRUSTED_CONFIG_PATHS=$(dirname "$PWD") mise -C ../partial nix lock >../output 2>&1
+assert_contains "cat ../output" "flake.lock is not in the Git index"
+assert_fail "test -e ../ran"
+# Git alone runs them.
+git -C ../partial check-ignore -q flake.lock 2>/dev/null || true
+assert_succeed "test -e ../ran"
 assert "git status --porcelain flake.lock" "?? flake.lock"
 git add flake.lock
 # Nix writes sorted keys.

@@ -6,8 +6,6 @@ use super::super::status;
 use super::{advice, ensure_enabled, fetches, open_project, project::Project, quoted};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
-use crate::task::task_source_gitignore::GitIgnored;
-use ignore::gitignore::Gitignore;
 use jdix_nix_build::{
     ClosureProfile, FlakeLocker, LocalFlake, LockChange, LockOutcome, LockTarget, printable_text,
 };
@@ -16,6 +14,7 @@ use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 /// jdix evaluates no flake with a larger `flake.lock`.
@@ -344,11 +343,7 @@ fn warn_untracked(project: &Project, dir: &Path) -> Result<()> {
 /// ignore flake.lock, which `git add` refuses without -f.
 pub(super) fn untracked(dir: &Path) -> String {
     let lock = dir.join("flake.lock");
-    let force = if is_git_ignored(dir, &lock) {
-        "-f "
-    } else {
-        ""
-    };
+    let force = if is_lock_ignored(dir) { "-f " } else { "" };
     format!(
         "{} is not in the Git index, so the flake cannot use it. Run `git -C {} add {force}flake.lock`",
         display_path(&lock),
@@ -356,10 +351,26 @@ pub(super) fn untracked(dir: &Path) -> String {
     )
 }
 
-/// Whether a rule of the project or of the user ignores `path` in `dir`.
-fn is_git_ignored(dir: &Path, path: &Path) -> bool {
-    GitIgnored::discover(dir).is_some_and(|git| git.is_ignored(path, false))
-        || Gitignore::global().0.matched(path, false).is_ignore()
+/// Whether `git add` refuses the lock in `dir` without -f. Without an answer from Git, no: it
+/// names the option itself when it refuses.
+fn is_lock_ignored(dir: &Path) -> bool {
+    let mut command = Command::new("git");
+    mise_util::git::sanitize_git_command(&mut command);
+    command
+        // The project's config can name a program for each of these: one that watches files, and
+        // one that fetches a `.gitignore` that a partial clone lacks.
+        .args(["-c", "core.fsmonitor=false"])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        // Older versions of Git don't know that variable.
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .arg("-C")
+        .arg(dir)
+        .args(["check-ignore", "-q", "flake.lock"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// The text of `flake.nix` in the snapshot that relative inputs come from.
