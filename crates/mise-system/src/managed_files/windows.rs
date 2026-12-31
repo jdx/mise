@@ -1,0 +1,825 @@
+//! How `[bootstrap.files]` and `[bootstrap.directories]` read and change paths on Windows.
+//!
+//! There is no helper that elevates: a run changes what its user may change, and an elevated run
+//! everything. An elevated run must not be redirected by a link that another account planted in
+//! a directory it can write, such as `C:\ProgramData`, so it reaches every path through a
+//! [`Parent`].
+
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Component, Path, PathBuf};
+
+use jdx_err::{Result, WrapErr, bail, err};
+use mise_config::managed_files::Acl;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_HIDDEN, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO_EX, FILE_FLAG_DELETE_ON_CLOSE, FILE_RENAME_INFO, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo, FileRenameInfoEx,
+    GetFinalPathNameByHandleW, SetFileInformationByHandle,
+};
+
+use super::{
+    BlockEdit, ManagedPathKind, PathInspection, PrivilegedAction, PrivilegedPathInspection,
+    content_matches_declared, is_permission_denied, validate_privileged_target,
+};
+use crate::windows_security::{
+    AccessList, BackupPrivileges, DELETE, DesiredSecurity, FileSecurity, READ_CONTROL, SHARE_ALL,
+    Sid, WRITE_DAC, WRITE_OWNER, check, create_private_directory, create_private_file, is_elevated,
+    link_is_untrusted, may_open, open_no_follow, resolve, set_security, verbatim,
+};
+
+/// `FILE_READ_DATA` on a file, `FILE_LIST_DIRECTORY` on a directory.
+const READ_DATA: u32 = 0x1;
+/// `FILE_WRITE_DATA` on a file, `FILE_ADD_FILE` on a directory.
+const WRITE_DATA: u32 = 0x2;
+/// `FILE_ADD_SUBDIRECTORY`
+const ADD_SUBDIRECTORY: u32 = 0x4;
+/// `FILE_DELETE_CHILD`
+const DELETE_CHILD: u32 = 0x40;
+const READ_ATTRIBUTES: u32 = 0x80;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+
+const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x1;
+const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x2;
+const FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE: u32 = 0x40;
+
+/// Links followed on the way to one path before giving up on a loop.
+const MAX_LINKS: usize = 40;
+
+impl PrivilegedAction {
+    pub(super) fn apply(&self) -> Result<()> {
+        let _privileges = BackupPrivileges::enable();
+        match self {
+            Self::WriteFile {
+                path,
+                content,
+                owner,
+                acl,
+                replace,
+                ..
+            } => write_file(
+                &validate_privileged_target(path)?,
+                content.as_bytes(),
+                owner.as_deref(),
+                acl.as_ref(),
+                *replace,
+            ),
+            Self::EditBlock {
+                path,
+                block,
+                body,
+                owner,
+                acl,
+                ..
+            } => edit_block(
+                &validate_privileged_target(path)?,
+                block,
+                body,
+                owner.as_deref(),
+                acl.as_ref(),
+            ),
+            Self::RemoveFile { path } => remove_file(&validate_privileged_target(path)?),
+            Self::SetFileMetadata {
+                path, owner, acl, ..
+            } => set_file_security(
+                &validate_privileged_target(path)?,
+                owner.as_deref(),
+                acl.as_ref(),
+            ),
+            Self::CreateDirectory {
+                path,
+                owner,
+                acl,
+                replace,
+                ..
+            } => create_directory(
+                &validate_privileged_target(path)?,
+                owner.as_deref(),
+                acl.as_ref(),
+                *replace,
+            ),
+            Self::RemoveDirectory { path, recursive } => {
+                remove_directory(&validate_privileged_target(path)?, *recursive)
+            }
+            Self::WriteSystemPreferences { domain, values } => {
+                crate::defaults::write_system_preferences(domain, values)
+            }
+            Self::SetPower { settings } => crate::power::set(settings),
+            Self::SetSpotlightIndexing { enabled } => crate::spotlight::set(*enabled),
+            Self::SetHostname { hostname } => crate::host_settings::set_hostname(hostname),
+            Self::SetTimezone { timezone } => crate::host_settings::set_timezone(timezone),
+        }
+    }
+}
+
+/// A link on the way to a path that an elevated run does not follow.
+#[derive(Debug)]
+struct UntrustedLink(PathBuf);
+
+impl std::fmt::Display for UntrustedLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing to follow link {}, which another account can change",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for UntrustedLink {}
+
+/// The directories down to a path, opened one by one.
+struct Walk {
+    /// Without `FILE_SHARE_DELETE`, so none of them can be renamed or replaced while held. The
+    /// last one is `directory`.
+    held: Vec<File>,
+    /// The deepest directory that exists, with links resolved.
+    directory: PathBuf,
+    /// What does not exist below it.
+    missing: VecDeque<OsString>,
+}
+
+/// Open each directory down to `path`, following a link only when no other account can have
+/// made or changed it.
+fn walk(path: &Path) -> Result<Walk> {
+    let mut held = vec![];
+    let mut links = 0;
+    let (mut directory, mut missing) = split_root(path);
+    held.push(hold(&directory)?);
+    while let Some(name) = missing.front() {
+        let next = directory.join(name);
+        let handle = match hold(&next) {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(error)
+                    .wrap_err_with(|| format!("failed to open directory {}", next.display()));
+            }
+        };
+        missing.pop_front();
+        let file_type = handle.metadata()?.file_type();
+        if file_type.is_symlink() {
+            if link_is_untrusted(&handle)? {
+                return Err(UntrustedLink(next).into());
+            }
+            links += 1;
+            if links > MAX_LINKS {
+                bail!("too many links on the way to {}", path.display());
+            }
+            let target = std::path::absolute(directory.join(fs::read_link(&next)?))?;
+            let (root, mut rest) = split_root(&target);
+            rest.append(&mut missing);
+            missing = rest;
+            held.push(handle);
+            held.push(hold(&root)?);
+            directory = root;
+        } else if file_type.is_dir() {
+            directory = next;
+            held.push(handle);
+        } else {
+            bail!("{} is not a directory", next.display());
+        }
+    }
+    Ok(Walk {
+        held,
+        directory,
+        missing,
+    })
+}
+
+fn hold(directory: &Path) -> io::Result<File> {
+    open_no_follow(
+        directory,
+        // Windows compares the share modes only of handles that can read, write or delete.
+        READ_DATA | READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )
+}
+
+fn split_root(path: &Path) -> (PathBuf, VecDeque<OsString>) {
+    let mut root = PathBuf::new();
+    let mut names = VecDeque::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => root.push(component),
+            component => names.push_back(component.as_os_str().to_os_string()),
+        }
+    }
+    (root, names)
+}
+
+/// The directory a change happens in. For an elevated run, nobody can move it or put a link in
+/// its place until this is dropped: the directories down to it are held open, and it holds a
+/// file, since only an empty directory can be turned into a link.
+struct Parent {
+    directory: PathBuf,
+    _held: Vec<File>,
+    _anchor: Option<File>,
+}
+
+impl Parent {
+    /// The parent of `path`, which must exist, and the path's name in it.
+    fn of(path: &Path) -> Result<(Self, &OsStr)> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            bail!("managed file has no parent: {}", path.display());
+        };
+        Ok((Self::open(parent)?, name))
+    }
+
+    fn open(directory: &Path) -> Result<Self> {
+        if !is_elevated() {
+            return Ok(Self {
+                directory: directory.to_path_buf(),
+                _held: vec![],
+                _anchor: None,
+            });
+        }
+        let walk = walk(directory)?;
+        if !walk.missing.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::NotFound))
+                .wrap_err_with(|| format!("directory does not exist: {}", directory.display()));
+        }
+        Self::anchored(walk)
+    }
+
+    fn anchored(walk: Walk) -> Result<Self> {
+        let anchor = create_private_file(
+            &walk.directory.join(temporary_name()),
+            DELETE | READ_ATTRIBUTES,
+            0,
+            FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE,
+        )
+        .wrap_err_with(|| format!("failed to write in {}", walk.directory.display()))?;
+        // The directory was still empty and could become a link until the anchor existed.
+        let held = walk.held.last().expect("a walk opens the root");
+        if final_path(&anchor)?.parent() != Some(final_path(held)?.as_path()) {
+            return Err(UntrustedLink(walk.directory).into());
+        }
+        Ok(Self {
+            directory: walk.directory,
+            _held: walk.held,
+            _anchor: Some(anchor),
+        })
+    }
+
+    /// Create `directory` and what is missing above it, as `mkdir -p` does.
+    fn create(directory: &Path) -> Result<()> {
+        if !is_elevated() {
+            return fs::create_dir_all(directory).map_err(Into::into);
+        }
+        loop {
+            let walk = walk(directory)?;
+            let Some(next) = walk.missing.front().cloned() else {
+                return Ok(());
+            };
+            let parent = Self::anchored(walk)?;
+            match fs::create_dir(parent.directory.join(next)) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn temporary_name() -> String {
+    format!(".mise-{:016x}.tmp", rand::random::<u64>())
+}
+
+/// Where the file behind a handle really is.
+fn final_path(file: &File) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let mut buffer = vec![0u16; 512];
+    loop {
+        // SAFETY: the handle is open and the buffer has the length passed
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        } as usize;
+        match length {
+            0 => return Err(io::Error::last_os_error()),
+            length if length < buffer.len() => {
+                return Ok(OsString::from_wide(&buffer[..length]).into());
+            }
+            length => buffer.resize(length + 1, 0),
+        }
+    }
+}
+
+/// What is at a path now.
+struct Entry {
+    file: File,
+    kind: ManagedPathKind,
+    security: FileSecurity,
+}
+
+impl Entry {
+    /// Open the entry itself, not what it links to, or `None` when there is none.
+    fn open(path: &Path, access: u32) -> io::Result<Option<Self>> {
+        let access = access | READ_CONTROL | READ_ATTRIBUTES | SYNCHRONIZE;
+        let file = match open_no_follow(path, access, SHARE_ALL) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(Some(Self {
+            kind: ManagedPathKind::from_metadata(&file.metadata()?),
+            security: FileSecurity::read(&file)?,
+            file,
+        }))
+    }
+
+    fn read(&self) -> io::Result<Vec<u8>> {
+        let mut content = vec![];
+        (&self.file).read_to_end(&mut content)?;
+        Ok(content)
+    }
+
+    /// Remove what the handle refers to: a file, a link of any type, or an empty directory.
+    fn delete(self) -> io::Result<()> {
+        delete(&self.file)
+    }
+}
+
+/// Remove the file behind a handle opened with `DELETE`.
+fn delete(file: &File) -> io::Result<()> {
+    let information = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    // SAFETY: the handle is open and the structure is the one this class takes
+    let deleted = check(unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&raw const information).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    });
+    if !deleted.as_ref().is_err_and(is_unsupported) {
+        return deleted;
+    }
+    let delete = 1u8;
+    // SAFETY: as above; FILE_DISPOSITION_INFO is one BOOLEAN
+    check(unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const delete).cast(),
+            1,
+        )
+    })
+}
+
+/// Whether a file system lacks the newer way to rename and delete, as FAT does.
+fn is_unsupported(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    };
+
+    error.raw_os_error().is_some_and(|code| {
+        [
+            ERROR_INVALID_FUNCTION,
+            ERROR_INVALID_PARAMETER,
+            ERROR_NOT_SUPPORTED,
+        ]
+        .contains(&(code as u32))
+    })
+}
+
+/// A file being prepared next to its target, removed unless it is renamed over it.
+struct TemporaryFile {
+    file: File,
+    renamed: bool,
+}
+
+impl TemporaryFile {
+    fn create(parent: &Path, set_owner: bool) -> io::Result<Self> {
+        let access = WRITE_DATA
+            | READ_ATTRIBUTES
+            | READ_CONTROL
+            | DELETE
+            | WRITE_DAC
+            | SYNCHRONIZE
+            | if set_owner { WRITE_OWNER } else { 0 };
+        Ok(Self {
+            file: create_private_file(&parent.join(temporary_name()), access, SHARE_ALL, 0)?,
+            renamed: false,
+        })
+    }
+
+    fn rename_over(mut self, target: &Path) -> io::Result<()> {
+        let name = verbatim(target)?;
+        let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let size = offset + size_of_val(name.as_slice());
+        // `u64` aligns the structure, whose last field is the start of the name.
+        let mut buffer = vec![0u64; size.max(size_of::<FILE_RENAME_INFO>()).div_ceil(8)];
+        let information = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: the buffer is aligned and long enough for the structure and the name
+        unsafe {
+            (*information).FileNameLength = (size_of_val(name.as_slice()) - 2) as u32;
+            information
+                .byte_add(offset)
+                .cast::<u16>()
+                .copy_from_nonoverlapping(name.as_ptr(), name.len());
+        }
+        let rename = |class, flags: u32| {
+            // SAFETY: as above, and the flags share their place with the older class's BOOLEAN,
+            // whose TRUE is FILE_RENAME_FLAG_REPLACE_IF_EXISTS
+            check(unsafe {
+                (*information).Anonymous.Flags = flags;
+                SetFileInformationByHandle(
+                    self.file.as_raw_handle(),
+                    class,
+                    information.cast(),
+                    size as u32,
+                )
+            })
+        };
+        let mut renamed = rename(
+            FileRenameInfoEx,
+            FILE_RENAME_FLAG_REPLACE_IF_EXISTS
+                | FILE_RENAME_FLAG_POSIX_SEMANTICS
+                | FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        );
+        if renamed.as_ref().is_err_and(is_unsupported) {
+            renamed = rename(FileRenameInfo, FILE_RENAME_FLAG_REPLACE_IF_EXISTS);
+        }
+        self.renamed = renamed.is_ok();
+        renamed
+    }
+}
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        if !self.renamed
+            && let Err(error) = delete(&self.file)
+        {
+            debug!("could not remove a temporary file: {error}");
+        }
+    }
+}
+
+fn write_file(
+    path: &Path,
+    content: &[u8],
+    owner: Option<&str>,
+    acl: Option<&Acl>,
+    replace: bool,
+) -> Result<()> {
+    let security = resolve(owner, acl, false)?;
+    let (parent, name) = open_file_parent(path)?;
+    let target = parent.directory.join(name);
+    let existing = open_existing(&target, 0)?;
+    replace_file(&parent, &target, path, content, security, existing, replace)
+}
+
+fn open_file_parent(path: &Path) -> Result<(Parent, &OsStr)> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| err!("managed file has no parent: {}", path.display()))?;
+    match fs::metadata(parent) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            bail!("managed file parent does not exist: {}", parent.display())
+        }
+        Ok(metadata) if !metadata.is_dir() => bail!(
+            "managed file parent is not a directory: {}",
+            parent.display()
+        ),
+        // What else is wrong shows when it is opened.
+        _ => Parent::of(path),
+    }
+}
+
+fn open_existing(path: &Path, access: u32) -> Result<Option<Entry>> {
+    Entry::open(path, access).wrap_err_with(|| format!("failed to open {}", path.display()))
+}
+
+/// Put a complete new file in the place of `existing`. The content is written only after the new
+/// file has its final access list, and nobody but its owner can open it before that.
+fn replace_file(
+    parent: &Parent,
+    target: &Path,
+    path: &Path,
+    content: &[u8],
+    mut security: DesiredSecurity,
+    existing: Option<Entry>,
+    replace: bool,
+) -> Result<()> {
+    let existing = match existing {
+        Some(entry) if entry.kind == ManagedPathKind::File => {
+            // What the entry does not declare stays as it is. Only an elevated run can give the
+            // new file another owner; without one, it belongs to the user like any other.
+            if security.owner.is_none() && is_elevated() {
+                security.owner = entry.security.owner().cloned();
+            }
+            security
+                .access
+                .get_or_insert_with(|| entry.security.access());
+            None
+        }
+        Some(_) if !replace => bail!("refusing to replace non-file path: {}", path.display()),
+        other => other,
+    };
+    security.access.get_or_insert_with(AccessList::inherited);
+    let mut temporary = TemporaryFile::create(&parent.directory, security.owner.is_some())?;
+    set_security(&temporary.file, &security)
+        .wrap_err_with(|| format!("failed to set permissions on {}", path.display()))?;
+    temporary.file.write_all(content)?;
+    temporary.file.sync_all()?;
+    if let Some(other) = existing {
+        remove_other(target, other.kind)
+            .wrap_err_with(|| format!("failed to replace {} with a file", path.display()))?;
+    }
+    temporary
+        .rename_over(target)
+        .wrap_err_with(|| format!("failed to atomically replace {}", path.display()))
+}
+
+/// Remove a path of another type than the one declared. A directory must be empty.
+fn remove_other(target: &Path, kind: ManagedPathKind) -> Result<()> {
+    let Some(entry) = Entry::open(target, DELETE)? else {
+        return Ok(());
+    };
+    if entry.kind != kind {
+        bail!("{} changed while it was being replaced", target.display());
+    }
+    entry.delete().map_err(Into::into)
+}
+
+fn edit_block(
+    path: &Path,
+    block: &BlockEdit,
+    body: &str,
+    owner: Option<&str>,
+    acl: Option<&Acl>,
+) -> Result<()> {
+    let security = resolve(owner, acl, false)?;
+    let (parent, name) = open_file_parent(path)?;
+    let target = parent.directory.join(name);
+    let existing = open_existing(&target, READ_DATA)?;
+    let text = match &existing {
+        Some(entry) if entry.kind != ManagedPathKind::File => {
+            bail!("refusing to edit non-file path {}", path.display())
+        }
+        Some(entry) => String::from_utf8(entry.read()?)
+            .wrap_err_with(|| format!("{} is not valid UTF-8", path.display()))?,
+        None => String::new(),
+    };
+    let updated = crate::edits::splice_block(
+        &text,
+        &block.comment,
+        &block.id,
+        body,
+        &path.display().to_string(),
+    )?;
+    replace_file(
+        &parent,
+        &target,
+        path,
+        updated.as_bytes(),
+        security,
+        existing,
+        false,
+    )
+}
+
+fn set_file_security(path: &Path, owner: Option<&str>, acl: Option<&Acl>) -> Result<()> {
+    let security = resolve(owner, acl, false)?;
+    let (parent, name) = Parent::of(path)?;
+    let Some(entry) = open_existing(&parent.directory.join(name), security_access(&security))?
+    else {
+        bail!("{} does not exist", path.display());
+    };
+    if entry.kind != ManagedPathKind::File {
+        bail!(
+            "refusing to set permissions on non-file path: {}",
+            path.display()
+        );
+    }
+    set_security(&entry.file, &security)
+        .wrap_err_with(|| format!("failed to set permissions on file {}", path.display()))
+}
+
+/// The access a handle needs for [`set_security`].
+fn security_access(security: &DesiredSecurity) -> u32 {
+    let owner = security.owner.as_ref().map_or(0, |_| WRITE_OWNER);
+    let access = security.access.as_ref().map_or(0, |_| WRITE_DAC);
+    owner | access
+}
+
+fn create_directory(
+    path: &Path,
+    owner: Option<&str>,
+    acl: Option<&Acl>,
+    replace: bool,
+) -> Result<()> {
+    let security = resolve(owner, acl, true)?;
+    if let Some(parent) = path.parent() {
+        Parent::create(parent)
+            .wrap_err_with(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let (parent, name) = Parent::of(path)?;
+    let target = parent.directory.join(name);
+    let mut existing = open_existing(&target, 0)?;
+    if let Some(other) = existing.take_if(|entry| entry.kind != ManagedPathKind::Directory) {
+        if !replace {
+            bail!("refusing to replace non-directory path: {}", path.display());
+        }
+        remove_other(&target, other.kind)
+            .wrap_err_with(|| format!("failed to replace {} with a directory", path.display()))?;
+    }
+    if existing.is_none() {
+        // With its own list, it is closed to everyone else from the start.
+        match &security.access {
+            Some(_) => create_private_directory(&target),
+            None => fs::create_dir(&target),
+        }
+        .wrap_err_with(|| format!("failed to create directory {}", path.display()))?;
+    }
+    drop(existing);
+    let Some(entry) = open_existing(&target, security_access(&security))? else {
+        bail!("{} disappeared while it was being created", path.display());
+    };
+    if entry.kind != ManagedPathKind::Directory {
+        bail!("{} changed while it was being created", path.display());
+    }
+    set_security(&entry.file, &security)
+        .wrap_err_with(|| format!("failed to set permissions on directory {}", path.display()))
+}
+
+/// The entry to remove at `path`, or `None` when it or its parent is gone already.
+fn open_for_removal(path: &Path) -> Result<Option<(Parent, Entry)>> {
+    let (parent, name) = match Parent::of(path) {
+        Ok(found) => found,
+        Err(error) if is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let entry = open_existing(&parent.directory.join(name), DELETE)?;
+    Ok(entry.map(|entry| (parent, entry)))
+}
+
+fn is_not_found(error: &jdx_err::Report) -> bool {
+    error.chain().any(|error| {
+        error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+    })
+}
+
+fn remove_file(path: &Path) -> Result<()> {
+    let Some((_parent, entry)) = open_for_removal(path)? else {
+        return Ok(());
+    };
+    if entry.kind == ManagedPathKind::Directory {
+        bail!("refusing to remove directory as a file: {}", path.display());
+    }
+    entry
+        .delete()
+        .wrap_err_with(|| format!("failed to remove file {}", path.display()))
+}
+
+fn remove_directory(path: &Path, recursive: bool) -> Result<()> {
+    let Some((parent, entry)) = open_for_removal(path)? else {
+        return Ok(());
+    };
+    if entry.kind != ManagedPathKind::Directory {
+        bail!("refusing to remove non-directory path: {}", path.display());
+    }
+    if recursive {
+        drop(entry);
+        let name = path.file_name().expect("the parent was just opened");
+        // It removes a link inside the tree without following it.
+        fs::remove_dir_all(parent.directory.join(name))
+    } else {
+        entry.delete()
+    }
+    .wrap_err_with(|| format!("failed to remove directory {}", path.display()))
+}
+
+pub(super) fn inspect_path(request: PrivilegedPathInspection) -> Result<PathInspection> {
+    let path = validate_privileged_target(&request.path)?;
+    let _privileges = BackupPrivileges::enable();
+    let target = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if request.check_parent_symlinks && is_elevated() => {
+            match walk(parent) {
+                Ok(walk) if walk.missing.is_empty() => walk.directory.join(name),
+                Ok(_) => return Ok(PathInspection::Missing),
+                Err(error) => {
+                    return match error
+                        .chain()
+                        .find_map(|error| error.downcast_ref::<UntrustedLink>())
+                    {
+                        Some(UntrustedLink(link)) => Ok(PathInspection::UntrustedParent {
+                            symlink: link.clone(),
+                        }),
+                        None => Err(error),
+                    };
+                }
+            }
+        }
+        _ => path,
+    };
+    let access = request.expected_content.as_ref().map_or(0, |_| READ_DATA);
+    let Some(entry) = open_existing(&target, access)? else {
+        return Ok(PathInspection::Missing);
+    };
+    let content_matches =
+        match &request.expected_content {
+            Some(expected) if entry.kind == ManagedPathKind::File => Some(
+                content_matches_declared(&request, expected, &entry.read()?)?,
+            ),
+            _ => None,
+        };
+    Ok(PathInspection::Present {
+        kind: entry.kind,
+        current: format!("{} {}", entry.kind.as_str(), entry.security.describe()),
+        metadata_matches: !request.check_metadata
+            || entry.security.matches(
+                request.owner.as_deref(),
+                request.acl.as_ref(),
+                request.directory,
+            )?,
+        content_matches,
+    })
+}
+
+/// Whether an account other than the user's has to own a path, which only an elevated run can
+/// arrange.
+pub(super) fn owner_needs_elevation(owner: Option<&str>) -> Result<bool> {
+    let Some(owner) = owner else {
+        return Ok(false);
+    };
+    Ok(!is_elevated() && Sid::lookup(owner)? != Some(Sid::current_user()?))
+}
+
+/// Whether a run that is not elevated would be refused this change. It asks Windows by opening
+/// what the change opens, and changes nothing.
+pub(super) fn change_needs_elevation(
+    request: &PrivilegedPathInspection,
+    inspection: &PathInspection,
+) -> Result<bool> {
+    if is_elevated() {
+        return Ok(false);
+    }
+    let path = &request.path;
+    let parent_allows = |access| path.parent().is_none_or(|parent| may_open(parent, access));
+    let removable = || may_open(path, DELETE) || parent_allows(DELETE_CHILD);
+    let owner_refused = || owner_needs_elevation(request.owner.as_deref());
+    Ok(match inspection {
+        PathInspection::NeedsElevation => true,
+        PathInspection::UntrustedParent { .. } => false,
+        PathInspection::Missing if !request.check_metadata => false,
+        PathInspection::Missing if request.directory => {
+            let nearest = path.ancestors().skip(1).find(|ancestor| ancestor.exists());
+            owner_refused()? || nearest.is_some_and(|nearest| !may_open(nearest, ADD_SUBDIRECTORY))
+        }
+        PathInspection::Missing => {
+            request.expected_content.is_some() && (owner_refused()? || !parent_allows(WRITE_DATA))
+        }
+        PathInspection::Present { .. } if !request.check_metadata => !removable(),
+        PathInspection::Present {
+            kind,
+            metadata_matches,
+            content_matches,
+            ..
+        } => {
+            let same_kind = (*kind == ManagedPathKind::Directory) == request.directory;
+            if request.expected_content.is_some() {
+                (!metadata_matches || *content_matches != Some(true))
+                    && (owner_refused()? || !parent_allows(WRITE_DATA) || !removable())
+            } else if same_kind {
+                let access = request.owner.as_ref().map_or(0, |_| WRITE_OWNER)
+                    | request.acl.as_ref().map_or(0, |_| WRITE_DAC);
+                !metadata_matches && (owner_refused()? || !may_open(path, access))
+            } else {
+                // Replaced by a directory
+                owner_refused()? || !parent_allows(ADD_SUBDIRECTORY) || !removable()
+            }
+        }
+    })
+}
+
+/// Say what to do about a change that was refused for lack of rights.
+pub(super) fn explain_refusal(error: jdx_err::Report, description: &str) -> jdx_err::Report {
+    if is_elevated() || !is_permission_denied(&error) {
+        return error;
+    }
+    error.wrap_err(format!("cannot {description}: {ELEVATION_HINT}"))
+}
+
+pub(super) const ELEVATION_HINT: &str = "it needs administrator rights, and mise does not ask for them on Windows; run it again in a terminal opened with \"Run as administrator\"";
+
+#[cfg(test)]
+mod tests;

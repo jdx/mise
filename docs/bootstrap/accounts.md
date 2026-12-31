@@ -375,7 +375,8 @@ while the explicit `mise bootstrap accounts` commands fail instead of doing
 nothing. When a [system file or directory](/bootstrap/files.html) names one of
 the ignored accounts as its owner or group, that field is ignored with a
 warning too; the file's content, mode, and any other owner or group are still
-applied.
+applied. On Windows the field is not ignored: mise can set the owner and the
+`acl` of a file there, so an account they name has to exist.
 
 ## See also
 

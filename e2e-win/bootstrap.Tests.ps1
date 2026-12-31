@@ -53,16 +53,122 @@ Describe 'bootstrap' {
         $LASTEXITCODE | Should -Be 0
     }
 
-    It 'still rejects configured system files' {
-        @"
+    Context 'system files' {
+        BeforeAll {
+            $script:Me = [Security.Principal.WindowsIdentity]::GetCurrent()
+            $script:Elevated = [Security.Principal.WindowsPrincipal]::new($script:Me).IsInRole(
+                [Security.Principal.WindowsBuiltInRole]::Administrator)
+            $script:FilesDir = (Join-Path $TestDrive 'files') -replace '\\', '/'
+            $script:FilesConfig = @"
+[bootstrap.directories."$script:FilesDir"]
+acl = { "$($script:Me.User.Value)" = "full", "S-1-5-32-545" = "read" }
 
+[bootstrap.files."$script:FilesDir/secret"]
+content = "secret"
+acl = { "$($script:Me.User.Value)" = "full" }
+
+[bootstrap.files."$script:FilesDir/inherited"]
+content = "shared"
+"@
+            # Account, access, and whether the entry is inherited, one line per entry.
+            function Get-Access($Path) {
+                (Get-Acl $Path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+                    ForEach-Object { "$($_.IdentityReference.Value) $($_.FileSystemRights) $($_.IsInherited)" } |
+                    Sort-Object
+            }
+        }
+
+        BeforeEach {
+            $script:FilesConfig | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+        }
+
+        It 'writes files and directories with their access, once' {
+            $out = mise bootstrap files apply --dry-run 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0
+            $out | Should -BeLike '*would *secret*'
+            $script:FilesDir | Should -Not -Exist
+
+            mise bootstrap files status --missing 2>&1 | Out-Null
+            $LASTEXITCODE | Should -Be 1
+
+            $out = mise bootstrap files apply --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            Get-Content -Raw "$script:FilesDir/secret" | Should -BeExactly 'secret'
+            Get-Content -Raw "$script:FilesDir/inherited" | Should -BeExactly 'shared'
+
+            $me = $script:Me.User.Value
+            Get-Access "$script:FilesDir/secret" | Should -Be @("$me FullControl False")
+            Get-Access $script:FilesDir | Should -Be (@(
+                "S-1-5-32-545 ReadAndExecute, Synchronize False", "$me FullControl False") | Sort-Object)
+            Get-Access "$script:FilesDir/inherited" | Should -Be (@(
+                "S-1-5-32-545 ReadAndExecute, Synchronize True", "$me FullControl True") | Sort-Object)
+
+            $out = mise bootstrap files status --missing 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            mise bootstrap plan --detailed-exitcode 2>&1 | Out-Null
+            $LASTEXITCODE | Should -Be 0
+        }
+
+        It 'repairs changed permissions and removes files' {
+            icacls ($script:FilesDir + '/secret' -replace '/', '\') /grant '*S-1-5-32-545:(R)' | Out-Null
+            mise bootstrap files status --missing 2>&1 | Out-Null
+            $LASTEXITCODE | Should -Be 1
+            $out = mise bootstrap files apply --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            Get-Access "$script:FilesDir/secret" | Should -Be @("$($script:Me.User.Value) FullControl False")
+
+            @"
+[bootstrap.directories."$script:FilesDir"]
+state = "absent"
+recursive = true
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $out = mise bootstrap files apply --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $script:FilesDir | Should -Not -Exist
+        }
+
+        It 'refuses mode and accounts that do not exist' {
+            @"
 [bootstrap.files."$script:FileTarget"]
 content = "managed"
-"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM -Append
+mode = "0600"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $out = mise bootstrap files apply --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Not -Be 0
+            $out | Should -BeLike '*Windows has no mode*'
 
-        $out = mise bootstrap plan 2>&1 | Out-String
-        $LASTEXITCODE | Should -Not -Be 0
-        $out | Should -BeLike '*managed system files are only supported on Unix*'
+            @"
+[bootstrap.files."$script:FileTarget"]
+content = "managed"
+owner = "mise-no-such-account"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $out = mise bootstrap files apply --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Not -Be 0
+            $out | Should -BeLike '*mise-no-such-account*does not exist*'
+            $script:FileTarget | Should -Not -Exist
+        }
+
+        It 'sets another owner only as administrator' {
+            @"
+[bootstrap.files."$script:FileTarget"]
+content = "managed"
+owner = "S-1-5-18"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+
+            $plan = mise bootstrap plan 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $plan
+            $out = mise bootstrap files apply --yes 2>&1 | Out-String
+            if ($script:Elevated) {
+                $LASTEXITCODE | Should -Be 0 -Because $out
+                (Get-Acl $script:FileTarget).GetOwner([Security.Principal.SecurityIdentifier]).Value |
+                    Should -Be 'S-1-5-18'
+            } else {
+                $LASTEXITCODE | Should -Not -Be 0
+                $plan | Should -BeLike '*needs administrator*'
+                $out | Should -BeLike '*Run as administrator*'
+                $script:FileTarget | Should -Not -Exist
+            }
+        }
     }
 
     It 'skips a Linux firewall in aggregate commands but rejects firewall apply' {

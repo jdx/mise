@@ -149,6 +149,8 @@ pub(crate) mod templating;
 pub mod tool_path;
 pub mod unapply;
 pub mod user_services;
+#[cfg(windows)]
+mod windows_security;
 
 /// A `[bootstrap.plugins]` entry and the config file that declares it.
 #[derive(Debug, Clone)]

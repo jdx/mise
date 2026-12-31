@@ -1,0 +1,428 @@
+//! These run both elevated and not: CI does both, on hosted and on self-hosted runners.
+
+use mise_config::managed_files::AclAccess;
+
+use super::*;
+use crate::managed_files::ManagedFileRequest;
+use crate::resources::{ResourceAction, ResourceOrigin};
+
+const SYSTEM: &str = "S-1-5-18";
+const ADMINISTRATORS: &str = "S-1-5-32-544";
+const USERS: &str = "S-1-5-32-545";
+
+fn me() -> String {
+    Sid::current_user().unwrap().name()
+}
+
+/// Full access for the user who runs the test, and reading for all users.
+fn acl() -> Acl {
+    Acl::from([
+        (me(), AclAccess::Full),
+        (USERS.to_string(), AclAccess::Read),
+    ])
+}
+
+fn security(path: &Path) -> FileSecurity {
+    Entry::open(path, 0).unwrap().unwrap().security
+}
+
+fn names(directory: &Path) -> Vec<String> {
+    let mut names = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+fn request(path: &Path, content: Option<&str>) -> PrivilegedPathInspection {
+    PrivilegedPathInspection {
+        path: path.to_path_buf(),
+        expected_content: content.map(str::to_string),
+        block: None,
+        owner: None,
+        group: None,
+        mode: None,
+        acl: None,
+        check_metadata: true,
+        check_parent_symlinks: true,
+        directory: false,
+        recursive: false,
+    }
+}
+
+fn inspection(request: PrivilegedPathInspection) -> (ManagedPathKind, bool, Option<bool>) {
+    match inspect_path(request).unwrap() {
+        PathInspection::Present {
+            kind,
+            metadata_matches,
+            content_matches,
+            ..
+        } => (kind, metadata_matches, content_matches),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_written_file_has_exactly_the_declared_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("file");
+    write_file(&path, b"one", None, Some(&acl()), false).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "one");
+    let written = security(&path);
+    assert!(
+        written.matches(None, Some(&acl()), false).unwrap(),
+        "{}",
+        written.describe()
+    );
+
+    let mut declared = request(&path, Some("one"));
+    declared.acl = Some(acl());
+    assert_eq!(
+        inspection(declared.clone()),
+        (ManagedPathKind::File, true, Some(true))
+    );
+    declared.acl = Some(Acl::from([(me(), AclAccess::Full)]));
+    declared.expected_content = Some("two".into());
+    assert_eq!(
+        inspection(declared),
+        (ManagedPathKind::File, false, Some(false))
+    );
+
+    // Without acl, a new version keeps the access and the owner the file has.
+    write_file(&path, b"two", None, None, false).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "two");
+    assert!(security(&path).matches(None, Some(&acl()), false).unwrap());
+    assert_eq!(names(temp.path()), ["file"]);
+}
+
+#[test]
+fn a_file_without_acl_inherits_its_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("directory");
+    create_directory(&directory, None, Some(&acl()), false).unwrap();
+    assert!(
+        security(&directory)
+            .matches(None, Some(&acl()), true)
+            .unwrap()
+    );
+
+    let path = directory.join("file");
+    write_file(&path, b"content", None, None, false).unwrap();
+    let ordinary = directory.join("ordinary");
+    fs::write(&ordinary, "content").unwrap();
+    assert_eq!(security(&path), security(&ordinary));
+    assert_eq!(security(&path).access(), AccessList::inherited());
+    assert!(!security(&path).matches(None, Some(&acl()), false).unwrap());
+}
+
+#[test]
+fn a_block_keeps_the_rest_of_the_file_and_its_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("sshd_config");
+    write_file(&path, b"Port 22\r\n", None, Some(&acl()), false).unwrap();
+    let block = BlockEdit {
+        id: "ci".into(),
+        comment: "#".into(),
+    };
+    edit_block(&path, &block, "PasswordAuthentication no", None, None).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("Port 22\r\n# >>> mise:ci >>>"), "{text:?}");
+    assert!(
+        text.contains("\r\nPasswordAuthentication no\r\n"),
+        "{text:?}"
+    );
+    assert!(security(&path).matches(None, Some(&acl()), false).unwrap());
+
+    let new = temp.path().join("new");
+    edit_block(&new, &block, "a", None, None).unwrap();
+    assert!(fs::read_to_string(&new).unwrap().contains("\na\n"));
+}
+
+#[test]
+fn directories_are_created_with_their_parents() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("a").join("b").join("c");
+    create_directory(&path, None, Some(&acl()), false).unwrap();
+    assert!(security(&path).matches(None, Some(&acl()), true).unwrap());
+    assert_eq!(
+        security(path.parent().unwrap()).access(),
+        AccessList::inherited()
+    );
+
+    // A changed list reaches what is inside.
+    let child = path.join("child");
+    fs::write(&child, "").unwrap();
+    let only_me = Acl::from([(me(), AclAccess::Full)]);
+    create_directory(&path, None, Some(&only_me), false).unwrap();
+    assert!(security(&path).matches(None, Some(&only_me), true).unwrap());
+    let users = Sid::lookup(USERS).unwrap().unwrap().name();
+    assert!(!format!("{:?}", security(&child)).contains(&users));
+    assert!(!format!("{:?}", security(&child)).contains(USERS));
+    assert_eq!(names(&path), ["child"]);
+}
+
+#[test]
+fn permissions_change_in_place() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("file");
+    fs::write(&path, "content").unwrap();
+    // An open handle still refers to the same file afterwards.
+    let open = open_no_follow(&path, READ_DATA | READ_CONTROL, SHARE_ALL).unwrap();
+    set_file_security(&path, Some(&me()), Some(&acl())).unwrap();
+    let changed = FileSecurity::read(&open).unwrap();
+    assert!(changed.matches(Some(&me()), Some(&acl()), false).unwrap());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "content");
+    assert!(set_file_security(temp.path(), None, Some(&acl())).is_err());
+    assert!(set_file_security(&temp.path().join("missing"), None, Some(&acl())).is_err());
+}
+
+#[test]
+fn replaces_another_type_only_when_told() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("path");
+    fs::create_dir(&path).unwrap();
+    assert!(write_file(&path, b"file", None, None, false).is_err());
+    write_file(&path, b"file", None, None, true).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "file");
+    assert!(create_directory(&path, None, None, false).is_err());
+    create_directory(&path, None, None, true).unwrap();
+    assert!(path.is_dir());
+
+    fs::write(path.join("child"), "").unwrap();
+    assert!(write_file(&path, b"file", None, None, true).is_err());
+    assert_eq!(names(&path), ["child"]);
+    assert_eq!(names(temp.path()), ["path"]);
+}
+
+#[test]
+fn replaces_a_read_only_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("file");
+    fs::write(&path, "old").unwrap();
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions).unwrap();
+    write_file(&path, b"new", None, None, false).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+}
+
+#[test]
+fn a_missing_parent_or_account_changes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("missing").join("file");
+    let error = write_file(&path, b"", None, None, false).unwrap_err();
+    assert!(error.to_string().contains("parent does not exist"));
+
+    let path = temp.path().join("file");
+    let nobody = "mise-no-such-account-0123456789";
+    assert!(write_file(&path, b"", Some(nobody), None, false).is_err());
+    let acl = Acl::from([(nobody.to_string(), AclAccess::Read)]);
+    assert!(write_file(&path, b"", None, Some(&acl), false).is_err());
+    assert!(names(temp.path()).is_empty());
+}
+
+#[test]
+fn removal_does_not_follow_links() {
+    let temp = tempfile::tempdir().unwrap();
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("kept"), "").unwrap();
+    let tree = temp.path().join("tree");
+    fs::create_dir(&tree).unwrap();
+    junction::create(&outside, tree.join("link")).unwrap();
+    let link = temp.path().join("link");
+    junction::create(&outside, &link).unwrap();
+
+    assert!(remove_file(&outside).is_err());
+    assert!(remove_directory(&link, true).is_err());
+    remove_file(&link).unwrap();
+    assert!(remove_directory(&tree, false).is_err());
+    remove_directory(&tree, true).unwrap();
+    assert_eq!(names(temp.path()), ["outside"]);
+    assert_eq!(names(&outside), ["kept"]);
+
+    remove_file(&outside.join("kept")).unwrap();
+    remove_directory(&outside, false).unwrap();
+    // gone already
+    remove_file(&outside.join("kept")).unwrap();
+    remove_directory(&outside, true).unwrap();
+}
+
+#[test]
+fn an_owner_other_than_the_user_takes_elevation() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("file");
+    let _privileges = BackupPrivileges::enable();
+    let written = write_file(&path, b"content", Some(SYSTEM), None, false);
+    if !is_elevated() {
+        assert!(is_permission_denied(&written.unwrap_err()));
+        assert!(names(temp.path()).is_empty());
+        return;
+    }
+    written.unwrap();
+    assert!(security(&path).matches(Some(SYSTEM), None, false).unwrap());
+    // The owner stays when the entry does not declare one.
+    write_file(&path, b"new", None, None, false).unwrap();
+    assert!(security(&path).matches(Some(SYSTEM), None, false).unwrap());
+
+    // An elevated run is not kept out by a list that leaves it out.
+    let system_only = Acl::from([(SYSTEM.to_string(), AclAccess::Full)]);
+    write_file(&path, b"secret", None, Some(&system_only), false).unwrap();
+    let mut declared = request(&path, Some("secret"));
+    declared.acl = Some(system_only);
+    assert_eq!(
+        inspection(declared),
+        (ManagedPathKind::File, true, Some(true))
+    );
+    remove_file(&path).unwrap();
+    assert!(names(temp.path()).is_empty());
+}
+
+#[test]
+fn an_elevated_run_refuses_links_others_can_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let link = temp.path().join("link");
+    junction::create(&real, &link).unwrap();
+    let path = link.join("file");
+
+    // The user's own link is followed.
+    let trusted = Acl::from([(me(), AclAccess::Full)]);
+    let set = |acl: &Acl| {
+        let _privileges = BackupPrivileges::enable();
+        let handle = open_no_follow(&link, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+        set_security(&handle, &resolve(None, Some(acl), false).unwrap()).unwrap();
+    };
+    set(&trusted);
+    write_file(&path, b"content", None, None, false).unwrap();
+    assert_eq!(names(&real), ["file"]);
+    let seen = inspection(request(&path, Some("content")));
+    assert_eq!(seen, (ManagedPathKind::File, true, Some(true)));
+
+    if !is_elevated() {
+        return;
+    }
+    let mut shared = trusted;
+    shared.insert(USERS.to_string(), AclAccess::Modify);
+    set(&shared);
+    assert!(write_file(&path, b"changed", None, None, false).is_err());
+    assert!(remove_file(&path).is_err());
+    assert!(create_directory(&link.join("a").join("b"), None, None, false).is_err());
+    assert!(matches!(
+        inspect_path(request(&path, Some("content"))).unwrap(),
+        PathInspection::UntrustedParent { symlink } if symlink.ends_with("link")
+    ));
+    assert_eq!(names(&real), ["file"]);
+    assert_eq!(fs::read_to_string(real.join("file")).unwrap(), "content");
+}
+
+#[test]
+fn a_held_directory_cannot_be_moved() {
+    if !is_elevated() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("directory");
+    fs::create_dir(&directory).unwrap();
+    let parent = Parent::open(&directory).unwrap();
+    assert!(fs::rename(&directory, temp.path().join("moved")).is_err());
+    assert!(fs::rename(temp.path(), temp.path().with_extension("moved")).is_err());
+    assert_eq!(names(&directory).len(), 1);
+    drop(parent);
+    assert!(names(&directory).is_empty());
+    fs::rename(&directory, temp.path().join("moved")).unwrap();
+}
+
+#[test]
+fn refusals_are_predicted_without_changing_anything() {
+    let predicts = |request: &PrivilegedPathInspection| {
+        change_needs_elevation(request, &inspect_path(request.clone()).unwrap()).unwrap()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let own = request(&temp.path().join("file"), Some("content"));
+    assert!(!predicts(&own));
+    let mut directory = request(&temp.path().join("a").join("b"), None);
+    directory.directory = true;
+    assert!(!predicts(&directory));
+
+    // Everything below needs administrator rights, which an elevated run has.
+    let refused = !is_elevated();
+    let mut foreign = own;
+    foreign.owner = Some(ADMINISTRATORS.to_string());
+    assert_eq!(predicts(&foreign), refused);
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let missing = system.join("mise-test-0123456789");
+    assert_eq!(predicts(&request(&missing, Some("content"))), refused);
+    directory.path = missing;
+    assert_eq!(predicts(&directory), refused);
+    let existing = system.join("drivers").join("etc").join("hosts");
+    assert_eq!(predicts(&request(&existing, Some("mise"))), refused);
+    let mut metadata = request(&existing, None);
+    metadata.acl = Some(acl());
+    assert_eq!(predicts(&metadata), refused);
+}
+
+#[test]
+fn a_known_refusal_stops_the_run_before_its_first_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = temp.path().join("first");
+    let write = |path: &Path| PrivilegedAction::WriteFile {
+        path: path.to_path_buf(),
+        content: String::new(),
+        owner: None,
+        group: None,
+        mode: 0,
+        acl: None,
+        replace: false,
+    };
+    let plan = crate::managed_files::PrivilegedPlan {
+        actions: vec![write(&first), write(&temp.path().join("second"))],
+    };
+    let error = plan
+        .clone()
+        .run_predicted(&[false, true])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Run as administrator"), "{error}");
+    assert!(names(temp.path()).is_empty());
+    plan.run_predicted(&[false, false]).unwrap();
+    assert_eq!(names(temp.path()), ["first", "second"]);
+}
+
+#[test]
+fn an_applied_file_plans_as_unchanged() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut file = ManagedFileRequest::generated(
+        temp.path().join("file"),
+        "content".into(),
+        Some(me()),
+        None,
+        None,
+        None,
+        ResourceOrigin {
+            config: PathBuf::new(),
+            config_root: PathBuf::new(),
+            environment: vec![],
+            source: None,
+        },
+    );
+    file.acl = Some(acl());
+    for expected in [ResourceAction::Create, ResourceAction::Noop] {
+        crate::managed_files::inspect_requests(std::slice::from_mut(&mut file), &mut []).unwrap();
+        let plan = file.plan().unwrap();
+        assert_eq!(plan.action, expected, "{plan:?}");
+        assert!(!plan.desired.contains("mode"), "{}", plan.desired);
+        crate::managed_files::apply_labeled(
+            std::slice::from_ref(&file),
+            &[],
+            "test",
+            &[],
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+    }
+}

@@ -1,0 +1,1037 @@
+//! Owners and access control lists of Windows files, and what this process may do to them.
+//!
+//! A security descriptor is read and written as SDDL, Windows' text form of it, so the only
+//! binary structures here are the ones Windows allocates and frees itself.
+
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
+
+use jdx_err::{Result, WrapErr, bail};
+use mise_config::managed_files::{Acl, AclAccess};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_OWNER,
+    ERROR_NONE_MAPPED, ERROR_PRIVILEGE_NOT_HELD, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID,
+    LocalFree,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+};
+use windows_sys::Win32::Security::{
+    ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+    GetTokenInformation, LUID_AND_ATTRIBUTES, LookupAccountNameW, LookupAccountSidW,
+    LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
+    SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, SidTypeAlias, SidTypeGroup, SidTypeUser,
+    SidTypeWellKnownGroup, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    TOKEN_USER, TokenElevation, TokenUser, UNPROTECTED_DACL_SECURITY_INFORMATION,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+pub(crate) const READ_CONTROL: u32 = 0x0002_0000;
+pub(crate) const WRITE_DAC: u32 = 0x0004_0000;
+pub(crate) const WRITE_OWNER: u32 = 0x0008_0000;
+pub(crate) const DELETE: u32 = 0x0001_0000;
+pub(crate) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+/// Full access for the owner alone, for a file or directory until it gets its own list.
+const OWNER_ONLY: &str = "D:P(A;;FA;;;OW)";
+
+/// The access that lets an account turn a directory into a link, or a link into another one:
+/// `FILE_WRITE_ATTRIBUTES`, `DELETE`, `WRITE_DAC`, `WRITE_OWNER`, and the generic rights that
+/// contain them.
+const RETARGETS: u32 = 0x100 | DELETE | WRITE_DAC | WRITE_OWNER | 0x1000_0000 | 0x4000_0000;
+
+const LOCAL_SYSTEM: &str = "S-1-5-18";
+const ADMINISTRATORS: &str = "S-1-5-32-544";
+const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+/// Stands for whoever owns the file, in an entry of its access list.
+const OWNER_RIGHTS: &str = "S-1-3-4";
+/// Stands for whoever creates something in a directory, in an inherited entry.
+const CREATOR_OWNER: &str = "S-1-3-0";
+
+/// An account's security identifier in its `S-1-...` form.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Sid(String);
+
+impl Sid {
+    /// The account called `name`, or the one a `S-1-...` identifier names, which is taken as
+    /// given even when no account has it. `None` when there is no such account.
+    pub(crate) fn lookup(name: &str) -> Result<Option<Self>> {
+        if name
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("S-1-"))
+        {
+            return Ok(Some(
+                Self::parse(name).wrap_err_with(|| format!("'{name}' is not a valid SID"))?,
+            ));
+        }
+        let wide_name = wide(OsStr::new(name))?;
+        let mut sid = vec![];
+        let mut domain = vec![];
+        loop {
+            let mut sid_len = std::mem::size_of_val(sid.as_slice()) as u32;
+            let mut domain_len = domain.len() as u32;
+            let mut kind = 0;
+            // SAFETY: the buffers have the lengths passed, and `u32` aligns a SID
+            let found = unsafe {
+                LookupAccountNameW(
+                    null(),
+                    wide_name.as_ptr(),
+                    sid.as_mut_ptr() as PSID,
+                    &mut sid_len,
+                    domain.as_mut_ptr(),
+                    &mut domain_len,
+                    &mut kind,
+                )
+            } != 0;
+            if found {
+                // A computer or domain has a SID too, but cannot be given access.
+                return Ok([
+                    SidTypeUser,
+                    SidTypeGroup,
+                    SidTypeAlias,
+                    SidTypeWellKnownGroup,
+                ]
+                .contains(&kind)
+                // SAFETY: the call filled the buffer with a valid SID
+                .then(|| unsafe { Self::from_raw(sid.as_mut_ptr() as PSID) })
+                .transpose()?);
+            }
+            // SAFETY: reads this thread's last error
+            match unsafe { GetLastError() } {
+                ERROR_NONE_MAPPED => return Ok(None),
+                ERROR_INSUFFICIENT_BUFFER if sid.is_empty() => {
+                    sid = vec![0u32; (sid_len as usize).div_ceil(4)];
+                    domain = vec![0u16; domain_len as usize];
+                }
+                error => {
+                    return Err(io::Error::from_raw_os_error(error as i32))
+                        .wrap_err_with(|| format!("failed to look up the account '{name}'"));
+                }
+            }
+        }
+    }
+
+    /// A SID written as `S-1-...` or as one of SDDL's two-letter names, such as `BA`.
+    fn parse(text: &str) -> io::Result<Self> {
+        let text = wide(OsStr::new(text))?;
+        let mut sid = null_mut();
+        // SAFETY: the string is NUL-terminated; Windows allocates the SID, freed below
+        check(unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) })?;
+        // SAFETY: the call succeeded, so the pointer is a valid SID
+        let parsed = unsafe { Self::from_raw(sid) };
+        // SAFETY: allocated by ConvertStringSidToSidW
+        unsafe { LocalFree(sid) };
+        parsed
+    }
+
+    /// # Safety
+    /// `sid` points to a valid SID.
+    unsafe fn from_raw(sid: PSID) -> io::Result<Self> {
+        let mut text = null_mut();
+        // SAFETY: the caller vouches for the SID; Windows allocates the text
+        check(unsafe { ConvertSidToStringSidW(sid, &mut text) })?;
+        // SAFETY: a successful call returns a NUL-terminated string to free
+        Ok(Self(unsafe { take_string(text) }))
+    }
+
+    /// The account's name as a person writes it, or the SID when it has none. The domain is
+    /// left out for built-in and local accounts.
+    pub(crate) fn name(&self) -> String {
+        self.lookup_name().unwrap_or_else(|| self.0.clone())
+    }
+
+    fn lookup_name(&self) -> Option<String> {
+        let text = wide(OsStr::new(&self.0)).ok()?;
+        let mut sid = null_mut();
+        // SAFETY: as in `parse`
+        check(unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) }).ok()?;
+        // Longer than any account or domain name.
+        let (mut name, mut domain) = ([0u16; 512], [0u16; 512]);
+        let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
+        let mut kind = 0;
+        // SAFETY: the buffers have the lengths passed, and the SID is valid
+        let found = unsafe {
+            LookupAccountSidW(
+                null(),
+                sid,
+                name.as_mut_ptr(),
+                &mut name_len,
+                domain.as_mut_ptr(),
+                &mut domain_len,
+                &mut kind,
+            )
+        } != 0;
+        // SAFETY: allocated by ConvertStringSidToSidW
+        unsafe { LocalFree(sid) };
+        if !found {
+            return None;
+        }
+        let name = String::from_utf16_lossy(&name[..name_len as usize]);
+        let domain = String::from_utf16_lossy(&domain[..domain_len as usize]);
+        // S-1-5-32 are the built-in groups, and S-1-5-<n> alone the well-known accounts.
+        let built_in = self.0.starts_with("S-1-5-32-") || self.0.matches('-').count() < 4;
+        let local = std::env::var("COMPUTERNAME")
+            .is_ok_and(|computer| computer.eq_ignore_ascii_case(&domain));
+        Some(if domain.is_empty() || built_in || local {
+            name
+        } else {
+            format!("{domain}\\{name}")
+        })
+    }
+
+    /// The account this process runs as.
+    pub(crate) fn current_user() -> io::Result<Self> {
+        let token = ProcessToken::open(TOKEN_QUERY)?;
+        // A TOKEN_USER followed by its SID, which is at most 68 bytes long
+        let mut buffer = [0u64; 32];
+        let mut length = 0;
+        // SAFETY: the buffer is as long as stated, and `u64` aligns a TOKEN_USER
+        check(unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buffer) as u32,
+                &mut length,
+            )
+        })?;
+        // SAFETY: the call wrote a TOKEN_USER whose SID points into the buffer
+        unsafe { Self::from_raw((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+    }
+}
+
+/// Whether this process has administrator rights: run "as administrator", as a service with
+/// them, or over SSH as an administrator.
+pub(crate) fn is_elevated() -> bool {
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(|| {
+        let Ok(token) = ProcessToken::open(TOKEN_QUERY) else {
+            return false;
+        };
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut length = 0;
+        // SAFETY: the buffer is a TOKEN_ELEVATION and its size is passed
+        let read = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenElevation,
+                (&raw mut elevation).cast(),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut length,
+            )
+        };
+        read != 0 && elevation.TokenIsElevated != 0
+    })
+}
+
+struct ProcessToken(HANDLE);
+
+impl ProcessToken {
+    fn open(access: u32) -> io::Result<Self> {
+        let mut token = null_mut();
+        // SAFETY: the pseudo-handle of this process needs no release
+        check(unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) })?;
+        Ok(Self(token))
+    }
+}
+
+impl Drop for ProcessToken {
+    fn drop(&mut self) {
+        // SAFETY: the handle is open and closed once
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// While it lives, an elevated process may read and change files whose access list leaves
+/// administrators out, and give a file any owner, as root can on Unix. Windows gives
+/// administrators these privileges turned off. They are off again after it, so the commands
+/// mise starts do not inherit them.
+pub(crate) struct BackupPrivileges(Vec<TOKEN_PRIVILEGES>);
+
+impl BackupPrivileges {
+    pub(crate) fn enable() -> Self {
+        if !is_elevated() {
+            return Self(vec![]);
+        }
+        Self(
+            ["SeBackupPrivilege", "SeRestorePrivilege"]
+                .into_iter()
+                .filter_map(|name| match Self::enable_one(name) {
+                    Ok(previous) => Some(previous),
+                    Err(error) => {
+                        debug!("could not turn on {name}: {error}");
+                        None
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Turns the privilege on, returning what restores it.
+    fn enable_one(name: &str) -> io::Result<TOKEN_PRIVILEGES> {
+        let name = wide(OsStr::new(name))?;
+        let mut id = LUID::default();
+        // SAFETY: the name is NUL-terminated and `id` receives the result
+        check(unsafe { LookupPrivilegeValueW(null(), name.as_ptr(), &mut id) })?;
+        Self::adjust(&TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: id,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        })
+    }
+
+    fn adjust(new: &TOKEN_PRIVILEGES) -> io::Result<TOKEN_PRIVILEGES> {
+        let token = ProcessToken::open(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
+        // Stays empty when the privilege was on already, and restoring it then does nothing.
+        let mut previous = TOKEN_PRIVILEGES::default();
+        let mut length = 0;
+        // SAFETY: both structures hold the one privilege their size allows
+        check(unsafe {
+            AdjustTokenPrivileges(
+                token.0,
+                0,
+                new,
+                size_of::<TOKEN_PRIVILEGES>() as u32,
+                &mut previous,
+                &mut length,
+            )
+        })?;
+        Ok(previous)
+    }
+}
+
+impl Drop for BackupPrivileges {
+    fn drop(&mut self) {
+        for previous in &self.0 {
+            if let Err(error) = Self::adjust(previous) {
+                debug!("could not restore a privilege: {error}");
+            }
+        }
+    }
+}
+
+/// The owner and access list to give a file; `None` leaves that part alone.
+#[derive(Debug, Default)]
+pub(crate) struct DesiredSecurity {
+    pub(crate) owner: Option<Sid>,
+    pub(crate) access: Option<AccessList>,
+}
+
+/// The access list a file is given.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AccessList {
+    sddl: String,
+    /// Nothing is inherited from the parent directory.
+    protected: bool,
+}
+
+impl AccessList {
+    /// Only what the parent directory passes on.
+    pub(crate) fn inherited() -> Self {
+        Self {
+            sddl: "D:".into(),
+            protected: false,
+        }
+    }
+
+    /// Exactly the declared accounts. A directory passes the same list on to its contents.
+    fn declared(entries: &[(Sid, AclAccess)], directory: bool) -> Self {
+        let flags = inheritance_flags(directory);
+        Self {
+            sddl: entries
+                .iter()
+                .fold("D:P".to_string(), |sddl, (Sid(sid), access)| {
+                    format!("{sddl}(A;{flags};{:#x};;;{sid})", access_mask(*access))
+                }),
+            protected: true,
+        }
+    }
+}
+
+fn inheritance_flags(directory: bool) -> &'static str {
+    if directory { "OICI" } else { "" }
+}
+
+/// The rights behind each level, as the Windows security dialog grants them: "Read & execute",
+/// "Modify", and "Full control".
+fn access_mask(access: AclAccess) -> u32 {
+    match access {
+        AclAccess::Read => 0x0012_00a9,
+        AclAccess::Modify => 0x0013_01bf,
+        AclAccess::Full => 0x001f_01ff,
+    }
+}
+
+/// The accounts an entry declares, looked up. An account that does not exist is an error.
+pub(crate) fn resolve(
+    owner: Option<&str>,
+    acl: Option<&Acl>,
+    directory: bool,
+) -> Result<DesiredSecurity> {
+    Ok(DesiredSecurity {
+        owner: owner.map(existing_account).transpose()?,
+        access: acl
+            .map(|acl| resolve_acl(acl).map(|entries| AccessList::declared(&entries, directory)))
+            .transpose()?,
+    })
+}
+
+fn existing_account(name: &str) -> Result<Sid> {
+    match Sid::lookup(name)? {
+        Some(sid) => Ok(sid),
+        None => bail!("account '{name}' does not exist"),
+    }
+}
+
+fn resolve_acl(acl: &Acl) -> Result<Vec<(Sid, AclAccess)>> {
+    let mut entries: Vec<(Sid, AclAccess)> = vec![];
+    for (name, access) in acl {
+        let sid = existing_account(name)?;
+        if entries.iter().any(|(other, _)| *other == sid) {
+            bail!("acl names the account '{}' more than once", sid.name());
+        }
+        entries.push((sid, *access));
+    }
+    Ok(entries)
+}
+
+/// Who owns a file and who may access it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FileSecurity {
+    /// `None` when the file has no owner, which a normal file never lacks.
+    owner: Option<Sid>,
+    protected: bool,
+    /// `None` when the file has no access list at all, which gives everyone full access.
+    entries: Option<Vec<AccessEntry>>,
+}
+
+/// One entry of an access list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AccessEntry {
+    sddl: String,
+    /// An entry that gives access, not one that denies or audits it or that has a condition.
+    allows: bool,
+    flags: String,
+    mask: Option<u32>,
+    account: Option<Sid>,
+}
+
+impl AccessEntry {
+    fn parse(sddl: &str) -> Self {
+        let mut fields = sddl.split(';');
+        let mut next = || fields.next().unwrap_or_default();
+        let (kind, flags, rights, _, _, account) = (next(), next(), next(), next(), next(), next());
+        Self {
+            allows: kind == "A",
+            flags: flags.to_string(),
+            mask: rights_mask(rights),
+            account: Sid::parse(account).ok(),
+            sddl: format!("({sddl})"),
+        }
+    }
+
+    fn has_flag(&self, flag: &str) -> bool {
+        self.flags
+            .as_bytes()
+            .chunks(2)
+            .any(|chunk| chunk == flag.as_bytes())
+    }
+
+    fn describe(&self) -> String {
+        let account = match &self.account {
+            Some(sid) => sid.name(),
+            None => return self.sddl.clone(),
+        };
+        let level = [AclAccess::Read, AclAccess::Modify, AclAccess::Full]
+            .into_iter()
+            .find(|access| self.mask == Some(access_mask(*access)));
+        match (level, self.mask) {
+            (Some(level), _) if self.allows => format!("{account}={}", level.as_str()),
+            (_, Some(mask)) if self.allows => format!("{account}={mask:#x}"),
+            _ => self.sddl.clone(),
+        }
+    }
+}
+
+/// The access rights SDDL writes as a number or as two-letter names.
+fn rights_mask(rights: &str) -> Option<u32> {
+    if let Some(hex) = rights.strip_prefix("0x") {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if !rights.is_ascii() || !rights.len().is_multiple_of(2) {
+        return None;
+    }
+    rights.as_bytes().chunks(2).try_fold(0, |mask, name| {
+        Some(
+            mask | match name {
+                b"FA" => 0x001f_01ff,
+                b"FR" => 0x0012_0089,
+                b"FW" => 0x0012_0116,
+                b"FX" => 0x0012_00a0,
+                b"GA" => 0x1000_0000,
+                b"GX" => 0x2000_0000,
+                b"GW" => 0x4000_0000,
+                b"GR" => 0x8000_0000,
+                b"SD" => DELETE,
+                b"RC" => READ_CONTROL,
+                b"WD" => WRITE_DAC,
+                b"WO" => WRITE_OWNER,
+                b"CC" => 0x1,
+                b"DC" => 0x2,
+                b"LC" => 0x4,
+                b"SW" => 0x8,
+                b"RP" => 0x10,
+                b"WP" => 0x20,
+                b"DT" => 0x40,
+                b"LO" => 0x80,
+                b"CR" => 0x100,
+                _ => return None,
+            },
+        )
+    })
+}
+
+impl FileSecurity {
+    /// Read them from a handle opened with `READ_CONTROL`.
+    pub(crate) fn read(file: &File) -> io::Result<Self> {
+        let information = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let mut descriptor = null_mut();
+        // SAFETY: the handle is open; Windows allocates the descriptor
+        let error = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                information,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+        let descriptor = Descriptor(descriptor);
+        let mut text = null_mut();
+        // SAFETY: the descriptor is valid; Windows allocates the text
+        check(unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor.0,
+                SDDL_REVISION_1,
+                information,
+                &mut text,
+                null_mut(),
+            )
+        })?;
+        // SAFETY: a successful call returns a NUL-terminated string to free
+        Ok(Self::parse(&unsafe { take_string(text) }))
+    }
+
+    /// Parse `O:<owner>D:<flags>(<entry>)...`.
+    fn parse(sddl: &str) -> Self {
+        let (owner, dacl) = sddl.split_once("D:").unwrap_or((sddl, ""));
+        let (flags, entries) = dacl.split_at(dacl.find('(').unwrap_or(dacl.len()));
+        let mut parsed = vec![];
+        // A condition or an attribute puts parentheses inside an entry.
+        let (mut depth, mut start) = (0, 0);
+        for (index, character) in entries.char_indices() {
+            match character {
+                '(' => {
+                    depth += 1;
+                    if depth == 1 {
+                        start = index + 1;
+                    }
+                }
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        parsed.push(AccessEntry::parse(&entries[start..index]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let no_list = !sddl.contains("D:") || flags.contains("NO_ACCESS_CONTROL");
+        Self {
+            owner: owner.strip_prefix("O:").and_then(|o| Sid::parse(o).ok()),
+            protected: !no_list && flags.contains('P'),
+            entries: (!no_list).then_some(parsed),
+        }
+    }
+
+    pub(crate) fn owner(&self) -> Option<&Sid> {
+        self.owner.as_ref()
+    }
+
+    /// Whether the owner and access list are the declared ones. An account that does not exist
+    /// cannot match.
+    pub(crate) fn matches(
+        &self,
+        owner: Option<&str>,
+        acl: Option<&Acl>,
+        directory: bool,
+    ) -> Result<bool> {
+        if let Some(owner) = owner
+            && Sid::lookup(owner)?.as_ref() != self.owner()
+        {
+            return Ok(false);
+        }
+        let Some(acl) = acl else {
+            return Ok(true);
+        };
+        for name in acl.keys() {
+            if Sid::lookup(name)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(self.grants_exactly(&resolve_acl(acl)?, directory))
+    }
+
+    fn grants_exactly(&self, declared: &[(Sid, AclAccess)], directory: bool) -> bool {
+        let Some(entries) = &self.entries else {
+            return false;
+        };
+        self.protected
+            && entries.len() == declared.len()
+            && declared.iter().all(|(sid, access)| {
+                entries.iter().any(|entry| {
+                    entry.allows
+                        && entry.flags == inheritance_flags(directory)
+                        && entry.mask == Some(access_mask(*access))
+                        && entry.account.as_ref() == Some(sid)
+                })
+            })
+    }
+
+    /// The access list to give a file that replaces this one: its own entries, with what the
+    /// parent directory passes on unless this file inherits nothing.
+    pub(crate) fn access(&self) -> AccessList {
+        let Some(entries) = &self.entries else {
+            return AccessList {
+                sddl: "D:NO_ACCESS_CONTROL".into(),
+                protected: false,
+            };
+        };
+        AccessList {
+            sddl: entries
+                .iter()
+                .filter(|entry| !entry.has_flag("ID"))
+                .fold("D:".to_string(), |sddl, entry| sddl + &entry.sddl),
+            protected: self.protected,
+        }
+    }
+
+    /// Whether an account other than `user` and the ones that run Windows can turn the file
+    /// into a link or point the link it is elsewhere.
+    fn others_can_retarget(&self, user: &Sid) -> bool {
+        let trusted = |sid: &Sid| {
+            sid == user || [LOCAL_SYSTEM, ADMINISTRATORS, TRUSTED_INSTALLER].contains(&&*sid.0)
+        };
+        !self.owner.as_ref().is_some_and(trusted)
+            || self.entries.as_ref().is_none_or(|entries| {
+                entries.iter().any(|entry| {
+                    // A denial takes access away.
+                    !entry.sddl.starts_with("(D;")
+                        && !entry.has_flag("IO")
+                        && entry.mask.is_none_or(|mask| mask & RETARGETS != 0)
+                        && !entry.account.as_ref().is_some_and(|sid| {
+                            trusted(sid) || [OWNER_RIGHTS, CREATOR_OWNER].contains(&&*sid.0)
+                        })
+                })
+            })
+    }
+
+    /// The owner and access list as status shows them.
+    pub(crate) fn describe(&self) -> String {
+        let owner = self
+            .owner
+            .as_ref()
+            .map_or_else(|| "nobody".to_string(), Sid::name);
+        let Some(entries) = &self.entries else {
+            return format!("owner {owner} acl everyone=full");
+        };
+        let own = entries
+            .iter()
+            .filter(|entry| !entry.has_flag("ID"))
+            .map(AccessEntry::describe)
+            .collect::<Vec<_>>();
+        let acl = match (own.is_empty(), self.protected) {
+            (true, true) => "nobody".to_string(),
+            (true, false) => "inherited".to_string(),
+            (false, true) => own.join(", "),
+            (false, false) => format!("inherited, {}", own.join(", ")),
+        };
+        format!("owner {owner} acl {acl}")
+    }
+}
+
+/// Give the file behind `file` its owner and access list. The handle needs `WRITE_OWNER` for the
+/// one and `WRITE_DAC` for the other. A directory's list reaches its contents as well, as far as
+/// they inherit.
+pub(crate) fn set_security(file: &File, desired: &DesiredSecurity) -> io::Result<()> {
+    if let Some(Sid(owner)) = &desired.owner {
+        let text = wide(OsStr::new(owner))?;
+        let mut sid = null_mut();
+        // SAFETY: the string is NUL-terminated; Windows allocates the SID
+        check(unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) })?;
+        // SAFETY: the handle is open and the SID valid until it is freed below
+        let error = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                sid,
+                null_mut(),
+                null(),
+                null(),
+            )
+        };
+        // SAFETY: allocated by ConvertStringSidToSidW
+        unsafe { LocalFree(sid) };
+        security_result(error)?;
+    }
+    if let Some(access) = &desired.access {
+        let descriptor = Descriptor::from_sddl(&access.sddl)?;
+        let (mut present, mut defaulted) = (0, 0);
+        let mut dacl: *mut ACL = null_mut();
+        // SAFETY: the descriptor is valid, and the list points into it
+        check(unsafe {
+            GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted)
+        })?;
+        let inheritance = if access.protected {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+        // SAFETY: the handle is open and the list lives as long as its descriptor
+        security_result(unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | inheritance,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null(),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// An owner this process may not give away is refused with an error of its own; report it as the
+/// lack of permission it is.
+fn security_result(error: u32) -> io::Result<()> {
+    match error {
+        0 => Ok(()),
+        ERROR_INVALID_OWNER | ERROR_PRIVILEGE_NOT_HELD => {
+            Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32))
+        }
+        error => Err(io::Error::from_raw_os_error(error as i32)),
+    }
+}
+
+/// A security descriptor Windows allocated.
+struct Descriptor(*mut core::ffi::c_void);
+
+impl Descriptor {
+    fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let sddl = wide(OsStr::new(sddl))?;
+        let mut descriptor = null_mut();
+        // SAFETY: the string is NUL-terminated; Windows allocates the descriptor
+        check(unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        })?;
+        Ok(Self(descriptor))
+    }
+
+    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        // SAFETY: every descriptor here was allocated by Windows for the caller to free
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// Create a file that only its owner can open, which fails when the path exists.
+pub(crate) fn create_private_file(
+    path: &Path,
+    access: u32,
+    share: u32,
+    flags: u32,
+) -> io::Result<File> {
+    let descriptor = Descriptor::from_sddl(OWNER_ONLY)?;
+    let path = verbatim(path)?;
+    // SAFETY: the path is NUL-terminated and the attributes live for the call
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            access,
+            share,
+            &descriptor.attributes(),
+            CREATE_NEW,
+            flags | FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the handle is new, open, and owned by nothing else
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// Create a directory that only its owner can open.
+pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
+    let descriptor = Descriptor::from_sddl(OWNER_ONLY)?;
+    let path = verbatim(path)?;
+    // SAFETY: the path is NUL-terminated and the attributes live for the call
+    check(unsafe { CreateDirectoryW(path.as_ptr(), &descriptor.attributes()) })
+}
+
+/// Open the file, directory or link at `path` itself, never what a link points to.
+pub(crate) fn open_no_follow(path: &Path, access: u32, share: u32) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(access)
+        .share_mode(share)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// Whether this process may open `path` with `access`. Only a refusal counts as no: a path that
+/// is missing or in use is no reason to ask for administrator rights.
+pub(crate) fn may_open(path: &Path, access: u32) -> bool {
+    !matches!(
+        open_no_follow(path, access, SHARE_ALL),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+    )
+}
+
+/// Whether the link behind `link` is one another account could have made or can change.
+pub(crate) fn link_is_untrusted(link: &File) -> io::Result<bool> {
+    Ok(FileSecurity::read(link)?.others_can_retarget(&Sid::current_user()?))
+}
+
+/// An absolute path in the form that Windows neither shortens nor reinterprets, ending in NUL.
+pub(crate) fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
+    let mut prefix = PathBuf::new();
+    let mut rest = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(found) => match found.kind() {
+                Prefix::Disk(_) => {
+                    // `Path::join` would drop the `\\?\` before a drive.
+                    let mut disk = std::ffi::OsString::from(r"\\?\");
+                    disk.push(found.as_os_str());
+                    prefix = PathBuf::from(disk);
+                }
+                Prefix::UNC(server, share) => {
+                    let mut unc = std::ffi::OsString::from(r"\\?\UNC\");
+                    unc.push(server);
+                    unc.push(r"\");
+                    unc.push(share);
+                    prefix = PathBuf::from(unc);
+                }
+                _ => prefix = PathBuf::from(found.as_os_str()),
+            },
+            Component::RootDir => {}
+            component => rest.push(component),
+        }
+    }
+    let mut path = prefix.into_os_string();
+    path.push(r"\");
+    path.push(rest);
+    wide(&path)
+}
+
+fn wide(text: &OsStr) -> io::Result<Vec<u16>> {
+    let mut wide = text.encode_wide().collect::<Vec<_>>();
+    if wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "it contains a NUL character",
+        ));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+/// # Safety
+/// `text` is a NUL-terminated string that Windows allocated for the caller to free.
+unsafe fn take_string(text: *mut u16) -> String {
+    let mut length = 0;
+    // SAFETY: the string ends in a NUL, which stops the walk
+    while unsafe { *text.add(length) } != 0 {
+        length += 1;
+    }
+    // SAFETY: the characters up to the NUL were just read
+    let string = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
+    // SAFETY: the caller vouches that the string is freed this way
+    unsafe { LocalFree(text.cast()) };
+    string
+}
+
+/// The last error, when a Windows function returned `FALSE`.
+pub(crate) fn check(result: i32) -> io::Result<()> {
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sid(text: &str) -> Sid {
+        Sid::parse(text).unwrap()
+    }
+
+    #[test]
+    fn accounts_are_found_by_name_and_by_sid() {
+        let administrators = Sid::lookup(ADMINISTRATORS).unwrap().unwrap();
+        assert_eq!(administrators, sid("BA"));
+        // The name depends on the language of Windows.
+        assert_eq!(
+            Sid::lookup(&administrators.name()).unwrap(),
+            Some(administrators)
+        );
+        assert_eq!(
+            Sid::lookup("mise-no-such-account-0123456789").unwrap(),
+            None
+        );
+        // "ü" is the fourth and fifth byte
+        assert_eq!(Sid::lookup("Benützer-mise-0123456789").unwrap(), None);
+        // Given as is, though no account has it
+        assert!(Sid::lookup("S-1-5-21-1-2-3-4567").unwrap().is_some());
+        assert!(Sid::lookup("S-1-nonsense").is_err());
+        let user = Sid::current_user().unwrap();
+        assert_eq!(Sid::lookup(&user.0).unwrap(), Some(user));
+    }
+
+    #[test]
+    fn an_account_is_listed_once() {
+        let twice = Acl::from([
+            ("S-1-5-18".to_string(), AclAccess::Full),
+            (sid("SY").name(), AclAccess::Read),
+        ]);
+        let error = resolve_acl(&twice).unwrap_err().to_string();
+        assert!(error.contains("more than once"), "{error}");
+    }
+
+    #[test]
+    fn rights_are_read_as_numbers_and_names() {
+        assert_eq!(rights_mask("0x1200a9"), Some(0x1200a9));
+        assert_eq!(rights_mask("FA"), Some(0x1f01ff));
+        assert_eq!(rights_mask("CCDCLC"), Some(7));
+        assert_eq!(rights_mask("??"), None);
+        assert_eq!(rights_mask("F"), None);
+    }
+
+    #[test]
+    fn a_list_matches_only_exactly() {
+        let declared = [(sid("BA"), AclAccess::Full), (sid("BU"), AclAccess::Read)];
+        let matches =
+            |sddl: &str, directory| FileSecurity::parse(sddl).grants_exactly(&declared, directory);
+        assert!(matches("O:BAD:P(A;;FA;;;BA)(A;;0x1200a9;;;BU)", false));
+        assert!(matches("O:BAD:PAI(A;;0x1200a9;;;BU)(A;;FA;;;BA)", false));
+        assert!(matches(
+            "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",
+            true
+        ));
+        for (sddl, directory) in [
+            // inherits as well
+            ("O:BAD:AI(A;;FA;;;BA)(A;;0x1200a9;;;BU)", false),
+            // passes nothing on
+            ("O:BAD:P(A;;FA;;;BA)(A;;0x1200a9;;;BU)", true),
+            // more access, a denial, another account, one account less
+            ("O:BAD:P(A;;FA;;;BA)(A;;FA;;;BU)", false),
+            ("O:BAD:P(A;;FA;;;BA)(D;;0x1200a9;;;BU)", false),
+            ("O:BAD:P(A;;FA;;;BA)(A;;0x1200a9;;;BU)(A;;FA;;;SY)", false),
+            ("O:BAD:P(A;;FA;;;BA)", false),
+            // no list at all, which lets everyone in
+            ("O:BAD:NO_ACCESS_CONTROL", false),
+            ("O:BA", false),
+        ] {
+            assert!(!matches(sddl, directory), "{sddl}");
+        }
+    }
+
+    #[test]
+    fn a_replacement_keeps_the_own_entries_in_order() {
+        let access = |sddl: &str| FileSecurity::parse(sddl).access();
+        assert_eq!(
+            access("O:BAD:AI(A;ID;FA;;;BA)(A;OICIID;FA;;;SY)"),
+            AccessList::inherited()
+        );
+        assert_eq!(
+            access("O:BAD:PAI(D;;FA;;;BU)(XA;;FA;;;WD;(Exists x))(A;;FA;;;BA)"),
+            AccessList {
+                sddl: "D:(D;;FA;;;BU)(XA;;FA;;;WD;(Exists x))(A;;FA;;;BA)".into(),
+                protected: true,
+            }
+        );
+    }
+
+    #[test]
+    fn only_links_nobody_else_can_change_are_trusted() {
+        let user = sid("S-1-5-21-1-2-3-1001");
+        let untrusted = |sddl: &str| FileSecurity::parse(sddl).others_can_retarget(&user);
+        assert!(!untrusted("O:SYD:(A;;FA;;;SY)(A;;0x1200a9;;;WD)"));
+        assert!(!untrusted(
+            "O:S-1-5-21-1-2-3-1001D:(A;ID;FA;;;S-1-5-21-1-2-3-1001)(A;ID;FA;;;BA)"
+        ));
+        // entries for what is created inside, not for the link
+        assert!(!untrusted("O:BAD:(A;OICIIO;FA;;;AU)(A;;FA;;;OW)"));
+        assert!(untrusted("O:S-1-5-21-1-2-3-1002D:(A;;FA;;;BA)"));
+        // C:\ and C:\ProgramData pass such entries on to what administrators create there
+        assert!(untrusted("O:BAD:(A;ID;0x1301bf;;;AU)"));
+        assert!(untrusted("O:BAD:(A;;0x100;;;BU)"));
+        assert!(untrusted("O:BAD:NO_ACCESS_CONTROL"));
+    }
+
+    #[test]
+    fn paths_are_written_verbatim() {
+        let text = |path: &str| {
+            let wide = verbatim(Path::new(path)).unwrap();
+            String::from_utf16(&wide[..wide.len() - 1]).unwrap()
+        };
+        assert_eq!(
+            text(r"C:\ProgramData/ssh\key"),
+            r"\\?\C:\ProgramData\ssh\key"
+        );
+        assert_eq!(text(r"C:\"), r"\\?\C:\");
+        assert_eq!(text(r"\\server\share\a"), r"\\?\UNC\server\share\a");
+        assert_eq!(text(r"\\?\C:\a"), r"\\?\C:\a");
+    }
+}

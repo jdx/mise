@@ -1,5 +1,5 @@
 ---
-description: "Write system files and directories with exact content, owner, group, and mode, using sudo only where a change needs it."
+description: "Write system files and directories with exact content, owner, and permissions, using sudo only where a change needs it."
 socialDescription: "Write system files and directories with exact content, owner, group, and mode."
 ---
 
@@ -17,10 +17,10 @@ repository, since mise can link them and save your edits back. Use
 particular owner or group, and files that should reload a service when they
 change.
 
-These sections work on Linux and macOS. On Windows, any entry that applies
-makes `mise bootstrap`, `mise bootstrap plan`, and
-[`mise bootstrap files`](/cli/bootstrap/files.html) fail, so give entries in a
-shared config an [`os` selector](#choose-platforms) such as `unix`.
+These sections work on Linux, macOS, and Windows. Windows has no modes and no
+`sudo`, so entries there set permissions with `acl` instead of `mode` and
+`group`; see [Windows](#windows). Give entries in a shared config an
+[`os` selector](#choose-platforms), such as `unix` or `windows`.
 
 `[dotfiles]` spells some of the same things differently, because its `mode`
 chooses how a file is deployed:
@@ -306,6 +306,91 @@ create, and show the file as a change to make.
 An all-digit `owner` or `group` that is not a usable ID (above `4294967294`)
 fails before any step runs, dry run included.
 
+## Windows {#windows}
+
+On Windows, `owner` and `acl` take the place of `owner`, `group`, and `mode`:
+
+```toml
+[bootstrap.files.'C:\ProgramData\ssh\administrators_authorized_keys']
+source = "./files/authorized_keys"
+owner = "Administrators"
+acl = { Administrators = "full", SYSTEM = "full" }
+
+[bootstrap.directories.'C:\ci\hooks']
+owner = "Administrators"
+acl = { Administrators = "full", SYSTEM = "full", ci-runner = "read" }
+```
+
+Only administrators and the system can open the first file, as OpenSSH requires.
+The `ci-runner` account can read and run what is in the hooks directory but not
+change it.
+
+Quote a path with single quotes, as above, or write it with forward slashes:
+`"C:/ci/hooks"`.
+
+### Set who has access with `acl` {#acl}
+
+`acl` maps each account to its access:
+
+| Access   | Allows                                                 |
+| -------- | ------------------------------------------------------ |
+| `read`   | Reading and running files, and listing directories     |
+| `modify` | `read`, plus writing, creating, renaming, and deleting |
+| `full`   | `modify`, plus changing the permissions and the owner  |
+
+The list is complete: an account that it does not name gets no access from it,
+and the path no longer inherits permissions from its parent. A directory passes
+its list on to what is inside it, including files that inherit permissions and
+are already there. An empty `acl` is an error.
+
+Without `acl`, a new path inherits its permissions from its parent directory,
+and an existing one keeps the permissions it has. Many directories under
+`C:\ProgramData` let every user read what is inside and create files of their
+own, so declare `acl` for anything secret.
+
+Declare `owner` together with `acl` where another account must not be able to
+change a path. The owner of a file can always change its permissions, whatever
+the list says.
+
+`mode`, `permissions`, and `group` are errors on Windows, because ignoring
+`mode = "0600"` would leave a file open to others. `acl` is an error on every
+other platform. To [manage permissions only](#permissions-without-content) on
+Windows, declare `owner`, `acl`, or both.
+
+### Name accounts
+
+`owner` and the names in `acl` are users or groups: a name such as `ci-runner`
+or `Administrators`, a qualified name such as `EXAMPLE\builds`, or a
+[security identifier](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/understand-security-identifiers)
+such as `S-1-5-32-544`. Windows translates the names of built-in groups in some
+languages, for example `Administratoren` in German. Their identifiers are the
+same everywhere:
+
+| Account             | Identifier     |
+| ------------------- | -------------- |
+| Administrators      | `S-1-5-32-544` |
+| SYSTEM              | `S-1-5-18`     |
+| Users               | `S-1-5-32-545` |
+| Authenticated Users | `S-1-5-11`     |
+
+An account that does not exist fails the step before it changes anything.
+
+### Run as administrator
+
+Paths that you can write, such as those in your home directory, need no
+administrator rights. Setting another account as the owner and writing most
+paths outside your home directory do. mise does not ask for them: open a
+terminal with **Run as administrator** and run mise there.
+
+When a change needs administrator rights that the run does not have, apply fails
+before its first change. Plans, status, and dry runs work without them and mark
+those changes, as `create (needs administrator)`.
+
+A run as administrator follows a symbolic link or junction in a path only when
+it belongs to you, Administrators, SYSTEM, or TrustedInstaller, and no other
+account can change it. Otherwise that account could redirect the write.
+Status reports such a path as `unknown`; declare the resolved path instead.
+
 ## Run files before packages {#files-before-packages}
 
 Set `phase = "pre-packages"` on files and directories the package manager
@@ -570,11 +655,14 @@ removes children before their parents.
 
 ## How mise applies changes
 
-mise compares content, type, mode, owner, and group, and changes only what
-differs. A file is written to a temporary file in the target directory and then
+mise compares content, type, mode, owner, and group (on Windows, content, type,
+owner, and `acl`), and changes only what differs. A file is written to a temporary file in the target directory and then
 renamed over the target, so readers never see a partial file.
 
 ### When mise uses sudo
+
+This is about Linux and macOS. On Windows, see
+[Run as administrator](#run-as-administrator).
 
 Each change runs as you when it can, so paths you can write need no `sudo`. A
 change inside a directory that mise creates as you earlier in the same run is
@@ -634,8 +722,9 @@ contents, declare it absent with `recursive = true`.
 | `id`           | files       | Name in the block's marker comments, without whitespace; needs `block`      |                                                           |
 | `template`     | files       | `true` renders the content as a template                                    | `false`                                                   |
 | `remove_empty` | files       | `true` removes the target when the template renders empty; needs `template` | `false`                                                   |
-| `owner`        | both        | User name or numeric UID                                                    | Not managed                                               |
-| `group`        | both        | Group name or numeric GID                                                   | Not managed                                               |
+| `owner`        | both        | User name or numeric UID; on Windows, an account name or SID                | Not managed                                               |
+| `group`        | both        | Group name or numeric GID; not on Windows                                   | Not managed                                               |
+| `acl`          | both        | Accounts and their access, on Windows only. See [`acl`](#acl)               | Not managed                                               |
 | `mode`         | both        | Octal string, such as `"0640"`                                              | `"0644"` for files with content, `"0755"` for directories |
 | `permissions`  | both        | Another name for `mode`, as in `[dotfiles]`; set only one of the two        |                                                           |
 | `state`        | both        | `"present"` or `"absent"`                                                   | `"present"`                                               |
@@ -647,8 +736,8 @@ contents, declare it absent with `recursive = true`.
 | `on_change`    | both        | A command, a list of commands, or a table, to run after a change            | `[]`                                                      |
 
 An absent file cannot set `source`, `content`, `block`, or `remove_empty`. A
-file without `source`, `content`, or `block` that sets no `mode`, `owner`, or
-`group` is an error.
+file without `source`, `content`, or `block` that sets no `mode`, `owner`,
+`group`, or `acl` is an error.
 
 ### JSON output
 
@@ -669,7 +758,7 @@ as `mise:path-bytes:<base64url>`, so no information is lost.
 | A path shows as `unknown`                                 | Read the reason in `mise bootstrap files status`. Set `replace = true` for a wrong type, or declare the resolved path past a symlink   |
 | A change that needs root fails without a terminal         | mise uses `sudo` there only when it needs no password. Run mise as root, allow passwordless `sudo`, or apply interactively             |
 | An entry is missing from status                           | Its `os` selector does not match this machine                                                                                          |
-| Bootstrap fails on Windows with "only supported on Unix"  | Add `os = "unix"` to entries in configs that Windows machines load                                                                     |
+| "Run as administrator" on Windows                         | Open a terminal with **Run as administrator** and apply there; see [Run as administrator](#run-as-administrator)                       |
 | "user '...' does not exist" for an account a hook creates | Run the whole `mise bootstrap`, or include `packages` in `--only`, so the hook runs first; see [Owners and groups](#owners-and-groups) |
 
 ## See also
