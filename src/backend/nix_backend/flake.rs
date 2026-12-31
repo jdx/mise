@@ -29,6 +29,9 @@ mod shallow;
 mod test_dir;
 mod turns;
 
+pub use super::status::share_terminal;
+pub(super) use build_output::visible;
+
 pub use super::certificates::update as update_certificates;
 pub(super) use build::keep_tool;
 pub(super) use build::tool::{Package, build as build_tool};
@@ -64,6 +67,7 @@ pub(super) fn is_missing_input(error: &jdx_err::Report) -> bool {
     inputs::is_missing(error)
 }
 
+use super::status;
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
 use crate::file::display_path;
@@ -821,7 +825,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
     + 'static,
 ) -> Result<T> {
     ensure_enabled()?;
-    tokio::task::spawn_blocking(move || {
+    status::spawn(move || {
         let Request {
             reference,
             build_import,
@@ -892,6 +896,7 @@ fn evaluate_project<T, A>(
     } = options;
     let system = system()?;
     let turn = || (profile == ClosureProfile::Nixpkgs).then(turns::take);
+    let reading = status::phase("reading the flake");
     let explained = |error| explain(error, project, (target, output), None);
     let mut root = project.snapshot(profile).map_err(explained)?;
     separate::accept(&mut root);
@@ -1008,6 +1013,7 @@ fn evaluate_project<T, A>(
         };
         Selection::Plain(resolved, reads)
     };
+    reading.finish();
     show_separate();
     let ignored = &resolved.resolved().ignored_nix_config;
     if fresh.get() && !ignored.is_empty() {

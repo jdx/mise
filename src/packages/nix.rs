@@ -7,6 +7,7 @@ use super::provider::NixGroup;
 use crate::backend::{
     NixRoot,
     nix_backend::{admission::admit, cache_transport, nixpkgs as inputs, private},
+    nix_status,
 };
 use crate::{file, hash};
 use jdix_core::{PackageEnvironment, PackageRequest};
@@ -77,10 +78,10 @@ fn select_from_source(
         "cannot apply a release cutoff to a pinned nixpkgs source"
     );
     let select_group = |source: &LargeSource<'_>| select(source, requests, locked);
-    match locked {
+    nix_status::lookup(|| match locked {
         Some(group) => inputs::locked_source(locked_hash(group)?)?.with_source(select_group),
         None => inputs::with_source(select_group),
-    }
+    })
 }
 
 fn select(
@@ -96,6 +97,7 @@ fn select(
     for request in requests {
         let attr = &request.name;
         let permit = admit();
+        let evaluating = nix_status::phase("evaluating nixpkgs");
         let library = match &mut remaining {
             Some(records) => {
                 // The lock supplies only the expected identities. The evaluator
@@ -108,6 +110,7 @@ fn select(
             None => nixpkgs::select_library(source, system, attr),
         }
         .wrap_err_with(|| format!("cannot select nix:{attr} library outputs"))?;
+        evaluating.finish();
         drop(permit);
         for selected in library {
             let record = selected.record();
@@ -479,14 +482,17 @@ pub(super) async fn install(group: NixGroup, outputs: Arc<Vec<Output>>) -> Resul
     detached(move || {
         let root = NixRoot::prepare()?;
         let parent = root.path();
-        publication::materialize(
-            parent,
-            &root.store(),
-            &group,
-            &outputs,
-            &jdix_lib::nix::Client::default(),
-            cache_transport(),
-        )
+        nix_status::shown(|| {
+            let _all = nix_status::phase("installing packages");
+            publication::materialize(
+                parent,
+                &root.store(),
+                &group,
+                &outputs,
+                &jdix_lib::nix::Client::default(),
+                cache_transport(),
+            )
+        })
         .map_err(|err| crate::backend::nix_backend::hint_short_root(err, parent))?;
         root.after_install();
         Ok(())

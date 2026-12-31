@@ -142,6 +142,31 @@ impl SingleReport for ProgressReport {
     }
 }
 
+/// A line that says what is going on, and leaves nothing behind. See
+/// [`crate::multi_progress_report::MultiProgressReport::status_line`].
+#[derive(Debug)]
+pub struct StatusLine(ProgressReport);
+
+impl StatusLine {
+    pub(crate) fn new(prefix: &str) -> Self {
+        Self(ProgressReport::new(prefix.to_string()))
+    }
+
+    pub fn set(&self, text: String) {
+        self.0.set_message(text);
+    }
+}
+
+impl Drop for StatusLine {
+    /// The line is off the screen once this returns, so a program that starts next cannot be
+    /// drawn over.
+    fn drop(&mut self) {
+        self.0.abandon();
+        clx::progress::flush();
+        self.0.job.remove();
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct QuietReport {}
 

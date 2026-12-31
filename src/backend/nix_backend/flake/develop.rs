@@ -1,6 +1,6 @@
 //! Explicit, trusted development commands on Linux and macOS. Discovery and resolution
 //! only evaluate the selected derivation and never invoke stdenv.
-use super::super::roots::NixRoot;
+use super::super::{roots::NixRoot, status};
 use super::build::go;
 use super::project::Project;
 use super::runtime::{self, Runtime};
@@ -251,9 +251,11 @@ impl Session<'_> {
         } else {
             None
         };
+        let preparing = status::phase("preparing the flake shell");
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
         let (plan, lease, in_system_store) = (self.plan(client, offline, fetch))
             .map_err(|error| go::explain_shell(error).unwrap_or_else(|explained| explained))?;
+        preparing.finish();
         // Linux children mount the verbatim store and can outlive mise.
         // Darwin runs from its own relocated scratch tree, keeping only the
         // shared lease, except in the user's own /nix/store, where it runs in

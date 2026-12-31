@@ -767,6 +767,10 @@ mise install
 [trust the project themselves](/security.html#implicit-trust), without a
 question. Read a flake from somebody else before you run them in its folder.
 
+The first time can take minutes. In a terminal, one line shows what mise is doing, and
+how many packages and megabytes it has so far. In CI, or if the output isn't a
+terminal, mise prints such a line after 10 seconds and then more and more rarely.
+
 From then on [`mise activate`](/cli/activate.html) loads the shell when you enter
 the project and unloads it when you leave, and `mise exec`, `mise run`, and
 `mise env` use it without a flag. [Shims](/dev-tools/shims.html) and
