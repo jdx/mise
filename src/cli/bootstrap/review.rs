@@ -62,6 +62,8 @@ pub(super) async fn approve_source(
             if !miserc.unread
                 && !roles.contains_key(name)
                 && !machine.env_sets.contains_key(name)
+                // the run loads the config of this machine too
+                && !crate::config::machine_has_environment_file(name, config_dir.is_some())
                 && !has_unlisted_config(checkout, config_dir, &miserc, name)
             {
                 bail!("{}", unknown_role(name, &roles));
@@ -453,7 +455,7 @@ fn is_role_name(name: &str) -> bool {
 
 /// Text from the repository, without the characters that could move the cursor
 /// or reorder the line and so change what the question seems to say.
-fn printable(text: &str) -> String {
+pub(super) fn printable(text: &str) -> String {
     text.chars()
         .map(|c| {
             let reorders = matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');

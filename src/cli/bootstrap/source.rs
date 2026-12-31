@@ -257,32 +257,57 @@ impl<'a> ChildRun<'a> {
 /// from the user's Git config, runs a file of the repository.
 /// [`allow_git_code`] ends that.
 fn clone_unapproved(url: &str, git_ref: Option<&str>, copy: &Path) -> Result<()> {
+    safe_eprintln!("Cloning {}", review::printable(url));
     let mut command = Command::new("git");
     // the setting stays in the config of the clone, so it holds for the
     // checkout below too
     command
         .args([
             "clone",
+            "--quiet",
             "--no-checkout",
             "--config",
             "core.hooksPath=/dev/null",
         ])
         .arg(url)
         .arg(copy);
-    crate::git::sanitize_git_command(&mut command);
-    let status = command.status()?;
-    if !status.success() {
-        bail!("git clone failed with {status}");
-    }
+    run_unapproved_git(command).wrap_err("git clone failed")?;
     // this file wins over every .gitattributes
     let info = copy.join(".git/info");
     std::fs::create_dir_all(&info)?;
     std::fs::write(info.join("attributes"), "* -filter\n")?;
-    match git_ref {
-        Some(git_ref) => checkout_bootstrap_ref(copy, git_ref)
-            .wrap_err_with(|| format!("could not check out {git_ref:?} from {url}")),
-        None => run_bootstrap_git(copy, ["checkout", "--quiet"]),
+    let mut command = Command::new("git");
+    command.arg("-C").arg(copy).args(["checkout", "--quiet"]);
+    if let Some(git_ref) = git_ref {
+        // a branch wins over a tag of the same name
+        let branch = format!("refs/remotes/origin/{git_ref}");
+        if bootstrap_git_succeeds(copy, ["show-ref", "--verify", "--quiet", &branch])? {
+            command.args(["-B", git_ref, "--track", &branch]);
+        } else {
+            command.args([git_ref, "--"]);
+        }
     }
+    run_unapproved_git(command).wrap_err_with(|| {
+        format!(
+            "could not check out {:?} from {url}",
+            git_ref.unwrap_or("HEAD")
+        )
+    })
+}
+
+/// Runs Git without letting it write to the terminal. The server's messages and
+/// the title of a commit can hold control characters, which could change what
+/// the question after them seems to say. Git asks for a password on the terminal
+/// itself, so that still works.
+fn run_unapproved_git(mut command: Command) -> Result<()> {
+    crate::git::sanitize_git_command(&mut command);
+    let output = command.stdin(std::process::Stdio::inherit()).output()?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<_> = message.lines().map(review::printable).collect();
+        bail!("git failed with {}\n{}", output.status, lines.join("\n"));
+    }
+    Ok(())
 }
 
 /// Makes an approved [`clone_unapproved`] an ordinary clone, and writes its

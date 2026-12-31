@@ -80,6 +80,23 @@ assert_contains_text "$output" "nothing from"
 assert_fail "test -e ~/loaded"
 assert_directory_not_exists "$checkout"
 
+# Git prints the title of a commit when it checks out a tag. Control characters in
+# it could hide or change the question, so none may reach the terminal.
+git -C "$source_repo" switch -q -c spoof
+git -C "$source_repo" commit -q --allow-empty -m $'spoof \e[8mhidden'
+git -C "$source_repo" tag spoofed
+git -C "$source_repo" switch -q main
+output="$(answer n "mise bootstrap --from '$source_repo?ref=spoofed' --from-dir $checkout --review -E mac")" && fail "declining did not fail"
+assert_contains_text "$output" "hidden, by test on"
+[[ $output != *$'\e[8m'* ]] || fail "a control character of the repository reached the terminal"
+
+# An environment of the user's own global config is no typo.
+mkdir -p ~/.config/mise
+touch ~/.config/mise/config.mine.toml
+output="$(answer n "$review -E mac,mine")" && fail "declining did not fail"
+assert_contains_text "$output" "mac, mine"
+rm ~/.config/mise/config.mine.toml
+
 # Declining the second: it was previewed, and nothing was applied.
 output="$(answer yn "$review -E mac")" && fail "declining did not fail"
 assert_contains_text "$output" "none of these changes were made"

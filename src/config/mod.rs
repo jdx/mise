@@ -101,7 +101,8 @@ pub(crate) use global_config::{
 pub use global_config::{
     is_global_config, is_global_config_by_name, is_global_config_for_any_env,
     is_global_config_write, is_override_config, is_project_link_to_global_config, is_system_config,
-    safe_mode_ignores_bootstrap, write_reaches_global_config_through_link,
+    machine_has_environment_file, safe_mode_ignores_bootstrap,
+    write_reaches_global_config_through_link,
 };
 pub(crate) use monorepo::{ActingConfig, monorepo_lockfile_root_from_dir};
 pub use monorepo::{
