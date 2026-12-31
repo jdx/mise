@@ -429,6 +429,27 @@ fn select_root(catalog: Option<(&str, usize)>, dry_run: bool) -> Result<PathBuf>
     Ok(path)
 }
 
+/// Say what to do if `path` can't be created, instead of naming a temporary folder beside it.
+fn not_created(path: &Path, custom: bool, error: io::Error) -> jdx_err::Report {
+    let no_permission = no_permission(path, &error);
+    if !custom {
+        return no_permission.map_or_else(|| error.into(), |message| jdx_err::err!(message));
+    }
+    match no_permission {
+        Some(message) => jdx_err::err!(
+            "cannot use MISE_NIX_ROOT: {message}. Create the folder first, for example with \
+             `sudo install -d -m 700 -o {} {}`, or set MISE_NIX_ROOT to a folder that you can create",
+            nix::unistd::geteuid(),
+            shell_words::quote(&path.to_string_lossy())
+        ),
+        None => jdx_err::err!(
+            "cannot use MISE_NIX_ROOT: cannot create {}: {}. Set it to another folder",
+            crate::file::display_path(path),
+            error.kind()
+        ),
+    }
+}
+
 fn create_root(path: &Path, data: &Path, custom: bool) -> Result<()> {
     if !path.try_exists()? {
         // Publish a complete marker with the root. If interrupted, the
@@ -438,7 +459,8 @@ fn create_root(path: &Path, data: &Path, custom: bool) -> Result<()> {
             .ok_or_else(|| jdx_err::err!("invalid Nix root"))?;
         let pending = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(parent)?;
+            .tempdir_in(parent)
+            .map_err(|error| not_created(path, custom, error))?;
         if !custom {
             fs::write(
                 pending.path().join(".mise-data"),
