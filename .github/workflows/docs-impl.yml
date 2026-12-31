@@ -46,9 +46,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         with:
-          version: 2026.12.21
+          version: 2026.12.23
           install_args: aube node
           github_token: ${{ github.token }}
       - run: mise run --skip-tools docs:examples
@@ -108,14 +108,14 @@ jobs:
           persist-credentials: false
       # The job's own token, read-only, for mise's GitHub lookups: never the
       # PAT, which this job must not hold.
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         with:
           # 2026.12.0 retries GitHub's status 618 download responses (#16283).
           # Older mise saves those responses as the download and fails a random
           # tool's checksum. Without a pin, minimum_release_age and the cached
           # binary keep CI on an older release. mise.toml's [deps.<name>.upgrade]
           # tables need 2026.12.11 or later.
-          version: 2026.12.21
+          version: 2026.12.23
           install_args: aube node
           github_token: ${{ github.token }}
       - run: aube install
@@ -294,14 +294,14 @@ jobs:
       # workflow in the repository — so a release, which starts eight workflows
       # at once, can finish off what the hour's other CI already spent before
       # this job installs its tools. Use the PAT when the caller supplies it.
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         with:
           # 2026.12.0 retries GitHub's status 618 download responses (#16283).
           # Older mise saves those responses as the download and fails a random
           # tool's checksum. Without a pin, minimum_release_age and the cached
           # binary keep CI on an older release. mise.toml's [deps.<name>.upgrade]
           # tables need 2026.12.11 or later.
-          version: 2026.12.21
+          version: 2026.12.23
           install_args: aube node
           github_token: ${{ secrets.MISE_GH_TOKEN || github.token }}
       # Check the API directly instead of bootstrapping the rate-limit helper,

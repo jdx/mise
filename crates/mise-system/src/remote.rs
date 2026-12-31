@@ -4253,6 +4253,10 @@ mod tests {
             fs::metadata(staged.join("read-only"))?.permissions().mode() & 0o777,
             0o555
         );
+        // Otherwise `TempDir` can't delete them.
+        for dir in [parent, staged.join("read-only")] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+        }
         Ok(())
     }
 
