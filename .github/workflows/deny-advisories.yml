@@ -95,7 +95,7 @@ jobs:
     permissions:
       id-token: write # facteur checks this token, so no key is stored here
     steps:
-      - uses: jdx/facteur@6cbb0c98d47b37dadaec6b1f915166826578d9b4
+      - uses: jdx/facteur@b3fba6c0438d6b73908147e62312d0504a9e4249 # v0.1.0
         with:
           url: https://facteur.jdx.dev
           title: "❌ cargo-deny found new security advisories"
