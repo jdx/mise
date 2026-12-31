@@ -5,6 +5,8 @@ set -euo pipefail
 # time limit on shared runners: a locked graph that no longer fits, custom uv
 # arguments, source-only packages, corrupted wheels, the uvx settings aliases
 # and the pypi/pipx backend spellings. Each starts from the first locked graph.
+# Every `mise lock` here would download uv for all platforms to verify it.
+export MISE_GITHUB_ATTESTATIONS=0
 mise install uv@0.12.10 python@3.12.11
 python3 "$ROOT/e2e/fixtures/pypi/server.py" "$PWD/index" &
 server_pid=$!
