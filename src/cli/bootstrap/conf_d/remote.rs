@@ -221,7 +221,7 @@ impl FolderSource for HostFolders {
                 }
             }
             package
-                .resolve(&mut fetches, &d.source, self.yes, false)
+                .resolve(&mut fetches, name, &d.source, self.yes, false)
                 .await?;
             if let Some(excludes) = &self.excludes {
                 excludes.check_tree(&package.tree(&d.source), name, &d.source)?;

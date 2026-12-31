@@ -216,6 +216,9 @@ fn verify(dir: &Path, expected: &str) -> Result<()> {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Pin {
+    // Several names can share one export, but only those the controller
+    // prepared should switch to it. Other names keep their installed pin.
+    names: BTreeSet<String>,
     executables: BTreeSet<String>,
     commit: String,
     digest: String,
@@ -248,22 +251,35 @@ impl Package {
         self.dir.join(hash::hash_sha256_to_str(source))
     }
 
+    fn supplied(&self, name: &str, source: &str) -> bool {
+        self.sealed
+            && self
+                .pins
+                .get(source)
+                .is_some_and(|pin| pin.names.contains(name))
+    }
+
     async fn resolve(
         &mut self,
         fetches: &mut git::Fetches,
+        name: &str,
         source: &str,
         yes: bool,
         review: bool,
     ) -> Result<Pin> {
-        if let Some(pin) = self.pins.get(source) {
+        if self.sealed && !self.supplied(name, source) {
+            bail!("conf.d source was not prepared or reviewed: {source}")
+        }
+        let dest = self.tree(source);
+        if let Some(pin) = self.pins.get_mut(source) {
             git::validate_commit(&git::parse(source)?, &pin.commit)?;
-            if digest(&self.tree(source), Some(&pin.executables))? != pin.digest {
+            if digest(&dest, Some(&pin.executables))? != pin.digest {
                 bail!("conf.d source changed in transit or after review: {source}");
             }
+            if !self.sealed {
+                pin.names.insert(name.to_owned());
+            }
             return Ok(pin.clone());
-        }
-        if self.sealed {
-            bail!("conf.d source was not prepared or reviewed: {source}")
         }
         let git = git::parse(source)?;
         if !yes
@@ -275,10 +291,10 @@ impl Package {
         let (repo, commit) = fetches
             .resolve(&git)
             .wrap_err_with(|| format!("fetching {source}"))?;
-        let dest = self.tree(source);
         let executables = git::export(repo, commit, &git.path, &dest)
             .wrap_err_with(|| format!("exporting {source}"))?;
         let pin = Pin {
+            names: BTreeSet::from([name.to_owned()]),
             commit: commit.to_owned(),
             digest: digest(&dest, Some(&executables))?,
             executables,
@@ -402,7 +418,7 @@ impl Preparation {
             };
             // A first-run handover previews the received update without
             // publishing it in the initial account's own configuration.
-            let supplied = package.sealed && package.pins.contains_key(&d.source);
+            let supplied = package.supplied(name, &d.source);
             if !selected || (!self.update && !self.review && !supplied && matches.is_some()) {
                 if let Some(prev) = matches {
                     if selected {
@@ -419,7 +435,7 @@ impl Preparation {
                 continue;
             }
             let pin = package
-                .resolve(&mut self.fetches, &d.source, self.yes, self.review)
+                .resolve(&mut self.fetches, name, &d.source, self.yes, self.review)
                 .await?;
             let f = Folder {
                 source: d.source.clone(),

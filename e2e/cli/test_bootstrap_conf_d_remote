@@ -95,6 +95,23 @@ mv offline shared.git
 assert_fail "test -e remote/fetched"
 assert_empty 'find remote -name .git -o -name secret'
 
+# A new name for an existing source needs a fresh export. Only --update
+# may switch the existing name to that export.
+echo "original = 'git::file://$PWD/shared.git//personal?ref=main'" >>source/.miserc.toml
+assert_succeed "$run"
+before=$(git -C shared.git rev-parse HEAD)
+echo second >shared.git/personal/asset
+git -C shared.git add .
+git -C shared.git -c user.name=Test -c user.email=test@example.invalid commit -qm second
+after=$(git -C shared.git rev-parse HEAD)
+echo "alias = 'git::file://$PWD/shared.git//personal?ref=main'" >>source/.miserc.toml
+index=remote/.local/share/mise/conf-d/installed.json
+assert_succeed "$run"
+assert_contains "grep -A 4 '\"original\"' $index" "$before"
+assert_contains "grep -A 4 '\"alias\"' $index" "$after"
+assert_succeed "$run --update"
+assert_not_contains "cat $index" "$before"
+
 # The target's global set wins. Do not fetch the missing source for "other".
 mkdir -p remote/.config/mise
 printf '[env_sets]\nlaptop = ["work", "unix"]\n' >remote/.config/mise/miserc.toml
