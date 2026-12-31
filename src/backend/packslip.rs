@@ -475,13 +475,9 @@ fn split_by_listing_date(
     versions: Vec<VersionInfo>,
     before: jiff::Timestamp,
 ) -> (Vec<VersionInfo>, Vec<String>) {
-    let all: Vec<String> = versions.iter().map(|v| v.version.clone()).collect();
-    let kept = VersionInfo::filter_by_date(versions, before);
-    let held_back = all
-        .into_iter()
-        .filter(|name| !kept.iter().any(|v| v.version == *name))
-        .collect();
-    (kept, held_back)
+    let (kept, held_back): (Vec<_>, Vec<_>) =
+        versions.into_iter().partition(|v| v.passes_cutoff(before));
+    (kept, held_back.into_iter().map(|v| v.version).collect())
 }
 
 /// Why `latest` passes over the release its vendor recommends, when that is
