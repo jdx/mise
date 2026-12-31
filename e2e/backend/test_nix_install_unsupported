@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# An install with nothing to do does not evaluate nixpkgs again for a platform that the lockfile
+# records as one that lacks the tool.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64*) other=macos-arm64 system=aarch64-darwin ;;
+  linux-arm64* | macos-arm64) other=linux-x64 system=x86_64-linux ;;
+  *) exit 0 ;;
+esac
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_LOCKFILE_MODE=generate MISE_NIX_INDEX=nixpkgs
+export MISE_LOCKFILE_PLATFORMS="$MISE_PLATFORM,$other"
+proxies=$(export -p | grep -iE ' (https_proxy|no_proxy)=' || true)
+export HTTPS_PROXY="http://127.0.0.1:1" https_proxy="http://127.0.0.1:1"
+unset NO_PROXY no_proxy
+MISE_NIX_ROOT=$(dirname "$HOME")/n
+export MISE_NIX_ROOT
+
+# nixpkgs EXPRESSION: what `one` is on the other platform.
+nixpkgs() {
+  export MISE_NIXPKGS_NAR="$PWD/${#1}.nar"
+  MISE_NIXPKGS_NAR_HASH="$(
+    python3 - "$MISE_NIXPKGS_NAR" "$system" "$1" <<'PY'
+import base64, hashlib, sys
+from pathlib import Path
+
+path, other, expression = sys.argv[1:]
+module = f"""{{ system, ... }}: rec {{
+  package = derivation {{
+    inherit system;
+    name = "one";
+    builder = "/unused";
+  }} // {{ version = "1.0"; meta.mainProgram = "one"; }};
+  one = if system == "{other}" then {expression} else package;
+}}"""
+nar = bytearray()
+for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
+              "default.nix", "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
+    data = token.encode()
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+Path(path).write_bytes(nar)
+print("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+  )"
+  export MISE_NIXPKGS_NAR_HASH
+}
+nixpkgs null
+nar=$MISE_NIXPKGS_NAR
+printf '[tools]\n"nix:one" = "1.0"\n' >mise.toml
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" "unsupported_platforms = [\"$other\"]"
+cp mise.lock full.lock
+# Made up, since a real installation would have to be downloaded.
+installed() {
+  slot="$MISE_DATA_DIR/installs/nix-one/1.0"
+  mkdir -p "$slot/bin" "$slot/.mise-nix"
+  awk -F'"' -v entry="platforms.$MISE_PLATFORM\"" '
+    /^\[/ { there = index($0, entry) }
+    there && /^nix_record/ { record = $2 }
+    there && /^checksum/ { checksum = $2 }
+    END { printf "%s\n%s", record, checksum }' mise.lock >"$slot/.mise-nix-record"
+}
+installed
+
+note() { find "$MISE_CACHE_DIR/nix-one" -name 'nix-absent-*.json' 2>/dev/null || true; }
+export -f note
+# `evaluates COMMAND` and `keeps COMMAND`: whether it asks nixpkgs, which is not there meanwhile.
+evaluates() {
+  mv "$nar" gone.nar
+  assert_fail_contains "$1" "No such file or directory"
+  mv gone.nar "$nar"
+}
+keeps() {
+  mv "$nar" gone.nar
+  assert_succeed "$1"
+  mv gone.nar "$nar"
+  assert_succeed "cmp full.lock mise.lock"
+}
+
+# `mise lock` writes no note and uses none.
+assert "note" ""
+evaluates "mise install"
+assert_succeed "mise install"
+assert_succeed "test -f \"$(note)\""
+assert_succeed "cmp full.lock mise.lock"
+keeps "mise install"
+evaluates "mise lock"
+
+# A note from another mise, or a damaged one, is ignored without a warning and replaced.
+cp "$(note)" good.json
+file=$(note)
+sed 's/"mise":"[^"]*"/"mise":"2026.1.0 linux-x64"/' good.json >"$file"
+assert_fail "cmp -s good.json '$file'"
+evaluates "mise install"
+assert_succeed "mise install"
+assert_succeed "cmp good.json '$file'"
+echo '{' >"$file"
+evaluates "mise install"
+assert_not_contains "mise install 2>&1" "nix-absent"
+assert_succeed "cmp good.json '$file'"
+
+# So is one without the `build` option once a tool has that. The lockfile doesn't record it.
+sed 's/= "1.0"/= { version = "1.0", build = true }/' mise.toml >build.toml
+cp mise.toml plain.toml
+cp build.toml mise.toml
+debug="MISE_DEBUG=1 mise install 2>&1 || true"
+absent="is not available for $other: pinned nixpkgs does not provide it there"
+bash -c "$debug" >out
+assert_contains "cat out" "$absent"
+assert_not_contains "cat out" "noted by an earlier install"
+cp plain.toml mise.toml
+cp good.json "$file"
+cp full.lock mise.lock
+assert_contains "$debug" "$absent (noted by an earlier install)"
+keeps "mise install"
+
+# Without a place for the note, an install works as before, and says nothing about it.
+rm -r "$MISE_CACHE_DIR/nix-one"
+echo >"$MISE_CACHE_DIR/nix-one"
+assert_not_contains "mise install 2>&1" "nix-absent"
+evaluates "mise install"
+rm "$MISE_CACHE_DIR/nix-one"
+assert_succeed "mise install"
+keeps "mise install"
+assert_succeed "mise cache clear"
+assert "note" ""
+evaluates "mise install"
+assert_succeed "mise install"
+
+# With a mark that the lockfile lost, the note alone decides nothing.
+sed '/^unsupported_platforms/d' full.lock >mise.lock
+evaluates "mise install"
+assert_succeed "mise install"
+assert_succeed "cmp full.lock mise.lock"
+
+# Another nixpkgs can have the tool there, and `mise install` finds it as before. The lockfile has
+# only the mark here, as nothing in it names a nixpkgs if the other entries are from the catalog.
+nixpkgs package
+nar=$MISE_NIXPKGS_NAR
+assert_succeed "mise lock"
+installed
+cp mise.lock both.lock
+assert "grep -c '^nix_record = ' both.lock" "2"
+sed '/^\[tools.*platforms/,$d' full.lock >mise.lock
+assert_contains "cat mise.lock" "unsupported_platforms"
+assert_succeed "test -f \"$(note)\""
+assert_succeed "mise install"
+assert_succeed "cmp both.lock mise.lock"
+
+# An install that really installs the tool writes the note too, while it prepares the entries of
+# the other platforms. The next one has no reason to evaluate. Only `mise install` does that.
+unset HTTPS_PROXY https_proxy MISE_LOCKFILE_PLATFORMS
+eval "$proxies"
+rm -f mise.lock
+# shellcheck source=e2e/fixtures/nix_build_tool.sh
+source "$ROOT/e2e/fixtures/nix_build_tool.sh"
+export MISE_LOCKFILE_PLATFORMS="$MISE_PLATFORM,$other"
+nixpkgs 1.0
+nar=$MISE_NIXPKGS_NAR
+note() { find "$MISE_CACHE_DIR/nix-linux-x64-only" -name 'nix-absent-*.json' 2>/dev/null || true; }
+export -f note
+tool linux-x64-only ", build = true" 1
+for command in "mise x -- sample" "mise install" "MISE_JOBS=1 mise install"; do
+  rm -rf mise.lock "$MISE_DATA_DIR/installs/nix-linux-x64-only"
+  assert_succeed "mise cache clear"
+  touch mise.lock
+  assert_succeed "$command"
+  assert_contains "cat mise.lock" "unsupported_platforms = [\"$other\"]"
+  cp mise.lock full.lock
+  if [[ $command == *"mise install" ]]; then
+    keeps "mise install"
+  else
+    assert "note" ""
+  fi
+done

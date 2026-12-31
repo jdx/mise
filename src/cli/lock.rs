@@ -934,6 +934,8 @@ struct LockSetup<'a> {
     skip_tool_config_locked: bool,
     /// See [`lockfile::generate::Retained::recheck`].
     recheck: bool,
+    /// See [`lockfile::generate::Retained::use_absence_notes`].
+    use_absence_notes: bool,
     config: &'a Arc<Config>,
     generate: bool,
     auto_prune: bool,
@@ -1491,6 +1493,7 @@ impl Lock {
             skip_tool_config_locked: installed.is_some() && !mode.allow_locked(),
             // Only `mise lock` and `mise upgrade` allow locked files to change.
             recheck: mode.allow_locked(),
+            use_absence_notes: mode == LockfileUpdateMode::Install,
             config: &config,
             generate,
             auto_prune,
@@ -2270,6 +2273,7 @@ impl Lock {
             config: Some(run.setup.config),
             after_install: run.setup.installed.is_some(),
             recheck: run.setup.recheck,
+            use_absence_notes: run.setup.use_absence_notes,
             not_known: Some(&run.not_known),
             refresh_rolling: self.bump,
         };

@@ -108,6 +108,8 @@ pub struct ToolVersion {
     pub(crate) lockfile_platforms: LockPlatforms,
     /// Platforms mise.lock records this version has no build for.
     pub lock_unsupported_platforms: BTreeSet<String>,
+    /// See [`Retained::use_absence_notes`](crate::lockfile::generate::Retained).
+    pub use_absence_notes: bool,
     pub install_path: Option<PathBuf>,
     /// The HTTP backend should treat `install_path` as the final destination
     /// rather than a `<tool>/<version>` path. Used by install-into.
@@ -258,6 +260,7 @@ impl ToolVersion {
             lock_platforms: Default::default(),
             lockfile_platforms: Default::default(),
             lock_unsupported_platforms: Default::default(),
+            use_absence_notes: false,
             install_path: None,
             install_path_is_exact: false,
             install_path_is_explicit: false,
