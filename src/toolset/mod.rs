@@ -2008,6 +2008,9 @@ async fn find_prunable_tools(
     // keep the runtime they are bound to (see `keep_bound_runtimes_of_kept`).
     let mut installed = with_system_copies(listed.iter().map(|(_, tv)| tv), &system_installs);
     let unlisted = unlisted_installs(&listed);
+    let superseded = (unlisted.iter())
+        .map(|install| install.tv.install_path())
+        .collect::<HashSet<_>>();
     installed.extend(unlisted.iter().map(|install| install.tv.clone()));
     let mut to_delete = listed
         .into_iter()
@@ -2157,6 +2160,7 @@ async fn find_prunable_tools(
     });
 
     keep_bound_runtimes_of_kept(&installed, &mut to_delete, &mut needed)?;
+    keep_superseded_runtimes_of_kept(&installed, &superseded, &mut to_delete, &mut needed)?;
     keep_released_env_pythons(&mut to_delete, &mut needed)?;
     if !to_delete.is_empty() {
         report_unknown_needs(&unknown);
@@ -2319,6 +2323,45 @@ fn keep_bound_runtimes_of_kept(
     Ok(())
 }
 
+/// Keep the Pythons and Rubies among `superseded`, which come from a backend their tool
+/// no longer resolves to, that an environment or gem staying for any reason runs on.
+/// Installing the tool again would use its current backend and not bring this one back.
+fn keep_superseded_runtimes_of_kept(
+    installed: &[ToolVersion],
+    superseded: &HashSet<PathBuf>,
+    to_delete: &mut PruneCandidates,
+    needed: &mut NeededVersions,
+) -> Result<()> {
+    use crate::backend::backend_type::BackendType;
+    if !to_delete.keys().any(|(_, path)| superseded.contains(path)) {
+        return Ok(());
+    }
+    let deleting = to_delete
+        .keys()
+        .map(|(_, path)| path.clone())
+        .collect::<HashSet<_>>();
+    let runtimes = EnvRuntimes::of(
+        (installed.iter())
+            .filter(|tv| matches!(tv.ba().backend_type(), BackendType::Pipx | BackendType::Gem))
+            .map(|tv| tv.install_path())
+            .filter(|path| !deleting.contains(path)),
+    )?;
+    to_delete.retain(|(key, path), (_, tv)| {
+        if !superseded.contains(path) {
+            return true;
+        }
+        let Some(env) = runtimes.env_running_on(key, tv) else {
+            return true;
+        };
+        needed
+            .entry(needed_key(tv))
+            .or_default()
+            .insert(env.to_path_buf());
+        false
+    });
+    Ok(())
+}
+
 /// Marks a `needed` entry that names, in place of a version, the directory of a
 /// replaced environment whose Python was not kept. No tool has this name.
 const RELEASED_ENV: &str = "released-env:";
@@ -2407,8 +2450,16 @@ pub fn need_rubies_of_gems(
 
 /// Whether other installations can run on this tool, so that it has to be removed
 /// after them.
-pub fn is_env_runtime(ba: &BackendArg) -> bool {
-    *ba == BackendArg::from("python") || *ba == BackendArg::from("ruby")
+pub fn is_env_runtime(tv: &ToolVersion) -> bool {
+    is_install_of_runtime(tv, "python") || is_install_of_runtime(tv, "ruby")
+}
+
+/// Whether `tv` is an installation of the tool `runtime`. One from a backend that the tool
+/// no longer resolves to is named by that backend, but its receipt says what it was for.
+fn is_install_of_runtime(tv: &ToolVersion, runtime: &str) -> bool {
+    *tv.ba() == BackendArg::from(runtime)
+        || crate::install_layout::catalog::requested_as(&tv.install_path())
+            .is_some_and(|requested| requested == runtime)
 }
 
 /// The replaced environments in `needed` that are not among `deleting`.
@@ -2612,12 +2663,12 @@ impl EnvRuntimes {
             .or_else(|| {
                 self.unknown
                     .as_deref()
-                    .filter(|_| *tv.ba() == BackendArg::from("python"))
+                    .filter(|_| is_install_of_runtime(tv, "python"))
             })
             .or_else(|| {
                 self.unknown_ruby
                     .as_deref()
-                    .filter(|_| *tv.ba() == BackendArg::from("ruby"))
+                    .filter(|_| is_install_of_runtime(tv, "ruby"))
             })
     }
 }

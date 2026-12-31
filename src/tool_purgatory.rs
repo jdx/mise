@@ -341,7 +341,7 @@ pub async fn auto_prune() -> Result<()> {
     due.sort_by_key(|(_, entry)| {
         prunable_by_path
             .get(&entry.install_path)
-            .is_some_and(|(_, tv)| crate::toolset::is_env_runtime(tv.ba()))
+            .is_some_and(|(_, tv)| crate::toolset::is_env_runtime(tv))
     });
 
     // What each due version runs on, read while it is still whole. If it stays
@@ -360,7 +360,7 @@ pub async fn auto_prune() -> Result<()> {
     // A hook, another process or a reinstall can have put an environment or gem on it
     // since the scan above.
     let still_runs_an_env = |tv: &ToolVersion| {
-        crate::toolset::is_env_runtime(tv.ba())
+        crate::toolset::is_env_runtime(tv)
             && crate::toolset::runs_an_installed_env(tv).unwrap_or_else(|err| {
                 // Kept, and so looked at again after the usual interval.
                 warn!(

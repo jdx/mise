@@ -163,7 +163,18 @@ assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$stub_dir")"
 echo "=== a runtime that a kept tool is bound to ==="
 mv one-plugin "$plugins/one"
 rm stub
-for runtime in node ruby; do
+# notes a runtime that is removed before the tool that runs on it
+cat >"$plugins/one/hooks/backend_uninstall.lua" <<'LUA'
+function PLUGIN:BackendUninstall(ctx)
+	local home = os.getenv("HOME")
+	io.open(home .. "/hook-ran", "w"):close()
+	if io.open(home .. "/bound/marker") then
+		io.open(home .. "/too-early", "w"):close()
+	end
+	return {}
+end
+LUA
+for runtime in node ruby python; do
   printf '[tool_alias]\n%s = "one:%s"\n[tools]\n%s = "1.0.0"\n' "$runtime" "$runtime" "$runtime" >"$global"
   assert "mise install"
   old="$(mise where "$runtime")"
@@ -173,6 +184,11 @@ for runtime in node ruby; do
     mkdir -p "$bound/1.0.0"
     printf 'short = "npm:bound"\nfull = "npm:bound"\n' >"$bound/.mise.backend.toml"
     printf '{"request":"1.0.0","version":"1.0.0","node":"%s"}' "$old/plugin" >"$bound/1.0.0/.mise-node.json"
+  elif [[ $runtime == python ]]; then
+    bound="$installs/pypi-bound"
+    mkdir -p "$bound/1.0.0/.mise-uv"
+    printf 'short = "pypi:bound"\nfull = "pypi:bound"\n' >"$bound/.mise.backend.toml"
+    printf '["%s","system:python:1.0.0:test"]' "$old/plugin" >"$bound/1.0.0/.mise-uv/python.json"
   else
     bound="$installs/gem-bound"
     mkdir -p "$bound/1.0.0/libexec/bin"
@@ -181,10 +197,26 @@ for runtime in node ruby; do
   fi
   printf '[tool_alias]\n%s = "two:%s"\n[tools]\n%s = "1.0.0"\n' "$runtime" "$runtime" "$runtime" >"$global"
   assert "mise install"
-  assert_not_contains "MISE_PRUNE_EXCLUDE=npm:bound,gem:bound mise prune --dry-run 2>&1" "$(basename "$old")"
+  exclude="MISE_PRUNE_EXCLUDE=npm:bound,gem:bound,pypi:bound"
+  assert_not_contains "$exclude mise prune --dry-run 2>&1" "$(basename "$old")"
+  if [[ $runtime == python ]]; then
+    # which Python it runs on is unknown, so every one stays
+    receipt="$bound/1.0.0/.mise-uv/python.json"
+    mv "$receipt" receipt.bak
+    echo 'not a receipt' >"$receipt"
+    assert_not_contains "$exclude mise prune --dry-run 2>&1" "$(basename "$old")"
+    mv receipt.bak "$receipt"
+  fi
   # it goes together with the tool
   assert_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+  touch "$bound/1.0.0/marker"
+  ln -sfn "$bound/1.0.0" "$HOME/bound"
+  rm -f "$HOME/hook-ran"
   assert "mise prune --yes"
   assert_fail "test -e '$old'"
   assert_fail "test -e '$bound/1.0.0'"
+  assert "test -e '$HOME/hook-ran'"
+  # npm tools are not removed in any order
+  [[ $runtime == node ]] || assert_fail "test -e '$HOME/too-early'"
+  rm -f "$HOME/too-early"
 done
