@@ -171,7 +171,8 @@ pub fn without_plain_lines(text: &str) -> String {
     PLAIN.replace_all(text, "").into()
 }
 
-/// Whether each line of a dotenv file is empty, a comment or one assignment that ends there.
+/// Whether each line of a dotenv file is empty, a comment or one assignment that ends there. A
+/// carriage return alone also ends a line for the parser, which is unusual enough to say no.
 pub fn has_only_whole_lines(text: &str) -> bool {
     static WHOLE: Lazy<regex::Regex> = Lazy::new(|| {
         // A quote further inside of a value never goes on in the next line.
@@ -181,13 +182,13 @@ pub fn has_only_whole_lines(text: &str) -> bool {
         ))
         .unwrap()
     });
-    text.lines().all(|line| WHOLE.is_match(line.trim()))
+    (text.lines()).all(|line| !line.contains('\r') && WHOLE.is_match(line.trim()))
 }
 
-/// The text of an env file without the lines that are comments.
+/// The text of a dotenv file without the lines that are comments.
 pub fn without_comments(text: &str) -> String {
     static COMMENT: Lazy<regex::Regex> =
-        Lazy::new(|| regex::Regex::new(r"(?m)^[ \t]*#.*$").unwrap());
+        Lazy::new(|| regex::Regex::new(r"(?m)^[ \t]*#[^\r\n]*").unwrap());
     COMMENT.replace_all(text, "").into()
 }
 
@@ -343,6 +344,13 @@ mod tests {
                 "{text}"
             );
         }
+        for text in ["# c\rGOPRIVATE=a", "# c\r# d\rGOPRIVATE=a\n"] {
+            assert_eq!(
+                assigned_in(&without_comments(text)),
+                ["GOPRIVATE"],
+                "{text}"
+            );
+        }
         for text in [
             "",
             "# it's\n\nA=1\r\nexport B = 'a b' # c\nC=\"a\\\"b $D\"\nD=it's ${A}:{{ x }}\nE=",
@@ -357,6 +365,7 @@ mod tests {
             "A=b\\\nc",
             "A=\"b\\\"",
             "A: b",
+            "# c\rA=b",
         ] {
             assert!(!has_only_whole_lines(text), "{text}");
         }

@@ -161,6 +161,7 @@ unusual 'GOPRIVATE="' '${PRIVATE_MODULES}' '"' "GOPRIVATE=none"
 unusual 'GOPRIVATE="' '${PRIVATE_MODULES}' '"'
 unusual 'GOPRIVATE=$PRIVATE_MODULES' "GOPRIVATE=none"
 unusual "GOPRIVATE=none" "KEY='" "a'"
+unusual $'# c\rGOPRIVATE=github.com/google/*\rGOPRIVATE=none\r'
 # Of two plain values both count, whichever mise uses.
 for values in "none github.com/google/*" "github.com/google/* none"; do
   read -r first second <<<"$values"

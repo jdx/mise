@@ -439,14 +439,13 @@ fn dotenv(path: &Path) -> Result<Dotenv> {
         found => ensure!(found?.is_file(), "it is no regular file"),
     }
     let text = decode_text(&std::fs::read(path)?)?;
-    let names = user_go::assigned_in(&user_go::without_comments(&text));
     let ext = path.extension().and_then(|ext| ext.to_str());
-    let is_dotenv = !ext.is_some_and(|ext| ["json", "yaml", "toml"].contains(&ext));
+    if ext.is_some_and(|ext| ["json", "yaml", "toml"].contains(&ext)) {
+        return Ok(Dotenv::Unread(user_go::assigned_in(&text)));
+    }
+    let names = user_go::assigned_in(&user_go::without_comments(&text));
     if names.is_empty() {
         return Ok(Dotenv::Plain(vec![]));
-    }
-    if !is_dotenv {
-        return Ok(Dotenv::Unread(names));
     }
     let (mut set, error) = mise_dotenv::parse_partial(&text, true, []);
     if error.is_some() || !user_go::has_only_whole_lines(&text) {
