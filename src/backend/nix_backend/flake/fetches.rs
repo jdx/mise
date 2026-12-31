@@ -1,17 +1,21 @@
 //! Downloads for sources that evaluated flake code locks itself
-//! (`fetchTarball`, `fetchTree`), as pure Nix allows. The code chooses the
+//! (such as `fetchTarball` and `fetchTree`), as pure Nix allows. The code chooses the
 //! URL, so the transport is the boundary: HTTPS only, no credentials, and
 //! no private network destination, also after a redirect. A proxy mise's
 //! other downloads would use carries the request too, and then the proxy
-//! resolves the name and decides where it goes. mise-pkg checks every
-//! archive against its pinned hash. Evaluation gets them with --no-build and
-//! `nix.local_builds = false` too, as nothing runs. Fixed-output derivations are
-//! builds and don't come this way.
+//! resolves the name and decides where it goes. jdix checks every
+//! download against its pinned hash or Git commit, except the archive of a GitHub
+//! commit without a `narHash`. With --no-build or `nix.local_builds = false`,
+//! that one is not downloaded. Fixed-output derivations are builds and don't
+//! come this way.
 use super::super::install;
 use super::cache::Cache;
 use super::inputs;
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
-use jdix_nix_build::{LockedFetchPolicy, LockedFetches, Request};
+use jdix_nix_build::{
+    FetchedArchive, LockedFetch, LockedFetchPolicy, LockedFetcher, LockedFetches, Request,
+};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -21,26 +25,98 @@ use std::sync::OnceLock;
 pub(super) type Sender = Box<dyn FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> + Send>;
 
 /// The trees one resolution fetched, kept for planning its local builds.
-pub(super) type Fetches<'a> = LockedFetches<'a, Sender>;
+pub(super) struct Fetches<'a> {
+    sources: LockedFetches<'a, Sender>,
+}
+
+impl<'a> Fetches<'a> {
+    pub(super) fn sources(&self) -> &LockedFetches<'a, Sender> {
+        &self.sources
+    }
+}
+
+/// What is known about the request that [Fetches] makes on this thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Contents {
+    /// Nothing. A transport that needs to know sends nothing.
+    Unknown,
+    /// jdix checks what comes back.
+    Checked,
+    Unchecked,
+    /// It was unchecked, and the transport sent nothing.
+    Refused,
+}
+
+thread_local! {
+    // The transport sees only a URL, and that of a GitHub commit is the same with and
+    // without a hash. jdix calls it on the thread that asks for the source.
+    static CONTENTS: Cell<Contents> = const { Cell::new(Contents::Unknown) };
+}
+
+impl LockedFetcher for Fetches<'_> {
+    fn fetch(&self, request: &LockedFetch) -> Result<FetchedArchive<'_>, String> {
+        CONTENTS.set(contents(request));
+        let fetched = self.sources.fetch(request);
+        let refused = CONTENTS.replace(Contents::Unknown) == Contents::Refused;
+        fetched.map_err(|err| {
+            if !refused {
+                return err;
+            }
+            format!(
+                "{request} has no content hash, so mise couldn't check the download, and {}. \
+                 Add its hash to the flake's code, as `narHash = \"sha256-...\"` for \
+                 fetchTree or `?narHash=sha256-...` for getFlake, or allow local builds",
+                super::build::no_local_builds_reason()
+            )
+        })
+    }
+}
+
+/// Whether jdix checks what `request` gets. The ID of a Git commit covers every
+/// tree, file and submodule in it. GitHub's archive of a commit has nothing like it.
+fn contents(request: &LockedFetch) -> Contents {
+    match request {
+        LockedFetch::Tarball { .. }
+        | LockedFetch::File { .. }
+        | LockedFetch::Url { .. }
+        | LockedFetch::Git { .. }
+        | LockedFetch::GitHub {
+            nar_hash: Some(_), ..
+        } => Contents::Checked,
+        _ => Contents::Unchecked,
+    }
+}
 
 /// What the fetcher may do when a fetch has no recording in the cache.
 /// Recorded fetches always replay, offline too.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Mode {
     offline: bool,
+    local_builds: bool,
 }
 
 impl Mode {
-    pub(super) fn new(offline: bool) -> Self {
-        Self { offline }
+    /// `local_builds` is false with --no-build or `nix.local_builds = false`. Then only
+    /// sources whose contents are checked are downloaded.
+    pub(super) fn new(offline: bool, local_builds: bool) -> Self {
+        Self {
+            offline,
+            local_builds,
+        }
     }
 
     fn refusal(self, url: &str) -> Option<io::Error> {
-        self.offline.then(|| {
-            io::Error::other(format!(
-                "fetching {url} for flake evaluation is disabled in offline mode"
-            ))
-        })
+        let reason = if self.offline {
+            "offline mode"
+        } else if !self.local_builds && CONTENTS.get() != Contents::Checked {
+            CONTENTS.set(Contents::Refused);
+            "this mode without a content hash"
+        } else {
+            return None;
+        };
+        Some(io::Error::other(format!(
+            "fetching {url} for flake evaluation is disabled in {reason}"
+        )))
     }
 }
 
@@ -49,7 +125,9 @@ pub(super) fn locked(cache: &Cache, mode: Mode) -> Fetches<'_> {
     let mut send = sender(Transport::new(mode));
     // An evaluation error keeps only the text of this one.
     let send = move |request: &Request<'_>| send(request).map_err(with_causes);
-    LockedFetches::new(cache, LockedFetchPolicy::default(), Box::new(send))
+    Fetches {
+        sources: LockedFetches::new(cache, LockedFetchPolicy::default(), Box::new(send)),
+    }
 }
 
 /// `err` with its causes in its own text.
@@ -68,7 +146,10 @@ fn with_causes(err: io::Error) -> io::Error {
 // Only the build and import tests use it, which run on x86_64 Linux.
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) fn none() -> &'static Fetches<'static> {
-    Box::leak(Box::new(locked(super::cache::none(), Mode::new(true))))
+    Box::leak(Box::new(locked(
+        super::cache::none(),
+        Mode::new(true, true),
+    )))
 }
 
 fn sender(mut transport: Transport) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
@@ -87,7 +168,7 @@ fn sender(mut transport: Transport) -> impl FnMut(&Request<'_>) -> io::Result<Bo
 /// It also reports redirects and the servers' `Link` headers, which name the
 /// fixed archive behind a moving one.
 pub(super) fn unlocked() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
-    let mut transport = Transport::new(Mode::new(false));
+    let mut transport = Transport::new(Mode::new(false, true));
     move |request| {
         let answer = Answer {
             final_url: request.final_url,
@@ -102,7 +183,7 @@ pub(super) fn unlocked() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>
 /// above, the address must always be checked. Through a proxy mise cannot see
 /// it, so there is no request.
 pub(super) fn locked_inputs() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
-    let mut transport = Transport::new(Mode::new(false));
+    let mut transport = Transport::new(Mode::new(false, true));
     transport.clients.direct_only = !proxied_inputs();
     let mut send = sender(transport);
     move |request| {
@@ -117,7 +198,7 @@ pub(super) fn locked_inputs() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn 
 /// there is no login. Behind a proxy, the proxy decides where the request goes.
 pub(super) fn guarded_git(request: &Request<'_>) -> io::Result<Box<dyn Read>> {
     refuse_secret(request.url)?;
-    sender(Transport::new(Mode::new(false)))(request)
+    sender(Transport::new(Mode::new(false, true)))(request)
 }
 
 /// Refuse a locked URL with user info, or with a parameter that may hold a
@@ -772,7 +853,7 @@ mod tests {
 
     #[test]
     fn evaluation_threads_send_without_a_runtime_of_their_own() {
-        let mut transport = Transport::new(Mode::new(false));
+        let mut transport = Transport::new(Mode::new(false, true));
         // A proxy in the test environment would carry the request instead.
         transport.clients.routes = None;
         let result = std::thread::spawn(move || {
@@ -882,6 +963,36 @@ mod tests {
             "2001:0000:0808:0808:0000:0000:f5ff:fffe",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn only_a_github_commit_without_a_hash_has_unchecked_contents() {
+        let commit = |nar_hash| LockedFetch::GitHub {
+            owner: "o".into(),
+            repo: "r".into(),
+            rev: "0".repeat(40),
+            nar_hash,
+        };
+        let (url, hash) = ("https://example.com/a".to_string(), "sha256-x".to_string());
+        assert!(contents(&commit(None)) == Contents::Unchecked);
+        for checked in [
+            commit(Some(hash.clone())),
+            LockedFetch::git(&url, "0".repeat(40)).with_submodules(true),
+            LockedFetch::Url {
+                url: url.clone(),
+                sha256: hash.clone(),
+            },
+            LockedFetch::File {
+                url: url.clone(),
+                nar_hash: hash.clone(),
+            },
+            LockedFetch::Tarball {
+                url,
+                nar_hash: hash,
+            },
+        ] {
+            assert!(contents(&checked) == Contents::Checked, "{checked}");
         }
     }
 
@@ -1027,7 +1138,7 @@ mod tests {
     /// Send a request for `url`, which must fail, and return the text with its causes.
     async fn refused(mut clients: Clients, url: &'static str) -> String {
         tokio::task::spawn_blocking(move || {
-            let mode = Mode::new(false);
+            let mode = Mode::new(false, true);
             match send(&mut clients, mode, url, &[], None, Answer::default()) {
                 Ok(_) => panic!("{url} was sent"),
                 Err(err) => with_causes(err).to_string(),
@@ -1351,7 +1462,7 @@ mod tests {
                 ..Clients::default()
             };
             let mut fail = |url: &str| {
-                let mode = Mode::new(false);
+                let mode = Mode::new(false, true);
                 match send(&mut clients, mode, url, &[], None, Answer::default()) {
                     Ok(_) => panic!("{url} was sent"),
                     Err(err) => jdx_err::Report::from(err),
@@ -1455,10 +1566,23 @@ mod tests {
                 Ok(_) => panic!("{url} was sent"),
                 Err(err) => err.to_string(),
             };
-        let err = send_in(Mode::new(true), "https://example.com/a.tar.gz", &[], None);
+        let err = send_in(
+            Mode::new(true, true),
+            "https://example.com/a.tar.gz",
+            &[],
+            None,
+        );
         assert!(err.contains("disabled in offline mode"), "{err}");
+        // Without local builds, a request needs to be known as a checked one.
+        let err = send_in(
+            Mode::new(false, false),
+            "https://example.com/a.tar.gz",
+            &[],
+            None,
+        );
+        assert!(err.contains("without a content hash"), "{err}");
         let mut fail = |url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, offline| {
-            send_in(Mode::new(offline), url, headers, body)
+            send_in(Mode::new(offline, true), url, headers, body)
         };
         assert!(fail("http://example.com/a.tar.gz", &[], None, false).contains("HTTPS"));
         let err = fail("https://Proxy.Golang.org./x/@v/list", &[], None, false);

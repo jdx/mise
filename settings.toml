@@ -2712,10 +2712,13 @@ the sandbox with network access, as in Nix. Its result must match the pinned
 hash too. mise evaluates and builds only flakes in projects you trust.
 
 Set this to `false`, or pass `--no-build`, to only substitute. Anything missing
-from the cache then fails and is named. As with Nix's `--max-jobs 0`, mise still
-downloads what it needs to evaluate a trusted flake: its locked inputs, and
-sources that the flake's code pins by hash. The code names their hosts, and the
-hash can only be checked after the download.
+from the cache then fails and is named. Much like Nix with `--max-jobs 0`, mise
+still downloads what it needs to evaluate a trusted flake: its locked inputs, and
+sources that the flake's code pins by hash or Git commit. The code chooses their
+hosts, the URLs can contain what it reads from the project, and mise can check a
+source only after the download. A GitHub commit without a `narHash` can't be
+checked, so it is refused unless an earlier run recorded it. `mise exec` and
+`mise install` trust a project with `[flake]` themselves.
 Offline, mise reuses earlier local builds but cannot plan new ones, since
 planning needs the signed cache's metadata.
 """

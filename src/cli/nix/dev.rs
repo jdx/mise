@@ -86,9 +86,10 @@ pub(super) struct Dev {
     #[usage(flatten)]
     source: super::Source,
 
-    /// Never build: use the signed cache, and fail, naming what is missing. Sources
-    /// that the flake's code pins by hash are still downloaded to evaluate it. Same as
-    /// nix.local_builds = false. Nix's --max-jobs 0 allows the same downloads
+    /// Never build: use the signed cache, and fail, naming what is missing. Like
+    /// nix.local_builds = false. To evaluate the flake, mise still downloads
+    /// sources that its code pins by hash or Git commit, from hosts that the code
+    /// chooses
     #[usage(long)]
     no_build: bool,
 

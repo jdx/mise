@@ -1107,11 +1107,26 @@ nix.local_builds = false
 
 mise then runs no builder, and doesn't download fixed outputs such as source
 tarballs that the cache lacks. It still downloads what it needs to evaluate a
-[trusted](#prepare-flake) flake, as Nix does with `--max-jobs 0`: the inputs in
-`flake.lock`, and sources that the flake's code pins by hash with
-`builtins.fetchTree` or `builtins.fetchTarball`. The code names the hosts of these
-sources, and mise can check the hash only after the download. To download nothing at
-all, use `MISE_OFFLINE=1`.
+[trusted](#prepare-flake) flake, much like Nix with `--max-jobs 0`:
+
+- The inputs in `flake.lock`.
+- Sources that the flake's code pins by hash, for example with
+  `builtins.fetchTree`, `builtins.fetchTarball` or `builtins.fetchurl`.
+- Git repositories that it pins by a full commit, with `builtins.fetchGit`. The
+  commit ID, a SHA-1 hash, covers every file and submodule. Git LFS files stay
+  pointers.
+
+Unlike Nix, mise then refuses a GitHub commit without a `narHash`, as in
+`builtins.getFlake "github:owner/repo/<commit>"`, because GitHub's archive can't be
+checked against the commit. If an earlier run without this limit has recorded the
+commit, mise uses that copy.
+
+The flake's code chooses the hosts for these downloads, and its URLs can contain what it
+reads from the project. mise can check a source only after the download.
+[`mise exec` and `mise install`](/security.html#implicit-trust) trust a project with
+`[flake]` in its `mise.toml` themselves, so they download such sources even if you never
+ran `mise trust` there. [Paranoid mode](/paranoid.html#config) for `config` prevents this.
+To download nothing at all, use `MISE_OFFLINE=1`.
 
 Some flakes require explicit opt-in flags because they build generated evaluation
 inputs or fetch additional external sources:

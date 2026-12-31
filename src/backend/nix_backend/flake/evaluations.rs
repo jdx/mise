@@ -58,13 +58,15 @@ impl Reads {
 /// Return the saved evaluation of `selection`, or call `evaluate` and save
 /// its result, with what the evaluation read. `evaluate` is the only step that
 /// reads the locked inputs. Generated imports and sources that the evaluated
-/// code fetches are never saved. `turn` waits until this process may evaluate.
+/// code fetches are never saved. `local_builds` changes what evaluated code may
+/// download. `turn` waits until this process may evaluate.
 ///
 /// The cache only saves time: if it cannot be used, evaluate.
 pub(super) fn resolve(
     project: &Path,
     snapshot: &LocalFlake,
     (system, selection): (&str, Installable<'_>),
+    local_builds: bool,
     turn: impl FnOnce() -> Option<Turn>,
     evaluate: impl FnOnce() -> Result<TracedResolution>,
 ) -> Result<(ResolvedInstallable, Reads)> {
@@ -79,7 +81,7 @@ pub(super) fn resolve(
             return Ok((traced.into_resolved(), reads));
         }
     };
-    let salt = format!("{SALT} reads={READS}");
+    let salt = format!("{SALT} reads={READS} downloads={local_builds}");
     let key = snapshot.activation_key(project, system, selection, salt.as_bytes());
     let saved = || match cache.lookup_snapshot(&key, snapshot) {
         Lookup::Hit(hit) => match (hit.resolved(), serde_json::from_slice(hit.payload())) {

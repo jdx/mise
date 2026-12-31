@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # With --no-build or nix.local_builds = false, evaluating a trusted flake still downloads the
-# sources that its code pins by hash. It gets nothing else. A local proxy stands in for all
+# sources that its code pins by hash or Git commit, if the contents are checked. It gets nothing else. A local proxy stands in for all
 # hosts and counts the requests, so nothing here reaches the network.
 detect_platform
 case $MISE_PLATFORM in
@@ -22,7 +22,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout proxy/ca.key -out prox
   -subj "/CN=mise e2e" 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -keyout proxy/key -out proxy/csr -subj "/CN=hosts" 2>/dev/null
 openssl x509 -req -in proxy/csr -CA proxy/ca.pem -CAkey proxy/ca.key -CAcreateserial -days 2 \
-  -extfile <(printf "%s\n" "subjectAltName=DNS:cache.nixos.org,DNS:files.example.org" "extendedKeyUsage=serverAuth") \
+  -extfile <(printf "%s\n" "subjectAltName=DNS:cache.nixos.org,DNS:files.example.org,DNS:github.com" "extendedKeyUsage=serverAuth") \
   -out proxy/cert 2>/dev/null
 echo 404 >proxy/status
 python3 "$TEST_ROOT/fixtures/nix_cache_proxy.py" proxy/cert proxy/key proxy &
@@ -57,14 +57,27 @@ tree=$(archive tree.tar.gz two)
 archive other.tar.gz three
 printf fixed >proxy/files/fixed
 fixed=$(python3 -c 'import hashlib; print(hashlib.sha256(b"fixed").hexdigest())')
+rev=0123456789abcdef0123456789abcdef01234567
+cp proxy/files/tarball.tar.gz "proxy/files/$rev.tar.gz"
+echo "http://files.example.org/tarball.tar.gz" >proxy/files/to-http.tar.gz.redirect
+echo "https://10.0.0.1/tarball.tar.gz" >proxy/files/to-private.tar.gz.redirect
+read -r commit badsub < <(python3 "$TEST_ROOT/fixtures/git_snapshots.py" proxy/files)
 
 cd project || exit
+printf private >notes
 cat >flake.nix <<NIX
 {
   outputs = { self }: let
     url = name: "https://files.example.org/\${name}";
     package = name: derivation { inherit name; system = "$system"; builder = "/never-built"; };
     read = source: builtins.readFile "\${source}/value";
+    archive = url: package "e2e-\${read (fetchTarball { inherit url; sha256 = "$tarball"; })}";
+    github = more: fetchTree ({ type = "github"; owner = "o"; repo = "r"; rev = "$rev"; } // more);
+    # What a Git repository has, also in its submodule and its Git LFS pointer.
+    git = name: rev: let
+      source = builtins.fetchGit { url = "https://github.com/o/\${name}"; inherit rev; submodules = true; };
+      pointer = builtins.substring 0 7 (builtins.readFile "\${source}/big.bin");
+    in package "e2e-\${read "\${source}/folder"}-\${read "\${source}/sub"}-\${pointer}";
     fixed = derivation {
       name = "fixed";
       system = "builtin";
@@ -75,12 +88,33 @@ cat >flake.nix <<NIX
       outputHash = "$fixed";
     };
   in {
+    devShells.$system.tarball = self.packages.$system.tarball;
     packages.$system = {
       tarball = package "e2e-\${read (fetchTarball { url = url "tarball.tar.gz"; sha256 = "$tarball"; })}";
       tree = package "e2e-\${read (fetchTree { type = "tarball"; url = url "tree.tar.gz"; narHash = "$tree"; })}";
       wrong = package "e2e-\${read (fetchTarball { url = url "other.tar.gz"; sha256 = "$tarball"; })}";
       unpinned = package "e2e-\${read (fetchTree { type = "tarball"; url = url "other.tar.gz"; })}";
       address = package "e2e-\${read (fetchTarball { url = "https://127.0.0.1/other.tar.gz"; sha256 = "$tree"; })}";
+      redirect-http = archive (url "to-http.tar.gz");
+      redirect-private = archive (url "to-private.tar.gz");
+      http = archive "http://files.example.org/tarball.tar.gz";
+      file = package "e2e-\${builtins.readFile (builtins.fetchurl { url = url "fixed"; sha256 = "$fixed"; })}";
+      file-wrong = package "e2e-\${builtins.readFile (builtins.fetchurl { url = url "tree.tar.gz"; sha256 = "$fixed"; })}";
+      file-unpinned = package "e2e-\${builtins.readFile (builtins.fetchurl (url "fixed"))}";
+      project = archive (url "x?\${builtins.readFile ./notes}");
+      github = package "e2e-\${read (github { })}";
+      github-hash = package "e2e-\${read (github { narHash = "$tarball"; })}";
+      github-wrong = package "e2e-\${read (github { narHash = "$tree"; })}";
+      github-flake = package "e2e-\${read (builtins.getFlake "github:o/r/$rev").outPath}";
+      git = git "good" "$commit";
+      git-file = git "file" "$commit";
+      git-folder = git "folder" "$commit";
+      git-commit = git "commit" "$commit";
+      git-missing = git "missing" "$commit";
+      git-pointer = git "lfs" "$commit";
+      git-submodule = git "badsub" "$badsub";
+      git-lfs = package "e2e-\${read (builtins.fetchGit { url = "https://github.com/o/good"; rev = "$commit"; lfs = true; })}";
+      git-branch = package "e2e-\${read (builtins.fetchGit { url = "https://github.com/o/good"; ref = "main"; })}";
       inherit fixed;
       import = package "e2e-\${builtins.readFile fixed}";
     };
@@ -96,7 +130,7 @@ requests() {
   shift 2
   : >../proxy/requests
   assert_fail_contains "$command" "$text"
-  assert "sed 's| HTTP.*||; s|^GET .*/||; s|.*narinfo|narinfo|' ../proxy/requests | sort -u | xargs | sed 's/^$/none/'" "$*"
+  assert "sed 's| HTTP.*||; s|^[A-Z]* .*/||; s|.*narinfo|narinfo|' ../proxy/requests | sort -u | xargs | sed 's/^$/none/'" "$*"
 }
 no_build=("mise nix build --no-build path:.#" "MISE_NIX_LOCAL_BUILDS=0 mise nix build path:.#")
 
@@ -119,9 +153,57 @@ for build in "${no_build[@]}"; do
   requests "$build""wrong" "SHA-256 mismatch" other.tar.gz
   requests "$build""unpinned" "doesn't fetch unlocked input" none
   requests "$build""address" "127.0.0.1" none
+  requests "$build""http" "HTTPS" none
+  requests "$build""redirect-http" "HTTPS" to-http.tar.gz
+  requests "$build""redirect-private" "10.0.0.1" to-private.tar.gz
+  requests "$build""file" "e2e-fixed is missing from the signed Nix cache" fixed narinfo
+  requests "$build""file-wrong" "SHA-256 mismatch" tree.tar.gz
+  requests "$build""file-unpinned" "requires a 'sha256' argument" none
+  # The code can put into the URL what it reads from the project.
+  requests "$build""project" "404" "x?private"
+  # HTTPS alone vouches for the archive of a GitHub commit.
+  requests "$build""github" "github:o/r/$rev has no content hash" none
+  requests "$build""github-flake" "?narHash=" none
+  requests "$build""github-hash" "e2e-one is missing from the signed Nix cache" "$rev.tar.gz" narinfo
+  requests "$build""github-wrong" "SHA-256 mismatch" "$rev.tar.gz"
+  # The ID of a Git commit covers all that is in it.
+  git=(git-upload-pack "refs?service=git-upload-pack")
+  requests "$build""git" "e2e-git-sub-version is missing from the signed Nix cache" git-upload-pack narinfo "refs?service=git-upload-pack"
+  for changed in file folder missing pointer; do
+    requests "$build""git-$changed" "git pack is missing a tree object" "${git[@]}"
+  done
+  requests "$build""git-commit" "git pack does not contain the locked rev" "${git[@]}"
+  requests "$build""git-submodule" "git pack is missing a tree object" "${git[@]}"
+  requests "$build""git-lfs" "lfs" none
+  requests "$build""git-branch" "doesn't fetch unlocked input" none
   # A fixed output is a build, also for evaluation.
   requests "$build""fixed" "fixed is missing from the signed Nix cache" narinfo
   requests "$build""import" "--build-import" none
 done
 rm -rf "$MISE_CACHE_DIR"
 assert_contains "MISE_NIX_LOCAL_BUILDS=0 mise nix eval path:.#tree" "e2e-two"
+
+# A GitHub commit without a hash works if an earlier run recorded it. An evaluation that
+# needed it is never saved, so without the record it is refused again.
+rm -rf "$MISE_CACHE_DIR"
+assert_contains "mise nix eval path:.#github" "e2e-one"
+for build in "${no_build[@]}"; do
+  requests "$build""github" "e2e-one is missing from the signed Nix cache" narinfo
+done
+chmod -R u+w "$MISE_CACHE_DIR/nix-inputs"
+rm -rf "$MISE_CACHE_DIR/nix-inputs"
+for build in "${no_build[@]}"; do
+  requests "$build""github" "has no content hash" none
+done
+
+# mise install and mise exec trust a project with a [flake] themselves, so its code runs.
+printf '[flake]\nshell = "tarball"\n' >mise.toml
+export MISE_TRUSTED_CONFIG_PATHS=/nonexistent
+shell="env -u CI -u GITHUB_ACTIONS -u GITHUB_ACTION MISE_NIX_LOCAL_BUILDS=0"
+rm -rf "$MISE_CACHE_DIR"
+MISE_STATE_DIR="$PWD/../state-env" requests "$shell mise env </dev/null" "not trusted" none
+MISE_STATE_DIR="$PWD/../state-install" requests "$shell MISE_PARANOID=1 mise install </dev/null" "not trusted" none
+for command in install "exec -- true"; do
+  rm -rf "$MISE_CACHE_DIR"
+  MISE_STATE_DIR="$PWD/../state-${command%% *}" requests "$shell mise $command </dev/null" "flake shell" tarball.tar.gz
+done
