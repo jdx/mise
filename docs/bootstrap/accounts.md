@@ -237,6 +237,10 @@ it out and delete the home directory yourself after the user is removed. mise re
 running mise, and the operating system's own checks still apply; for example,
 `groupdel` rejects a group that is still another user's primary group.
 
+On most Linux distributions, `userdel` also removes the group named after the
+user. If you declare that group present, mise creates it again with the same GID
+right after it removes the user.
+
 ## Preview and apply
 
 ```sh

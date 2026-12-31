@@ -203,3 +203,18 @@ assert_succeed "mise bootstrap accounts apply --yes"
 assert_fail "getent passwd $same_name"
 assert_fail "getent group $same_name"
 assert_contains "mise bootstrap accounts apply --yes 2>&1" "already converged"
+
+# A group that is declared present outlives the user of the same name, and
+# keeps its GID.
+assert_succeed "sudo useradd --system --user-group $same_name"
+same_name_gid="$(getent group "$same_name" | cut -d: -f3)"
+cat <<EOF >mise.toml
+[bootstrap.users.$same_name]
+state = "absent"
+
+[bootstrap.groups.$same_name]
+EOF
+assert_succeed "mise bootstrap accounts apply --yes"
+assert_fail "getent passwd $same_name"
+assert "getent group $same_name | cut -d: -f3" "$same_name_gid"
+assert_contains "mise bootstrap accounts apply --yes 2>&1" "already converged"
