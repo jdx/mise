@@ -8,6 +8,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
 
 pub const REVIEW: &str = "__MISE_CONF_D_REVIEW";
+pub static REVIEW_DIR: LazyLock<Option<PathBuf>> =
+    LazyLock::new(|| std::env::var_os(REVIEW).map(PathBuf::from));
+
+/// Only the direct bootstrap child is a review pass. Called before starting
+/// any threads, so commands run by hooks inherit the published selection.
+pub fn take_review_dir() {
+    if REVIEW_DIR.is_some() {
+        mise_util::env::remove_var(REVIEW);
+    }
+}
+
 pub const PULL: &str = "__MISE_SIGNED_PULL";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,7 +116,7 @@ impl Folder {
 }
 
 static ACTIVE: LazyLock<RwLock<Index>> = LazyLock::new(|| {
-    let index = if std::env::var_os(PULL).is_some() || std::env::var_os(REVIEW).is_some() {
+    let index = if std::env::var_os(PULL).is_some() || REVIEW_DIR.is_some() {
         Index::new()
     } else {
         read().unwrap_or_else(|e| {

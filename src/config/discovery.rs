@@ -499,19 +499,16 @@ fn load_config_glob_for_envs(dir: &Path, pattern: &str, environments: &[String])
     // global pass. Merge the same folders here so deduplication keeps
     // their alphabetical position in either pass.
     if let Some((prefix, filename)) = pattern.split_once("/conf.d/*/")
-        && !is_glob_pattern(filename)
         && !super::conf_d::empty()
     {
         let owner = dir.join(prefix);
-        if owner == *dirs::CONFIG && env::MISE_GLOBAL_CONFIG_FILE.is_some() {
-            return paths;
+        if owner != *dirs::CONFIG || env::MISE_GLOBAL_CONFIG_FILE.is_none() {
+            for folder in super::conf_d::folders(&owner, environments) {
+                // Reuse the same filename matching, including escaped
+                // environment names and any-environment glob patterns.
+                paths.extend(config_glob(&folder, filename));
+            }
         }
-        paths.extend(
-            super::conf_d::folders(&owner, environments)
-                .into_iter()
-                .map(|folder| folder.join(filename))
-                .filter(|path| path.is_file()),
-        );
         paths.sort_by(|a, b| {
             a.parent()
                 .and_then(Path::file_name)

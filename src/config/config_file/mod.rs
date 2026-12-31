@@ -1113,7 +1113,9 @@ pub fn config_trust_root(path: &Path) -> PathBuf {
     if settings::is_loaded() && Settings::get().paranoid.config() {
         path.to_path_buf()
     } else {
-        config_root::linked_project(path).unwrap_or_else(|| config_root::config_root(path))
+        config_root::linked_project(path)
+            .or_else(|| config::conf_d::project(path))
+            .unwrap_or_else(|| config_root::config_root(path))
     }
 }
 

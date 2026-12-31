@@ -71,7 +71,8 @@ With [experimental features](/configuration/settings.html#experimental)
 enabled, one bootstrap can use folders from several repositories. Put the
 sources in `~/.config/mise/miserc.toml` for your account, or in a project's
 `.miserc.toml` and run bootstrap from the project root. You can add private
-entries in `miserc.local.toml` or `.miserc.local.toml` respectively.
+entries in `miserc.local.toml` or `.miserc.local.toml` respectively. The
+alternate project location `.config/miserc.toml` also works.
 
 ```toml [~/.config/mise/miserc.toml]
 [env_sets]
@@ -109,6 +110,11 @@ credential helper or SSH. Keep credentials out of URLs. Use a full commit SHA
 for a fixed revision. A plain branch or tag stays at its installed commit until
 `mise bootstrap --update` or a change to the source. A first bootstrap needs Git
 and access to every selected source.
+
+With [paranoid config trust](/paranoid.html), pin every source to a full
+commit SHA. For a project, approve the file declaring the sources with
+`mise trust .miserc.toml` and each snapshot config with `mise trust` using
+the path bootstrap reports. Changing a file invalidates its approval.
 
 - Bootstrap prepares the folders before the package phase and runs the
   combined hooks once. A dry run or plan uses temporary copies. The JSON plan

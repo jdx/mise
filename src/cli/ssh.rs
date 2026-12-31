@@ -85,6 +85,8 @@ pub(crate) struct Ssh {
     repository_preview_directory: Option<PathBuf>,
     #[usage(long, hide = true)]
     global_config_directory: bool,
+    #[usage(long, hide = true)]
+    conf_d_platforms: bool,
     /// Internal `SUDO_ASKPASS` helper of `mise bootstrap remote`: print the
     /// password the controlling mise serves on this socket
     #[usage(long, hide = true, value_name = "SOCKET")]
@@ -105,6 +107,10 @@ impl Ssh {
         }
         if let Some(socket) = self.sudo_askpass {
             return crate::system::remote_sudo::askpass(&socket).await;
+        }
+        if self.conf_d_platforms {
+            miseprintln!("{}", serde_json::to_string(&*crate::env::AUTO_ENV_NAMES)?);
+            return Ok(());
         }
         if self.global_config_directory {
             miseprintln!(

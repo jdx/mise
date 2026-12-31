@@ -247,7 +247,7 @@ fn distro_family(release: &crate::platform::LinuxOsRelease) -> Option<&'static s
 /// explicit environments keep their user-specified (higher) precedence.
 /// These are deliberately not part of MISE_ENV: they do not affect the
 /// `{{ mise_env }}` template variable or MISE_ENV propagation to subprocesses.
-pub(crate) static AUTO_ENV_NAMES: Lazy<Vec<String>> = Lazy::new(|| {
+pub static AUTO_ENV_NAMES: Lazy<Vec<String>> = Lazy::new(|| {
     let enabled =
         auto_env_setting().unwrap_or_else(|| auto_env_default_for_version(&crate::version::V));
     if !enabled {

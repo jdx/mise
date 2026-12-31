@@ -74,10 +74,16 @@ pub fn staged_project_id() -> Option<String> {
 
 pub const CONF_D_PACKAGE: &str = "__MISE_CONF_D_PACKAGE";
 
+/// Prepared by the controller once the target reports its platform.
+#[async_trait::async_trait]
+pub trait FolderSource: Send + Sync + std::fmt::Debug {
+    async fn archive(&self, platforms: Vec<String>) -> Result<tempfile::NamedTempFile>;
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RemoteRunOptions {
     /// One archive of selected conf.d trees per inventory host.
-    pub conf_d: IndexMap<String, std::sync::Arc<tempfile::NamedTempFile>>,
+    pub conf_d: IndexMap<String, std::sync::Arc<dyn FolderSource>>,
     pub relay: Option<mise_util::github_relay::Scope>,
     pub dry_run: bool,
     pub yes: bool,
@@ -912,6 +918,37 @@ struct StagedAccess {
     first_run_grant: bool,
 }
 
+pub(crate) async fn stage_folders(
+    session: &SshSession<'_>,
+    folders: &dyn FolderSource,
+    staging: &str,
+    project: &str,
+    mise: &str,
+    argv: &mut Vec<String>,
+) -> Result<()> {
+    let imports = format!("{staging}/imports");
+    let mut probe = argv.to_vec();
+    probe.extend([
+        mise.into(),
+        "--cd".into(),
+        project.into(),
+        "ssh".into(),
+        "--conf-d-platforms".into(),
+    ]);
+    let args = probe.iter().map(String::as_str).collect::<Vec<_>>();
+    let platforms = session
+        .output_async(&args)
+        .await
+        .wrap_err("the remote mise needs Git conf.d support")?;
+    let archive = folders.archive(serde_json::from_str(&platforms)?).await?;
+    session.output_async(&["mkdir", &imports]).await?;
+    session
+        .status_with_stdin_async(&["tar", "-xzf", "-", "-C", &imports], archive.reopen()?)
+        .await?;
+    argv.push(format!("{CONF_D_PACKAGE}={imports}"));
+    Ok(())
+}
+
 async fn run_staged(
     session: &SshSession<'_>,
     tar: &Path,
@@ -949,13 +986,6 @@ async fn run_staged(
         before.unless_changed(&after)
     });
     let folders = options.conf_d.get(&session.host.name);
-    let imports = format!("{staging}/imports");
-    if let Some(archive) = folders {
-        session.output_async(&["mkdir", &imports]).await?;
-        session
-            .status_with_stdin_async(&["tar", "-xzf", "-", "-C", &imports], archive.reopen()?)
-            .await?;
-    }
     let provisioned =
         provision_mise(session, staging, &project, options.dry_run, artifacts).await?;
     let mise = provisioned.path.clone();
@@ -1068,9 +1098,6 @@ async fn run_staged(
         repository.is_none() || preview_setup,
         sudo_env,
     )?;
-    if folders.is_some() {
-        argv.push(format!("{CONF_D_PACKAGE}={imports}"));
-    }
     argv.extend(provisioned.durable_env());
     #[cfg(unix)]
     let progress = if !options.dry_run {
@@ -1106,6 +1133,17 @@ async fn run_staged(
         if folders.is_none() {
             argv.push(format!("MISE_GLOBAL_CONFIG_FILE={project}/config.toml"));
         }
+    }
+    if let Some(folders) = folders {
+        stage_folders(
+            session,
+            folders.as_ref(),
+            staging,
+            &project,
+            &mise,
+            &mut argv,
+        )
+        .await?;
     }
     #[cfg(unix)]
     if relay.is_some() {

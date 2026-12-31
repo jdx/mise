@@ -36,6 +36,14 @@ export PATH="$PWD/fakebin:$PATH"
 git init -q -b main shared.git
 echo hello >shared.git/editor/profile
 echo unrelated >shared.git/secret
+mkdir shared.git/platform shared.git/personal
+echo '[env]' >shared.git/personal/mise.toml
+printf '#!/bin/sh\necho executable\n' >shared.git/platform/tool
+chmod +x shared.git/platform/tool
+cat >shared.git/platform/mise.toml <<'EOF'
+[dotfiles]
+"~/.platform-test" = { source = "tool", mode = "symlink" }
+EOF
 cat >shared.git/editor/mise.toml <<'EOF'
 [dotfiles]
 "~/.profile-test" = { source = "profile", mode = "symlink" }
@@ -44,11 +52,14 @@ git -C shared.git add .
 git -C shared.git -c user.name=Test -c user.email=test@example.invalid commit -qm first
 echo '[env]' >source/mise.toml
 cat >source/.miserc.toml <<EOF
+auto_env = true
+
 [env_sets]
 laptop = ["work"]
 
 [conf.d]
 editor = { source = "git::file://$PWD/shared.git//editor?ref=main", env = ["work"] }
+platform = { source = "git::file://$PWD/shared.git//platform?ref=main", env = ["unix"] }
 never = { source = "git::file://$PWD/missing.git//unused", env = ["other"] }
 EOF
 run="mise bootstrap remote --host test --source source --remote-env laptop --remote-mise '$binary' --only dotfiles --yes"
@@ -56,8 +67,18 @@ assert_succeed "$run --dry-run"
 assert_fail "test -e remote/.profile-test"
 assert_succeed "$run"
 assert "cat remote/.profile-test" "hello"
+assert "remote/.platform-test" "executable"
 first=$(readlink remote/.profile-test)
 assert_succeed "$run"
 assert "readlink remote/.profile-test" "$first"
 assert_fail "test -e remote/fetched"
 assert_empty 'find remote -name .git -o -name secret'
+
+# A transferred project leaves the account's own source on the host.
+rm remote/bin/git
+mkdir -p remote/.config/mise
+cat >remote/.config/mise/miserc.toml <<EOF
+[conf.d]
+personal = "git::file://$PWD/shared.git//personal?ref=main"
+EOF
+assert_succeed "$run --update --dry-run"

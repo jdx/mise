@@ -198,6 +198,11 @@ cat >>"$source_repo/.miserc.toml" <<EOT
 [conf.d]
 editor = { source = "git::file://$repo//editor?ref=main", env = ["team"] }
 EOT
+cat >>"$source_repo/mise.toml" <<'EOT'
+
+[bootstrap.hooks]
+post-packages = 'mise -E team run --skip-tools version-test > "$HOME/from-hook"'
+EOT
 git -C "$source_repo" commit -qam import
 output="$(answer yn "$review -E team")" && fail "declining fetch did not fail"
 assert_contains_text "$output" 'Fetch conf.d source'
@@ -210,3 +215,4 @@ output="$(answer yyyy "$review -E team")"
 assert_contains_text "$output" "$sha"
 assert "git -C '$repo' show main:editor/version" "second"
 assert "mise --cd '$checkout' -E team run --skip-tools version-test" "first"
+assert "cat ~/from-hook" "first"

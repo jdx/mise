@@ -216,9 +216,6 @@ fn linked_project_with(
     if is_global_config(path) || is_global_task_include_path(path) {
         return None;
     }
-    if let Some(owner) = crate::config::conf_d::project(path) {
-        return Some(owner);
-    }
     if let Some((_, project)) = link_left_through_parent_dir(path) {
         return Some(project);
     }

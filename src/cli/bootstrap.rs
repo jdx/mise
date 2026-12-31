@@ -743,6 +743,16 @@ impl Bootstrap {
             return self.run_from().await;
         }
         if let Some(mut command) = self.command.take() {
+            // The initial SSH account applies just accounts and authorized
+            // keys. Let both see the staged folders without publishing them
+            // into that account's own configuration.
+            let _handover = if matches!(&command, Commands::Accounts(_) | Commands::Ssh(_))
+                && std::env::var_os(system::remote::CONF_D_PACKAGE).is_some()
+            {
+                conf_d::prepare(true, false, self.yes).await?
+            } else {
+                None
+            };
             if self.dry_run {
                 command.inherit_dry_run()?;
             }

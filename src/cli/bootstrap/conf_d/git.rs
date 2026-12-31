@@ -1,6 +1,6 @@
 //! Fetch objects without checking out a repository. Only regular blobs in
 //! the selected tree can become files (no Git hooks, filters or submodules).
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -80,7 +80,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct Fetches(BTreeMap<(String, Option<String>), (tempfile::TempDir, String)>);
 
 impl Fetches {
@@ -92,8 +92,25 @@ impl Fetches {
                 bail!("cannot fetch a conf.d folder offline");
             }
             let repo = tempfile::tempdir()?;
-            git(repo.path(), &["init", "--bare", "-q"])?;
             let reference = source.git_ref.as_deref().unwrap_or("HEAD");
+            // An object ID supplies its format. For branches and tags use
+            // the advertised object ID, independent of init.defaultObjectFormat.
+            let size = if is_sha(reference) {
+                reference.len()
+            } else {
+                let refs = git(
+                    repo.path(),
+                    &["ls-remote", "--", &source.url, "HEAD", reference],
+                )?;
+                let oid = refs.split(|b| *b == b'\t').next().unwrap_or_default();
+                oid.len()
+            };
+            let format = match size {
+                40 => "--object-format=sha1",
+                64 => "--object-format=sha256",
+                _ => bail!("could not determine the Git object format for conf.d"),
+            };
+            git(repo.path(), &["init", "--bare", "-q", format])?;
             git(
                 repo.path(),
                 &[
@@ -132,7 +149,13 @@ fn safe_path(name: &str) -> Result<PathBuf> {
     Ok(name.into())
 }
 
-pub(super) fn export(repo: &Path, commit: &str, folder: &str, dest: &Path) -> Result<()> {
+pub(super) fn export(
+    repo: &Path,
+    commit: &str,
+    folder: &str,
+    dest: &Path,
+) -> Result<BTreeSet<String>> {
+    let mut executables = BTreeSet::new();
     let tree = format!("{commit}:{folder}");
     let files = git(repo, &["ls-tree", "-rlz", &tree])?;
     let mut total = 0u64;
@@ -157,13 +180,9 @@ pub(super) fn export(repo: &Path, commit: &str, folder: &str, dest: &Path) -> Re
         let bytes = git(repo, &["cat-file", "blob", oid])?;
         use std::io::Write;
         fs::File::create_new(&path)?.write_all(&bytes)?;
-        #[cfg(unix)]
         if *mode == "100755" {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            executables.insert(name.to_owned());
         }
-        #[cfg(not(unix))]
-        let _ = mode;
     }
-    Ok(())
+    Ok(executables)
 }

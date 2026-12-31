@@ -813,7 +813,7 @@ impl BootstrapRemote {
             None
         };
         let hosts = selected.values().collect::<Vec<_>>();
-        options.conf_d = super::conf_d::archives(&hosts, repository.as_ref(), self.yes).await?;
+        options.conf_d = super::conf_d::archives(&hosts, repository.as_ref(), self.yes)?;
         let several = hosts.len() > 1;
         if let Some(size) = batch_size {
             let names = hosts

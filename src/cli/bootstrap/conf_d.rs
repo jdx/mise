@@ -4,7 +4,7 @@
 mod git;
 mod remote;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +33,8 @@ struct Declaration {
     source: String,
     #[serde(default)]
     env: Vec<String>,
+    #[serde(skip)]
+    manifest: PathBuf,
 }
 type Declarations = BTreeMap<String, Declaration>;
 
@@ -72,10 +74,10 @@ fn declarations(
     let mut result = Declarations::new();
     let mut defaults = vec![];
     let mut sets = BTreeMap::new();
-    let files = if global {
-        ["miserc.toml", "miserc.local.toml"]
+    let files: &[&str] = if global {
+        &["miserc.toml", "miserc.local.toml"]
     } else {
-        [".miserc.toml", ".miserc.local.toml"]
+        &[".config/miserc.toml", ".miserc.toml", ".miserc.local.toml"]
     };
     for filename in files {
         let path = dir.join(filename);
@@ -105,13 +107,15 @@ fn declarations(
         }
         sets.extend(manifest.env_sets);
         for (name, entry) in manifest.conf.d {
-            let declaration = match entry {
+            let mut declaration = match entry {
                 Entry::Short(source) => Declaration {
                     source,
                     env: vec![],
+                    manifest: PathBuf::new(),
                 },
                 Entry::Long(d) => d,
             };
+            declaration.manifest = path.clone();
             if !conf_d::valid_name(&name)
                 || result.keys().any(|other| other.eq_ignore_ascii_case(&name))
             {
@@ -137,7 +141,10 @@ fn declarations(
     Ok((result, envs))
 }
 
-fn digest(dir: &Path) -> Result<String> {
+/// A package carries Git's executable bits, even from a Windows controller.
+/// Restore those bits only in scratch space. Installed snapshots are always
+/// checked using the permissions on disk, without modifying them.
+fn digest(dir: &Path, git_modes: Option<&BTreeSet<String>>) -> Result<String> {
     let mut hash = blake3::Hasher::new();
     let mut config = false;
     for item in walkdir::WalkDir::new(dir)
@@ -170,10 +177,19 @@ fn digest(dir: &Path) -> Result<String> {
         }
         hash.update(name.as_bytes()).update(&[0]);
         #[cfg(unix)]
-        {
-            use walkdir::os::unix::PermissionsExt;
-            hash.update(&[u8::from(item.metadata()?.permissions().mode() & 0o111 != 0)]);
-        }
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            let actual = fs::metadata(item.path())?.permissions().mode() & 0o111 != 0;
+            let expected = git_modes.map_or(actual, |m| m.contains(&name));
+            if expected != actual {
+                let mode = if expected { 0o755 } else { 0o644 };
+                fs::set_permissions(item.path(), fs::Permissions::from_mode(mode))?;
+            }
+            expected
+        };
+        #[cfg(not(unix))]
+        let executable = git_modes.is_some_and(|m| m.contains(&name));
+        hash.update(&[u8::from(executable)]);
         hash.update(hash::file_hash_blake3(item.path(), None)?.as_bytes());
     }
     if !config {
@@ -186,7 +202,7 @@ fn digest(dir: &Path) -> Result<String> {
 }
 
 fn verify(dir: &Path, expected: &str) -> Result<()> {
-    if digest(dir).ok().as_deref() != Some(expected) {
+    if digest(dir, None).ok().as_deref() != Some(expected) {
         bail!(
             "conf.d snapshot {} is missing or locally modified; save the edits and restore it before continuing",
             dir.display()
@@ -197,6 +213,7 @@ fn verify(dir: &Path, expected: &str) -> Result<()> {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Pin {
+    executables: BTreeSet<String>,
     commit: String,
     digest: String,
 }
@@ -237,7 +254,9 @@ impl Package {
     ) -> Result<Pin> {
         if let Some(pin) = self.pins.get(source) {
             git::validate_commit(&git::parse(source)?, &pin.commit)?;
-            verify(&self.tree(source), &pin.digest)?;
+            if digest(&self.tree(source), Some(&pin.executables))? != pin.digest {
+                bail!("conf.d source changed in transit or after review: {source}");
+            }
             return Ok(pin.clone());
         }
         if self.sealed {
@@ -254,11 +273,12 @@ impl Package {
             .resolve(&git)
             .wrap_err_with(|| format!("fetching {source}"))?;
         let dest = self.tree(source);
-        git::export(repo, commit, &git.path, &dest)
+        let executables = git::export(repo, commit, &git.path, &dest)
             .wrap_err_with(|| format!("exporting {source}"))?;
         let pin = Pin {
             commit: commit.to_owned(),
-            digest: digest(&dest)?,
+            digest: digest(&dest, Some(&executables))?,
+            executables,
         };
         if review {
             let signature = super::review::signature(&git.url, commit).await;
@@ -310,8 +330,21 @@ impl Request {
         })
     }
     fn validate(&self, old: &Folders) -> Result<()> {
-        if !self.global && !config_file::is_trusted(self.owner.parent().unwrap()) {
-            bail!("trust the project before preparing its conf.d sources")
+        if !self.global {
+            if Settings::get().paranoid.config() {
+                // A directory cannot have a content-bound approval. Check
+                // the actual files that requested these pinned sources.
+                for d in self.declarations.values() {
+                    if !config_file::is_trusted(&d.manifest) {
+                        bail!(
+                            "approve the source list with `mise trust {}` before preparing its conf.d sources",
+                            d.manifest.display()
+                        )
+                    }
+                }
+            } else if !config_file::is_trusted(self.owner.parent().unwrap()) {
+                bail!("trust the project before preparing its conf.d sources")
+            }
         }
         for (name, f) in old {
             if !conf_d::valid_name(name) {
@@ -333,6 +366,9 @@ impl Request {
 }
 
 struct Preparation {
+    // A transferred project does not supply the target account's own
+    // global declarations. Keep that scope independent of the package.
+    target_global: Option<Package>,
     package: Package,
     fetches: git::Fetches,
     yes: bool,
@@ -366,19 +402,23 @@ impl Preparation {
                 }
                 continue;
             }
-            let pin = self
-                .package
+            let package = if request.global {
+                self.target_global.as_mut().unwrap_or(&mut self.package)
+            } else {
+                &mut self.package
+            };
+            let pin = package
                 .resolve(&mut self.fetches, &d.source, self.yes, self.review)
                 .await?;
             let f = Folder {
                 source: d.source.clone(),
                 env: d.env.clone(),
                 commit: pin.commit,
-                digest: pin.digest,
+                digest: digest(&package.tree(&d.source), None)?,
                 preview: self.dry_run.then(|| self.scratch.path().join("preview")),
             };
             info!("conf.d/{name}: {} at {}", f.source, f.commit);
-            self.package.materialize(&request.owner, name, &f)?;
+            package.materialize(&request.owner, name, &f)?;
             next.insert(name.clone(), f);
         }
         for name in old.keys().filter(|name| !next.contains_key(*name)) {
@@ -402,7 +442,7 @@ pub(super) async fn prepare(dry_run: bool, update: bool, yes: bool) -> Result<Op
     }
     let cwd = std::env::current_dir()?;
     let received = std::env::var_os(crate::system::remote::CONF_D_PACKAGE).map(PathBuf::from);
-    let review = std::env::var_os(REVIEW).map(PathBuf::from);
+    let review = conf_d::REVIEW_DIR.clone();
     let mut requests = vec![];
     if crate::env::MISE_GLOBAL_CONFIG_FILE.is_none() {
         requests.push(Request::read(&dirs::CONFIG, true)?);
@@ -450,11 +490,17 @@ pub(super) async fn prepare(dry_run: bool, update: bool, yes: bool) -> Result<Op
         r.validate(index.get(&r.owner).unwrap_or(&Folders::new()))?;
     }
     let scratch = tempfile::tempdir()?;
+    let target_global = if received.is_some() && cwd != *dirs::CONFIG {
+        Some(Package::new(scratch.path().join("global"), false)?)
+    } else {
+        None
+    };
     let sealed = received.is_some() || (review.is_some() && !dry_run);
     let dir = received
         .or_else(|| review.clone())
         .unwrap_or_else(|| scratch.path().to_owned());
     let mut prep = Preparation {
+        target_global,
         package: Package::new(dir, sealed)?,
         fetches: git::Fetches::default(),
         yes: yes && review.is_none(),

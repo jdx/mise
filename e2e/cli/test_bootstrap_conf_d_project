@@ -13,8 +13,13 @@ run = "cat message"
 [env]
 TOOLS_ROOT = "{{ config_root }}"
 EOF
+echo '[env]
+PROJECT_ROLE = "enabled"' >folder.git/tools/mise.dev.toml
+echo '[env]
+BRACKETED_ROLE = "enabled"' >'folder.git/tools/mise.qa[1].toml'
 git -C folder.git add .
 git -C folder.git commit -qm initial
+sha=$(git -C folder.git rev-parse HEAD)
 echo '[env]' >project/mise.toml
 cat >project/.miserc.toml <<EOF
 [conf.d]
@@ -31,6 +36,9 @@ assert_succeed "$run"
 assert "mise --cd project run --skip-tools greet" "hello"
 assert_contains "mise --cd project env -s bash" "/conf.d/tools"
 assert_not_contains "mise config ls" "/conf.d/tools"
+assert_contains "mise --cd project -E dev env -s bash" "PROJECT_ROLE=enabled"
+assert_not_contains "mise --cd project env -s bash" "PROJECT_ROLE=enabled"
+assert_contains "mise --cd project -E 'qa[1]' env -s bash" "BRACKETED_ROLE=enabled"
 mkdir -p project/child
 assert "mise --cd project/child run --skip-tools greet" "hello"
 echo "Tools = 'git::file://$PWD/folder.git//tools'" >>project/.miserc.toml
@@ -59,3 +67,36 @@ assert "mise --cd project run --skip-tools greet" "hello"
 rm project/.miserc.toml
 assert_succeed "$run"
 assert_not_contains "mise --cd project config ls" "/conf.d/tools"
+
+# The source can use a different object format from git init's default.
+if git init -q -b main --object-format=sha256 sha256.git 2>/dev/null; then
+  mkdir sha256.git/tools
+  echo '[env]
+OTHER_FORMAT = "yes"' >sha256.git/tools/mise.toml
+  git -C sha256.git add .
+  git -C sha256.git -c user.email=test@example.invalid -c user.name=Test commit -qm first
+  echo "[conf.d]
+other = 'git::file://$PWD/sha256.git//tools?ref=main'" >project/.miserc.toml
+  assert_succeed "$run"
+  assert_contains "mise --cd project env -s bash" "OTHER_FORMAT=yes"
+fi
+
+# The alternate project miserc can hold its own content-bound approval.
+mkdir -p secure/.config
+echo '[env]' >secure/mise.toml
+cat >secure/.config/miserc.toml <<EOF
+[conf.d]
+pinned = "git::file://$PWD/folder.git//tools?ref=$sha"
+EOF
+export MISE_TRUSTED_CONFIG_PATHS="" MISE_PARANOID=config
+assert_succeed 'mise trust secure/mise.toml'
+assert_fail "mise --cd secure bootstrap --yes --only packages" "approve the source list"
+assert_succeed 'mise trust secure/.config/miserc.toml'
+# Each snapshot config also requires an approval for its bytes.
+assert_fail "mise --cd secure bootstrap --yes --only packages" "not trusted"
+snapshot=$(find "$MISE_DATA_DIR/conf-d" -path '*/pinned/mise.toml' | head -1)
+assert_succeed "mise trust '$snapshot'"
+assert_succeed "mise --cd secure bootstrap --yes --only packages"
+assert_contains "mise --cd secure env -s bash" "conf.d/pinned"
+echo '# changed' >>secure/.config/miserc.toml
+assert_fail "mise --cd secure bootstrap --yes --only packages" "approve the source list"

@@ -138,8 +138,11 @@ These rules decide each host's final settings:
   experimental features on both ends. The controller reads the source's
   static miserc files and exports only the folders selected for each host.
   Set `mise_env` or `--remote-env` explicitly for roles known only to the host.
-  The target receives the selected files and revisions without the Git
-  checkout or the controller's credentials.
+  The target reports its automatic platform environments. The controller
+  sends the selected files and revisions without the Git checkout or its
+  credentials. With `--initial-user`, the account and authorized key steps
+  can also use those folders. The target account handles its own global
+  sources separately when you send a project.
 - mise checks only the hosts you select, and it checks all of them, with
   command-line overrides applied, before it opens any connection. A stale entry
   you did not select does not block a run, and an invalid selected one cannot
