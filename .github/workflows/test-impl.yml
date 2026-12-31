@@ -390,6 +390,12 @@ jobs:
       # .config/nextest.toml); the Namespace runner keeps the strict 1s.
       NEXTEST_PROFILE: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && 'ci-self-hosted-mac' || (inputs.trusted && 'ci' || 'ci-shared') }}
     steps:
+      # Another machine can take the job when `check-runner` is a label it shares.
+      - name: Confirm the machine of a runner check
+        if: inputs.check-job != '' && runner.name != inputs.check-runner
+        run: |
+          echo "This job did not run on the requested runner. Pass the runner's own name."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -815,6 +821,12 @@ jobs:
       MBX_TARGET_VIEWS: "0"
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C link-arg=/STACK:8000000 -C target-feature=+crt-static -D warnings
     steps:
+      # Another machine can take the job when `check-runner` is a label it shares.
+      - name: Confirm the machine of a runner check
+        if: inputs.check-job != '' && runner.name != inputs.check-runner
+        run: |
+          echo "This job did not run on the requested runner. Pass the runner's own name."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
