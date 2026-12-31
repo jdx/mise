@@ -24,8 +24,10 @@ tokio::task_local! {
 pub(crate) struct PreparationBatch {
     tasks: Mutex<JoinSet<(crate::toolset::ToolRequest, Result<()>)>>,
     pending: Mutex<Vec<(Arc<Config>, ToolVersion)>>,
-    requests: Mutex<HashMap<tokio::task::Id, crate::toolset::ToolRequest>>,
+    requests:
+        Mutex<HashMap<tokio::task::Id, (crate::toolset::ToolRequest, tokio::task::AbortHandle)>>,
     snapshots: Mutex<BTreeMap<PathBuf, InstallSnapshot>>,
+    cancelled: Mutex<Vec<crate::toolset::ToolRequest>>,
 }
 
 struct InstallSnapshot {
@@ -76,8 +78,22 @@ impl PreparationBatch {
             let result = prepare_install(&config, &tv).await;
             (tv.request, result)
         });
-        self.requests.lock().unwrap().insert(handle.id(), request);
+        let task = (request, handle.clone());
+        self.requests.lock().unwrap().insert(handle.id(), task);
         Ok(())
+    }
+
+    /// Stop preparing the entries of `request`, as its install failed. No lockfile is written
+    /// then, and what is wrong with the tool is mostly the same on every platform, so going on
+    /// would only delay the error and say it twice.
+    pub(crate) fn cancel(&self, request: &crate::toolset::ToolRequest) {
+        (self.pending.lock().unwrap()).retain(|(_, tv)| tv.request != *request);
+        for (prepared, task) in self.requests.lock().unwrap().values() {
+            if prepared == request {
+                task.abort();
+            }
+        }
+        self.cancelled.lock().unwrap().push(request.clone());
     }
 
     pub(crate) async fn finish(&self) -> Vec<(crate::toolset::ToolRequest, jdx_err::Report)> {
@@ -85,6 +101,7 @@ impl PreparationBatch {
         let mut errors = Vec::new();
         let mut requests = std::mem::take(&mut *self.requests.lock().unwrap());
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        let cancelled = std::mem::take(&mut *self.cancelled.lock().unwrap());
         for (config, tv) in pending {
             if let Err(error) = prepare_install(&config, &tv).await {
                 errors.push((tv.request, error));
@@ -92,10 +109,13 @@ impl PreparationBatch {
         }
         while let Some(result) = tasks.join_next().await {
             match result {
+                // The install says why.
+                Ok((request, _)) if cancelled.contains(&request) => {}
+                Err(error) if error.is_cancelled() => {}
                 Ok((request, Err(error))) => errors.push((request, error)),
                 Err(error) => {
                     record_install_failure();
-                    if let Some(request) = requests.remove(&error.id()) {
+                    if let Some((request, _)) = requests.remove(&error.id()) {
                         errors.push((request, err!("lockfile preparation failed: {error}")));
                     }
                 }
@@ -3434,6 +3454,44 @@ mod tests {
         )
         .unwrap();
         (ba, ToolVersion::new(request, "1.0".into()))
+    }
+
+    /// A failed install ends the preparation of its tool, and its error is the only one, also
+    /// if the preparation failed first. Other tools' preparations go on.
+    #[tokio::test]
+    async fn a_failed_install_cancels_only_the_preparation_of_its_tool() {
+        let request = |version: &str| {
+            let ba = Arc::new(BackendArg::new(
+                "fixture".into(),
+                Some("http:fixture".into()),
+            ));
+            ToolRequest::new(ba, version, ToolSource::Argument).unwrap()
+        };
+        let batch = PreparationBatch::default();
+        let spawn = |request: ToolRequest, waits: bool| {
+            let prepared = request.clone();
+            let handle = batch.tasks.lock().unwrap().spawn(async move {
+                if waits {
+                    std::future::pending::<()>().await;
+                }
+                (prepared, Err(err!("no entry")))
+            });
+            let task = (request, handle.clone());
+            batch.requests.lock().unwrap().insert(handle.id(), task);
+        };
+        spawn(request("1"), true);
+        spawn(request("2"), false);
+        spawn(request("3"), false);
+        tokio::task::yield_now().await;
+        batch.cancel(&request("1"));
+        batch.cancel(&request("2"));
+        let failed = batch.finish().await;
+        let failed: Vec<_> = failed
+            .iter()
+            .map(|(request, _)| request.version())
+            .collect();
+        assert_eq!(failed, ["3"]);
+        forget_install_failure();
     }
 
     fn previous() -> Lockfile {
