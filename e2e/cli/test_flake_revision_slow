@@ -30,7 +30,8 @@ shells=$(
         names = pkgs.mkShell { SAYS = if builtins.elem "rev" (builtins.attrNames self.sourceInfo) then "clean" else "changed"; };
 NIX
 )
-awk -v shells="$shells" '{ print } /devShells\..* = \{/ { print shells }' flake.nix >../flake.nix
+# macOS's awk takes no line breaks in -v.
+shells="$shells" awk '{ print } /devShells\..* = \{/ { print ENVIRON["shells"] }' flake.nix >../flake.nix
 cp ../flake.nix flake.nix
 echo one >README
 git add .
