@@ -74,3 +74,26 @@ refuses() {
 
 # shown PATH: as a message has it.
 shown() { echo "${1/#$HOME/\~}"; }
+
+# What the tests of settings write and expect.
+private='GOPRIVATE = "github.com/google/*"'
+empty='GOPRIVATE = ""'
+env_of() { printf '[env]\n%s\n' "$1"; }
+says() { echo "GOPRIVATE in $(shown "$1") says that the Go module $module@$version is private"; }
+
+# asks TEXT [COMMAND...]: nothing is sent, since TEXT could have Go settings that mise doesn't
+# see. The user's own GOPRIVATE settles that, also `none`. It needs golang.org in proxy/refused.
+sent() {
+  local output
+  : >proxy/requests
+  output=$(cd project && eval "$1" 2>&1 </dev/null) && fail "'$1' got a module: $output"
+  grep -q "proxy.golang.org" proxy/requests || fail "'$1' asked for no module: $output"
+  : >proxy/requests
+}
+asks() {
+  refuses "$2" "$1" "mise nix build"
+  refuses "$2" "Or set GOPRIVATE yourself" "mise nix build"
+  sent "$2 GOPRIVATE=none mise nix build"
+}
+# unreadable FILE PREFIX: a named setting that mise can't read stops it, whatever the user has.
+unreadable() { refuses "$2 GOPRIVATE=none" "mise can't tell what GOPRIVATE in $(shown "$1") is" "mise nix build"; }
