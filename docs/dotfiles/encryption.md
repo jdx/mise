@@ -258,8 +258,8 @@ allow_secret_values = ["ctx7_api_key"]
 
 The scan then ignores that value where it is a whole value, not a key name or
 part of a longer value. In a code span of a Markdown file (`.md`,
-`.markdown`) that is on one line, with only punctuation between it and the next
-space, the value ends at the closing backtick, so list `host+tpm2` for a note that says `--with-key=host+tpm2`. A line that also holds another suspicious value is
+`.markdown`) that is on one line, with nothing but `,.;:!?)]|*` between it and
+the next space, the value ends at the closing backtick, so list `host+tpm2` for a note that says `--with-key=host+tpm2`. A line that also holds another suspicious value is
 still refused, and the encryption check still runs.
 
 When a vendored or generated file triggers false positives, exempt its path
