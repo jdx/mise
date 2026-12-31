@@ -73,8 +73,9 @@ const LIBRARY_PATHS: &[&str] = &[
 ];
 
 /// Variables with which the start-up of a language runs code from a place that nobody
-/// checked, so that they would get around the check of [LIBRARY_PATHS]. jdix doesn't list
-/// them. A `python3.withPackages` or a `bundlerEnv` of nixpkgs sets what it needs of these in
+/// checked, so that they would get around the check of [LIBRARY_PATHS]. So do those that
+/// make a tool which comes with the language run a file, or name the pager, editor or
+/// browser of only that language. jdix doesn't list them. A `python3.withPackages` or a `bundlerEnv` of nixpkgs sets what it needs of these in
 /// its own programs, not in the shell.
 const LANGUAGE_STARTUP: &[&str] = &[
     // The `sitecustomize` of nixpkgs' Python runs the `.pth` files in the first and takes
@@ -91,22 +92,60 @@ const LANGUAGE_STARTUP: &[&str] = &[
     // any other module.
     "_PYTHON_SYSCONFIGDATA_PATH",
     "_PYTHON_PROJECT_BASE",
+    // A debug build of Python imports it before anything else.
+    "PYTHON_PRESITE",
     // On macOS, the virtual environment that Python starts in.
     "PYTHONEXECUTABLE",
     "__PYVENV_LAUNCHER__",
     // Adds the working directory to where Perl looks for modules.
     "PERL_USE_UNSAFE_INC",
+    // Options of `perl -d`, which can name a command, and of `perldoc`, and its pagers.
+    "PERLDB_OPTS",
+    "PERLDOC",
+    "PERLDOC_PAGER",
+    "PERLDOC_SRC_PAGER",
     // RubyGems loads the first at every start of Ruby, the second in Bundler's program, and
     // runs the third, a Gemfile, in every gem's program.
     "BUNDLER_SETUP",
     "BUNDLE_BIN_PATH",
     "RUBYGEMS_GEMDEPS",
+    // The config of RubyGems can name another place for gems, whose plugins `gem` runs. irb
+    // runs the second as it starts.
+    "GEMRC",
+    "IRBRC",
+    // Where `ruby -S` finds programs, and Rake its tasks. The debugger runs the commands.
+    "RUBYPATH",
+    "RAKEOPT",
+    "RAKE_SYSTEM",
+    "RUBY_DEBUG_COMMANDS",
+    "RUBY_DEBUG_INIT_SCRIPT",
+    "RUBY_DEBUG_OPT",
+    "RI_PAGER",
+    "RUBY_PAGER",
+    // Node runs the compiled code there instead of the module it belongs to.
+    "NODE_COMPILE_CACHE",
     // The start script of R sources a file below the first and puts the next two into
     // `LD_LIBRARY_PATH`. `Rscript` starts the R in the last.
     "R_ARCH",
     "R_JAVA_LD_LIBRARY_PATH",
     "R_LD_LIBRARY_PATH",
     "RHOME",
+    // R runs the file at every start, even with `--vanilla`.
+    "R_TESTS",
+    // As `R_DEFAULT_PACKAGES` and `R_ENVIRON` in jdix's list, for `Rscript` and `R CMD`.
+    "R_SCRIPT_DEFAULT_PACKAGES",
+    "R_BUILD_ENVIRON",
+    "R_CHECK_ENVIRON",
+    // Makefiles for each package that R compiles.
+    "R_MAKEVARS_SITE",
+    "R_MAKEVARS_USER",
+    "R_BROWSER",
+    "R_PDFVIEWER",
+    // Options of `javac`, which can name a processor to run, and of the JVM that writes an
+    // AOT cache.
+    "JDK_AOT_VM_OPTIONS",
+    "JDK_JAVAC_OPTIONS",
+    "JSHELLEDITOR",
 ];
 
 /// The directories mise keeps its config, trust records and tools under.
@@ -812,18 +851,32 @@ mod tests {
     #[test]
     fn startup_code_of_a_language_needs_the_hook() {
         let mut layer = layer();
+        // By name, so that none can get lost from the list.
+        for name in [
+            "R_TESTS",
+            "IRBRC",
+            "GEMRC",
+            "NODE_COMPILE_CACHE",
+            "NIX_PYTHONPATH",
+        ] {
+            assert!(LANGUAGE_STARTUP.contains(&name), "{name}");
+        }
         for name in LANGUAGE_STARTUP {
             assert!(needs_hook(name, "1"), "{name}");
             // In a package of the shell or not: nothing checks what it leads to.
             layer.variables.insert(name.to_string(), "/s/go".into());
         }
-        // What the setup hook of nixpkgs' Python and a compiler's set in ordinary shells.
+        // What the setup hooks of nixpkgs set in ordinary shells.
         let ordinary = [
             "PYTHONNOUSERSITE",
             "PYTHONHASHSEED",
             "DETERMINISTIC_BUILD",
             "CC",
             "_PYTHON_SYSCONFIGDATA_NAME",
+            "CLASSPATH",
+            "JAVA_HOME",
+            "NODE_PATH",
+            "TCLLIBPATH",
         ];
         for name in ordinary {
             layer.variables.insert(name.into(), "1".into());

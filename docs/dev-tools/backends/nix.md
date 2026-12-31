@@ -639,9 +639,9 @@ missing tools, because [`auto_install`](/configuration/settings.html#auto_instal
 is off or because they run through a shim, behave like the prompt.
 
 **mise runs none of the flake's code on entry.** It does nothing with the flake
-before the project is trusted, and doesn't run the `shellHook`. It leaves out variables
-and functions that make programs load code, such as `BASH_ENV`, `PAGER`, and
-`LD_PRELOAD`, and lists them when it prepares the shell and when you enter the
+before the project is trusted, and doesn't run the `shellHook`. It leaves out the
+variables and functions it knows to make programs load code, such as `BASH_ENV`, `PAGER`,
+and `LD_PRELOAD`, and applies any other. It lists what it left out when it prepares the shell and when you enter the
 project. The variables for libraries, explained next, are an exception: programs that
 you or your prompt start can load the shell's packages through them. To run the hook,
 ask for it for one command with [`mise exec --flake --hook`](#flake-layer).
