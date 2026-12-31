@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+
+# A directory entry that changes from `symlink` to `copy` gets a real directory:
+# the link to the source made every file look copied already, while an edit of
+# the source still changed the live files.
+
+entry() {
+  cat <<EOF2 >mise.toml
+[dotfiles]
+"~/out" = { source = "tree", mode = "$1" }
+EOF2
+}
+
+reset() {
+  rm -rf "$HOME/out" tree elsewhere
+  mkdir -p tree/sub tree/other elsewhere
+  echo first >tree/config
+  echo nested >tree/sub/f
+  echo other >tree/other/f
+}
+
+assert_source_intact() {
+  assert "cat tree/config tree/sub/f tree/other/f" "first
+nested
+other"
+  assert "find tree -type l" ""
+  assert "find tree -type f | wc -l | tr -d ' '" "3"
+}
+
+reset
+entry symlink
+assert_succeed "mise dot apply --yes"
+assert "readlink ~/out" "$PWD/tree"
+
+entry copy
+# nothing says that it is applied before it is
+assert_contains "mise dot status" "~/out is a symlink where a directory belongs"
+assert_contains "mise dot status --json ~/out" '"state": "differs"'
+assert_contains "mise dot diff" "~/out is a symlink where a directory belongs"
+assert_contains "mise dot apply --dry-run" "replace symlink ~/out with a directory"
+assert "readlink ~/out" "$PWD/tree"
+# the user is not asked for --force: only the link goes
+assert_succeed "mise dot apply --yes"
+assert_fail "test -L ~/out"
+assert "cat ~/out/config ~/out/sub/f" "first
+nested"
+assert_source_intact
+assert_contains "mise dot status --json ~/out" '"state": "applied"'
+assert_contains "mise dot apply --yes 2>&1" "all files are applied"
+echo second >tree/config
+assert "cat ~/out/config" "first"
+echo first >tree/config
+# mise made the directory, so it goes with the files
+assert_succeed "mise dot unapply --yes ~/out"
+assert_fail "test -e ~/out"
+assert_source_intact
+
+# the same with --force, and for one file of the entry: the directory gets the others too
+for args in "--force" "$HOME/out/config"; do
+  reset
+  ln -s "$PWD/tree" "$HOME/out"
+  assert_succeed "mise dot apply --yes $args"
+  assert_fail "test -L ~/out"
+  assert "cat ~/out/config ~/out/sub/f" "first
+nested"
+  assert_source_intact
+done
+
+# unapply before the apply does not reach through the link
+reset
+ln -s "$PWD/tree" "$HOME/out"
+assert_fail "mise dot unapply --yes ~/out" "use --force"
+assert_source_intact
+assert_succeed "mise dot unapply --yes --force ~/out"
+assert_fail "test -L ~/out"
+assert_source_intact
+
+# a directory in the target that is a link to its place in the source
+reset
+mkdir "$HOME/out"
+ln -s "$PWD/tree/sub" "$HOME/out/sub"
+assert_contains "mise dot apply --dry-run" "replace symlink ~/out/sub with a directory"
+assert_succeed "mise dot unapply --yes ~/out"
+assert_source_intact
+mkdir -p "$HOME/out"
+[[ -L "$HOME/out/sub" ]] || ln -s "$PWD/tree/sub" "$HOME/out/sub"
+assert_succeed "mise dot apply --yes"
+assert_fail "test -L ~/out/sub"
+assert "cat ~/out/sub/f" "nested"
+assert_source_intact
+
+# one to another place in the source is refused, even with --force: the copy
+# would change what is there
+reset
+mkdir "$HOME/out"
+ln -s "$PWD/tree/other" "$HOME/out/sub"
+assert_contains "mise dot status 2>&1 || true" "not to the directory that belongs there"
+assert_fail "mise dot apply --yes --force" "remove it so mise can copy the files beneath it"
+assert "readlink ~/out/sub" "$PWD/tree/other"
+assert_source_intact
+
+# a link that leads somewhere else is the user's: it stays
+reset
+ln -s "$PWD/elsewhere" "$HOME/out"
+assert_not_contains "mise dot apply --dry-run" "replace symlink"
+assert_succeed "mise dot apply --yes"
+assert "readlink ~/out" "$PWD/elsewhere"
+assert "cat elsewhere/config" "first"
+assert_source_intact
+
+# so does a link above the target
+reset
+mkdir elsewhere/parent
+rm -rf "$HOME/parent"
+ln -s "$PWD/elsewhere/parent" "$HOME/parent"
+sed "s|~/out|~/parent/out|" mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+ln -s "$PWD/tree" elsewhere/parent/out
+assert_succeed "mise dot apply --yes"
+assert "readlink ~/parent" "$PWD/elsewhere/parent"
+assert_fail "test -L ~/parent/out"
+assert "cat elsewhere/parent/out/config" "first"
+assert_source_intact
+
+# `symlink` to `symlink-each`
+reset
+entry symlink
+assert_succeed "mise dot apply --yes"
+entry symlink-each
+assert_contains "mise dot status --json ~/out" '"state": "differs"'
+assert_succeed "mise dot apply --yes"
+assert_fail "test -L ~/out"
+assert "readlink ~/out/config" "$PWD/tree/config"
+assert "readlink ~/out/sub/f" "$PWD/tree/sub/f"
+assert_source_intact
+# and on to `copy`
+entry copy
+assert_succeed "mise dot apply --yes"
+assert "find ~/out -type l" ""
+assert "cat ~/out/config ~/out/sub/f" "first
+nested"
+assert_source_intact
+
+# a group that copies a package an entry linked before
+reset
+cat <<EOF2 >mise.toml
+[settings]
+dotfiles.root = "{{ config_root }}"
+
+[dotfiles]
+"~/out/sub" = { source = "tree/sub", mode = "symlink" }
+EOF2
+assert_succeed "mise dot apply --yes"
+assert "readlink ~/out/sub" "$PWD/tree/sub"
+cat <<EOF2 >mise.toml
+[settings]
+dotfiles.root = "{{ config_root }}"
+
+[dotfile_groups.tree]
+target = "~/out"
+mode = "copy"
+EOF2
+assert_contains "mise dot status" "~/out/sub is a symlink where a directory belongs"
+assert_succeed "mise dot apply --yes"
+assert_fail "test -L ~/out/sub"
+assert "cat ~/out/config ~/out/sub/f" "first
+nested"
+assert_source_intact
+assert_not_contains "mise dot status" "differs"
+
+# undo brings the link back, and the next apply replaces it again
+if command -v git >/dev/null; then
+  export MISE_HISTORY_NOTIFY=false
+  reset
+  entry symlink
+  assert_succeed "mise dot track ~/out"
+  assert_succeed "mise dot apply --yes"
+  entry copy
+  assert_succeed "mise dot apply --yes"
+  assert_fail "test -L ~/out"
+  assert_succeed "mise dot undo --yes"
+  assert "readlink ~/out" "$PWD/tree"
+  assert_source_intact
+  assert_succeed "mise dot apply --yes"
+  assert_fail "test -L ~/out"
+  assert_source_intact
+fi

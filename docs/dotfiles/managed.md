@@ -189,8 +189,11 @@ an error.
 
 When mise made such a link and an entry now places a file beneath it, apply
 replaces the link with a directory first, so the file does not land where the
-link leads. A directory link you made yourself stays,
-and files are written through it.
+link leads. It does the same with a link to the directory being copied, such as
+the one left when you change an entry from `symlink` to `copy`, whoever made it.
+The source keeps its files. A link to any other part of the source stops the
+apply until you remove it. A directory link you made yourself that leads
+somewhere else stays, and files are written through it.
 
 ::: warning Copies do not flow back
 Applying a `copy` entry overwrites changes made directly to the target. Save
