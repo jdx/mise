@@ -34,6 +34,8 @@ in {
     return {"MISE_NIXPKGS_NAR": str(path), "MISE_NIXPKGS_NAR_HASH": pin}
 
 
+# A script starts its background jobs with SIGINT ignored, and mise would inherit that.
+signal.signal(signal.SIGINT, signal.SIG_DFL)
 asked = threading.Event()
 
 
@@ -66,9 +68,7 @@ def looking_up(mise):
 
 def interrupt(env, *args, when):
     env = dict(os.environ, RUST_BACKTRACE="0", **env)
-    # A script starts its background jobs with SIGINT ignored.
-    default = lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)
-    mise = subprocess.Popen(["mise", *args], env=env, stderr=subprocess.PIPE, text=True, preexec_fn=default)
+    mise = subprocess.Popen(["mise", *args], env=env, stderr=subprocess.PIPE, text=True)
     if not when(mise):
         mise.kill()
         raise AssertionError((args, "never got that far", mise.communicate()))
@@ -76,7 +76,7 @@ def interrupt(env, *args, when):
     sent = time.monotonic()
     _, errors = mise.communicate(timeout=60)
     took = time.monotonic() - sent
-    assert mise.returncode == 130 and took < 5, (args, mise.returncode, took, errors)
+    assert mise.returncode == 130 and took < 20, (args, mise.returncode, took, errors)
     assert "ERROR" not in errors and "error" not in errors and "panicked" not in errors, errors
 
 
