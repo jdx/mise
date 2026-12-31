@@ -260,6 +260,7 @@ if [[ "$(id -u)" == 0 ]]; then
 else
   assert_contains "mise bootstrap --only files,final-hook --dry-run" "sudo sh -o errexit -c 'echo root >>$PWD/ran'"
   assert_contains "MISE_ENV=ci mise bootstrap --only files,final-hook --dry-run" "sudo env MISE_ENV=ci "
+  assert_contains "MISE_ENV='a b' mise bootstrap --only files,final-hook --dry-run" "sudo env MISE_ENV='a b' "
   assert_contains "MISE_SYSTEM_PACKAGES_SUDO=0 mise bootstrap --only files,final-hook --dry-run" "'echo root >>$PWD/ran' # fails: needs root"
   assert_not_contains "MISE_SYSTEM_PACKAGES_SUDO=0 MISE_SYSTEM_PACKAGES_ELEVATE_WITH= mise bootstrap --only files,final-hook --dry-run" "# fails"
 fi

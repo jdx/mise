@@ -328,7 +328,7 @@ pub fn argv_with_env(program: &str, args: &[String], envs: &[(String, String)]) 
 
 /// Quote words for a shell, leaving `NAME=value` assignments and `--opt=value`
 /// options readable by quoting only the value.
-fn join_quoted<S: AsRef<str>>(words: &[S]) -> String {
+pub fn join_quoted<S: AsRef<str>>(words: &[S]) -> String {
     words
         .iter()
         .map(|word| {

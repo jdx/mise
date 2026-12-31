@@ -373,7 +373,11 @@ pub(crate) fn command_line(shell: &[String], command: &str, as_root: bool) -> St
     let command = shell_words::quote(command);
     match shell.split_first() {
         Some((program, args)) if elevates(as_root) => {
-            let shell = crate::sudo::argv_with_env(program, args, &elevated_env()).join(" ");
+            let shell = crate::sudo::join_quoted(&crate::sudo::argv_with_env(
+                program,
+                args,
+                &elevated_env(),
+            ));
             let settings = Settings::get();
             let packages = &settings.system_packages;
             // an empty `elevate_with` runs it as the current user
