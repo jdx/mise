@@ -766,3 +766,50 @@ fn a_linked_parent_is_judged_by_where_it_leads() {
     planned.add(&change, &PathInspection::Missing);
     assert!(!refused(&planned));
 }
+
+#[test]
+fn a_directory_that_would_shut_its_creator_out_is_not_created() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    let handle = open_no_follow(&parent, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+    let passes_on = |entries: &str| {
+        let security = DesiredSecurity {
+            owner: None,
+            access: Some(AccessList::of_user_and(entries)),
+        };
+        set_security(&handle, &security).unwrap();
+    };
+    let refused = |path: &[&str], acl: Option<Acl>| {
+        let mut directory = request(&parent.join(path.iter().collect::<PathBuf>()), None);
+        directory.directory = true;
+        directory.acl = acl;
+        let now = inspect_path(directory.clone()).unwrap();
+        change_needs_elevation(&directory, &now, &PlannedDirectories::default()).unwrap()
+    };
+
+    // Where the parent passes nothing on, Windows gives the user's default list. What that allows
+    // depends on how the user logged on, so what happens is what is expected.
+    passes_on("");
+    for path in [&["child"][..], &["a", "b"]] {
+        let predicted = refused(path, None);
+        let target = parent.join(path.iter().collect::<PathBuf>());
+        let created = create_directory(&target, None, None, false);
+        assert_eq!(predicted, created.is_err(), "{path:?} {created:?}");
+        for directory in target.ancestors().take(path.len()) {
+            let _ = fs::remove_dir(directory);
+        }
+        assert!(names(&parent).is_empty());
+    }
+
+    passes_on("(A;OICIIO;FA;;;SY)");
+    assert_eq!(refused(&["child"], None), !is_elevated());
+    assert_eq!(refused(&["a", "b"], None), !is_elevated());
+    // Its own list does not depend on the parent, but that of a directory on the way does.
+    assert!(!refused(&["child"], Some(acl())));
+    assert_eq!(refused(&["a", "b"], Some(acl())), !is_elevated());
+    assert!(names(&parent).is_empty());
+    if !is_elevated() {
+        assert!(create_directory(&parent.join("child"), None, None, false).is_err());
+    }
+}

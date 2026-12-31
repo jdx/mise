@@ -387,6 +387,16 @@ impl AccessList {
             protected: true,
         }
     }
+
+    /// Full access for this user that is not passed on, and the entries given as text.
+    #[cfg(test)]
+    pub(crate) fn of_user_and(entries: &str) -> Self {
+        let Sid(user) = Sid::current_user().unwrap();
+        Self {
+            sddl: format!("D:P(A;;FA;;;{user}){entries}"),
+            protected: true,
+        }
+    }
 }
 
 fn inheritance_flags(directory: bool) -> &'static str {
@@ -745,9 +755,10 @@ impl ExpectedSecurity {
         directory: bool,
     ) -> io::Result<Self> {
         let parent = Descriptor::from_sddl(&self.0)?;
-        let own = existing.map_or_else(AccessList::inherited, FileSecurity::access);
+        // A new directory names no list, and has this user's default one if it inherits nothing.
+        let own = existing.map_or_else(String::new, |existing| existing.access().sddl);
         let owner = existing.and_then(FileSecurity::owner);
-        let own = Descriptor::from_sddl(&Self::with_owner(owner, &own.sddl)?)?;
+        let own = Descriptor::from_sddl(&Self::with_owner(owner, &own)?)?;
         let token = ProcessToken::open(TOKEN_QUERY)?;
         let mut child = null_mut();
         // SAFETY: the descriptors are valid, and Windows allocates the new one

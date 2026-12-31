@@ -983,7 +983,10 @@ impl PlannedDirectories {
 
     /// Whether this user may open `path` with `access` once the changes are made.
     fn allow(&self, path: &Path, access: u32) -> Result<bool> {
-        if !self.affect(path) {
+        let missing = || {
+            fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        };
+        if !self.affect(path) && !missing() {
             return Ok(may_open(path, access));
         }
         match self.security(path) {
@@ -1043,6 +1046,18 @@ pub(super) fn change_needs_elevation(
             .map_or(Ok(true), |parent| allows(parent, access))
     };
     let removable = || planned.allow_removal(path);
+    // A directory without its own list is opened again with the one it inherits.
+    let opens_when_created = || {
+        let Some(parent) = path.parent().filter(|_| request.acl.is_none()) else {
+            return Ok(true);
+        };
+        match planned.security(parent) {
+            Ok(parent) => Ok(parent.inherited(None, true)?.allows(SYNCHRONIZE)?),
+            // Not known, so creating it decides.
+            Err(error) if is_permission_denied(&error) => Ok(true),
+            Err(error) => Err(error),
+        }
+    };
     let owner_refused = || owner_needs_elevation(request.owner.as_deref());
     Ok(match inspection {
         PathInspection::NeedsElevation => true,
@@ -1061,7 +1076,7 @@ pub(super) fn change_needs_elevation(
                     break;
                 }
             }
-            false
+            !opens_when_created()?
         }
         PathInspection::Missing => {
             request.expected_content.is_some() && (owner_refused()? || !parent_allows(WRITE_DATA)?)
@@ -1090,7 +1105,10 @@ pub(super) fn change_needs_elevation(
                 !metadata_matches && (owner_refused()? || !allows(path, access)?)
             } else {
                 // Replaced by a directory
-                owner_refused()? || !parent_allows(ADD_SUBDIRECTORY)? || !removable()?
+                owner_refused()?
+                    || !parent_allows(ADD_SUBDIRECTORY)?
+                    || !removable()?
+                    || !opens_when_created()?
             }
         }
     })
