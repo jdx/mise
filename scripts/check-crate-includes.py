@@ -10,8 +10,8 @@ This reads the source instead of building it, so it takes seconds and also
 covers code that only compiles on macOS or Windows. Tests are skipped, since
 they are never built from a published crate: items under `#[cfg(test)]`, files
 named `tests.rs` and everything in a `tests` directory. A test module in a file
-with another name is checked like the rest, and `mod tests;` without
-`#[cfg(test)]` is an error, since its file would be skipped. Files that a build script opens at
+with another name is checked like the rest. Loading a test file from code that
+is not under `#[cfg(test)]` is an error, since that file is skipped. Files that a build script opens at
 run time are not covered.
 """
 
@@ -39,11 +39,19 @@ CFG_TEST = re.compile(r"#\[cfg\((?:test|all\(\s*test\b[^\]]*)\)\]")
 ATTRIBUTE = re.compile(r"\s*#\[[^\]]*\]")
 MACRO = re.compile(r"\binclude(_str|_bytes)?\s*!\s*[(\[{]")
 TESTS_MODULE = re.compile(r"\bmod\s+tests\s*;")
+PATH_ATTRIBUTE = re.compile(r"#\[[^\]]*\bpath\s*=")
+PATH = re.compile(r'\s*"([^"]*)"')
 LITERAL = re.compile(r'\s*"([^"\\]*)"\s*,?\s*[)\]}]')
 MANIFEST_DIR = re.compile(
     r'\s*concat!\(\s*env!\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*"([^"\\]*)"\s*,?\s*\)'
 )
 OUT_DIR = re.compile(r'\s*concat!\(\s*env!\(\s*"OUT_DIR"\s*\)')
+
+
+def is_test_file(path):
+    """Whether this check takes a file for a test because of its name."""
+    parts = path.split("/")
+    return parts[-1] == "tests.rs" or "tests" in parts[:-1]
 
 
 def mask(source):
@@ -87,8 +95,8 @@ def scan(source):
     """Return the (line, kind, path) of each file that a Rust file embeds.
 
     `kind` is "file" for a path relative to the source file, "manifest" for one
-    relative to the crate, or "unknown" for one this cannot read. "tests" marks a
-    `mod tests;` that is not only for tests.
+    relative to the crate, or "unknown" for one this cannot read. "tests" marks
+    code outside tests that loads a test file.
     """
     code = mask(source)
     tests = []
@@ -99,12 +107,21 @@ def scan(source):
         tests.append((match.start(), item_end(code, start)))
 
     includes = []
-    for match in [*MACRO.finditer(code), *TESTS_MODULE.finditer(code)]:
+    for match in [
+        *MACRO.finditer(code),
+        *TESTS_MODULE.finditer(code),
+        *PATH_ATTRIBUTE.finditer(code),
+    ]:
         if any(start <= match.start() < end for start, end in tests):
             continue
         line = source.count("\n", 0, match.start()) + 1
         if match.re is TESTS_MODULE:
             includes.append((line, "tests", ""))
+            continue
+        if match.re is PATH_ATTRIBUTE:
+            path = PATH.match(source, match.end())
+            if path and is_test_file(path[1]):
+                includes.append((line, "tests", ""))
             continue
         if literal := LITERAL.match(source, match.end()):
             kind, path = "file", literal[1]
@@ -117,6 +134,8 @@ def scan(source):
         # Only `.rs` files are scanned, so other included code would be missed.
         if not match[1] and not path.endswith(".rs"):
             kind = "unknown"
+        elif not match[1] and is_test_file(path):
+            kind = "tests"
         includes.append((line, kind, path))
     return includes
 
@@ -126,17 +145,16 @@ def check_crate(root, packaged):
     problems = []
     for name in sorted(packaged):
         file = root / name
-        parts = name.split("/")
         if not name.endswith(".rs") or not file.is_file():
             continue
-        if parts[-1] == "tests.rs" or "tests" in parts[:-1]:
+        if is_test_file(name):
             continue
         for line, kind, path in scan(file.read_text(encoding="utf-8")):
             if kind == "unknown":
                 problems.append((file, line, "embeds a path this check cannot read"))
                 continue
             if kind == "tests":
-                problems.append((file, line, "has `mod tests;` without #[cfg(test)]"))
+                problems.append((file, line, "loads a test file without #[cfg(test)]"))
                 continue
             base = file.parent if kind == "file" else root
             target = os.path.relpath(os.path.normpath(base / path), root)

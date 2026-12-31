@@ -89,9 +89,21 @@ fn f<'a>(x: &'a str) { include_str!("missing.txt"); }
             self.problems(files, ["src/a.rs", "src/b.inc"]), [("src/lib.rs", 2)]
         )
 
-    def test_tests_module_must_be_for_tests(self):
-        files = {"src/lib.rs": "#[cfg(test)]\nmod tests;", "src/a.rs": "mod tests;"}
-        self.assertEqual(self.problems(files), [("src/a.rs", 1)])
+    def test_loading_a_test_file_must_be_for_tests(self):
+        for load in (
+            "mod tests;",
+            'include!("tests.rs");',
+            '#[path = "tests/a.rs"] mod a;',
+            '#[cfg_attr(unix, path = "tests.rs")] mod a;',
+        ):
+            files = {
+                "src/lib.rs": f"#[cfg(test)]\n{load}",
+                "src/a.rs": load,
+                "src/tests.rs": "",
+                "src/tests/a.rs": "",
+            }
+            with self.subTest(load):
+                self.assertEqual(self.problems(files), [("src/a.rs", 1)])
 
 
 if __name__ == "__main__":
