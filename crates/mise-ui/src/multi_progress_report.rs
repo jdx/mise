@@ -2,7 +2,9 @@ use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 
 use clx::progress::{self, ProgressJobBuilder, ProgressOutput};
 
-use crate::progress_report::{ProgressReport, QuietReport, SingleReport, VerboseReport};
+use crate::progress_report::{
+    ProgressReport, QuietReport, SingleReport, StatusLine, VerboseReport,
+};
 use mise_settings::Settings;
 use mise_util::deprecation::VERSION_PLAIN;
 use mise_util::env;
@@ -223,7 +225,7 @@ impl MultiProgressReport {
     /// Serialize append-only snapshots with prompt ownership. Holding this lock
     /// through the write prevents a prompt from starting between the check and
     /// the heartbeat's output.
-    pub(crate) fn with_progress_unpaused(&self, render: impl FnOnce()) {
+    pub fn with_progress_unpaused(&self, render: impl FnOnce()) {
         let state = self.pause_state.lock().unwrap();
         if state.count == 0 {
             render();
@@ -272,6 +274,12 @@ impl MultiProgressReport {
 
     pub fn add(&self, prefix: &str) -> Box<dyn SingleReport> {
         self.add_with_options(prefix, false)
+    }
+
+    /// A line for work that shows nothing else. Only for the animated display, see
+    /// [`Self::use_tty_install_output`].
+    pub fn status_line(&self, prefix: &str) -> StatusLine {
+        StatusLine::new(prefix)
     }
 
     /// Create a progress report before backends are loaded, when normal prefix sizing is unavailable.

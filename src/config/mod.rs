@@ -77,9 +77,8 @@ pub use discovery::{
     load_config_paths, project_config_files, register_reset_hook,
 };
 pub(crate) use discovery::{
-    config_dir_is_ignored, config_path_is_ignored, is_conf_d_file, is_tool_versions_file,
-    load_config_paths_from, project_glob, project_glob_in_dir, skip_workspace_glob_on_share,
-    watch_glob_off_shares,
+    config_dir_is_ignored, config_path_is_ignored, is_tool_versions_file, load_config_paths_from,
+    project_glob, project_glob_in_dir, skip_workspace_glob_on_share, watch_glob_off_shares,
 };
 use env_resolution::load_vars;
 pub(crate) use env_resolution::resolve_vars_from_config_files;
@@ -113,13 +112,13 @@ use monorepo::{
     MONOREPO_LOCKFILE_DIRS, resolve_monorepo_config_at_root,
     warn_if_monorepo_lockfile_default_changes,
 };
-pub(crate) use rebuild::rebuild_links_and_shims;
 pub use rebuild::{
     LockedProjects, generate_lockfiles_after_changes, leave_inactive_env_lockfile,
     leave_other_backends_lockfile, lock_command, rebuild_shims_and_runtime_symlinks,
     rebuild_shims_and_runtime_symlinks_after_removal, rebuild_shims_and_runtime_symlinks_for_scope,
     rebuild_shims_and_runtime_symlinks_targeting, saved_configs_elsewhere,
 };
+pub(crate) use rebuild::{environment_by_name, rebuild_links_and_shims};
 pub(crate) use tasks::TaskPackagesDiscovered;
 pub use tasks::declared::is_declared_task_script;
 pub use tasks::definitions::TASK_INPUT_GROUP_PREFIX;

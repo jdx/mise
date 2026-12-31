@@ -5,8 +5,8 @@
 # macOS for nixpkgs and its Bash.
 detect_platform
 case $MISE_PLATFORM in
-  linux-x64) system=x86_64-linux turns=60 ;;
-  macos-arm64) system=aarch64-darwin turns=120 ;;
+  linux-x64) system=x86_64-linux ;;
+  macos-arm64) system=aarch64-darwin ;;
   *) exit 0 ;;
 esac
 if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
@@ -16,7 +16,8 @@ fi
 export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="$PWD"
 # Only mise's own root is cleaned, and that needs a short path.
 nix_tmp=$(mktemp -d /tmp/mn.XXXXXX)
-trap 'chmod -R u+w "$nix_tmp" && rm -rf "$nix_tmp"' EXIT
+slow=
+trap '[[ -z $slow ]] || { kill "$slow"; wait "$slow"; } 2>/dev/null || true; chmod -R u+w "$nix_tmp" && rm -rf "$nix_tmp"' EXIT
 export HOME="$nix_tmp/h" MISE_DATA_DIR="$nix_tmp/h/data"
 unset MISE_NIX_ROOT MISE_NIX_AUTO_GC
 mkdir -p "$MISE_DATA_DIR"
@@ -42,7 +43,7 @@ cat >flake.nix <<'NIX'
       applet = if system == "aarch64-darwin" then [ ] else [ "sh" ];
       make = script: { inherit system; builder = sh; args = applet ++ [ "-c" script ]; };
       stdenv = derivation (make "echo > $out" // { name = "mise-e2e-stdenv"; shell = sh; });
-      # This shell has no `sleep` and can't count.
+      # If there is a name in the file, the build goes on until its shell gets a SIGUSR1.
       wait = builtins.replaceStrings [ "\n" ] [ "" ] (builtins.readFile ./wait);
       tar = if system == "aarch64-darwin" then "${inputs.nixpkgs.legacyPackages.${system}.gnutar}/bin/tar" else "${sh} tar";
       mkdir = if system == "aarch64-darwin" then "${inputs.nixpkgs.legacyPackages.${system}.coreutils}/bin/mkdir" else "${sh} mkdir";
@@ -51,11 +52,11 @@ cat >flake.nix <<'NIX'
         name = "mise-e2e-app";
         inherit stdenv;
       });
-      many = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20";
-      loop = "for a in ${many}; do for b in ${many}; do for c in ${many}; do for d in ${many}; do :; done; done; done; done";
+      until = if wait == "" then "echo it runs" else
+        ": ${wait}; go=; trap go=1 USR1; echo it runs; while [ -z \"$go\" ]; do :; done";
     in {
       packages.${system}.default = derivation (make
-        "echo it runs; for i in ${wait}; do ${loop}; done; echo ${builtins.readFile ./source} > $out" // {
+        "${until}; echo ${builtins.readFile ./source} > $out" // {
           name = "mise-e2e-cleanup";
           inherit stdenv;
         });
@@ -111,7 +112,9 @@ assert_succeed "MISE_NIX_AUTO_GC=0 mise nix build"
 assert "builds" "one three two"
 
 # Not while another build runs.
-seq "$turns" | xargs >"wait"
+# However long the disk takes for the rest, this one runs until it is told to stop.
+name="mise-e2e-${nix_tmp##*.}"
+echo "$name" >"wait"
 printf slow >source
 mise nix build --verbose >"$nix_tmp/slow.log" 2>&1 &
 slow=$!
@@ -123,7 +126,12 @@ assert_contains "cat $nix_tmp/slow.log" "it runs"
 echo >"wait"
 build three
 assert "builds" "one three two"
+# Not to Bubblewrap, which has the script among its arguments as well.
+for pid in $(pgrep -f ": $name; go="); do
+  [[ $(ps -o comm= -p "$pid") == *bwrap ]] || kill -USR1 "$pid"
+done
 wait "$slow" || fail "the slow build failed: $(<"$nix_tmp/slow.log")"
+slow=
 # The slow one cleaned up when it was done.
 assert "builds" "slow three"
 assert "find '$pins' -type f ! -name '*.*' | wc -l | xargs" "2"

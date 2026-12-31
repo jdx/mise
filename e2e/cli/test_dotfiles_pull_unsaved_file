@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# A pull saves unsaved edits in its protective checkpoint. A tracked file that
+# changed after the last save, such as a shell history that records the pull
+# itself, moved the history under the plan, and the pull refused its own
+# checkpoint: every attempt failed the same way. It plans again instead.
+# https://github.com/jdx/mise/issues/18021
+require_cmd git
+export MISE_HISTORY_NOTIFY=false
+export MISE_LOG_LEVEL=info
+origin="$PWD/unsaved-origin.git"
+git init -q --bare -b main "$origin"
+echo v1 >~/.native
+echo one >~/.shell_history
+assert_succeed "mise dot track ~/.native ~/.shell_history"
+assert_succeed "mise dot track ~/.config/mise/config.toml --yes"
+assert_succeed "mise dot origin set file://$origin --sync manual --yes"
+assert_succeed "mise dot sync"
+
+second="$(dirname "$HOME")/second"
+mkdir -p "$second"
+export second
+b() {
+  (
+    cd "$second" || exit
+    env HOME="$second" XDG_CONFIG_HOME="$second/.config" MISE_CONFIG_DIR="$second/.config/mise" \
+      MISE_STATE_DIR="$second/.local/state/mise" MISE_DATA_DIR="$second/.local/share/mise" \
+      MISE_CACHE_DIR="$second/.cache/mise" MISE_TRUSTED_CONFIG_PATHS="$second" mise "$@"
+  )
+}
+export -f b
+assert_succeed "b bootstrap --adopt file://$origin --yes"
+echo v2 >~/.native
+assert_succeed "mise dot save"
+assert_succeed "mise dot sync"
+assert_contains "b dot sync 2>&1" "1 incoming change(s) pending"
+
+# the pull's own checkpoint saves this edit, and the merge keeps it
+echo "mise dot pull" >>"$second/.shell_history"
+assert_contains "b dot pull --yes 2>&1" "~/.shell_history changed while this pull was planned; planning again"
+assert "cat $second/.native" "v2"
+assert "cat $second/.shell_history" "one
+mise dot pull"
+assert_not_contains "b dot history" "failed"
+assert_succeed "b dot sync"
+assert_succeed "mise dot sync"
+assert_succeed "mise dot pull --yes"
+assert "cat ~/.shell_history" "one
+mise dot pull"
+
+# a file that never stops changing ends the pull with its name, and nothing is
+# written or paused
+echo v3 >~/.native
+assert_succeed "mise dot save"
+assert_succeed "mise dot sync"
+assert_contains "b dot sync 2>&1" "1 incoming change(s) pending"
+# git merges the two histories once per plan, before the pull's checkpoint: a
+# write right there makes every plan stale, whatever the timing
+mkdir -p busy
+cat >busy/git <<GIT
+#!/bin/sh
+case " \$* " in *" merge-tree "*) echo tick >>"$second/.shell_history" ;; esac
+exec "$(type -P git)" "\$@"
+GIT
+chmod +x busy/git
+status=0
+PATH="$PWD/busy:$PATH" b dot pull --yes >pull.out 2>&1 || status=$?
+assert_not "echo $status" "0"
+assert "grep -c 'planning again' pull.out" "2"
+assert_contains "cat pull.out" "~/.shell_history kept changing while this pull was planned; nothing was applied"
+assert "cat $second/.native" "v2"
+assert_succeed "b dot pull --yes"
+assert "cat $second/.native" "v3"
+assert_contains "tail -n 1 $second/.shell_history" "tick"
+
+# the same checkpoint saves an edit that --take-remote replaces: the choice
+# stands, although the edit would merge cleanly once saved
+printf '%s\n' a b c d e f g >~/.native
+assert_succeed "mise dot save"
+assert_succeed "mise dot sync"
+assert_succeed "b dot sync"
+assert_succeed "b dot pull --yes"
+printf '%s\n' a b c d e f remote >~/.native
+assert_succeed "mise dot save"
+assert_succeed "mise dot sync"
+assert_contains "b dot sync 2>&1" "1 incoming change(s) pending"
+printf '%s\n' local b c d e f g >"$second/.native"
+echo "mise dot pull --take-remote" >>"$second/.shell_history"
+assert_contains "b dot pull --yes --take-remote $second/.native 2>&1" "planning again"
+assert "cat $second/.native" "$(printf '%s\n' a b c d e f remote)"
+assert_contains "tail -n 1 $second/.shell_history" "take-remote"
+# the replaced edit is not lost
+assert_succeed "b dot undo --yes"
+assert "cat $second/.native" "$(printf '%s\n' local b c d e f g)"
+assert_contains "tail -n 1 $second/.shell_history" "take-remote"
+
+# when a plan cannot save the files as they are now, nothing is written: here
+# the second plan meets a changed file and a history nothing can commit to
+assert_succeed "b dot sync"
+assert_succeed "mise dot sync"
+assert_succeed "mise dot pull --yes"
+echo v5 >~/.native
+assert_succeed "mise dot save"
+assert_succeed "mise dot sync"
+assert_contains "b dot sync 2>&1" "1 incoming change(s) pending"
+before="$(cat "$second/.native")"
+repo="$second/.local/state/mise/history/repo.git"
+ref=refs/heads/main
+planned="$(git --git-dir="$repo" rev-parse "$ref")"
+mkdir -p stuck
+cat >stuck/git <<GIT
+#!/bin/sh
+git="$(type -P git)"
+case " \$* " in *" merge-tree "*)
+  echo stuck >>"$second/.shell_history"
+  if [ "\$("\$git" --git-dir="$repo" rev-parse "$ref")" != "$planned" ]; then
+    touch "$repo/$ref.lock"
+  fi
+  ;;
+esac
+exec "\$git" "\$@"
+GIT
+chmod +x stuck/git
+status=0
+PATH="$PWD/stuck:$PATH" b dot pull --yes >stuck.out 2>&1 || status=$?
+assert_not "echo $status" "0"
+assert_contains "cat stuck.out" "could not save the files here before writing incoming changes; nothing was applied"
+assert "cat $second/.native" "$before"
+rm "$repo/$ref.lock"
+assert_succeed "b dot pull --yes"
+assert "cat $second/.native" "v5"

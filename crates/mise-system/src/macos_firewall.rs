@@ -575,7 +575,8 @@ fn same_file(a: &str, b: &str) -> bool {
 }
 
 /// Parse `socketfilterfw --getglobalstate`: "Firewall is enabled. (State = 1)".
-/// State 2 is the "block all" state of older macOS versions, which is also on.
+/// State 2 is on with block all: "Firewall is blocking all non-essential incoming
+/// connections. (State = 2)".
 pub fn parse_global_state(output: &str) -> Result<bool> {
     if let Some((_, rest)) = output.split_once("State = ") {
         match rest.trim_start().chars().next() {
@@ -587,8 +588,15 @@ pub fn parse_global_state(output: &str) -> Result<bool> {
     parse_switch(output, "global state")
 }
 
-/// Parse `--getblockall`: "Firewall has block all state set to disabled."
+/// Parse `--getblockall`: "Firewall has block all state set to disabled.", or
+/// "Firewall is blocking all non-essential incoming connections." while it is on.
 pub fn parse_block_all(output: &str) -> Result<bool> {
+    if output
+        .to_ascii_lowercase()
+        .contains("is blocking all non-essential incoming connections")
+    {
+        return Ok(true);
+    }
     parse_switch(output, "block all")
 }
 
@@ -767,6 +775,40 @@ mod tests {
         );
         assert!(parse_global_state("Firewall is enabled.\n").unwrap());
         assert!(parse_global_state("usage: socketfilterfw").is_err());
+    }
+
+    #[test]
+    fn block_all_on_is_converged() {
+        // What macOS 27.3.1 prints while block all is on.
+        let blocking = "Firewall is blocking all non-essential incoming connections.\n";
+        let live = MacosFirewallLive {
+            enabled: parse_global_state(
+                "Firewall is blocking all non-essential incoming connections. (State = 2)\n",
+            )
+            .unwrap(),
+            block_all: parse_block_all(blocking).unwrap(),
+            ..Default::default()
+        };
+        assert!(live.enabled && live.block_all);
+        for toml in [
+            "state = \"enabled\"",
+            "state = \"enabled\"\nblock_all = true",
+        ] {
+            let mut request = request(toml, Some(false));
+            assert!(request.commands(&live).is_empty());
+            request.inspection = Some(Ok(live.clone()));
+            let plans = request.plans();
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0].action, ResourceAction::Noop);
+        }
+        for unknown in [
+            "",
+            "Firewall has unknown block all state.\n",
+            "Firewall is in undefined block all state.\n",
+        ] {
+            let err = parse_block_all(unknown).unwrap_err().to_string();
+            assert!(err.contains("unrecognized socketfilterfw block all output"));
+        }
     }
 
     #[test]

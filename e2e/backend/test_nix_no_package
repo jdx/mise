@@ -150,7 +150,17 @@ assert_succeed "mise -C 'a project' -E ci lock --platform $MISE_PLATFORM"
 assert_fail_contains "$there mise -C 'a project' -E ci install --locked" "a project/mise.ci.lock $no_entry"
 assert_fail_contains "$there mise -C 'a project' -E ci install --locked" "Run \`mise -C '$dir' -E ci $args\`"
 assert_fail_contains "cd 'a project' && $there mise -E ci install --locked" "Run \`mise -E ci $args\`"
-assert_fail_contains "cd 'a project' && $there MISE_ENV=ci mise install --locked" "Run \`mise $args\`"
+assert_fail_contains "cd 'a project' && $there MISE_ENV=ci mise install --locked" "Run \`mise -E ci $args\`"
+printf '[tasks.build]\nmise_env = "ci"\nrun = "sample"\n' >"a project/mise.toml"
+assert_fail_contains "cd 'a project' && $there mise install --locked --include-task-tools" "Run \`mise -E ci $args\`"
+rm "a project/mise.toml"
 hint=$(eval "$there mise -C 'a project' -E ci install --locked" 2>&1 | sed -n 's/.*Run `\(.*\)` to add it.*/\1/p' || true)
 assert_succeed "$there $hint"
 assert_contains "cat 'a project/mise.ci.lock'" "platforms.$other\"]"
+
+# No lockfile holds a tool that only the command line names.
+mkdir none
+only="cd none && $there mise install --locked nix:sample@1.0"
+assert_fail_contains "$only" "no lockfile ${no_entry/no entry/an entry}"
+assert_fail_contains "$only" "If a config or task asks for this version, run \`mise $args\`"
+assert_not_contains "$only 2>&1 || true" "mise.lock"

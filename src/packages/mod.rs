@@ -350,7 +350,7 @@ impl Scope {
         crate::lockfile::read_lockfile_with_task_view(owner, task_view, &self.path, None)
     }
 
-    pub fn check_lock(&self, config: &Config) -> Result<()> {
+    pub async fn check_lock(&self, config: &Config) -> Result<()> {
         ensure_enabled()?;
         let file = crate::lockfile::read_lockfile_as_trusted(config, &self.path)?;
         if self.roots.is_empty() {
@@ -362,7 +362,9 @@ impl Scope {
             );
             return Ok(());
         }
-        self.matching(&file)?.verify_for_lock_check(&self.path)
+        self.matching(&file)?
+            .verify_for_lock_check(&self.path)
+            .await
     }
 
     fn matching<'a>(&self, lockfile: &'a Lockfile) -> Result<&'a NativeLock> {

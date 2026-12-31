@@ -8625,7 +8625,7 @@ which other users on the machine may rely on. It asks before each removal;
 
 If a package manager such as Homebrew or apt installed mise, uninstall it with
 that package manager instead. Remove the `mise activate` line from your shell
-startup file yourself. See
+startup file yourself; the command lists the lines it finds. See
 https://mise.jdx.dev/installing\-mise.html#uninstalling.
 .PP
 \fBUsage:\fR mise implode [OPTIONS]
@@ -8753,6 +8753,7 @@ default `~/.local/share/mise/installs/<TOOL>/<VERSION>`.
 Reinstall even if already installed
 
 With no TOOL arguments, reinstalls every configured tool.
+It also builds the packages of a `[flake]` shell again that the binary caches don't have.
 .TP
 \fB\-j, \-\-jobs\fR \fI<JOBS>\fR
 How many tools to install in parallel; defaults to the `jobs` setting
@@ -10167,13 +10168,18 @@ every output of `mise nix build` without an \-\-out\-link, even one that was
 just built, but not those of mise versions that kept no record of them. A
 tool or an old local build that you want back is downloaded or built again.
 Use \-\-now \-\-dry\-run first to list packages with their sizes, and builds
-without. If a package is damaged, it only counts the packages.
+without. Downloads that only flakes used are listed by what needed them, with
+one total size. If a package is damaged, it only counts the packages.
 
 Also removes and lists build outputs that nothing used for seven days, what
 only building a `nix:` tool needed, and the sources and tools that mise kept
 of old local flake builds. Those are old if nothing used them for seven
 days, and a build of the same package or shell from other sources was used
 later or the project's folder is gone. An \-\-out\-link to the output keeps them.
+Flake shells of deleted projects go after seven unused days, and so do
+downloads that no shell or output needs. With \-\-now, what `mise nix dev` and
+`mise nix run` downloaded goes too, and programs that still run from the shell
+of a deleted project can stop working.
 
 After Nix installs and tool removals, mise also checks eligible stores
 it created, removing up to eight objects per store per day. Then, and
@@ -10201,7 +10207,7 @@ Count what could be reclaimed
 mise nix store gc \-\-dry\-run
 .RE
 .PP
-List what would go, with the sizes of packages
+List what would go, and the size of the packages
 .PP
 .RS 4
 mise nix store gc \-\-now \-\-dry\-run

@@ -111,9 +111,10 @@ impl FlakeArgs {
 
     /// Evaluate the selected shell, realize its inputs and capture its
     /// environment. An untrusted flake prompts on a terminal, if a flag names
-    /// it. A shell that `MISE_FLAKE` or `[flake]` selects is taken from its
-    /// last preparation if nothing changed since, and only prepared again with
-    /// `may_prepare`: without it a command does not install what it lacks.
+    /// it. A shell is taken from its last preparation if nothing changed since,
+    /// unless its hook is to run. One that `MISE_FLAKE` or `[flake]` selects is
+    /// only prepared again with `may_prepare`: without it a command does not
+    /// install what it lacks.
     pub(crate) async fn prepare(
         &self,
         config: &Arc<Config>,
@@ -128,12 +129,22 @@ impl FlakeArgs {
         #[cfg(nix_store)]
         {
             use crate::backend::nix_flake;
+            if !self.hook
+                && let Some(last) = nix_flake::last_command_layer(config, &selection)
+            {
+                last.notices.iter().for_each(crate::flake::show);
+                return Ok(Some(last.layer));
+            }
             let request = crate::flake::request(&selection, true);
             let prepare = nix_flake::Prepare {
                 hook: self.hook,
                 selection,
-                record: false,
+                record: match self.hook {
+                    true => nix_flake::Record::No,
+                    false => nix_flake::Record::Command,
+                },
                 reuse: true,
+                rebuild: false,
                 repeat: true,
             };
             let layer = nix_flake::prepare_layer(config.clone(), request, prepare).await?;
@@ -165,7 +176,7 @@ impl FlakeArgs {
                 reference,
                 project: None,
             };
-            let layer = prepare_and_record(config, &selection, true, false).await?;
+            let layer = prepare_and_record(config, &selection, true, None).await?;
             let scheme = if selection.reference.starts_with("path:") {
                 "path:"
             } else {
@@ -186,9 +197,29 @@ impl FlakeArgs {
     }
 }
 
+/// Have the next `--flake` in this project check all files of its shell. For `mise install`,
+/// before anything in it can fail.
+pub(crate) fn forget_commands() {
+    #[cfg(nix_store)]
+    if let Ok(dir) = std::env::current_dir() {
+        crate::backend::nix_flake::forget_command_layers(&dir);
+    }
+}
+
+/// [forget_commands] for the flake that `config` selects, if that is in another project.
+pub(crate) fn forget_commands_of_selected(config: &Config) {
+    #[cfg(nix_store)]
+    if let Some(selection) = crate::flake::selection(config) {
+        crate::backend::nix_flake::forget_selected_command_layers(&selection);
+    }
+    #[cfg(not(nix_store))]
+    let _ = config;
+}
+
 /// Prepare the selected shell for `mise install`, checking everything it
 /// depends on again. Returns whether a `dry_run` left something to do.
-pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool> {
+/// With `force`, its packages that no cache has are built again.
+pub(crate) async fn install(config: &Arc<Config>, dry_run: bool, force: bool) -> Result<bool> {
     if let Some(ignored) = crate::flake::ignored(config) {
         warn!("{ignored}");
     }
@@ -204,16 +235,17 @@ pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool>
             Ok(Ok(last)) if last.unchanged
         );
         if dry_run {
-            if !prepared {
+            if !prepared || force {
                 info!(
                     "[dry-run] Would prepare flake shell {}",
                     selection.reference
                 );
             }
-            return Ok(!prepared);
+            return Ok(!prepared || force);
         }
         // Everything is checked here, so a prepared shell is not used as it is.
-        prepare_and_record(config, &selection, false, true)
+        let install = crate::flake::Install { force };
+        prepare_and_record(config, &selection, false, Some(install))
             .await
             .wrap_err_with(|| format!("preparing the flake shell {}", selection.reference))?;
         if !prepared {
@@ -224,7 +256,7 @@ pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool>
     }
     #[cfg(not(nix_store))]
     {
-        let _ = (dry_run, selection);
+        let _ = (dry_run, force, selection);
         Ok(false)
     }
 }

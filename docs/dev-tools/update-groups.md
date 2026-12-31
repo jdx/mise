@@ -61,9 +61,9 @@ pin = true
 
 Custom `github-actions` and `docker` groups pin actions to commit SHAs with
 version comments and Docker images to digests, just as
-`mise deps upgrade github-actions` and `mise deps upgrade docker` do. An action
-whose tag [`actions.lock` covers](/dev-tools/deps.html#github-actions) stays on a
-tag. A `docker`
+`mise deps upgrade github-actions` and `mise deps upgrade docker` do. In workflows
+that [`actions.lock` lists](/dev-tools/deps.html#github-actions), actions with a
+tag stay on a tag. A `docker`
 group reads [Dockerfiles, Compose files and workflows](/dev-tools/deps.html#docker-images);
 use `exclude_paths` to leave out files it should not change. Images in Kubernetes
 manifests need a [`kubernetes`](/dev-tools/deps.html#kubernetes) group. The

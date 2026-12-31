@@ -31,11 +31,14 @@ with tarfile.open(fileobj=archive, mode="w:gz") as tar:
     tar.addfile(entry, io.BytesIO(content))
 release = threading.Event()
 requested = threading.Event()
+# How long a lookup takes at least, counted from when it reaches the server.
+delay = 0
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/versions"):
             requested.set()
+            time.sleep(delay)
             if not release.wait(15):
                 self.send_error(504)
                 return
@@ -119,6 +122,16 @@ try:
     run_case("resolve-explicit", ["install", "http:resolve-explicit"])
     run_case("resolve-tty", ["install"], tty=True)
     run_case("resolve-upgrade", ["upgrade"])
+    # `mise exec` looks up the version before the install starts. Its summary counts both.
+    delay = 2
+    release.set()
+    Path("mise.toml").write_text(f'''[tool_alias]
+resolve-exec = "http:resolve-exec[url=http://127.0.0.1:{port}/tool-{{{{version}}}}.tar.gz,version_list_url=http://127.0.0.1:{port}/versions-exec]"
+''')
+    result = subprocess.run(["mise", "exec", "resolve-exec@latest", "--", "resolved"], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    took = re.search(r"installed 1 tool.* in ([\d.]+)s", result.stderr)
+    assert took and float(took[1]) >= 2, result.stderr
 finally:
     release.set()
     server.shutdown()

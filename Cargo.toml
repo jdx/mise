@@ -61,6 +61,7 @@ include = [
   "/zipsign.pub",
   "/src/**/*.rs",
   "/src/backend/nix_backend/flake/develop/fhs-start.txt",
+  "/src/cli/deps/upgrade/gemfile.rb",
   "/src/enclave/macos.swift",
   "/src/enclave/macos.plist",
   "/src/assets/**",
@@ -285,6 +286,8 @@ toml_edit = { version = "0.25", features = ["parse"] }
 toml_writer = "1"
 url = "2"
 urlencoding = "2"
+# `crate::dirs` has mise's own folders. This has those of the system.
+user_dirs = { package = "dirs", version = "7" }
 uuid = { version = "1", features = ["v4"] }
 usage-lib = { version = "8", features = ["docs", "unstable_choices_env"] }
 versions = { version = "8", features = ["serde"] }

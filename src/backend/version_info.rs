@@ -83,11 +83,14 @@ impl VersionInfo {
     pub fn filter_by_date(versions: Vec<Self>, before: Timestamp) -> Vec<Self> {
         versions
             .into_iter()
-            .filter(|v| {
-                v.created_at_timestamp()
-                    .is_none_or(|created| created < before)
-            })
+            .filter(|v| v.passes_cutoff(before))
             .collect()
+    }
+
+    /// Whether the version was created before `before`, or has no date.
+    pub(crate) fn passes_cutoff(&self, before: Timestamp) -> bool {
+        self.created_at_timestamp()
+            .is_none_or(|created| created < before)
     }
 }
 

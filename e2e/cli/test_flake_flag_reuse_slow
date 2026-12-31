@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+
+# `--flake` uses the shell of the last such command again if nothing changed, and
+# leaves the shell of `[flake]` alone.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: a flake shell needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+mkdir project
+cd project
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+cat >mise.toml <<'TOML'
+[tasks.show]
+run = 'echo "task $MIXED"'
+TOML
+
+shells=$MISE_NIX_ROOT/runtime/shells
+use() { MISE_DEBUG=1 mise "$@" >../out 2>../log || fail "$(<../log)"; }
+flag() { use x --flake="${shell-.}" -- sh -c 'echo "$MIXED"; command -v jq'; }
+# Neither evaluated nor looked at.
+as_it_is() { ! grep -q "uses inputs in\|is the one prepared before\|flake evaluation" ../log || fail "prepared again: $(<../log)"; }
+prepared() { grep -q "uses inputs in\|is the one prepared before" ../log || fail "not prepared: $(<../log)"; }
+of_projects() { find "$shells" -name '*.json' ! -name '*.command.json' -exec cat {} +; }
+
+flag
+prepared
+assert_contains "cat ../out" "$MISE_NIX_ROOT/runtime/"
+jq=$(tail -1 ../out)
+flag
+as_it_is
+assert "head -1 ../out" "flake"
+assert "tail -1 ../out" "$jq"
+MISE_OFFLINE=1 flag
+as_it_is
+use run --flake show
+as_it_is
+assert "cat ../out" "task flake"
+use env --flake
+as_it_is
+assert_contains "cat ../out" "MIXED=flake"
+[[ ! -e hook-ran ]] || fail "the hook ran"
+
+# The project's own shell and the prompt don't use it.
+[[ -z $(of_projects) ]] || fail "--flake left a record for [flake]"
+printf '[flake]\nshell = "default"\n' >>mise.toml
+assert_contains "mise hook-env -s bash 2>&1" "not prepared"
+
+# Whatever changed is seen.
+sed -i.bak 's/MIXED = "flake"/PAGER = "x"; MIXED = "edited"/' flake.nix && rm flake.nix.bak
+flag
+prepared
+assert "head -1 ../out" "edited"
+flag
+as_it_is
+# Each command says what is left out, prepared or not.
+assert_contains "mise x --flake=. -- true 2>&1" "applied only with --hook: PAGER"
+echo >>flake.lock
+flag
+prepared
+flag
+as_it_is
+shell=.#ci
+use x --flake=.#ci -- hello
+prepared
+use x --flake=.#ci -- hello
+as_it_is
+unset shell
+flag
+as_it_is
+MISE_NIX_LOCAL_BUILDS=0 flag
+prepared
+flag
+prepared
+flag
+as_it_is
+
+# A hook always runs in a shell that was just prepared.
+use x --flake --hook -- true
+prepared
+[[ -e hook-ran ]] || fail "the hook did not run"
+rm hook-ran
+
+# Trust is needed each time. mise x records it, which another state folder doesn't have.
+assert_fail_contains "env -u CI -u GITHUB_ACTIONS -u GITHUB_ACTION MISE_YES=0 MISE_STATE_DIR='$PWD/../state' MISE_TRUSTED_CONFIG_PATHS=/nonexistent mise env --flake=. </dev/null" "trust"
+# Also without a config file, where only the flake is there to trust.
+mv mise.toml ../kept.toml
+flag
+as_it_is
+assert_fail_contains "env -u CI -u GITHUB_ACTIONS -u GITHUB_ACTION MISE_YES=0 MISE_STATE_DIR='$PWD/../state' MISE_TRUSTED_CONFIG_PATHS=/nonexistent mise env --flake=. </dev/null" "untrusted flake project"
+mv ../kept.toml mise.toml
+
+# The project's shell stays as it is while --flake follows the edits.
+assert_succeed "mise install"
+before=$(of_projects)
+flag
+as_it_is
+sed -i.bak 's/MIXED = "edited"/MIXED = "again"/' flake.nix && rm flake.nix.bak
+flag
+prepared
+assert "head -1 ../out" "again"
+flag
+as_it_is
+[[ $(of_projects) == "$before" ]] || fail "--flake changed the record of [flake]"
+assert_contains "mise hook-env -s bash 2>&1" "out of date"
+
+# Only mise install has the files checked, also those of a shell that [flake] doesn't select.
+sed -i.bak '/^\[flake\]/,$d' mise.toml && rm mise.toml.bak
+flag
+jq=$(tail -1 ../out)
+file=$(readlink -f "$jq")
+chmod u+w "$(dirname "$file")" "$file"
+echo damaged >"$file"
+flag
+as_it_is
+assert_succeed "mise install"
+flag
+prepared
+assert "mise x --flake=. -- sh -c 'echo 4 | jq .'" "4"
+
+# Also if it fails because of a tool.
+flag
+as_it_is
+file=$(readlink -f "$(tail -1 ../out)")
+chmod u+w "$(dirname "$file")" "$file"
+echo damaged >"$file"
+cp mise.toml ../kept.toml
+printf '[tools]\n"http:none" = { version = "1", url = "http://127.0.0.1:9/none" }\n' >>mise.toml
+assert_fail "mise install"
+cp ../kept.toml mise.toml
+flag
+prepared
+assert "mise x --flake=. -- sh -c 'echo 4 | jq .'" "4"
+
+# Neither is a shell that [flake] selected once, or another one than now, used unchecked.
+for selected in "" '[flake]\nshell = "ci"\n'; do
+  cp mise.toml ../kept.toml
+  printf '[flake]\nshell = "default"\n' >>mise.toml
+  assert_succeed "mise install"
+  flag
+  as_it_is
+  cp ../kept.toml mise.toml
+  printf %b "$selected" >>mise.toml
+  file=$(readlink -f "$(tail -1 ../out)")
+  chmod u+w "$(dirname "$file")" "$file"
+  echo damaged >"$file"
+  assert_succeed "mise install"
+  assert "mise x --flake=. -- sh -c 'echo 4 | jq .'" "4"
+  cp ../kept.toml mise.toml
+done
+
+# Nor is one of a flake elsewhere that [flake] selects another shell of, also if only a hook of the
+# install selects it, and if a tool failed to install then.
+mkdir ../other
+printf '[flake]\nshell = "../project#ci"\n' >../other/selected
+export MISE_TRUSTED_CONFIG_PATHS="$PWD:$PWD/../other"
+cd ../other
+shell=../project
+for by in config hook failed; do
+  if [ "$by" = config ]; then
+    cp selected mise.toml
+  else
+    rm -f mise.local.toml
+    printf '[hooks]\npostinstall = "cp selected mise.local.toml"\n' >mise.toml
+  fi
+  flag
+  flag
+  as_it_is
+  file=$(readlink -f "$(tail -1 ../out)")
+  chmod u+w "$(dirname "$file")" "$file"
+  echo damaged >"$file"
+  if [ "$by" = failed ]; then
+    cp mise.toml ../kept.toml
+    printf '[tools]\n"http:none" = { version = "1", url = "http://127.0.0.1:9/none" }\n' >>mise.toml
+    assert_fail "MISE_HTTP_RETRIES=0 mise install" "http:none"
+    cp ../kept.toml mise.toml
+  else
+    assert_succeed "mise install"
+  fi
+  assert_contains "cat mise*.toml" "../project#ci"
+  flag
+  prepared
+  assert "mise x --flake=../project -- sh -c 'echo 4 | jq .'" "4"
+done
+unset shell
+cd ../project
+
+# Inputs that are gone are prepared again.
+rm "$MISE_NIX_ROOT"/runtime/l/*.id
+flag
+prepared
+flag
+as_it_is
+
+# A flake that depends on its whole folder is evaluated each time. If that gives
+# the same shell, it is used as it is.
+sed -i.bak 's/MIXED = "again";/MIXED = "all"; LOCK = builtins.path { path = .\/.; name = "lock"; filter = path: _: baseNameOf path == "flake.lock"; };/' flake.nix && rm flake.nix.bak
+flag
+prepared
+for note in one two; do
+  echo "$note" >notes
+  git add notes
+  flag
+  grep -q "is the one prepared before" ../log || fail "prepared again: $(<../log)"
+  assert "head -1 ../out" "all"
+done
+
+# `self.rev` exists only without changes, so a commit or an edit of any file gives another shell.
+commit() { git -c user.name=e2e -c user.email=e2e@example.invalid commit -qam "$1"; }
+# says VALUE: the shell has it, also when the same command runs again.
+says() {
+  for _ in first again; do
+    flag
+    assert "head -1 ../out" "$1"
+    assert_contains "tail -1 ../out" "$MISE_NIX_ROOT/runtime/"
+  done
+}
+sed -i.bak 's/MIXED = "all"; LOCK = .*"flake.lock"; };/MIXED = self.rev or "dirty";/' flake.nix && rm flake.nix.bak
+assert_contains "cat flake.nix" 'MIXED = self.rev or "dirty";'
+says dirty
+commit revision
+says "$(git rev-parse HEAD)"
+echo edited >notes
+says dirty
+commit edited
+says "$(git rev-parse HEAD)"

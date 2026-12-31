@@ -638,7 +638,7 @@ pub(super) fn first_config_file(files: &IndexSet<PathBuf>) -> Option<&PathBuf> {
         .or_else(|| writable().next())
 }
 
-pub(crate) fn is_conf_d_file(p: &Path) -> bool {
+pub(super) fn is_conf_d_file(p: &Path) -> bool {
     p.parent()
         .is_some_and(|d| d.file_name().is_some_and(|n| n == "conf.d"))
 }
