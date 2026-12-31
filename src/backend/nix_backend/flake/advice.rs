@@ -1,6 +1,7 @@
 //! What to do about flakes that mise can't use as they are. jdix reports most of this only as
 //! text, so this reads its messages.
 use super::build::go::shell_command;
+use super::develop::runs_unchanged;
 use super::project::Project;
 use super::{Target, quoted};
 use std::path::Path;
@@ -73,9 +74,8 @@ pub(super) fn import(
         Target::Layer => {
             let command = shell_command(project, output, &format!("{option} "));
             format!(
-                "{needs} [flake] and --flake have no option for that yet, and allowing it for \
-                 another command doesn't change that. After a review, use `{command}` for a \
-                 single command. It runs in a sandbox, without network access"
+                "{needs} {}",
+                import_for_layer(&command, runs_unchanged(false))
             )
         }
         Target::Package => format!("{needs} After a review, run the command again with {option}"),
@@ -83,6 +83,21 @@ pub(super) fn import(
             format!("{needs} After a review, run the command again with {option} before any `--`")
         }
     }
+}
+
+/// What to do about [import] in a shell of `[flake]` or `--flake`. `runs` is whether `command` can
+/// run on this system.
+fn import_for_layer(command: &str, runs: bool) -> String {
+    let lacks = if runs {
+        ""
+    } else {
+        ". For that, install Bubblewrap 0.10 or later and make sure that its sandbox works here"
+    };
+    format!(
+        "[flake] and --flake have no option for that yet, and allowing it for another command \
+         doesn't change that. After a review, use `{command}` for a single command. It runs in a \
+         sandbox, without network access{lacks}"
+    )
 }
 
 /// An input of the user's own flake.nix whose address is not the one that flake.lock was made
@@ -288,6 +303,14 @@ mod tests {
             unlockable(&error.replace("'nixpkgs'", "'dep/nixpkgs'")),
             None
         );
+    }
+
+    #[test]
+    fn a_command_that_cannot_run_here_has_what_it_needs() {
+        assert!(import_for_layer("c", true).ends_with("without network access"));
+        let said = import_for_layer("c", false);
+        assert!(said.contains("use `c` for a single command"), "{said}");
+        assert!(said.contains("install Bubblewrap 0.10 or later"), "{said}");
     }
 
     #[test]
