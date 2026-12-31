@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# A `nix:` tool that lost its receipt stays with its package, and `mise nix store gc` cleans up the
+# rest. The commands that it names work, also for a copy whose tool the user deleted by hand.
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
+  exit 0
+fi
+# shellcheck source=e2e/fixtures/nix_slow_cache.sh
+source "$TEST_ROOT/fixtures/nix_slow_cache.sh"
+
+printf '[tools]\n"nix:nodenv" = "1.0"\n"nix:tfenv" = "1.0"\n' >mise.toml
+assert_succeed "mise install"
+tfenv="$installs/nix-tfenv/1.0"
+copy=$(readlink "$installs/nix-nodenv/1.0/.mise-nix")
+
+echo "=== an installed tool ==="
+assert_succeed "mise uninstall nix:tfenv@1.0"
+rm "$copy/.mise-gc.json"
+clean --now
+[[ $gc == *"nix:nodenv@1.0 stays"* && $gc == *"mise install --force nix:nodenv@1.0"* ]] || fail "it said: $gc"
+nodenv_works
+# The automatic cleanup says so too.
+touch -t 202001010000 "$store/.mise-auto-gc-v1"
+assert_contains "mise install 2>&1" "nix:nodenv@1.0 stays"
+assert_succeed "mise install --force nix:nodenv@1.0"
+clean --now
+[[ $gc != *stays* && $(copies) == 2 ]] || fail "$(copies) copies, it said: $gc"
+nodenv_works
+
+# The command in the last line that has one, as somebody would copy it.
+advice() {
+  grep -o '`find [^`]*`' <<<"$gc" | tail -n 1 | tr -d '`'
+}
+lose_tfenv() {
+  copy=$(readlink "$tfenv/.mise-nix")
+  rm "$copy/.mise-gc.json"
+  rm -r "$installs/nix-tfenv"
+  clean --now
+  [[ $gc == *"nix:tfenv@1.0 stays"* && $(advice) == *"$copy"* ]] || fail "it said: $gc"
+}
+
+echo "=== the user deleted the tool's folder and runs the command ==="
+lose_tfenv
+assert_succeed "$(advice)"
+[[ ! -e $copy ]] || fail "$copy is still there"
+clean --now
+[[ $gc != *stays* ]] || fail "it said: $gc"
+
+echo "=== or a plain rm, which can't delete all of it ==="
+assert_succeed "mise install"
+lose_tfenv
+! rm -rf "$copy" 2>/dev/null || fail "nothing in $copy is read-only"
+[[ ! -e $copy/.owner ]] || fail "$copy still has an owner"
+clean --now
+[[ $(advice) == *"$copy"* ]] || fail "it said: $gc"
+assert_succeed "$(advice)"
+clean --now
+[[ $gc != *stays* && ! -e $copy ]] || fail "it said: $gc"
+
+echo "=== or installs it again ==="
+assert_succeed "mise install"
+lose_tfenv
+assert_succeed "mise install --force nix:tfenv@1.0"
+clean --now
+[[ $gc != *stays* && $gc == *"nix:tfenv@1.0 no longer uses its old copy $copy"* ]] || fail "it said: $gc"
+assert_succeed "$(advice)"
+clean --now
+[[ $gc != *copy* && ! -e $copy && -x $tfenv/bin/tfenv ]] || fail "it said: $gc"
+# The package in the store is as before, although the copies shared its files.
+[[ $gc != *mismatch* && $gc != *damaged* ]] || fail "it said: $gc"
+nodenv_works

@@ -96,10 +96,11 @@ before stays, except with [`always_keep_install`](/configuration/settings.html#a
 If you press Ctrl+C twice, mise is killed or the computer loses power meanwhile, the tool can be
 missing until you run `mise install` again, which also removes what was left behind.
 
-If you stop the first install of a tool with Ctrl+C, mise removes what there is of it and exits. After
-a second Ctrl+C, a kill or a power loss, an unfinished copy can stay. It never counts as
-installed and doesn't stop the [cleanup](#cleanup), which names it. `mise install` completes the tool, and
-`mise uninstall` removes what is left.
+If you stop the first install of a tool with Ctrl+C, mise removes what there is of it and exits. On a
+busy disk this can take about a minute, and an unfinished copy can stay. The same can happen after a second
+Ctrl+C, a kill or a power loss. Such a copy never counts as installed and doesn't stop the
+[cleanup](#cleanup), which names it. `mise install` completes the tool, and `mise uninstall` removes
+what is left.
 
 ### Versions, the signed catalog, and lockfiles {#versions}
 
