@@ -5435,15 +5435,6 @@ fn copy_last_writes(req: &FileRequest) -> Vec<(PathBuf, PathBuf, LastWrite)> {
     }
     let pairs = if req.source.is_dir() {
         walk_source_files(req).unwrap_or_default()
-    } else if !req.source.exists() && req.target.is_dir() {
-        // the source directory is gone, but the record still names its files
-        recorded
-            .keys()
-            .filter_map(|target| {
-                let relative = target.strip_prefix(&req.target).ok()?;
-                Some((req.source.join(relative), target.clone()))
-            })
-            .collect()
     } else {
         vec![(req.source.clone(), req.target.clone())]
     };
@@ -5460,6 +5451,12 @@ fn copy_last_writes(req: &FileRequest) -> Vec<(PathBuf, PathBuf, LastWrite)> {
                     .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
         })
         .map(|(source, target)| {
+            // root reads nothing behind a link another user could have made
+            if !crate::managed_files::untrusted_parent_as_root(&target)
+                .is_ok_and(|reason| reason.is_none())
+            {
+                return (source, target, LastWrite::Unknown);
+            }
             // a link that is already as the source wants it loses nothing
             if req.source.is_dir()
                 && let Ok(CopyKind::Link(text)) = copy_kind(req, &source)
@@ -5479,6 +5476,16 @@ fn copy_last_writes(req: &FileRequest) -> Vec<(PathBuf, PathBuf, LastWrite)> {
             });
             let last_write = match record {
                 Some(CopyRecord::Link(text)) if link_holds(&target, text) => LastWrite::Unchanged,
+                // a file took the link's place, and holds what the source now has
+                Some(CopyRecord::Link(_))
+                    if !target.is_symlink()
+                        && matches!(copy_kind(req, &source), Ok(CopyKind::Content))
+                        && hash(&source).is_some_and(|digest| {
+                            LastWrite::of(&target, Some(&digest)) == LastWrite::Unchanged
+                        }) =>
+                {
+                    LastWrite::Unchanged
+                }
                 Some(CopyRecord::Digest(digest)) => match LastWrite::of(&target, Some(digest)) {
                     LastWrite::Edited if hash(&source) == hash(&target) => LastWrite::Unchanged,
                     last_write => last_write,
