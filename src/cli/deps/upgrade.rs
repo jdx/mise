@@ -376,6 +376,7 @@ impl DepsUpgrade {
             fixup_authors: vec![],
             published: Default::default(),
             automerge: false,
+            automerge_breaking: false,
             release_notes: None,
         };
         crate::cli::upgrade_pr::run(&opts, async { Ok(()) })

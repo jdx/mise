@@ -5194,11 +5194,6 @@
         },
         {
           "properties": {
-            "hide": false,
-            "interactive": false,
-            "quiet": false,
-            "raw": false,
-            "raw_args": false,
             "secrets": false
           }
         }
@@ -14045,7 +14040,7 @@
         },
         "automerge_breaking": {
           "type": "boolean",
-          "description": "also turn on auto-merge for the pull request of each breaking update that breaking = \"separate\" splits off, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review",
+          "description": "also turn on auto-merge for pull requests with an update its provider calls breaking, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review",
           "default": false
         },
         "release_notes": {
@@ -14140,7 +14135,7 @@
                 "default": false
               },
               "breaking": {
-                "description": "\"separate\" opens a pull request of its own, on the <group branch>--<provider>/<package> branch, for each package update its provider calls breaking; tools are never split",
+                "description": "\"separate\" opens a pull request of its own, on the <group branch>--<provider>/<package> branch, for each package update its provider calls breaking; \"grouped\" opens one for all of them, on the <group branch>--breaking branch; tools are never split",
                 "oneOf": [
                   {
                     "type": "string",
@@ -14151,6 +14146,11 @@
                     "type": "string",
                     "description": "each breaking update gets a pull request of its own",
                     "const": "separate"
+                  },
+                  {
+                    "type": "string",
+                    "description": "the group's breaking updates share one pull request, apart from its other updates",
+                    "const": "grouped"
                   }
                 ],
                 "default": "together"
@@ -14208,11 +14208,11 @@
               },
               "automerge": {
                 "type": "boolean",
-                "description": "turn on auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase, or on GitLab as the project is set up; a breaking update that breaking = \"separate\" splits off waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge"
+                "description": "turn on auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase, or on GitLab as the project is set up; a pull request with an update its provider calls breaking waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge"
               },
               "automerge_breaking": {
                 "type": "boolean",
-                "description": "also turn on auto-merge for the pull request of each breaking update that breaking = \"separate\" splits off, when the group has automerge; overrides upgrade_prs.automerge_breaking"
+                "description": "also turn on auto-merge for pull requests with an update its provider calls breaking, when the group has automerge; overrides upgrade_prs.automerge_breaking"
               }
             },
             "additionalProperties": {

@@ -27,6 +27,7 @@ task templates that can be extended by tasks via extends.
 - `task_templates.<name>.enable_tools` (`string[]`): run the task with only these of the project's tools, on its `PATH` and in its cache key; the task's own `tools` are always included.
 - `task_templates.<name>.matrix` (`table`, experimental): run the task once per combination of these tool versions, e.g. `{ node = ["20", "22"] }`.
 - `task_templates.<name>.matrix.<key>` (`string[]`)
+- `task_templates.<name>.hide` (`boolean`): do not display this task. Default: `false`.
 - `task_templates.<name>.outputs` (`string[] | string | table`): files or directories this task creates; compared with `sources` to skip the task when it is up to date.
 - `task_templates.<name>.outputs.auto` (`boolean`): automatically touch an internal tracked file instead of specifying outputs; `false` is the same as leaving `outputs` unset.
 - `task_templates.<name>.cache` (`table`, experimental): local artifact cache for declared task outputs. Same keys as `tasks.<name>.cache`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
@@ -34,7 +35,11 @@ task templates that can be extended by tasks via extends.
 - `task_templates.<name>.rust_cache.enabled` (`boolean`, deprecated): deprecated no-op. Default: `true`.
 - `task_templates.<name>.rust_cache.verify` (`boolean`, deprecated): deprecated no-op. Default: `false`.
 - `task_templates.<name>.output` (`string`): output style for this task (prefix, interleave, keep-order, replacing, summary, timed, quiet, silent). Independent of the quiet/silent verbosity fields. Choices: `"prefix"`, `"interleave"`, `"keep-order"`, `"replacing"`, `"summary"`, `"timed"`, `"quiet"`, `"silent"`.
+- `task_templates.<name>.quiet` (`boolean`): do not display mise information for this task. Default: `false`.
 - `task_templates.<name>.silent` (`boolean | string`): suppress all output for this task. Choices: `"stdout"`, `"stderr"`. Default: `false`.
+- `task_templates.<name>.interactive` (`boolean`): mark task as interactive, acquiring exclusive terminal access while allowing other non-interactive tasks to run in parallel. Default: `false`.
+- `task_templates.<name>.raw` (`boolean`): directly connect task to stdin/stdout/stderr. Default: `false`.
+- `task_templates.<name>.raw_args` (`boolean`): skip mise's argument parsing for this task — all arguments (including --help/-h) are forwarded verbatim to the underlying command. Use for tasks that proxy a tool with its own argument parser. Default: `false`.
 - `task_templates.<name>.run` (`string | table | (string | table)[]`): script to run. Same keys as `tasks.<name>.run`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
 - `task_templates.<name>.run_windows` (`string | table | (string | table)[]`): script to run. Same keys as `tasks.<name>.run`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
 - `task_templates.<name>.file` (`string`): Execute an external script.
@@ -313,6 +318,15 @@ run = "npm test"
 node = ["20", "22", "24"]
 ```
 
+### `task_templates.<name>.hide`
+
+```toml
+# Left out of `mise tasks`, still runnable
+[task_templates.internal-setup]
+hide = true
+run = "./scripts/setup.sh"
+```
+
 ### `task_templates.<name>.outputs`
 
 ```toml
@@ -347,6 +361,15 @@ output = "interleave"
 run = "npm run watch"
 ```
 
+### `task_templates.<name>.quiet`
+
+```toml
+# Do not print the `[task] $ command` line
+[task_templates.version]
+quiet = true
+run = "cargo pkgid"
+```
+
 ### `task_templates.<name>.silent`
 
 ```toml
@@ -358,6 +381,14 @@ run = "cargo pkgid"
 [task_templates.probe]
 silent = "stderr"
 run = "./probe.sh"
+```
+
+### `task_templates.<name>.interactive`
+
+```toml
+[task_templates.login]
+interactive = true
+run = "aws sso login"
 ```
 
 ### `task_templates.<name>.run`

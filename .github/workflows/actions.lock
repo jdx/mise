@@ -97,6 +97,7 @@ workflows:
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c'
+        - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
         - 'jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041'
         - 'jdx/workflows@70c416727cc1ecd495dfc01330b7c7a120ea0e03'
         - 'taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8'

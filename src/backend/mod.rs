@@ -718,6 +718,18 @@ pub trait Backend: Debug + Send + Sync {
         false
     }
 
+    /// The entry to write for `tv` on `platform_key` when nothing about the tool changed, if
+    /// `locked`, the one in the lockfile, already decides what resolving it again would give.
+    /// Only for a backend whose complete entries are not reused as they are.
+    fn kept_lock_info(
+        &self,
+        _tv: &ToolVersion,
+        _platform_key: &str,
+        _locked: &PlatformInfo,
+    ) -> Option<PlatformInfo> {
+        None
+    }
+
     /// Why `--locked` would refuse to install `tv` on `platform_key` from
     /// `locked_platform`, the lockfile's entry for that platform: no URL to
     /// download, or no checksum to verify the download against. `mise install

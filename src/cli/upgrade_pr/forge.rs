@@ -16,7 +16,8 @@ use super::forgejo::{self, ForgejoRepo};
 use super::github::GithubRepo;
 use super::gitlab::{self, GitlabRepo};
 use super::{
-    BODY_MARKER, Target, closed, has_rebase_box, notes, rebase_box, rebase_ticked, untick_rebase,
+    BODY_MARKER, REVIEW_MARKER, Target, closed, has_rebase_box, notes, rebase_box, rebase_ticked,
+    untick_rebase,
 };
 
 /// The environment variables that say who a commit is by. None leave it to git.
@@ -410,11 +411,29 @@ impl PullRequest {
     pub(super) fn is_mise(&self) -> bool {
         self.body.as_deref().is_some_and(is_mise_body)
     }
+
+    /// Whether mise turned auto-merge off since it wrote this description, so that
+    /// it is someone else who turned it on again.
+    pub(super) fn is_left_for_review(&self) -> bool {
+        let body = self.body.as_deref();
+        body.is_some_and(|body| body.contains(REVIEW_MARKER))
+    }
 }
 
 /// Whether mise wrote the description `body`.
 pub(super) fn is_mise_body(body: &str) -> bool {
     body.contains(BODY_MARKER)
+}
+
+/// The description `body` without the note that mise turned auto-merge off.
+pub(super) fn without_review_marker(body: &str) -> &str {
+    let body = body.trim_end();
+    body.strip_suffix(REVIEW_MARKER).unwrap_or(body).trim_end()
+}
+
+/// The description `body` with that note.
+pub(super) fn with_review_marker(body: &str) -> String {
+    format!("{}\n{REVIEW_MARKER}\n", without_review_marker(body))
 }
 
 /// A pull request with where it comes from and goes to.
@@ -463,6 +482,23 @@ impl dyn Forge + '_ {
         Ok(open.filter(|pull| only.is_none_or(|number| pull.number == number)))
     }
 
+    /// Notes in the description of pull request `number` that mise turned off its
+    /// auto-merge.
+    pub(super) async fn mark_left_for_review(&self, number: u64) -> Result<()> {
+        let pull = self.pull(number).await?;
+        if !pull.is_mise() || pull.is_left_for_review() {
+            return Ok(());
+        }
+        let body = pull.body.unwrap_or_default();
+        let body = with_review_marker(&body);
+        let edit = PullEdit {
+            body: Some(&body),
+            ..Default::default()
+        };
+        self.edit_pull(number, edit).await?;
+        Ok(())
+    }
+
     /// Unticks the rebase box of pull request `number`, if mise wrote its
     /// description and the box is ticked.
     pub(super) async fn untick_rebase(&self, number: u64, seen: &str) -> Result<()> {
@@ -473,7 +509,8 @@ impl dyn Forge + '_ {
         let Some(body) = pull.body.as_deref().filter(|body| rebase_ticked(body)) else {
             return Ok(());
         };
-        if body != seen {
+        // This run can have added its own note to the description since.
+        if without_review_marker(body) != without_review_marker(seen) {
             debug!(
                 "the description of {} changed during the run, so its rebase box was left as it is",
                 self.label(number)

@@ -280,6 +280,16 @@ pub struct TaskTemplate {
     #[serde(default)]
     pub shell: Option<String>,
     #[serde(default)]
+    pub hide: Option<bool>,
+    #[serde(default)]
+    pub raw: Option<bool>,
+    #[serde(default)]
+    pub raw_args: Option<bool>,
+    #[serde(default)]
+    pub interactive: Option<bool>,
+    #[serde(default)]
+    pub quiet: Option<bool>,
+    #[serde(default)]
     pub silent: Option<Silent>,
     #[serde(default)]
     pub tools: IndexMap<String, TaskToolValue>,
