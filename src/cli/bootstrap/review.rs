@@ -304,14 +304,12 @@ fn parse_miserc(checkout: &Path, path: &Path) -> Option<MisercFile> {
     if text.len() as u64 > MISERC_MAX_BYTES {
         return None;
     }
-    let miserc: MisercFile = toml::from_str(&text).ok()?;
-    let templated = |name: &String| name.contains("{{") || name.contains("{%");
-    let mut names = miserc
-        .env
-        .iter()
-        .flatten()
-        .chain(miserc.env_sets.values().flatten());
-    (!names.any(templated)).then_some(miserc)
+    // The loader renders the text before it parses it, so a tag counts anywhere,
+    // also in a comment.
+    if crate::tera::contains_template_syntax(&text) {
+        return None;
+    }
+    toml::from_str(&text).ok()
 }
 
 /// The directories that hold `config.<env>.toml` and `conf.d/`, with whether it
@@ -349,7 +347,11 @@ fn environment_files(
             scan(&dir, &|name| env_of(name, "mise"));
         }
         let conf_d = dir.join("conf.d");
+        // the loader skips hidden folders and fragments
         for name in file_names(&checkout.join(&conf_d)) {
+            if name.starts_with('.') {
+                continue;
+            }
             scan(&conf_d.join(name), &|name| env_of(name, "mise"));
         }
         let dotted = if is_global {
@@ -373,7 +375,7 @@ fn env_of_fragment(file_name: &str) -> Option<String> {
         None => (stem, ""),
     };
     let (any, env) = stem.split_once('.')?;
-    (!any.is_empty()).then(|| format!("{env}{local}"))
+    (!any.is_empty() && !any.starts_with('.')).then(|| format!("{env}{local}"))
 }
 
 /// Empty for anything but a directory that can be read.
@@ -432,9 +434,10 @@ fn has_unlisted_config(
             file_names(&checkout.join(dir).join("conf.d"))
                 .iter()
                 .any(|file| {
-                    suffixes
-                        .iter()
-                        .any(|suffix| file.len() > suffix.len() && file.ends_with(suffix))
+                    !file.starts_with('.')
+                        && suffixes
+                            .iter()
+                            .any(|suffix| file.len() > suffix.len() && file.ends_with(suffix))
                 })
         })
 }
@@ -594,6 +597,7 @@ mod tests {
                 "mise/config.work.toml",
                 ".config/mise/conf.d/tools/mise.ci.toml",
                 ".config/mise/conf.d/tools.v2.toml",
+                ".config/mise/conf.d/.disabled/mise.hidden.toml",
             ],
         );
         let mut miserc = Miserc {
@@ -683,6 +687,9 @@ mod tests {
         // left for the normal loader: it renders templates and has the limits
         assert!(read("env = [\"{{ exec(command='touch ran') }}\"]").unread);
         assert!(read("{% if true %}env = ['a']{% endif %}").unread);
+        let commented = read("# {% if false %}\nenv = ['a']\n# {% endif %}\n");
+        assert!(commented.unread);
+        assert_eq!(commented.env, None);
         assert!(read(&"#".repeat(MISERC_MAX_BYTES as usize + 1)).unread);
     }
 

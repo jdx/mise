@@ -251,13 +251,22 @@ impl<'a> ChildRun<'a> {
     }
 }
 
-/// Clones what `--review` shows. Nobody has approved it yet, so no hook may run:
-/// with a relative `core.hooksPath`, Git takes hooks from the repository itself.
-fn clone_for_review(url: &str, git_ref: Option<&str>, copy: &Path) -> Result<()> {
+/// Clones a repository that nobody has approved yet, so that none of its code
+/// can run. With a relative `core.hooksPath`, Git takes hooks from the
+/// repository itself, and `.gitattributes` can select a filter whose command,
+/// from the user's Git config, runs a file of the repository.
+/// [`allow_git_code`] ends that.
+fn clone_unapproved(url: &str, git_ref: Option<&str>, copy: &Path) -> Result<()> {
     let mut command = Command::new("git");
-    // stays in the config of the clone, so it holds for the checkout of a ref too
+    // the setting stays in the config of the clone, so it holds for the
+    // checkout below too
     command
-        .args(["clone", "--config", "core.hooksPath=/dev/null"])
+        .args([
+            "clone",
+            "--no-checkout",
+            "--config",
+            "core.hooksPath=/dev/null",
+        ])
         .arg(url)
         .arg(copy);
     crate::git::sanitize_git_command(&mut command);
@@ -265,11 +274,26 @@ fn clone_for_review(url: &str, git_ref: Option<&str>, copy: &Path) -> Result<()>
     if !status.success() {
         bail!("git clone failed with {status}");
     }
-    if let Some(git_ref) = git_ref {
-        checkout_bootstrap_ref(copy, git_ref)
-            .wrap_err_with(|| format!("could not check out {git_ref:?} from {url}"))?;
+    // this file wins over every .gitattributes
+    let info = copy.join(".git/info");
+    std::fs::create_dir_all(&info)?;
+    std::fs::write(info.join("attributes"), "* -filter\n")?;
+    match git_ref {
+        Some(git_ref) => checkout_bootstrap_ref(copy, git_ref)
+            .wrap_err_with(|| format!("could not check out {git_ref:?} from {url}")),
+        None => run_bootstrap_git(copy, ["checkout", "--quiet"]),
     }
-    Ok(())
+}
+
+/// Makes an approved [`clone_unapproved`] an ordinary clone, and writes its
+/// files again with the filters they need, such as Git LFS.
+fn allow_git_code(checkout: &Path) -> Result<()> {
+    let git_dir = checkout.join(".git");
+    std::fs::remove_file(git_dir.join("info/attributes"))?;
+    run_bootstrap_git(checkout, ["config", "--local", "--unset", "core.hooksPath"])?;
+    // without the index, Git writes every file, not only those that changed
+    std::fs::remove_file(git_dir.join("index"))?;
+    run_bootstrap_git(checkout, ["reset", "--quiet", "--hard"])
 }
 
 /// The branch on origin that a pull of the checkout would follow.
@@ -334,9 +358,6 @@ impl Bootstrap {
         };
         if let Some(dir) = self.config_dir.as_deref() {
             validate_config_dir_arg(dir)?;
-        }
-        if self.review {
-            review::require_terminal()?;
         }
         if let Some(url) = expanded.as_deref() {
             system::git_prerequisites::ensure(url, self.yes, self.dry_run).await?;
@@ -457,11 +478,12 @@ impl Bootstrap {
                 .prefix("mise-bootstrap-review-")
                 .tempdir()?;
             let copy = temp_dir.path().join("repo");
-            clone_for_review(&url, review_ref.as_deref(), &copy)?;
+            clone_unapproved(&url, review_ref.as_deref(), &copy)?;
             let role = self
                 .approve_source(&url, review_ref.as_deref(), &copy, edited)
                 .await?;
             if self.dry_run {
+                allow_git_code(&copy)?;
                 return self.run_child_bootstrap(&copy, ChildRun::with_role(&role));
             }
             let commit = git_stdout(&copy, ["rev-parse", "HEAD"])
@@ -522,7 +544,7 @@ impl Bootstrap {
             return Ok(());
         }
 
-        if let Some((role, _)) = reviewed {
+        if let Some((role, commit)) = reviewed {
             self.run_child_bootstrap(
                 &checkout,
                 ChildRun {
@@ -533,6 +555,8 @@ impl Bootstrap {
             if !review::approve_changes()? {
                 bail!("not approved, so none of these changes were made");
             }
+            // something else can have moved the checkout during the question
+            require_reviewed(&checkout, "HEAD", None, &commit)?;
             return self.run_child_bootstrap(&checkout, ChildRun::with_role(&role));
         }
         self.run_child_bootstrap(&checkout, ChildRun::default())
@@ -915,6 +939,15 @@ fn update_bootstrap_ref(checkout: &Path, git_ref: &str, reviewed: Option<&str>) 
             let remote_branch = format!("refs/remotes/origin/{git_ref}");
             let local = has_local.then_some(branch.as_str());
             require_reviewed(checkout, &remote_branch, local, reviewed)?;
+            // In one step, so that the files of an older commit on the local
+            // branch are never checked out. It loses no commits: the reviewed
+            // one contains all of the branch.
+            run_bootstrap_git(checkout, ["switch", "--force-create", git_ref, reviewed])?;
+            if !has_local {
+                let upstream = format!("--set-upstream-to={remote_branch}");
+                run_bootstrap_git(checkout, ["branch", "--quiet", &upstream, git_ref])?;
+            }
+            return Ok(());
         }
         switch_to_bootstrap_branch(checkout, git_ref)?;
         // from origin itself, whatever upstream the local branch tracks
@@ -924,6 +957,7 @@ fn update_bootstrap_ref(checkout: &Path, git_ref: &str, reviewed: Option<&str>) 
     } else if on_origin(&tag) {
         if let Some(reviewed) = reviewed {
             require_reviewed(checkout, &tag, None, reviewed)?;
+            return run_bootstrap_git(checkout, ["checkout", reviewed, "--"]);
         }
         run_bootstrap_git(checkout, ["checkout", &tag, "--"])
     } else if bootstrap_git_succeeds(checkout, ["show-ref", "--verify", "--quiet", &branch])?
@@ -935,6 +969,7 @@ fn update_bootstrap_ref(checkout: &Path, git_ref: &str, reviewed: Option<&str>) 
     } else {
         if let Some(reviewed) = reviewed {
             require_reviewed(checkout, git_ref, None, reviewed)?;
+            return run_bootstrap_git(checkout, ["checkout", reviewed, "--"]);
         }
         run_bootstrap_git(checkout, ["checkout", git_ref, "--"])
     }
@@ -1003,32 +1038,32 @@ fn checkout_bootstrap_repository(
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut command = Command::new("git");
-    command.arg("clone");
-    if reviewed.is_some() {
-        // until it is known to be the reviewed commit, as in `clone_for_review`
-        command.args(["--config", "core.hooksPath=/dev/null"]);
-    }
-    command.arg(url).arg(checkout);
-    crate::git::sanitize_git_command(&mut command);
-    let status = command.status()?;
-    if !status.success() {
-        bail!("git clone failed with {status}");
-    }
-    if let Some(git_ref) = git_ref
-        && let Err(err) = checkout_bootstrap_ref(checkout, git_ref)
-    {
-        // a clone left on the default branch would be reused as if it were
-        // the requested ref by the next run
-        let _ = std::fs::remove_dir_all(checkout);
-        return Err(err.wrap_err(format!("could not check out {git_ref:?} from {url}")));
-    }
     if let Some(reviewed) = reviewed {
-        if let Err(err) = require_reviewed(checkout, "HEAD", None, reviewed) {
-            std::fs::remove_dir_all(checkout)?;
+        // the repository can have changed since the review
+        let cloned = clone_unapproved(url, git_ref, checkout)
+            .and_then(|()| require_reviewed(checkout, "HEAD", None, reviewed))
+            .and_then(|()| allow_git_code(checkout));
+        if let Err(err) = cloned {
+            // the next run would reuse it as if it had been approved
+            let _ = std::fs::remove_dir_all(checkout);
             return Err(err);
         }
-        run_bootstrap_git(checkout, ["config", "--local", "--unset", "core.hooksPath"])?;
+    } else {
+        let mut command = Command::new("git");
+        command.arg("clone").arg(url).arg(checkout);
+        crate::git::sanitize_git_command(&mut command);
+        let status = command.status()?;
+        if !status.success() {
+            bail!("git clone failed with {status}");
+        }
+        if let Some(git_ref) = git_ref
+            && let Err(err) = checkout_bootstrap_ref(checkout, git_ref)
+        {
+            // a clone left on the default branch would be reused as if it were
+            // the requested ref by the next run
+            let _ = std::fs::remove_dir_all(checkout);
+            return Err(err.wrap_err(format!("could not check out {git_ref:?} from {url}")));
+        }
     }
     journal::note(match git_ref {
         Some(git_ref) => format!("cloned {url} at {git_ref} into {}", checkout.display_user()),
@@ -1273,5 +1308,59 @@ mod tests {
         assert!(pull_reviewed(&checkout, &newest).is_err());
         assert!(update_bootstrap_ref(&checkout, "dev", Some(&newest)).is_err());
         assert_eq!(head(&checkout), own);
+
+        // from another branch, to one that is behind, new, or a tag
+        git(&checkout, &["reset", "-q", "--hard", &later]);
+        git(&checkout, &["switch", "-q", "main"]);
+        update_bootstrap_ref(&checkout, "dev", Some(&newest)).unwrap();
+        assert_eq!(head(&checkout), newest);
+        assert_eq!(followed_branch(&checkout).unwrap(), "dev");
+        git(&origin, &["switch", "-q", "-c", "new"]);
+        let new = commit(&origin, "new");
+        update_bootstrap_ref(&checkout, "new", Some(&new)).unwrap();
+        assert_eq!(head(&checkout), new);
+        assert_eq!(followed_branch(&checkout).unwrap(), "new");
+        git(&origin, &["tag", "v1", &first]);
+        assert!(update_bootstrap_ref(&checkout, "v1", Some(&new)).is_err());
+        update_bootstrap_ref(&checkout, "v1", Some(&first)).unwrap();
+        assert_eq!(head(&checkout), first);
+    }
+
+    #[test]
+    fn an_unapproved_clone_applies_no_filter_until_it_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, copy) = (dir.path().join("origin"), dir.path().join("copy"));
+        std::fs::create_dir(&origin).unwrap();
+        let git = |repo: &Path, args: &[&str]| {
+            let mut command = Command::new("git");
+            command
+                .arg("-C")
+                .arg(repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args);
+            crate::git::sanitize_git_command(&mut command);
+            assert!(command.output().unwrap().status.success(), "{args:?}");
+        };
+        git(&origin, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin.join(".gitattributes"), "file filter=demo\n").unwrap();
+        std::fs::write(origin.join("file"), "stored\n").unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-q", "-m", "first"]);
+
+        clone_unapproved(origin.to_str().unwrap(), None, &copy).unwrap();
+        // in the user's config, the filter would have been there before
+        git(&copy, &["config", "filter.demo.smudge", "echo filtered"]);
+        let file = || std::fs::read_to_string(copy.join("file")).unwrap();
+        std::fs::remove_file(copy.join("file")).unwrap();
+        git(&copy, &["checkout", "-q", "HEAD", "--", "file"]);
+        assert_eq!(file().trim(), "stored");
+
+        allow_git_code(&copy).unwrap();
+        assert_eq!(file().trim(), "filtered");
+        assert_eq!(
+            git_stdout(&copy, ["config", "--local", "core.hooksPath"]),
+            None
+        );
     }
 }
