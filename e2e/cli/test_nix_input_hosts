@@ -228,7 +228,9 @@ moved="$www/files.example.org/data.tar.gz.redirect"
 redirected() {
   forget
   echo "$1" >"$moved"
-  assert_fail_contains "mise nix eval path:. 2>&1" "$2"
+  assert_fail "mise nix eval path:. >../output 2>&1"
+  assert_contains "cat ../output" "$2"
+  assert_not_contains "cat ../output" "hunter2"
   assert_contains "$requests" "GET https://files.example.org/data.tar.gz"
   assert_not_contains "$requests" "direct"
 }
@@ -238,7 +240,6 @@ redirected "https://localhost:$port/x" "no public network address"
 redirected "http://files.example.org/value" "not an HTTPS URL"
 redirected "https://someone:hunter2@files.example.org/value" "contains credentials"
 redirected "https://files.example.org/data.tar.gz" "too many redirects"
-assert_not_contains "mise nix eval path:. 2>&1 || true" "hunter2"
 rm "$moved"
 
 # Without the variable for tests, a proxy gets no such request, as mise can't see

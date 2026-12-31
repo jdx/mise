@@ -40,16 +40,42 @@ fn failed_input(lock: &str, err: &BuildError) -> Option<String> {
         return None;
     };
     let lock: serde_json::Value = serde_json::from_str(lock).ok()?;
-    let (name, _) = lock["nodes"].as_object()?.iter().find(|(_, node)| {
-        let text = |key: &str| node["locked"][key].as_str();
-        match (text("url"), text("repo"), text("rev")) {
-            // The error leaves out secrets, and Git adds an endpoint.
-            (Some(locked), ..) => url.starts_with(&jdix_core::redact::url(locked)),
-            (None, Some(repo), Some(rev)) => url.contains(repo) && url.contains(rev),
-            _ => false,
-        }
-    })?;
+    let mut nodes = lock["nodes"].as_object()?.iter();
+    let (name, _) = nodes.find(|(_, node)| is_request_for(&node["locked"], url))?;
     Some(super::lock::shown(name))
+}
+
+/// Whether `url`, from an error and so without secrets, is what jdix asks for to
+/// get the source `locked`. It is not for a submodule, or for a repository that a
+/// redirect led to.
+fn is_request_for(locked: &serde_json::Value, url: &str) -> bool {
+    let text = |key: &str| locked[key].as_str();
+    let default = match text("type") {
+        Some("git") => {
+            let Some(base) = text("url").and_then(|url| url.split('?').next()) else {
+                return false;
+            };
+            let base = jdix_core::redact::url(base.trim_end_matches('/'));
+            return url.strip_prefix(&base).is_some_and(|endpoint| {
+                matches!(
+                    endpoint,
+                    "/info/refs?service=git-upload-pack" | "/git-upload-pack"
+                )
+            });
+        }
+        Some("github") => "github.com",
+        Some("gitlab") => "gitlab.com",
+        Some("sourcehut") => "git.sr.ht",
+        _ => return text("url").is_some_and(|locked| url == jdix_core::redact::url(locked)),
+    };
+    let (Some(owner), Some(repo), Some(rev)) = (text("owner"), text("repo"), text("rev")) else {
+        return false;
+    };
+    let host = text("host").unwrap_or(default);
+    let separator = if default == "gitlab.com" { "%2F" } else { "/" };
+    url.starts_with(&format!("https://{host}/"))
+        && url.contains(&format!("/{owner}{separator}{repo}/"))
+        && url.contains(rev)
 }
 
 /// The locked inputs to plan a local build of `closure` with, if it uses the
@@ -370,6 +396,60 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn an_error_names_the_input_whose_url_it_has() {
+        let forge = |kind: &str, owner: &str, repo: &str| serde_json::json!({"type": kind, "owner": owner, "repo": repo, "rev": "abc"});
+        let at = |kind: &str, url: &str| serde_json::json!({"type": kind, "url": url});
+        let nodes = [
+            ("archive", at("tarball", "https://h.example/a.tgz")),
+            ("longer", at("tarball", "https://h.example/a.tgz.missing")),
+            ("secret", at("file", "https://h.example/f?token=hunter2")),
+            ("nix", at("git", "https://h.example/nix")),
+            ("nixpkgs", at("git", "https://h.example/nixpkgs/")),
+            ("hub", forge("github", "o", "lib")),
+            ("hub-longer", forge("github", "o", "lib2")),
+            ("hub-other", forge("github", "foo", "lib2")),
+            ("lab", forge("gitlab", "o", "lib")),
+            ("hut", forge("sourcehut", "~o", "lib")),
+        ];
+        let locked =
+            |(name, locked): (&str, _)| (name.to_owned(), serde_json::json!({"locked": locked}));
+        let nodes: serde_json::Map<_, _> = nodes.into_iter().map(locked).collect();
+        let lock = serde_json::json!({"nodes": nodes}).to_string();
+        let refs = "/info/refs?service=git-upload-pack";
+        for (url, name) in [
+            ("https://h.example/a.tgz", Some("archive")),
+            ("https://h.example/a.tgz.missing", Some("longer")),
+            ("https://h.example/a.tgz.other", None),
+            ("https://h.example/f?token=hunter2", Some("secret")),
+            (&format!("https://h.example/nix{refs}"), Some("nix")),
+            (&format!("https://h.example/nixpkgs{refs}"), Some("nixpkgs")),
+            ("https://h.example/nixpkgs/git-upload-pack", Some("nixpkgs")),
+            // A submodule.
+            (&format!("https://h.example/nix/sub{refs}"), None),
+            ("https://github.com/o/lib/archive/abc.tar.gz", Some("hub")),
+            (
+                "https://github.com/o/lib2/archive/abc.tar.gz",
+                Some("hub-longer"),
+            ),
+            (
+                "https://github.com/foo/lib2/archive/abc.tar.gz",
+                Some("hub-other"),
+            ),
+            (
+                "https://gitlab.com/api/v4/projects/o%2Flib/repository/archive.tar.gz?sha=abc",
+                Some("lab"),
+            ),
+            ("https://git.sr.ht/~o/lib/archive/abc.tar.gz", Some("hut")),
+        ] {
+            let source = io::Error::other("failed");
+            // As jdix makes the error.
+            let url = jdix_core::redact::url(url);
+            let err = BuildError::Fetch { url, source };
+            assert_eq!(failed_input(&lock, &err).as_deref(), name, "{err}");
+        }
     }
 
     #[test]
