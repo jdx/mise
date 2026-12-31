@@ -140,3 +140,17 @@ mkdir -p "$MISE_CONFIG_DIR"
 mv mise.local.toml "$MISE_CONFIG_DIR/config.toml"
 rm mise.local.lock
 added "~/.config/mise/mise.lock" "mise lock --global"
+rm "$MISE_CONFIG_DIR/config.toml" "$MISE_CONFIG_DIR/mise.lock"
+
+# The command also works after `-C` and `-E`, which it repeats.
+mkdir "a project"
+printf '[tools]\n"nix:sample" = "latest"\n' >"a project/mise.ci.toml"
+dir=$(cd "a project" && pwd -P) args="lock --platform $other"
+assert_succeed "mise -C 'a project' -E ci lock --platform $MISE_PLATFORM"
+assert_fail_contains "$there mise -C 'a project' -E ci install --locked" "a project/mise.ci.lock $no_entry"
+assert_fail_contains "$there mise -C 'a project' -E ci install --locked" "Run \`mise -C '$dir' -E ci $args\`"
+assert_fail_contains "cd 'a project' && $there mise -E ci install --locked" "Run \`mise -E ci $args\`"
+assert_fail_contains "cd 'a project' && $there MISE_ENV=ci mise install --locked" "Run \`mise $args\`"
+hint=$(eval "$there mise -C 'a project' -E ci install --locked" 2>&1 | sed -n 's/.*Run `\(.*\)` to add it.*/\1/p' || true)
+assert_succeed "$there $hint"
+assert_contains "cat 'a project/mise.ci.lock'" "platforms.$other\"]"

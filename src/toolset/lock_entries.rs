@@ -3,6 +3,7 @@
 //! Resolving leaves such a tool out, which is right for `mise ls` or a prompt. A command that
 //! starts without it would run another program of the same name on `PATH` instead.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -11,7 +12,8 @@ use itertools::Itertools;
 use crate::args::BackendArg;
 use crate::config::config_file::config_root::config_root;
 use crate::config::provenance::{ConfigFileScope, ConfigProvenance};
-use crate::config::{Config, is_override_config};
+use crate::config::{Config, is_conf_d_file, is_override_config};
+use crate::env;
 use crate::file::display_path;
 use crate::lockfile::{self, Lockfile};
 use crate::toolset::{ToolRequest, ToolSource, Toolset};
@@ -125,21 +127,73 @@ pub(crate) fn lock_platform_command(
     )
 }
 
+/// The `mise lock` that covers the config at `source`, to run where the user started this mise:
+/// with the directory and the environments that only its arguments, or a task, selected.
 fn lock_command(config: &Config, source: Option<&ToolSource>) -> String {
-    let Some(path) = source.and_then(ToolSource::path) else {
-        return "mise lock".to_string();
+    let path = source.and_then(ToolSource::path);
+    let global = path.is_some_and(|path| {
+        is_override_config(path)
+            || ConfigProvenance::from_path(path).scope() == ConfigFileScope::User
+    });
+    let root = path
+        .map(config_root)
+        .or_else(|| config.project_root.clone());
+    let elsewhere =
+        config.project_root != root || env::original_cwd() != std::env::current_dir().ok();
+    // Only a task's `mise_env` loads the file of an environment this mise doesn't run with.
+    let task_env = path
+        .and_then(lockfile::extract_env_from_config_path)
+        .filter(|name| !env::MISE_ENV_WITH_AUTO.contains(name));
+    let envs = match task_env {
+        // A `conf.d` file may load whatever it is called.
+        Some(name) if !path.is_some_and(is_conf_d_file) => vec![name],
+        _ => env::environments_only_in_args(&env::ARGS.read().unwrap()),
     };
-    if is_override_config(path)
-        || ConfigProvenance::from_path(path).scope() == ConfigFileScope::User
-    {
-        return "mise lock --global".to_string();
-    }
-    let root = config_root(path);
-    if config.project_root.as_ref() == Some(&root) {
-        "mise lock".to_string()
-    } else {
+    render_lock_command(
+        root.as_deref().filter(|_| elsewhere && !global),
+        &envs,
+        global,
+    )
+}
+
+fn render_lock_command(dir: Option<&Path>, envs: &[String], global: bool) -> String {
+    let mut command = "mise".to_string();
+    if let Some(dir) = dir {
         // Not `display_path`: neither a quoted `~` nor `--cd` expands.
-        let root = root.to_string_lossy();
-        format!("mise -C {} lock", shell_words::quote(&root))
+        command += &format!(" -C {}", shell_words::quote(&dir.to_string_lossy()));
+    }
+    if !envs.is_empty() {
+        command += &format!(" -E {}", shell_words::quote(&envs.join(",")));
+    }
+    command += " lock";
+    if global {
+        command += " --global";
+    }
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_command_names_directory_and_environments() {
+        let envs = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let dir = Some(Path::new("/a b/it's"));
+        assert_eq!(render_lock_command(None, &[], false), "mise lock");
+        assert_eq!(render_lock_command(None, &[], true), "mise lock --global");
+        assert_eq!(
+            render_lock_command(Some(Path::new("/project")), &envs(&["ci", "linux"]), false),
+            "mise -C /project -E ci,linux lock"
+        );
+        assert_eq!(
+            render_lock_command(None, &envs(&["ci"]), true),
+            "mise -E ci lock --global"
+        );
+        let command = render_lock_command(dir, &envs(&["$(x) y"]), false);
+        assert_eq!(
+            shell_words::split(&command).unwrap(),
+            ["mise", "-C", "/a b/it's", "-E", "$(x) y", "lock"]
+        );
     }
 }
