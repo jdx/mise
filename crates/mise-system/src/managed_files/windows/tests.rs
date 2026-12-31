@@ -3,7 +3,7 @@
 use mise_config::managed_files::AclAccess;
 
 use super::*;
-use crate::managed_files::ManagedFileRequest;
+use crate::managed_files::{ManagedDirectoryRequest, ManagedFileRequest, ManagedState};
 use crate::resources::{ResourceAction, ResourceOrigin};
 
 const SYSTEM: &str = "S-1-5-18";
@@ -20,6 +20,15 @@ fn acl() -> Acl {
         (me(), AclAccess::Full),
         (USERS.to_string(), AclAccess::Read),
     ])
+}
+
+fn origin() -> ResourceOrigin {
+    ResourceOrigin {
+        config: PathBuf::new(),
+        config_root: PathBuf::new(),
+        environment: vec![],
+        source: None,
+    }
 }
 
 fn security(path: &Path) -> FileSecurity {
@@ -413,12 +422,7 @@ fn an_applied_file_plans_as_unchanged() {
         None,
         None,
         None,
-        ResourceOrigin {
-            config: PathBuf::new(),
-            config_root: PathBuf::new(),
-            environment: vec![],
-            source: None,
-        },
+        origin(),
     );
     file.acl = Some(acl());
     for expected in [ResourceAction::Create, ResourceAction::Noop] {
@@ -494,6 +498,57 @@ fn a_batch_is_judged_by_the_lists_it_sets() {
         refused
     );
     assert!(!refused_after(&acl(), false, &new));
+    create_directory(&top, None, Some(&acl()), false).unwrap();
+}
+
+#[test]
+fn a_refused_run_leaves_an_existing_directory_as_it_was() {
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().join("top");
+    create_directory(&top, None, Some(&acl()), false).unwrap();
+    let access = || security(&top);
+    let before = access();
+    let mut directory = ManagedDirectoryRequest {
+        phase: Default::default(),
+        path: top.clone(),
+        owner: None,
+        group: None,
+        mode: 0,
+        acl: Some(Acl::from([(me(), AclAccess::Read)])),
+        state: ManagedState::Present,
+        recursive: false,
+        replace: false,
+        notify: vec![],
+        on_change: Default::default(),
+        origin: origin(),
+        inspection: None,
+    };
+    let mut file = ManagedFileRequest::generated(
+        top.join("file"),
+        "content".into(),
+        None,
+        None,
+        None,
+        None,
+        origin(),
+    );
+    let (files, directories) = (
+        std::slice::from_mut(&mut file),
+        std::slice::from_mut(&mut directory),
+    );
+    crate::managed_files::inspect_requests(files, directories).unwrap();
+    let result =
+        crate::managed_files::apply_labeled(files, directories, "test", &[], false, true, true);
+    if is_elevated() {
+        result.unwrap();
+        assert_ne!(access(), before);
+        assert_eq!(names(&top), ["file"]);
+    } else {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("Run as administrator"), "{error}");
+        assert_eq!(access(), before);
+        assert!(names(&top).is_empty());
+    }
     create_directory(&top, None, Some(&acl()), false).unwrap();
 }
 
