@@ -85,7 +85,7 @@ export https_proxy
 
 # A shell can't replace what the user keeps private, for a mise in it or in a shell in it.
 user="GOPRIVATE='github.com/google/*'"
-replaced="GOPRIVATE in the environment around this shell says that the Go module"
+replaced="changed or hid your own Go settings"
 assert "$user mise x --flake=.#loose -- sh -c 'echo \"[\$GOPRIVATE]\"'" "[]"
 assert_fail_contains "$user mise x --flake=.#loose -- mise env --flake=.#go" "$replaced"
 assert_fail_contains "$user mise x --flake=.#loose -- mise x --flake=.#loose -- mise env --flake=.#go" "$replaced"

@@ -1383,9 +1383,9 @@ pub static PRISTINE_ENV: Lazy<EnvMap> = Lazy::new(|| {
 });
 
 /// Only these variables of [PRISTINE_ENV], none of them `PATH`. This is cheap enough for each
-/// prompt.
+/// prompt. A value that is no text stays set.
 pub(crate) fn pristine_vars(names: &[&str]) -> EnvMap {
-    let own = |name: &&str| Some((name.to_string(), var(name).ok()?));
+    let own = |name: &&str| Some((name.to_string(), var_os(name)?.to_string_lossy().into()));
     let mut env =
         reverse_diff_preserving_overrides(&__MISE_DIFF, names.iter().filter_map(own).collect());
     env.retain(|name, _| names.contains(&name.as_str()));

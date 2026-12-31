@@ -1095,21 +1095,27 @@ impl Toolset {
         Ok((env, env_results))
     }
 
-    /// What `config` leaves with the plugins that need its tools. None if one of the tools is not
-    /// installed. It has no flake shell and looks up no version online.
+    /// What the `tools = true` entries of `config` leave. None if not all of its tools are there,
+    /// or if these entries are off. It has no flake shell and looks up no version online.
     #[cfg(nix_store)]
-    pub(crate) async fn env_with_late_plugins(config: &Arc<Config>) -> Result<Option<EnvResults>> {
+    pub(crate) async fn late_env(config: &Arc<Config>) -> Result<Option<EnvResults>> {
         let options = crate::toolset::ResolveOptions {
             offline: true,
             ..Default::default()
         };
         let builder = crate::toolset::ToolsetBuilder::new().with_resolve_options(options);
         let toolset = builder.build(config).await?;
-        if !toolset.list_missing_versions(config).await.is_empty() {
+        // A tool that could not be resolved has a request, but no version.
+        let resolved = toolset.versions.values().all(|list| {
+            !list.versions.is_empty() || !list.requests.iter().any(|tool| tool.is_os_supported())
+        });
+        if *crate::config::env_directive::SKIP_TOOLS_ENV
+            || !resolved
+            || !toolset.list_missing_versions(config).await.is_empty()
+        {
             return Ok(None);
         }
-        let (_, results) = toolset.final_env(config).await?;
-        Ok(Some(results))
+        Ok(Some(toolset.final_env(config).await?.1))
     }
 
     /// `final_env` as the env cache keeps it, whose key does not cover the certificates.

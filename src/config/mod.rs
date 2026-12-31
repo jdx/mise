@@ -68,8 +68,6 @@ mod write_target;
 pub use bootstrap::DryRunChanges;
 use bootstrap::{BootstrapConfigMap, load_bootstrap_config_maps};
 pub(crate) use config_roots::sparse_checkout_skipped_files;
-#[cfg(nix_store)]
-pub(crate) use discovery::hidden_by_project;
 pub(crate) use discovery::load_config_hierarchy;
 use discovery::{RESET_HOOKS, load_config_glob, warn_on_dotted_conf_d_file};
 pub use discovery::{
@@ -1218,30 +1216,7 @@ impl Config {
         config_files: ConfigMap,
         best_effort: bool,
     ) -> Result<Arc<Self>> {
-        self.view_from(dir, config_files, best_effort, None, false)
-            .await
-    }
-
-    /// The config of `dir` as each of its files leaves it: with that file and those below it,
-    /// but not with what replaces their values. The one with only the lowest file comes first.
-    /// `wanted` tells whether a file can matter to the caller. What `env_file` names is left
-    /// out, and a required variable can be missing.
-    pub async fn seen_by_each_file(
-        &self,
-        dir: &Path,
-        mut wanted: impl FnMut(&Path, &dyn ConfigFile) -> Result<bool>,
-    ) -> Result<Vec<(PathBuf, Arc<Self>)>> {
-        let files = files_seen_from_root(dir, None).await?;
-        let mut views = vec![];
-        for (index, (path, file)) in files.iter().enumerate().rev() {
-            if wanted(path, file.as_ref())? {
-                let these = files.iter().skip(index);
-                let these = these.map(|(path, file)| (path.clone(), file.clone()));
-                let view = self.view_from(dir, these.collect(), false, None, true);
-                views.push((path.clone(), view.await?));
-            }
-        }
-        Ok(views)
+        self.view_from(dir, config_files, best_effort, None).await
     }
 
     /// The process env that templates and commands of this config start from: in a
@@ -1285,8 +1260,7 @@ impl Config {
         config_files: ConfigMap,
         envs: &env::TaskEnvironments,
     ) -> Result<Arc<Self>> {
-        self.view_from(dir, config_files, false, Some(envs), false)
-            .await
+        self.view_from(dir, config_files, false, Some(envs)).await
     }
 
     async fn view_from(
@@ -1295,14 +1269,9 @@ impl Config {
         config_files: ConfigMap,
         best_effort: bool,
         envs: Option<&env::TaskEnvironments>,
-        only_files: bool,
     ) -> Result<Arc<Self>> {
         let mut view = settings::DirView::resolve_from(dir)?;
-        view.tolerate_missing_required = best_effort || only_files;
-        if only_files {
-            view.names.clear();
-            view.files.clear();
-        }
+        view.tolerate_missing_required = best_effort;
         view.environments = envs.cloned();
         let vars = match self.vars_of(dir, config_files.clone(), view.clone()).await {
             Ok(results) => results,

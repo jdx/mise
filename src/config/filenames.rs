@@ -440,31 +440,6 @@ pub static DEFAULT_CONFIG_FILENAMES: Lazy<Vec<String>> = Lazy::new(|| {
     )
 });
 
-/// [`DEFAULT_CONFIG_FILENAMES`] with those that a project's `.miserc.toml` replaced.
-#[cfg(nix_store)]
-pub(super) fn config_filenames_despite_project() -> Vec<String> {
-    let mut names = DEFAULT_CONFIG_FILENAMES.clone();
-    let users = crate::config::miserc::get_global_override_config_filenames();
-    if std::env::var_os("MISE_OVERRIDE_CONFIG_FILENAMES").is_some()
-        || users == crate::config::miserc::get_override_config_filenames()
-    {
-        return names;
-    }
-    let escape = |name: &String| glob::Pattern::escape(name);
-    names.extend(user_config_filenames().iter().map(escape));
-    if let Some(users) = users {
-        names.extend(users.iter().map(escape));
-        return names;
-    }
-    let own = MISE_CONFIG_FILENAMES.iter().chain(&LOCAL_CONFIG_FILENAMES);
-    names.extend(own.map(|name| name.to_string()));
-    for env in &*env::MISE_ENV_WITH_AUTO {
-        names.extend(env_config_patterns(env, false));
-        names.extend(env_config_patterns(env, true));
-    }
-    names
-}
-
 /// [`DEFAULT_CONFIG_FILENAMES`] for `envs` instead of the selected environments.
 pub(super) fn default_config_filenames_for(envs: &[String]) -> Vec<String> {
     layer_config_filenames(

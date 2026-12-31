@@ -1003,36 +1003,43 @@ or `off` or `direct`.
 
 mise reads `GOPRIVATE`, `GONOPROXY` and `GOPROXY` from your environment, from the file that
 `go env -w` writes, and from the `[env]` of every mise config that applies to the project or
-to the folder you are in, including your own. Each of these has to allow a module. So a
-project can keep more names private than you do, and a folder more than its project, but
-neither can turn off what is set elsewhere. Variables that the flake sets for its shell don't
-count here, also not for a mise that you start in it with `mise x --flake`. Each dotenv file
-counts by itself too, so a later one can't undo what an earlier one keeps private. If one of
-these files can't be decrypted, the build stops, also without `age.strict` or `sops.strict`.
-It stops too if a project's [`.miserc.toml`](/configuration.html#miserc) hides a config of a
-folder above that can have Go settings. Your own `~/.config/mise/miserc.toml` may hide one.
+to the folder you are in, including your own. Each config and dotenv file counts by itself, and
+each has to allow a module. So a project can keep more names private than you do, and a folder
+more than its project, but neither can turn off what is set elsewhere. Variables that the flake
+sets for its shell don't count.
 
-A mise that another mise starts, in a task, a hook or `mise x` for example, keeps to your
-settings, whatever the project sets for the command. mise passes them on in the variable
-`__MISE_USER_GO`, without the login of a proxy. With
-[`deny_env`](/sandboxing.html) it only says that you have such a setting, and the inner
-mise then downloads no module, unless `allow_env` has the variable. A task that you run on
-another machine with [`mise run --on`](/tasks/remote-execution.html) doesn't get it. A mise
-there has only the Go settings of that machine and of the config files that mise sends, so set
-`GOPRIVATE` there too.
+If mise can't be sure, it downloads no module and says why:
 
-To keep a name private everywhere, use your environment or `go env -w GOPRIVATE=<PATTERNS>`:
+- **A setting that it finds but can't read,** for example since it can't be decrypted, stops the
+  build. So does a URL or a clone address in `GOPRIVATE` or `GONOPROXY`. The message says what to
+  write instead.
+- **A place that could have a setting** stops it too, unless you set `GOPRIVATE` or `GONOPROXY`
+  yourself, in your environment or with `go env -w GOPRIVATE=<PATTERNS>`. Use `none` if no module
+  is private. Such places are:
+  - a dotenv file that can't be read
+  - a [plugin in `[env]`](/environments/#plugin-directives) that is not installed or needs tools
+    that are not installed
+  - a plugin or `_.source` script, if another entry or file has Go settings too
+  - `_.file`, `_.source` and plugins with `MISE_NO_ENV=1` or in safe mode
+  - a project's [`.miserc.toml`](/configuration.html#miserc) that can hide configs. Your own
+    `~/.config/mise/miserc.toml` may do that.
 
-- With `MISE_NO_ENV=1`, mise doesn't use the `[env]` of any config. It then stops if a config or
-  a dotenv file has Go settings, or if a `_.source` script could have some.
-- A [plugin in `[env]`](/environments/#plugin-directives) can set them too. If mise
-  can't ask it, because it or the tools it needs are not installed, the build stops. Install them,
-  or set `GOPRIVATE` yourself, to `none` if no module is private.
+A mise that another mise starts, in a task, a hook or `mise x` for example, downloads no module if
+your own Go settings were changed or hidden for it, as by the `env` of a task or
+[`deny_env`](/sandboxing.html). It notices by a fingerprint of them in the variable
+`__MISE_USER_GO`. A task that you run on another machine with
+[`mise run --on`](/tasks/remote-execution.html) doesn't get it. A mise there has only the Go
+settings of that machine and of the config files that mise sends, so set `GOPRIVATE` there too.
+
+What mise can't notice, so keep these names private in your environment or with `go env -w`:
+
 - With `MISE_NO_CONFIG=1` or another `MISE_CONFIG_DIR`, mise doesn't read what your mise config
   has.
 - After `eval "$(mise env)"`, mise can't tell which variables were yours before. A project's
   `GOPRIVATE` then replaces the one of your environment, but not the one of `go env -w`, unless
   the project's has a value. Use `mise activate` or `mise x` instead.
+- With `age.strict` or `sops.strict` off, a value that can't be decrypted is missing without an
+  error in the `env` of a task, or if `GOPRIVATE` only refers to it in a template with a default.
 - Some packages download with [a builder that has network access](#local-builds). It doesn't
   see your mise config. If only a mise config keeps names private, mise doesn't start one whose
   name, script or inputs mention Go, but it can miss a Go that none of these mention.

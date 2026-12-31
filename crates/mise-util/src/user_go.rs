@@ -1,23 +1,19 @@
-//! What the user has set for Go, for each mise that this one or its commands start.
+//! Whether a mise that another one started still has the user's Go settings.
 //!
 //! These settings decide which module names mise may send to the public Go proxy. A project's
-//! `[env]`, a task or a flake shell replaces them for a command, and `__MISE_DIFF` doesn't
-//! always undo that. So mise puts what the user had in its own environment when it starts
-//! ([hand_on]), and in [crate::env::PRISTINE_ENV], from which it builds each environment that
-//! doesn't inherit its own. Nothing that starts a command has to think of it.
-//!
-//! Only `deny_env` leaves it out, see [behind_deny_env]. A nested mise adds to the list and
-//! never takes anything from it: what one environment keeps private stays private below it.
+//! `[env]`, a task, a flake shell or `deny_env` can replace them for a command. So mise puts a
+//! fingerprint of what the user has in its own environment when it starts ([hand_on]), and in
+//! [crate::env::PRISTINE_ENV], from which it builds each environment that doesn't inherit its
+//! own. A mise that finds another fingerprint than its own settings give sends no name.
 use crate::env_diff::EnvMap;
-use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::LazyLock as Lazy;
 
-/// A JSON list with the variables of each environment, the outermost first. Neither `[env]`
-/// nor a flake shell can set it.
+/// The fingerprint. Neither `[env]` nor a flake shell can set it.
 pub const HANDED_ON: &str = "__MISE_USER_GO";
 
 /// The variables that decide.
-const SETTINGS: [&str; 4] = ["GOPROXY", "GOPRIVATE", "GONOPROXY", "GOENV"];
+pub const SETTINGS: [&str; 4] = ["GOPROXY", "GOPRIVATE", "GONOPROXY", "GOENV"];
 
 /// Those of them that list private modules.
 pub const LISTS: [&str; 2] = [SETTINGS[1], SETTINGS[2]];
@@ -32,50 +28,18 @@ pub const NAMES: [&str; 6] = [
     "XDG_CONFIG_HOME",
 ];
 
-/// What one environment has.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Layer {
-    /// Those of [NAMES] that are set, without any password.
-    #[serde(default, skip_serializing_if = "EnvMap::is_empty")]
-    pub env: EnvMap,
-    /// A variable that `deny_env` keeps from the command, whose value nobody knows here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hidden: Option<String>,
-}
-
-impl Layer {
-    fn new(env: &EnvMap) -> Self {
-        let own = |name: &&str| Some((name.to_string(), without_password(name, env.get(*name)?)));
-        Self {
-            env: NAMES.iter().filter_map(own).collect(),
-            hidden: None,
-        }
-    }
-
-    /// Whether it has any setting, or a file that may have some.
-    fn matters(&self) -> bool {
-        let dirs = [
-            ("XDG_CONFIG_HOME", "go/env"),
-            ("HOME", ".config/go/env"),
-            ("HOME", "Library/Application Support/go/env"),
-        ];
-        let set = |name: &str| self.env.get(name).filter(|value| !value.is_empty());
-        SETTINGS.iter().any(|name| set(name).is_some())
-            || dirs.iter().any(|(name, file)| {
-                set(name).is_some_and(|dir| std::path::Path::new(dir).join(file).exists())
-            })
-    }
-}
-
 /// [HANDED_ON] for whatever this process starts. None if the user has no Go settings.
 pub(crate) static VALUE: Lazy<Option<String>> = Lazy::new(|| {
     if cfg!(windows) {
         // Nothing there gets Go modules for a flake.
         return None;
     }
-    let inherited = std::env::var(HANDED_ON).ok();
-    add(inherited, &crate::env::pristine_vars(&NAMES))
+    // Once something replaced the settings, that stays so for all below it.
+    let inherited = std::env::var_os(HANDED_ON).filter(|value| !value.is_empty());
+    match inherited {
+        Some(value) => Some(value.to_string_lossy().into()),
+        None => fingerprint(&crate::env::pristine_vars(&NAMES)),
+    }
 });
 
 /// Put it in the environment of this process. Call this before there are other threads.
@@ -85,139 +49,97 @@ pub fn hand_on() {
     }
 }
 
-fn add(inherited: Option<String>, user: &EnvMap) -> Option<String> {
-    let own = Layer::new(user);
-    let Ok(mut layers) = parse(inherited.as_deref()) else {
-        // Whoever reads it says so, and sends nothing.
-        return inherited;
-    };
-    if own.matters() && !layers.contains(&own) {
-        layers.push(own);
-    }
-    if layers.is_empty() {
+/// Whether something between the user and this process replaced the user's Go settings.
+pub fn replaced() -> bool {
+    VALUE.is_some() && *VALUE != fingerprint(&crate::env::pristine_vars(&NAMES))
+}
+
+fn fingerprint(env: &EnvMap) -> Option<String> {
+    let vars: Vec<_> = (SETTINGS.iter())
+        .filter_map(|name| Some((name, env.get(*name).filter(|value| !value.is_empty())?)))
+        .map(|(name, value)| (name, without_login(value)))
+        .collect();
+    let exists = |file: &PathBuf| file.try_exists().unwrap_or(true);
+    let file = go_env_file(|name| env.get(name).cloned()).filter(exists);
+    if vars.is_empty() && file.is_none() {
         return None;
     }
-    serde_json::to_string(&layers).ok()
+    let text = format!("{vars:?}{file:?}");
+    Some(crate::hash::hash_sha256_to_str(&text))
 }
 
-fn parse(value: Option<&str>) -> serde_json::Result<Vec<Layer>> {
-    match value {
-        Some(value) if !value.is_empty() => serde_json::from_str(value),
-        _ => Ok(vec![]),
-    }
-}
-
-/// The environments around this one, the outermost first, without the user's own if that is
-/// the same.
-pub fn around() -> serde_json::Result<Vec<Layer>> {
-    let mut layers = parse(VALUE.as_deref())?;
-    let own = Layer::new(&crate::env::PRISTINE_ENV);
-    if layers.last() == Some(&own) {
-        layers.pop();
-    }
-    Ok(layers)
-}
-
-/// [HANDED_ON] for a command that gets only the variables that `keeps` allows. It doesn't
-/// learn the values of the others from it, only that there is one.
-pub(crate) fn behind_deny_env(value: &str, keeps: impl Fn(&str) -> bool) -> String {
-    let Ok(mut layers) = parse(Some(value)) else {
-        // As unreadable as before.
-        return "?".into();
+/// A value without the login of a URL in it. Even a hash could give a short one away. What is
+/// left still differs from any value without a login.
+fn without_login(value: &str) -> String {
+    const PUBLIC: &str = "https://proxy.golang.org";
+    let Some((before, after)) = value.rsplit_once('@') else {
+        return value.into();
     };
-    for layer in &mut layers {
-        let set = |name: &&&str| layer.env.get(**name).is_some_and(|value| !value.is_empty());
-        if let Some(name) = SETTINGS.iter().filter(set).find(|name| !keeps(name)) {
-            *layer = Layer {
-                env: EnvMap::new(),
-                hidden: Some(name.to_string()),
-            };
-        }
-    }
-    layers.dedup();
-    serde_json::to_string(&layers).unwrap_or_else(|_| "?".into())
+    let rest = before.strip_prefix(PUBLIC);
+    let first = rest.filter(|rest| rest.starts_with([',', '|']));
+    format!("{}@{after}", first.map_or("", |_| PUBLIC))
 }
 
-/// Which of [NAMES] the text of an env file, of any format, assigns, if any. This reads the file
-/// without running or decrypting anything, so it doesn't know the value.
-pub fn assigned_in(text: &str) -> Option<&'static str> {
+/// The file that `go env -w` writes in an environment, whether or not it is there.
+pub fn go_env_file(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let var = |name: &str| var(name).filter(|value| !value.is_empty());
+    if let Some(file) = var("GOENV") {
+        return (file != "off").then(|| file.into());
+    }
+    let home = var("HOME").map(PathBuf::from);
+    let dir = match var("XDG_CONFIG_HOME") {
+        _ if cfg!(target_os = "macos") => home?.join("Library/Application Support"),
+        Some(dir) => dir.into(),
+        None => home?.join(".config"),
+    };
+    Some(dir.join("go/env"))
+}
+
+/// Which of [NAMES] the text of an env file, of any format, assigns. This reads the text without
+/// running or decrypting anything, so it doesn't know the values.
+pub fn assigned_in(text: &str) -> Vec<&'static str> {
     static ASSIGNED: Lazy<regex::Regex> = Lazy::new(|| {
         let names = NAMES.join("|");
         regex::Regex::new(&format!(r#"(?m)(?:^|[\s{{,"'])({names})["']?\s*[=:]"#)).unwrap()
     });
-    let name = ASSIGNED.captures(text)?.get(1)?.as_str();
-    NAMES.into_iter().find(|known| *known == name)
+    let found: Vec<_> = (ASSIGNED.captures_iter(text))
+        .filter_map(|found| Some(found.get(1)?.as_str()))
+        .collect();
+    let mut names = NAMES.to_vec();
+    names.retain(|name| found.contains(name));
+    names
 }
 
-/// The value of a variable without what may be a secret. It never allows more than before.
-fn without_password(name: &str, value: &str) -> String {
-    match name {
-        "GOPROXY" => first_proxy(value),
-        name if LISTS.contains(&name) => patterns(value),
-        _ => value.into(),
-    }
-}
-
-/// The first entry of `GOPROXY`, the only one that matters here, as a scheme and host.
-fn first_proxy(value: &str) -> String {
-    // Go knows no such word, so this is another proxy for whoever reads it.
-    let unknown = || "hidden".to_string();
-    let mut entries = value.split([',', '|']).map(str::trim);
-    let Some(first) = entries.find(|entry| !entry.is_empty()) else {
-        return if value.trim().is_empty() { "" } else { "," }.into();
+/// If a list of private modules has a URL or a clone address, what to write instead. Go ignores
+/// such an entry, but whoever wrote it meant to keep something private.
+pub fn url_in(list: &str) -> Option<String> {
+    // A module path has no `:` or `@`.
+    let is_url = |entry: &&str| entry.contains([':', '@']) || entry.ends_with(".git");
+    let entry = list.split(',').map(str::trim).find(is_url)?;
+    let place = entry.split_once("://").map_or(entry, |(_, place)| place);
+    let place = place.rsplit_once('@').map_or(place, |(_, place)| place);
+    let path = match place.split_once(':') {
+        // A port, or the path of `git@host:path`.
+        Some((host, rest)) => {
+            let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            format!("{host}/{}", rest.trim_start_matches('/'))
+        }
+        None => place.into(),
     };
-    if ["off", "direct"].contains(&first.to_ascii_lowercase().as_str()) {
-        return first.into();
-    }
-    let (scheme, place) = first.split_once("://").unwrap_or(("https", first));
-    let scheme = scheme.to_ascii_lowercase();
-    let end = place.find(['/', '?', '#']).unwrap_or(place.len());
-    let (authority, path) = place.split_at(end);
-    let (login, host) = match authority.rsplit_once('@') {
-        Some((_, host)) => (true, host),
-        None => (false, authority),
-    };
-    // A password can have an unescaped `/` or `,`, and then the host isn't where it seems.
-    let cut = path.contains('@') || entries.any(|entry| entry.contains('@'));
-    let (label, port) = host.split_once(':').unwrap_or((host, "0"));
-    let address = label.contains('.') || label == "localhost";
-    let valid = |char: char| char.is_ascii_alphanumeric() || "-.".contains(char);
-    if cut
-        || !["http", "https"].contains(&scheme.as_str())
-        || !address
-        || !label.chars().all(valid)
-        || port.parse::<u16>().is_err()
-    {
-        return unknown();
-    }
-    // The public proxy with a login or a path is another one.
-    let rest = match login || !path.trim_end_matches('/').is_empty() {
-        true => "/-",
-        false => "",
-    };
-    format!("{scheme}://{host}{rest}")
-}
-
-/// A list of module paths. None of them has a `:` or `@`, so one that does is a URL. That
-/// becomes the path it has, or `*` if it isn't clear.
-pub fn patterns(value: &str) -> String {
-    let entries: Vec<&str> = value.split(',').collect();
-    let is_url = |entry: &&str| entry.contains([':', '@']);
-    let Some(from) = entries.iter().position(is_url) else {
-        return value.into();
-    };
-    let to = entries.iter().rposition(is_url).unwrap_or(from);
-    // A password can have an unescaped `,`, so everything between them may be a part of it.
-    let place = entries[from].rsplit(['@', ':']).next().unwrap_or("");
-    let place = place.trim_start_matches('/').trim();
-    let valid = |char: char| char.is_ascii_alphanumeric() || "-._~/*".contains(char);
-    let one = from == to && place.contains('.') && place.chars().all(valid);
-    // It was meant to keep something private, and nobody knows what.
-    let place = if one { place } else { "*" };
-    let mut kept = entries[..from].to_vec();
-    kept.push(place);
-    kept.extend(&entries[to + 1..]);
-    kept.join(",")
+    let path = path.trim_end_matches('/').trim_end_matches(".git");
+    let valid = |c: char| c.is_ascii_alphanumeric() || "-._~/*".contains(c);
+    // A password can have an unescaped `,` or `/`, and must not be shown.
+    let whole = entry.contains("://") || !entry.contains(':');
+    let is_clear = path
+        .split('/')
+        .next()
+        .is_some_and(|host| host.contains('.'))
+        && path.chars().all(valid)
+        && (entry.contains('@') || whole && !list.contains('@'));
+    Some(match is_clear {
+        true => format!("Write {path} instead"),
+        false => "Write a module path instead, such as git.example.com/team/*".into(),
+    })
 }
 
 #[cfg(test)]
@@ -230,45 +152,44 @@ mod tests {
     }
 
     #[test]
-    fn a_nested_mise_only_adds_layers() {
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path().to_str().unwrap();
-        assert_eq!(add(None, &map(&[("HOME", home), ("X", "1")])), None);
-        assert_eq!(add(None, &map(&[("GOPRIVATE", "")])), None);
-        let user = map(&[("GOPRIVATE", "a.example"), ("X", "1")]);
-        let first = add(None, &user).unwrap();
-        assert_eq!(first, r#"[{"env":{"GOPRIVATE":"a.example"}}]"#);
-        // Nothing takes it away, and it is there once.
-        let empty = map(&[("GOPRIVATE", "")]);
-        for env in [&user, &empty, &map(&[])] {
-            assert_eq!(add(Some(first.clone()), env), Some(first.clone()));
+    fn a_fingerprint_shows_a_change_and_no_login() {
+        let print = |pairs: &[(&str, &str)]| fingerprint(&map(pairs));
+        assert_eq!(print(&[("X", "1"), ("GOPRIVATE", "")]), None);
+        let user = print(&[("GOPRIVATE", "a.example")]);
+        assert!(
+            user.as_ref()
+                .is_some_and(|value| !value.contains("a.example"))
+        );
+        assert_eq!(print(&[("GOPRIVATE", "a.example"), ("X", "1")]), user);
+        for other in [
+            ("GOPRIVATE", "b.example"),
+            ("GOPRIVATE", ""),
+            ("GONOPROXY", "a.example"),
+        ] {
+            assert_ne!(print(&[other]), user);
         }
-        let second = add(Some(first), &map(&[("GOPRIVATE", "b.example")])).unwrap();
-        assert_eq!(parse(Some(&second)).unwrap().len(), 2);
-        assert!(second.starts_with(r#"[{"env":{"GOPRIVATE":"a.example"}}"#));
-        // What nobody can read stays, so that nothing is sent.
-        assert_eq!(add(Some("?".into()), &user), Some("?".into()));
+        for (value, left) in [
+            ("https://u:se,cr/et@a.example", "@a.example"),
+            ("https://token@a.example,off", "@a.example,off"),
+            (
+                "https://proxy.golang.org,https://u:p@a.example",
+                "https://proxy.golang.org@a.example",
+            ),
+            ("https://proxy.golang.org", "https://proxy.golang.org"),
+        ] {
+            assert_eq!(without_login(value), left);
+        }
     }
 
     #[test]
     fn the_file_of_go_env_counts() {
         let home = tempfile::tempdir().unwrap();
         let env = map(&[("HOME", home.path().to_str().unwrap())]);
-        assert_eq!(add(None, &env), None);
-        std::fs::create_dir_all(home.path().join(".config/go")).unwrap();
-        std::fs::write(home.path().join(".config/go/env"), "").unwrap();
-        assert!(add(None, &env).unwrap().contains("HOME"));
-    }
-
-    #[test]
-    fn deny_env_hides_values_but_not_that_there_are_some() {
-        let user = map(&[("GOPRIVATE", "a.example"), ("HOME", "/h")]);
-        let value = add(None, &user).unwrap();
-        assert_eq!(behind_deny_env(&value, |_| true), value);
-        let hidden = r#"[{"hidden":"GOPRIVATE"}]"#;
-        assert_eq!(behind_deny_env(&value, |name| name == "HOME"), hidden);
-        // It stays when it is handed on again.
-        assert_eq!(add(Some(hidden.into()), &map(&[])), Some(hidden.into()));
+        assert_eq!(fingerprint(&env), None);
+        let file = go_env_file(|name| env.get(name).cloned()).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "").unwrap();
+        assert!(fingerprint(&env).is_some());
     }
 
     #[test]
@@ -279,7 +200,7 @@ mod tests {
             r#"{"A": 1, "GOPRIVATE": "a"}"#,
             "GOPRIVATE: a",
         ] {
-            assert_eq!(assigned_in(text), Some("GOPRIVATE"), "{text}");
+            assert_eq!(assigned_in(text), ["GOPRIVATE"], "{text}");
         }
         for text in [
             "A=$HOME/bin",
@@ -287,59 +208,32 @@ mod tests {
             "B=${HOME}:x",
             "GOPRIVATE_X=1",
         ] {
-            assert_eq!(assigned_in(text), None, "{text}");
+            assert!(assigned_in(text).is_empty(), "{text}");
         }
     }
 
     #[test]
-    fn no_password_is_handed_on() {
-        for (value, handed_on) in [
-            ("", ""),
-            (",", ","),
-            ("off", "off"),
-            ("direct,https://a.example", "direct"),
-            (
-                "https://proxy.golang.org|direct",
-                "https://proxy.golang.org",
-            ),
-            ("proxy.golang.org/", "https://proxy.golang.org"),
-            ("http://proxy.golang.org", "http://proxy.golang.org"),
-            (
-                "https://u:secret@proxy.golang.org",
-                "https://proxy.golang.org/-",
-            ),
-            (
-                "https://proxy.golang.org/secret",
-                "https://proxy.golang.org/-",
-            ),
-            ("https://a.example:8080/", "https://a.example:8080"),
-            ("https://u:secret@a.example,off", "https://a.example/-"),
-            ("https://a.example?token=secret", "https://a.example/-"),
-            ("https://u:se/secret@a.example", "hidden"),
-            ("https://u:se,secret@a.example", "hidden"),
-            ("https://u:1/secret@a.example", "hidden"),
-            ("https://u.example:1,secret@a.example", "hidden"),
-            ("secret", "hidden"),
-            ("file:///secret", "hidden"),
-        ] {
-            assert_eq!(first_proxy(value), handed_on, "{value}");
+    fn a_url_is_no_module_path() {
+        for list in ["", "none", "a.example/*, b.example,", "goog*/s?lex"] {
+            assert_eq!(url_in(list), None, "{list}");
         }
-        for (value, handed_on) in [
-            ("a.example/*, b.example,", "a.example/*, b.example,"),
-            ("goog*/s?lex", "goog*/s?lex"),
-            (
-                "a.example,https://u:secret@b.example/x",
-                "a.example,b.example/x",
-            ),
-            ("https://b.example", "b.example"),
-            (
-                "a.example,https://u:se,secret,x@b.example,c.example",
-                "a.example,*,c.example",
-            ),
-            ("u:secret", "*"),
-            ("https://b.example?token=secret", "*"),
+        for (list, instead) in [
+            ("a.example,https://b.example/x/*", "b.example/x/*"),
+            ("git@b.example:x/*", "b.example/x/*"),
+            ("ssh://git@b.example:22/x", "b.example/x"),
+            ("https://u:secret@b.example", "b.example"),
+            ("https://b.example/x/y.git", "b.example/x/y"),
+            ("b.example/x/y.git", "b.example/x/y"),
         ] {
-            assert_eq!(patterns(value), handed_on, "{value}");
+            let instead = format!("Write {instead} instead");
+            assert_eq!(url_in(list), Some(instead), "{list}");
+        }
+        for list in [
+            "u:secret",
+            "https://b.example?t=secret",
+            "https://u.se:c,ret@b.example",
+        ] {
+            assert!(url_in(list).unwrap().contains("such as"), "{list}");
         }
     }
 }

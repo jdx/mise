@@ -241,6 +241,34 @@ fn load_in(dir: &Path) -> Result<MisercSettings> {
     settings
 }
 
+/// The first project miserc file for `dir` that can hide config files, or that can't be read. One
+/// in the home folder is the user's own.
+#[cfg(nix_store)]
+pub(crate) fn hiding_configs(dir: &Path) -> Option<PathBuf> {
+    if super::Settings::no_config() {
+        return None;
+    }
+    let hides = |path: &PathBuf| {
+        let settings = load_miserc_files(vec![path.clone()]);
+        settings.map_or(true, |settings| {
+            settings.ceiling_paths.is_some()
+                || settings.ignored_config_paths.is_some()
+                || settings.override_config_filenames.is_some()
+                || settings.env_conf_d.is_some()
+        })
+    };
+    let found = find_miserc_files(Some(dir))
+        .into_iter()
+        .filter(|path| {
+            let own = [dirs::HOME.to_path_buf(), dirs::HOME.join(".config")];
+            !(path.parent())
+                .is_some_and(|dir| is_global_miserc_dir(dir) || own.iter().any(|own| own == dir))
+        })
+        .find(hides);
+    let _ = take_tera_accessed_files();
+    found
+}
+
 /// Get the ceiling_paths value from miserc, if set.
 pub(crate) fn get_ceiling_paths() -> Option<&'static BTreeSet<PathBuf>> {
     get().ceiling_paths.as_ref()
@@ -257,18 +285,6 @@ pub(crate) fn get_ignored_config_paths() -> Option<&'static BTreeSet<PathBuf>> {
 /// reach the same verdict everywhere.
 pub(crate) fn get_global_ignored_config_paths() -> Option<&'static BTreeSet<PathBuf>> {
     global()?.ignored_config_paths.as_ref()
-}
-
-/// Get the ceiling_paths value from the system and global miserc files only.
-#[cfg(nix_store)]
-pub(crate) fn get_global_ceiling_paths() -> Option<&'static BTreeSet<PathBuf>> {
-    global()?.ceiling_paths.as_ref()
-}
-
-/// Get the override_config_filenames value from the system and global miserc files only.
-#[cfg(nix_store)]
-pub(crate) fn get_global_override_config_filenames() -> Option<&'static Vec<String>> {
-    global()?.override_config_filenames.as_ref()
 }
 
 /// Get the env_conf_d value from the system and global miserc files only. It

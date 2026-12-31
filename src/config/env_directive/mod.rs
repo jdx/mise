@@ -73,11 +73,6 @@ pub struct EnvResults {
     pub has_uncacheable: bool,
     /// Read from the env cache, so an earlier run may have resolved it
     pub from_cache: bool,
-    /// The Go settings of each dotenv file, also those that a later one replaced, for
-    /// [mise_util::user_go]
-    pub(crate) go_of_files: Vec<(PathBuf, EnvMap)>,
-    /// The Go settings that are set, but could not be decrypted, and the files that have them.
-    pub(crate) go_undecrypted: Vec<(String, PathBuf)>,
 }
 
 pub(super) struct EnvDirectiveContext<'a> {
@@ -177,7 +172,7 @@ impl EnvDirectiveContext<'_> {
 ///
 /// The path such a `_.file` or `_.source` entry names is not fixed by the config that declares
 /// it. `{{cwd}}/.env` and `$PWD/.env` name a different file in every directory.
-fn is_templated(input: &str) -> bool {
+pub(crate) fn is_templated(input: &str) -> bool {
     is_templated_with(input, Settings::get().env_shell_expand)
 }
 
@@ -645,37 +640,6 @@ impl SubstitutionMarks {
     }
 }
 
-/// The files of a `_.file` entry in the config `source`, found without running anything. None if
-/// its path is a template, or a glob, which is not looked up here.
-#[cfg(nix_store)]
-pub(crate) fn plain_files(directive: &EnvDirective, source: &Path) -> Option<Vec<PathBuf>> {
-    let (inputs, options) = match directive {
-        EnvDirective::File(input, options) => (std::slice::from_ref(input), options),
-        EnvDirective::FileGroup(inputs, options) => (&inputs[..], options),
-        _ => return None,
-    };
-    let root = super::config_file::config_root::config_root(source);
-    let mut files = vec![];
-    for input in inputs {
-        if is_templated(input) || super::is_glob_pattern(input) {
-            return None;
-        }
-        let path = root.join(crate::file::replace_path(input));
-        if !options.find_up {
-            files.push(path);
-            continue;
-        }
-        // An absolute path starts at its own folder.
-        let name = match Path::new(input).is_relative() {
-            true if !input.starts_with('~') => Path::new(input),
-            _ => Path::new(path.file_name()?),
-        };
-        let start = path.ancestors().nth(name.components().count())?;
-        files.extend(start.ancestors().map(|dir| dir.join(name)));
-    }
-    Some(files)
-}
-
 /// The files `pattern` matches below `dir`, in name order. As in a shell, `*` stays within one
 /// directory and only `**` descends, so `.env.*` does not reach into a repository cloned below
 /// the config. `dir` is taken as it is named. The alternatives of a `{a,b}` group are matched
@@ -787,7 +751,7 @@ pub(crate) enum ToolsFilter {
 /// failing before the cleanup.
 pub(crate) const SKIP_TOOLS_ENV_ENV: &str = "__MISE_SKIP_TOOLS_ENV";
 
-static SKIP_TOOLS_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+pub(crate) static SKIP_TOOLS_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     std::env::var_os(SKIP_TOOLS_ENV_ENV).is_some_and(|v| !v.is_empty())
 });
 
@@ -955,28 +919,6 @@ impl EnvResults {
             }
         }
         out
-    }
-
-    /// Keep what the dotenv file `file` says about Go, whatever is assigned after it.
-    pub(crate) fn note_go_settings<'a>(
-        &mut self,
-        file: &Path,
-        env: impl IntoIterator<Item = (&'a String, &'a String)>,
-    ) {
-        let own = |(name, _): &(&String, &String)| user_go::NAMES.contains(&name.as_str());
-        let set: EnvMap = (env.into_iter().filter(own))
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
-        if !set.is_empty() {
-            self.go_of_files.push((file.into(), set));
-        } else if !Settings::get().sops.strict
-            && let Ok(text) = std::fs::read_to_string(file)
-            && text.contains("sops")
-            && let Some(name) = user_go::assigned_in(&text)
-        {
-            // SOPS encrypts values, not names. Without `sops.strict` such a file sets nothing.
-            self.go_undecrypted.push((name.into(), file.into()));
-        }
     }
 
     /// Assign `key` over what the directives resolved to.
@@ -1362,11 +1304,6 @@ impl EnvResults {
                                 "[experimental] Age decryption failed for {} but continuing in non-strict mode: {}",
                                 k, e
                             );
-                            if user_go::NAMES.contains(&k.as_str()) {
-                                r.go_undecrypted.push((k.clone(), source.clone()));
-                                // A cached result doesn't have that.
-                                r.has_uncacheable = true;
-                            }
                             // continue to the next directive
                             continue;
                         }
@@ -1453,7 +1390,6 @@ impl EnvResults {
                         Self::file(&mut directive_ctx, inputs, opts.expand, opts.find_up).await?;
                     for (f, new_env) in files {
                         r.env_files.push(f.clone());
-                        r.note_go_settings(&f, &new_env);
                         for (k, v) in new_env {
                             r.track_redaction_override(&k, redact, resolve_opts.vars);
                             if resolve_opts.vars {

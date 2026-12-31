@@ -363,12 +363,6 @@ fn env_ignored_config_paths(cwd: &Path) -> Option<Vec<PathBuf>> {
 pub static MISE_CEILING_PATHS: Lazy<HashSet<PathBuf>> =
     Lazy::new(|| ceiling_paths(miserc::get_ceiling_paths(), Path::to_path_buf));
 
-/// [`MISE_CEILING_PATHS`] without project `.miserc.toml` files.
-#[cfg(nix_store)]
-pub(crate) fn global_ceiling_paths() -> HashSet<PathBuf> {
-    ceiling_paths(miserc::get_global_ceiling_paths(), Path::to_path_buf)
-}
-
 /// [`MISE_CEILING_PATHS`] as a run from `dir` would resolve it.
 pub(crate) fn ceiling_paths_in(dir: &Path) -> HashSet<PathBuf> {
     ceiling_paths(miserc::ceiling_paths_in(dir).as_ref(), |p| {

@@ -39,7 +39,7 @@ refuses "" "GOPRIVATE in $(shown "$project/mise.toml") says that the Go module $
 refuses "GOPRIVATE=example.org/*" "GOPRIVATE in $(shown "$project/mise.toml") says" "mise nix build"
 assert_fail_contains "mise nix build ./project" "GOPRIVATE in $(shown "$project/mise.toml") says"
 printf '[env]\nGOPRIVATE = { value = "github.com/google/*", tools = true }\n' >project/mise.toml
-refuses "" "has \`tools = true\`" "mise nix build"
+refuses "" "GOPRIVATE in $(shown "$project/mise.toml") says" "mise nix build"
 nothing_sent
 
 # Without local builds nothing is built, so nothing is asked for.

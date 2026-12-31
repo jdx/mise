@@ -5,7 +5,7 @@
 source "$ROOT/e2e/fixtures/nix_flake_go.sh"
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 user="GOPRIVATE=github.com/google/*"
-replaced="GOPRIVATE in the environment around this shell says that the Go module $module@"
+replaced="changed or hid your own Go settings"
 printf '[tasks.build]\nrun = "mise nix build"\nenv.GOPRIVATE = ""\n' >project/mise.toml
 refuses "$user" "$replaced" "mise run build"
 printf '[env]\nGOPRIVATE = ""\n[tools]\ndummy = "1"\n[hooks]\npostinstall = "mise nix build >../hook 2>&1 || true"\n' >project/mise.toml
@@ -16,7 +16,7 @@ nothing_sent
 # Whatever starts it, and also if the project takes the variable away or forges what mise hands on.
 for value in '""' false; do
   printf '[env]\nGOPRIVATE = %s\n__MISE_USER_GO = "[]"\n' "$value" >project/mise.toml
-  refuses "$user" "Go module $module@" "mise x -- mise nix build" "mise x -- mise x -- mise nix build"
+  refuses "$user" "proxy.golang.org for" "mise x -- mise nix build" "mise x -- mise x -- mise nix build"
   cat >>project/mise.toml <<'TOML'
 [tools]
 dummy = { version = "2.0.0", postinstall = "mise nix build >../tool 2>&1 || true", install_env = { __MISE_USER_GO = "[]" } }
@@ -40,25 +40,26 @@ TOML
   assert_succeed "cd project && $user mise deps own --force"
   assert_succeed "cd project && $user bash -c 'eval \"\$(mise activate bash)\"; _mise_hook'"
   for output in hook tool deps enter; do
-    assert_contains "cat $output" "Go module $module@"
+    assert_contains "cat $output" "proxy.golang.org for"
   done
   nothing_sent
-  refuses "$user" "Go module $module@" "mise run outer"
+  refuses "$user" "$replaced" "mise run outer"
 done
 
 # Nor with a filtered environment, which gets no value that it may not have.
 others="--deny-env --allow-env='MISE_*' --allow-env=https_proxy"
 printf '[tasks.build]\nrun = "env; mise nix build"\nallow_env = ["MISE_*", "https_proxy"]\n' >project/mise.toml
-refuses "$user" "this command doesn't get your GOPRIVATE" "mise run build" "mise x $others -- mise nix build"
+refuses "$user" "$replaced" "mise run build" "mise x $others -- mise nix build"
 assert_not_contains "cd project && $user mise run build 2>&1 || true" "google/*"
 refuses "$user" "GOPRIVATE says that the Go module" "mise x $others --allow-env=GOPRIVATE -- mise nix build"
 
-# No password is handed on, and what mise prints doesn't have the variable at all.
+# mise hands on neither a name nor a password, and what mise prints doesn't have the variable at all.
 printf '[env]\nGOPROXY = false\n[tasks.env]\nrun = "env"\n' >project/mise.toml
 login="GOPROXY=https://user:secret@goproxy.example,off"
 for command in "mise x -- env" "mise run env"; do
-  assert_contains "cd project && $login $command" "goproxy.example"
+  assert_contains "cd project && $login $command" "__MISE_USER_GO"
   assert_not_contains "cd project && $login $command 2>&1" "secret"
+  assert_not_contains "cd project && $user $command 2>&1 | grep __MISE_USER_GO" "google"
 done
 for command in "mise env" "mise env --json" "mise hook-env -s bash" "mise doctor --json" "mise --trace env" "mise nix build"; do
   assert_not_contains "cd project && $login $command 2>&1 || true" "secret"

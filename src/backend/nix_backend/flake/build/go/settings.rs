@@ -1,19 +1,24 @@
 //! Which Go modules of a flake may be public. Several places can have Go settings, and each of
 //! them has to allow a module: with Go's own precedence a project could turn off what the user
 //! keeps private, and a folder what its project does.
+//!
+//! mise takes the values that `[env]` leaves, and also reads the text of each config and dotenv
+//! file. A setting that is only in the text has to be plain, or the build stops. What could
+//! have settings that nobody sees is `open`: then only the user's own `GOPRIVATE` lets the
+//! build go on. So a new way to lose a setting stops a build instead of sending a name.
 use super::super::super::dirs;
-use crate::config::config_file::ConfigFile;
-use crate::config::env_directive::{EnvResults, is_env_module_installed, plain_files};
-use crate::config::{Config, hidden_by_project, is_global_config};
+use crate::config::env_directive::{EnvResults, is_env_module_installed, is_templated};
+use crate::config::{Config, Settings, SettingsExt, miserc};
 use crate::env::PRISTINE_ENV;
-use crate::file::display_path;
+use crate::file::{decode_text, display_path};
 use crate::toolset::Toolset;
 use jdix_nix_build::{BuildError, GoProxyRequest, GoRefusal, GoSettings, PublicGoProxy};
-use jdx_err::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail, ensure};
 use mise_config::env::EnvDirective;
 use mise_util::user_go;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,11 +27,7 @@ use std::sync::Arc;
 pub(super) enum Origin {
     /// The environment that the user started mise in, and the file of `go env -w`.
     User,
-    /// The same from before a mise around this one replaced it, as a flake shell does.
-    Replaced,
-    /// The same, of which `deny_env` hides this variable.
-    Hidden(String),
-    /// A config file on top of those below it, or all files of a folder.
+    /// A config or dotenv file, or all files of a folder.
     Config(PathBuf),
 }
 
@@ -41,9 +42,9 @@ pub(super) struct Layer {
 
 impl Layer {
     pub(super) fn new(origin: Origin, var: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
-        let var = |name: &str| Some(as_patterns(name, var(name)?));
-        let settings = GoSettings::from_vars(var)?;
-        let private = has_private(var)? || settings.check_proxy(1).is_err();
+        refuse_urls(&origin, &var)?;
+        let settings = GoSettings::from_vars(&var)?;
+        let private = has_private(&var)? || settings.check_proxy(1).is_err();
         Ok(Self {
             origin,
             settings,
@@ -69,13 +70,35 @@ impl Layer {
     }
 }
 
-/// The value of a variable, with module paths instead of URLs in a list of private ones. Go
-/// ignores those, but whoever wrote one meant to keep something private.
-fn as_patterns(name: &str, value: OsString) -> OsString {
-    match value.to_str() {
-        Some(list) if user_go::LISTS.contains(&name) => user_go::patterns(list).into(),
-        _ => value,
+/// Fail if a list of private modules, also in the file of `go env -w`, has a URL.
+fn refuse_urls(origin: &Origin, var: impl Fn(&str) -> Option<OsString>) -> Result<()> {
+    let text = |name: &str| Some(var(name)?.to_string_lossy().into_owned());
+    let place = match origin {
+        Origin::User => String::new(),
+        Origin::Config(path) => format!(" in {}", display_path(path)),
+    };
+    let refuse = |name: &str, list: &str, place: &str| match user_go::url_in(list) {
+        Some(instead) => {
+            bail!("{name}{place} has a URL or clone address, which Go ignores. {instead}")
+        }
+        None => Ok(()),
+    };
+    for name in user_go::LISTS {
+        refuse(name, &text(name).unwrap_or_default(), &place)?;
     }
+    // [GoSettings] says so if it can't read this file.
+    let Some(file) = user_go::go_env_file(text).filter(|file| file.is_file()) else {
+        return Ok(());
+    };
+    let lines = std::fs::read(&file).unwrap_or_default();
+    for line in String::from_utf8_lossy(&lines).lines() {
+        if let Some((name, list)) = line.split_once('=')
+            && user_go::LISTS.contains(&name.trim())
+        {
+            refuse(name.trim(), list, &format!(" in {}", display_path(&file)))?;
+        }
+    }
+    Ok(())
 }
 
 /// `GOPRIVATE` and `GONOPROXY`, with the same `GOPROXY` for all.
@@ -105,255 +128,258 @@ fn has_private(var: impl Fn(&str) -> Option<OsString>) -> Result<bool> {
 ///
 /// This runs on a blocking thread, as builds do. It can run scripts that `[env]` names.
 pub(super) fn of_flake(config: &Arc<Config>, flake: &Path) -> Result<Vec<Layer>> {
-    let mut all = vec![Layer::new(Origin::User, user_var)?];
-    let around = user_go::around().wrap_err_with(|| format!("reading {}", user_go::HANDED_ON))?;
-    let mut settled = has_lists(user_var)?;
-    for (index, layer) in around.into_iter().enumerate() {
-        let var = |name: &str| layer.env.get(name).map(OsString::from);
-        if index == 0 {
-            // The user's own, before anything replaced them.
-            settled = layer.hidden.is_none() && has_lists(var)?;
+    ensure!(
+        !user_go::replaced(),
+        "a task, a shell or `deny_env` changed or hid your own Go settings (GOPRIVATE, GONOPROXY, \
+         GOPROXY, GOENV or the file of `go env -w`) for this command. Run it outside of that, or \
+         don't change them there"
+    );
+    let mut found = Found {
+        layers: vec![Layer::new(Origin::User, user_var)?],
+        open: None,
+    };
+    tokio::runtime::Handle::current().block_on(async {
+        // As this command sees it, for example with a config that its options name.
+        let cwd = dirs::CWD.clone().unwrap_or_default();
+        found.read(config, &cwd).await?;
+        // The user's own without the project's, which could leave it out, and the flake's, which
+        // can be in another project.
+        for dir in [&dirs::CONFIG, flake] {
+            if cwd.canonicalize().is_ok_and(|cwd| cwd == dir) {
+                continue;
+            }
+            let view = config.seen_from_root_strict(dir, None).await;
+            let view =
+                view.wrap_err_with(|| format!("reading the mise config of {}", display_path(dir)))?;
+            found.read(&view, dir).await?;
         }
-        all.push(match &layer.hidden {
-            Some(name) => Layer {
-                origin: Origin::Hidden(name.clone()),
-                settings: GoSettings::new("", "*", ""),
-                private: true,
-            },
-            None => Layer::new(Origin::Replaced, var)?,
-        });
-    }
-    let handle = tokio::runtime::Handle::current();
-    let (views, unknown) = handle.block_on(views(config, flake))?;
-    for view in views {
-        if let Some((name, path)) = view.env.go_undecrypted.first() {
-            bail!(
-                "{name} in {} can't be decrypted, so mise can't tell which Go modules are private. \
-                 With age.strict and sops.strict on, mise says why",
-                display_path(path)
-            );
-        }
-        // Each env file by itself, as a later one can replace what it says.
-        for (path, env) in &view.env.go_of_files {
-            all.push(Layer::new(Origin::Config(path.clone()), |name| {
-                env.get(name).map(OsString::from).or_else(|| user_var(name))
-            })?);
-        }
-        let origin = Origin::Config(view.path);
-        all.push(Layer::new(origin, |name| config_var(&view.env, name))?);
-    }
-    // Nobody can say what such a plugin keeps private, so only the user can.
-    if let Some(unknown) = unknown.first().filter(|_| !settled) {
+        Ok::<_, jdx_err::Report>(())
+    })?;
+    if let Some(open) = found
+        .open
+        .filter(|_| !matches!(has_lists(user_var), Ok(true)))
+    {
         bail!(
-            "{unknown}, or set GOPRIVATE yourself, in your environment or with `go env -w`: to the \
+            "{open}. Or set GOPRIVATE yourself, in your environment or with `go env -w`: to the \
              names that are private, or to `none`"
         );
     }
-    Ok(all)
+    Ok(found.layers)
 }
 
-/// The variables that one or more config files leave.
-struct View {
-    /// The last of these files, or the folder for all of them.
-    path: PathBuf,
-    env: EnvResults,
+/// Variables with their values, as a file has them.
+type Values = Vec<(String, String)>;
+
+struct Found {
+    layers: Vec<Layer>,
+    /// The first thing that could have Go settings which mise doesn't see, and what to do.
+    open: Option<String>,
 }
 
-/// The mise config of the user, of the current folder and of the flake: as each file leaves it,
-/// and as a whole. Also what is not known, each with what to do about it.
-async fn views(config: &Arc<Config>, flake: &Path) -> Result<(Vec<View>, Vec<String>)> {
-    // The user's own without the project's, which could leave it out. The command can name a
-    // flake of another project, or start in a folder of the flake with a config of its own.
-    let mut dirs = vec![dirs::CONFIG.to_path_buf()];
-    dirs.extend(dirs::CWD.as_deref().and_then(|dir| dir.canonicalize().ok()));
-    if !dirs.iter().any(|dir| dir == flake) {
-        dirs.push(flake.to_owned());
+impl Found {
+    fn open(&mut self, what: String) {
+        self.open.get_or_insert(what);
     }
-    let mut seen = BTreeSet::new();
-    let mut views = vec![];
-    let mut unknown = vec![];
-    for (index, dir) in dirs.iter().enumerate() {
-        refuse_hidden(dir).await?;
-        let reading = || format!("reading the mise config of {}", display_path(dir));
-        let whole = config.seen_from_root_strict(dir, None).await;
-        let whole = whole.wrap_err_with(reading)?;
-        let no_env = is_no_env(&whole)?;
-        let by_file = config
-            .seen_by_each_file(dir, |path, file| {
-                let decides = decides(path, file, no_env)?;
-                // Only the first folder has nothing but these.
-                Ok(decides && (index == 0 || !is_global_config(path)))
-            })
-            .await
-            .wrap_err_with(reading)?;
-        for (path, view) in by_file {
-            let files: Vec<_> = view.config_files.keys().cloned().collect();
-            if !seen.insert(files) {
-                continue;
+
+    /// Add what the config of the folder `dir` says.
+    async fn read(&mut self, config: &Arc<Config>, dir: &Path) -> Result<()> {
+        if let Some(file) = miserc::hiding_configs(dir) {
+            self.open(format!(
+                "{} can hide a mise config that has Go settings. Move what it hides to {}",
+                display_path(file),
+                display_path(dirs::CONFIG.join("miserc.toml"))
+            ));
+        }
+        let (no_env, mut files) = config.dotenv_files();
+        let off = no_env || Settings::safe_mode();
+        let mut all = vec![config.env_results().await?.clone()];
+        // What ran and can set any variable, and whether a file sets one for Go.
+        let mut ran = vec![];
+        let mut plain = false;
+        let mut late = None;
+        let mut unread = vec![];
+        for (path, file) in &config.config_files {
+            let mut set = vec![];
+            let mut names = vec![];
+            for entry in file.env_entries()? {
+                let tools = entry.options().tools;
+                let (what, is_file) = match &entry {
+                    EnvDirective::Val(name, value, _) | EnvDirective::Default(name, value, _)
+                        if user_go::NAMES.contains(&name.as_str()) =>
+                    {
+                        if tools {
+                            late.get_or_insert_with(|| format!("{name} in {}", display_path(path)));
+                        }
+                        names.push(name.clone());
+                        match is_templated(value) {
+                            true => unread.push((name.clone(), path.clone())),
+                            false => set.push((name.clone(), value.clone())),
+                        }
+                        continue;
+                    }
+                    EnvDirective::Age { key, .. } if user_go::NAMES.contains(&key.as_str()) => {
+                        names.push(key.clone());
+                        unread.push((key.clone(), path.clone()));
+                        continue;
+                    }
+                    EnvDirective::Rm(name, _) => {
+                        plain |= user_go::SETTINGS.contains(&name.as_str());
+                        continue;
+                    }
+                    // The files that it names are read below.
+                    EnvDirective::File(..) | EnvDirective::FileGroup(..) => ("file", true),
+                    EnvDirective::Source(..) => ("source", false),
+                    EnvDirective::Module(name, ..) => (name.as_str(), false),
+                    // They set none of these.
+                    _ => continue,
+                };
+                let what = format!("`_.{what}` in {}", display_path(path));
+                if off {
+                    self.open(format!(
+                        "{what} can have Go settings, and MISE_NO_ENV, `no_env` or safe mode turns \
+                         it off. Run this without that"
+                    ));
+                } else if let EnvDirective::Module(name, ..) = &entry
+                    && !is_env_module_installed(name)
+                {
+                    self.open(format!(
+                        "the plugin for {what} is not installed. Install it"
+                    ));
+                } else {
+                    if tools {
+                        late.get_or_insert_with(|| what.clone());
+                    }
+                    if !is_file {
+                        ran.push(what);
+                    }
+                }
             }
-            let env = match plugins(&path, &view, no_env).await? {
-                Plugins::Known(None) => view.env_results().await?.clone(),
-                Plugins::Known(Some(env)) => *env,
-                Plugins::Unknown(what) => {
-                    unknown.push(what);
-                    view.env_results().await?.clone()
+            // One value of several in a file, as with `include`, can't be told from the others.
+            let twice = |name: &String| names.iter().filter(|other| *other == name).count() > 1;
+            if let Some((name, _)) = unread
+                .iter()
+                .find(|(name, from)| from == path && twice(name))
+            {
+                bail!("{}", unreadable(name, path));
+            }
+            plain |= self.add(path, set)?;
+        }
+        if let Some(what) = late {
+            match Toolset::late_env(config).await {
+                Ok(Some(env)) => all.insert(0, env),
+                Ok(None) => self.open(format!(
+                    "{what} needs tools that are not installed. Run `mise install`"
+                )),
+                Err(error) => self.open(format!("{what} failed: {error:#}. Fix that")),
+            }
+        }
+        // It has to be the value that counts in the end, as only that is known.
+        let known = |name: &str, path: &Path| {
+            let value = all.iter().find_map(|env| env.env.get(name));
+            value.is_some_and(|(value, from)| from == path && !value.is_empty())
+        };
+        files.extend(all.iter().flat_map(|env| env.env_files.clone()));
+        for path in files.into_iter().collect::<BTreeSet<_>>() {
+            let set = match dotenv(&path) {
+                Ok((set, names)) => {
+                    unread.extend(names.into_iter().map(|name| (name.into(), path.clone())));
+                    set
+                }
+                Err(error) => {
+                    self.open(format!("{} can't be read: {error:#}", display_path(&path)));
+                    continue;
                 }
             };
-            views.push(View { path, env });
+            plain |= self.add(&path, set)?;
         }
-        let env = whole.env_results().await?.clone();
-        views.push(View {
-            path: dir.clone(),
-            env,
-        });
-    }
-    // As this command sees it, for example with a config that its options name.
-    let no_env = is_no_env(config)?;
-    for (path, file) in &config.config_files {
-        decides(path, file.as_ref(), no_env)?;
-    }
-    views.push(View {
-        path: dirs::CWD.clone().unwrap_or_default(),
-        env: config.env_results().await?.clone(),
-    });
-    Ok((views, unknown))
-}
-
-/// Whether nothing of `[env]` counts in this config. It fails if its `env_file` has Go
-/// settings then.
-fn is_no_env(config: &Config) -> Result<bool> {
-    let (no_env, files) = config.dotenv_files();
-    if no_env {
-        for file in &files {
-            refuse_unused(file)?;
+        for (name, path) in &unread {
+            let decides = user_go::SETTINGS.contains(&name.as_str());
+            match known(name, path) {
+                true => plain |= decides,
+                false if decides => bail!("{}", unreadable(name, path)),
+                // It only moves the file of `go env -w`.
+                false => self.open(unreadable(name, path)),
+            }
         }
-    }
-    Ok(no_env)
-}
-
-/// Fail if a project's `.miserc.toml` hides Go settings of a folder above `dir`. This only looks at
-/// the text of these files, since nobody asked whether to trust them.
-async fn refuse_hidden(dir: &Path) -> Result<()> {
-    for path in hidden_by_project(dir).await? {
-        let Ok(text) = std::fs::read(&path) else {
-            continue;
+        let is_set = |env: &EnvResults, name: &str| {
+            env.env.contains_key(name) || env.env_remove.contains(name)
         };
-        if let Some(what) = set_in_config(&String::from_utf8_lossy(&text)) {
-            bail!(
-                "{what} in {} can have Go settings, but a project's `.miserc.toml` hides that file. \
-                 If that is right, hide it in {} instead",
-                display_path(&path),
-                display_path(dirs::CONFIG.join("miserc.toml"))
-            );
+        let any = (all.iter()).any(|env| user_go::SETTINGS.iter().any(|name| is_set(env, name)));
+        // The value of a script or plugin counts, but not one that something else replaced.
+        if let Some(what) = ran.first().filter(|_| plain || any && ran.len() > 1) {
+            self.open(format!(
+                "{what} can have Go settings that another entry or file replaces"
+            ));
         }
+        let var = |name: &str| match all.iter().find(|env| is_set(env, name)) {
+            Some(env) => env.env.get(name).map(|(value, _)| value.into()),
+            None => user_var(name),
+        };
+        // The file that sets it, or the script of `_.source`.
+        let mut values = all
+            .iter()
+            .flat_map(|env| user_go::SETTINGS.map(|name| env.env.get(name)));
+        let from = values.find_map(|value| Some(value?.1.as_path()));
+        let origin = Origin::Config(from.unwrap_or(dir).into());
+        self.layers.push(Layer::new(origin, var)?);
+        Ok(())
     }
-    Ok(())
+
+    /// Each of the values that the file `path` sets counts, also one that a later one replaces.
+    /// Returns whether there is a Go setting.
+    fn add(&mut self, path: &Path, set: Values) -> Result<bool> {
+        for (own, value) in &set {
+            let last = |name: &str| set.iter().rfind(|(other, _)| other == name);
+            let var = |name: &str| match last(name) {
+                Some(_) if name == own => Some(value.into()),
+                Some((_, value)) => Some(value.into()),
+                None => user_var(name),
+            };
+            self.layers
+                .push(Layer::new(Origin::Config(path.into()), var)?);
+        }
+        Ok((set.iter()).any(|(name, _)| user_go::SETTINGS.contains(&name.as_str())))
+    }
 }
 
-/// What in the text of a mise config can set a variable for Go, if anything.
-fn set_in_config(text: &str) -> Option<String> {
-    let Ok(config) = toml::from_str::<toml::Table>(text) else {
-        return user_go::assigned_in(text).map(String::from);
-    };
-    // The setting, and older names of `_.file`.
-    let settings = config.get("settings").and_then(|value| value.as_table());
-    for name in ["env_file", "dotenv"] {
-        if config.contains_key(name) || settings.is_some_and(|table| table.contains_key(name)) {
-            return Some(format!("`{name}`"));
-        }
-    }
-    let env = config.get("env")?;
-    let tables = match env {
-        toml::Value::Array(tables) => tables.iter().collect(),
-        table => vec![table],
-    };
-    for (name, value) in tables.iter().filter_map(|table| table.as_table()).flatten() {
-        if user_go::NAMES.contains(&name.as_str()) {
-            return Some(name.clone());
-        }
-        let directives = value.as_table().filter(|_| name == "_");
-        let mut names = directives.into_iter().flat_map(|table| table.keys());
-        if let Some(name) = names.find(|name| !["path", "python"].contains(&name.as_str())) {
-            return Some(format!("`_.{name}`"));
-        }
-    }
-    None
-}
-
-/// Fail if this env file has Go settings, while nothing reads it. This only looks at its text.
-fn refuse_unused(file: &Path) -> Result<()> {
-    let Ok(text) = std::fs::read(file) else {
-        // The same as one that doesn't exist, for whoever loads it.
-        return Ok(());
-    };
-    if let Some(name) = user_go::assigned_in(&String::from_utf8_lossy(&text)) {
-        bail!("{}", unused(name, file));
-    }
-    Ok(())
-}
-
-fn unused(what: &str, path: &Path) -> String {
+fn unreadable(name: &str, path: &Path) -> String {
     format!(
-        "{what} in {} doesn't count while MISE_NO_ENV or the setting no_env is on",
+        "mise can't tell what {name} in {} is: it can't be decrypted or parsed, is empty, needs \
+         tools that are not installed, or something replaces it. Fix that, or write it there as plain text",
         display_path(path)
     )
 }
 
-/// What the plugins in `[env]` of a config file leave.
-enum Plugins {
-    /// None if the file has no plugin that needs the tools first.
-    Known(Option<Box<EnvResults>>),
-    Unknown(String),
-}
-
-/// `view` has the config file `path` and those below it.
-async fn plugins(path: &Path, view: &Arc<Config>, no_env: bool) -> Result<Plugins> {
-    let file = view.config_files.get(path);
-    let entries = file.map(|file| file.env_entries()).transpose()?;
-    let mut late = None;
-    for entry in entries.unwrap_or_default() {
-        let EnvDirective::Module(name, ..) = &entry else {
-            continue;
-        };
-        let what = format!("`_.{name}` in {}", display_path(path));
-        if no_env {
-            return Ok(Plugins::Unknown(format!(
-                "{what} doesn't run while MISE_NO_ENV or the setting no_env is on. Run this \
-                 without that"
-            )));
+/// The Go settings in the text of an env file, and the names of those that are not plain there.
+fn dotenv(path: &Path) -> Result<(Values, Vec<&'static str>)> {
+    match std::fs::metadata(path) {
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(Default::default());
         }
-        if !is_env_module_installed(name) {
-            return Ok(Plugins::Unknown(format!(
-                "the plugin for {what} is not installed. Install it"
-            )));
-        }
-        if entry.options().tools {
-            late = Some(what);
-        }
+        // Reading a pipe could take what is meant for another reader.
+        found => ensure!(found?.is_file(), "it is no regular file"),
     }
-    let Some(what) = late else {
-        return Ok(Plugins::Known(None));
+    let text = decode_text(&std::fs::read(path)?)?;
+    let names = user_go::assigned_in(&text);
+    let ext = path.extension().and_then(|ext| ext.to_str());
+    let is_dotenv = !ext.is_some_and(|ext| ["json", "yaml", "toml"].contains(&ext));
+    // A reference, a template or an encrypted value.
+    let depends = |line: &str| {
+        ["$", "{{", "{%", "ENC["]
+            .iter()
+            .any(|start| line.contains(start))
     };
-    Ok(match Toolset::env_with_late_plugins(view).await {
-        Ok(Some(env)) => Plugins::Known(Some(Box::new(with_early(view, env).await?))),
-        Ok(None) => Plugins::Unknown(format!(
-            "{what} runs after the tools, and some are not installed. Run `mise install`"
-        )),
-        Err(error) => Plugins::Unknown(format!("{what} failed: {error:#}. Fix that")),
-    })
-}
-
-/// `late` with what the entries that need no tools set.
-async fn with_early(view: &Arc<Config>, late: EnvResults) -> Result<EnvResults> {
-    let mut env = view.env_results().await?.clone();
-    for name in late.env.keys() {
-        env.env_remove.remove(name);
+    let mut lines = text.lines();
+    if !is_dotenv || lines.any(|line| depends(line) && !user_go::assigned_in(line).is_empty()) {
+        return Ok((vec![], names));
     }
-    env.env.extend(late.env);
-    env.env_remove.extend(late.env_remove);
-    env.go_of_files.extend(late.go_of_files);
-    env.go_undecrypted.extend(late.go_undecrypted);
-    Ok(env)
+    match mise_dotenv::parse_partial(&text, true, []) {
+        (mut set, None) => {
+            set.retain(|(name, _)| user_go::NAMES.contains(&name.as_str()));
+            Ok((set, vec![]))
+        }
+        _ => Ok((vec![], names)),
+    }
 }
 
 /// A variable as the user has it, without what `mise activate` or `mise exec` set.
@@ -361,77 +387,6 @@ fn user_var(name: &str) -> Option<OsString> {
     let value = PRISTINE_ENV.get(name).map(OsString::from);
     // That has only text. The caller refuses anything else.
     value.or_else(|| std::env::var_os(name).filter(|value| value.to_str().is_none()))
-}
-
-fn config_var(env: &EnvResults, name: &str) -> Option<OsString> {
-    match env.env.get(name) {
-        Some((value, _)) => Some(value.into()),
-        None if env.env_remove.contains(name) => None,
-        None => user_var(name),
-    }
-}
-
-/// Whether this config file can have Go settings. It fails if they can't be read here.
-fn decides(path: &Path, file: &dyn ConfigFile, no_env: bool) -> Result<bool> {
-    let mut decides = false;
-    for entry in file.env_entries()? {
-        let what = match &entry {
-            EnvDirective::Val(name, ..)
-            | EnvDirective::Default(name, ..)
-            | EnvDirective::Rm(name, _)
-            | EnvDirective::Age { key: name, .. } => {
-                if !user_go::NAMES.contains(&name.as_str()) {
-                    continue;
-                }
-                name.as_str()
-            }
-            // They can set any variable.
-            EnvDirective::File(..) | EnvDirective::FileGroup(..) => "`_.file`",
-            EnvDirective::Source(..) => "`_.source`",
-            // See [plugins].
-            EnvDirective::Module(..) => {
-                decides = true;
-                continue;
-            }
-            // They set none of these.
-            EnvDirective::Required(..)
-            | EnvDirective::Path(..)
-            | EnvDirective::PythonVenv { .. } => continue,
-        };
-        if entry.options().tools {
-            bail!(
-                "{what} in {} has `tools = true`, so mise doesn't know its Go settings before the \
-                 tools are installed. Put them in an entry without `tools = true`",
-                display_path(path)
-            );
-        }
-        decides = true;
-        if !no_env {
-            continue;
-        }
-        match &entry {
-            EnvDirective::Source(..) => bail!(
-                "{what} in {} can have Go settings, and mise doesn't run it while MISE_NO_ENV or \
-                 the setting no_env is on. Run this without that",
-                display_path(path)
-            ),
-            EnvDirective::File(..) | EnvDirective::FileGroup(..) => {
-                let Some(files) = plain_files(&entry, path) else {
-                    bail!(
-                        "{what} in {} can have Go settings, and mise doesn't look for a template \
-                         or glob while MISE_NO_ENV or the setting no_env is on. Run this without \
-                         that",
-                        display_path(path)
-                    );
-                };
-                for file in &files {
-                    refuse_unused(file)?;
-                }
-            }
-            _ => bail!("{}", unused(what, path)),
-        }
-    }
-    Ok(decides)
 }
 
 /// Why no builder with network access may start that may get Go modules, if a place that jdix
@@ -448,9 +403,7 @@ pub(super) fn unseen_by_builders(all: &[Layer]) -> Result<Option<String>> {
         .iter()
         .find(|layer| layer.private && layer.settings != seen);
     Ok(unseen.map(|layer| match &layer.origin {
-        Origin::User | Origin::Replaced | Origin::Hidden(_) => {
-            "Your own Go settings, which a project or a shell replaced here,".into()
-        }
+        Origin::User => "Your own Go settings, which a project or a shell replaced here,".into(),
         Origin::Config(path) => format!("The Go settings in {}", display_path(path)),
     }))
 }
@@ -477,15 +430,7 @@ pub(super) fn approve(
 /// Why Go settings stop a build, and what the user can do.
 fn explain(refusal: &GoRefusal, origin: &Origin) -> String {
     let place = match origin {
-        Origin::Hidden(name) => {
-            return format!(
-                "this command doesn't get your {name}, since `deny_env` or `--deny-env` is on, so \
-                 mise can't tell which Go modules are private and asked proxy.golang.org for none. \
-                 If it may know, allow it with `allow_env = [\"{name}\"]` or `--allow-env={name}`"
-            );
-        }
         Origin::User => String::new(),
-        Origin::Replaced => " in the environment around this shell".into(),
         Origin::Config(path) => format!(" in {}", display_path(path)),
     };
     match refusal {
@@ -526,42 +471,6 @@ fn explain(refusal: &GoRefusal, origin: &Origin) -> String {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-
-    #[test]
-    fn a_url_in_a_list_keeps_its_path_private() {
-        for (value, module) in [
-            ("https://a.example/x/*", "a.example/x/y"),
-            ("git@a.example:x/*", "a.example/x/y"),
-            ("b.example,https://u:p@a.example", "a.example/x"),
-        ] {
-            for name in user_go::LISTS {
-                let var = |asked: &str| (asked == name).then(|| value.into());
-                let layer = Layer::new(Origin::User, var).unwrap();
-                assert!(layer.private, "{value}");
-                let private = layer.settings.private_modules([(module, "v1.0.0")]);
-                assert_eq!(private.unwrap().len(), 1, "{value}");
-            }
-        }
-    }
-
-    #[test]
-    fn what_a_config_can_set_is_found_in_its_text() {
-        for (text, what) in [
-            ("[env]\nGOPRIVATE = 'a'", Some("GOPRIVATE")),
-            ("env.GOPROXY = { value = 'off' }", Some("GOPROXY")),
-            ("[[env]]\nA = '1'\n[[env]]\nGOENV = 'a'", Some("GOENV")),
-            ("[env]\n_.path = 'a'\n_.file = '.env'", Some("`_.file`")),
-            ("[env._.late]\ntools = true", Some("`_.late`")),
-            ("env_file = '.env'", Some("`env_file`")),
-            ("[settings]\nenv_file = '.env'", Some("`env_file`")),
-            ("not toml\nGOPRIVATE = a", Some("GOPRIVATE")),
-            ("[env]\n_.path = 'bin'\nA = 'GOPRIVATE'", None),
-            ("[tasks.a]\nenv.GOPRIVATE = 'a'", None),
-            ("[tools]\ngo = '1'", None),
-        ] {
-            assert_eq!(set_in_config(text).as_deref(), what, "{text}");
-        }
-    }
 
     /// Where a command gets an environment of its own instead of the one of mise, how often in
     /// that file, and why a mise that it starts still knows what the user keeps private.
