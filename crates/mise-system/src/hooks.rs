@@ -65,8 +65,9 @@ impl fmt::Display for BootstrapHookPhase {
     }
 }
 
-/// The one value of `run_as`.
+/// The values of `run_as`.
 const BOOTSTRAP_USER: &str = "bootstrap-user";
+const ROOT: &str = "root";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapHook {
@@ -78,6 +79,8 @@ pub struct BootstrapHook {
     pub silent: bool,
     /// `run_as = "bootstrap-user"`: a root bootstrap runs it as the account it acts for
     pub as_bootstrap_user: bool,
+    /// `run_as = "root"`: elevated, unless mise runs as root
+    pub as_root: bool,
     pub config_path: PathBuf,
 }
 
@@ -143,6 +146,7 @@ impl BootstrapHook {
         };
         let mut description = None;
         let mut as_bootstrap_user = false;
+        let mut as_root = false;
         let runs = match value {
             toml::Value::String(run) => vec![run],
             toml::Value::Array(values) => string_array(values, "expected string commands")?,
@@ -156,14 +160,17 @@ impl BootstrapHook {
                     }
                     Some(_) => bail!("expected `description` to be a string"),
                 };
-                // never ignored: the hook would run as root
-                as_bootstrap_user = match table.remove("run_as") {
-                    None => false,
-                    Some(toml::Value::String(account)) if account == BOOTSTRAP_USER => true,
-                    Some(value) => {
-                        bail!("expected `run_as` to be {BOOTSTRAP_USER:?}, not {value}")
+                // never ignored: the hook would run as another account
+                match table.remove("run_as") {
+                    None => {}
+                    Some(toml::Value::String(account)) if account == BOOTSTRAP_USER => {
+                        as_bootstrap_user = true;
                     }
-                };
+                    Some(toml::Value::String(account)) if account == ROOT => as_root = true,
+                    Some(value) => {
+                        bail!("expected `run_as` to be {BOOTSTRAP_USER:?} or {ROOT:?}, not {value}")
+                    }
+                }
                 if run.is_none() && run_windows.is_none() {
                     bail!("expected a `run` or `run_windows` command");
                 }
@@ -204,6 +211,7 @@ impl BootstrapHook {
                 silent: description.is_some() && !hooks.is_empty(),
                 description: description.clone().filter(|_| hooks.is_empty()),
                 as_bootstrap_user,
+                as_root,
                 config_path: config_path.clone(),
             });
         }
@@ -264,9 +272,8 @@ impl BootstrapHook {
 
     /// The command line a dry run shows, rendered as the account running mise.
     pub fn preview(&self, config: &Config) -> Result<String> {
-        let shell = inline_shell()?.join(" ");
         let run = self.render(config, true)?;
-        Ok(format!("{shell} {}", shell_words::quote(&run)))
+        Ok(command_line(&inline_shell()?, &run, self.as_root))
     }
 
     /// Renders and runs the command as the account running mise.
@@ -284,7 +291,7 @@ impl BootstrapHook {
                 )
             );
         }
-        execute(&shell, &run).await
+        execute(&shell, &run, self.as_root).await
     }
 }
 
@@ -348,11 +355,46 @@ pub(crate) fn render_command(
     })
 }
 
-/// Run `command` in `shell`, as the current user.
-pub(crate) async fn execute(shell: &[String], command: &str) -> Result<()> {
+/// Whether a command declared `as_root` has to be elevated.
+fn elevates(as_root: bool) -> bool {
+    as_root && cfg!(unix) && !crate::sudo::is_root()
+}
+
+/// The command line [`execute`] runs, for a dry run.
+pub(crate) fn command_line(shell: &[String], command: &str, as_root: bool) -> String {
+    let shell = match shell.split_first() {
+        Some((program, args)) if elevates(as_root) => crate::sudo::argv(program, args),
+        _ => shell.to_vec(),
+    };
+    format!("{} {}", shell.join(" "), shell_words::quote(command))
+}
+
+/// What a plan shows for `command`.
+pub(crate) fn planned_command(command: &str, as_root: bool) -> String {
+    if as_root {
+        format!("{command} (as root)")
+    } else {
+        command.to_string()
+    }
+}
+
+/// Run `command` in `shell`, as the current user, or as root when `as_root`.
+pub(crate) async fn execute(shell: &[String], command: &str, as_root: bool) -> Result<()> {
     let Some((program, shell_args)) = shell.split_first() else {
         bail!("default inline shell args must not be empty");
     };
+    if elevates(as_root) {
+        let args = shell_args
+            .iter()
+            .cloned()
+            .chain([command.to_string()])
+            .collect::<Vec<_>>();
+        let env = crate::host::mise_env_for_child()
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect::<Vec<_>>();
+        return crate::sudo::run(program, &args, &env);
+    }
     mise_util::cmd::CmdLineRunner::new(program)
         .cmd_body_args(shell_args, command)
         .envs(crate::host::mise_env_for_child())
@@ -449,6 +491,7 @@ mod tests {
                 description: None,
                 silent: false,
                 as_bootstrap_user: false,
+                as_root: false,
                 config_path: "mise.toml".into(),
             }]
         );
@@ -476,6 +519,7 @@ mod tests {
             description: None,
             silent: false,
             as_bootstrap_user,
+            as_root: false,
             config_path: config_path.into(),
         };
         let checkout = Path::new("/checkout");
@@ -501,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn run_as_names_the_bootstrap_user_and_nothing_else() {
+    fn run_as_names_the_bootstrap_user_or_root() {
         let parse = |run_as: toml::Value| {
             let mut table = toml::map::Map::new();
             let run = ["echo one", "echo two"].map(|run| toml::Value::String(run.into()));
@@ -511,12 +555,23 @@ mod tests {
         };
         let hooks = parse("bootstrap-user".into()).unwrap();
         assert_eq!(hooks.len(), 2);
-        assert!(hooks.iter().all(|hook| hook.as_bootstrap_user));
-        // the hook is dropped rather than run as root
-        for other in ["root".into(), "bootstrap_user".into(), true.into()] {
+        assert!(
+            hooks
+                .iter()
+                .all(|hook| hook.as_bootstrap_user && !hook.as_root)
+        );
+        let hooks = parse("root".into()).unwrap();
+        assert_eq!(hooks.len(), 2);
+        assert!(
+            hooks
+                .iter()
+                .all(|hook| hook.as_root && !hook.as_bootstrap_user)
+        );
+        // the hook is dropped rather than run as another account
+        for other in ["admin".into(), "bootstrap_user".into(), true.into()] {
             let err = parse(other).unwrap_err().to_string();
             assert!(
-                err.contains("expected `run_as` to be \"bootstrap-user\""),
+                err.contains("expected `run_as` to be \"bootstrap-user\" or \"root\""),
                 "{err}"
             );
         }

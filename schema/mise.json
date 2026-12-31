@@ -216,12 +216,17 @@
               "description": "what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command"
             },
             "run_as": {
-              "description": "account the hook runs as when root runs `mise bootstrap`; without it, the hook runs as root there",
+              "description": "account the hook runs as; without it, the hook runs as the user running mise",
               "oneOf": [
                 {
                   "type": "string",
-                  "description": "the account that pull mode acts for (`mise bootstrap pull install --user`); a run by that account itself needs no switch",
+                  "description": "when root runs `mise bootstrap`, the account that pull mode acts for (`mise bootstrap pull install --user`); a run by that account itself needs no switch",
                   "const": "bootstrap-user"
+                },
+                {
+                  "type": "string",
+                  "description": "root, through sudo, run0 or doas unless mise already runs as root; Windows ignores it",
+                  "const": "root"
                 }
               ]
             }
@@ -9889,7 +9894,7 @@
               },
               "on_change": {
                 "description": "command or commands to run after mise changes this file; a command that has not succeeded runs again on the next apply",
-                "anyOf": [
+                "oneOf": [
                   {
                     "type": "string"
                   },
@@ -9898,6 +9903,37 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "run": {
+                        "description": "shell command or commands to run in order, with the default inline shell; Tera templates are rendered first",
+                        "oneOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "run_as": {
+                        "description": "account the commands run as; without it, they run as the user running mise",
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "description": "root, through sudo, run0 or doas unless mise already runs as root; Windows ignores it",
+                            "const": "root"
+                          }
+                        ]
+                      }
+                    },
+                    "required": ["run"],
+                    "additionalProperties": false
                   }
                 ]
               },
@@ -10086,7 +10122,7 @@
               },
               "on_change": {
                 "description": "command or commands to run after mise changes this directory; a command that has not succeeded runs again on the next apply",
-                "anyOf": [
+                "oneOf": [
                   {
                     "type": "string"
                   },
@@ -10095,6 +10131,37 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "run": {
+                        "description": "shell command or commands to run in order, with the default inline shell; Tera templates are rendered first",
+                        "oneOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "run_as": {
+                        "description": "account the commands run as; without it, they run as the user running mise",
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "description": "root, through sudo, run0 or doas unless mise already runs as root; Windows ignores it",
+                            "const": "root"
+                          }
+                        ]
+                      }
+                    },
+                    "required": ["run"],
+                    "additionalProperties": false
                   }
                 ]
               },

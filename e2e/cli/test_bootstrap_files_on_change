@@ -227,3 +227,53 @@ if [[ $(id -u) != 0 ]]; then
   assert_fail "mise bootstrap files apply --yes" "cannot tell which commands are pending"
   chmod 755 "$(dirname "$record")"
 fi
+
+# run_as = "root" elevates the command, unless mise runs as root already
+mkdir root sudo-bin
+cd root || exit 1
+sudo_log="$PWD/sudo.log"
+cat >../sudo-bin/sudo <<EOF
+#!/usr/bin/env bash
+while [[ \$1 == -* ]]; do shift; done
+echo "\$*" >>'$sudo_log'
+exec "\$@"
+EOF
+chmod +x ../sudo-bin/sudo
+export PATH="$PWD/../sudo-bin:$PATH"
+cat >mise.toml <<EOF
+[bootstrap.files."~/as-root"]
+content = "one"
+on_change = { run = "echo {{ 'root' }} >>$PWD/ran", run_as = "root" }
+
+[bootstrap.files."~/as-user"]
+content = "one"
+on_change = "echo root >>$PWD/ran"
+
+[bootstrap.hooks.final]
+run = "echo hook >>$PWD/ran"
+run_as = "root"
+EOF
+assert_contains "mise bootstrap files status" "echo root >>$PWD/ran (as root)"
+assert_contains "mise bootstrap plan" "echo hook >>$PWD/ran (as root)"
+if [[ "$(id -u)" == 0 ]]; then
+  assert_not_contains "mise bootstrap --only files,final-hook --dry-run" "sudo"
+else
+  assert_contains "mise bootstrap --only files,final-hook --dry-run" "sudo sh -o errexit -c 'echo root >>$PWD/ran'"
+fi
+assert_fail "test -e ran"
+rm -f "$sudo_log"
+assert_succeed "mise bootstrap --only files --yes"
+# the same command with and without root is two commands
+assert "cat ran" "root
+root"
+if [[ "$(id -u)" == 0 ]]; then
+  assert_fail "test -e '$sudo_log'"
+else
+  assert "grep -c 'echo root' '$sudo_log'" "1"
+  # a command that may not be elevated fails, and stays pending
+  sed -i.bak 's/content = "one"/content = "two"/' mise.toml
+  assert_fail "MISE_SYSTEM_PACKAGES_SUDO=0 mise bootstrap files apply --yes" "on_change command failed"
+  assert_contains "mise bootstrap files status" "(as root)"
+fi
+sed -i.bak 's/run_as = "root" }/run_as = "admin" }/' mise.toml
+assert_fail "mise bootstrap files status" "admin"

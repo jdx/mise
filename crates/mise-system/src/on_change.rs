@@ -197,8 +197,8 @@ pub async fn run(
     let shell = hooks::inline_shell()?;
     let order = merge(&rendered);
     if dry_run {
-        for command in order {
-            miseprintln!("{} {}", shell.join(" "), shell_words::quote(&command));
+        for Command { run, as_root } in order {
+            miseprintln!("{}", hooks::command_line(&shell, &run, as_root));
         }
         return Ok(());
     }
@@ -209,12 +209,12 @@ pub async fn run(
             "{}",
             hooks::hook_header(
                 None,
-                &command,
+                &command.run,
                 settings.verbose,
                 hooks::truncate_width(&settings)
             )
         );
-        hooks::execute(&shell, &command)
+        hooks::execute(&shell, &command.run, command.as_root)
             .await
             .wrap_err("on_change command failed; it runs again on the next apply")?;
         succeeded.insert(command);
@@ -304,7 +304,7 @@ pub fn plans(
             let mut plan = ResourcePlan::new(
                 ResourceId::new(ON_CHANGE_KIND, name),
                 current,
-                command,
+                hooks::planned_command(&command.run, command.as_root),
                 ResourceAction::Run,
             );
             plan.phase = phase;
@@ -327,8 +327,15 @@ fn declares(files: &[ManagedFileRequest], directories: &[ManagedDirectoryRequest
             .any(|directory| !directory.on_change.commands.is_empty())
 }
 
+/// A rendered command. The same one with and without root is two commands.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Command {
+    run: String,
+    as_root: bool,
+}
+
 /// The commands of each of `due`, with their templates rendered.
-fn render(config: &Config, due: &[Due<'_>], dry_run: bool) -> Result<Vec<Vec<String>>> {
+fn render(config: &Config, due: &[Due<'_>], dry_run: bool) -> Result<Vec<Vec<Command>>> {
     due.iter()
         .map(|due| {
             let what = format!("[{}].\"{}\" on_change", due.table, due.entry.path.display());
@@ -336,10 +343,15 @@ fn render(config: &Config, due: &[Due<'_>], dry_run: bool) -> Result<Vec<Vec<Str
                 .commands
                 .iter()
                 .map(|command| {
-                    if due.on_change.rendered {
-                        return Ok(command.clone());
-                    }
-                    hooks::render_command(config, command, &due.origin.config, dry_run, &what)
+                    let run = if due.on_change.rendered {
+                        command.clone()
+                    } else {
+                        hooks::render_command(config, command, &due.origin.config, dry_run, &what)?
+                    };
+                    Ok(Command {
+                        run,
+                        as_root: due.on_change.as_root,
+                    })
                 })
                 .collect()
         })
@@ -419,7 +431,7 @@ fn due<'a>(
 
 /// Each command of `lists` once, keeping the order within every list where the
 /// lists agree on one: `[a, reload]` and `[b, reload]` run `a`, `b`, `reload`.
-fn merge(lists: &[Vec<String>]) -> Vec<String> {
+fn merge<T: Clone + Ord>(lists: &[Vec<T>]) -> Vec<T> {
     let mut lists = lists
         .iter()
         .map(|list| {
@@ -431,7 +443,7 @@ fn merge(lists: &[Vec<String>]) -> Vec<String> {
                 .collect::<VecDeque<_>>()
         })
         .collect::<Vec<_>>();
-    let mut out: Vec<String> = vec![];
+    let mut out: Vec<T> = vec![];
     loop {
         for list in &mut lists {
             while list.front().is_some_and(|command| out.contains(command)) {
@@ -439,7 +451,7 @@ fn merge(lists: &[Vec<String>]) -> Vec<String> {
             }
         }
         let heads = || lists.iter().filter_map(|list| list.front().copied());
-        let waits = |head: &String| {
+        let waits = |head: &T| {
             lists
                 .iter()
                 .any(|list| list.iter().skip(1).any(|c| *c == head))
@@ -479,12 +491,12 @@ fn forget_undeclared(config: &Config, path: &Path, before: &Snapshot) {
                 let files = bootstrap
                     .files
                     .into_iter()
-                    .filter(|(_, file)| !file.on_change.is_empty())
+                    .filter(|(_, file)| !file.on_change.commands.is_empty())
                     .map(|(target, _)| target);
                 let directories = bootstrap
                     .directories
                     .into_iter()
-                    .filter(|(_, directory)| !directory.on_change.is_empty())
+                    .filter(|(_, directory)| !directory.on_change.commands.is_empty())
                     .map(|(target, _)| target);
                 for target in files.chain(directories) {
                     // a target this OS cannot resolve is one it never records
