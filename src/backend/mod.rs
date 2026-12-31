@@ -3785,8 +3785,11 @@ pub trait Backend: Debug + Send + Sync {
     }
 
     /// Protect the install slot through publication of its receipt and metadata.
-    /// Released before running user hooks.
-    fn lock_install_publication(&self) -> Result<Option<std::fs::File>> {
+    /// Released before running user hooks. `_row` shows if this has to wait.
+    fn lock_install_publication(
+        &self,
+        _row: Option<&Arc<dyn SingleReport>>,
+    ) -> Result<Option<std::fs::File>> {
         Ok(None)
     }
 

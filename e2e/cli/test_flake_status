@@ -41,6 +41,7 @@ flake = '''{ outputs = { self }: {
 '''
 open("flake.nix", "w").write(flake % digest)
 LABEL = "evaluating the default package"
+WAITING = "waiting for another mise process"
 
 # A nixpkgs in which looking up a tool takes much longer than this test.
 module = """{ system, ... }: let
@@ -105,20 +106,20 @@ def screen(text):
     return "\n".join("".join(row).rstrip() for row in rows).strip()
 
 
-def run(name, *flags, tty=True, answer=content, interrupt=False, lookup=False, command=("nix", "eval", "path:.")):
+def run(name, *flags, tty=True, answer=content, interrupt=False, lookup=False, label=LABEL, command=("nix", "eval", "path:.")):
     """Hold the file back until the line shows, or for a while if it must not. Or look up a tool."""
     env = dict(os.environ, MISE_CACHE_DIR=os.path.abspath(f"../cache-{name}"))
     read, write = pty.openpty() if tty else os.pipe()
     if tty:
         fcntl.ioctl(write, termios.TIOCSWINSZ, struct.pack("HHHH", HEIGHT, WIDTH, 0, 0))
     command = ["mise", *flags, *command]
-    label, pipe = LABEL, None
+    pipe = None
     if lookup:
         command, label = ["mise", "latest", "nix:slow"], "evaluating nixpkgs"
         env.update(NIXPKGS)
     proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=write, env=env)
     os.close(write)
-    errors, answered, opened = b"", False, None
+    errors, answered, released, opened = b"", False, False, None
     deadline = time.monotonic() + 60
     try:
         while time.monotonic() < deadline:
@@ -141,7 +142,11 @@ def run(name, *flags, tty=True, answer=content, interrupt=False, lookup=False, c
                     opened = time.monotonic()
                 except OSError:
                     continue
-            if label.encode() in errors or time.monotonic() - opened > (30 if lookup else 1.5):
+            if label == WAITING and pipe is not None and not released:
+                os.write(pipe, answer)
+                os.close(pipe)
+                released, pipe = True, None
+            if label.encode() in errors or time.monotonic() - opened > (1.5 if label == LABEL else 30):
                 answered = True
                 if interrupt:
                     proc.send_signal(signal.SIGINT)
@@ -170,6 +175,16 @@ assert screen(errors) == "", repr(errors)
 code, out, errors = run("error", answer=b'"another"')
 assert code != 0 and LABEL in errors, (code, errors)
 assert "SHA-256" in screen(errors) and LABEL + " " not in screen(errors), screen(errors)
+
+# Another mise process that removes the Nix packages keeps others waiting until it is done.
+data = os.environ["MISE_DATA_DIR"]
+os.makedirs(data, exist_ok=True)
+other = os.open(data, os.O_RDONLY)
+fcntl.flock(other, fcntl.LOCK_EX)
+code, out, errors = run("other", interrupt=True, label=WAITING, command=("nix", "build", "path:."))
+os.close(other)
+assert code == 130 and WAITING in errors, (code, errors)
+assert screen(errors) == "", screen(errors)
 
 code, out, errors = run("interrupt", interrupt=True)
 assert code == 130 and LABEL in errors, (code, errors)

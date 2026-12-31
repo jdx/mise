@@ -620,8 +620,16 @@ impl Backend for NixBackend {
     }
 
     #[cfg(nix_store)]
-    fn lock_install_publication(&self) -> Result<Option<std::fs::File>> {
-        roots::lock_publication(&crate::dirs::DATA.canonicalize()?).map(Some)
+    fn lock_install_publication(
+        &self,
+        row: Option<&Arc<dyn crate::ui::progress_report::SingleReport>>,
+    ) -> Result<Option<std::fs::File>> {
+        let data = crate::dirs::DATA.canonicalize()?;
+        let lock = || roots::lock_publication(&data).map(Some);
+        match row {
+            Some(row) => status::shown_in(row.clone(), lock),
+            None => lock(),
+        }
     }
 
     async fn install_version_(

@@ -783,8 +783,7 @@ pub(super) async fn evaluate(
             Ok((found, url))
         }
     };
-    let selection = resolve_progress::spawn_blocking(|| status::lookup(select));
-    let ((found, named, instead), url) = super::answer(selection).await?;
+    let ((found, named, instead), url) = super::answer(status::spawn_lookup(select)).await?;
     let mut output = from_tool(found.tool, platform, version, url, instead.as_ref())?;
     output.unfree = found.unfree;
     output.named = named;

@@ -24,9 +24,15 @@ const INTERVAL: Duration = Duration::from_millis(100);
 /// up to [MAX_WAIT]. A local build does the same.
 const FIRST_WAIT: Duration = Duration::from_secs(10);
 const MAX_WAIT: Duration = Duration::from_secs(60);
+const FIRST_LINES: Lines = Lines {
+    next: FIRST_WAIT,
+    wait: FIRST_WAIT.saturating_mul(2),
+};
 
 /// What loading nixpkgs is called, also while jdix downloads it as the input of a flake.
 const NIXPKGS: &str = "loading nixpkgs";
+
+const OTHER_MISE: &str = "waiting for another mise process";
 
 /// Whether a status is on the screen, or prints lines. Lookups of several tools run at the same
 /// time, and one of them is enough.
@@ -47,9 +53,38 @@ pub fn share_terminal() {
 pub(super) async fn spawn<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
-    let status = Arc::new(Status::new(own_view()));
+    spawn_in(own_view(), work).await
+}
+
+async fn spawn_in<T: Send + 'static>(
+    view: View,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let status = Arc::new(Status::new(view));
     let _end = End(status.clone());
     tokio::task::spawn_blocking(move || status.show(work)).await
+}
+
+/// [lookup] on the blocking pool. Like [spawn], it shows nothing any more once this future is
+/// dropped, for example since the lookup of another tool failed.
+pub(super) async fn spawn_lookup<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    spawn_lookup_in(own_view(), work).await
+}
+
+async fn spawn_lookup_in<T: Send + 'static>(
+    view: View,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    if resolve_progress::is_shown() {
+        return resolve_progress::spawn_blocking(work).await;
+    }
+    spawn_in(view, || {
+        let _all = loading_nixpkgs();
+        work()
+    })
+    .await
 }
 
 /// Run `work` on this thread, and show the user what it does.
@@ -75,13 +110,19 @@ pub(super) fn loading_nixpkgs() -> Task {
     phase(NIXPKGS)
 }
 
+/// Waiting until another mise is done with the Nix packages, as a [phase]. For example, one that
+/// asks whether to remove them.
+pub(super) fn waiting_for_other_mise() -> Task {
+    phase(OTHER_MISE)
+}
+
 /// Run `work`, which installs a tool, on this thread and show what it does in `row`.
 pub(super) fn shown_in<T>(row: Arc<dyn SingleReport>, work: impl FnOnce() -> T) -> T {
     let settings = Settings::get();
     let view = View::Row {
         row,
-        // That would be a line for each package.
-        has_counts: !settings.verbose && !settings.raw,
+        // Showing each change of the numbers would be a line for each package.
+        lines: (settings.verbose || settings.raw).then_some(FIRST_LINES),
         message: String::new(),
         detail: String::new(),
     };
@@ -96,7 +137,7 @@ fn own_view() -> View {
         && MultiProgressReport::get().use_tty_install_output();
     match has_line {
         true => View::Line(None),
-        false => View::Text(FIRST_WAIT, FIRST_WAIT * 2),
+        false => View::Text(FIRST_LINES),
     }
 }
 
@@ -195,14 +236,35 @@ enum View {
     None,
     /// A line of its own in the terminal, while it is needed.
     Line(Option<StatusLine>),
-    /// Ordinary lines: when the next one is due, and how long to wait after that.
-    Text(Duration, Duration),
+    /// Ordinary lines.
+    Text(Lines),
     Row {
         row: Arc<dyn SingleReport>,
-        has_counts: bool,
+        /// If the row prints ordinary lines and can't repeat them itself.
+        lines: Option<Lines>,
         message: String,
         detail: String,
     },
+}
+
+/// When the next ordinary line is due, and how long to wait after that.
+#[derive(Clone, Copy)]
+struct Lines {
+    next: Duration,
+    wait: Duration,
+}
+
+impl Lines {
+    /// Print a line if it is due, but not into an open question. It then comes after the answer.
+    fn print(&mut self, elapsed: Duration, line: impl FnOnce()) {
+        if elapsed >= self.next {
+            MultiProgressReport::get().with_progress_unpaused(|| {
+                self.next = elapsed + self.wait;
+                self.wait = (self.wait * 2).min(MAX_WAIT);
+                line();
+            });
+        }
+    }
 }
 
 struct State {
@@ -330,6 +392,9 @@ impl State {
             true => what.clone(),
             false => format!("{what}: {how_much}"),
         };
+        let elapsed = now.duration_since(started);
+        // A build has lines of its own while nothing changes.
+        let has_build = self.phases.iter().any(Phase::is_build);
         let is_shown = &mut self.is_shown;
         let mut may_show = || {
             *is_shown |= !IS_SHOWN.swap(true, Ordering::Relaxed);
@@ -345,23 +410,18 @@ impl State {
                     *line = Some(new);
                 }
             }
-            View::Text(next, wait) => {
-                let elapsed = now.duration_since(started);
-                if elapsed < *next || !may_show() {
-                    return;
+            View::Text(lines) => {
+                if elapsed >= lines.next && may_show() {
+                    lines.print(elapsed, || {
+                        if !has_build {
+                            info!("still {text}");
+                        }
+                    });
                 }
-                // Not into an open question. The line then comes after the answer.
-                MultiProgressReport::get().with_progress_unpaused(|| {
-                    (*next, *wait) = after(elapsed, *wait);
-                    // A build has such lines of its own.
-                    if !self.phases.iter().any(Phase::is_build) {
-                        info!("still {text}");
-                    }
-                });
             }
             View::Row {
                 row,
-                has_counts,
+                lines,
                 message,
                 detail,
             } => {
@@ -369,23 +429,28 @@ impl State {
                     row.set_message(what.clone());
                     *message = what;
                 }
-                if *has_counts && *detail != how_much {
-                    row.set_detail(how_much.clone());
-                    *detail = how_much;
+                match lines {
+                    // The row leaves out a message that it has just shown, so say how long it is.
+                    Some(lines) => lines.print(elapsed, || {
+                        if !has_build {
+                            row.set_message(format!("still {text} ({} s)", elapsed.as_secs()));
+                        }
+                    }),
+                    None if *detail != how_much => {
+                        row.set_detail(how_much.clone());
+                        *detail = how_much;
+                    }
+                    None => {}
                 }
             }
         }
     }
 }
 
-/// When the next line without a terminal is due, and how long to wait after that.
-fn after(elapsed: Duration, wait: Duration) -> (Duration, Duration) {
-    (elapsed + wait, (wait * 2).min(MAX_WAIT))
-}
-
 impl Phase {
     fn is_build(&self) -> bool {
-        self.label.starts_with("building") || self.label.starts_with("waiting for ")
+        self.label.starts_with("building")
+            || (self.label.starts_with("waiting for ") && self.label != OTHER_MISE)
     }
 
     /// After the last download jdix waits until everything is on the disk. That takes long if
@@ -484,7 +549,7 @@ mod tests {
         let row = Arc::new(Row::default());
         let view = View::Row {
             row: row.clone(),
-            has_counts,
+            lines: (!has_counts).then_some(FIRST_LINES),
             message: String::new(),
             detail: String::new(),
         };
@@ -609,23 +674,50 @@ mod tests {
 
     #[test]
     fn lines_without_a_terminal_come_more_and_more_rarely() {
-        let mut line = (FIRST_WAIT, FIRST_WAIT * 2);
-        let due = std::iter::from_fn(|| {
-            let (now, wait) = line;
-            line = after(now, wait);
-            Some(now.as_secs())
-        });
-        assert_eq!(due.take(5).collect::<Vec<_>>(), [10, 30, 70, 130, 190]);
+        let mut lines = FIRST_LINES;
+        let mut printed = vec![];
+        for seconds in 0..=190 {
+            lines.print(Duration::from_secs(seconds), || printed.push(seconds));
+        }
+        assert_eq!(printed, [10, 30, 70, 130, 190]);
+    }
+
+    #[test]
+    fn a_verbose_tool_repeats_a_long_phase() {
+        let (row, mut state) = row(false);
+        let started = Instant::now();
+        state.event(&start(1, "installing store paths", Some(3)), started);
+        for seconds in 0..=30 {
+            state.tick(started + Duration::from_secs(seconds));
+        }
+        let expected = [
+            "checking packages",
+            "still checking packages: 0 of 3 done (10 s)",
+            "still checking packages: 0 of 3 done (30 s)",
+        ];
+        assert_eq!(*row.0.lock().unwrap(), expected);
+        // A build says it itself, and waiting for another mise is no build.
+        state.event(&start(2, "building x", None), started);
+        state.tick(started + Duration::from_secs(70));
+        state.event(&finish(2), started);
+        state.event(&start(3, OTHER_MISE, None), started);
+        state.tick(started + Duration::from_secs(130));
+        let expected = [
+            "building x",
+            "waiting for another mise process",
+            "still waiting for another mise process (130 s)",
+        ];
+        assert_eq!(row.0.lock().unwrap()[3..], expected);
     }
 
     #[test]
     fn a_line_without_a_terminal_waits_until_a_question_is_answered() {
         let report = MultiProgressReport::get();
-        let mut state = State::new(View::Text(FIRST_WAIT, FIRST_WAIT * 2));
+        let mut state = State::new(View::Text(FIRST_LINES));
         let started = Instant::now();
         state.event(&start(1, "reading the flake", None), started);
         let next = |state: &State| match state.view {
-            View::Text(next, _) => next,
+            View::Text(lines) => lines.next,
             _ => unreachable!(),
         };
         let question = report.pause_progress();
@@ -666,7 +758,7 @@ mod tests {
         let row = Arc::new(Row::default());
         let status = Arc::new(Status::new(View::Row {
             row: row.clone(),
-            has_counts: true,
+            lines: None,
             message: String::new(),
             detail: String::new(),
         }));
@@ -676,6 +768,34 @@ mod tests {
             std::thread::sleep(INTERVAL * 2);
         });
         assert!(row.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_nobody_waits_for_shows_nothing_more() {
+        let row = Arc::new(Row::default());
+        let view = View::Row {
+            row: row.clone(),
+            lines: None,
+            message: String::new(),
+            detail: String::new(),
+        };
+        let (go_on, wait) = std::sync::mpsc::channel();
+        let (done, is_done) = tokio::sync::oneshot::channel();
+        let lookup = tokio::spawn(spawn_lookup_in(view, move || {
+            wait.recv().unwrap();
+            let _phase = phase("reading the flake");
+            std::thread::sleep(INTERVAL * 2);
+            done.send(()).unwrap();
+        }));
+        // Shown while something waits for it.
+        while row.0.lock().unwrap().is_empty() {
+            tokio::time::sleep(INTERVAL).await;
+        }
+        lookup.abort();
+        assert!(lookup.await.unwrap_err().is_cancelled());
+        go_on.send(()).unwrap();
+        is_done.await.unwrap();
+        assert_eq!(*row.0.lock().unwrap(), [NIXPKGS]);
     }
 
     #[test]

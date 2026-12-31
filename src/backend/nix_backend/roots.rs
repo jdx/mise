@@ -484,11 +484,24 @@ fn link_short_root(data: &Path, root: &Path) -> Result<()> {
     }
 }
 
+/// Lock a directory that other installations can use at the same time. A removal can't, so say so
+/// if one is going on.
+fn share(directory: &File) -> io::Result<()> {
+    match directory.try_lock_shared() {
+        Err(std::fs::TryLockError::WouldBlock) => {
+            #[cfg(nix_store)]
+            let _waiting = super::status::waiting_for_other_mise();
+            directory.lock_shared()
+        }
+        locked => Ok(locked?),
+    }
+}
+
 // Acquire in the same order as implode (data, then store). Only the data
 // lock protects slots when the store is outside the default locations.
 pub(super) fn lock_publication(data: &Path) -> Result<File> {
     let publication = open_directory(data)?;
-    publication.lock_shared()?;
+    share(&publication)?;
     check_locked_directory(&publication, data)?;
     Ok(publication)
 }
@@ -538,7 +551,7 @@ fn open_root(root: &Path, data: &Path, create: bool) -> Result<File> {
         create_root(root, data, custom)?;
     }
     let guard = open_directory(root)?;
-    guard.lock_shared()?;
+    share(&guard)?;
     check_locked_directory(&guard, root)?;
     check_existing(root, data, custom)?;
     Ok(guard)
