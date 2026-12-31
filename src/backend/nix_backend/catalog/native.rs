@@ -741,7 +741,7 @@ pub(super) async fn evaluate(
     let locked = locked.cloned();
     let has_version = version.is_some();
     let wanted = version.filter(|_| suggest).map(str::to_owned);
-    let ((found, named, instead), url) = resolve_progress::spawn_blocking(move || -> Result<_> {
+    let selection = resolve_progress::spawn_blocking(move || -> Result<_> {
         let lookup = |source: &LargeSource<'_>| {
             static TOOLS: Tools = Tools::new();
             let selected = TOOLS.select(source, system, &attr)?;
@@ -779,8 +779,8 @@ pub(super) async fn evaluate(
             let url = nixpkgs::locked_source(pin)?.url();
             Ok((found, url))
         }
-    })
-    .await??;
+    });
+    let ((found, named, instead), url) = super::answer(selection).await?;
     let mut output = from_tool(found.tool, platform, version, url, instead.as_ref())?;
     output.unfree = found.unfree;
     output.named = named;
