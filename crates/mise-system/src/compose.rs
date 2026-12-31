@@ -335,7 +335,8 @@ fn apply_action(
     dry_run: bool,
 ) -> ResourceAction {
     let action = request.plan().action;
-    if !dry_run {
+    // no earlier step of the run provides a missing secret
+    if !dry_run || request.secrets.unavailable.is_some() {
         return action;
     }
     dry_run_actions
@@ -1698,9 +1699,18 @@ mod tests {
         let mut request = request(ComposeState::Running);
         request.inspection = Some(ComposeInspection::Unavailable("no compose file".into()));
         let action = |request: &ComposeRequest| request.plan_with_dependency_change(true).action;
+        let predicted = HashMap::from([(request.name.clone(), ResourceAction::Create)]);
         assert_eq!(action(&request), ResourceAction::Create);
+        assert_eq!(
+            apply_action(&request, &predicted, true),
+            ResourceAction::Create
+        );
         request.secrets.unavailable = Some("api_key (API_KEY)".to_string());
         assert_eq!(action(&request), ResourceAction::Unknown);
+        assert_eq!(
+            apply_action(&request, &predicted, true),
+            ResourceAction::Unknown
+        );
     }
 
     #[test]
