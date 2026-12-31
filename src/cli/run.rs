@@ -1629,12 +1629,11 @@ impl Run {
             // Help is for the task `--tag` would run.
             retain_tagged(&config, &mut task_list, &self.tag, &args, self.no_cache).await?;
 
-            // Help is for the first task. When only a workspace default makes it `raw_args`, a
-            // remote script's own header decides, and it is known once the script is fetched.
+            // Help is for the first task. When its `raw_args`, true or false, is only a workspace
+            // default, a remote script's own header decides, which is known once it is fetched.
             task_list.truncate(1);
             if task_list.first().is_some_and(|task| {
-                task.raw_args
-                    && task.raw_args_is_workspace_default()
+                task.raw_args_is_workspace_default()
                     && crate::task::task_fetcher::TaskFetcher::is_unfetched_remote_task(task)
             }) {
                 let fetcher = crate::task::task_fetcher::TaskFetcher::new(self.no_cache);

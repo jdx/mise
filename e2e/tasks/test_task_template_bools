@@ -75,6 +75,9 @@ raw_args = true
 
 [monorepo.task_defaults.remote-raw]
 raw_args = true
+
+[monorepo.task_defaults.remote-own-raw]
+raw_args = false
 TOML
 cat <<'SH' >remote-help
 #!/usr/bin/env bash
@@ -85,6 +88,11 @@ cat <<'SH' >remote-raw
 #!/usr/bin/env bash
 echo "script ran: $*"
 SH
+cat <<'SH' >remote-own-raw
+#!/usr/bin/env bash
+#MISE raw_args=true
+echo "script ran: $*"
+SH
 mkdir -p stacks/d
 cat <<TOML >stacks/d/mise.toml
 [tasks.remote-help]
@@ -92,7 +100,11 @@ file = "http://localhost:$HTTP_PORT/remote-help"
 
 [tasks.remote-raw]
 file = "http://localhost:$HTTP_PORT/remote-raw"
+
+[tasks.remote-own-raw]
+file = "http://localhost:$HTTP_PORT/remote-own-raw"
 TOML
 assert_succeed "mise run //stacks/d:remote-help --help"
 assert_not_contains "mise run //stacks/d:remote-help --help" "script ran"
 assert_contains "mise run //stacks/d:remote-raw --help" "script ran: --help"
+assert_contains "mise run //stacks/d:remote-own-raw --help" "script ran: --help"
