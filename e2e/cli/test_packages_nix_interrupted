@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Ctrl+C ends mise while it looks up or installs `[packages]` from Nix, and leaves nothing behind.
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64 | linux-arm64 | macos-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+require_cmd python3
+export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="$PWD"
+MISE_NIX_ROOT="$(cd "$HOME/.." && pwd -P)/private"
+export MISE_NIX_ROOT
+
+python3 - <<'PY'
+import base64, hashlib, os, pathlib, signal, socketserver, subprocess, threading, time
+
+
+def nixpkgs(name, version):
+    """A nixpkgs with one library."""
+    module = """{ system, ... }: let
+  numbers = builtins.genList (n: n);
+  text = builtins.foldl' (text: _: text + text) "0123456789abcdef" (numbers 14);
+  search = _: builtins.stringLength (builtins.replaceStrings [ "zz" "yy" "xx" ] [ "a" "b" "c" ] text);
+in {
+  demo = derivation { inherit system; name = "demo"; builder = "/unused"; } // { version = %s; };
+}""" % version
+    nar = b""
+    for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name", "default.nix",
+                  "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
+        data = token.encode()
+        nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+    path = pathlib.Path(name).absolute()
+    path.write_bytes(nar)
+    pin = "sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode()
+    return {"MISE_NIXPKGS_NAR": str(path), "MISE_NIXPKGS_NAR_HASH": pin}
+
+
+asked = threading.Event()
+
+
+class Silent(socketserver.BaseRequestHandler):
+    """A proxy that never answers."""
+
+    def handle(self):
+        self.request.recv(1)
+        asked.set()
+        while self.request.recv(1024):
+            pass
+
+
+class Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+
+
+def looking_up(mise):
+    """Whether mise evaluates by now. Until then it needs less than 0.1 s of CPU time, however
+    long it takes on a busy machine or while macOS checks a new binary."""
+    deadline = time.monotonic() + 60
+    while mise.poll() is None and time.monotonic() < deadline:
+        # [hours:]minutes:seconds, on macOS with a fraction.
+        used = subprocess.run(["ps", "-o", "time=", "-p", str(mise.pid)], capture_output=True, text=True).stdout
+        if used.strip() and sum(float(n) * 60**i for i, n in enumerate(reversed(used.split(":")))) >= 1:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def interrupt(env, *args, when):
+    env = dict(os.environ, RUST_BACKTRACE="0", **env)
+    # A script starts its background jobs with SIGINT ignored.
+    default = lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)
+    mise = subprocess.Popen(["mise", *args], env=env, stderr=subprocess.PIPE, text=True, preexec_fn=default)
+    if not when(mise):
+        mise.kill()
+        raise AssertionError((args, "never got that far", mise.communicate()))
+    mise.send_signal(signal.SIGINT)
+    sent = time.monotonic()
+    _, errors = mise.communicate(timeout=60)
+    took = time.monotonic() - sent
+    assert mise.returncode == 130 and took < 5, (args, mise.returncode, took, errors)
+    assert "ERROR" not in errors and "error" not in errors and "panicked" not in errors, errors
+
+
+pathlib.Path("mise.toml").write_text('[packages]\n"nix:demo" = "*"\n[settings]\nlockfile = true\n')
+root = pathlib.Path(os.environ["MISE_NIX_ROOT"])
+
+# Looking this one up takes much longer than the test.
+slow = nixpkgs("slow.nar", """builtins.foldl' (version: n: builtins.seq (search n) version) "1" (numbers 100000)""")
+slow["MISE_OFFLINE"] = "1"
+for command in ["lock", "install"]:
+    interrupt(slow, command, when=looking_up)
+    assert not pathlib.Path("mise.lock").exists() and not root.exists()
+
+fast = nixpkgs("fast.nar", '"1"')
+subprocess.run(["mise", "lock"], env=dict(os.environ, MISE_OFFLINE="1", **fast), check=True)
+lock = pathlib.Path("mise.lock").read_text()
+with Server(("127.0.0.1", 0), Silent) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    proxy = f"http://127.0.0.1:{server.server_address[1]}"
+    fast.update({name: proxy for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]}, NO_PROXY="", no_proxy="")
+    for _ in range(2):
+        asked.clear()
+        interrupt(fast, "install", when=lambda _: asked.wait(60))
+        assert root.exists() and not list(root.glob("p???")), list(root.iterdir())
+    server.shutdown()
+assert pathlib.Path("mise.lock").read_text() == lock
+PY

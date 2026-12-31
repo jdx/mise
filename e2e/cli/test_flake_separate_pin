@@ -111,4 +111,4 @@ jq "$own" ../followed >flake.lock
 assert_contains "mise nix eval path:." "overlay-new"
 jq --slurpfile pinned ../pinned "$own | .nodes.old = \$pinned[0].nodes.old | .nodes.own.inputs.lib = \"old\"" \
   ../followed >flake.lock
-assert_fail_contains "mise nix eval path:." 'input "overlay/lib" does not match its lock declaration'
+assert_fail_contains "mise nix eval path:." 'the input overlay/lib has another address in flake.nix than when'
