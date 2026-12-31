@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+
+# mise implode names the lines that still activate mise and leaves the startup files alone.
+# It deletes its own binary and folders, so everything here is a copy in the test's home.
+export XDG_CONFIG_HOME="$HOME/.config" MISE_SYSTEM_DATA_DIR="$HOME/system" ZDOTDIR="$HOME/zsh"
+unset __MISE_BIN
+mkdir -p ~/bin2 ~/zsh ~/.config/fish/conf.d
+install_mise() {
+  cp "$(command -v mise)" ~/bin2/mise
+}
+install_mise
+implode() {
+  ~/bin2/mise implode "$@" 2>&1
+}
+
+# Nothing to say without such a line.
+printf '# eval "$(mise activate bash)"\nexport A=1\n' >~/.bashrc
+assert_not_contains "$(declare -f implode); implode --dry-run" "still activate mise"
+
+printf 'export A=1\neval "$(~/bin2/mise activate bash)"\n' >~/.bashrc
+printf '  eval "$(mise activate zsh)"\n' >~/zsh/.zshrc
+printf 'mise activate fish --shims | source\n' >~/.config/fish/conf.d/mise.fish
+cp ~/.bashrc ~/bashrc.before
+dry=$(implode --dry-run)
+assert_contains "echo '$dry'" "rm -rf $HOME/bin2/mise"
+for line in '~/.bashrc:2: eval "$(~/bin2/mise activate bash)"' '~/zsh/.zshrc:1: eval "$(mise activate zsh)"' \
+  '~/.config/fish/conf.d/mise.fish:1: mise activate fish --shims | source'; do
+  [[ $dry == *"  $line"* ]] || fail "expected $line in: $dry"
+done
+assert_succeed "test -x ~/bin2/mise"
+
+# The list is on stderr: stdout is for what would be removed.
+assert_not_contains "~/bin2/mise implode --dry-run 2>/dev/null" "activate"
+
+done=$(implode --yes)
+[[ $done == *'  ~/.bashrc:2: eval "$(~/bin2/mise activate bash)"'* ]] || fail "expected the line in: $done"
+assert_fail "test -e ~/bin2/mise"
+assert_succeed "cmp ~/.bashrc ~/bashrc.before"

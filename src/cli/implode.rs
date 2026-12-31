@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use jdx_err::Result;
 
@@ -6,7 +6,10 @@ use jdx_err::Result;
 use crate::backend::NixStoreRemoval;
 use crate::config::Settings;
 use crate::file::remove_all;
-use crate::ui::prompt;
+use crate::ui::{
+    prompt,
+    style::{display_path_escaped, escape_controls},
+};
 use crate::{dirs, env, file};
 use std::collections::BTreeSet;
 
@@ -20,7 +23,7 @@ use std::collections::BTreeSet;
 ///
 /// If a package manager such as Homebrew or apt installed mise, uninstall it with
 /// that package manager instead. Remove the `mise activate` line from your shell
-/// startup file yourself. See
+/// startup file yourself; the command lists the lines it finds. See
 /// https://mise.jdx.dev/installing-mise.html#uninstalling.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
@@ -114,6 +117,9 @@ impl Implode {
                 file::remove_file(f)?;
             }
         }
+        if self.dry_run || !env::MISE_BIN.exists() {
+            show_activation_lines();
+        }
 
         Ok(())
     }
@@ -126,6 +132,136 @@ impl Implode {
             Ok(true)
         } else {
             prompt::confirm_destructive(format!("remove {} ?", f.display()), "mise implode")
+        }
+    }
+}
+
+/// Name the lines that still activate mise. They are the user's to remove:
+/// without mise, each new shell and maybe each prompt fails with an error.
+fn show_activation_lines() {
+    let lines: Vec<String> = startup_files()
+        .iter()
+        .flat_map(|path| {
+            // A startup file that can't be read can't be reported either.
+            let text = std::fs::read(path).unwrap_or_default();
+            activation_lines(&String::from_utf8_lossy(&text))
+                .map(|(number, line)| {
+                    format!(
+                        "  {}:{number}: {}",
+                        display_path_escaped(path),
+                        escape_controls(line)
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if !lines.is_empty() {
+        info!(
+            "These lines still activate mise and fail without it. Remove them, then open a new \
+             terminal:\n{}",
+            lines.join("\n")
+        );
+    }
+}
+
+/// The files that shells read at startup, if they exist.
+fn startup_files() -> Vec<PathBuf> {
+    let home: &Path = &dirs::HOME;
+    let config: &Path = &env::XDG_CONFIG_HOME;
+    let zsh = std::env::var_os("ZDOTDIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| home.to_path_buf(), PathBuf::from);
+    let mut files: Vec<PathBuf> = [".bashrc", ".bash_profile", ".bash_login", ".profile"]
+        .iter()
+        .map(|name| home.join(name))
+        .collect();
+    // zsh reads .zshenv in the home directory, which often sets ZDOTDIR.
+    for dir in [home, &zsh] {
+        files.extend([".zshenv", ".zprofile", ".zshrc", ".zlogin"].map(|name| dir.join(name)));
+    }
+    files.push(config.join("fish/config.fish"));
+    let mut snippets: Vec<_> = std::fs::read_dir(config.join("fish/conf.d"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "fish"))
+        .collect();
+    snippets.sort();
+    files.extend(snippets);
+    files.extend(
+        [
+            "nushell/env.nu",
+            "nushell/config.nu",
+            "xonsh/rc.xsh",
+            "elvish/rc.elv",
+        ]
+        .map(|name| config.join(name)),
+    );
+    files.extend([".xonshrc", ".elvish/rc.elv"].map(|name| home.join(name)));
+    // PowerShell keeps its profiles below the documents on Windows.
+    let powershell = [
+        config.join("powershell"),
+        home.join("Documents/PowerShell"),
+        home.join("Documents/WindowsPowerShell"),
+    ];
+    for dir in powershell {
+        files.extend(
+            [
+                "profile.ps1",
+                "Microsoft.PowerShell_profile.ps1",
+                "Microsoft.VSCode_profile.ps1",
+            ]
+            .map(|name| dir.join(name)),
+        );
+    }
+    let mut seen = BTreeSet::new();
+    files.retain(|path| path.is_file() && seen.insert(path.clone()));
+    files
+}
+
+/// The lines of a startup file that run `mise activate`, numbered from 1, without comments.
+fn activation_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    // mise can have a path, a file extension, quotes and options before the command.
+    let activate = xx::regex!(r#"(^|[^\w.-])mise(\.exe)?["']?(\s+-\S+)*\s+activate\b"#);
+    text.lines()
+        .enumerate()
+        .map(|(index, line)| (index + 1, line.trim()))
+        .filter(move |(_, line)| !line.starts_with('#') && activate.is_match(line))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_lines_that_activate_mise() {
+        for line in [
+            r#"eval "$(mise activate bash)""#,
+            r#"eval "$(~/.local/bin/mise activate zsh --shims)""#,
+            r#"  command -v mise >/dev/null && eval "$('/opt/my tools/mise' activate bash)""#,
+            "mise activate fish | source",
+            "^mise activate nu | save $mise_path --force",
+            "execx($(mise activate xonsh))",
+            "eval (mise activate elvish | slurp) &ns=$mise:",
+            "(&mise activate pwsh) | Out-String | Invoke-Expression",
+            r#"(& "C:\bin\mise.exe" activate pwsh) | Out-String | Invoke-Expression"#,
+            "mise -q activate bash",
+        ] {
+            let text = format!("# first\n\n{line}\nexport A=1\n");
+            let found: Vec<_> = activation_lines(&text).collect();
+            assert_eq!(found, [(3, line.trim())], "{line}");
+        }
+        for line in [
+            r#"# eval "$(mise activate bash)""#,
+            "  # mise activate fish | source",
+            "optimise activate bash",
+            "not-mise activate bash",
+            "mise activated",
+            "mise run activate",
+            "conda activate mise",
+        ] {
+            assert_eq!(activation_lines(line).count(), 0, "{line}");
         }
     }
 }

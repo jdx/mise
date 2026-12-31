@@ -652,7 +652,7 @@ system data directory when present. It keeps the user config directory unless
 you pass `--config`. Check the listed paths before running it without
 `--dry-run`; environment variables can change them.
 
-Then remove the activation lines from your shell startup files and any
-completion files you installed. Project `mise.toml` files, and host packages
+Then remove the activation lines from your shell startup files, which
+`mise implode` lists but leaves alone, and any completion files you installed. Project `mise.toml` files, and host packages
 installed by bootstrap, are not part of mise's data and stay in place. See
 [Directories](/directories.html) for the storage paths.
