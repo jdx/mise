@@ -398,6 +398,12 @@ async fn delete(
             Confirmation::Yes => confirmed.push((p, tv)),
             Confirmation::No | Confirmation::Unanswered => declined.push(tv),
             Confirmation::Unavailable if unavailable == UnavailableConfirmation::Decline => {
+                info!(
+                    "{} is kept: nobody was there to confirm its removal. To remove it, run `mise uninstall {}@{}`",
+                    tv.style(),
+                    tv.ba().short,
+                    tv.version
+                );
                 declined.push(tv)
             }
             Confirmation::Unavailable => jdx_err::bail!(CONFIRMATION_UNAVAILABLE),
