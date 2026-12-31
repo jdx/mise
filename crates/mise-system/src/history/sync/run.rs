@@ -129,8 +129,9 @@ pub struct SyncStatus {
     pub failing_since: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub consecutive_failures: u32,
-    /// Kept until the saved versions pass the check or are published anyway,
-    /// or this machine stops publishing: a sync that only fetches says nothing about it.
+    /// Kept until the saved versions pass the check or are published anyway:
+    /// a sync that only fetches says nothing about it. Reported through
+    /// [`Self::refusal_in`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_refusal: Option<PublishRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,6 +156,13 @@ pub struct SyncStatus {
 }
 
 impl SyncStatus {
+    /// The refusal to report in `mode`. Where nothing is to be published,
+    /// nothing is refused; the record stays for when the mode changes back,
+    /// which may be the next command.
+    pub fn refusal_in(&self, mode: SyncMode) -> Option<&PublishRefusal> {
+        self.publish_refusal.as_ref().filter(|_| mode.publishes())
+    }
+
     /// Records `error` if it says that the saved versions may not be
     /// published, rather than that checking them failed.
     fn note_refusal(&mut self, error: &jdx_err::Report) {
@@ -359,16 +367,7 @@ pub(crate) fn sync_locked(
             .history
             .allow_plaintext_history;
     let state_dir = store.state_dir();
-    let recorded_status = || -> Result<SyncStatus> {
-        let mut status = read_status(state_dir)?;
-        // nothing is refused where nothing is to be published, whether or
-        // not the origin can be reached
-        if !mode.publishes() {
-            status.publish_refusal = None;
-        }
-        Ok(status)
-    };
-    let mut status = recorded_status()?;
+    let mut status = read_status(state_dir)?;
     let remote = Remote::new(repo, &origin.url);
     let mut outcome = SyncOutcome::default();
     // set while the recorded status may be newer than `status`
@@ -385,7 +384,7 @@ pub(crate) fn sync_locked(
             // when the fetch after it failed
             if repo.object_format().map_or(true, |now| now != format) {
                 status_unread = true;
-                status = recorded_status()?;
+                status = read_status(state_dir)?;
                 status_unread = false;
             }
             let found = fetched?;
@@ -573,10 +572,7 @@ pub(crate) fn sync_locked(
         outcome.pending_directories = status.pending_directories;
         outcome.conflicts = status.conflicts.len();
         status.record_success();
-        outcome.publish_refusal = status
-            .publish_refusal
-            .as_ref()
-            .map(|refusal| refusal.error.clone());
+        outcome.publish_refusal = status.refusal_in(mode).map(|refusal| refusal.error.clone());
         if !request.dry_run {
             notify_new_conflicts(&mut status);
         }

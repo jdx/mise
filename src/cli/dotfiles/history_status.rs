@@ -87,8 +87,10 @@ pub(crate) fn sync_report(
         return Ok(None);
     };
     let status = run::read_status(store.state_dir())?;
+    let mode = SyncMode::current()?;
+    let publish_refusal = status.refusal_in(mode).cloned();
     let (last_error, failing_since, consecutive_failures) =
-        match (&status.last_error, &status.publish_refusal) {
+        match (&status.last_error, &publish_refusal) {
             (None, Some(refusal)) => (
                 Some(refusal.error.clone()),
                 Some(refusal.since.clone()),
@@ -104,7 +106,7 @@ pub(crate) fn sync_report(
     Ok(Some(SyncReport {
         origin: origin.url,
         branch: origin.branch,
-        mode: SyncMode::current()?.as_str().to_string(),
+        mode: mode.as_str().to_string(),
         last_publish: status.last_publish.clone(),
         last_fetch: status.last_fetch.clone(),
         last_apply: status.last_apply.clone(),
@@ -128,7 +130,7 @@ pub(crate) fn sync_report(
         last_error,
         failing_since,
         consecutive_failures,
-        publish_refusal: status.publish_refusal.clone(),
+        publish_refusal,
         application_failure: status.application_failure.clone(),
         validation_error: status.validation_error.clone(),
         skipped: status

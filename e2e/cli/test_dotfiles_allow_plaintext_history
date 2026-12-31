@@ -62,10 +62,14 @@ assert_fail "$doctor --json"
 assert "($doctor --json 2>/dev/null || true) | jq '$refused'" 1
 # A machine that no longer publishes has nothing refused, reachable or not.
 assert_fail 'MISE_HISTORY_SYNC=fetch-only mise dot sync'
-assert_contains 'mise dot status' 'last error'
-assert_not_contains 'mise dot status' 'cannot publish'
+assert_contains 'MISE_HISTORY_SYNC=fetch-only mise dot status' 'last error'
+assert_not_contains 'MISE_HISTORY_SYNC=fetch-only mise dot status' 'cannot publish'
+assert_succeed "MISE_HISTORY_SYNC=fetch-only $doctor --json"
 mv "$origin.away" "$origin"
-assert_fail 'mise dot sync 2>&1' 'unencrypted or invalid version'
+assert_not_contains 'MISE_HISTORY_SYNC=fetch-only mise dot sync 2>&1' 'cannot publish'
+# It is still refused once the machine publishes again, checked or not.
+assert_contains 'mise dot sync --fetch-only 2>&1' 'still cannot publish'
+assert_contains 'mise dot status' 'cannot publish'
 mkdir -p "$origin/hooks"
 printf '#!/bin/sh\nexit 1\n' >"$origin/hooks/pre-receive"
 chmod +x "$origin/hooks/pre-receive"

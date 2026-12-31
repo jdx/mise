@@ -1189,7 +1189,9 @@ impl Doctor {
                 diagnosis.sync_conflicts.push((path, reason));
             }
             // unlike a failed sync, a refusal does not pass by itself
-            if let Some(refusal) = &status.publish_refusal {
+            if let Ok(mode) = crate::system::history::sync::SyncMode::current()
+                && let Some(refusal) = status.refusal_in(mode)
+            {
                 diagnosis.publish_refused = Some(refusal.error.clone());
                 self.errors.push(format!(
                     "dotfiles: this machine {}.\n     Local checkpoints continue; nothing is published until this is resolved.\n     Inspect with: mise dot status",
