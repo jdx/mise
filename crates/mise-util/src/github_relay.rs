@@ -121,7 +121,8 @@ pub fn configure(
     Ok(Some(scope))
 }
 
-fn repository(value: &str) -> Result<String> {
+/// Checks that `value` is `OWNER/REPO`, and returns it in lower case.
+pub fn repository(value: &str) -> Result<String> {
     let parts: Vec<_> = value.split('/').collect();
     if parts.len() != 2
         || parts.iter().any(|s| {

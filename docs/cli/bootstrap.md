@@ -41,12 +41,12 @@ Preview with `--dry-run`. To inspect without applying, use
 resource-level changes.
 
 ## Flags
-- **`--from <GIT_URL>`** — Clone a bootstrap project (a Git repository with a mise.toml) and apply it
+- **`--from <GIT_URL|OWNER/REPO>`** — Clone a bootstrap project (a Git repository with a mise.toml) and apply it
 
-  The checkout is reused on later runs; add `--update` to fast-forward it first. Append `?ref=<branch|tag|commit>` to check out a ref instead of the default branch, for example `https://github.com/example/workstation.git?ref=v1`. See <https://mise.jdx.dev/bootstrap/from-repository.html>.
+  The checkout is reused on later runs; add `--update` to fast-forward it first. `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`. To check out a branch, tag or commit instead of the default branch, append `@<ref>` to `OWNER/REPO` or `?ref=<ref>` to a URL, for example `example/workstation@v1`. See <https://mise.jdx.dev/bootstrap/from-repository.html>.
 - **`--adopt <GIT_URL|OWNER/REPO>`** — Clone a repository of global mise config or dotfile history, then apply it
 
-  A repository of global config (`config.toml`, `conf.d/`, `tasks/`) is cloned into the global config directory, normally ~/.config/mise. A setup repository shared with `mise dotfiles origin set` restores its tracked files instead. `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`. Append `?ref=<branch>` to adopt a branch other than the default branch.
+  A repository of global config (`config.toml`, `conf.d/`, `tasks/`) is cloned into the global config directory, normally ~/.config/mise. A setup repository shared with `mise dotfiles origin set` restores its tracked files instead. `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`. Append `@<branch>` to it, or `?ref=<branch>` to a URL, to adopt a branch other than the default branch.
 - **`--replace-history`** — Discard this machine's dotfile history and adopt the repository's
 
   Use it with `--adopt` when the two histories are unrelated. Files that differ from the repository still stop the adoption until you resolve them, or add `--take-remote-all` to take the repository's version of each, with `--keep-local` for the ones to keep as they are here.

@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use jdx_err::{Result, WrapErr, bail};
+use mise_util::remote_source::RemoteSource;
 use serde_json::json;
 
 use super::{Bootstrap, CONFIG_UPDATED_ENV};
@@ -126,11 +127,39 @@ fn validate_bootstrap_checkout(checkout: &Path, url: &str) -> Result<()> {
     Ok(())
 }
 
-/// The repository `--adopt` names, expanded from `OWNER/REPO`, and the branch
-/// its `?ref=` selects.
-pub(super) fn parse_adopt_source(value: &str) -> Result<(String, Option<String>)> {
-    let (repository, branch) = mise_util::remote_source::RemoteSource::parse_git_repo(value)?;
-    Ok((crate::github_relay::expand_repository(&repository)?, branch))
+/// The repository `--from` or `--adopt` names, expanded from `OWNER/REPO`, and
+/// the ref that its `?ref=` or the short form's `@REF` selects.
+pub(super) fn parse_repository_source(value: &str) -> Result<(String, Option<String>)> {
+    let (repository, git_ref) = RemoteSource::parse_git_repo(value)?;
+    let Some((short, short_ref)) = split_short_ref(&repository) else {
+        return Ok((
+            crate::github_relay::expand_repository(&repository)?,
+            git_ref,
+        ));
+    };
+    if git_ref.is_some() {
+        bail!("{value} names a ref twice; use either @{short_ref} or ?ref=");
+    }
+    // as for a bare OWNER/REPO: the working directory must not choose between
+    // GitHub and a local clone
+    if Path::new(&repository).exists() {
+        bail!(
+            "{repository} is both a GitHub repository with a ref and a local path; use https://github.com/{short}.git?ref={short_ref} or ./{repository}"
+        );
+    }
+    RemoteSource::validate_git_ref(short_ref, value)?;
+    Ok((
+        crate::github_relay::expand_repository(short)?,
+        Some(short_ref.to_string()),
+    ))
+}
+
+/// Splits `OWNER/REPO@REF`. An `@` anywhere else, such as in an SSH URL or a
+/// path, is not a ref.
+fn split_short_ref(value: &str) -> Option<(&str, &str)> {
+    let (short, git_ref) = value.split_once('@')?;
+    crate::github_relay::repository(short).ok()?;
+    Some((short, git_ref))
 }
 
 /// `--adopt` keeps following what it adopts, by pulling into the global
@@ -200,7 +229,7 @@ impl Bootstrap {
     pub(super) async fn run_from(&self) -> Result<()> {
         let (expanded, adopt_branch) = match self.adopt.as_deref() {
             Some(adopt) => {
-                let (url, branch) = parse_adopt_source(adopt)?;
+                let (url, branch) = parse_repository_source(adopt)?;
                 (Some(url), branch)
             }
             None => (None, None),
@@ -291,9 +320,8 @@ impl Bootstrap {
                 .to_path_buf();
             (url.to_string(), adopt_branch.clone(), checkout)
         } else {
-            let (url, git_ref) = mise_util::remote_source::RemoteSource::parse_git_repo(
-                self.from.as_deref().expect("--from was provided"),
-            )?;
+            let (url, git_ref) =
+                parse_repository_source(self.from.as_deref().expect("--from was provided"))?;
             (
                 url,
                 git_ref,
@@ -816,30 +844,62 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::path::Path;
 
-    use super::{bootstrap_from_child_args, parse_adopt_source, validate_config_dir_arg};
+    use super::{bootstrap_from_child_args, parse_repository_source, validate_config_dir_arg};
     use crate::cli::Cli;
 
     #[test]
     fn adopt_source_separates_the_branch() {
         assert_eq!(
-            parse_adopt_source("you/mise-config?ref=laptop").unwrap(),
+            parse_repository_source("you/mise-config?ref=laptop").unwrap(),
             (
                 "https://github.com/you/mise-config.git".to_string(),
                 Some("laptop".to_string())
             )
         );
         assert_eq!(
-            parse_adopt_source("git@github.com:you/setup.git?ref=history").unwrap(),
+            parse_repository_source("git@github.com:you/setup.git?ref=history").unwrap(),
             (
                 "git@github.com:you/setup.git".to_string(),
                 Some("history".to_string())
             )
         );
         assert_eq!(
-            parse_adopt_source("you/mise-config").unwrap(),
+            parse_repository_source("you/mise-config").unwrap(),
             ("https://github.com/you/mise-config.git".to_string(), None)
         );
-        assert!(parse_adopt_source("you/mise-config?ref=HEAD").is_err());
+        assert!(parse_repository_source("you/mise-config?ref=HEAD").is_err());
+    }
+
+    #[test]
+    fn short_source_takes_a_ref_after_an_at_sign() {
+        for (source, git_ref) in [
+            ("you/setup@v1", "v1"),
+            ("you/setup.git@feature/x", "feature/x"),
+            ("you/setup@release@2", "release@2"),
+        ] {
+            assert_eq!(
+                parse_repository_source(source).unwrap(),
+                (
+                    "https://github.com/you/setup.git".to_string(),
+                    Some(git_ref.to_string())
+                ),
+                "{source}"
+            );
+        }
+        for source in [
+            "you/setup@",
+            "you/setup@-f",
+            "you/setup@HEAD",
+            "you/setup@v1?ref=v2",
+        ] {
+            assert!(parse_repository_source(source).is_err(), "{source}");
+        }
+        for source in ["git@github.com:you/setup.git", "/srv/a@b", "./you/setup@v1"] {
+            assert_eq!(
+                parse_repository_source(source).unwrap(),
+                (source.to_string(), None)
+            );
+        }
     }
 
     #[test]

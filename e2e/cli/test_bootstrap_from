@@ -276,3 +276,13 @@ assert "cat ~/bootstrap-ref-marker" "origin-newer"
 # HEAD is not a branch or tag; omitting ref selects the default branch
 assert_fail "mise bootstrap --from '$ref_source?ref=HEAD' --from-dir '$PWD/ref-head' --yes --only task"
 assert_directory_not_exists "$PWD/ref-head"
+
+# OWNER/REPO is short for the repository on GitHub, and @ names a ref
+short_dry=(bootstrap --from-dir "$PWD/short-dry" --dry-run)
+assert_contains "mise ${short_dry[*]} --from you/setup" "git clone https://github.com/you/setup.git"
+assert_contains "mise ${short_dry[*]} --from you/setup@feature/x" "checkout feature/x --"
+assert_fail "mise ${short_dry[*]} --from 'you/setup@v1?ref=v2'" "names a ref twice"
+mkdir -p you/setup you/setup@v1
+assert_fail "mise ${short_dry[*]} --from you/setup" "both a GitHub repository and a local path"
+assert_fail "mise ${short_dry[*]} --from you/setup@v1" "a local path"
+assert_contains "mise ${short_dry[*]} --from ./you/setup@v1" "git clone ./you/setup@v1"
