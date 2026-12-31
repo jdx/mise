@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-use jdx_err::{Result, ensure};
+use jdx_err::Result;
 
 use crate::backend::backend_type::BackendType;
 use crate::config::config_file::is_project_dir_trusted;
@@ -1126,7 +1126,7 @@ impl Toolset {
             return Ok(None);
         }
         let late = toolset.final_env(config).await?.1;
-        ensure!(
+        jdx_err::ensure!(
             !TOOL_ENV_FAILED.load(Ordering::Relaxed),
             "a tool can't say which variables it sets"
         );
