@@ -876,7 +876,9 @@ impl Immovable {
         let mut steps: Vec<_> = place.split(": ").collect();
         let path = steps.pop()?;
         let package = steps.into_iter().find_map(|step| {
-            path.strip_prefix(step)?.strip_prefix('/')?;
+            // A package can also be a single file.
+            let below = path.strip_prefix(step)?;
+            (below.is_empty() || below.starts_with('/')).then_some(())?;
             let (hash, name) = step.rsplit('/').next()?.split_once('-')?;
             let hashed = hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_alphanumeric());
             (hashed && !name.is_empty()).then(|| shown(name))
