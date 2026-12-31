@@ -34,10 +34,11 @@ pub(crate) struct RememberedNotFound(String);
 type Releases = HashMap<String, HashMap<Option<String>, (Instant, RememberedNotFound)>>;
 static RELEASES: LazyLock<Mutex<Releases>> = LazyLock::new(Default::default);
 
-/// The token that applies at `api_url` now, as a hash, to keep no copy of it.
+/// The token that applies at `api_url` now, and any login in that URL, as a
+/// hash, to keep no copy of them.
 /// This can run the user's credential helper, so no lock is held around it.
 fn token_scope(api_url: &str) -> String {
-    crate::hash::hash_to_str(&super::resolve_token_for_api_url(api_url))
+    crate::hash::hash_to_str(&(api_url, super::resolve_token_for_api_url(api_url)))
 }
 
 pub(super) fn remembered_release(api_url: &str, key: &str) -> Option<RememberedNotFound> {
@@ -61,12 +62,16 @@ pub(super) fn remembered_release(api_url: &str, key: &str) -> Option<RememberedN
 /// callers recognise a 404 have to agree, so that the repeated error reads the
 /// same to all of them. A 404 from GitHub after mise-versions failed is not
 /// remembered: a cached release stands in for that error, not for this one.
+/// Nor is one that mise-versions could not be sure of.
 pub(super) fn remember_release(api_url: &str, key: &str, err: &jdx_err::Report) {
     if crate::http::error_code(err) == Some(404)
         && crate::versions_host::is_not_found(err)
         && !crate::versions_host::is_temporarily_unavailable(err)
     {
         let not_found = RememberedNotFound(format!("{err:#}"));
+        if not_found.0.ends_with(super::MIRROR_404_UNSURE) {
+            return;
+        }
         let scope = (!not_found.0.ends_with(super::MIRROR_404)).then(|| token_scope(api_url));
         RELEASES
             .lock()
@@ -366,6 +371,14 @@ mod tests {
         assert!(remembered_release(url, "tool404").is_some());
     }
 
+    #[test]
+    fn another_login_in_the_url_asks_for_itself() {
+        let missing = jdx_err::err!("HTTP status client error (404 Not Found)");
+        remember_release("https://a:x@ghe.test/api/v3", "login", &missing);
+        assert!(remembered_release("https://a:x@ghe.test/api/v3", "login").is_some());
+        assert!(remembered_release("https://b:y@ghe.test/api/v3", "login").is_none());
+    }
+
     #[tokio::test]
     async fn found_attestations_replace_an_earlier_none() {
         let lookup = || AttestationLookup::new(None, "owner", "raced", DIGEST, None);
@@ -399,6 +412,10 @@ mod tests {
             // Every token is told that a public repository has no such tag.
             let public = jdx_err::err!("v1 not found {}", super::super::MIRROR_404);
             remember_release(url, "public", &public);
+            let unsure = jdx_err::err!("v1 not found {}", super::super::MIRROR_404_UNSURE);
+            assert!(crate::versions_host::is_not_found(&unsure));
+            remember_release(url, "unsure", &unsure);
+            assert!(remembered_release(url, "unsure").is_none());
         })
         .await;
         assert!(remembered_release(url, "public").is_some());
