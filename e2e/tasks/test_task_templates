@@ -303,3 +303,23 @@ flag "--x <p>" default="{{ vars.nope }}"
 '''
 EOT
 assert_fail "mise tasks validate"
+
+# A task key that templates and defaults do not accept is reported once, saying where it goes
+mkdir -p unknown/a
+# schema: invalid
+cat <<'TOML' >unknown/mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["a"]
+
+[monorepo.task_defaults.compose]
+run = "echo hi"
+extends = "other"
+TOML
+cat <<'TOML' >unknown/a/mise.toml
+[tasks.compose]
+TOML
+assert_succeed "mise -C unknown run //a:compose >unknown.log 2>&1"
+assert_contains "cat unknown.log" "monorepo.task_defaults.compose.extends (task templates and defaults do not accept extends; set it on the task)"
+assert "grep -c 'unknown field' unknown.log" "1"

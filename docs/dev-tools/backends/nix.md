@@ -145,6 +145,17 @@ several revisions, and mise downloads each one it needs. A platform that is miss
 entry is added from the revision of that entry. With `MISE_NIX_INDEX=hosted`, an existing
 entry from `nixpkgs` keeps its build too, but a missing platform comes from the catalog.
 
+Commands that change another tool, such as `mise use` and `mise unuse`, keep a complete entry
+from `nixpkgs` as it is, without evaluating it again, unless it doesn't fit the tool's `build`
+option. They still look up entries from the catalog. `mise lock` and `mise upgrade` check all of
+them.
+
+So `mise use` of another tool does not repair a wrong entry, for example after a bad merge. After
+resolving a conflict in `mise.lock`, run `mise lock`. `mise lock --check` works offline and does
+not find such an entry. When mise installs the tool, it refuses a wrong entry for your platform
+and names the command that corrects it. A tool that is already installed can hide one, for example
+if only its man pages differ.
+
 If your mise does not know a locked revision, `mise install` fails. `mise lock` warns and
 locks the tool as if it had no entry, and fails if the version is not available that way.
 To take a newer build of the same version, remove the tool's entry from `mise.lock` and
@@ -287,6 +298,41 @@ Set `NIX_SSL_CERT_FILE = false` there to turn this off.
 
 `mise nix run` doesn't read `[env]`, so set the variable in your shell for it.
 
+### Compilers and apps on macOS {#macos-tools}
+
+Install Apple's Command Line Tools with `xcode-select --install` if you compile
+something. `nix:` tools install and run without them, but Rust, Go with cgo, native
+Ruby gems, and CMake look for Apple's compiler, linker, and SDK.
+
+Don't add `nix:clang` for them. It comes before Apple's compiler on `PATH`, and
+linking then fails with `library not found for -liconv` or `-lresolv`. If you need
+libraries or a compiler from nixpkgs, use a [flake's development shell](#flakes),
+where nixpkgs sets them up together.
+
+mise doesn't add apps to `/Applications`. If a package has one, open it from the
+tool's folder:
+
+```sh
+open "$(mise where nix:alacritty)/Applications/Alacritty.app"
+```
+
+#### Apple's `git` in a flake shell {#apple-git}
+
+A shell made with `mkShell` sets `DEVELOPER_DIR` to the Apple SDK from nixpkgs. Apple's
+own `git`, `python3`, and `swift` in `/usr/bin` can then stop with
+`error: tool 'git' not found`, as in `nix develop`. This happens if no developer folder
+was ever selected on the Mac. Select one once:
+
+```sh
+sudo xcode-select -s /Library/Developer/CommandLineTools
+```
+
+If you use Xcode, give its path instead, such as `/Applications/Xcode.app`.
+`sudo xcode-select --reset` undoes the change.
+
+Without administrator rights, add `pkgs.git` to the shell's packages, or use
+`mkShellNoCC` if you don't need a compiler from nixpkgs.
+
 ### Packages that do not work {#unsupported-packages}
 
 <span id="tools-that-do-not-work"></span>
@@ -296,6 +342,8 @@ Set `NIX_SSL_CERT_FILE = false` there to turn this off.
   unless you let mise [build them](#build-tools).
 - Very large expressions that exceed mise's evaluation limits. The error
   reports when a package hits this limit.
+- A few packages with a file that mise cannot adapt to its own store, such as
+  `nix:emacs`. The error names the file.
 
 Use another [backend](/dev-tools/backends/) for these tools.
 
@@ -445,7 +493,8 @@ such as `withPackages`. Use them in the development shell of a [flake](#flakes):
 }
 ```
 
-Create `flake.lock` with `mise nix lock`, then
+In a Git repository, stage `flake.nix` first. Then [trust the project](#prepare-flake), create
+`flake.lock` with `mise nix lock`, stage that too, and
 [select the shell in `mise.toml`](#project-flake). Remove `nix:python3` and
 `nix:postgresql` from the project's `[tools]`, since those win over the shell.
 
@@ -510,6 +559,9 @@ Before running any flake command in a local directory:
    mise trust .
    ```
 
+   If the flake is in a subfolder of a Git repository, trust the root of the
+   repository instead, as the flake can use all of it. The error names the folder.
+
    Trusting the directory works even when the repository has no `mise.toml`. In
    [paranoid mode](/paranoid.html#config) for `config`, trusting a directory is
    not enough: add a `mise.toml` to the project and trust that file instead.
@@ -521,14 +573,17 @@ In a reviewed checkout with a committed `flake.lock` and Node in the default
 development shell, start at the directory containing `flake.nix`.
 
 ```sh
+mise trust .
 mise nix lock --check
 mise exec --flake -- node -p process.execPath
 ```
 
-The first command checks the inputs without rewriting the lock. If it
-fails, [review the input changes](#flake-lock) before proceeding. The
-second prints the Node executable in the combined environment. The flake
-applies to this invocation only. For a named shell, use
+The first command [trusts the project](#prepare-flake); for a flake in a
+subfolder, name the root of the repository there. The second checks the
+inputs without rewriting the lock. If it fails, [review the input
+changes](#flake-lock) before proceeding. The third prints the Node executable
+in the combined environment. The flake applies to this invocation only. For a
+named shell, use
 [`--flake=.#ci`](#flake-layer). To load it every time, configure
 [`[flake]`](#project-flake).
 
@@ -572,9 +627,50 @@ these limits in mind when locking with mise:
   its URL in `flake.nix`.
 - Requests use HTTPS without credentials and, unless a proxy is configured,
   reach only public hosts (private repositories cannot be locked).
-- Locking accepts more input kinds than mise can evaluate (for example, a
-  GitLab input can be locked, while `mise nix build` evaluates GitHub inputs
-  and NixOS release archives).
+- mise cannot create or update the lock of a `gitlab:` or `sourcehut:` input yet.
+  Lock those with Nix. mise can [use them](#input-hosts) once they are locked.
+
+#### Where inputs come from {#input-hosts}
+
+mise can evaluate and build flakes with inputs from GitHub, GitLab, SourceHut,
+FlakeHub, Codeberg or any other public host: `github:`, `gitlab:`,
+`sourcehut:`, `git+https:`, and archives and files with an `https:` URL. An
+archive or file URL with a port, such as `https://example.org:8443/a.tar.gz`, doesn't
+work yet. `git+https:` URLs with a port do.
+
+mise downloads an input only for a [trusted](#prepare-flake) project, and only if
+`flake.lock` pins it with a hash. A download that doesn't match the hash is an
+error. After that, the input is in mise's cache and works offline. Going into a
+folder with a [`[flake]`](#project-flake) shell never downloads anything. Some
+commands, such as `mise exec` and `mise install`, [trust the config of the
+project you run them in](/security.html#implicit-trust) without a question.
+
+By trusting a project you also accept that its `flake.lock` chooses which
+servers mise asks. Such a server, and any that it redirects to, sees your IP
+address, which file you ask for, and mise's version. mise tells them nothing
+else about you:
+
+- It uses HTTPS only and sends no credentials: no tokens, cookies or logins from
+  `.netrc`, even if you have some for that host. So private repositories don't
+  work. A URL with a login, or with a parameter that could be a token, is refused.
+- It refuses these addresses, also if a name or a redirect leads there:
+  - private, local and reserved ones, such as `127.0.0.1`, `192.168.0.1` or `fd00::1`
+  - your computer's own addresses, and all others in the address ranges of its
+    network interfaces, even if they are public. This includes VPN interfaces and
+    the address at the other end of a point-to-point connection. On Linux, mise can't
+    see the other end if your address also has a broadcast address.
+
+  Public addresses that your network reaches through a router or a VPN route,
+  without being in the range of one of your interfaces, look like any other public
+  address to mise. If it can't read the network interfaces, it doesn't connect.
+  No setting allows a refused address. If it is in the range of an interface, the
+  error names both.
+
+- Behind an HTTP proxy, mise can't see which address the proxy connects to. So
+  it then downloads only archives of a GitHub commit, as for `github:` inputs, and
+  releases from `releases.nixos.org`. Git inputs from GitHub never use the proxy.
+  If your computer can reach another host directly, add that host to `no_proxy`.
+  `mise nix lock` does use the proxy, and the proxy then decides what it reaches.
 
 #### Separate pins below a dependency {#separate-pins}
 
@@ -655,12 +751,51 @@ network therefore leave your terminal as it was. Commands that may not install
 missing tools, because [`auto_install`](/configuration/settings.html#auto_install)
 is off or because they run through a shim, behave like the prompt.
 
-**Code never runs on entry.** mise does nothing with the flake before you trust
-the project. The flake's `shellHook` does not run, and variables and functions
-that make programs load code, such as `BASH_ENV`, `PAGER`, and `LD_PRELOAD`, are
-left out. mise lists them when it prepares the shell and when you enter the
-project. To run the hook, ask for it for one command with
+**mise runs none of the flake's code on entry.** It does nothing with the flake
+before the project is trusted, and doesn't run the `shellHook`. It leaves out the
+variables and functions it knows to make programs load code, such as `BASH_ENV`, `PAGER`,
+and `LD_PRELOAD`, and applies any other. It lists what it left out when it prepares the
+shell and when you enter the project. The variables for libraries, explained next, are
+an exception: programs that you or your prompt start can load the shell's packages
+through them. To run the hook, ask for it for one command with
 [`mise exec --flake --hook`](#flake-layer).
+
+<span id="flake-libraries"></span>
+
+**Libraries of the shell's packages work.** With
+`packages = [ pkgs.python3 pkgs.python3Packages.requests ]`, `import requests`
+works in the shell. In a trusted project, mise sets `PYTHONPATH`, `PERL5LIB`,
+`RUBYLIB`, `GEM_PATH`, and `R_LIBS_SITE` if every directory in the variable is in a
+package of this shell. While you are in the shell, the variable replaces your own
+value, as with `--hook`.
+
+If one entry is anything else, such as a directory of the project, mise leaves the
+whole variable out and lists it, and only `--hook` sets it. mise checks this each time
+it sets the variable, and warns if one that it set before is left out now. An activated
+terminal keeps its value until the next prompt. A copy of project files
+in the Nix store, as in `PYTHONPATH = "${./src}"`, counts as a package of the shell, so
+your edits there show only after mise has prepared the shell again.
+
+::: warning
+Every Python, Perl, Ruby, and R program that starts in the shell looks in these
+packages first, not only the shell's own programs. That includes tools of your system and
+what your prompt runs. On Ubuntu, for example, even a mistyped command starts a
+Python program, `command-not-found`.
+
+- Such a program can load a module from the flake instead of its own, and can fail if
+  that one doesn't fit.
+- A package can have code that runs at every start: `sitecustomize` in Python,
+  `strict` in nearly every Perl program, and `rubygems` in Ruby.
+- A root shell that keeps these variables runs that code as root. `sudo` normally
+  removes them, but a container where you are root doesn't.
+
+:::
+
+Trust a project only if you would run its packages. `mise exec`, `mise run`,
+`mise install`, `mise watch`, and `mise daemons start`
+[trust the project themselves](/security.html#implicit-trust), without a question, and
+in CI every project is trusted. In [paranoid mode's `config` category](/paranoid.html#config),
+these variables need `--hook` even if every directory is in a package of the shell.
 
 `MISE_FLAKE` selects a shell for a whole terminal, whatever project you are in.
 It takes the same reference as `--flake` and, like it, goes
@@ -683,6 +818,9 @@ mise shell --unset --flake  # back to what the project selects
   in `runtime/i` of mise's [Nix folder](#private-store). A shell with one more package
   only adds that one and what it needs. `NIX_STORE` names the folder that holds
   these and the shell's other packages, such as those that mise built.
+- mise keeps each package as downloaded and a copy adapted to its folder. So on a file system
+  that can't share the unchanged files between them, such as ext4, a shell takes about twice the
+  size of its packages, which is often several gigabytes.
 - A prepared shell keeps its inputs on disk until its flake is gone or nothing
   used it for 30 days. If you prepare more shells than mise has room for, the
   ones that were prepared earlier can need another `mise install`.
@@ -695,6 +833,9 @@ mise shell --unset --flake  # back to what the project selects
 - A task with `sources` does not run again just because the shell changed, as
   with a tool that `mise.lock` updates. Add `flake.nix` and `flake.lock` to its
   `sources` if its outputs depend on the shell.
+- In a Git project, a flake has a folder only while a tracked file in it exists.
+  Commands notice when you delete the last one or bring it back, even if the folder
+  itself stays. The prompt does not.
 - Commands and tasks with [sandbox](/sandboxing.html) restrictions run without
   the shell, with a warning.
 
@@ -757,7 +898,8 @@ project's own tools and variables instead.
 
 By default, mise runs `stdenv` setup in the sandbox and skips the flake's
 `shellHook` (and drops shell-code variables such as `BASH_ENV` and mise trust
-variables such as `MISE_PARANOID`). To run `shellHook` on the host before your
+variables such as `MISE_PARANOID`). [Library paths](#flake-libraries) such as
+`PYTHONPATH` are set if they only name the shell's own packages. To run `shellHook` on the host before your
 command, pass `--hook` to `mise exec`:
 
 ```sh
@@ -911,7 +1053,8 @@ request, a wrong signature or certificate, or a damaged file is still an error,
 and `--no-build` never uses your own builds.
 
 Flake downloads honor the same [HTTP proxy settings](/faq.html#how-do-i-use-mise-with-http-proxies)
-as other mise downloads and verify each download against its pinned hash.
+as other mise downloads and verify each download against its pinned hash. Most
+inputs that are not GitHub archives [need a direct connection](#input-hosts).
 
 ## Store management {#store-management}
 
@@ -1005,7 +1148,7 @@ mise cleans up unused store data automatically in the background:
     `--out-link` to keep a build output; a printed path or a symlink you created
     or moved yourself is not tracked.
   - It removes up to 8 old local builds. mise keeps the sources, tools and
-    libraries of each local build, often hundreds of megabytes, and every change
+    libraries of each local build, often several gigabytes, and every change
     to a project makes another set. A set goes after 7 unused days if you have
     since used a build of the same package or shell from other sources, or if
     the project's folder is gone. While the project is there, the build you used
@@ -1145,6 +1288,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | Path too long / `prefix cannot fit`           | Set `MISE_NIX_ROOT` to a short private directory you own outside `/nix` and mise's directories (for example `/mise`).                                   |
 | Tool cannot find files in its own `share`     | Installs from mise 2026.12.20 and earlier link only `bin`. Run `mise install nix:<tool>` once to add the other folders. It doesn't reinstall.           |
 | `other users can write to` a folder           | A Nix store needs parent folders that only you or root can change. Run the `chmod` from the message, or use a folder elsewhere.                         |
+| No space left                                 | Run `mise nix store gc --now` to delete what nothing uses. It can't clean up a [`MISE_NIX_ROOT`](#private-store), so free space on its disk instead.    |
 | Cleanup removes nothing                       | Unused store objects stay for 7 days, and their cleanup doesn't work on every file system. See [Remove tools and reclaim space](#cleanup).              |
 | Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 4 GiB of memory).                                                    |
 | Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.                  |

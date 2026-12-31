@@ -788,6 +788,24 @@ which take precedence. A project's own `[settings.proxy]` in a pitchfork file
 is ignored. In pitchfork's LAN mode (`proxy.lan = true` or a `proxy.lan_ip`),
 the TLD is `local`.
 
+If something forwards port 443 to the proxy, such as the redirect
+`pitchfork proxy setup` installs for an unprivileged port, advertise that port
+in pitchfork's user config to leave the port out of these URLs:
+
+<!-- schema: skip -->
+
+```toml
+# ~/.config/pitchfork/config.toml
+[settings.proxy]
+enable = true
+port = 8443
+advertised_port = 443
+```
+
+LAN mode ignores `advertised_port`. Pitchfork needs a version with this setting
+to show the same URLs; see
+[its guide](https://pitchfork.jdx.dev/guides/port-management#advertised-port).
+
 Set the `PITCHFORK_PROXY_*` variables in your shell or in pitchfork's config
 files rather than in a project's `[env]`. One supervisor serves every project
 and reads them when it starts, so with a value from `[env]` mise can print an

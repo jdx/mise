@@ -45,7 +45,7 @@ pub struct UpgradePrsConfig {
     /// turn on auto-merge for the pull request of every group that does not set its own automerge
     #[serde(default)]
     pub automerge: bool,
-    /// also turn on auto-merge for the pull request of each breaking update that breaking = "separate" splits off, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review
+    /// also turn on auto-merge for pull requests with an update its provider calls breaking, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review
     #[serde(default)]
     pub automerge_breaking: bool,
     /// comment the release notes of the new versions on each pull request, copied from the GitHub releases of the tools and packages it updates; set to false to leave them out
@@ -196,7 +196,7 @@ pub struct UpgradePrGroup {
     /// write the exact version each tool resolves to, as `mise upgrade --bump --pin` does; implies bump for tools
     #[serde(default)]
     pub pin: bool,
-    /// "separate" opens a pull request of its own, on the <group branch>--<provider>/<package> branch, for each package update its provider calls breaking; tools are never split
+    /// "separate" opens a pull request of its own, on the <group branch>--<provider>/<package> branch, for each package update its provider calls breaking; "grouped" opens one for all of them, on the <group branch>--breaking branch; tools are never split
     #[serde(default)]
     pub breaking: Breaking,
     /// the directory, relative to the project of the config that declares [upgrade_prs], whose config and dependencies this group upgrades; its tools are those that config declares
@@ -222,9 +222,9 @@ pub struct UpgradePrGroup {
     pub verify: Option<String>,
     /// the first line of this group's commit message and its pull request's title; overrides upgrade_prs.commit_message
     pub commit_message: Option<String>,
-    /// turn on auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase, or on GitLab as the project is set up; a breaking update that breaking = "separate" splits off waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge
+    /// turn on auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase, or on GitLab as the project is set up; a pull request with an update its provider calls breaking waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge
     pub automerge: Option<bool>,
-    /// also turn on auto-merge for the pull request of each breaking update that breaking = "separate" splits off, when the group has automerge; overrides upgrade_prs.automerge_breaking
+    /// also turn on auto-merge for pull requests with an update its provider calls breaking, when the group has automerge; overrides upgrade_prs.automerge_breaking
     pub automerge_breaking: Option<bool>,
     /// globs of package names, keyed by dependency provider
     #[serde(flatten)]
@@ -334,7 +334,7 @@ impl ScheduleDay {
     }
 }
 
-/// whether a group's breaking package updates stay in its pull request or get one each
+/// whether a group's breaking package updates stay in its pull request, get one each, or share another one
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Breaking {
@@ -343,6 +343,37 @@ pub enum Breaking {
     Together,
     /// each breaking update gets a pull request of its own
     Separate,
+    /// the group's breaking updates share one pull request, apart from its other updates
+    Grouped,
+}
+
+/// `[upgrade_prs]` as a mise.toml has it. Every command loads the file, and only
+/// the ones that work on update pull requests need this table, so one written for
+/// a newer mise stops those and nothing else.
+#[derive(Debug, Clone)]
+pub struct UpgradePrsTable(Result<toml::Value, String>);
+
+impl<'de> Deserialize<'de> for UpgradePrsTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Some TOML does not fit a `toml::Value`, such as an integer over 64
+        // bits. The file is parsed already, so the keys after it are still read.
+        let value = toml::Value::deserialize(deserializer);
+        Ok(Self(value.map_err(|err| err.to_string())))
+    }
+}
+
+impl UpgradePrsTable {
+    /// The table, or what this mise cannot read in it.
+    pub fn read(&self) -> Result<UpgradePrsConfig, toml::de::Error> {
+        let value = self.0.as_ref().map_err(serde::de::Error::custom)?;
+        let mut config: UpgradePrsConfig = value.clone().try_into()?;
+        if config.extends.is_some()
+            && let toml::Value::Table(table) = value
+        {
+            config.written = table.clone();
+        }
+        Ok(config)
+    }
 }
 
 fn take_groups(table: &mut toml::Table) -> toml::Table {
@@ -422,6 +453,36 @@ mod tests {
         assert!(aube.bump);
         assert!(!aube.providers.contains_key("bump"));
         assert_eq!(config.groups["cargo"].breaking, Breaking::Separate);
+    }
+
+    #[test]
+    fn a_table_for_a_newer_mise_fails_only_when_read() {
+        #[derive(Deserialize)]
+        struct File {
+            upgrade_prs: UpgradePrsTable,
+        }
+        let read = |body: &str| toml::from_str::<File>(body).unwrap().upgrade_prs.read();
+        for (body, error) in [
+            ("[upgrade_prs]\nnot_a_key = 1", "unknown field `not_a_key`"),
+            (
+                "[upgrade_prs.groups.a]\nbreaking = \"later\"",
+                "unknown variant `later`",
+            ),
+            ("upgrade_prs = 1", "invalid type"),
+            ("[upgrade_prs]\na = 99999999999999999999", "integer"),
+            (
+                "[upgrade_prs]\na = { \"$__toml_private_datetime\" = \"none\" }",
+                "",
+            ),
+        ] {
+            let err = read(body).unwrap_err().to_string();
+            assert!(err.contains(error), "{err}");
+        }
+        let config = read("[upgrade_prs]\n[upgrade_prs.groups.b]\n[upgrade_prs.groups.a]").unwrap();
+        assert_eq!(config.groups.keys().collect::<Vec<_>>(), ["b", "a"]);
+        assert!(config.written.is_empty());
+        let config = read("[upgrade_prs]\nextends = \"x\"\nautomerge = false").unwrap();
+        assert!(config.written.contains_key("automerge"));
     }
 
     #[test]

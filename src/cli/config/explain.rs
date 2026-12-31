@@ -158,6 +158,11 @@ impl ConfigExplain {
 impl Explained {
     fn summary(&self) -> String {
         if !self.known {
+            let path: Vec<&str> = self.path.iter().map(String::as_str).collect();
+            if schema::is_task_only(&path) {
+                return "not accepted in task templates and defaults; set it on the task"
+                    .to_string();
+            }
             return match &self.suggestion {
                 Some(s) => format!("not a key mise reads; did you mean {s}?"),
                 None => "not a key mise reads".to_string(),
@@ -241,16 +246,20 @@ fn explain(path: &[String], line: usize, item: &Item, parent_value: &Written) ->
     let named = forms
         .iter()
         .any(|node| schema::direct_child(node, name).is_some());
-    let known = named || (fitted && accepts_any_key(&forms));
+    // A key the table turns off is still named by the schema it extends.
+    let forbidden = schema::is_forbidden(&segments);
+    let known = !forbidden && (named || (fitted && accepts_any_key(&forms)));
     // The nearest key those shapes name; another shape's key, or the key itself, is no fix.
-    let suggestion = (!known)
+    let suggestion = (!known && !schema::is_task_only(&segments))
         .then(|| {
             let keys = forms
                 .iter()
                 .filter_map(|node| node.get("properties").and_then(Value::as_object))
                 .flatten()
                 .filter(|(key, schema)| {
-                    key.as_str() != *name && !schema::is_deprecated(root, schema)
+                    key.as_str() != *name
+                        && !schema::is_deprecated(root, schema)
+                        && !schema::is_forbidden(&[parent, &[key.as_str()]].concat())
                 })
                 .map(|(key, _)| key.as_str());
             crate::fuzzy::nearest(name, keys)
@@ -285,6 +294,7 @@ fn explain(path: &[String], line: usize, item: &Item, parent_value: &Written) ->
                 .iter()
                 .find_map(|candidate| own_description(root, candidate))
         })
+        .filter(|_| !forbidden)
         .map(|d| d.lines().next().unwrap_or_default().to_string());
     // Deprecated as the shape the value fits says, so `script` in a hook is deprecated only
     // where the hook form it is in deprecates it.
@@ -305,7 +315,7 @@ fn explain(path: &[String], line: usize, item: &Item, parent_value: &Written) ->
         deprecated,
         known,
         suggestion,
-        described: named && !nodes.is_empty(),
+        described: named && !forbidden && !nodes.is_empty(),
     }
 }
 

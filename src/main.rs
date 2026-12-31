@@ -232,7 +232,8 @@ fn handle_err(err: Report) -> jdx_err::Result<()> {
     if exit::requested_exit_code(&err).is_some() {
         return Err(err);
     }
-    if err.is_broken_pipe() {
+    // Not `err.is_broken_pipe()`: a connection or a command that breaks a pipe is a failure.
+    if mise_util::output::is_output_closed(&err) {
         return Ok(());
     }
     if is_interrupted_io_error(&err) {

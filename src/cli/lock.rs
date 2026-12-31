@@ -932,6 +932,8 @@ struct LockSetup<'a> {
     /// Leave alone the lockfiles of config roots that set `tool_config.locked`:
     /// an install must not update them, as in locked mode.
     skip_tool_config_locked: bool,
+    /// See [`lockfile::generate::Retained::recheck`].
+    recheck: bool,
     config: &'a Arc<Config>,
     generate: bool,
     auto_prune: bool,
@@ -1379,6 +1381,9 @@ impl Lock {
             bail!("`mise lock --upgrade` cannot be combined with tool arguments");
         }
         self.reject_check_conflicts()?;
+        if self.check {
+            mise_util::output::ignore_closed();
+        }
         if self.sidecars {
             return self.list_sidecars(&config).await;
         }
@@ -1482,6 +1487,8 @@ impl Lock {
             not_checked_out,
             installed,
             skip_tool_config_locked: installed.is_some() && !mode.allow_locked(),
+            // Only `mise lock` and `mise upgrade` allow locked files to change.
+            recheck: mode.allow_locked(),
             config: &config,
             generate,
             auto_prune,
@@ -2260,6 +2267,7 @@ impl Lock {
                 .then_some(lockfile::CURRENT_LOCKFILE_VERSION),
             config: Some(run.setup.config),
             after_install: run.setup.installed.is_some(),
+            recheck: run.setup.recheck,
             not_known: Some(&run.not_known),
             refresh_rolling: self.bump,
         };

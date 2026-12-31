@@ -2,6 +2,7 @@
 export MISE_EXPERIMENTAL=1
 
 detect_platform
+github_has_no_repo example/example
 
 assert_fail "MISE_DISABLE_BACKENDS=github mise install github:example/example@1.0.0" "backend github is disabled by disable_backends"
 assert_fail "MISE_DISABLE_BACKENDS=github mise use -g github:example/example@1.0.0" "backend github is disabled by disable_backends"

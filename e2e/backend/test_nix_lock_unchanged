@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# A command that changes one tool does not evaluate nixpkgs again for the others in the lockfile.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64*) other=macos-arm64 ;;
+  linux-arm64* | macos-arm64) other=linux-x64 ;;
+  *) exit 0 ;;
+esac
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_LOCKFILE_MODE=generate MISE_NIX_INDEX=nixpkgs
+export MISE_LOCKFILE_PLATFORMS="$MISE_PLATFORM,$other"
+# Nothing here needs a network, and none is there.
+export HTTPS_PROXY="http://127.0.0.1:1" https_proxy="http://127.0.0.1:1"
+unset NO_PROXY no_proxy
+# The sandbox name is part of the path, which must be short on macOS.
+MISE_NIX_ROOT=$(dirname "$HOME")/n
+export MISE_NIX_ROOT
+
+nar="$PWD/source.nar"
+MISE_NIXPKGS_NAR_HASH="$(
+  python3 - "$nar" <<'PY'
+import base64, hashlib, sys
+from pathlib import Path
+
+module = """{ system, ... }:
+let
+  mk = name: version: derivation {
+    inherit name system;
+    builder = "/unused";
+  } // { inherit version; meta.mainProgram = name; };
+in {
+  one = mk "one" "1.0";
+  two = mk "two" "2.0";
+}"""
+nar = bytearray()
+for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
+              "default.nix", "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
+    data = token.encode()
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+Path(sys.argv[1]).write_bytes(nar)
+print("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+)"
+export MISE_NIXPKGS_NAR_HASH MISE_NIXPKGS_NAR="$nar"
+
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "1"
+"nix:one" = "1.0"
+"nix:two" = "2.0"
+TOML
+assert_succeed "mise lock"
+assert "grep -c '^nix_record = ' mise.lock" "4"
+cp mise.lock full.lock
+
+# Make up the installations, since real ones would have to be downloaded.
+for tool in one:1.0 two:2.0; do
+  slot="$MISE_DATA_DIR/installs/nix-${tool%:*}/${tool#*:}"
+  mkdir -p "$slot/bin" "$slot/.mise-nix"
+  awk -F'"' -v entry="nix:${tool%:*}\".\"platforms.$MISE_PLATFORM\"" '
+    /^\[/ { there = index($0, entry) }
+    there && /^nix_record/ { record = $2 }
+    there && /^checksum/ { checksum = $2 }
+    END { printf "%s\n%s", record, checksum }' mise.lock >"$slot/.mise-nix-record"
+done
+
+# Without the source, mise can't evaluate anything. It has no reason to, and says nothing.
+mv "$nar" gone.nar
+for command in "mise use dummy@2" "mise unuse dummy" "mise use dummy@1" "mise install dummy@2"; do
+  assert_succeed "$command >out 2>&1"
+  assert_not_contains "cat out" "nix:"
+  assert "grep '^nix_record' mise.lock" "$(grep '^nix_record' full.lock)"
+done
+assert_succeed "cmp full.lock mise.lock"
+# `mise lock` and `mise upgrade` still check every entry.
+assert_fail "mise lock"
+assert_succeed "cmp full.lock mise.lock"
+mv gone.nar "$nar"
+
+# without PATTERN: the full lockfile without the matching lines of nix:one for the other platform.
+without() {
+  awk -v entry="nix:one\".\"platforms.$other\"" -v drop="$1" '
+    /^\[/ { there = index($0, entry) }
+    !(there && $0 ~ drop)' full.lock
+}
+# An entry that lacks a platform or a part is completed, as it was.
+for missing in . '^nix_record' '^checksum'; do
+  without "$missing" >mise.lock
+  assert_fail "cmp -s full.lock mise.lock"
+  assert_succeed "mise use dummy@1"
+  assert "cat mise.lock" "$(cat full.lock)"
+done
+
+# A wrong record is no reason to change another tool, and no install accepts it. `mise lock` and
+# `mise upgrade` correct it.
+wrong() {
+  awk -v entry="nix:one\".\"platforms.$1\"" '
+    /^\[/ { there = index($0, entry) }
+    there && /^nix_record/ { gsub(/[0-9a-f]{64}/, "'"$(printf '%064d' 0)"'") }
+    { print }' full.lock
+}
+wrong "$other" >mise.lock
+cp mise.lock wrong.lock
+assert_fail "cmp -s full.lock mise.lock"
+assert_succeed "mise use dummy@1"
+assert_succeed "cmp wrong.lock mise.lock"
+assert_succeed "mise lock"
+assert_succeed "cmp full.lock mise.lock"
+sed 's/^dummy = .*/dummy = "latest"/' mise.toml >new.toml
+mv new.toml mise.toml
+cp wrong.lock mise.lock
+assert_succeed "mise uninstall dummy@2"
+assert_succeed "mise upgrade dummy"
+assert_contains "cat mise.lock" 'version = "2.0.0"'
+assert "grep '^nix_record' mise.lock" "$(grep '^nix_record' full.lock)"
+wrong "$MISE_PLATFORM" >mise.lock
+assert_fail_contains "mise install --locked --force nix:one" "mise.lock Nix record is missing or differs from the verified selection for nix:one@1.0 on $MISE_PLATFORM. To correct it, run \`mise lock nix:one\`"
+# That command does.
+assert_succeed "mise lock nix:one"
+assert_succeed "cmp full.lock mise.lock"
+
+# So does a plain `mise lock` after a merge that swapped the records of two tools, which
+# `mise use` of another tool does not notice.
+awk -F'"' '
+  /^\[/ { tool = $2; platform = $4 }
+  /^nix_record/ && NR == FNR { record[tool, platform] = $0; next }
+  NR == FNR { next }
+  /^nix_record/ { $0 = record[tool == "nix:one" ? "nix:two" : "nix:one", platform] }
+  { print }' full.lock full.lock >mise.lock
+cp mise.lock swapped.lock
+assert_fail "cmp -s full.lock mise.lock"
+assert_succeed "mise use dummy@1"
+assert_succeed "cmp swapped.lock mise.lock"
+assert_succeed "mise lock"
+assert_succeed "cmp full.lock mise.lock"
+
+# A request for another version is not answered by the old entry.
+cp full.lock mise.lock
+assert_fail_contains "mise use nix:one@3.0" "nix:one@3.0 is not available"
+assert_succeed "cmp full.lock mise.lock"

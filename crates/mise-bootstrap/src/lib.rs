@@ -9,5 +9,7 @@ mod resource;
 mod state;
 
 pub use plan::{BootstrapPlan, BootstrapPlanOutput, PlanSummary};
-pub use resource::{ResourceAction, ResourceId, ResourceOrigin, ResourcePlan, serialize_path};
+pub use resource::{
+    ON_CHANGE_KIND, ResourceAction, ResourceId, ResourceOrigin, ResourcePlan, serialize_path,
+};
 pub use state::{AccountState, ManagedFilePhase, ManagedState};

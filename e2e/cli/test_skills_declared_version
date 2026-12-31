@@ -2,6 +2,9 @@
 
 # A `[skills]` entry with `version` follows GitHub releases, and `mise outdated`
 # lists the skills an upgrade would move.
+use_saved_github_commits
+# The newest release as of this date, so that the commit it names is a saved one.
+export MISE_MINIMUM_RELEASE_AGE=2026-12-29
 skill=.agents/skills/registry-submission
 old=v2026.12.2
 
@@ -69,7 +72,7 @@ assert_contains "mise skills ls" "$old"
 unset MISE_LOCKFILE
 
 # adding the skill again replaces the entry, `version` included
-assert_succeed "mise skills add github:jdx/mise $skill"
+assert_succeed "env -u MISE_MINIMUM_RELEASE_AGE mise skills add github:jdx/mise $skill"
 assert_not_contains "cat mise.toml" "version"
 assert_succeed "mise skills ls"
 

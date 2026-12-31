@@ -321,7 +321,7 @@ impl TasksLs {
 
     fn display_name_only(&self, tasks: Vec<Task>) -> Result<()> {
         for t in tasks {
-            calm_io::stdoutln!("{}", t.display_name)?;
+            mise_util::stdoutln!("{}", t.display_name)?;
         }
         Ok(())
     }
@@ -344,7 +344,7 @@ impl TasksLs {
                     continue;
                 }
                 let name = name.replace(":", "\\:");
-                calm_io::stdoutln!("{name}:{description}")?;
+                mise_util::stdoutln!("{name}:{description}")?;
             }
         }
         Ok(())

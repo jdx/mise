@@ -544,6 +544,19 @@ explicit mise tasks such as `//apps/web:build`, in every project of the graph,
 every config root, and every project added by an override. They fill only
 fields that the task leaves unset.
 
+A default can also hold how the command runs. Here every stack's `compose` task
+gets the terminal, so `logs -f` and `exec -it` work, and flags such as `--help`
+reach `docker compose`:
+
+```toml
+[monorepo.task_defaults.compose]
+run = "docker compose"
+raw = true
+raw_args = true
+```
+
+A project whose task should not use the terminal sets `raw = false`.
+
 ### Task definition precedence
 
 mise resolves a task definition in two stages. First, an explicit project task

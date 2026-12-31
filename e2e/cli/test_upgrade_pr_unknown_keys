@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+
+# An `[upgrade_prs]` written for a newer mise stops the commands that work on
+# update pull requests, and no other command that loads the same mise.toml.
+
+export MISE_EXPERIMENTAL=1
+
+git init -q -b main
+for table in 'not_a_key = 1' 'not_a_key = 99999999999999999999' \
+  'not_a_key = { "$__toml_private_datetime" = "none" }' 'schedule = "yearly"' $'[upgrade_prs.groups.a]\nbreaking = "later"'; do
+  cat >mise.toml <<TOML
+[env]
+GREETING = "hello"
+
+[tasks.greet]
+run = 'echo "\$GREETING"'
+
+[upgrade_prs]
+$table
+TOML
+  assert "mise run -q greet" "hello"
+  assert_succeed "mise ls"
+  assert_not_contains "mise env 2>&1" "upgrade_prs"
+  for command in "upgrade --pr --dry-run" "generate github-action --upgrade-pr" "deps upgrade --pr"; do
+    assert_fail_contains "mise $command 2>&1" "cannot read [upgrade_prs] in"
+    assert_fail_contains "mise $command 2>&1" "it may need a newer mise"
+  done
+done
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" 'unknown variant `later`'
+
+echo "=== the global config's table is ignored, as it always is ==="
+mkdir -p ~/.config/mise
+printf '[upgrade_prs]\nnot_a_key = 1\n' >~/.config/mise/config.toml
+rm mise.toml
+assert_not_contains "mise upgrade --pr --dry-run 2>&1 || true" "cannot read [upgrade_prs]"

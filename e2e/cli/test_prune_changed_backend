@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# In the identity install layout, `mise prune` removes what a tool's previous backend
+# installed once nothing asks for that backend any more.
+# https://github.com/jdx/mise/issues/17947
+export MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity MISE_LOCKFILE=1
+
+plugins="$MISE_DATA_DIR/plugins"
+installs="$MISE_DATA_DIR/installs"
+global="$MISE_CONFIG_DIR/config.toml"
+for plugin in one two; do
+  mkdir -p "$plugins/$plugin/hooks"
+  printf 'PLUGIN = { name = "%s", version = "1.0.0" }\n' "$plugin" >"$plugins/$plugin/metadata.lua"
+  cat >"$plugins/$plugin/hooks/backend_list_versions.lua" <<'LUA'
+function PLUGIN:BackendListVersions(ctx)
+	return { versions = { "1.0.0" } }
+end
+LUA
+  cat >"$plugins/$plugin/hooks/backend_install.lua" <<'LUA'
+function PLUGIN:BackendInstall(ctx)
+	local file = io.open(ctx.install_path .. "/plugin", "w")
+	file:write(PLUGIN.name)
+	file:close()
+	return {}
+end
+LUA
+  cat >"$plugins/$plugin/hooks/backend_exec_env.lua" <<'LUA'
+function PLUGIN:BackendExecEnv(ctx)
+	return { env_vars = {} }
+end
+LUA
+done
+
+use_backend() {
+  printf '[tool_alias]\nmytool = "%s:tool"\n[tools]\nmytool = "1.0.0"\n' "$1" >"$global"
+}
+
+use_backend one
+assert "mise install"
+old="$(mise where mytool)"
+use_backend two
+assert "mise install --force mytool"
+new="$(mise where mytool)"
+[[ $old != "$new" ]] || fail "both backends installed into $old"
+assert "test -d '$old' && test -d '$new'"
+
+echo "=== mise installs ls says which backend each one came from ==="
+assert_matches "mise installs ls" "$(basename "$old") +mytool +one:tool +1.0.0"
+assert_matches "mise installs ls" "$(basename "$new") +mytool +two:tool +1.0.0"
+
+echo "=== the old installation is prunable, by any name it goes by ==="
+for args in "" "mytool" "one:tool"; do
+  assert_contains "mise prune $args --dry-run 2>&1" "one:tool@1.0.0 is prunable: no tracked config or tool stub requires one:tool"
+  assert_contains "mise prune $args --dry-run 2>&1" "$(basename "$old")"
+  assert_not_contains "mise prune $args --dry-run 2>&1" "$(basename "$new")"
+done
+assert_not_contains "mise prune dummy --dry-run 2>&1" "$(basename "$old")"
+assert "mise ls --prunable --json | jq -r '.[][].install_path'" "$old"
+
+echo "=== settings that exclude or hide the tool keep it ==="
+for setting in MISE_PRUNE_EXCLUDE=mytool MISE_PRUNE_EXCLUDE=one:tool MISE_DISABLE_TOOLS=mytool MISE_DISABLE_TOOLS=one:tool MISE_DISABLE_BACKENDS=one; do
+  assert_not_contains "env $setting mise prune --dry-run 2>&1" "$(basename "$old")"
+done
+
+echo "=== a project whose alias still names the old backend keeps it ==="
+mkdir aliased
+printf '[tool_alias]\nmytool = "one:tool"\n[tools]\nmytool = "1.0.0"\n' >aliased/mise.toml
+assert "mise trust aliased/mise.toml"
+assert "mise -C aliased where mytool" "$old"
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+rm -r aliased
+
+echo "=== so does a lockfile that pins it ==="
+mkdir locked
+echo 'tools.mytool = "1.0.0"' >locked/mise.toml
+printf '[[tools.mytool]]\nversion = "1.0.0"\nbackend = "one:tool"\n' >locked/mise.lock
+assert "mise trust locked/mise.toml"
+assert "mise -C locked ls"
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+rm -r locked
+
+echo "=== so does a project that only declares the plugin it came from ==="
+mkdir declares
+printf '[plugins]\n"vfox-backend:one" = "https://example.com/one"\n' >declares/mise.toml
+assert "mise trust declares/mise.toml"
+assert "mise -C declares ls"
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+rm -r declares
+assert_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+
+echo "=== a backend plugin that was uninstalled ==="
+mv "$plugins/one" one-plugin
+assert_contains "mise prune --dry-run 2>&1" "one:tool@1.0.0 is prunable"
+assert_not_contains "env MISE_DISABLE_BACKENDS=one mise prune --dry-run 2>&1" "$(basename "$old")"
+# what the tool is now does not change where the installation came from
+assert_contains "env MISE_BACKENDS_MYTOOL=two:tool mise prune --dry-run 2>&1" "one:tool@1.0.0 is prunable"
+assert_not_contains "env MISE_BACKENDS_MYTOOL=two:tool MISE_DISABLE_BACKENDS=one mise prune --dry-run 2>&1" "$(basename "$old")"
+# a project that still names it can use the installation once it has the plugin again
+mkdir names
+printf '[tools]\n"one:tool" = "1.0.0"\n' >names/mise.toml
+assert "mise trust names/mise.toml"
+mise -C names ls || true
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+printf '[tool_alias]\nmytool = "one:tool"\n[tools]\nmytool = "1.0.0"\n' >names/mise.toml
+assert "mise trust names/mise.toml"
+mise -C names ls || true
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+rm -r names
+
+echo "=== prune removes it and leaves the current one ==="
+assert "mise prune --yes"
+assert_fail "test -e '$old'"
+assert "mise where mytool" "$new"
+assert "cat '$new/plugin'" "two"
+assert "mise installs ls --json | jq length" "1"
+
+echo "=== a tool whose plugin was uninstalled ==="
+cp -RL "$plugins/dummy" "$plugins/jq"
+assert "mise install jq@1.1.0"
+old="$(mise where jq@1.1.0)"
+rm -r "$plugins/jq"
+# what an install from the registry's backend does to the version link
+rm "$installs/jq/1.1.0"
+assert_contains "mise prune --dry-run 2>&1" "asdf:jq@1.1.0 is prunable"
+
+# a project that declares the plugin still gets jq from it
+mkdir declares
+printf '[plugins]\njq = "https://example.com/asdf-jq"\n' >declares/mise.toml
+assert "mise trust declares/mise.toml"
+assert "mise -C declares ls"
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+rm -r declares
+assert "mise prune --yes"
+assert_fail "test -e '$old'"
+
+echo "=== the uninstall hook of a plugin that is still there runs ==="
+cp -RL "$plugins/dummy" "$plugins/jq"
+cat >"$plugins/jq/bin/uninstall" <<'SH'
+#!/usr/bin/env bash
+echo "$ASDF_INSTALL_VERSION" >"$HOME/uninstalled"
+rm -rf "$ASDF_INSTALL_PATH"
+SH
+chmod +x "$plugins/jq/bin/uninstall"
+assert "mise install jq@1.1.0"
+old="$(mise where jq@1.1.0)"
+printf '[tool_alias]\njq = "two:tool"\n' >"$global"
+rm "$installs/jq/1.1.0"
+assert "mise prune --yes"
+assert_fail "test -e '$old'"
+assert "cat '$HOME/uninstalled'" "1.1.0"
+
+echo "=== a tracked stub keeps its installation when the plugin is gone ==="
+mv one-plugin "$plugins/one"
+printf '#!/usr/bin/env -S mise tool-stub\ntool = "one:tool"\nversion = "1.0.0"\nbin = "plugin"\n' >stub
+chmod +x stub
+# it has nothing to run, but installs the tool and is tracked
+assert_fail "mise tool-stub ./stub" "does not have an executable named 'plugin'"
+stub_dir="$(mise installs ls --json | jq -r '.[] | select(.backend == "one:tool") | .dir')"
+assert "test -d '$stub_dir'"
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$stub_dir")"
+mv "$plugins/one" one-plugin
+assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$stub_dir")"
+
+echo "=== a runtime that a kept tool is bound to ==="
+mv one-plugin "$plugins/one"
+rm stub
+# leave nothing from above that the hook below would run for
+: >"$global"
+assert "mise prune --yes"
+assert "mise installs ls --json | jq length" "0"
+# notes a runtime that is removed before the tool that runs on it
+cat >"$plugins/one/hooks/backend_uninstall.lua" <<'LUA'
+function PLUGIN:BackendUninstall(ctx)
+	local home = os.getenv("HOME")
+	io.open(home .. "/hook-ran", "w"):close()
+	if io.open(home .. "/bound/marker") then
+		io.open(home .. "/too-early", "w"):close()
+	end
+	return {}
+end
+LUA
+# nothing about `py` and its backend's `org/cpython` says that it is a Python
+for name in node ruby python py; do
+  runtime="${name/%py/python}"
+  tool="${name/%py/org/cpython}"
+  printf '[tool_alias]\n%s = "one:%s"\n[tools]\n%s = "1.0.0"\n' "$name" "$tool" "$name" >"$global"
+  assert "mise install"
+  old="$(mise where "$name")"
+  # a tool in the default layout that runs on it
+  if [[ $runtime == node ]]; then
+    bound="$installs/npm-bound"
+    mkdir -p "$bound/1.0.0"
+    printf 'short = "npm:bound"\nfull = "npm:bound"\n' >"$bound/.mise.backend.toml"
+    printf '{"request":"1.0.0","version":"1.0.0","node":"%s"}' "$old/plugin" >"$bound/1.0.0/.mise-node.json"
+  elif [[ $runtime == python ]]; then
+    bound="$installs/pypi-bound"
+    mkdir -p "$bound/1.0.0/.mise-uv"
+    printf 'short = "pypi:bound"\nfull = "pypi:bound"\n' >"$bound/.mise.backend.toml"
+    printf '["%s","system:python:1.0.0:test"]' "$old/plugin" >"$bound/1.0.0/.mise-uv/python.json"
+  else
+    bound="$installs/gem-bound"
+    mkdir -p "$bound/1.0.0/libexec/bin"
+    printf 'short = "gem:bound"\nfull = "gem:bound"\n' >"$bound/.mise.backend.toml"
+    ln -s "$old/plugin" "$bound/1.0.0/libexec/bin/ruby"
+  fi
+  printf '[tool_alias]\n%s = "two:%s"\n[tools]\n%s = "1.0.0"\n' "$name" "$tool" "$name" >"$global"
+  assert "mise install"
+  exclude="MISE_PRUNE_EXCLUDE=npm:bound,gem:bound,pypi:bound"
+  assert_not_contains "$exclude mise prune --dry-run 2>&1" "$(basename "$old")"
+  if [[ $runtime == python ]]; then
+    # which Python it runs on is unknown, so every one stays
+    receipt="$bound/1.0.0/.mise-uv/python.json"
+    mv "$receipt" receipt.bak
+    echo 'not a receipt' >"$receipt"
+    assert_not_contains "$exclude mise prune --dry-run 2>&1" "$(basename "$old")"
+    mv receipt.bak "$receipt"
+  fi
+  # it goes together with the tool
+  assert_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+  touch "$bound/1.0.0/marker"
+  ln -sfn "$bound/1.0.0" "$HOME/bound"
+  rm -f "$HOME/hook-ran"
+  assert "mise prune --yes"
+  assert_fail "test -e '$old'"
+  assert_fail "test -e '$bound/1.0.0'"
+  assert "test -e '$HOME/hook-ran'"
+  assert_fail "test -e '$HOME/too-early'"
+done
+
+echo "=== a runtime that is still listed goes after what runs on it ==="
+for tool in one:python py; do
+  printf '[tool_alias]\npy = "one:org/cpython"\n[tools]\n"%s" = "1.0.0"\n' "$tool" >"$global"
+  assert "mise install"
+  old="$(mise where "$tool")"
+  bound="$installs/pypi-bound"
+  mkdir -p "$bound/1.0.0/.mise-uv"
+  printf 'short = "pypi:bound"\nfull = "pypi:bound"\n' >"$bound/.mise.backend.toml"
+  printf '["%s","system:python:1.0.0:test"]' "$old/plugin" >"$bound/1.0.0/.mise-uv/python.json"
+  touch "$bound/1.0.0/marker"
+  ln -sfn "$bound/1.0.0" "$HOME/bound"
+  printf '[tool_alias]\npy = "one:org/cpython"\n' >"$global"
+  rm -f "$HOME/hook-ran"
+  assert "mise prune --yes"
+  assert_fail "test -e '$old'"
+  assert_fail "test -e '$bound/1.0.0'"
+  assert "test -e '$HOME/hook-ran'"
+  assert_fail "test -e '$HOME/too-early'"
+done

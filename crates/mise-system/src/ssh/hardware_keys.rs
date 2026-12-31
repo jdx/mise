@@ -435,7 +435,7 @@ mod account {
         let plan: Plan = serde_json::from_reader(std::io::stdin().lock())?;
         validate_name(&plan.name)?;
         let result = run_plan(&plan).map_err(|error| format!("{error:#}"));
-        calm_io::stdoutln!("{}", serde_json::to_string(&Reply { result })?)?;
+        mise_util::stdoutln!("{}", serde_json::to_string(&Reply { result })?)?;
         Ok(())
     }
 

@@ -12,8 +12,10 @@
 //! A group with `breaking = "separate"` opens a pull request of its own for
 //! each package update its provider calls breaking, on the group's branch
 //! followed by `--`, the provider, `/` and the package. No group's branch has a
-//! `--` in the group name, so these branches are the group's alone. Tools are
-//! never split: which tool version is a breaking one is the backend's business.
+//! `--` in the group name, so these branches are the group's alone. With
+//! `breaking = "grouped"` they share one, on the group's branch followed by
+//! `--breaking`. Tools are never split: which tool version is a breaking one is
+//! the backend's business.
 //!
 //! On a day that a group's `schedule` leaves out, it takes only packages with an
 //! advisory that a release fixes, on a branch of its own: the group's, followed by
@@ -445,7 +447,7 @@ pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
             );
             return None;
         }
-        Some(Declared {
+        Some(table.map(|table| Declared {
             root: spelled_project(path),
             built_in: false,
             default_age: false,
@@ -460,9 +462,9 @@ pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
             rebase_boxes: vec![],
             only_security: false,
             inherited: false,
-        })
+        }))
     });
-    let Some(mut declared) = closest else {
+    let Some(mut declared) = closest.transpose()? else {
         return Ok(None);
     };
     Box::pin(declared.extend()).await?;
@@ -482,14 +484,14 @@ pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
 /// Whether the closest project config wants release notes on its pull
 /// requests, for `mise deps upgrade --pr`, which does not read the file that
 /// config extends.
-pub(super) fn release_notes(config: &Config) -> bool {
-    config
+pub(super) fn release_notes(config: &Config) -> Result<bool> {
+    let table = config
         .config_files
         .values()
         .filter(|cf| !crate::config::is_global_config(cf.get_path()))
         .find_map(|cf| cf.upgrade_prs_config())
-        .unwrap_or_default()
-        .release_notes()
+        .transpose()?;
+    Ok(table.unwrap_or_default().release_notes())
 }
 
 /// The `[upgrade_prs]` a parent run handed to this one with `--upgrade-prs-json`.
@@ -1015,9 +1017,9 @@ fn update_ids(packages: &[Package]) -> Vec<(String, bool)> {
 /// depends on nothing but the two names, so it stays the same from run to run.
 fn split_branch(branch: &str, provider: &str, package: &str) -> String {
     let mut key = branch_key(provider);
-    if key == SECURITY {
-        // The group's branch for advisories is named this, and git takes no branch
-        // below another.
+    if key == SECURITY || key == BREAKING {
+        // The group's branches for advisories and for all its breaking updates are
+        // named these, and git takes no branch below another.
         key = format!(
             "{key}-{}",
             &mise_util::hash::hash_sha256_to_str(provider)[..8]
@@ -1028,6 +1030,9 @@ fn split_branch(branch: &str, provider: &str, package: &str) -> String {
 
 /// What follows a group's branch, and `--`, in the one for its advisories.
 const SECURITY: &str = "security";
+
+/// What follows a group's branch, and `--`, in the one its breaking updates share.
+const BREAKING: &str = "breaking";
 
 /// The branch of `group_branch`'s updates for advisories.
 fn security_branch(group_branch: &str) -> String {
@@ -1079,8 +1084,11 @@ fn split_breaking(branch: &str, breaking: Breaking, packages: &[Package]) -> Spl
     let mut split = Split::default();
     for package in packages {
         let pair = (package.provider.clone(), package.name.clone());
-        if breaking == Breaking::Separate && package.breaking {
-            let key = split_branch(branch, &pair.0, &pair.1);
+        if breaking != Breaking::Together && package.breaking {
+            let key = match breaking {
+                Breaking::Grouped => format!("{branch}--{BREAKING}"),
+                _ => split_branch(branch, &pair.0, &pair.1),
+            };
             let entry = split.separate.entry(key).or_default();
             if !entry.contains(&pair) {
                 entry.push(pair);
@@ -1105,7 +1113,7 @@ fn split_breaking(branch: &str, breaking: Breaking, packages: &[Package]) -> Spl
     split
 }
 
-/// One pull request: a group's, or one of its breaking updates.
+/// One pull request: a group's, or one for its breaking updates.
 struct Job {
     branch: String,
     title: Option<String>,
@@ -2374,7 +2382,7 @@ async fn plan_group(
     // A group that separates breaking updates keeps them apart when it
     // applies, too: its own pull request takes no breaking change, and a
     // split only a breaking one.
-    let separate = group.breaking == Breaking::Separate;
+    let separate = group.breaking != Breaking::Together;
     let request = |provider: &str, selection: Selection, breaking: bool| Request {
         provider: provider.to_string(),
         selection,
@@ -2495,16 +2503,13 @@ async fn plan_group(
                 packages: vec![],
                 upgrades: Default::default(),
             });
-            for (provider, package) in packages {
-                let plan = deps_upgrade::group::plan(&request(
-                    &provider,
-                    Selection::Only(vec![package.clone()]),
-                    true,
-                ))
-                .await?;
-                job.packages.extend(plan.packages);
-                job.upgrades.extend(plan.upgrades)?;
-            }
+            // Those that share a pull request are planned together, since one can
+            // need another to move with it.
+            let names = packages.into_iter().map(|(_, name)| name).collect();
+            let plan =
+                deps_upgrade::group::plan(&request(provider, Selection::Only(names), true)).await?;
+            job.packages.extend(plan.packages);
+            job.upgrades.extend(plan.upgrades)?;
         }
     }
     let resolved = is_checked && !has_rest;
@@ -2746,12 +2751,14 @@ async fn publish_job(
         .filter(|rebase| rebase.branch == job.branch)
         .map(|rebase| rebase.asked());
     let rebases = rebase.is_some();
-    // A breaking update split off has a branch of its own.
+    // The branches split off are for breaking updates, also one that a run no longer
+    // plans. On the group's own, what it publishes decides.
     let own = group_branch(ctx.config, name);
+    let automerge_breaking = ctx.config.automerge_breaking(group);
     let automerge = if job.branch == own || job.branch == security_branch(&own) {
         ctx.config.automerge(group)
     } else {
-        ctx.config.automerge_breaking(group)
+        automerge_breaking
     };
     let only = ctx
         .conflicting
@@ -2788,6 +2795,7 @@ async fn publish_job(
             false => Default::default(),
         },
         automerge,
+        automerge_breaking,
         release_notes: Some(ctx.config.release_notes()),
     };
     if !tools {
@@ -3988,6 +3996,37 @@ mod tests {
             split_breaking("mise/upgrade-cargo", Breaking::Together, &packages);
         assert!(separate.is_empty());
         assert_eq!(together["cargo"], ["serde", "tokio"]);
+    }
+
+    #[test]
+    fn grouped_puts_every_breaking_package_on_one_branch() {
+        let packages = [
+            package("cargo", "serde", false),
+            package("cargo", "sigstore-types", true),
+            package("cargo", "sigstore-verify", true),
+        ];
+        let group = "mise/upgrade-deps";
+        let Split { separate, together } = split_breaking(group, Breaking::Grouped, &packages);
+        assert_eq!(
+            separate.keys().collect_vec(),
+            ["mise/upgrade-deps--breaking"]
+        );
+        assert_eq!(separate[0].len(), 2);
+        assert_eq!(together["cargo"], ["serde"]);
+        // Git takes no branch below it, such as a provider of that name would get.
+        let custom = split_branch(group, BREAKING, "vite");
+        assert!(
+            !custom.starts_with("mise/upgrade-deps--breaking/"),
+            "{custom}"
+        );
+        // The one for advisories is still one for advisories.
+        let own = security_branch(group);
+        let Split { separate, .. } = split_breaking(&own, Breaking::Grouped, &packages);
+        assert!(
+            separate
+                .keys()
+                .all(|branch| is_security_branch(group, branch))
+        );
     }
 
     #[test]

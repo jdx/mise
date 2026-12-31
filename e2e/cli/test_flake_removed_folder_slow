@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+
+# A flake in Git has a folder only while a tracked file in it exists. The folder itself can
+# stay on disk, empty or with other files, so a prepared shell can't go by that.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: a flake shell needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="$PWD/project"
+# The store path must stay short.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+
+mkdir project
+cd project || exit
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+shells=$(
+  cat <<'NIX'
+        exists = pkgs.mkShell { SAYS = if builtins.pathExists ./dir then "yes" else "no"; };
+        nested = pkgs.mkShell { SAYS = if builtins.pathExists ./deep/er then "yes" else "no"; };
+        link = pkgs.mkShell { SAYS = if builtins.pathExists "${toString ./link}/" then "yes" else "no"; };
+        type = pkgs.mkShell { SAYS = if builtins.pathExists ./dir then builtins.readFileType ./dir else "none"; };
+        listed = pkgs.mkShell { SAYS = if (builtins.readDir ./.) ? dir then "yes" else "no"; };
+        imported = pkgs.mkShell { SAYS = if builtins.pathExists ./dir then import ./dir else "none"; };
+        other = pkgs.mkShell { SAYS = if builtins.pathExists ./untracked then "yes" else "no"; };
+NIX
+)
+awk -v shells="$shells" '{ print } /devShells\..* = \{/ { print shells }' flake.nix >../flake.nix
+cp ../flake.nix flake.nix
+mkdir -p dir deep/er untracked
+echo '"imported"' >dir/default.nix
+echo x >deep/er/x
+echo y >deep/y
+echo x >untracked/x
+ln -s dir link
+git add flake.nix dir deep link
+git -c user.name=e2e -c user.email=e2e@example.invalid commit -qm shells
+echo log >dir/build.log
+
+says() { assert "MISE_FLAKE=.#$1 mise x -- printenv SAYS" "$2"; }
+there() {
+  says exists yes
+  says nested yes
+  says link yes
+  says type directory
+  says listed yes
+  says imported imported
+  says other no
+}
+gone() {
+  says exists no
+  says nested no
+  says link no
+  says type none
+  says listed no
+  says imported none
+  says other no
+}
+prepare() {
+  for shell in exists nested link type listed imported other; do
+    assert_succeed "MISE_FLAKE=.#$shell mise install"
+  done
+}
+prepare
+there
+rm dir/default.nix deep/er/x
+gone
+# In the other direction from what `mise install` prepared.
+prepare
+git checkout -q dir deep
+there
+
+# Nothing that these depend on changed, so there is no evaluation.
+rm deep/y
+echo more >>dir/build.log
+assert_not_contains "MISE_DEBUG=1 MISE_FLAKE=.#exists mise x -- true 2>&1" "flake evaluation"
+says nested yes
+
+# A file in place of the folder, and a folder with a file that Git tracks from now on.
+rm -r dir
+echo file >dir
+says exists no
+rm dir
+git checkout -q dir
+says exists yes
+git add untracked
+says other yes

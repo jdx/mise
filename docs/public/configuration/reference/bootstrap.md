@@ -23,7 +23,9 @@ machine-global bootstrapping (system packages, repos, macOS defaults, launchd ag
 - `bootstrap.files.<key>.state` (`string`): present creates or updates the file; absent removes it whatever its content. Choices: `"present"`, `"absent"`.
 - `bootstrap.files.<key>.replace` (`boolean`): replace a path of another type at the target, such as an empty directory; requires source or content. Default: `false`.
 - `bootstrap.files.<key>.notify` (`string[]`): system services declared in [bootstrap.services] to reload or restart when mise changes this file.
-- `bootstrap.files.<key>.on_change` (`string | string[]`): command or commands to run after mise changes this file; a command that has not succeeded runs again on the next apply.
+- `bootstrap.files.<key>.on_change` (`string | string[] | table`): command or commands to run after mise changes this file; a command that has not succeeded runs again on the next apply.
+- `bootstrap.files.<key>.on_change.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
+- `bootstrap.files.<key>.on_change.run_as` (`"root"`): account the commands run as; without it, they run as the user running mise.
 - `bootstrap.files.<key>.os` (`string | string[]`): OS or OS/arch selectors; entries on other platforms are skipped.
 - `bootstrap.files.<key>.permissions` (`string`): the same as mode, under the name [dotfiles] uses; set only one of the two.
 - `bootstrap.directories` (`table`): Managed system directories keyed by absolute target path.
@@ -37,7 +39,9 @@ machine-global bootstrapping (system packages, repos, macOS defaults, launchd ag
 - `bootstrap.directories.<key>.recursive` (`boolean`): with state = "absent", delete the directory and everything in it. Default: `false`.
 - `bootstrap.directories.<key>.replace` (`boolean`): replace a path of another type at the target, such as a file. Default: `false`.
 - `bootstrap.directories.<key>.notify` (`string[]`): system services declared in [bootstrap.services] to reload or restart when mise changes this directory.
-- `bootstrap.directories.<key>.on_change` (`string | string[]`): command or commands to run after mise changes this directory; a command that has not succeeded runs again on the next apply.
+- `bootstrap.directories.<key>.on_change` (`string | string[] | table`): command or commands to run after mise changes this directory; a command that has not succeeded runs again on the next apply.
+- `bootstrap.directories.<key>.on_change.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
+- `bootstrap.directories.<key>.on_change.run_as` (`"root"`): account the commands run as; without it, they run as the user running mise.
 - `bootstrap.directories.<key>.os` (`string | string[]`): OS or OS/arch selectors; entries on other platforms are skipped.
 - `bootstrap.directories.<key>.permissions` (`string`): the same as mode, under the name [dotfiles] uses; set only one of the two.
 - `bootstrap.dotfile_groups` (`string[]`): the dotfile groups this machine applies; when unset, every group applies. Entries without a group always apply, and a more local config's list replaces the others.
@@ -412,7 +416,7 @@ Compose commands, each in the variable its `env` names.
 - `bootstrap.hooks.pre-packages.run` (`string | string[]`): shell command or commands to run in order, with the default inline shell; Tera templates are rendered first.
 - `bootstrap.hooks.pre-packages.run_windows` (`string | string[]`): shell command or commands to run instead of `run` on Windows; set alone, the hook does nothing on other platforms.
 - `bootstrap.hooks.pre-packages.description` (`string`): what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command.
-- `bootstrap.hooks.pre-packages.run_as` (`"bootstrap-user"`): account the hook runs as when root runs `mise bootstrap`; without it, the hook runs as root there.
+- `bootstrap.hooks.pre-packages.run_as` (`"bootstrap-user" | "root"`): account the hook runs as; without it, the hook runs as the user running mise.
 - `bootstrap.hooks.pre_packages` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
 - `bootstrap.hooks.post-packages` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.
 - `bootstrap.hooks.post_packages` (`string | string[] | table`): command or commands to run for a bootstrap phase. Same keys as `bootstrap.hooks.pre-packages`.

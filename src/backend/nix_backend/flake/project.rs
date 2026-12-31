@@ -20,9 +20,8 @@ pub(super) struct Project {
     pub(super) flake_dir: PathBuf,
     /// Selected with `path:`, so Git does not decide what is in the source.
     pub(super) explicit_path: bool,
-    /// What the Git index has, itself or as a directory.
-    indexed: Option<BTreeSet<PathBuf>>,
-    /// [Self::indexed] without files missing from the worktree.
+    /// What the Git index has and the worktree too. A directory is there only
+    /// for a tracked file in it.
     tracked: Option<BTreeSet<PathBuf>>,
     pub(super) gitlinks: BTreeSet<PathBuf>,
     replaced_gitlink: bool,
@@ -156,7 +155,6 @@ impl Project {
             root,
             flake_dir: PathBuf::new(),
             explicit_path,
-            indexed: None,
             tracked: None,
             gitlinks: BTreeSet::new(),
             replaced_gitlink: false,
@@ -187,21 +185,19 @@ impl Project {
 
         let mut replaced_gitlink = false;
         let mut gitlinks = BTreeSet::new();
-        let mut indexed = BTreeSet::new();
         let mut tracked = BTreeSet::new();
         for entry in index.entries() {
             let bytes: &[u8] = entry.path(&index).as_ref();
             let relative = index_path(root, bytes)?;
             let gitlink = entry.mode == gix::index::entry::Mode::COMMIT;
             let kind = worktree_kind(root, relative)?;
-            indexed.extend(relative.ancestors().map(Path::to_owned));
             if gitlink {
                 gitlinks.insert(relative.to_owned());
                 // A missing checkout is normal. A file or symlink replacing the
                 // gitlink dirties the revision but still archives as an empty dir.
                 replaced_gitlink |= kind.is_some_and(|kind| !kind.is_dir());
             }
-            if kind.is_some_and(|kind| gitlink || kind.is_file() || kind.is_symlink()) {
+            if is_in_source(gitlink, kind) {
                 tracked.extend(relative.ancestors().map(Path::to_owned));
             }
         }
@@ -215,7 +211,6 @@ impl Project {
             root: root.to_owned(),
             flake_dir,
             explicit_path: false,
-            indexed: Some(indexed),
             tracked: Some(tracked),
             gitlinks,
             replaced_gitlink,
@@ -247,11 +242,13 @@ impl Project {
         }
     }
 
-    /// [index_digest] of the index this project was read from.
-    pub(super) fn index_digest<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Option<String> {
-        self.indexed
-            .as_ref()
-            .map(|indexed| digest_of(paths, |path| indexed.contains(path)))
+    /// [tracked_digest] of the source that this project selects.
+    pub(super) fn tracked_digest<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a str>,
+    ) -> Option<String> {
+        self.tracked.as_ref()?;
+        digest_of(paths, |path| Ok(self.includes(path))).ok()
     }
 
     /// Query a source-relative entry during a walk that does not follow symlinks.
@@ -262,29 +259,81 @@ impl Project {
     }
 }
 
-/// A digest of which `paths` the Git index at `root` has, itself or as a
-/// directory. None if it cannot be read.
-pub(super) fn index_digest<'a>(
+/// A digest of which `paths` the source of a flake in the Git worktree `root`
+/// has now, as [Project::includes] says it. The file system alone does not tell:
+/// a file can be untracked, and a directory can outlive the tracked files in it.
+/// None if that cannot be read.
+pub(super) fn tracked_digest<'a>(
     root: &Path,
     paths: impl Iterator<Item = &'a str>,
 ) -> Option<String> {
     let repo = gix::open_opts(root, gix::open::Options::isolated()).ok()?;
     let index = repo.index_or_empty().ok()?;
-    let mut tracked = BTreeSet::new();
-    for entry in index.entries() {
-        let path: &[u8] = entry.path(&index).as_ref();
-        tracked.extend(Path::new(OsStr::from_bytes(path)).ancestors());
-    }
-    Some(digest_of(paths, |path| tracked.contains(path)))
+    digest_of(paths, |path| is_tracked(root, &index, path)).ok()
 }
 
-fn digest_of<'a>(paths: impl Iterator<Item = &'a str>, includes: impl Fn(&Path) -> bool) -> String {
-    let mut sha = Sha256::new();
+/// Whether the source has `path`: it is in the index or above something in it,
+/// and that is in the worktree too. The entries are in the order of their bytes,
+/// so those below a directory follow each other, and mostly the first is there.
+fn is_tracked(root: &Path, index: &gix::index::State, path: &Path) -> Result<bool> {
+    let entries = index.entries();
+    let name = |entry: &gix::index::Entry| -> &[u8] { entry.path(index) };
+    let from = |start: &[u8]| {
+        let at = entries.partition_point(|entry| name(entry) < start);
+        &entries[at..]
+    };
+    let is_there = |entry: &gix::index::Entry| -> Result<bool> {
+        let path = Path::new(OsStr::from_bytes(name(entry)));
+        let gitlink = entry.mode == gix::index::entry::Mode::COMMIT;
+        Ok(is_in_source(gitlink, worktree_kind(root, path)?))
+    };
+    let mut below = path.as_os_str().as_bytes().to_vec();
+    // In a merge conflict, the index can have a path several times, and also one
+    // below it. Any of them counts, as in [Project::tracked].
+    for entry in from(&below) {
+        if name(entry) != below {
+            break;
+        }
+        if is_there(entry)? {
+            return Ok(true);
+        }
+    }
+    // Without the directory itself, there is no need to look for each file.
+    if !below.is_empty() {
+        if !worktree_kind(root, path)?.is_some_and(|kind| kind.is_dir()) {
+            return Ok(false);
+        }
+        below.push(b'/');
+    }
+    for entry in from(&below) {
+        if !name(entry).starts_with(&below) {
+            break;
+        }
+        if is_there(entry)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether an entry of the index is in the source, given what the worktree has
+/// in its place.
+fn is_in_source(gitlink: bool, kind: Option<FileType>) -> bool {
+    kind.is_some_and(|kind| gitlink || kind.is_file() || kind.is_symlink())
+}
+
+fn digest_of<'a>(
+    paths: impl Iterator<Item = &'a str>,
+    includes: impl Fn(&Path) -> Result<bool>,
+) -> Result<String> {
+    // Before 2, a directory counted while the index had a file in it, whether or not
+    // that file was still there. A record with such a digest is not to be trusted.
+    let mut sha = Sha256::new_with_prefix("tracked 2\0");
     for path in paths {
         sha.update(path.as_bytes());
-        sha.update([0, u8::from(includes(Path::new(path)))]);
+        sha.update([0, u8::from(includes(Path::new(path))?)]);
     }
-    hex::encode(sha.finalize())
+    Ok(hex::encode(sha.finalize()))
 }
 
 fn index_path<'a>(root: &Path, bytes: &'a [u8]) -> Result<&'a Path> {
@@ -386,6 +435,159 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         Ok(())
+    }
+
+    /// The index has a path once for each side of a merge conflict, and can have a file
+    /// and a directory of the same name.
+    #[test]
+    fn a_merge_conflict_does_not_change_what_a_record_compares() -> Result<()> {
+        use gix::index::entry::{Flags, Mode, Stage};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        git(&root, &["init", "-q"])?;
+        let hash = gix::hash::Kind::Sha1;
+        let mut state = gix::index::State::new(hash);
+        for (path, stage, mode) in [
+            ("both", Stage::Base, Mode::FILE),
+            ("both", Stage::Ours, Mode::FILE),
+            ("both", Stage::Theirs, Mode::FILE),
+            ("flake.nix", Stage::Unconflicted, Mode::FILE),
+            ("module", Stage::Ours, Mode::FILE),
+            ("module", Stage::Theirs, Mode::COMMIT),
+            ("p", Stage::Ours, Mode::FILE),
+            ("p/x", Stage::Theirs, Mode::FILE),
+        ] {
+            let flags = Flags::from_stage(stage);
+            let (stat, id) = (Default::default(), hash.empty_blob());
+            state.dangerously_push_entry(stat, id, flags, mode, path.into());
+        }
+        state.sort_entries();
+        gix::index::File::from_state(state, root.join(".git/index"))
+            .write(Default::default(), Default::default())?;
+        fs::write(root.join("flake.nix"), "{}")?;
+        fs::write(root.join("both"), "")?;
+        fs::create_dir(root.join("module"))?;
+        fs::create_dir(root.join("p"))?;
+        fs::write(root.join("p/x"), "")?;
+        let check = |there: &[&str]| -> Result<()> {
+            let project = discover(&root, false)?;
+            for path in ["", "both", "flake.nix", "module", "p", "p/x"] {
+                let one = || [path].into_iter();
+                let expected = path.is_empty() || there.contains(&path);
+                assert_eq!(project.includes(Path::new(path)), expected, "{path}");
+                let now = tracked_digest(&root, one());
+                assert!(
+                    now.is_some() && now == project.tracked_digest(one()),
+                    "{path}"
+                );
+            }
+            Ok(())
+        };
+        check(&["both", "flake.nix", "module", "p", "p/x"])?;
+        // The directory stays without its file, then the file takes its place.
+        fs::remove_file(root.join("p/x"))?;
+        fs::remove_file(root.join("both"))?;
+        check(&["flake.nix", "module"])?;
+        fs::remove_dir(root.join("p"))?;
+        fs::write(root.join("p"), "")?;
+        check(&["flake.nix", "module", "p"])
+    }
+
+    /// The source of a flake has a directory only for a tracked file in it. What a record
+    /// compares later has to say the same as the snapshot, whatever is on disk.
+    #[test]
+    fn a_directory_is_in_the_source_only_while_a_tracked_file_in_it_exists() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        git(&root, &["init", "-q"])?;
+        for name in [
+            "flake.nix",
+            "dir/x",
+            "dir-old/x",
+            "dir.x",
+            "deep/er/x",
+            "deep/y",
+            "two/a",
+            "two/b",
+            "replaced/x",
+            "linked/x",
+        ] {
+            fs::create_dir_all(root.join(name).parent().unwrap())?;
+            fs::write(root.join(name), "{}")?;
+        }
+        symlink("dir", root.join("link"))?;
+        git(&root, &["add", "."])?;
+        fs::create_dir(root.join("empty"))?;
+        fs::create_dir(root.join("untracked"))?;
+        fs::write(root.join("untracked/x"), "")?;
+        let paths = [
+            "",
+            "flake.nix",
+            "dir",
+            "dir/x",
+            "dir-old",
+            "dir.x",
+            "deep",
+            "deep/er",
+            "deep/er/x",
+            "two",
+            "replaced",
+            "replaced/x",
+            "linked",
+            "linked/x",
+            "link",
+            "empty",
+            "untracked",
+            "untracked/x",
+            "missing",
+            "di",
+        ];
+        // Whether the source has each of them, by a snapshot, and that a record agrees.
+        let check = |changed: &[&str]| -> Result<()> {
+            let project = discover(&root, false)?;
+            let snapshot = project.snapshot(ClosureProfile::Standard)?;
+            let source = snapshot.source()?;
+            let has = |path: &str| source.entries().any(|(entry, _)| entry == path.as_bytes());
+            let gone: Vec<_> = paths.iter().copied().filter(|path| !has(path)).collect();
+            let never = ["empty", "untracked", "untracked/x", "missing", "di"];
+            let expected = |path: &&str| never.contains(path) || changed.contains(path);
+            let expected: Vec<_> = paths.iter().copied().filter(expected).collect();
+            assert_eq!(gone, expected);
+            for path in paths {
+                let one = || [path].into_iter();
+                let now = tracked_digest(&root, one());
+                assert!(
+                    now.is_some() && now == project.tracked_digest(one()),
+                    "{path}"
+                );
+                assert_eq!(
+                    now,
+                    digest_of(one(), |_| Ok(has(path))).ok(),
+                    "{path} after {changed:?}"
+                );
+            }
+            Ok(())
+        };
+        check(&[])?;
+        // Emptied, with an untracked file left, and only below another directory.
+        fs::remove_file(root.join("dir/x"))?;
+        fs::write(root.join("dir/build.log"), "")?;
+        fs::remove_file(root.join("deep/er/x"))?;
+        fs::remove_file(root.join("two/a"))?;
+        let gone = ["dir", "dir/x", "deep/er", "deep/er/x"];
+        check(&gone)?;
+        // A tracked file that is a directory now, and directories that are something else.
+        fs::remove_dir_all(root.join("replaced"))?;
+        fs::write(root.join("replaced"), "")?;
+        fs::rename(root.join("linked"), root.join("untracked/linked"))?;
+        symlink("untracked/linked", root.join("linked"))?;
+        fs::remove_file(root.join("dir.x"))?;
+        fs::create_dir(root.join("dir.x"))?;
+        let more = ["replaced", "replaced/x", "linked", "linked/x", "dir.x"];
+        check(&[&gone[..], &more].concat())?;
+        // All of them back.
+        git(&root, &["checkout", "-q", "dir", "deep", "two"])?;
+        check(&more)
     }
 
     #[test]

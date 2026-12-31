@@ -134,7 +134,8 @@ pub(super) struct Prepared {
     slot: usize,
     variables: BTreeMap<String, String>,
     reads: Vec<Read>,
-    /// Which of `reads` the Git index had, if it decides what is in the source.
+    /// Which of `reads` the source had, if Git decides what is in it: a digest from
+    /// [Project::tracked_digest].
     index: Option<String>,
     /// The shell also depends on whole directories, the Git revision or the
     /// hash of the source, which only an evaluation compares.
@@ -152,6 +153,10 @@ pub(super) struct Prepared {
     /// Random, for [Self::mark]. A project cannot know it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     secret: String,
+    /// The variables that were left out when the user was last told which, or when the shell
+    /// was first recorded if warnings were hidden then. None from a mise that did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    told: Option<Vec<String>>,
 }
 
 /// What a shell was evaluated from.
@@ -388,7 +393,7 @@ impl Prepared {
             root: shell.root.clone(),
             slot,
             variables: variables.clone(),
-            index: source.project.index_digest(paths),
+            index: source.project.tracked_digest(paths),
             reads,
             // Nor does the record follow the indexes of submodules.
             more: source.reads.more || !source.project.gitlinks.is_empty(),
@@ -400,6 +405,7 @@ impl Prepared {
                 new_secret()
             },
             separate,
+            told: None,
         }
     }
 
@@ -407,6 +413,43 @@ impl Prepared {
         self.conditions = conditions;
         self.build = build;
         self
+    }
+
+    pub(super) fn with_told(mut self, told: Option<Vec<String>>) -> Self {
+        self.told = told;
+        self
+    }
+
+    /// What to record as told once this process has said what is left out of `env`. If it may
+    /// not say it, what was told before stays, so that a variable lost since is still said.
+    pub(super) fn told_with(&self, env: &FlakeEnv, can_warn: bool) -> Option<Vec<String>> {
+        if self.told.is_some() && !can_warn {
+            return self.told.clone();
+        }
+        Some(env.left_out().into_iter().map(String::from).collect())
+    }
+
+    pub(super) fn has_told(&self, told: &Option<Vec<String>>) -> bool {
+        self.told == *told
+    }
+
+    /// Says which variables `env`, this shell as it is now, lost since the user was told what
+    /// is left out: a library path that names something else now, or paranoid mode. A
+    /// terminal whose prompt has listed all that is left out does not need it.
+    pub(super) fn lost(&self, env: &FlakeEnv) -> Option<Notice> {
+        let told = self.told.as_ref()?;
+        let is_new = |name: &&str| !told.iter().any(|told| told == name);
+        let lost: Vec<&str> = env.left_out().into_iter().filter(is_new).collect();
+        if lost.is_empty() {
+            return None;
+        }
+        let mark = Notice::from(left_out(&self.attribute, env)?).mark;
+        let text = format!(
+            "flake shell {} no longer sets {} without --hook: not every path in it is in the shell's packages any more, or paranoid mode is on. Run `mise install` to prepare the shell again",
+            self.attribute,
+            lost.join(", ")
+        );
+        Some(Notice::marked(text, mark))
     }
 
     /// Whether this is the shell that an evaluation gave now.
@@ -440,6 +483,7 @@ impl Prepared {
         let what = (&*self.drv, &*self.attribute, self.slot);
         Self::new(shell, source, what, &self.variables, separate)
             .made_with(self.conditions.clone(), self.build.clone())
+            .with_told(self.told.clone())
     }
 
     /// Note that the local build of this shell is in use, so that it is not cleaned up.
@@ -454,10 +498,6 @@ impl Prepared {
 
     pub(super) fn dir(&self) -> &Path {
         &self.dir
-    }
-
-    pub(super) fn variables(&self) -> &BTreeMap<String, String> {
-        &self.variables
     }
 
     /// Save the record of `shell`. The caller still holds the slot, so no other
@@ -570,7 +610,7 @@ impl Prepared {
     pub(super) fn is_unchanged(&self, shell: &Shell) -> bool {
         self.mise == env!("CARGO_PKG_VERSION")
             && self.changed().is_none()
-            && self.has_index_of(shell)
+            && self.has_source_of(shell)
     }
 
     /// Whether an [unchanged](Self::is_unchanged) shell can still differ from
@@ -581,14 +621,15 @@ impl Prepared {
         self.more || self.reads.iter().any(listed)
     }
 
-    /// Whether Git includes the same files: `git add` and `git rm --cached`
-    /// change the source without touching them.
-    fn has_index_of(&self, shell: &Shell) -> bool {
+    /// Whether Git includes the same files and directories: `git add` and
+    /// `git rm --cached` change the source without touching them, and a directory
+    /// is only in it while a tracked file in it exists.
+    fn has_source_of(&self, shell: &Shell) -> bool {
         if !shell.in_git {
             return self.index.is_none();
         }
         let paths = self.reads.iter().map(|read| read.path.as_str());
-        self.index.is_some() && self.index == project::index_digest(&shell.root, paths)
+        self.index.is_some() && self.index == project::tracked_digest(&shell.root, paths)
     }
 
     /// Whether `last` is the same shell, from the same lock.
@@ -649,12 +690,14 @@ impl Prepared {
         self.slot
     }
 
-    pub(super) fn env(self, position: FlakePosition) -> FlakeEnv {
+    /// The shell's environment, with its inputs in the Nix root `root`.
+    pub(super) fn env(&self, root: &Path, position: FlakePosition) -> FlakeEnv {
         FlakeEnv {
-            root: self.dir,
-            shell: self.drv,
-            variables: self.variables,
+            root: self.dir.clone(),
+            shell: self.drv.clone(),
+            variables: self.variables.clone(),
             trusted: false,
+            inputs: root.join(SLOTS).join(format!("{:02}", self.slot)),
             position,
         }
     }
@@ -779,8 +822,8 @@ pub(super) fn out_of_date(shell: &Shell, changed: &str) -> String {
 }
 
 /// Which variables the shell sets that are left out of the environment.
-pub(super) fn left_out(attribute: &str, variables: &BTreeMap<String, String>) -> Option<String> {
-    let code = crate::toolset::flake_layer::held_back(variables);
+pub(super) fn left_out(attribute: &str, env: &FlakeEnv) -> Option<String> {
+    let code = env.left_out();
     (!code.is_empty()).then(|| {
         format!(
             "flake shell {attribute} sets variables that run code or affect what mise trusts, applied only with --hook: {}",
@@ -832,11 +875,12 @@ fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activa
     }
     prepared.note_build(&root);
     let mut notices = prepared.notices(&shell);
-    notices.extend(left_out(&prepared.attribute, &prepared.variables).map(Notice::from));
-    let position = shell.position(selection);
+    let env = prepared.env(&root, shell.position(selection));
+    notices.extend(left_out(&prepared.attribute, &env).map(Notice::from));
+    let watch = watch.map(|watch| watch.with_libraries(env.libraries()));
     Ok(Activation {
         needs_warning: !prepared.separate.is_empty(),
-        env: Some(Arc::new(prepared.env(position))),
+        env: Some(Arc::new(env)),
         notices,
         watch,
     })
@@ -1001,6 +1045,51 @@ mod tests {
         let project = project(&dir, false);
         let shell = Shell::new(project.location(), false, "");
         assert!(record(&source(&project, reads(&[], &[]))).is_unchanged(&shell));
+    }
+
+    /// The files on disk don't show it: the directory itself stays.
+    #[test]
+    fn a_directory_without_its_tracked_files_needs_an_evaluation() {
+        let (_tmp, dir) = root();
+        fs::create_dir_all(dir.join("modules/deep")).unwrap();
+        track(&dir, &["flake.nix", "modules/deep/a.nix"]);
+        let shell = Shell::new(project(&dir, false).location(), false, "");
+        let prepare = || {
+            let project = project(&dir, false);
+            record(&source(&project, reads(&["modules", "modules/deep"], &[])))
+        };
+        let file = dir.join("modules/deep/a.nix");
+        let with = prepare();
+        assert!(with.is_unchanged(&shell));
+        fs::remove_file(&file).unwrap();
+        write(&dir.join("modules/deep/untracked"), "");
+        assert_eq!(with.changed(), None);
+        assert!(!with.is_unchanged(&shell));
+
+        let without = prepare();
+        assert!(without.is_unchanged(&shell));
+        write(&file, "");
+        assert_eq!(without.changed(), None);
+        assert!(!without.is_unchanged(&shell) && with.is_unchanged(&shell));
+
+        // As mise saved it before, when the index alone counted: right or wrong.
+        let mut old = with.clone();
+        let mut sha = Sha256::new();
+        for read in &old.reads {
+            sha.update(read.path.as_bytes());
+            sha.update([0, u8::from(read.path != "flake.lock")]);
+        }
+        old.index = Some(hex::encode(sha.finalize()));
+        assert!(!old.is_unchanged(&shell));
+
+        // Without Git, the source has every directory, also an empty one.
+        let plain = dir.join("modules");
+        write(&plain.join("flake.nix"), "{ }");
+        let record = prepared(&plain, reads(&["deep"], &[]));
+        fs::remove_dir_all(plain.join("deep")).unwrap();
+        assert_eq!(record.changed(), Some("deep"));
+        fs::create_dir(plain.join("deep")).unwrap();
+        assert_eq!(record.changed(), None);
     }
 
     #[test]
@@ -1397,6 +1486,46 @@ mod tests {
         let none = read(vec![]);
         assert_eq!((none.format, none.separate.len()), (FORMAT, 0));
         assert_eq!(read(pin.clone()).separate, pin);
+    }
+
+    #[test]
+    fn only_a_variable_lost_since_the_user_was_told_is_said() {
+        let _guard = crate::test::SettingsGuard::lock();
+        let (_tmp, dir) = root();
+        write(&dir.join("flake.nix"), "{ }");
+        let mut record = prepared(&dir, reads(&[], &[]));
+        for name in ["PYTHONPATH", "PYTHONSTARTUP"] {
+            record.variables.insert(name.into(), "/x".into());
+        }
+        let env = record.env(&dir, FlakePosition::Top);
+        let lost = |told: Option<&[&str]>| {
+            let told = told.map(|told| told.iter().map(|name| name.to_string()).collect());
+            record.clone().with_told(told).lost(&env)
+        };
+        let all = Notice::from(left_out(&record.attribute, &env).unwrap());
+        let said = lost(Some(&["PYTHONSTARTUP"])).unwrap();
+        assert!(said.text.contains("no longer sets PYTHONPATH without"));
+        assert!(!said.text.contains("PYTHONSTARTUP"));
+        // So that a prompt that has listed all has said it too.
+        assert_eq!(said.mark, all.mark);
+        assert_eq!(lost(Some(&["PYTHONPATH", "PYTHONSTARTUP"])), None);
+        // The record of an older mise.
+        assert_eq!(lost(None), None);
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(!json.contains("told"));
+
+        let shell = shell(&dir, true, "");
+        let project = project(&dir, true);
+        let record = record.with_told(Some(vec!["PYTHONSTARTUP".into()]));
+        let again = record.read_again(&shell, &source(&project, reads(&[], &[])), vec![]);
+        assert_eq!(again.told, record.told);
+
+        // While warnings are hidden, what the user was told stays. The first record has what
+        // was left out then, so that a library path that applied is missed later.
+        assert_eq!(record.told_with(&env, false), record.told);
+        assert_eq!(record.told_with(&env, true).unwrap().len(), 2);
+        let first = record.with_told(None).told_with(&env, false).unwrap();
+        assert_eq!(first, ["PYTHONPATH", "PYTHONSTARTUP"]);
     }
 
     #[test]

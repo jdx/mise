@@ -858,6 +858,27 @@ pub(in super::super) fn not_known(error: jdx_err::Report, platform: &str) -> jdx
     )))
 }
 
+/// What to say if `error` is that the package has a file jdix can't adapt to mise's own store,
+/// such as the memory image of Emacs. That is a limit of mise, and trying again doesn't help.
+fn not_movable(output: &Output, error: &jdx_err::Report) -> Option<String> {
+    let Some(InstallError::Local(cause)) = error.downcast_ref() else {
+        return None;
+    };
+    let cause = cause.to_string();
+    let (place, _) = cause.split_once(": store reference in an unsupported binary format")?;
+    // Each step puts its path in front. The last one is the file.
+    let file = place
+        .rsplit(": ")
+        .next()
+        .and_then(|p| p.rsplit('/').next())?;
+    Some(format!(
+        "mise cannot install nix:{}@{} yet: its file {file} refers to /nix/store in a format \
+         that mise cannot change. Use another backend for it",
+        output.name(),
+        output.version()
+    ))
+}
+
 /// What to say about `error`, from installing `output`: only the reason if the package has no
 /// program. If the cache has no build of it, the error says that and names an older release
 /// that the cache does have. With `build`, the user lets mise build the tool, but not the
@@ -867,6 +888,10 @@ pub(in super::super) async fn explain_not_built(
     build: bool,
     error: jdx_err::Report,
 ) -> jdx_err::Report {
+    if let Some(message) = not_movable(output, &error) {
+        debug!("{error:#}");
+        return Refused(message).into();
+    }
     let Record::Native(tool) = &output.record else {
         return error;
     };
@@ -902,7 +927,8 @@ pub(in super::super) async fn explain_not_built(
                 output.name()
             )
         } else {
-            to_build(output.name(), output.version())
+            // The other choice, besides another backend.
+            to_build(output.name(), output.version()).replacen("To build", "Or, to build", 1)
         },
     ))
     .into()
@@ -1951,6 +1977,15 @@ mod tests {
         assert_eq!(format!("{error:#}"), reason);
         let error = explain_not_built(&output, false, publish("another problem").into()).await;
         assert!(error.is::<InstallError>());
+        // As from jdix, which puts the package and the file in front.
+        let reason = "/s/r/abc-d: /s/r/abc-d/libexec/d-1.pdmp: store reference in an \
+                      unsupported binary format";
+        let error = explain_not_built(&output, false, publish(reason).into()).await;
+        assert_eq!(
+            format!("{error:#}"),
+            "mise cannot install nix:d@1.3 yet: its file d-1.pdmp refers to /nix/store in a \
+             format that mise cannot change. Use another backend for it"
+        );
         Ok(())
     }
 
