@@ -423,12 +423,23 @@ fn hold(dir: &Path) -> Result<File> {
     };
     let context = || format!("locking {}", display_path(dir));
     let file = File::open(dir).wrap_err_with(context)?;
-    loop {
-        match flock(&file, FlockOperation::LockExclusive) {
-            Ok(()) | Err(Errno::NOLCK | Errno::OPNOTSUPP) => return Ok(file),
-            Err(Errno::INTR) => continue,
-            Err(error) => return Err(io::Error::from(error)).wrap_err_with(context),
+    let lock = |operation| {
+        loop {
+            match flock(&file, operation) {
+                Err(Errno::INTR) => {}
+                result => return result,
+            }
         }
+    };
+    let locked = match lock(FlockOperation::NonBlockingLockExclusive) {
+        Err(Errno::WOULDBLOCK) => {
+            status::waiting_for_other_mise(|| lock(FlockOperation::LockExclusive))
+        }
+        locked => locked,
+    };
+    match locked {
+        Ok(()) | Err(Errno::NOLCK | Errno::OPNOTSUPP) => Ok(file),
+        Err(error) => Err(io::Error::from(error)).wrap_err_with(context),
     }
 }
 
