@@ -1,6 +1,6 @@
 //! One independently pinned source for tools and library packages. Never
 //! take the expected hash, repository or download location from mise.lock.
-use super::flake;
+use super::{flake, status};
 use crate::config::{Settings, SettingsExt};
 use crate::dirs;
 use crate::file::display_path;
@@ -269,6 +269,7 @@ impl Source {
     fn archive(&self) -> Result<Arc<Archive>> {
         static SHARED: Mutex<Option<(Source, Weak<Archive>)>> = Mutex::new(None);
         // Hold the lock while loading, so that waiting calls share the result.
+        let _loading = status::loading_nixpkgs();
         resolve_progress::status("loading nixpkgs");
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((source, archive)) = &*shared

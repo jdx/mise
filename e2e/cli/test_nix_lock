@@ -117,7 +117,7 @@ assert_contains "mise nix eval" "changed"
 
 # An undeclared or registry input has no address to lock.
 write_flake nixpkgs
-assert_fail_contains "mise nix lock" "use an explicit URL"
+assert_fail_contains "mise nix lock" 'Write `github:NixOS/nixpkgs/nixpkgs-unstable` in flake.nix'
 assert_not_contains "mise nix lock 2>&1 || true" "derivation"
 
 # Offline, a remote input that is not locked is an error, and an unlocked one

@@ -4,7 +4,7 @@
 //! its last lines are shown too. With `--verbose` all of it is shown instead.
 use crate::config::Settings;
 use crate::file::display_path;
-use jdix_core::progress::{Event, Outcome, Sink, TaskId, scoped};
+use jdix_core::progress::{Event, Outcome, Sink, TaskId, current, scoped};
 use mise_util::redactions::{GLOBAL_REDACTOR, redact_cut_output, redact_output};
 use std::collections::{HashMap, VecDeque};
 use std::fs::DirBuilder;
@@ -34,11 +34,15 @@ const MISSING: &str = "… [mise did not get the rest of this line]";
 /// Run `build`, which starts builders on this thread or in jdix's own workers,
 /// and tell the user about them.
 pub(super) fn reported<T>(build: impl FnOnce() -> T) -> T {
-    let output = Arc::new(Output(Mutex::new(Builds {
-        verbose: Settings::get().verbose,
-        logs: crate::dirs::CACHE.join("nix-build-logs"),
-        running: HashMap::new(),
-    })));
+    let outer = current();
+    let output = Arc::new(Output {
+        outer,
+        builds: Mutex::new(Builds {
+            verbose: Settings::get().verbose,
+            logs: crate::dirs::CACHE.join("nix-build-logs"),
+            running: HashMap::new(),
+        }),
+    });
     std::thread::scope(|scope| {
         let (done, wait) = mpsc::channel::<()>();
         scope.spawn({
@@ -57,16 +61,23 @@ pub(super) fn reported<T>(build: impl FnOnce() -> T) -> T {
     })
 }
 
-struct Output(Mutex<Builds>);
+struct Output {
+    /// The status, which shows the builds among the other work.
+    outer: Option<Arc<dyn Sink>>,
+    builds: Mutex<Builds>,
+}
 
 impl Output {
     fn lock(&self) -> std::sync::MutexGuard<'_, Builds> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.builds.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Sink for Output {
     fn event(&self, event: &Event) {
+        if let Some(outer) = &self.outer {
+            outer.event(event);
+        }
         let mut builds = self.lock();
         // A build that a signal stopped did not fail, and its log goes.
         if mise_util::wind_down::requested() && builds.is_failure(event) {
@@ -310,7 +321,7 @@ fn shown(line: &str, max: usize) -> Option<String> {
 }
 
 /// `text` without colors and other control characters, except tabs and carriage returns.
-fn visible(text: &str) -> String {
+pub(in super::super) fn visible(text: &str) -> String {
     without_controls(&console::strip_ansi_codes(text))
 }
 

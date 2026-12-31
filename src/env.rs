@@ -523,6 +523,14 @@ fn arg_environment(args: &[String]) -> Option<Vec<String>> {
     (!from_args.is_empty()).then_some(from_args)
 }
 
+/// The environments `-E` names, unless `MISE_ENV` selects the same ones: what a command mise
+/// tells the user to run has to repeat.
+pub(crate) fn environments_only_in_args(args: &[String]) -> Vec<String> {
+    arg_environment(args)
+        .filter(|names| env_var_environment().as_ref() != Some(names))
+        .unwrap_or_default()
+}
+
 /// The `MISE_ENV` value mise gave a command it started, set next to it.
 const MISE_ENV_GIVEN: &str = "__MISE_ENV_GIVEN";
 /// The environments the user selected where mise gave that `MISE_ENV`, empty

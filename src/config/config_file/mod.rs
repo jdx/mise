@@ -57,9 +57,9 @@ pub(crate) mod tool_versions;
 mod typed_consent;
 mod unknown_key;
 
-#[cfg(nix_store)]
-pub(crate) use typed_consent::metadata_owned_by_user;
 pub use typed_consent::{CommandOrigin, set_command_origin, shell_path_argument};
+#[cfg(nix_store)]
+pub(crate) use typed_consent::{metadata_owned_by_user, run_by_prompt_or_completion};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum ConfigFileType {
