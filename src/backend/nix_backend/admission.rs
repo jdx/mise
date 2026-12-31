@@ -16,6 +16,11 @@ struct Gate {
     finished: Condvar,
 }
 
+/// Bytes this process can still use without swapping, or `None` if the system doesn't say.
+pub(crate) fn available_memory() -> Option<u64> {
+    memory::available()
+}
+
 /// The right to run one evaluation, until dropped.
 pub(crate) struct Permit<'a>(&'a Gate);
 

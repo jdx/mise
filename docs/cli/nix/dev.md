@@ -74,7 +74,6 @@ If you cannot identify it, leave it in place.
 - **`<-- COMMAND>…`** — Executable and its arguments
 
 ## Flags
-- **`--large-eval`** — Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply.
 - **`--build-import <DRV^OUTPUT>`** — Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 - **`--no-build`** — Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's --max-jobs 0
 - **`--public-go-module <MODULE@VERSION>`** — For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing shell input, such as a gomod2nix module (.zip file). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git

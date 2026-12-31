@@ -23,6 +23,7 @@ mod runtime;
 pub(super) use runtime::check_no_markers;
 mod separate;
 mod shallow;
+mod turns;
 
 pub use super::certificates::update as update_certificates;
 pub(super) use build::keep_tool;
@@ -69,43 +70,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Whether an evaluation has the higher limits, and else how the user can get them.
-#[derive(Clone, Debug)]
-pub enum LargeEval {
-    On,
-    /// With the command's own `--large-eval`.
-    Option,
-    /// `--flake` and `[flake]` have no such option. `mise nix dev` has it, and takes
-    /// this same reference.
-    Dev(String),
-    /// Not at all, as for a tool of the nix backend.
-    Never,
-}
-
-impl LargeEval {
-    /// What to do when an evaluation reached the limits.
-    fn way(&self) -> Option<String> {
-        match self {
-            Self::Option => Some("Retry with --large-eval".to_owned()),
-            Self::Dev(reference) => {
-                let reference = match reference.as_str() {
-                    "" => String::new(),
-                    reference => format!("{} ", quoted(reference)),
-                };
-                Some(format!(
-                    "--flake and [flake] cannot do that yet. Instead, run `mise nix dev \
-                     --large-eval {reference}-- COMMAND`"
-                ))
-            }
-            Self::On | Self::Never => None,
-        }
-    }
-}
-
 /// Command-line selection and the only allowed generated inputs.
 pub struct Request {
     pub reference: String,
-    pub large_eval: LargeEval,
     pub build_import: Vec<String>,
     /// Download sources the evaluated code locks itself. Off with
     /// --no-build or `nix.local_builds = false`: recorded fetches still
@@ -656,7 +623,6 @@ fn root_node(lock: &Path) -> String {
 fn explain(
     error: jdx_err::Report,
     project: &project::Project,
-    large_eval: &LargeEval,
     suggestion: Option<Suggestion>,
 ) -> jdx_err::Report {
     // Collected again, since joining an empty directory adds a slash.
@@ -705,11 +671,9 @@ fn explain(
             display_path(&dir)
         );
     }
-    if text.contains("evaluator limits")
-        && let Some(way) = large_eval.way()
-    {
+    if text.contains("evaluator limits") {
         return error.wrap_err(format!(
-            "the flake in {} needs a larger evaluation. {way}, which can use over 4 GiB of memory",
+            "the flake in {} is too large for mise to evaluate. No option raises this limit",
             display_path(&dir)
         ));
     }
@@ -842,7 +806,6 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
     tokio::task::spawn_blocking(move || {
         let Request {
             reference,
-            large_eval,
             build_import,
             downloads,
             prompt_trust,
@@ -863,7 +826,8 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             (&project, output),
             target,
             Evaluation {
-                large_eval,
+                // The user trusts the project, so it may use the memory that a large one needs.
+                profile: ClosureProfile::Nixpkgs,
                 build_import,
                 downloads,
                 grants,
@@ -877,7 +841,9 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
 
 /// How to evaluate a project that may be evaluated.
 struct Evaluation {
-    large_eval: LargeEval,
+    /// The limits. Those of [ClosureProfile::Nixpkgs] are for a project that the user trusts,
+    /// and such evaluations take turns.
+    profile: ClosureProfile,
     build_import: Vec<String>,
     downloads: bool,
     grants: Option<shallow::Grants>,
@@ -900,17 +866,14 @@ fn evaluate_project<T, A>(
     ) -> Result<T>,
 ) -> Result<T> {
     let Evaluation {
-        large_eval,
+        profile,
         build_import,
         downloads,
         grants,
     } = options;
     let system = system()?;
-    let profile = match large_eval {
-        LargeEval::On => ClosureProfile::Nixpkgs,
-        _ => ClosureProfile::Standard,
-    };
-    let explained = |error| explain(error, project, &large_eval, None);
+    let turn = || (profile == ClosureProfile::Nixpkgs).then(turns::take);
+    let explained = |error| explain(error, project, None);
     let mut root = project.snapshot(profile).map_err(explained)?;
     separate::accept(&mut root);
     let root = root;
@@ -919,7 +882,7 @@ fn evaluate_project<T, A>(
     let failed = |error: jdix_nix_build::BuildError| {
         show_separate();
         let suggestion = root.suggestion(&error);
-        explain(error.into(), project, &large_eval, suggestion)
+        explain(error.into(), project, suggestion)
     };
     if let Some(grants) = &grants {
         grants.check_root(&root)?;
@@ -954,6 +917,7 @@ fn evaluate_project<T, A>(
     let resolved = if let Some(grants) = grants {
         fresh.set(true);
         let offline = Settings::get().offline();
+        let _turn = turn();
         let inputs = verify_inputs()?;
         let resolved = root.resolve_with_sources_trusted_with_fetches(
             &inputs,
@@ -1011,10 +975,12 @@ fn evaluate_project<T, A>(
                 &root,
                 (system, selection),
                 downloads,
+                turn,
                 evaluate,
             )?
         } else {
             // The approvals are for this run only.
+            let _turn = turn();
             let traced = evaluate()?;
             let reads = evaluations::Reads::new(traced.reads());
             (traced.into_resolved(), reads)

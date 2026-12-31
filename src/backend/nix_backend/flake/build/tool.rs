@@ -2,11 +2,11 @@
 //! after that is what `mise nix build` does with a flake of the user.
 use super::super::super::{admission::admit, nixpkgs::Source};
 use super::super::{Evaluation, cache::Cache, dirs, ensure_enabled, project::Project};
-use super::super::{LargeEval, Target, evaluate_project, generation, runtime};
+use super::super::{Target, evaluate_project, generation, runtime};
 use super::{Local, go, realize_held};
 use crate::backend::nix_backend::roots::{self, NixRoot};
 use jdix_lib::nix::nixpkgs::Record;
-use jdix_nix_build::{GoSettings, SourceCache};
+use jdix_nix_build::{ClosureProfile, GoSettings, SourceCache};
 use jdx_err::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -66,7 +66,8 @@ fn build_blocking(package: &Package, go_env: &BTreeMap<String, String>) -> Resul
     })?);
     let project = write_flake(package)?;
     let options = Evaluation {
-        large_eval: LargeEval::Never,
+        // Nobody was asked to trust it.
+        profile: ClosureProfile::Standard,
         build_import: Vec::new(),
         downloads: true,
         grants: None,
