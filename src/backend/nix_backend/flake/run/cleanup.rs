@@ -276,9 +276,7 @@ mod tests {
     #[test]
     fn handoff_requires_last_writer_and_original_objects() -> Result<()> {
         for mode in ["normal", "lost", "crash", "prefix", "marker", "forged"] {
-            let tmp = tempfile::Builder::new()
-                .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir()?;
+            let tmp = super::super::super::test_dir::TestDir::new()?;
             // The helper binds the resolved paths it sees through /proc.
             // Resolve a symlinked TMPDIR once, as the lock handoff test does.
             let root = tmp.path().canonicalize()?;

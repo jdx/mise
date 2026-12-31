@@ -1,3 +1,4 @@
+use super::super::test_dir::TestDir;
 use super::*;
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
@@ -138,9 +139,7 @@ fn signed_develop_runs_replays_offline_and_rejects_tampering() -> Result<()> {
         eprintln!("skipping development command because Bubblewrap is unavailable: {err}");
         return Ok(());
     }
-    let tmp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()?;
+    let tmp = TestDir::new()?;
     let root = tmp.path().canonicalize()?;
     let checkout = root.join("project");
     let cwd = checkout.join("sub dir");
@@ -375,9 +374,7 @@ fn check_project_packages(session: &Session<'_>, client: &Client) -> Result<()> 
         let file: Arc<dyn ConfigFile> = Arc::new(MiseToml::from_str(text, &path)?);
         Ok(config.with_config_files([(path.clone(), file)].into()))
     };
-    let private = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()?;
+    let private = TestDir::new()?;
     let parent = private.path().canonicalize()?;
     let mut env = crate::test::EnvVarGuard::new();
     env.set("MISE_NIX_ROOT", &parent);
@@ -512,9 +509,7 @@ fn local_shell_downloads_an_approved_go_module_and_replays_offline() -> Result<(
         eprintln!("skipping development command because Bubblewrap is unavailable: {err}");
         return Ok(());
     }
-    let tmp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()?;
+    let tmp = TestDir::new()?;
     let root = tmp.path().canonicalize()?;
     let checkout = root.join("project");
     fs::create_dir_all(&checkout)?;

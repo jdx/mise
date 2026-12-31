@@ -1117,14 +1117,38 @@ checked against their pinned hash. For these builders:
   private modules, for example with `GOPRIVATE`, because it could send their
   names to public servers.
 
-To forbid local builds and only substitute from the signed cache (equivalent to
-Nix's `--max-jobs 0`), pass `--no-build` or set
+To forbid local builds and only install from the signed cache, pass `--no-build` or set
 [`nix.local_builds`](/dev-tools/backends/nix.html#nix.local_builds) to `false`:
 
 ```toml
 [settings]
 nix.local_builds = false
 ```
+
+mise then runs no builder, and doesn't download fixed outputs such as source
+tarballs that the cache lacks. It still downloads what it needs to evaluate a
+[trusted](#prepare-flake) flake, much like Nix with `--max-jobs 0`:
+
+- The inputs in `flake.lock`.
+- Sources that the flake's code pins by hash, for example with
+  `builtins.fetchTree`, `builtins.fetchTarball` or `builtins.fetchurl`.
+- Git repositories on github.com, gitlab.com, codeberg.org and git.sr.ht that it pins by a full
+  commit, with `builtins.fetchGit`. The commit ID, a SHA-1 hash, covers every file and submodule.
+  Git LFS files stay pointers. With `lfs = true`, mise refuses the source without a request.
+
+Unlike Nix, mise then refuses GitHub's archive of a commit without a `narHash`, as in
+`builtins.getFlake "github:owner/repo/<commit>"` or `builtins.fetchTree` with
+`type = "github"`, because it can't be checked against the commit. If an earlier run without
+this limit, in any project, has recorded the archive, mise uses that copy. To get the same
+commit from GitHub without a hash, use `builtins.fetchGit`.
+
+The flake's code chooses the hosts for these downloads, and its URLs can contain what it
+reads from the project. mise can check a source only after the download.
+Some commands, such as `mise exec`, `mise run` and `mise install`,
+[trust a project](/security.html#implicit-trust) with `[flake]` in its `mise.toml` themselves, and
+so do most mise commands that you type at a terminal. They download such sources even if you never
+ran `mise trust` there. [Paranoid mode](/paranoid.html#config) for `config` prevents this.
+To download nothing at all, use `MISE_OFFLINE=1`.
 
 Some flakes require explicit opt-in flags because they build generated evaluation
 inputs or fetch additional external sources:
@@ -1327,8 +1351,9 @@ at most once a day.
 
 On Linux, Ctrl+C, `SIGTERM` and `SIGHUP` end a build in order. mise then removes the file if it can
 confirm that everything has ended. Otherwise the file stays, and you clear it as described above. On
-macOS they end the builder and remove its folders in `/tmp`, but the file always stays, as a process
-that detached itself can't be found there. A second signal exits without waiting for the build.
+macOS this works for builds: they end, their folders in `/tmp` go, and mise looks for processes that
+are still in the sandbox of a build. The file stays if there is one, also of another mise. A second
+signal exits without waiting for the build.
 
 `mise nix run` passes `SIGTERM` and `SIGHUP` on to the program and waits until it has ended,
 however long that takes. So does `mise nix dev` on Linux. If the program ignores the signal, send
@@ -1336,12 +1361,13 @@ it again to make mise exit without waiting (`SIGHUP` only after a second). The f
 Closing the terminal ends both in order as well. If the program leaves something running in the
 background on Linux, mise removes the file once that has ended too.
 
-On macOS, the file always stays after such a signal or a closed terminal, because mise can't be sure
-there that everything the program started has ended. This is the case for `mise nix run`, and for
-`mise nix dev` with your own `/nix/store`. `mise nix run` prints the command that deletes the file,
-and `mise nix store gc` prints it too. After a restart, mise removes the file by itself as described
-above. The copy of the program that `mise nix run` made stays as well, in the folder that it names.
-mise doesn't remove that folder later, so delete it when nothing uses it any more.
+For programs and shells on macOS, the file always stays after such a signal or a closed terminal,
+because mise can't be sure there that everything the program started has ended. This is the case for
+`mise nix run`, and for `mise nix dev` with your own `/nix/store`. `mise nix run` prints the command
+that deletes the file, and `mise nix store gc` prints it too. After a restart, mise removes the file
+by itself as described above. The copy of the program that `mise nix run` made stays as well, in the
+folder that it names. mise doesn't remove that folder later, so delete it when nothing uses it any
+more.
 
 If the receipt of an installed tool is missing in mise's store, the cleanup keeps the tool and every
 package that it may need, removes the rest, and warns with the command that repairs it. If mise doesn't
