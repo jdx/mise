@@ -970,11 +970,11 @@ impl Applying<'_> {
     /// **An unsaved edit is saved before it is replaced**, an edited mode
     /// included. The checkpoint this operation started with leaves out
     /// manual-save files and ones history does not save, and `undo` restores
-    /// from history alone. Only history says what is saved: a path that only
-    /// other machines have saved so far is planned with its live file as the
-    /// saved version. Such a path cannot be saved here before the pull, so it
-    /// is replaced with a warning. Any other edit that history still does not
-    /// hold stops the pull.
+    /// from history alone. Only history says what is saved: a path whose saved
+    /// version is another machine's is planned with its live file as the saved
+    /// version. Such a path cannot be saved here before the pull. One this
+    /// machine has never saved is replaced with a warning; any other edit that
+    /// history still does not hold stops the pull.
     fn protect_unsaved_edits(&mut self) -> Result<()> {
         let repo = self.pull.repo;
         let is_saved = |head: Option<&str>, step: &Step| -> Result<bool> {
@@ -1007,12 +1007,19 @@ impl Applying<'_> {
         // a file that is still as this machine last saved it, before another
         // machine saved a newer version, holds no edit
         let unheld = super::share::current(repo, self.pull.tracked)?.unheld;
-        unsaved.retain(|step| {
-            !matches!(
-                unheld.get(&step.pending.branch_path),
-                Some(base @ Some(_)) if same_object(&step.before, base)
-            )
-        });
+        let mut edited = vec![];
+        for step in unsaved {
+            let untouched = match unheld.get(&step.pending.branch_path) {
+                Some(base @ Some(_)) if same_object(&step.before, base) => {
+                    self.has_last_saved_mode(step, planned)?
+                }
+                _ => false,
+            };
+            if !untouched {
+                edited.push(step);
+            }
+        }
+        let unsaved = edited;
         if unsaved.is_empty() {
             return Ok(());
         }
@@ -1045,17 +1052,32 @@ impl Applying<'_> {
                 if let Some(reason) = left_out(step, &walk.omitted) {
                     return Err(unsavable(step, &reason));
                 }
-                let branch_path = &step.pending.branch_path;
-                let saved_here = !unheld.contains_key(branch_path)
-                    && planned
-                        .map(|head| repo.object_at(head, branch_path))
-                        .transpose()?
-                        .flatten()
-                        .is_some();
-                if saved_here {
-                    let reason = left_out(step, &walk.incomplete)
-                        .unwrap_or_else(|| "the checkpoint does not hold it".into());
+                // a scan that stopped early may never have reached the file,
+                // whether or not it was saved before
+                if !walk.files.contains_key(&step.path)
+                    && let Some(reason) = left_out(step, &walk.incomplete)
+                {
                     return Err(unsavable(step, &reason));
+                }
+                let branch_path = &step.pending.branch_path;
+                match unheld.get(branch_path) {
+                    Some(Some(_)) => {
+                        return Err(unsavable(
+                            step,
+                            "it was edited here, and another machine has saved a newer version",
+                        ));
+                    }
+                    Some(None) => {}
+                    None => {
+                        let saved_here = planned
+                            .map(|head| repo.object_at(head, branch_path))
+                            .transpose()?
+                            .flatten()
+                            .is_some();
+                        if saved_here {
+                            return Err(unsavable(step, "the checkpoint does not hold it"));
+                        }
+                    }
                 }
                 warn!(
                     "history: this machine's version of {} is not saved, so `mise dot undo` cannot bring it back",
@@ -1066,6 +1088,32 @@ impl Applying<'_> {
         self.application_head = head;
         // that checkpoint saved whatever else changed meanwhile, too
         self.check_planning_still_holds()
+    }
+
+    /// Whether a file that has the contents this machine last saved also has
+    /// the mode it saved with them. Object ids do not carry permissions, so
+    /// they come from the newest save that holds those contents.
+    fn has_last_saved_mode(&self, step: &Step, head: Option<&str>) -> Result<bool> {
+        let Some(head) = head.filter(|_| step.before_mode.is_some()) else {
+            return Ok(true);
+        };
+        let repo = self.pull.repo;
+        let branch_path = &step.pending.branch_path;
+        for commit in repo.rev_list(head, usize::MAX)? {
+            // a version that cannot be read here is not the one to compare
+            let saved = repo.restored_object_at(&commit, branch_path).ok().flatten();
+            if saved.is_some() && same_object(&step.before, &saved) {
+                let mode = saved_permissions(
+                    repo,
+                    Some(&commit),
+                    branch_path,
+                    saved.as_ref(),
+                    &step.path,
+                )?;
+                return Ok(mode == step.before_mode);
+            }
+        }
+        Ok(false)
     }
 
     fn write_batch(&mut self) -> Result<()> {
