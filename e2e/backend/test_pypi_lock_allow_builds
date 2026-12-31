@@ -4,6 +4,8 @@ set -euo pipefail
 # `allow_builds` lets a locked graph build the packages it names, and no others,
 # where no wheel fits. `mise-native-dep` has a wheel for another platform and a
 # source distribution; `mise-source-cli` has only a source distribution.
+# Every `mise lock` here would download uv for all platforms to verify it.
+export MISE_GITHUB_ATTESTATIONS=0
 mise install uv@0.12.10 python@3.12.11
 python3 "$ROOT/e2e/fixtures/pypi/server.py" "$PWD/index" &
 server_pid=$!
