@@ -38,7 +38,10 @@ MODULE = re.compile(
     r"(?P<attributes>(?:#\[[^\]]*\]\s*)*)"
     r"(?:\bpub(?:\([^)]*\))?\s+)?\bmod\s+(?:r#)?(?P<name>\w+)\s*;"
 )
-INLINE_MODULE = re.compile(r"\bmod\s+(?:r#)?(\w+)\s*(?=\{)")
+INLINE_MODULE = re.compile(
+    r"(?P<attributes>(?:#\[[^\]]*\]\s*)*)"
+    r"(?:\bpub(?:\([^)]*\))?\s+)?\bmod\s+(?:r#)?(?P<name>\w+)\s*(?=\{)"
+)
 PATH = re.compile(r'#\[path\s*=\s*"([^"]+)"\]')
 CFG_PATH = re.compile(r'#\[cfg_attr\([^\]]*\bpath\s*=\s*"([^"]+)"')
 MACRO = re.compile(r"\binclude(?:_str|_bytes)?!\s*[(\[{]")
@@ -90,7 +93,8 @@ def scan(source):
     """Return (includes, modules) of one Rust file.
 
     An include is (line, kind, path) where kind is "file" for a path relative to
-    the source file, "manifest" for one relative to the crate, or "unknown". A
+    the source file, "manifest" for one relative to the crate, "unknown", or
+    "moved" for an inline module whose children this cannot find. A
     module is (enclosing inline modules, name, `path` attributes, whether the
     name's own file can be used too, whether it is only for tests) for each
     `mod name;`.
@@ -107,7 +111,7 @@ def scan(source):
         return any(start <= at < end for start, end in skipped)
 
     inline = [
-        (match.end(), item_end(code, match.end()), match[1])
+        (match.end(), item_end(code, match.end()), match["name"])
         for match in INLINE_MODULE.finditer(code)
     ]
     modules = []
@@ -126,6 +130,12 @@ def scan(source):
         )
 
     includes = []
+    for match in INLINE_MODULE.finditer(code):
+        attributes = source[slice(*match.span("attributes"))]
+        moved = PATH.search(attributes) or CFG_PATH.search(attributes)
+        if moved and not in_test(match.start("name")):
+            line = source.count("\n", 0, match.start("name")) + 1
+            includes.append((line, "moved", ""))
     for match in MACRO.finditer(code):
         if in_test(match.start()):
             continue
@@ -195,6 +205,16 @@ def check_crate(root, packaged, roots):
             if kind == "unknown":
                 problems.append((file, line, "embeds a path this check cannot read"))
                 continue
+            if kind == "moved":
+                problems.append(
+                    (
+                        file,
+                        line,
+                        "has a path attribute on an inline module, which this check"
+                        " cannot follow",
+                    )
+                )
+                continue
             base = file.parent if kind == "file" else root
             target = os.path.relpath(os.path.normpath(base / path), root)
             target = target.replace(os.sep, "/")
@@ -238,8 +258,8 @@ def main():
             )
     if failed:
         print(
-            "\nInstalling these crates with `cargo install` would fail. Add the files"
-            " to `include` in the crate's Cargo.toml.",
+            "\n`cargo install` fails for a crate that lacks a file. Add missing files to"
+            " `include` in the crate's Cargo.toml.",
             file=sys.stderr,
         )
         return 1

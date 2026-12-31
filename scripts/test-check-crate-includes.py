@@ -124,6 +124,14 @@ mod copy;
         }
         self.assertEqual(self.problems(files), [])
 
+    def test_path_on_an_inline_module_is_a_problem(self):
+        for attribute in ('path = "a"', 'cfg_attr(unix, path = "a")'):
+            files = {
+                "src/lib.rs": f"#[{attribute}]\nmod outer {{ mod shared; }}",
+                "src/a/shared.rs": "",
+            }
+            self.assertEqual(self.problems(files), [("src/lib.rs", 2)])
+
 
 if __name__ == "__main__":
     unittest.main()
