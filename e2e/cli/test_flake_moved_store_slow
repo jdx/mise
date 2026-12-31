@@ -43,6 +43,7 @@ is_ours() {
   assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/runtime/"
   assert_contains "mise run which" "$MISE_NIX_ROOT/runtime/"
   assert "mise x -- sh -c 'echo 4 | jq .'" "4"
+  assert_contains "mise x --flake=. -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/runtime/"
 }
 # The prompt and a command that prepares nothing do without the shell, and say why.
 is_missed() {
