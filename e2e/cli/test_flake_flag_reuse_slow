@@ -130,6 +130,20 @@ flag
 prepared
 assert "mise x --flake=. -- sh -c 'echo 4 | jq .'" "4"
 
+# Also if it fails because of a tool.
+flag
+as_it_is
+file=$(readlink -f "$(tail -1 ../out)")
+chmod u+w "$(dirname "$file")" "$file"
+echo damaged >"$file"
+cp mise.toml ../kept.toml
+printf '[tools]\n"http:none" = { version = "1", url = "http://127.0.0.1:9/none" }\n' >>mise.toml
+assert_fail "mise install"
+cp ../kept.toml mise.toml
+flag
+prepared
+assert "mise x --flake=. -- sh -c 'echo 4 | jq .'" "4"
+
 # Neither is a shell that [flake] selected once, or another one than now, used unchecked.
 for selected in "" '[flake]\nshell = "ci"\n'; do
   cp mise.toml ../kept.toml

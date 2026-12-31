@@ -197,16 +197,21 @@ impl FlakeArgs {
     }
 }
 
+/// Have the next `--flake` in this project check all files of its shell. For `mise install`,
+/// before anything in it can fail.
+pub(crate) fn forget_commands() {
+    #[cfg(nix_store)]
+    if let Ok(dir) = std::env::current_dir() {
+        crate::backend::nix_flake::forget_command_layers(&dir);
+    }
+}
+
 /// Prepare the selected shell for `mise install`, checking everything it
 /// depends on again. Returns whether a `dry_run` left something to do.
 /// With `force`, its packages that no cache has are built again.
 pub(crate) async fn install(config: &Arc<Config>, dry_run: bool, force: bool) -> Result<bool> {
     if let Some(ignored) = crate::flake::ignored(config) {
         warn!("{ignored}");
-    }
-    #[cfg(nix_store)]
-    if !dry_run && let Ok(dir) = std::env::current_dir() {
-        crate::backend::nix_flake::forget_command_layers(&dir);
     }
     let Some(selection) = crate::flake::selection(config) else {
         return Ok(false);

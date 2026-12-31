@@ -513,6 +513,12 @@ impl Prepared {
         &self.dir
     }
 
+    /// Whether the record at `path` still has the shell in the same slot as this one. For a
+    /// `claim` of [Self::save_with]: `mise install` can have removed it since it was loaded.
+    pub(super) fn is_recorded(&self, path: &Path) -> bool {
+        Self::load(path).is_some_and(|now| now.slot == self.slot && now.drv == self.drv)
+    }
+
     /// Save the record of `shell`. The caller still holds the slot, so no other
     /// shell can fill it before the record keeps it. Right before the record is
     /// replaced, `claim` makes sure that the slot is this shell's, as in
@@ -766,7 +772,8 @@ pub(super) fn forget_commands(root: &Path, dir: &Path) {
     if paths.is_empty() {
         return;
     }
-    // A command that saves its record now has just checked the files.
+    // A command that saves its record after this has checked the files, or finds that the record
+    // it used is gone: see [Prepared::is_recorded].
     let _lock = lock(&shells);
     for path in paths {
         if let Err(err) = fs::remove_file(&path)
@@ -1292,6 +1299,33 @@ mod tests {
         assert_eq!(left(), [true, false, true, false, true, true]);
         forget_commands(&dir, &dir.join("q/src"));
         assert_eq!(left(), [true, false, true, false, true, false]);
+    }
+
+    /// The files were not checked for it since.
+    #[test]
+    fn a_command_does_not_save_a_forgotten_record_again() {
+        let (_tmp, dir) = root();
+        fs::create_dir(dir.join("runtime")).unwrap();
+        let project = dir.join("p");
+        fs::create_dir(&project).unwrap();
+        write(&project.join("flake.nix"), "{ }");
+        let shell = shell(&project, false, "");
+        let path = shell.command_record(&dir);
+        prepared(&project, reads(&[], &[]))
+            .save(&path, &shell)
+            .unwrap();
+        let last = Prepared::load_for(&path, &shell).unwrap();
+        let again = || last.save_with(&path, &shell, || Ok(last.is_recorded(&path)));
+        assert!(again().unwrap());
+        forget_commands(&dir, &project);
+        assert!(!again().unwrap());
+        assert!(!path.exists());
+        // An install that prepared the shell has given it a slot of its own.
+        let mut newer = last.clone();
+        newer.slot += 1;
+        newer.save(&path, &shell).unwrap();
+        assert!(!again().unwrap());
+        assert_eq!(Prepared::load(&path).unwrap().slot, newer.slot);
     }
 
     /// The same shell gets another slot too: see

@@ -358,8 +358,12 @@ pub async fn prepare_layer(
                 {
                     prepared::note_use(&path);
                 } else if record != Record::No {
-                    // Another edit can have got the slot meanwhile. Then its record stays.
-                    let is_ours = || Ok(slots::is_filled(root.path(), last.slot(), &last.drv));
+                    // Another edit can have got the slot meanwhile. Then its record stays. And
+                    // `mise install` can have removed a command's, whose files have to be checked.
+                    let is_ours = || {
+                        Ok((record != Record::Command || last.is_recorded(&path))
+                            && slots::is_filled(root.path(), last.slot(), &last.drv))
+                    };
                     let saved = last
                         .read_again(&shell, &source(reads)?, warnings)
                         .with_told(told)

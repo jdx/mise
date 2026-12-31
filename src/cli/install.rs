@@ -253,6 +253,9 @@ impl Install {
             set_cli_minimum_release_age_cutoff(cutoff);
         }
         super::lock::skip_lockfile_updates_when_tasks_fail();
+        if self.tool.is_none() && !self.system && self.shared.is_none() && !self.is_dry_run() {
+            super::flake_args::forget_commands();
+        }
         let mut config = Config::get().await?;
         if self.tool.is_none() && !self.monorepo {
             // Plugins decide which idiomatic version files map to their tool, so
