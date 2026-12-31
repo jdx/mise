@@ -105,6 +105,7 @@ assert_fail_contains "$(yes_on_tty "env MISE_PARANOID=config mise x --flake -- p
 assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "untrusted flake project"
 # Enter alone means no, and records nothing.
 assert_fail_contains "$(enter_on_tty "mise x --flake -- printenv MIXED")" "Trust "
+assert_fail_contains "$(enter_on_tty "mise x --flake -- printenv MIXED")" "untrusted flake project"
 assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "untrusted flake project"
 assert_contains "$(yes_on_tty "mise x --flake -- printenv MIXED")" "flake"
 assert "mise x --flake -- printenv MIXED </dev/null" "flake"
