@@ -13,7 +13,7 @@ use crate::backend::{Backend, OptionSpec, VersionInfo};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::install_context::InstallContext;
 use crate::lockfile::PlatformInfo;
-use crate::toolset::{ToolVersion, ToolVersionOptions, lock_platform_command};
+use crate::toolset::{ToolVersion, ToolVersionOptions, missing_platform};
 
 #[cfg(nix_store)]
 pub(crate) mod admission;
@@ -272,13 +272,13 @@ impl NixBackend {
             if let Some(error) = self.recorded_as_unsupported(&tv, &platform) {
                 return Err(error);
             }
-            let (lockfile, command) = lock_platform_command(&_ctx.config, &tv.request, &platform);
-            jdx_err::bail!(
-                "{lockfile} has no entry for nix:{}@{} on {platform} (--locked mode)\n\
-                 hint: Run `{command}` to add it",
-                self.tool_name(),
-                tv.version
-            );
+            let (lockfile, hint) = missing_platform(&_ctx.config, &tv.request, &platform);
+            let tool = format!("nix:{}@{}", self.tool_name(), tv.version);
+            let problem = match lockfile {
+                Some(lockfile) => format!("{lockfile} has no entry for {tool} on {platform}"),
+                None => format!("no lockfile has an entry for {tool} on {platform}"),
+            };
+            jdx_err::bail!("{problem} (--locked mode)\nhint: {hint}");
         }
         #[cfg(nix_store)]
         if !may_build(&tv)? && catalog::is_build(locked) {

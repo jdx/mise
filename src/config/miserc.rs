@@ -131,6 +131,20 @@ pub(crate) fn expand_env_sets(names: Vec<String>) -> Vec<String> {
     expand_with(names, get().env_sets.as_ref())
 }
 
+/// The environments that `names` stand for in a run from `dir`, or those its files select if the
+/// user names none, and its `auto_env`.
+pub(crate) fn environments_in(
+    dir: &Path,
+    names: Option<Vec<String>>,
+) -> (Vec<String>, Option<bool>) {
+    let settings = settings_in(dir).unwrap_or_default();
+    let names = names.or(settings.env).unwrap_or_default();
+    (
+        expand_with(names, settings.env_sets.as_ref()),
+        settings.auto_env,
+    )
+}
+
 fn expand_with(
     names: Vec<String>,
     sets: Option<&indexmap::IndexMap<String, Vec<String>>>,
