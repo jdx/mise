@@ -791,28 +791,52 @@ through them. To run the hook, ask for it for one command with
 
 **Libraries of the shell's packages work.** With
 `packages = [ pkgs.python3 pkgs.python3Packages.requests ]`, `import requests`
-works in the shell. In a trusted project, mise sets `PYTHONPATH`, `PERL5LIB`,
-`RUBYLIB`, `GEM_PATH`, and `R_LIBS_SITE` if every directory in the variable is in a
-package of this shell. While you are in the shell, the variable replaces your own
-value, as with `--hook`.
+works in the shell. In a trusted project, mise sets these variables if every
+directory or file in them is in a package of this shell:
 
-If one entry is anything else, such as a directory of the project, mise leaves the
-whole variable out and lists it, and only `--hook` sets it. mise checks this each time
-it sets the variable, and warns if one that it set before is left out now. An activated
-terminal keeps its value until the next prompt. A copy of project files
-in the Nix store, as in `PYTHONPATH = "${./src}"`, counts as a package of the shell, so
-your edits there show only after mise has prepared the shell again.
+| Language   | Variables                                                          |
+| ---------- | ------------------------------------------------------------------ |
+| Java       | `CLASSPATH`                                                        |
+| Lua        | `LUA_PATH` and `LUA_CPATH`, also with a version, as `LUA_PATH_5_4` |
+| Node.js    | `NODE_PATH`                                                        |
+| Perl       | `PERL5LIB`                                                         |
+| Python     | `PYTHONPATH`                                                       |
+| R          | `R_LIBS_SITE`                                                      |
+| Ruby       | `RUBYLIB` and `GEM_PATH`                                           |
+| Tcl and Tk | `TCLLIBPATH`, `TCL_LIBRARY`, `TK_LIBRARY`, and as `TCL8_6_TM_PATH` |
+
+While you are in the shell, the variable replaces your own value, as with `--hook`.
+
+If one entry is anything else, such as a directory of the project, a relative path, or
+an empty entry, mise leaves the whole variable out and lists it, and only `--hook` sets
+it. To use a directory of the project, set the variable in `mise.toml`, where it
+replaces the shell's:
+
+```toml
+[env]
+NODE_PATH = "{{config_root}}/lib"
+```
+
+`;;` in `LUA_PATH` and `LUA_CPATH` is allowed. It stands for the places where Lua looks
+without the variable, and these include the current directory. mise doesn't check
+Bundler's variables, such as `BUNDLE_GEMFILE`, which only matter when you run Bundler.
+
+mise checks the paths each time it sets the variable, and warns if one that it set
+before is left out now. An activated terminal keeps its value until the next prompt. A
+copy of project files in the Nix store, as in `PYTHONPATH = "${./src}"`, counts as a
+package of the shell, so your edits there show only after mise has prepared the shell
+again.
 
 ::: warning
-Every Python, Perl, Ruby, and R program that starts in the shell looks in these
-packages first, not only the shell's own programs. That includes tools of your system and
-what your prompt runs. On Ubuntu, for example, even a mistyped command starts a
+Every program of these languages that starts in the shell looks in these packages, most
+of them first, not only the shell's own programs. That includes tools of your system
+and what your prompt runs. On Ubuntu, for example, even a mistyped command starts a
 Python program, `command-not-found`.
 
 - Such a program can load a module from the flake instead of its own, and can fail if
   that one doesn't fit.
 - A package can have code that runs at every start: `sitecustomize` in Python,
-  `strict` in nearly every Perl program, and `rubygems` in Ruby.
+  `strict` in nearly every Perl program, `rubygems` in Ruby, and `init.tcl` in Tcl.
 - A root shell that keeps these variables runs that code as root. `sudo` normally
   removes them, but a container where you are root doesn't.
 
@@ -851,6 +875,8 @@ mise shell --unset --flake  # back to what the project selects
 - A prepared shell keeps its inputs on disk until its flake is gone or nothing
   used it for 30 days. If you prepare more shells than mise has room for, the
   ones that were prepared earlier can need another `mise install`.
+- If you move mise's Nix folder or remove packages from it, commands prepare the shell again,
+  and the prompt says that it is not prepared.
 - Some flakes read or list a whole directory, such as `src = ./.`, or read their
   own Git revision. Commands compare the whole source for those on every run, and
   evaluate the flake again if it changed. The prompt can miss changes there. It
@@ -1018,10 +1044,23 @@ outputs (such as source tarballs) over HTTPS and verify their pinned hashes,
 and build remaining derivations locally in a sandbox with no network,
 credentials, or home directory (Bubblewrap on Linux, Seatbelt on macOS). Before
 starting, mise lists what it plans to download and says how many packages it
-builds. It then names each build as it starts. A build that runs for long shows
+builds. From 20 downloads on it only gives the numbers, and `--verbose` shows the
+list. It always names a builder that gets network access to download something with
+a pinned hash. From 100 builds on it warns that they can take hours. Press Ctrl+C to
+stop them. mise then doesn't keep what it has built, so the next run starts again.
+It doesn't keep the finished builds either if a later one fails. A common reason for
+so many builds is a flake with its own binary cache in `nixConfig`: mise ignores that
+setting and uses only `cache.nixos.org`. Once the builds start, mise names each build
+as it starts. A build that runs for long shows
 the last line of its output from time to time. If a build fails, mise shows the
 last lines and where the whole log is. To see all output, use `--verbose`. mise
 only gets the first 64 KiB of a line, and says so where the rest is missing.
+
+Sources that only a Git server has, such as those of `fetchgit`,
+`fetchFromGitHub` with submodules, or Git dependencies in a `Cargo.lock`, are
+fetched with Git's own protocol over HTTPS. The server must be public: mise sends
+no login and, unless a proxy is configured, reaches only public addresses for
+them. Behind a proxy, the proxy decides what it reaches.
 
 There is one exception to the missing network: dependencies that mise cannot
 download itself, such as npm packages, are downloaded by their own builder and
@@ -1047,11 +1086,9 @@ Nix's `--max-jobs 0`), pass `--no-build` or set
 nix.local_builds = false
 ```
 
-Some flakes require explicit opt-in flags because they raise resource limits,
-build generated evaluation inputs, or fetch additional external sources:
+Some flakes require explicit opt-in flags because they build generated evaluation
+inputs or fetch additional external sources:
 
-- `--large-eval` raises evaluation limits for large nixpkgs expressions (each
-  attempt can use over 4 GiB of memory).
 - `--build-import <DRV^OUTPUT>` allows building one generated import during
   evaluation on Linux.
 - `--allow-shallow-git <PIN>` authorizes a verified shallow Git tree for
@@ -1171,6 +1208,22 @@ and `--no-build` never uses your own builds.
 Flake downloads honor the same [HTTP proxy settings](/faq.html#how-do-i-use-mise-with-http-proxies)
 as other mise downloads and verify each download against its pinned hash. Most
 inputs that are not GitHub archives [need a direct connection](#input-hosts).
+
+#### Limits for one evaluation {#evaluation-limits}
+
+mise stops the evaluation of a flake that needs too much work or reads too many files.
+The limits are high enough for almost every dev shell, and most need under 2 GiB of memory.
+A flake written to use much memory can reach about 6 GiB before mise stops it, so only
+[trust a project](/security.html#configuration-trust) that you would run code from.
+
+If several mise commands evaluate flakes at once, they wait for each other unless there is
+enough free memory: 2 GiB for each. A container without a memory limit of its own evaluates
+one at a time, because it can't see whether a limit around it applies. This is per user.
+After a minute, a command stops waiting and evaluates too. A flake that hasn't changed is
+mostly not evaluated again, and then nothing waits. mise can't save an evaluation that
+downloads sources itself or needs a generated import, so that one runs each time.
+
+No option raises the limits. `--large-eval`, which did, is still accepted and has no effect.
 
 ## Store management {#store-management}
 
@@ -1410,7 +1463,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | `other users can write to` a folder           | A Nix store needs parent folders that only you or root can change. Run the `chmod` from the message, or use a folder elsewhere.                         |
 | No space left                                 | Run `mise nix store gc --now` to delete what nothing uses. It can't clean up a [`MISE_NIX_ROOT`](#private-store), so free space on its disk instead.    |
 | Cleanup removes nothing                       | Unused store objects stay for 7 days, and their cleanup doesn't work on every file system. See [Remove tools and reclaim space](#cleanup).              |
-| Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 4 GiB of memory).                                                    |
+| Flake `is too large for mise to evaluate`     | No option raises [the limits](#evaluation-limits). Move what you need into a smaller flake, or use Nix for this one.                                    |
 | Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.                  |
 | Store `is not owned by` this installation     | `rm -rf` on mise's data leaves read-only packages. The message has a command to remove them. `mise implode` deletes all data properly.                  |
 | Flake receipt verification failed             | Confirm the failure is expected, then run `mise nix store forget-receipt <SELECTION>` with the selection printed in the error and rerun online.         |

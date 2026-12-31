@@ -57,7 +57,6 @@ version, or set MISE_NIX_AUTO_GC=0.
 - **`[FLAKE]`** — Local directory with an optional #name (defaults to the nearest flake)
 
 ## Flags
-- **`--large-eval`** — Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply.
 - **`--build-import <DRV^OUTPUT>`** — Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 - **`--output <NAME>`** — Select one output instead of the package’s default output
 - **`-o --out-link <PATH>`** — Also make a symlink at PATH to the built output. Only a symlink already at PATH is replaced; anything else there is refused. If another process puts something else at PATH while mise replaces the link, mise keeps that in a .mise-link-* directory beside PATH and names it.

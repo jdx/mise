@@ -215,8 +215,9 @@ impl Source {
 
     pub fn local(directory: &Path) -> Self {
         let git = |args: &[&str]| {
-            std::process::Command::new("git")
-                .arg("-C")
+            let mut cmd = std::process::Command::new("git");
+            mise_util::git::without_nix_libraries(&mut cmd);
+            cmd.arg("-C")
                 .arg(directory)
                 .args(args)
                 .stdin(std::process::Stdio::null())

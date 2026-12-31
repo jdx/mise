@@ -486,7 +486,7 @@ impl Local<'_> {
                 || recorded.plan().fetches().contains(&closure.drv_path),
             "unexpected local plan without the selected package"
         );
-        super::super::runtime::announce(recorded.plan());
+        super::super::runtime::announce(recorded.plan(), &resolved.ignored_nix_config);
         let flake = self.project.join(OsStr::from_bytes(self.flake_dir));
         go::check_builders(self.go, recorded.plan(), closure, &flake)?;
         let running = lease.before_launch()?;
@@ -507,7 +507,7 @@ impl Local<'_> {
                 super::super::runtime::download,
                 |send, choose| recorded.realize_trusted_choosing(send, choose),
             ),
-            None => recorded.realize_trusted_with_downloads(go::upstream(
+            None => recorded.realize_trusted_with_requests(go::upstream(
                 self.go.filter(|_| !vendored),
                 &builds,
                 &mut modules,
@@ -518,7 +518,8 @@ impl Local<'_> {
         if running.finish_if_stopped(&realized)? {
             work.disable_cleanup(false);
         }
-        let (package, receipt) = realized?;
+        let (package, receipt) =
+            realized.map_err(|err| super::super::git_source::explain(err, closure))?;
         let result = select(&entry, package)?;
         let work = work.keep();
         entry.publish(&work, &receipt)?;

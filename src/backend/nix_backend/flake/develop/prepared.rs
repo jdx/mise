@@ -14,7 +14,7 @@ use super::super::evaluations::Reads;
 use super::super::generation::Origin;
 use super::super::project::{self, Location, Project};
 use super::super::{authorize, ensure_enabled, lock as flake_lock, parse_reference, separate};
-use super::slots;
+use super::{shared, slots};
 use crate::config::Config;
 use crate::file::display_path;
 use crate::flake::{Activation, Notice, Selection, Watch};
@@ -157,6 +157,10 @@ pub(super) struct Prepared {
     /// was first recorded if warnings were hidden then. None from a mise that did not record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     told: Option<Vec<String>>,
+    /// The Nix root it was saved in, which `variables` name. None from a mise that did not
+    /// record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    store: Option<PathBuf>,
 }
 
 /// What a shell was evaluated from.
@@ -406,6 +410,8 @@ impl Prepared {
             },
             separate,
             told: None,
+            // Known when it is saved.
+            store: None,
         }
     }
 
@@ -515,12 +521,13 @@ impl Prepared {
         claim: impl FnOnce() -> io::Result<bool>,
     ) -> Result<bool> {
         let dir = path.parent().unwrap();
-        let root = dir.parent().and_then(Path::parent);
+        let root = root_of(path);
         super::super::runtime::private_dir(dir)?;
         let _lock = lock(dir)?;
         let last = Self::load(path);
         if let Some(last) = &last
             && last.root == shell.root
+            && last.has_packages(path)
             && last.is_unchanged(shell)
             && !self.is_unchanged(shell)
             && root.is_some_and(|root| super::slots::is_filled(root, last.slot, &last.drv))
@@ -529,6 +536,7 @@ impl Prepared {
             return Ok(true);
         }
         let mut record = self.clone();
+        record.store = root.map(Path::to_owned);
         // A terminal that has said it about this shell need not repeat it.
         if let Some(last) = &last
             && self.is_same_shell(last)
@@ -563,9 +571,45 @@ impl Prepared {
     }
 
     /// The record at `path`, if the shell was prepared from the source root
-    /// `shell` has now, which is the one the user trusts.
+    /// `shell` has now, which is the one the user trusts, and its packages are still there.
     pub(super) fn load_for(path: &Path, shell: &Shell) -> Option<Self> {
-        Self::load(path).filter(|prepared| prepared.root == shell.root)
+        Self::load(path)
+            .filter(|prepared| prepared.root == shell.root && prepared.has_packages(path))
+    }
+
+    /// Whether the Nix root is still where it was when this was saved at `path`, and has the
+    /// packages in `PATH`. Without one of them, the shell would run the host's program of the
+    /// same name. What is in a package isn't looked at: that is for `mise install`.
+    fn has_packages(&self, path: &Path) -> bool {
+        let root = root_of(path);
+        if self.store.as_deref() != root {
+            debug!(
+                "the flake shell in {} is for another Nix root: {:?}",
+                path.display(),
+                self.store
+            );
+            return false;
+        }
+        let missing = |package: &PathBuf| package.symlink_metadata().is_err();
+        let missing = root.and_then(|root| self.packages(root).into_iter().find(missing));
+        if let Some(package) = &missing {
+            debug!("a flake shell has lost {}", package.display());
+        }
+        missing.is_none()
+    }
+
+    /// The packages in the Nix root `root` that `PATH` names.
+    fn packages(&self, root: &Path) -> BTreeSet<PathBuf> {
+        let places = shared::places(root, &slots::inputs(root, self.slot));
+        let path = self.variables.get("PATH").map(OsStr::new);
+        std::env::split_paths(path.unwrap_or_default())
+            .filter_map(|entry| {
+                places.iter().find_map(|place| {
+                    let name = entry.strip_prefix(place).ok()?.iter().next()?;
+                    Some(place.join(name))
+                })
+            })
+            .collect()
     }
 
     /// [Self::load_for], with what `find` finds for it. A record and its slot
@@ -697,7 +741,7 @@ impl Prepared {
             shell: self.drv.clone(),
             variables: self.variables.clone(),
             trusted: false,
-            inputs: root.join(SLOTS).join(format!("{:02}", self.slot)),
+            inputs: slots::inputs(root, self.slot),
             position,
         }
     }
@@ -713,6 +757,11 @@ fn format_with(separate: &[String]) -> u32 {
     } else {
         SEPARATE_FORMAT
     }
+}
+
+/// The Nix root with the record at `path`.
+fn root_of(path: &Path) -> Option<&Path> {
+    path.ancestors().nth(Path::new(SHELLS).iter().count() + 1)
 }
 
 /// Held to replace a record, or to remove one after another look at it.
@@ -789,16 +838,22 @@ pub(crate) fn watched_by(path: &Path) -> Vec<PathBuf> {
     let Some(prepared) = Prepared::load(path) else {
         return vec![];
     };
-    let id = path
-        .ancestors()
-        .nth(3)
-        .map(|root| root.join(SLOTS).join(format!("{:02}.id", prepared.slot)));
+    let root = root_of(path);
+    let id = root.map(|root| root.join(SLOTS).join(format!("{:02}.id", prepared.slot)));
+    // The folders with its packages, which change when one is removed.
+    let packages = root.map(|root| prepared.packages(root));
+    let places: BTreeSet<PathBuf> = packages
+        .iter()
+        .flatten()
+        .filter_map(|package| package.parent().map(Path::to_owned))
+        .collect();
     prepared
         .reads
         .iter()
         .filter(|read| read.state != State::Dir)
         .map(|read| below(&prepared.root, &read.path))
         .chain(id)
+        .chain(places)
         .collect()
 }
 
@@ -1155,6 +1210,63 @@ mod tests {
         write(&dir.join("flake.nix"), "{ outputs = 2; }");
         slow.save(&path, &shell).unwrap();
         assert_eq!(last(), "old.drv");
+    }
+
+    #[test]
+    fn a_shell_without_its_packages_is_prepared_again() {
+        let (_tmp, dir) = root();
+        write(&dir.join("flake.nix"), "{ }");
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        let shell = shell(&dir, true, "default");
+        let make = |root: &Path| {
+            let path = |rest: &str| root.join("runtime").join(rest).join("bin");
+            let entries = [path("i/A-jq"), path("l/03/r/B-own"), path("l/03/C-alone")];
+            for entry in &entries {
+                fs::create_dir_all(entry).unwrap();
+            }
+            // One that never was a package.
+            let host = PathBuf::from("/nonexistent/bin");
+            let entries = entries.into_iter().chain([host]);
+            let mut prepared = prepared(&dir, reads(&["flake.nix"], &[]));
+            let value = std::env::join_paths(entries).unwrap();
+            prepared
+                .variables
+                .insert("PATH".into(), value.into_string().unwrap());
+            prepared
+        };
+        let record = shell.record(&old);
+        make(&old).save(&record, &shell).unwrap();
+        assert!(Prepared::load_for(&record, &shell).is_some());
+
+        // The whole root has another place.
+        fs::rename(&old, &new).unwrap();
+        let moved = shell.record(&new);
+        assert!(Prepared::load(&moved).is_some());
+        assert!(Prepared::load_for(&moved, &shell).is_none());
+        // Such a record isn't kept as a newer one.
+        make(&new).save(&moved, &shell).unwrap();
+        assert!(Prepared::load_for(&moved, &shell).is_some());
+        // Or it is back, with what was prepared there.
+        fs::rename(&new, &old).unwrap();
+        assert!(Prepared::load_for(&record, &shell).is_none());
+
+        for package in ["i/A-jq", "l/03/r/B-own", "l/03/C-alone"] {
+            make(&old).save(&record, &shell).unwrap();
+            let watched = watched_by(&record);
+            let package = old.join("runtime").join(package);
+            assert!(watched.contains(&package.parent().unwrap().to_owned()));
+            fs::remove_dir_all(&package).unwrap();
+            assert!(Prepared::load_for(&record, &shell).is_none());
+        }
+
+        // An older mise didn't record the root.
+        make(&old).save(&record, &shell).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("store").unwrap();
+        write(&record, &value.to_string());
+        assert!(Prepared::load(&record).is_some());
+        assert!(Prepared::load_for(&record, &shell).is_none());
     }
 
     /// The slot gets another identity, then the record another derivation.

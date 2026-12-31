@@ -612,7 +612,7 @@ impl Session<'_> {
                 fetch,
             )
             .wrap_err("planning local builds for the development shell inputs")?;
-        runtime::announce(recorded.plan());
+        runtime::announce(recorded.plan(), &self.resolved.ignored_nix_config);
         let flake = self.project.root.join(&self.project.flake_dir);
         go::check_builders(self.go, recorded.plan(), closure, &flake)?;
         let running = lease.before_launch()?;
@@ -629,7 +629,7 @@ impl Session<'_> {
                 runtime::download,
                 |send, choose| recorded.realize_dev_shell_trusted_choosing(closure, send, choose),
             ),
-            None => recorded.realize_dev_shell_trusted_with_downloads(
+            None => recorded.realize_dev_shell_trusted_with_requests(
                 closure,
                 go::upstream(self.go, &builds, modules, runtime::download),
             ),
@@ -638,7 +638,9 @@ impl Session<'_> {
         if running.finish_if_stopped(&realized)? {
             work.disable_cleanup(false);
         }
-        let (shell, receipt) = realized.wrap_err("building development shell inputs locally")?;
+        let (shell, receipt) = realized
+            .map_err(|err| super::git_source::explain(err, closure))
+            .wrap_err("building development shell inputs locally")?;
         let work = work.keep();
         entry.publish(&work, &receipt)?;
         Ok(shell)

@@ -98,6 +98,13 @@ let
       runHook postInstall
     '';
   };
+  crowd = name: count: shWith {
+    parts = builtins.genList (n: sh "mise-e2e-${name}-${toString n}" "echo > $out") count;
+  } "mise-e2e-${name}-1" (bb + ''
+    b mkdir -p $out/bin $out/share
+    echo ${name} > $out/share/data
+    b tar xf ${./sample.tar} -C $out/bin
+  '') // { version = "1"; meta.mainProgram = "sample"; };
   bb = "b() { ${busybox} \\"$@\\"; }; ";
 in {
   sample = sh "mise-e2e-sample-VERSION" (bb + ''
@@ -106,6 +113,9 @@ in {
     b tar xf ${./sample.tar} -C $out/bin
   '') // { version = "VERSION"; meta.mainProgram = "sample"; };
   part = partOf "mise-e2e-whole-1" "a part";
+  # With the packages that only they need and the stdenv: 100 and 120 builds.
+  hundred = crowd "hundred" 98;
+  more = crowd "more" 118;
   # Free, but it needs the unfree driver.
   unfree-part = partOf "mise-e2e-unfree-whole-1" "a part of ${driver}";
   # As buildGoModule makes it, for what mise reads of it.
@@ -118,6 +128,27 @@ in {
   # Needs the same modules and is never done.
   gotool-endless = sh "mise-e2e-gotool-endless-1" "read line < ${goModules}/modules.txt; while :; do :; done"
     // { version = "1"; };
+  # Its source is a repository with a submodule, as nixpkgs' fetchgit gets it. mise reads what
+  # to do from the attributes, and knows fetchgit by its builder.sh, which the test provides.
+  git-source =
+    let source = derivation {
+      inherit system;
+      name = "mise-e2e-git-source";
+      builder = "${busybox}/bin/sh";
+      args = [ "-e" (builtins.path { path = ./fetchgit.sh; name = "builder.sh"; }) ];
+      fetcher = builtins.path { path = ./fetchgit.sh; name = "nix-prefetch-git"; };
+      url = "https://github.com/tmux-plugins/tpm.git";
+      rev = "e261deb1b47614eed3400089ce7197dc68acc4eb";
+      fetchSubmodules = true;
+      outputHash = "sha256-ce/gJXiXD+HOxGIeXwBhrt166CiVEJxDKSU7gbhswIA=";
+      outputHashMode = "recursive";
+      outputHashAlgo = "sha256";
+    }; in sh "mise-e2e-git-tool-1" (bb + ''
+      b mkdir -p $out/bin $out/share
+      read line < ${source}/lib/tmux-test/README.md
+      echo "$line" > $out/share/data
+      b tar xf ${./sample.tar} -C $out/bin
+    '') // { version = "1"; meta.mainProgram = "sample"; };
   licensed = unfree "mise-e2e-licensed" [ { fullName = "Example Source License 1.1"; } ] (bb + ''
     b mkdir -p $out/bin $out/share
     read line < ${driver}
@@ -176,6 +207,7 @@ with tarfile.open(fileobj=archive, mode="w") as tar:
 files = {
     "default-builder.sh": "",
     "default.nix": module,
+    "fetchgit.sh": Path("fetchgit.sh").read_bytes() if Path("fetchgit.sh").exists() else "",
     "go": {"go.mod": gomod, "go.sum": gosum, "main.go": main},
     "sample.tar": archive.getvalue(),
 }

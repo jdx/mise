@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+
+# A local build gets a source that only a Git server has: nixpkgs fetches a
+# repository with its submodules by Git's own protocol. The derivation pins
+# the result by hash.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64) system=x86_64-linux ;;
+  macos-arm64) system=aarch64-darwin ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: local Nix builds need a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1
+# The store path of the harness directory is too long to relocate into.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+mkdir project
+cd project || exit
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+cat >flake.nix <<NIX
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/dd3cfcafd3168dacca0c76edcb40f60247041ade";
+  outputs = { self, nixpkgs }:
+    let
+      pkgs = nixpkgs.legacyPackages.$system;
+      # 330 kB with its submodule.
+      source = args: pkgs.fetchFromGitHub ({
+        name = "mise-e2e-source";
+        owner = "tmux-plugins";
+        repo = "tpm";
+        rev = "e261deb1b47614eed3400089ce7197dc68acc4eb";
+        fetchSubmodules = true;
+        hash = "sha256-ce/gJXiXD+HOxGIeXwBhrt166CiVEJxDKSU7gbhswIA=";
+      } // args);
+      app = src: pkgs.writeShellScriptBin "source" ''
+        test -x \${src}/tpm && test -f \${src}/lib/tmux-test/README.md && echo complete
+      '';
+      wrong = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    in {
+      packages.$system = {
+        default = app (source { });
+        wrong = app (source { hash = wrong; });
+        # No such commit.
+        gone = app (source { rev = "0123456789012345678901234567890123456789"; hash = wrong; });
+        private = app (pkgs.fetchgit {
+          name = "mise-e2e-private";
+          url = "https://127.0.0.1/repo.git";
+          rev = "0123456789012345678901234567890123456789";
+          hash = wrong;
+        });
+      };
+      devShells.$system.default = pkgs.mkShell { packages = [ (app (source { })) ]; };
+    };
+}
+NIX
+git add .
+
+# An untrusted project gets nothing.
+output=$(env -u CI -u GITHUB_ACTIONS MISE_TRUSTED_CONFIG_PATHS=/nonexistent MISE_YES=0 \
+  mise nix build 2>&1 </dev/null) && fail "an untrusted project was built"
+[[ $output == *"untrusted flake project"* ]] || fail "the trust was not named: $output"
+export MISE_TRUSTED_CONFIG_PATHS="$PWD" MISE_YES=0
+
+assert_fail_contains "mise nix build --no-build" "missing from the signed Nix cache"
+# Its evaluation is saved, but the source is not here yet.
+assert_fail_contains "MISE_OFFLINE=1 mise nix build" "offline"
+mise nix build >../built || fail "the build with a Git source failed"
+assert "$(cat ../built)/bin/source" "complete"
+assert "MISE_OFFLINE=1 mise nix build" "$(cat ../built)"
+assert "mise nix dev -- source" "complete"
+
+assert_fail_contains "mise nix build '.#wrong'" "NAR SHA-256 mismatch: got sha256-ce/gJXiX"
+# These say which package it is about and what to do.
+output=$(mise nix build '.#gone' 2>&1) && fail "a commit that is not there was built"
+[[ $output == *"source needs the Git source mise-e2e-source, "*"are still there and public"* ]] ||
+  fail "the error does not help: $output"
+[[ $output != *with_requests* ]] || fail "the error names a function: $output"
+output=$(mise nix build '.#private' 2>&1) && fail "a private address was used"
+[[ $output == *"source needs the Git source mise-e2e-private, "*"private network destination"* ]] ||
+  fail "the private address was not refused: $output"
