@@ -206,6 +206,16 @@ pub(crate) fn forget_commands() {
     }
 }
 
+/// [forget_commands] for the flake that `config` selects, if that is in another project.
+pub(crate) fn forget_commands_of_selected(config: &Config) {
+    #[cfg(nix_store)]
+    if let Some(selection) = crate::flake::selection(config) {
+        crate::backend::nix_flake::forget_selected_command_layers(&selection);
+    }
+    #[cfg(not(nix_store))]
+    let _ = config;
+}
+
 /// Prepare the selected shell for `mise install`, checking everything it
 /// depends on again. Returns whether a `dry_run` left something to do.
 /// With `force`, its packages that no cache has are built again.
