@@ -309,6 +309,10 @@ linking then fails with `library not found for -liconv` or `-lresolv`. If you ne
 libraries or a compiler from nixpkgs, use a [flake's development shell](#flakes),
 where nixpkgs sets them up together.
 
+In a flake's shell made with `mkShell`, Apple's `git` stops with `error: tool 'git' not
+found`, because the shell points Apple's tools to the SDK from nixpkgs. Add `pkgs.git` to
+the shell, or use `mkShellNoCC` if you don't need a compiler.
+
 mise doesn't add apps to `/Applications`. If a package has one, open it from the
 tool's folder:
 
