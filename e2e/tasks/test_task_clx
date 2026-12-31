@@ -11,7 +11,10 @@ run = "exit 7"
 
 [tasks.muted]
 silent = true
-run = 'test -z "$CLX_PROGRESS_FD"'
+run = 'test -z "$CLX_PROGRESS_FD$CLX_PROTOCOL_VERSION$CLX_PARENT_ID"'
+
+[tasks.stale]
+run = 'test -z "$CLX_PROGRESS_FD$CLX_PROTOCOL_VERSION$CLX_PARENT_ID"'
 TOML
 
 cat >worker.py <<'PY'
@@ -49,6 +52,24 @@ MISE_CLX=agent MISE_CLX_EVENTS=failed mise run fail 2>err || status=$?
 assert_contains "cat failed" '"outcome":"failure"'
 MISE_CLX=ci MISE_CLX_EVENTS=silent mise run muted
 [[ ! -s silent ]]
+
+# A stale descriptor can refer to a log file by the time mise starts.
+CLX_PROTOCOL_VERSION=1 CLX_PROGRESS_FD=9 CLX_PARENT_ID=root mise run stale 9>regular
+[[ ! -s regular ]]
+
+# Global flags and naked tasks go through the same parser. A flag after
+# the task name belongs to the task.
+MISE_CLX=ci MISE_CLX_EVENTS=naked mise -C . check --silent >out
+assert_contains "cat naked" '"label":"Tests"'
+export MISE_CLX=ci MISE_CLX_EVENTS=unexpected
+mise run -S stale
+mise run -o silent stale
+mise run --jobs 2 --output silent stale
+MISE_SILENT=1 mise run stale
+MISE_QUIET=1 mise run stale
+MISE_TASK_OUTPUT=silent mise run stale
+assert_fail "test -e unexpected"
+unset MISE_CLX MISE_CLX_EVENTS
 
 # Refuse to truncate an existing event log.
 assert_fail "MISE_CLX=ci MISE_CLX_EVENTS=events mise run check"

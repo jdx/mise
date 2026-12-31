@@ -79,32 +79,13 @@ fn progress_host(args: &[String]) -> std::io::Result<Option<u8>> {
             .first()
             .is_some_and(|arg| env::is_mise_path(arg.as_ref()))
         || clx::progress::is_disabled()
+        || env::var_is_true("MISE_QUIET")
     {
         return Ok(None);
     }
-    let label = match args.get(1).map(String::as_str) {
-        Some("run" | "r") => "mise run",
-        Some("bootstrap") => "mise bootstrap",
-        _ => return Ok(None),
+    let Some(label) = cli::progress_label(args) else {
+        return Ok(None);
     };
-    // Leave quiet and silent invocations alone, including scripts that
-    // depend on empty stderr. Stop at the argument separator.
-    if args
-        .iter()
-        .skip(2)
-        .take_while(|arg| *arg != "--")
-        .any(|arg| {
-            matches!(
-                arg.as_str(),
-                "--quiet" | "-q" | "--silent" | "--output=silent"
-            )
-        })
-        || args
-            .get(2..4)
-            .is_some_and(|pair| pair == ["--output", "silent"])
-    {
-        return Ok(None);
-    }
     let format = match std::env::var("MISE_CLX").as_deref() {
         Ok("auto" | "1") => Format::detect(),
         Ok("agent") => Format::Agent,

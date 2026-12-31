@@ -104,6 +104,10 @@ impl SingleReport for ProgressReport {
         // Only publish the phase. Details can include subprocess output.
         #[cfg(unix)]
         self.job.activity_message(&redact_output(&message));
+        self.set_process_output(message);
+    }
+
+    fn set_process_output(&self, message: String) {
         *self.phase.lock().unwrap() = message.replace('\r', "");
         self.render_message();
     }

@@ -922,15 +922,32 @@ impl TaskExecutor {
         // first, or whose program is missing or not executable, keeps the last log.
         let spawned_log = run_log.clone();
         #[cfg(unix)]
-        let activity = if output == TaskOutput::Silent || task.silent.suppresses_stderr() {
-            cmd = cmd.env_remove("CLX_PROGRESS_FD");
-            None
-        } else {
-            let activity = mise_ui::activity::Activity::start(&task.name, None);
-            if let Some(activity) = &activity {
-                cmd = cmd.env("CLX_PARENT_ID", activity.id());
+        let activity = {
+            use clx::execution::protocol;
+            // A task may only check the protocol version before writing to
+            // the descriptor. Never hand it a stale fd or a partial context.
+            let fd = protocol::descriptor().filter(|_| {
+                protocol::attached()
+                    && output != TaskOutput::Silent
+                    && !task.silent.suppresses_stderr()
+            });
+            if let Some(fd) = fd {
+                let activity = mise_ui::activity::Activity::start(&task.name, None);
+                let parent = activity
+                    .as_ref()
+                    .map_or_else(protocol::parent, |a| a.id().to_owned());
+                cmd = cmd
+                    .env("CLX_PROGRESS_FD", fd.to_string())
+                    .env("CLX_PROTOCOL_VERSION", protocol::VERSION)
+                    .env("CLX_PARENT_ID", parent);
+                activity
+            } else {
+                cmd = cmd
+                    .env_remove("CLX_PROGRESS_FD")
+                    .env_remove("CLX_PROTOCOL_VERSION")
+                    .env_remove("CLX_PARENT_ID");
+                None
             }
-            activity
         };
         let result = cmd
             // Cleanup the run owes keeps running when another task fails.

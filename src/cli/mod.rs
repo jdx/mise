@@ -1177,6 +1177,55 @@ fn cd_flag(args: &[String]) -> Option<PathBuf> {
     cd
 }
 
+/// Decide whether to start the supervisor before creating a runtime.
+/// Use the same command tree and task-argument escaping as the real parse:
+/// a task's own `--silent` must not silence mise.
+#[cfg(unix)]
+pub(crate) fn progress_label(args: &[String]) -> Option<&'static str> {
+    use usage_rs::Event;
+
+    let cmd = Cli::command();
+    let args = escape_task_args(cmd, &preprocess_args_for_naked_run(cmd, args));
+    let argv = args
+        .iter()
+        .skip(1)
+        .map(std::ffi::OsStr::new)
+        .collect::<Vec<_>>();
+    let mut parser = usage_rs::Parser::new(cmd, &argv);
+    let mut label = None;
+    while let Some(event) = parser.next_event() {
+        match event.ok()? {
+            Event::Command(command) if label.is_none() => {
+                label = Some(match command.name {
+                    "run"
+                        if !crate::env::var_is_true("MISE_SILENT")
+                            && !matches!(
+                                std::env::var("MISE_TASK_OUTPUT").as_deref(),
+                                Ok("silent" | "quiet")
+                            ) =>
+                    {
+                        "mise run"
+                    }
+                    "bootstrap" => "mise bootstrap",
+                    _ => return None,
+                });
+            }
+            Event::Flag { flag, value, .. } => {
+                let names = flag.longs();
+                if ["quiet", "silent", "raw", "help", "version"]
+                    .iter()
+                    .any(|&name| names.contains(name))
+                    || (names.contains("output") && matches!(value, Some(b"silent" | b"quiet")))
+                {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    label
+}
+
 /// Recognize the query path before configuration loading, even when query arguments are invalid.
 /// Parser events distinguish command names from flag values and task or exec payloads.
 fn is_packages_where_query(args: &[String]) -> bool {
