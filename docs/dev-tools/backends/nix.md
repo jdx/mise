@@ -1020,7 +1020,7 @@ Packages that `mise nix run` or `mise nix build` built in the same project aren'
 again for the shell, and the other way round. The same goes for the project's other
 shells. mise checks every file against its hash from the build first, and takes nothing
 that another version of mise built. Other projects and `nix:` tools with `build = true`
-build for themselves.
+build for themselves. So does a command with `--go-vendor`, but others can use what it built.
 
 `mise install --force` builds only the shell in `[flake]` again. A package that you run
 with `mise nix run` keeps its own finished build until you next change the project, and
@@ -1068,10 +1068,12 @@ mise exec --flake --hook -- mise run test
 
 The next command with the same `--flake` uses the shell again if nothing that it
 depends on changed. As with [`[flake]`](#project-flake), it then evaluates,
-downloads, and checks nothing except that you trust the project. With `--hook`,
+downloads, and checks nothing except that you trust the project. A flake that depends
+on its whole folder or its Git revision is still evaluated each time, but if that
+gives the same shell, mise uses it as it is. With `--hook`,
 every command prepares the shell. What `--flake` prepares changes nothing for the
 project's `[flake]` or your prompt. It is kept until its flake is gone or no command
-used it for 7 days, and it makes room for the shells of `[flake]` first. If a
+used it for about 7 days, and it makes room for the shells of `[flake]` first. If a
 program of it stopped working, run `mise install` in the project, or in one whose
 `[flake]` selects a shell of that flake. The next command then checks all of the shell's files, unless the install did.
 
@@ -1348,7 +1350,7 @@ tool that you uninstalled: their programs can stop working.
 
 - every output of `mise nix build` without an `--out-link`, even one that you just built
 - old local builds, except the last one of each project
-- what `mise nix dev` and `mise nix run` downloaded, so their next start needs the network
+- what `mise nix dev` and `mise nix run` downloaded, so their next start may need the network
 
 These stay:
 
@@ -1368,17 +1370,24 @@ The command stops with an error while another mise command or a program in a fla
 
 This keeps mise and your other tools:
 
-1. Uninstall every `nix:` tool that `mise ls` shows, for example with `mise uninstall --all nix:jq`,
-   and remove them and `[flake]` from your `mise.toml` files. Otherwise mise installs them again.
-2. Close the programs and shells that came from them, and let other mise commands finish.
-3. Delete mise's [Nix folders](#private-store) and its cache. You may have only one of the folders.
-   Their files are read-only, so `rm` alone fails:
+1. Run [`mise doctor`](/cli/doctor.html) in a project that uses Nix. It shows which
+   [Nix folder](#private-store) mise uses.
+2. Uninstall every `nix:` tool that `mise ls` shows, for example with `mise uninstall --all nix:jq`.
+   Remove them, `[flake]`, and the `nix:` entries of `[packages]` and of `packages` in tasks from your
+   config files. Otherwise mise installs them again.
+3. Close the programs and shells that came from them, and let other mise commands finish.
+4. Delete the folder and mise's cache. The files are read-only, so `rm` alone fails. By default, it is
+   one of these two, or both:
 
    ```sh
    chmod -R u+w ~/.local/share/mise/nix ~/.mpkg
    rm -rf ~/.local/share/mise/nix ~/.mpkg
    mise cache clear
    ```
+
+   If you set `MISE_NIX_ROOT` or `MISE_DATA_DIR`, delete the folder that `mise doctor` showed instead.
+   If you use more than one mise data directory, look at `~/.mpkg/.mise-data` first: it names the one
+   that `~/.mpkg` belongs to.
 
 If you ran `mise nix store setup`, also run [`mise nix store teardown`](#system-store). To remove mise
 itself with everything that it installed, use [`mise implode`](/cli/implode.html).
