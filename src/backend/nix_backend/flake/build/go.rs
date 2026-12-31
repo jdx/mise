@@ -183,7 +183,7 @@ impl Approvals {
         plan.realize_trusted_choosing(
             |request| {
                 if request.body.is_some() || !request.headers.is_empty() {
-                    return Err(io::Error::other("unsupported request for a source"));
+                    return super::super::runtime::download_git(request);
                 }
                 let mut downloads = downloads.borrow_mut();
                 route(request.url, Some(&mut *downloads), &mut modules, &mut other)
@@ -515,15 +515,21 @@ impl Read for Archive {
 /// the reviewed public modules in `approvals` may reach the Go proxy, which
 /// is matched by parsed host so no spelling of it skips them. Every other
 /// URL goes to `other`, which must refuse the proxy itself, including by
-/// redirect, as [super::super::runtime::download] does.
+/// redirect, as [super::super::runtime::download] does. So does what Git
+/// requests go to.
 pub(in super::super) fn upstream<'a, M: Read>(
     approvals: Option<&Approvals>,
     dir: &Path,
     mut modules: impl FnMut(&str) -> io::Result<M> + 'a,
     mut other: impl FnMut(&str) -> io::Result<Box<dyn Read>> + 'a,
-) -> impl FnMut(&str) -> io::Result<Box<dyn Read>> + 'a {
+) -> impl FnMut(&jdix_nix_build::Request<'_>) -> io::Result<Box<dyn Read>> + 'a {
     let mut downloads = approvals.map(|approvals| approvals.downloads(dir));
-    move |url| route(url, downloads.as_mut(), &mut modules, &mut other)
+    move |request| {
+        if super::super::runtime::is_git(request) {
+            return super::super::runtime::download_git(request);
+        }
+        route(request.url, downloads.as_mut(), &mut modules, &mut other)
+    }
 }
 
 fn route<M: Read>(
@@ -1019,7 +1025,8 @@ mod tests {
 
         // Other fixed outputs use the generic downloader with or without
         // approvals. Every spelling of the proxy host goes to the approvals.
-        let mut get = upstream(Some(&approved), dir.path(), |_| Ok(&b"ZIP"[..]), other);
+        let mut downloads = approved.downloads(dir.path());
+        let mut get = |url: &str| route(url, Some(&mut downloads), |_| Ok(&b"ZIP"[..]), other);
         assert_eq!(read(&mut get, tarball)?, b"tarball");
         assert_eq!(read(&mut get, zip)?, b"ZIP");
         for spelling in [
@@ -1032,10 +1039,48 @@ mod tests {
 
         // Without approvals the proxy is refused before any request.
         let forbidden = |_: &str| -> io::Result<io::Empty> { panic!("unapproved request") };
-        let mut get = upstream(None, dir.path(), forbidden, other);
+        let mut get = |url: &str| route(url, None, forbidden, other);
         assert_eq!(read(&mut get, tarball)?, b"tarball");
         let error = read(&mut get, zip).unwrap_err();
         assert!(error.to_string().contains("unapproved"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_sends_git_requests_only_to_public_git_servers() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir()?;
+        for (url, refusal) in [
+            (
+                "https://127.0.0.1/repo.git",
+                "a private network destination",
+            ),
+            ("https://[::1]/repo.git", "a private network destination"),
+            ("https://proxy.golang.org/repo.git", "approval"),
+        ] {
+            // jdix makes the request, as for the source of a build.
+            let rev = "a".repeat(40);
+            let hash = format!("sha256-{}=", "A".repeat(43));
+            let lock = serde_json::json!({"version": 7, "root": "root", "nodes": {
+                "root": {"inputs": {"tool": "tool"}},
+                "tool": {"flake": false, "original": {"type": "git", "url": url},
+                    "locked": {"type": "git", "url": url, "rev": rev, "narHash": hash}},
+            }})
+            .to_string();
+            let modules = |_: &str| -> io::Result<io::Empty> { panic!("a module") };
+            let other = |_: &str| -> io::Result<Box<dyn Read>> { panic!("a plain download") };
+            let mut send = upstream(None, dir.path(), modules, other);
+            let cache = super::super::super::cache::Cache::new(dir.path().join("inputs"))?;
+            let digest = Sha256::digest(&lock).into();
+            let mut requests = 0;
+            let fetched = jdix_nix_build::FetchedSources::fetch_with(&lock, digest, &cache, |r| {
+                requests += 1;
+                send(r)
+            });
+            let error = fetched.err().unwrap().to_string();
+            assert!(error.contains(refusal), "{error}");
+            assert_eq!(requests, 1, "{url}");
+        }
         Ok(())
     }
 

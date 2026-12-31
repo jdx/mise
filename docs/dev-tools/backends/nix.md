@@ -1073,6 +1073,12 @@ the last line of its output from time to time. If a build fails, mise shows the
 last lines and where the whole log is. To see all output, use `--verbose`. mise
 only gets the first 64 KiB of a line, and says so where the rest is missing.
 
+Sources that only a Git server has, such as those of `fetchgit`,
+`fetchFromGitHub` with submodules, or Git dependencies in a `Cargo.lock`, are
+fetched with Git's own protocol over HTTPS. The server must be public: mise sends
+no login and, unless a proxy is configured, reaches only public addresses for
+them. Behind a proxy, the proxy decides what it reaches.
+
 There is one exception to the missing network: dependencies that mise cannot
 download itself, such as npm packages, are downloaded by their own builder and
 checked against their pinned hash. For these builders:
