@@ -31,6 +31,24 @@ fn origin() -> ResourceOrigin {
     }
 }
 
+fn declared_directory(path: &Path, acl: Option<Acl>) -> ManagedDirectoryRequest {
+    ManagedDirectoryRequest {
+        phase: Default::default(),
+        path: path.to_path_buf(),
+        owner: None,
+        group: None,
+        mode: 0,
+        acl,
+        state: ManagedState::Present,
+        recursive: false,
+        replace: false,
+        notify: vec![],
+        on_change: Default::default(),
+        origin: origin(),
+        inspection: None,
+    }
+}
+
 fn security(path: &Path) -> FileSecurity {
     Entry::open(path, 0).unwrap().unwrap().security
 }
@@ -508,21 +526,7 @@ fn a_refused_run_leaves_an_existing_directory_as_it_was() {
     create_directory(&top, None, Some(&acl()), false).unwrap();
     let access = || security(&top);
     let before = access();
-    let mut directory = ManagedDirectoryRequest {
-        phase: Default::default(),
-        path: top.clone(),
-        owner: None,
-        group: None,
-        mode: 0,
-        acl: Some(Acl::from([(me(), AclAccess::Read)])),
-        state: ManagedState::Present,
-        recursive: false,
-        replace: false,
-        notify: vec![],
-        on_change: Default::default(),
-        origin: origin(),
-        inspection: None,
-    };
+    let mut directory = declared_directory(&top, Some(Acl::from([(me(), AclAccess::Read)])));
     let mut file = ManagedFileRequest::generated(
         top.join("file"),
         "content".into(),
@@ -823,7 +827,21 @@ fn a_directory_that_would_shut_its_creator_out_is_not_created() {
     assert!(!refused(&["child"], Some(acl())));
     assert_eq!(refused(&["a", "b"], Some(acl())), !is_elevated());
     assert!(names(&parent).is_empty());
-    if !is_elevated() {
+
+    let child = parent.join("child");
+    let mut directory = declared_directory(&child, None);
+    let directories = std::slice::from_mut(&mut directory);
+    crate::managed_files::inspect_requests(&mut [], directories).unwrap();
+    let result =
+        crate::managed_files::apply_labeled(&[], directories, "test", &[], false, true, true);
+    if is_elevated() {
+        result.unwrap();
+        assert_eq!(names(&parent), ["child"]);
+    } else {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("Run as administrator"), "{error}");
+        assert!(names(&parent).is_empty());
+        // Without the prediction, it would have been created and then have failed.
         assert!(create_directory(&parent.join("child"), None, None, false).is_err());
     }
 }
