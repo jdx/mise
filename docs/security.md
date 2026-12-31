@@ -346,11 +346,11 @@ Without `--hook`, mise leaves out the variables it knows to run code, such as
 mise applies a variable it doesn't know, without a warning. Variables that belong
 to your own shell, such as `SHELL` and `SECONDS`, are never taken from the flake's
 variables; only a hook you run can set them. The flake's programs still come
-first on `PATH`, and running one runs the flake's code. `PYTHONPATH` and four
+first on `PATH`, and running one runs the flake's code. `PYTHONPATH` and
 [other library paths](/dev-tools/backends/nix.html#flake-libraries) are set without
 `--hook` if they only name the shell's own packages. In
 [paranoid mode's `config` category](/paranoid.html#config) they need `--hook` even then.
-Otherwise every Python, Perl, Ruby, and R program that starts in the shell can load the
+Otherwise every program of these languages that starts in the shell can load the
 flake's code, also tools of your system and what your prompt runs. A shell that a project
 selects with [`[flake]`](/dev-tools/backends/nix.html#project-flake) follows the
 same rules: `mise activate` applies nothing from it before you trust the project,

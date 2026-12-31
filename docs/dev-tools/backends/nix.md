@@ -808,28 +808,52 @@ through them. To run the hook, ask for it for one command with
 
 **Libraries of the shell's packages work.** With
 `packages = [ pkgs.python3 pkgs.python3Packages.requests ]`, `import requests`
-works in the shell. In a trusted project, mise sets `PYTHONPATH`, `PERL5LIB`,
-`RUBYLIB`, `GEM_PATH`, and `R_LIBS_SITE` if every directory in the variable is in a
-package of this shell. While you are in the shell, the variable replaces your own
-value, as with `--hook`.
+works in the shell. In a trusted project, mise sets these variables if every
+directory or file in them is in a package of this shell:
 
-If one entry is anything else, such as a directory of the project, mise leaves the
-whole variable out and lists it, and only `--hook` sets it. mise checks this each time
-it sets the variable, and warns if one that it set before is left out now. An activated
-terminal keeps its value until the next prompt. A copy of project files
-in the Nix store, as in `PYTHONPATH = "${./src}"`, counts as a package of the shell, so
-your edits there show only after mise has prepared the shell again.
+| Language   | Variables                                                          |
+| ---------- | ------------------------------------------------------------------ |
+| Java       | `CLASSPATH`                                                        |
+| Lua        | `LUA_PATH` and `LUA_CPATH`, also with a version, as `LUA_PATH_5_4` |
+| Node.js    | `NODE_PATH`                                                        |
+| Perl       | `PERL5LIB`                                                         |
+| Python     | `PYTHONPATH`                                                       |
+| R          | `R_LIBS_SITE`                                                      |
+| Ruby       | `RUBYLIB` and `GEM_PATH`                                           |
+| Tcl and Tk | `TCLLIBPATH`, `TCL_LIBRARY`, `TK_LIBRARY`, and as `TCL8_6_TM_PATH` |
+
+While you are in the shell, the variable replaces your own value, as with `--hook`.
+
+If one entry is anything else, such as a directory of the project, a relative path, or
+an empty entry, mise leaves the whole variable out and lists it, and only `--hook` sets
+it. To use a directory of the project, set the variable in `mise.toml`, where it
+replaces the shell's:
+
+```toml
+[env]
+NODE_PATH = "{{config_root}}/lib"
+```
+
+`;;` in `LUA_PATH` and `LUA_CPATH` is allowed. It stands for the places where Lua looks
+without the variable, and these include the current directory. mise doesn't check
+Bundler's variables, such as `BUNDLE_GEMFILE`, which only matter when you run Bundler.
+
+mise checks the paths each time it sets the variable, and warns if one that it set
+before is left out now. An activated terminal keeps its value until the next prompt. A
+copy of project files in the Nix store, as in `PYTHONPATH = "${./src}"`, counts as a
+package of the shell, so your edits there show only after mise has prepared the shell
+again.
 
 ::: warning
-Every Python, Perl, Ruby, and R program that starts in the shell looks in these
-packages first, not only the shell's own programs. That includes tools of your system and
-what your prompt runs. On Ubuntu, for example, even a mistyped command starts a
+Every program of these languages that starts in the shell looks in these packages, most
+of them first, not only the shell's own programs. That includes tools of your system
+and what your prompt runs. On Ubuntu, for example, even a mistyped command starts a
 Python program, `command-not-found`.
 
 - Such a program can load a module from the flake instead of its own, and can fail if
   that one doesn't fit.
 - A package can have code that runs at every start: `sitecustomize` in Python,
-  `strict` in nearly every Perl program, and `rubygems` in Ruby.
+  `strict` in nearly every Perl program, `rubygems` in Ruby, and `init.tcl` in Tcl.
 - A root shell that keeps these variables runs that code as root. `sudo` normally
   removes them, but a container where you are root doesn't.
 
