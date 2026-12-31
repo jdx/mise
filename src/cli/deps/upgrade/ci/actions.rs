@@ -1,6 +1,7 @@
 //! arbitre owns release selection and editing. Keep its work in a
 //! scratch repo until every workflow and the optional lockfile agree.
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -452,6 +453,72 @@ fn merge(
     Ok(result)
 }
 
+/// The references to tags that actions.lock ties to a commit, as `owner/repo@tag`
+/// in lowercase, for each workflow it lists.
+#[derive(Default)]
+struct Locked(BTreeMap<PathBuf, BTreeSet<String>>);
+
+impl Locked {
+    /// What gh-actions-lock cannot read is its error to report, once it runs.
+    fn read(text: &str) -> Self {
+        let file = yaml::from_str::<yaml::Value>(text).unwrap_or(yaml::Value::Null);
+        let workflows = file.get("workflows").and_then(|w| w.as_mapping());
+        let workflows = workflows.into_iter().flatten().filter_map(|(path, uses)| {
+            let uses = uses.as_sequence()?.iter().filter_map(|u| u.as_str());
+            Some((
+                PathBuf::from(path.as_str()?),
+                uses.map(str::to_ascii_lowercase).collect(),
+            ))
+        });
+        Self(workflows.collect())
+    }
+
+    /// `updated`, where arbitre pinned every action of `current` to a commit, with
+    /// the new tag instead for each action whose tag the lockfile covers: it holds
+    /// the commit. The lockfile has no calls of reusable workflows.
+    fn keep_tags(&self, path: &Path, current: &str, updated: String) -> String {
+        let Some(locked) = self.0.get(path) else {
+            return updated;
+        };
+        // `merge` refuses an update that adds or removes lines.
+        if current.lines().count() != updated.lines().count() {
+            return updated;
+        }
+        let lines = current
+            .split_inclusive('\n')
+            .zip(updated.split_inclusive('\n'));
+        lines
+            .map(|(old, new)| match keep_tag(locked, old, new) {
+                Some(line) => Cow::Owned(line),
+                None => Cow::Borrowed(new),
+            })
+            .collect()
+    }
+}
+
+/// The line `old` with the tag of the release that `new` pins to a commit, if
+/// `locked` has the tag of `old`.
+fn keep_tag(locked: &BTreeSet<String>, old: &str, new: &str) -> Option<String> {
+    let (before, after) = (USE.captures(old)?, USE.captures(new)?);
+    if before[2] != after[2] || is_commit(&before[3]) || !is_commit(&after[3]) {
+        return None;
+    }
+    // An action in a directory is locked by its repository.
+    let repo = before[2].splitn(3, '/').take(2).join("/");
+    if !locked.contains(&format!("{repo}@{}", &before[3]).to_ascii_lowercase()) {
+        return None;
+    }
+    // arbitre keeps a comment that is still true, so `@v1.2.0 # v1` can say less
+    // than the tag did.
+    let tag = after.get(4)?.as_str();
+    let parts = |tag: &str| tag.split('.').count();
+    if parts(tag) < parts(&before[3]) {
+        return None;
+    }
+    let at = before.get(3)?.range();
+    Some(format!("{}{tag}{}", &old[..at.start], &old[at.end..]))
+}
+
 /// The action a line uses, and its version. A commit without one is its own.
 fn reference(line: &str) -> Option<(&str, &str)> {
     let uses = USE.captures(line)?;
@@ -667,6 +734,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         update.args(["update", "--apply", "--format=json"]);
         // Without it, a reference that names a tag gets the new tag, and one that
         // names a commit still gets a commit. The project's policy can ask for it.
+        // With it, `Locked` restores the tags that actions.lock covers.
         if !opts.keep_tags {
             update.arg("--freeze");
         }
@@ -708,10 +776,14 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             && !opts.exclude_package.contains(&change.name)
             && (opts.bump || !change.breaking)
     };
+    let locked = match root.join(LOCK).try_exists()? {
+        true => Locked::read(&std::fs::read_to_string(root.join(LOCK))?),
+        false => Locked::default(),
+    };
     let mut files = Vec::new();
     for (path, before) in inputs {
         let copy = work.join(&path);
-        let updated = std::fs::read_to_string(&copy)?;
+        let updated = locked.keep_tags(&path, &before, std::fs::read_to_string(&copy)?);
         let after = merge(tool, &path, [&before, &before, &updated], |change, _| {
             takes(change)
         })?;
@@ -765,6 +837,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             for (path, before, after) in &mut files {
                 let copy = work.join(&*path);
                 let updated = std::fs::read_to_string(&copy)?;
+                let updated = locked.keep_tags(path, after, updated);
                 *after = merge(tool, path, [before, after, &updated], |change, current| {
                     takes(change)
                         && advisories::action_repo(&change.name) == repo
@@ -983,6 +1056,66 @@ mod tests {
         assert_eq!(reference(&line), Some(("a/b", "v1.0.0")));
         let line = "      - uses: a/b@v1.0.0 # 2026 upgrade\n";
         assert_eq!(reference(line), Some(("a/b", "v1.0.0")));
+    }
+
+    #[test]
+    fn a_tag_in_the_lockfile_stays_a_tag() {
+        let locked = Locked::read(
+            "workflows:
+    '.github/workflows/ci.yml':
+        - 'Acme/scan@v1.2.0'
+        - 'acme/major@v1'
+        - 'acme/vague@v1.2.0'
+        - 'acme/pinned@cccccccccccccccccccccccccccccccccccccccc'
+",
+        );
+        let commit = "a".repeat(40);
+        let ci = Path::new(".github/workflows/ci.yml");
+        let keep = |path: &Path, old: &str, new: &str| {
+            let old = format!("steps:\n      - uses: {old}\n");
+            let new = format!("steps:\n      - uses: {new}\n");
+            let kept = locked.keep_tags(path, &old, new);
+            let uses = kept.strip_prefix("steps:\n      - uses: ").unwrap();
+            uses.trim_end().to_string()
+        };
+        let pinned = |name: &str, tag: &str| format!("{name}@{commit} # {tag}");
+
+        let new = pinned("acme/scan/init", "v1.3.0");
+        assert_eq!(
+            keep(ci, "acme/scan/init@v1.2.0", &new),
+            "acme/scan/init@v1.3.0"
+        );
+        // The quotes and a comment about something else stay.
+        let new = format!("'acme/scan@{commit}' # v1.3.0");
+        assert_eq!(
+            keep(ci, "'acme/scan@v1.2.0' # for SARIF", &new),
+            "'acme/scan@v1.3.0' # for SARIF"
+        );
+        // Without a new release, nothing changes.
+        let new = pinned("acme/scan", "v1.2.0");
+        assert_eq!(keep(ci, "acme/scan@v1.2.0", &new), "acme/scan@v1.2.0");
+        let new = pinned("acme/major", "v2.0.1");
+        assert_eq!(keep(ci, "acme/major@v1", &new), "acme/major@v2.0.1");
+
+        // These get a commit: a tag that is not in the lockfile, one in a workflow
+        // it does not list, a commit, and a comment that says less than the tag.
+        let new = pinned("acme/flows/.github/workflows/a.yml", "v1.3.0");
+        let old = "acme/flows/.github/workflows/a.yml@v1.2.0";
+        assert_eq!(keep(ci, old, &new), new);
+        let new = pinned("acme/scan", "v1.3.0");
+        assert_eq!(keep(Path::new("action.yml"), "acme/scan@v1.2.0", &new), new);
+        let new = pinned("acme/pinned", "v1.3.0");
+        let old = format!("acme/pinned@{} # v1.2.0", "c".repeat(40));
+        assert_eq!(keep(ci, &old, &new), new);
+        let new = pinned("acme/vague", "v1");
+        assert_eq!(keep(ci, "acme/vague@v1.2.0 # v1", &new), new);
+    }
+
+    #[test]
+    fn a_lockfile_that_cannot_be_read_keeps_no_tags() {
+        for text in ["", "old", "a: [", "workflows: 1", "workflows: {a.yml: 1}"] {
+            assert!(Locked::read(text).0.is_empty(), "{text}");
+        }
     }
 
     #[test]
