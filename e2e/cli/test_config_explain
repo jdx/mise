@@ -147,3 +147,16 @@ run = "true"
 EOF
 assert_contains "mise config explain --file c1.toml --json" '"a\u009B2J"'
 assert "mise config explain --file c1.toml --json | jq -r '.[1].path[1] | explode | map(tostring) | join(\",\")'" "97,155,50,74"
+
+# a task key that templates and task defaults do not accept is not described as if it worked there
+# schema: invalid
+cat >template.toml <<'TOML'
+[task_templates.compose]
+secrets = ["TOKEN"]
+
+[monorepo.task_defaults.compose]
+extends = "compose"
+TOML
+assert_contains "mise config explain --file template.toml" "task_templates.compose.secrets          not accepted in task templates and defaults; set it on the task"
+assert_contains "mise config explain --file template.toml" "monorepo.task_defaults.compose.extends  not accepted in task templates and defaults; set it on the task"
+assert "mise config explain --json --file template.toml | jq -c '.[] | select(.path[-1] == \"secrets\") | [.known, .description, .suggestion]'" "[false,null,null]"
