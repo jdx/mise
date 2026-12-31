@@ -871,10 +871,13 @@ impl Immovable {
     /// The file that `error`, a message of jdix, is about.
     pub(in super::super) fn find(error: &str) -> Option<Self> {
         let (place, _) = error.split_once(": store reference in an unsupported binary format")?;
-        // Each step puts its path in front. The last one is the file.
-        let path = place.rsplit(": ").next()?;
-        let package = path.split('/').find_map(|part| {
-            let (hash, name) = part.split_once('-')?;
+        // Each step puts its path in front. The last one is the file, and one before it the package.
+        // Only that one: another folder above, such as MISE_NIX_ROOT, can be named like a package.
+        let mut steps: Vec<_> = place.split(": ").collect();
+        let path = steps.pop()?;
+        let package = steps.into_iter().find_map(|step| {
+            path.strip_prefix(step)?.strip_prefix('/')?;
+            let (hash, name) = step.rsplit('/').next()?.split_once('-')?;
             let hashed = hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_alphanumeric());
             (hashed && !name.is_empty()).then(|| shown(name))
         });
