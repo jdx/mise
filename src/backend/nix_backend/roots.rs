@@ -442,11 +442,15 @@ fn not_created(path: &Path, custom: bool, error: io::Error) -> jdx_err::Report {
             nix::unistd::geteuid(),
             shell_words::quote(&path.to_string_lossy())
         ),
-        None => jdx_err::err!(
-            "cannot use MISE_NIX_ROOT: cannot create {}: {}. Set it to another folder",
-            crate::file::display_path(path),
-            error.kind()
-        ),
+        None => {
+            // tempfile adds the path of its folder to the reason.
+            let reason = error.to_string();
+            let reason = reason.split(" at path ").next().unwrap_or_default();
+            jdx_err::err!(
+                "cannot use MISE_NIX_ROOT: cannot create {}: {reason}. Set it to another folder",
+                crate::file::display_path(path)
+            )
+        }
     }
 }
 

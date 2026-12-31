@@ -387,11 +387,23 @@ fn a_root_that_cannot_be_created_names_the_setting_and_a_command() -> Result<()>
     let own = said(false);
     assert!(own.contains("no permission to write in "), "{own}");
     assert!(!own.contains("MISE_NIX_ROOT"), "{own}");
-
-    let read_only = io::Error::from(io::ErrorKind::ReadOnlyFilesystem);
-    let said = not_created(&root, true, read_only).to_string();
-    assert!(said.contains("read-only filesystem"), "{said}");
-    assert!(said.ends_with("Set it to another folder"), "{said}");
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[test]
+fn a_root_that_cannot_be_created_names_the_reason_but_no_temporary_folder() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    // A file in place of the parent folder also stops root.
+    let parent = tmp.path().join("file");
+    fs::write(&parent, "")?;
+    let error = tempfile::tempdir_in(&parent).unwrap_err();
+    assert!(error.to_string().contains(".tmp"), "{error}");
+    let said = not_created(&parent.join("mise"), true, error).to_string();
+    let reason = io::Error::from(nix::errno::Errno::ENOTDIR);
+    assert!(
+        said.ends_with(&format!("mise: {reason}. Set it to another folder")),
+        "{said}"
+    );
     Ok(())
 }
