@@ -1097,11 +1097,9 @@ Nix's `--max-jobs 0`), pass `--no-build` or set
 nix.local_builds = false
 ```
 
-Some flakes require explicit opt-in flags because they raise resource limits,
-build generated evaluation inputs, or fetch additional external sources:
+Some flakes require explicit opt-in flags because they build generated evaluation
+inputs or fetch additional external sources:
 
-- `--large-eval` raises evaluation limits for large nixpkgs expressions (each
-  attempt can use over 4 GiB of memory).
 - `--build-import <DRV^OUTPUT>` allows building one generated import during
   evaluation on Linux.
 - `--allow-shallow-git <PIN>` authorizes a verified shallow Git tree for
@@ -1130,6 +1128,22 @@ and `--no-build` never uses your own builds.
 Flake downloads honor the same [HTTP proxy settings](/faq.html#how-do-i-use-mise-with-http-proxies)
 as other mise downloads and verify each download against its pinned hash. Most
 inputs that are not GitHub archives [need a direct connection](#input-hosts).
+
+#### Limits for one evaluation {#evaluation-limits}
+
+mise stops the evaluation of a flake that needs too much work or reads too many files.
+The limits are high enough for almost every dev shell, and most need under 2 GiB of memory.
+A flake written to use much memory can reach about 6 GiB before mise stops it, so only
+[trust a project](/security.html#configuration-trust) that you would run code from.
+
+If several mise commands evaluate flakes at once, they wait for each other unless there is
+enough free memory: 2 GiB for each. A container without a memory limit of its own evaluates
+one at a time, because it can't see whether a limit around it applies. This is per user.
+After a minute, a command stops waiting and evaluates too. A flake that hasn't changed is
+mostly not evaluated again, and then nothing waits. mise can't save an evaluation that
+downloads sources itself or needs a generated import, so that one runs each time.
+
+No option raises the limits. `--large-eval`, which did, is still accepted and has no effect.
 
 ## Store management {#store-management}
 
@@ -1369,7 +1383,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | `other users can write to` a folder           | A Nix store needs parent folders that only you or root can change. Run the `chmod` from the message, or use a folder elsewhere.                         |
 | No space left                                 | Run `mise nix store gc --now` to delete what nothing uses. It can't clean up a [`MISE_NIX_ROOT`](#private-store), so free space on its disk instead.    |
 | Cleanup removes nothing                       | Unused store objects stay for 7 days, and their cleanup doesn't work on every file system. See [Remove tools and reclaim space](#cleanup).              |
-| Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 4 GiB of memory).                                                    |
+| Flake `is too large for mise to evaluate`     | No option raises [the limits](#evaluation-limits). Move what you need into a smaller flake, or use Nix for this one.                                    |
 | Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.                  |
 | Store `is not owned by` this installation     | `rm -rf` on mise's data leaves read-only packages. The message has a command to remove them. `mise implode` deletes all data properly.                  |
 | Flake receipt verification failed             | Confirm the failure is expected, then run `mise nix store forget-receipt <SELECTION>` with the selection printed in the error and rerun online.         |
