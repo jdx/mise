@@ -276,7 +276,7 @@ pub(crate) struct Bootstrap {
     /// selected or declared, of a directory `copy` entry removed from its config
     /// file, and files that either stopped deploying because of a new `exclude`
     /// or a deleted source. Changed copies stay in place, as do all copies of a
-    /// `copy` entry whose source directory has no files, and
+    /// `copy` entry outside of a group whose source directory has no files, and
     /// mise asks before removing anything unless `--yes` is given or there is
     /// no terminal. With `--dry-run`, nothing is removed.
     #[usage(long)]

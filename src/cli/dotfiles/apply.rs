@@ -33,10 +33,11 @@ use crate::system;
 /// with a directory source deployed but no active entry deploys now: files of a
 /// group that is no longer selected or declared, of an entry removed from its
 /// config file, and files that are no longer deployed because of a new `exclude`
-/// or a deleted or renamed source. Files that mise has not recorded stay, and
-/// so do files that changed since, unless `--force` is given. A file that
+/// or a deleted or renamed source. Files that mise has not recorded always stay.
+/// Recorded files that changed since stay unless `--force` is given. A file that
 /// already matched its source when it was applied counts as recorded. When the
-/// source directory of a `copy` entry has no files, its copies stay.
+/// source directory of a `copy` entry outside of a group has no files, its copies
+/// stay.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example("mise dot apply", help = "Deploy every entry that is out of date"),

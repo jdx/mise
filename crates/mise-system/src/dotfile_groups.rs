@@ -28,7 +28,7 @@
 //! `mise dot unapply --group` removes a group's files whether or not it is
 //! still configured.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
@@ -1383,12 +1383,17 @@ pub fn without_claimed(record: &GroupRecord, active: &[FileRequest]) -> GroupRec
 /// The paths that active entries deploy, see [`claimed_paths`].
 pub(crate) struct Claimed {
     paths: HashSet<PathBuf>,
-    ids: HashSet<FileId>,
+    ids: HashMap<FileId, Vec<PathBuf>>,
 }
 
 impl Claimed {
     pub(crate) fn new(paths: HashSet<PathBuf>) -> Self {
-        let ids = paths.iter().filter_map(|path| file_id(path)).collect();
+        let mut ids: HashMap<_, Vec<_>> = HashMap::new();
+        for path in &paths {
+            if let Some(id) = file_id(path) {
+                ids.entry(id).or_default().push(path.clone());
+            }
+        }
         Self { paths, ids }
     }
 
@@ -1411,7 +1416,12 @@ impl Claimed {
                     .iter()
                     .any(|target| target.starts_with(&path.target))
             // `Old` and `old` are one file where case is ignored
-            || file_id(&path.target).is_some_and(|id| self.ids.contains(&id))
+            || file_id(&path.target)
+                .and_then(|id| self.ids.get(&id))
+                .is_some_and(|same| {
+                    same.iter()
+                        .any(|claimed| !is_another_hard_link(&path.target, claimed))
+                })
     }
 }
 
@@ -1431,6 +1441,27 @@ fn file_id(path: &Path) -> Option<FileId> {
 #[cfg(windows)]
 fn file_id(path: &Path) -> Option<FileId> {
     file::windows_file_id(path, false)
+}
+
+/// Whether `a` and `b`, which are one file, are two hard links to it: removing
+/// one leaves the other. False when they may be two spellings of one name, or
+/// when that cannot be told.
+fn is_another_hard_link(a: &Path, b: &Path) -> bool {
+    let dir_id = |path: &Path| file_id(&path.parent()?.canonicalize().ok()?);
+    let (Some(dir_a), Some(dir_b)) = (dir_id(a), dir_id(b)) else {
+        return false;
+    };
+    // the directory lists a file once, by the name it was made with
+    let is_listed = |path: &Path| {
+        path.parent()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .is_some_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| Some(entry.file_name().as_os_str()) == path.file_name())
+            })
+    };
+    dir_a != dir_b || a.file_name() != b.file_name() && is_listed(a) && is_listed(b)
 }
 
 /// Every target path an active entry deploys: its target, and each file of
@@ -1504,7 +1535,11 @@ impl GroupRecord {
 /// `--force` can still find it. Directories emptied on the way are removed
 /// up to the entry target. Returns the removed paths.
 pub fn remove_recorded(record: &GroupRecord, opts: &RemoveOpts) -> Result<Vec<PathBuf>> {
-    let (removed, kept) = remove_paths(&record.paths, Some(&record.group), opts)?;
+    let Removal {
+        removed,
+        kept,
+        failed,
+    } = remove_paths(&record.paths, Some(&record.group), opts);
     // `record` may be only part of what the group deployed (see
     // [`orphaned`]); the rest of the stored record stays
     if !opts.dry_run
@@ -1522,20 +1557,52 @@ pub fn remove_recorded(record: &GroupRecord, opts: &RemoveOpts) -> Result<Vec<Pa
     if !opts.dry_run {
         files::forget_group_symlink_each_states(&record.group);
     }
-    Ok(removed)
+    failed.map_or(Ok(removed), Err)
+}
+
+/// What [`remove_paths`] did, also when it stopped early: a path that is gone
+/// must leave its record then too, or a later prune would take one the user
+/// makes there.
+pub(crate) struct Removal {
+    pub(crate) removed: Vec<PathBuf>,
+    /// left in place, with those it did not get to
+    kept: Vec<RecordedPath>,
+    /// why it stopped early
+    pub(crate) failed: Option<jdx_err::Report>,
 }
 
 /// Remove the recorded `paths` for [`remove_recorded`], which describes what
-/// stays. Returns the removed paths, and those left in place. `group` names
-/// the group they belong to in messages.
+/// stays. `group` names the group they belong to in messages.
 pub(crate) fn remove_paths(
     paths: &[RecordedPath],
     group: Option<&str>,
     opts: &RemoveOpts,
-) -> Result<(Vec<PathBuf>, Vec<RecordedPath>)> {
-    let label = group.map_or_else(String::new, |group| format!("group {group}: "));
+) -> Removal {
     let mut removed = vec![];
     let mut kept = vec![];
+    let failed = remove_each(paths, group, opts, &mut removed, &mut kept).err();
+    if failed.is_some() {
+        kept = paths
+            .iter()
+            .filter(|path| path.exists() && !removed.contains(&path.target))
+            .cloned()
+            .collect();
+    }
+    Removal {
+        removed,
+        kept,
+        failed,
+    }
+}
+
+fn remove_each(
+    paths: &[RecordedPath],
+    group: Option<&str>,
+    opts: &RemoveOpts,
+    removed: &mut Vec<PathBuf>,
+    kept: &mut Vec<RecordedPath>,
+) -> Result<()> {
+    let label = group.map_or_else(String::new, |group| format!("group {group}: "));
     let created = crate::created_dirs::CreatedDirs::load();
     for path in paths {
         if !path.exists() {
@@ -1586,11 +1653,14 @@ pub(crate) fn remove_paths(
             group.map_or_else(String::new, |group| format!(" (group {group})"))
         );
         removed.push(path.target.clone());
-        if let Some(parent) = path.target.parent() {
-            remove_empty_dirs(parent, &path.root, &created)?;
+        // a directory that has to stay is no reason to stop
+        if let Some(parent) = path.target.parent()
+            && let Err(err) = remove_empty_dirs(parent, &path.root, &created)
+        {
+            warn!("files: {label}{err:#}");
         }
     }
-    Ok((removed, kept))
+    Ok(())
 }
 
 /// Remove `target` without following a symlink on the way from `root`: each
@@ -2364,25 +2434,46 @@ mod tests {
     }
 
     /// A source renamed only in case is deployed to the file that is already there on a file
-    /// system that ignores case, so removing the old name would remove the new copy. A second hard
-    /// link stands in for the second name.
+    /// system that ignores case, so removing the old name would remove the new copy. Another hard
+    /// link is a file of its own to remove.
     #[test]
-    fn another_name_of_a_deployed_file_has_its_id() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let [old, new, other, link] = ["Old", "new", "other", "link"].map(|n| dir.path().join(n));
-        std::fs::write(&old, "x")?;
-        std::fs::write(&other, "x")?;
-        std::fs::hard_link(&old, &new)?;
-        assert_eq!(file_id(&old), file_id(&new));
-        assert_ne!(file_id(&old), file_id(&other));
-        // a link is told from what it leads to, so a retired link to a live copy can go
+    fn another_name_of_a_deployed_file_is_claimed() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir(&dir)?;
+        let deployed = dir.join("name");
+        std::fs::write(&deployed, "x")?;
+        std::fs::write(dir.join("other"), "x")?;
+        let claimed = Claimed::new(HashSet::from([deployed.clone()]));
+        let has = |target: PathBuf| {
+            claimed.has(&RecordedPath {
+                target,
+                root: tmp.path().to_path_buf(),
+                link: None,
+                link_text: None,
+                digest: None,
+            })
+        };
+        assert!(has(deployed.clone()));
+        assert!(!has(dir.join("other")));
+        assert!(!has(dir.join("missing")));
+        // only where case is ignored is this a file at all
+        assert_eq!(has(dir.join("NAME")), dir.join("NAME").exists());
+
+        std::fs::hard_link(&deployed, dir.join("hard"))?;
+        std::fs::hard_link(&deployed, tmp.path().join("name"))?;
+        assert!(!has(dir.join("hard")));
+        assert!(!has(tmp.path().join("name")));
+
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&old, &link)?;
-            assert_ne!(file_id(&old), file_id(&link));
+            // the same file through a linked directory
+            std::os::unix::fs::symlink(&dir, tmp.path().join("alias"))?;
+            assert!(has(tmp.path().join("alias/name")));
+            // a link is told from what it leads to, so a retired link to a live copy can go
+            std::os::unix::fs::symlink(&deployed, dir.join("link"))?;
+            assert!(!has(dir.join("link")));
         }
-        assert_eq!(file_id(&dir.path().join("missing")), None);
-        let _ = link;
         Ok(())
     }
 }

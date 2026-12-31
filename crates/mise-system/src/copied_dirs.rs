@@ -23,7 +23,7 @@ use mise_util::path::PathExt;
 use mise_util::{dirs, file};
 use serde::{Deserialize, Serialize};
 
-use crate::dotfile_groups::{self, Claimed, RecordedPath, RemoveOpts};
+use crate::dotfile_groups::{self, Claimed, RecordedPath, Removal, RemoveOpts};
 use crate::edits::EditRequest;
 use crate::files::{self, FileMode, FileRequest};
 use crate::host::BootstrapConfig;
@@ -445,7 +445,10 @@ pub fn remove(
 ) -> Result<Vec<PathBuf>> {
     if opts.dry_run {
         for record in asked {
-            dotfile_groups::remove_paths(&record.paths, None, opts)?;
+            let removal = dotfile_groups::remove_paths(&record.paths, None, opts);
+            if let Some(err) = removal.failed {
+                return Err(err);
+            }
         }
         return Ok(vec![]);
     }
@@ -462,12 +465,17 @@ pub fn remove(
                 .iter()
                 .any(|record| record.path() == file && record.paths.contains(path))
         });
-        let (removed, _) = dotfile_groups::remove_paths(&orphan.paths, None, opts)?;
+        let Removal {
+            removed, failed, ..
+        } = dotfile_groups::remove_paths(&orphan.paths, None, opts);
         if let Some(mut stored) = read(&file)? {
             stored
                 .paths
                 .retain(|path| !removed.contains(&path.target) && !is_gone(&path.target));
             save(&stored)?;
+        }
+        if let Some(err) = failed {
+            return Err(err);
         }
         all_removed.extend(removed);
     }

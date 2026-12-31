@@ -108,6 +108,21 @@ assert "ls $out/shared" "local"
 assert_succeed "test -d $out/mine"
 assert "ls -A $out/mine" ""
 
+# A directory that cannot be removed does not keep the file recorded that went
+# from it: one made there later is the user's. Root may remove any directory.
+if [[ $(id -u) != 0 ]]; then
+  setup locked_directory
+  assert_succeed "mise dot apply --yes"
+  mv tree/sub retired
+  chmod 500 "$out"
+  assert_contains "mise dot apply --prune --yes 2>&1" "removed ~/locked_directory/sub/nested"
+  chmod 700 "$out"
+  assert_succeed "test -d $out/sub"
+  echo nested >"$out/sub/nested"
+  assert_succeed "mise dot apply --prune --yes"
+  assert "cat $out/sub/nested" "nested"
+fi
+
 # A symlink in the source is recreated, and removed as a link: what it leads to
 # stays.
 setup source_links
