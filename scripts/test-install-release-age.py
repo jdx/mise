@@ -599,7 +599,7 @@ class RunAfterInstallTests(unittest.TestCase):
     INSTALLER = ROOT / "packaging/standalone/install.envsubst"
 
     def run_installer(self, *args, piped=True, stdin="", terminal=None, status=0,
-                      shell="sh", fresh=False, prefix="", **variables):
+                      shell="sh", fresh=False, prefix="", command=None, **variables):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(os.path.realpath(tmp))
             start = tmp / "start dir"
@@ -636,7 +636,10 @@ class RunAfterInstallTests(unittest.TestCase):
             env.update(PATH=f"{tmp}:{env['PATH']}", MISE_INSTALL_PATH=str(binary),
                        MISE_CURRENT_VERSION="v2026.2.0", SHELL="/bin/zsh")
             env.update(variables)
-            command = ([shell] if prefix else [shell, "-s", "--"]) if piped else [shell, str(self.INSTALLER)]
+            if command is None:
+                command = [shell] if prefix else [shell, "-s", "--"]
+                if not piped:
+                    command = [shell, str(self.INSTALLER)]
             leader, follower = pty.openpty()
             try:
                 if terminal is not None:
@@ -700,6 +703,25 @@ class RunAfterInstallTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(output[-1], "stdin=piped")
+
+    def test_script_as_a_command_string_does_not_read_stdin(self):
+        # `sh -c "$(curl ...)" -- bootstrap` makes `$0` "--", for which grep would
+        # read stdin, and here find what it looks for
+        for name in ("--", "sh"):
+            result, output = self.run_installer(
+                "bootstrap", piped=False, stdin="run_mise() {\n", terminal="answer\n",
+                command=["sh", "-c", self.INSTALLER.read_text(), name],
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output[-2:], ["arg=bootstrap", "stdin=answer"])
+
+    def test_deleted_directory_does_not_stop_an_install_without_arguments(self):
+        for shell in ("sh", "bash"):
+            result, _ = self.run_installer(
+                piped=False,
+                command=[shell, "-c", f'rmdir "$PWD" && exec {shell} "$0"', str(self.INSTALLER)],
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_exit_status_is_that_of_mise(self):
         self.assertEqual(self.run_installer("bootstrap", status=7)[0].returncode, 7)

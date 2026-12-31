@@ -531,7 +531,7 @@ run_mise() {
   # `$0` is this script when it was started as a file. In a pipe it is the shell,
   # which can be a file too, as in `| /bin/sh`. `$-` would not do: bash 3.2, the
   # `sh` of macOS, does not say there that it reads stdin.
-  if grep -q '^run_mise() {' "$0" 2>/dev/null; then
+  if [ -f "$0" ] && grep -q '^run_mise() {' -- "$0" 2>/dev/null; then
     exec "$install_path" "$@"
   elif (: </dev/tty) 2>/dev/null; then
     exec "$install_path" "$@" </dev/tty
@@ -540,7 +540,8 @@ run_mise() {
   fi
 }
 
-start_dir="$(pwd)"
+# without arguments, a deleted working directory is no reason to stop
+[ "$#" -eq 0 ] || start_dir="$(pwd)"
 install_mise
 if [ "$#" -gt 0 ]; then
   cd "$start_dir" # install_mise leaves it
