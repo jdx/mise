@@ -1,12 +1,15 @@
 """Offline regression tests for the bootstrap installer's release-age policy."""
 
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import pty
 import re
 import subprocess
 import tempfile
+import termios
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -587,6 +590,92 @@ class DownloadSourceTests(unittest.TestCase):
         result, urls, installed = self.install(MISE_TARBALL_URL=custom)
         self.assert_installed(result, installed)
         self.assertEqual(urls[0], f"{MIRROR}/v2026.1.0/mise-v2026.1.0-linux-x64.tar.gz")
+
+
+class RunAfterInstallTests(unittest.TestCase):
+    """Runs the whole installer, with mise already installed, to see what it runs next."""
+
+    INSTALLER = ROOT / "packaging/standalone/install.envsubst"
+
+    def run_installer(self, *args, piped=True, stdin="", terminal=None, status=0, **variables):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(os.path.realpath(tmp))
+            start = tmp / "start dir"
+            start.mkdir()
+            binary = tmp / "mise"
+            binary.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = version ]; then echo 9999.1.0; exit; fi\n'
+                "pwd\n"
+                'for arg in "$@"; do echo "arg=$arg"; done\n'
+                'read -r line || true; echo "stdin=$line"\n'
+                f"exit {status}\n"
+            )
+            curl = tmp / "curl"
+            curl.write_text("#!/bin/sh\nprintf 'v2026.1.0\\t1\\n'\n")
+            for file in (binary, curl):
+                file.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("MISE_")}
+            env.update(PATH=f"{tmp}:{env['PATH']}", MISE_INSTALL_PATH=str(binary),
+                       MISE_CURRENT_VERSION="v2026.1.0", SHELL="/bin/zsh")
+            env.update(variables)
+            command = ["sh", "-s", "--"] if piped else ["sh", str(self.INSTALLER)]
+            leader, follower = pty.openpty()
+            try:
+                if terminal is not None:
+                    # no echo: macOS keeps an exiting process until someone reads it
+                    modes = termios.tcgetattr(follower)
+                    modes[3] &= ~termios.ECHO
+                    termios.tcsetattr(follower, termios.TCSANOW, modes)
+                    os.write(leader, terminal.encode())
+
+                def take_terminal():
+                    if terminal is not None:
+                        fcntl.ioctl(follower, termios.TIOCSCTTY, 0)
+
+                result = subprocess.run(
+                    [*command, *args],
+                    input=self.INSTALLER.read_text() if piped else stdin,
+                    cwd=start, env=env, text=True, capture_output=True, check=False,
+                    start_new_session=True, preexec_fn=take_terminal, pass_fds=[follower],
+                    timeout=30,
+                )
+            finally:
+                os.close(leader)
+                os.close(follower)
+            return result, result.stdout.replace(str(start), "START").splitlines()
+
+    def test_without_arguments_prints_the_hint(self):
+        result, output = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output, [])
+        self.assertIn("activate zsh", result.stderr)
+
+    def test_arguments_run_mise_from_the_starting_directory(self):
+        result, output = self.run_installer("use", "-g", "a b", "*")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output, ["START", "arg=use", "arg=-g", "arg=a b", "arg=*", "stdin="])
+        self.assertNotIn("activate zsh", result.stderr)
+
+    def test_piped_script_gives_mise_the_terminal(self):
+        result, output = self.run_installer("bootstrap", terminal="answer\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output[-1], "stdin=answer")
+
+    def test_script_file_keeps_stdin(self):
+        result, output = self.run_installer(
+            "bootstrap", piped=False, stdin="piped\n", terminal="answer\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output[-1], "stdin=piped")
+
+    def test_exit_status_is_that_of_mise(self):
+        self.assertEqual(self.run_installer("bootstrap", status=7)[0].returncode, 7)
+
+    def test_failed_install_does_not_run_mise(self):
+        result, output = self.run_installer("bootstrap", MISE_MINIMUM_RELEASE_AGE="invalid")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(output, [])
 
 
 if __name__ == "__main__":

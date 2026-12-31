@@ -2,6 +2,10 @@
 #
 #   irm https://mise.run/powershell | iex
 #
+# With arguments, it runs mise with them after installing:
+#
+#   & ([scriptblock]::Create((irm https://mise.run/powershell))) use -g node@24
+#
 # Downloads the official release zip, verifies it against the SHASUMS256.txt
 # published on GitHub Releases, installs mise.exe and mise-shim.exe side by side
 # and (optionally) adds the install directory to the user Path. Safe to re-run.
@@ -257,7 +261,11 @@
     Add-ToUserPath $dirs
   }
 
-  if ($env:MISE_INSTALL_HELP -ne '0') {
+  if ($args.Count -gt 0) {
+    Write-Debug2 "> $installPath $args"
+    & $installPath @args
+    if ($LASTEXITCODE -ne 0) { Stop-Install "``mise $args`` failed with exit code $LASTEXITCODE" }
+  } elseif ($env:MISE_INSTALL_HELP -ne '0') {
     Write-Info 'mise: to activate mise in PowerShell, run:'
     # Double single quotes so a path like C:\Users\O'Brien stays one literal.
     # The path sits in a literal inside the profile line, which is itself inside the
@@ -267,4 +275,4 @@
     Write-Info "  Add-Content -Path `$PROFILE -Value '(& ''$quoted'' activate pwsh) | Out-String | Invoke-Expression'"
     Write-Info 'mise: run `mise doctor` to verify this is set up correctly'
   }
-}
+} @args

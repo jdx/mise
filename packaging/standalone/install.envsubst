@@ -523,7 +523,25 @@ after_finish_help() {
   esac
 }
 
+# Replaces this script with the installed mise, given the script's arguments.
+run_mise() {
+  debug ">" "$install_path" "$@"
+  # In `curl ... | sh`, stdin is the script itself, so mise must not read it.
+  # Give mise the terminal for its questions, or no input if there is none.
+  if [ -t 0 ] || [ -f "$0" ]; then
+    exec "$install_path" "$@"
+  elif (: </dev/tty) 2>/dev/null; then
+    exec "$install_path" "$@" </dev/tty
+  else
+    exec "$install_path" "$@" </dev/null
+  fi
+}
+
+start_dir="$(pwd)"
 install_mise
-if [ "${MISE_INSTALL_HELP-}" != 0 ]; then
+if [ "$#" -gt 0 ]; then
+  cd "$start_dir" # install_mise leaves it
+  run_mise "$@"
+elif [ "${MISE_INSTALL_HELP-}" != 0 ]; then
   after_finish_help
 fi
