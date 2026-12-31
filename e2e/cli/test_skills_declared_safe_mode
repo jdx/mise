@@ -3,6 +3,7 @@
 # Safe mode ignores a project's `[skills]`, but `mise lock` still pins the ones
 # it can fetch without the operator's credentials, so a bot that runs mise in
 # safe mode, as Renovate does, keeps them current.
+use_saved_github_commits
 sha=0fcd81954543cce79e4777fda01ad3d32872efcf
 
 repo="$HOME/remote/repo.git"

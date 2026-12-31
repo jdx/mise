@@ -118,6 +118,8 @@ struct DotfilesDiagnosis {
     sync_failing_for_secs: Option<u64>,
     /// Failed syncs in a row, since the last success.
     sync_failures: u32,
+    /// Why saved versions may not be published.
+    publish_refused: Option<String>,
     /// Whether conflict notifications can reach the user.
     notifications: String,
 }
@@ -178,6 +180,7 @@ async fn check_disabled_dotfiles() -> Option<DotfilesDiagnosis> {
         sync_error: None,
         sync_failing_for_secs: None,
         sync_failures: 0,
+        publish_refused: None,
         notifications: "disabled".to_string(),
     })
 }
@@ -483,6 +486,7 @@ impl Doctor {
     }
 
     async fn doctor(mut self) -> jdx_err::Result<()> {
+        mise_util::output::ignore_closed();
         info::inline_section("version", &*VERSION)?;
         #[cfg(unix)]
         info::inline_section("activated", yn(env::is_activated()))?;
@@ -1088,6 +1092,7 @@ impl Doctor {
             sync_error: None,
             sync_failing_for_secs: None,
             sync_failures: 0,
+            publish_refused: None,
             notifications: crate::system::history::notify::summary(),
         };
         if let Some(reason) = unavailable {
@@ -1182,6 +1187,16 @@ impl Doctor {
                     status.last_apply.as_deref().unwrap_or("never")
                 ));
                 diagnosis.sync_conflicts.push((path, reason));
+            }
+            // unlike a failed sync, a refusal does not pass by itself
+            if let Ok(mode) = crate::system::history::sync::SyncMode::current()
+                && let Some(refusal) = status.refusal_in(mode)
+            {
+                diagnosis.publish_refused = Some(refusal.error.clone());
+                self.errors.push(format!(
+                    "dotfiles: this machine {}.\n     Local checkpoints continue; nothing is published until this is resolved.\n     Inspect with: mise dot status",
+                    refusal.error
+                ));
             }
             if let Some(error) = &status.last_error {
                 diagnosis.sync_error = Some(error.clone());
@@ -1289,6 +1304,9 @@ impl Doctor {
                 }
                 None => {}
             }
+        }
+        if diagnosis.publish_refused.is_some() {
+            lines.push("publishing is refused; see the problem below".to_string());
         }
         lines.push(format!("notifications: {}", diagnosis.notifications));
         info::section("dotfiles", lines.join("\n"))?;

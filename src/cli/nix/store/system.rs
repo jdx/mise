@@ -46,29 +46,30 @@ impl Setup {
                 } else if crate::backend::nix_flake::system_store_closed()? {
                     // A dry run never lifts the fence an unfinished
                     // teardown left.
-                    println!("{REOPEN}");
+                    miseprintln!("{REOPEN}");
                     warn_if_turned_off()?;
-                    println!("Dry run: nothing was changed.");
+                    miseprintln!("Dry run: nothing was changed.");
                     return Ok(());
                 }
             }
             warn_if_turned_off()?;
-            println!("{}", system::status());
+            miseprintln!("{}", system::status());
             return Ok(());
         }
-        print_plan(&plan, "set up /nix/store");
+        let mut text = plan_text(&plan, "set up /nix/store");
         if crate::backend::nix_flake::system_store_closed().unwrap_or(false) {
-            println!("{REOPEN}");
+            text += &format!("{REOPEN}\n");
         }
         if enable {
-            println!(
-                "  then: set {SETTING} = true in {}",
+            text += &format!(
+                "  then: set {SETTING} = true in {}\n",
                 crate::config::global_config_path().display()
             );
         }
+        show_plan(&text, self.dry_run)?;
         warn_if_turned_off()?;
         if self.dry_run {
-            println!("Dry run: nothing was changed.");
+            miseprintln!("Dry run: nothing was changed.");
             return Ok(());
         }
         confirm("Run the remaining steps?", "mise nix store setup")?;
@@ -82,7 +83,7 @@ impl Setup {
         if enable {
             crate::cli::settings::set(SETTING, "true", false, false, false)?;
         }
-        println!("{status}. {SETTING} = true is in your global config");
+        miseprintln!("{status}. {SETTING} = true is in your global config");
         Ok(())
     }
 }
@@ -124,21 +125,23 @@ impl Teardown {
             bail!("{source} turns {SETTING} on. Turn it off there first");
         }
         if plan.is_done() && !disable {
-            println!("Nothing to remove");
+            miseprintln!("Nothing to remove");
             for note in &plan.notes {
-                println!("Note: {note}");
+                miseprintln!("Note: {note}");
             }
             return Ok(());
         }
+        let mut text = String::new();
         if disable {
-            println!(
-                "First: unset {SETTING} in {}",
+            text += &format!(
+                "First: unset {SETTING} in {}\n",
                 crate::config::global_config_path().display()
             );
         }
-        print_plan(&plan, "delete /nix/store and every package in it");
+        text += &plan_text(&plan, "delete /nix/store and every package in it");
+        show_plan(&text, self.dry_run)?;
         if self.dry_run {
-            println!("Dry run: nothing was changed.");
+            miseprintln!("Dry run: nothing was changed.");
             return Ok(());
         }
         confirm(
@@ -156,7 +159,7 @@ impl Teardown {
         }
         run(&plan)?;
         if system::plan(Action::Teardown)?.is_done() {
-            println!("The /nix/store mise set up is removed");
+            miseprintln!("The /nix/store mise set up is removed");
             Ok(())
         } else {
             bail!("teardown is incomplete. Run it again to continue")
@@ -172,8 +175,8 @@ impl Status {
     pub(super) fn run(self) -> Result<()> {
         let status = system::status();
         let enabled = Settings::get().nix.system_store;
-        println!("{status}");
-        println!("{SETTING} = {enabled}");
+        miseprintln!("{status}");
+        miseprintln!("{SETTING} = {enabled}");
         let closed = crate::backend::nix_flake::system_store_closed()?;
         match (enabled, status.is_healthy(), closed) {
             (true, false, _) | (true, _, true) => warn!(
@@ -299,19 +302,29 @@ fn lifecycle_lock() -> Result<std::fs::File> {
     Ok(file)
 }
 
-fn print_plan(plan: &Plan, what: &str) {
-    println!("To {what}, mise will run these commands as root:");
+fn plan_text(plan: &Plan, what: &str) -> String {
+    let mut text = format!("To {what}, mise will run these commands as root:\n");
     for (number, step) in plan.steps.iter().enumerate() {
         let number = number + 1;
         if step.done {
-            println!("  {number}. {} (done)", step.summary);
+            text += &format!("  {number}. {} (done)\n", step.summary);
         } else {
-            println!("  {number}. {}", step.summary);
-            println!("     sudo {}", step.command);
+            text += &format!("  {number}. {}\n", step.summary);
+            text += &format!("     sudo {}\n", step.command);
         }
     }
     for note in &plan.notes {
-        println!("Note: {note}");
+        text += &format!("Note: {note}\n");
+    }
+    text
+}
+
+/// Print what comes next. Unless that is all, a closed stdout is a failure here: nothing may run
+/// as root that nobody could see, and ending quietly would look as if it had run.
+fn show_plan(text: &str, dry_run: bool) -> Result<()> {
+    match miseprint!("{text}") {
+        Err(err) if !dry_run => bail!("can't print the plan, so nothing was changed: {err}"),
+        result => Ok(result?),
     }
 }
 

@@ -416,9 +416,10 @@ pub(super) fn refuse_missing_branch(remote: &Remote<'_>, branch: &str, url: &str
 }
 
 pub fn report(outcome: &run::SyncOutcome) {
-    match &outcome.published {
-        Some(commit) => info!("history: published {}", crate::history::short(commit)),
-        None => info!("history: nothing new to publish"),
+    match (&outcome.published, &outcome.publish_refusal) {
+        (Some(commit), _) => info!("history: published {}", crate::history::short(commit)),
+        (None, Some(refusal)) => warn!("history: this machine still {refusal}"),
+        (None, None) => info!("history: nothing new to publish"),
     }
     // a directory whose permissions change is a change here, though no
     // file is written

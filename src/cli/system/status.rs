@@ -40,6 +40,7 @@ pub(crate) struct SystemStatus {
 
 impl SystemStatus {
     pub(crate) async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         if self.complete {
             return complete().await;
         }

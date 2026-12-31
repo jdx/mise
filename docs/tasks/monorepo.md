@@ -181,8 +181,9 @@ config_roots = ["foo/bar/baz/abc/123"]
 ```
 
 `mise run //123:build` then runs `//foo/bar/baz/abc/123:build`. The alias works
-for every task in that root, including patterns such as `//123:*`. The full path
-remains the task's canonical name and keeps working.
+for every task in that root, by its name or by one of its own aliases, and in
+patterns such as `//123:*`. The full path remains the task's canonical name and
+keeps working.
 
 An alias is a single path segment made of letters, digits, `-`, `_`, and `.`,
 and cannot contain `...`. It must point to a root listed in `config_roots`,

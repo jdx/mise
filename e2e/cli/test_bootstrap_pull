@@ -228,6 +228,25 @@ echo "intruder@example.com $(cat "$keys/intruder.pub")" >>"$dir"/allowed_signers
 assert_fail "$pull_run" "does not match the digest"
 cp "$keys/saved" "$dir"/allowed_signers.*
 
+# an on_change command that fails fails the commit, and the retry runs it even
+# though the file already matches
+commit ops v9
+assert_succeed "$pull_run"
+cat <<TOML >"$repo/mise.toml"
+[bootstrap.files."~/pull-on-change"]
+content = "content"
+on_change = "test -e '$PWD/on-change-ok' && echo ran >>'$PWD/on-change-runs'"
+TOML
+git -C "$repo" -c user.signingkey="$keys/ops" commit -qS -a -m on-change
+assert_fail "$pull_run" "mise bootstrap failed"
+assert "cat ~/pull-on-change" "content"
+assert_fail "test -e '$PWD/on-change-runs'"
+touch on-change-ok
+assert_succeed "$pull_run"
+assert "cat '$PWD/on-change-runs'" "ran"
+assert_succeed "$pull_run --force"
+assert "cat '$PWD/on-change-runs'" "ran"
+
 # --purge removes only a pull directory
 mkdir "$PWD/not-pull"
 assert_fail "mise bootstrap pull uninstall --dir '$PWD/not-pull' --purge" "not a pull directory"

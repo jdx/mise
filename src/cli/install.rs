@@ -243,6 +243,7 @@ impl Install {
 
     #[async_backtrace::framed]
     pub async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.dry_run_code);
         crate::install_tree::ensure_available(self.verify)?;
         if self.verify {
             crate::install_tree::request();

@@ -97,12 +97,9 @@ pub struct ManagedFileTomlConfig {
     #[serde(default)]
     pub notify: Vec<String>,
     /// command or commands to run after mise changes this file; a command that has not succeeded runs again on the next apply
-    #[serde(default, deserialize_with = "string_or_strings")]
-    #[schemars(schema_with = "on_change")]
-    pub on_change: Vec<String>,
-    /// whether `[bootstrap.repeat]` has already rendered `on_change`
-    #[serde(skip)]
-    pub on_change_rendered: bool,
+    #[serde(default)]
+    #[schemars(with = "OnChangeDecl")]
+    pub on_change: OnChange,
     /// OS or OS/arch selectors; entries on other platforms are skipped
     #[serde(default, deserialize_with = "crate::packages::deserialize_package_os")]
     #[schemars(schema_with = "refs::os_filter")]
@@ -145,35 +142,104 @@ pub struct ManagedDirectoryTomlConfig {
     #[serde(default)]
     pub notify: Vec<String>,
     /// command or commands to run after mise changes this directory; a command that has not succeeded runs again on the next apply
-    #[serde(default, deserialize_with = "string_or_strings")]
-    #[schemars(schema_with = "on_change")]
-    pub on_change: Vec<String>,
-    /// whether `[bootstrap.repeat]` has already rendered `on_change`
-    #[serde(skip)]
-    pub on_change_rendered: bool,
+    #[serde(default)]
+    #[schemars(with = "OnChangeDecl")]
+    pub on_change: OnChange,
     /// OS or OS/arch selectors; entries on other platforms are skipped
     #[serde(default, deserialize_with = "crate::packages::deserialize_package_os")]
     #[schemars(schema_with = "refs::os_filter")]
     pub os: Vec<String>,
 }
 
-fn string_or_strings<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrMany {
-        One(String),
-        Many(Vec<String>),
-    }
-    Ok(match OneOrMany::deserialize(deserializer)? {
-        OneOrMany::One(value) => vec![value],
-        OneOrMany::Many(values) => values,
-    })
+/// The `on_change` commands of a file or directory.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct OnChange {
+    pub commands: Vec<String>,
+    /// `run_as = "root"`
+    pub as_root: bool,
+    /// `[bootstrap.repeat]` rendered them: rendering again would evaluate
+    /// template syntax that an item carries as data.
+    pub rendered: bool,
 }
 
-fn on_change(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::json_schema!({
-        "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]
-    })
+// The shapes `on_change` is written in.
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum OnChangeDecl {
+    One(String),
+    Many(Vec<String>),
+    Table(OnChangeTable),
+}
+
+// An unknown key is refused: a misspelled `run_as` would run the command without root.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OnChangeTable {
+    /// shell command or commands to run in order, with the default inline shell; Tera templates are rendered first
+    run: OnChangeRun,
+    /// account the commands run as; without it, they run as the user running mise
+    run_as: Option<OnChangeRunAs>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum OnChangeRun {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum OnChangeRunAs {
+    /// root, through sudo, run0 or doas unless mise already runs as root; Windows ignores it
+    Root,
+}
+
+impl<'de> Deserialize<'de> for OnChange {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = OnChange;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a command, a list of commands, or a table with `run`")
+            }
+
+            fn visit_str<E>(self, command: &str) -> Result<OnChange, E> {
+                Ok(OnChange {
+                    commands: vec![command.to_string()],
+                    ..Default::default()
+                })
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<OnChange, A::Error> {
+                let commands =
+                    Deserialize::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
+                Ok(OnChange {
+                    commands,
+                    ..Default::default()
+                })
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<OnChange, A::Error> {
+                let table =
+                    OnChangeTable::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(OnChange {
+                    commands: match table.run {
+                        OnChangeRun::One(command) => vec![command],
+                        OnChangeRun::Many(commands) => commands,
+                    },
+                    as_root: matches!(table.run_as, Some(OnChangeRunAs::Root)),
+                    rendered: false,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 // `ManagedState` lives in mise-bootstrap, which does not depend on schemars.
@@ -213,6 +279,31 @@ fn permissions_alias(schema: &mut schemars::Schema) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_change_is_a_command_a_list_or_a_table() {
+        let parse = |on_change: &str| {
+            toml::from_str::<ManagedDirectoryTomlConfig>(&format!("on_change = {on_change}"))
+                .map(|directory| directory.on_change)
+        };
+        let on_change = |commands: &[&str], as_root| OnChange {
+            commands: commands.iter().map(|c| c.to_string()).collect(),
+            as_root,
+            rendered: false,
+        };
+        assert_eq!(parse("'a'").unwrap(), on_change(&["a"], false));
+        assert_eq!(parse("['a', 'b']").unwrap(), on_change(&["a", "b"], false));
+        assert_eq!(parse("{ run = 'a' }").unwrap(), on_change(&["a"], false));
+        assert_eq!(
+            parse("{ run = ['a', 'b'], run_as = 'root' }").unwrap(),
+            on_change(&["a", "b"], true)
+        );
+        // never ignored: the command would run without root
+        assert!(parse("{ run = 'a', run_as = 'admin' }").is_err());
+        assert!(parse("{ run = 'a', run-as = 'root' }").is_err());
+        assert!(parse("{ run_as = 'root' }").is_err());
+        assert!(parse("1").is_err());
+    }
 
     #[test]
     fn permissions_is_an_alias_of_mode() {

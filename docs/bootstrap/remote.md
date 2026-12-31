@@ -373,7 +373,9 @@ mac2  ok   2026.11.5                    bfb7b1f 2h ago by me@laptop  clean; unkn
 The drift column comes from `mise bootstrap plan` run on the host against the
 source you would send, so it covers what [the plan](/bootstrap.html#plan-declarative-resources)
 covers: accounts, packages, files and directories, services, the firewall,
-Compose projects, and repositories. Dotfiles, tools, and the other parts the plan
+Compose projects, and repositories. An
+[`on_change` command](/bootstrap/files.html#run-a-command-after-a-change) that
+is due, such as one that failed in the last run, counts as pending. Dotfiles, tools, and the other parts the plan
 does not cover are not checked. Like a run, `status` uploads the source and
 stages mise in a temporary directory on each host, then removes it. It checks
 each source first, as a run without `--yes` does, and refuses a source such as

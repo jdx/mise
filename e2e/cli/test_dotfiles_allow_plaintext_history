@@ -46,8 +46,39 @@ TOML
 assert_succeed 'mise dot save'
 assert_fail 'mise dot sync 2>&1' 'unencrypted or invalid version'
 assert "git --git-dir=$origin rev-parse main" "$initial"
-assert_succeed 'mise dot sync --fetch-only'
+# Fetching works, but does not make the refusal go away.
+assert_contains 'mise dot sync --fetch-only 2>&1' 'still cannot publish'
+assert_contains 'mise dot status' 'last error: cannot publish'
+# With the shims on PATH, the refusal is all that doctor has to complain about.
+doctor="env PATH=$MISE_DATA_DIR/shims:$PATH mise doctor"
+refused='[.errors[]? | select(contains("this machine cannot publish"))] | length'
+assert_fail "$doctor --json"
+assert "($doctor --json 2>/dev/null || true) | jq '$refused'" 1
+# Nor does failing to reach the origin hide it, or publishing that fails.
+mv "$origin" "$origin.away"
+assert_fail 'mise dot sync --fetch-only'
+assert_contains 'mise dot status' 'cannot publish'
+assert_fail "$doctor --json"
+assert "($doctor --json 2>/dev/null || true) | jq '$refused'" 1
+# A machine that no longer publishes has nothing refused, reachable or not.
+assert_fail 'MISE_HISTORY_SYNC=fetch-only mise dot sync'
+assert_contains 'MISE_HISTORY_SYNC=fetch-only mise dot status' 'last error'
+assert_not_contains 'MISE_HISTORY_SYNC=fetch-only mise dot status' 'cannot publish'
+assert_succeed "MISE_HISTORY_SYNC=fetch-only $doctor --json"
+mv "$origin.away" "$origin"
+assert_not_contains 'MISE_HISTORY_SYNC=fetch-only mise dot sync 2>&1' 'cannot publish'
+# It is still refused once the machine publishes again, checked or not.
+assert_contains 'mise dot sync --fetch-only 2>&1' 'still cannot publish'
+assert_contains 'mise dot status' 'cannot publish'
+mkdir -p "$origin/hooks"
+printf '#!/bin/sh\nexit 1\n' >"$origin/hooks/pre-receive"
+chmod +x "$origin/hooks/pre-receive"
+assert_fail 'mise dot sync --allow-plaintext-history'
+rm "$origin/hooks/pre-receive"
+assert_contains 'mise dot sync --fetch-only 2>&1' 'still cannot publish'
 assert_succeed 'mise dot sync --allow-plaintext-history'
+assert_not_contains 'mise dot status' 'cannot publish'
+assert_succeed "$doctor --json"
 assert "git --git-dir=$origin show $plaintext:home/.private-value" 'old-secret'
 assert_contains "git --git-dir=$origin show main:home/.private-value | head -1" 'mise-encrypted-file-v1'
 

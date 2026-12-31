@@ -231,6 +231,8 @@ const PASSED_ENV: &[&str] = &[
     "MISE_LOG_LEVEL",
     "MISE_QUIET",
     "MISE_JOBS",
+    // which project the copy of the configuration is of
+    crate::merge_records::PROJECT_ENV,
 ];
 
 /// Writes `root` as a tar stream to `out`, without its top-level `.git`.

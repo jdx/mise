@@ -44,10 +44,10 @@ macro_rules! miseprintln {
 #[macro_export]
 macro_rules! miseprintln {
     () => {
-        calm_io::stdoutln!()?;
+        mise_util::stdoutln!()?;
     };
     ($($arg:tt)*) => {{
-        calm_io::stdoutln!($($arg)*)?;
+        mise_util::stdoutln!($($arg)*)?;
     }}
 }
 
@@ -66,7 +66,7 @@ macro_rules! miseprint {
 #[macro_export]
 macro_rules! miseprint {
     ($($arg:tt)*) => {{
-        calm_io::stdout!($($arg)*)
+        mise_util::stdout!($($arg)*)
     }}
 }
 

@@ -112,6 +112,7 @@ assert_contains "cd repointed && gitpkg 2>&1 </dev/null" "needs its config to be
 assert "cd repointed && gitpkg 2>/dev/null </dev/null" "published-2"
 
 # the other backend whose version is a git ref
+github_has_no_repo o/r
 mkdir python
 for key in pipx:o/r pypi:git+https://github.com/o/r.git; do
   printf '[tools]\n"%s" = "%s"\n' "$key" "$commit" >python/mise.toml

@@ -29,7 +29,7 @@ use crate::skills::SkillDecl;
 use crate::task::{TaskConfig, TaskDecls, TaskTemplateDecls};
 use crate::tool_config::ToolConfig;
 use crate::tools::{ToolSpec, ToolsDecl};
-use crate::upgrade_prs::UpgradePrsConfig;
+use crate::upgrade_prs::{UpgradePrsConfig, UpgradePrsTable};
 use crate::watch_files::WatchFile;
 use crate::wrappers::CommandWrapper;
 
@@ -182,8 +182,8 @@ pub struct MiseTomlDecl<T = ToolSpec, S = toml::Table> {
     pub watch_files: Vec<WatchFile>,
     /// groups that split `mise upgrade --pr` into one pull request each
     #[serde(default)]
-    #[schemars(transform = crate::experimental::UPGRADE_PRS.labels())]
-    pub upgrade_prs: Option<UpgradePrsConfig>,
+    #[schemars(with = "Option<UpgradePrsConfig>", transform = crate::experimental::UPGRADE_PRS.labels())]
+    pub upgrade_prs: Option<UpgradePrsTable>,
     /// the flake development shell this project's environment includes, below the project's tools and [env]. `mise activate`, `mise exec`, `mise run` and `mise env` use it; `mise install` prepares it. Only for project config
     #[serde(default)]
     #[schemars(transform = crate::experimental::NIX.labels())]

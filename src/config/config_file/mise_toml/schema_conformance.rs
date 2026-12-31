@@ -33,6 +33,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::MiseToml;
+use crate::config::config_file::ConfigFile;
 
 /// Known disagreements between the schema and the parser, each with the
 /// reason it is allowed. An entry that no document needs fails the test, so
@@ -72,6 +73,7 @@ const INVALID: &[(&str, &str)] = &[
     ("task run is not a number", "[tasks.build]\nrun = 1\n"),
     ("env_file is not a number", "env_file = 1\n"),
     ("monorepo_root is a boolean", "monorepo_root = \"yes\"\n"),
+    ("unknown upgrade_prs key", "[upgrade_prs]\nnot_a_key = 1\n"),
     ("unknown hook", "[hooks]\nnot_a_hook = \"echo\"\n"),
 ];
 
@@ -349,6 +351,8 @@ fn check(validator: &jsonschema::Validator, body: &str) -> Option<Outcome> {
             rejected
         },
     )
+    // `[upgrade_prs]` is read when an update run needs it
+    .and_then(|config| config.upgrade_prs_config().transpose())
     .err()
     .map(|e| {
         match e.downcast_ref::<crate::config::config_file::diagnostic::TomlParseError>() {

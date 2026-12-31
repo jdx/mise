@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-use jdx_err::{Result, bail};
+use jdx_err::Result;
 use pulldown_cmark::{Event, Options, Parser};
 use regex::Regex;
 
@@ -201,6 +201,56 @@ fn suspicious_in_markdown(line: &str, allowed: &[String]) -> bool {
 /// Whether what follows a captured value ends it: nothing, or whitespace.
 fn ends_value(rest: &str) -> bool {
     rest.chars().next().is_none_or(char::is_whitespace)
+}
+
+/// The part of `line` that `history.allow_secret_values` has to list for
+/// `finding` to be accepted. How far a value runs depends on the text around it
+/// (a YAML scalar takes the rest of the line), so each possible end is tried
+/// against the scan itself. `None` when listing a value would not help, and for
+/// provider tokens, which are not worth suggesting.
+fn allowable_value(
+    line: &str,
+    finding: &Finding,
+    allowed: &[String],
+    flag_assignments: bool,
+    code_spans: &[Range<usize>],
+) -> Option<Range<usize>> {
+    finding.assignment_key_len?;
+    let found = ASSIGNMENT.captures_at(line, finding.offset)?;
+    if found.get(0)?.start() != finding.offset {
+        return None;
+    }
+    let value = ["dq", "sq", "bare"]
+        .iter()
+        .find_map(|name| found.name(name))?
+        .range();
+    let span_end = code_spans
+        .iter()
+        .find(|span| span.start <= finding.offset && value.start < span.end)
+        .map(|span| span.end);
+    let command_end = value.start + line[value.clone()].find(';').unwrap_or(value.len());
+    let rest = &line[value.start..];
+    let comment = rest
+        .match_indices('#')
+        .find(|(at, _)| rest[..*at].ends_with([' ', '\t']))
+        .map_or(rest.len(), |(at, _)| at);
+    let scalar_end = value.start + rest[..comment].trim_end().len();
+    [
+        span_end,
+        Some(command_end),
+        Some(value.end),
+        Some(scalar_end),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|end| *end > value.start)
+    .map(|end| value.start..end)
+    .find(|candidate| {
+        let mut allowed = allowed.to_vec();
+        allowed.push(line[candidate.clone()].to_string());
+        find_suspicious(line, &allowed, flag_assignments, code_spans)
+            .is_none_or(|next| next.offset > finding.offset)
+    })
 }
 
 /// What each code span of a Markdown file holds, without its backticks, in order.
@@ -754,7 +804,7 @@ pub(crate) fn audit_unpublished(
                 ScanMode::Full | ScanMode::Minified => Vec::new(),
             };
             let mut line_start = 0;
-            if let Some((line_idx, column, reason)) =
+            if let Some((line_idx, column, reason, value)) =
                 text.split_inclusive('\n').enumerate().find_map(|(i, raw)| {
                     let start = line_start;
                     line_start += raw.len();
@@ -769,19 +819,32 @@ pub(crate) fn audit_unpublished(
                         .map(|span| span.start - start..span.end - start)
                         .collect();
                     find_suspicious(line, allowed_values, flag_assignments, &spans).map(|finding| {
-                        let column = line[..finding.offset].chars().count() + 1;
-                        (i, column, finding.reason)
+                        let column = |offset| line[..offset].chars().count() + 1;
+                        let value = allowable_value(
+                            line,
+                            &finding,
+                            allowed_values,
+                            flag_assignments,
+                            &spans,
+                        )
+                        .map(|value| (column(value.start), column(value.end) - 1));
+                        (i, column(finding.offset), finding.reason, value)
                     })
                 })
             {
-                bail!(
-                    "cannot publish: line {} of {} in saved version {} looks like a secret (column {}, {}). Removing it from the file does not remove it from saved versions. Rotate the secret and remove that history (see https://mise.jdx.dev/dotfiles/encryption.html#remove-plaintext-from-history), then set `encrypt = true` on the file so later saves are protected, run `mise dot sync --allow-plaintext-history` to publish it anyway, list a harmless value in `history.allow_secret_values`, or exempt the path in `history.allow_secret_paths`",
+                let value = value.map_or_else(String::new, |(start, end)| {
+                    format!(" (exactly what columns {start}-{end} of that line hold)")
+                });
+                return Err(super::publish::Refused(format!(
+                    "line {} of {} in saved version {} looks like a secret (column {}, {}). Removing it from the file does not remove it from saved versions. Rotate the secret and remove that history (see https://mise.jdx.dev/dotfiles/encryption.html#remove-plaintext-from-history), then set `encrypt = true` on the file so later saves are protected, run `mise dot sync --allow-plaintext-history` to publish it anyway, list a harmless value{} in `history.allow_secret_values`, or exempt the path in `history.allow_secret_paths`",
                     line_idx + 1,
                     entry.path,
                     &commit[..commit.len().min(12)],
                     column,
                     reason,
-                );
+                    value,
+                ))
+                .into());
             }
         }
     }
@@ -1287,6 +1350,64 @@ mod tests {
         let saved = commit(&repo, None, b"KEY_X_TOKEN = \"placeholder-1\"\n");
         assert!(audit_unpublished(&repo, &saved, None, &[], &[]).is_err());
         audit_unpublished(&repo, &saved, None, &["placeholder-1".to_string()], &[]).unwrap();
+    }
+
+    #[test]
+    fn the_refusal_says_which_text_to_allow() {
+        let value = |line: &str| {
+            let spans = code_spans(line);
+            let finding = find_suspicious(line, &[], true, &spans).unwrap();
+            allowable_value(line, &finding, &[], true, &spans).map(|value| line[value].to_string())
+        };
+        for (line, expected) in [
+            // YAML and prose: the value runs to the end of the line
+            (
+                r#"A new token: some-repo README, "the token"."#,
+                Some(r#"some-repo README, "the token"."#),
+            ),
+            (
+                "api_key: placeholder-value # note",
+                Some("placeholder-value"),
+            ),
+            ("API_KEY=placeholder-value next", Some("placeholder-value")),
+            ("API_KEY=placeholder-value;next", Some("placeholder-value")),
+            (
+                r#"api_key = "placeholder value""#,
+                Some("placeholder value"),
+            ),
+            ("pass `--api-key=host+tpm2` here", Some("host+tpm2")),
+            // not a value of its own, so nothing can be listed for it
+            (r#"API_KEY="placeholder"-more"#, None),
+            ("val = sk-1234567890abcdefghij", None),
+        ] {
+            assert_eq!(value(line).as_deref(), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_refusal_names_columns_and_not_the_value() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repo = HistoryRepo::open_or_init_in(temporary.path())
+            .unwrap()
+            .unwrap();
+        let head = commit_path(
+            &repo,
+            None,
+            "home/notes.md",
+            "é token: some-repo README\n".as_bytes(),
+        );
+        let err = audit_unpublished(&repo, &head, None, &[], &[]).unwrap_err();
+        assert!(
+            err.downcast_ref::<super::super::publish::Refused>()
+                .is_some()
+        );
+        let err = err.to_string();
+        assert!(
+            err.starts_with("cannot publish: line 1 of home/notes.md"),
+            "{err}"
+        );
+        assert!(err.contains("columns 10-25 of that line"), "{err}");
+        assert!(!err.contains("some-repo"), "{err}");
     }
 
     #[test]
