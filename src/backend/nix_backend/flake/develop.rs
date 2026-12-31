@@ -11,6 +11,7 @@ use jdix_nix_build::{
     check_sandbox,
 };
 use jdx_err::{Result, WrapErr, ensure};
+use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitStatus;
@@ -34,16 +35,19 @@ pub use slots::Inputs;
 pub(super) use slots::remove_unused as remove_unused_shells;
 
 /// The derivations of the shells that a record in `root` has. Without `clean`, no record that
-/// is out of use is removed.
-pub(super) fn recorded_shells(root: &Path, clean: bool) -> std::collections::BTreeSet<String> {
-    let kept = prepared::records(&root.join("runtime"), clean).kept;
+/// is out of use is removed. An error if one can't be read.
+pub(super) fn recorded_shells(root: &Path, clean: bool) -> io::Result<BTreeSet<String>> {
+    let kept = prepared::records(&root.join("runtime"), clean)
+        .complete()?
+        .kept;
     let drv = |identity: String| match identity.split_once(' ') {
         Some((drv, _)) => drv.to_owned(),
         None => identity,
     };
-    kept.into_iter()
+    Ok(kept
+        .into_iter()
         .map(|(_, identity)| drv(identity))
-        .collect()
+        .collect())
 }
 
 /// Per-invocation opt-ins. None are persisted in the shell receipt.

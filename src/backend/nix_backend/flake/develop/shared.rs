@@ -17,11 +17,12 @@ use jdix_core::sealed;
 use jdix_nix_build::{BuildError, DevShellPlan};
 use jdix_relocate::{SharedObjects, remove_tree};
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 /// Short, since the names in it have to be as long as those in `/nix/store`.
 const DIR: &str = "runtime/i";
@@ -285,9 +286,21 @@ pub(super) fn unused(root: &Path, emptied: &BTreeSet<usize>) -> io::Result<Vec<P
     Ok(names.map(|name| dir.join(name)).collect())
 }
 
+/// Whether [collect] has moved some away, but not deleted all of them yet.
+pub(super) fn has_removed(root: &Path) -> bool {
+    let entries = store(root).read_dir().into_iter().flatten().flatten();
+    entries
+        .into_iter()
+        .any(|entry| is_removed(&entry.file_name()))
+}
+
+fn is_removed(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| name.starts_with(REMOVED))
+}
+
 /// Remove the shared inputs that no slot lists, and nothing if one list can't be read. Returns
-/// where they were.
-pub(super) fn collect(root: &Path) -> io::Result<Vec<PathBuf>> {
+/// where they were. After `until` it stops deleting, and the next call goes on.
+pub(super) fn collect(root: &Path, until: Option<Instant>) -> io::Result<Vec<PathBuf>> {
     let dir = root.join(DIR);
     let mut unused = Vec::new();
     if !dir.is_dir() {
@@ -301,7 +314,7 @@ pub(super) fn collect(root: &Path) -> io::Result<Vec<PathBuf>> {
         // What an interrupted one left.
         for entry in runtime.read_dir()? {
             let entry = entry?;
-            if (entry.file_name().to_str()).is_some_and(|name| name.starts_with(REMOVED)) {
+            if is_removed(&entry.file_name()) {
                 removed.push(entry.path());
             }
         }
@@ -323,12 +336,20 @@ pub(super) fn collect(root: &Path) -> io::Result<Vec<PathBuf>> {
             unused.push(dir.join(name));
         }
     }
-    for path in removed {
-        if let Err(err) = remove_tree(&path)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            return Err(err);
+    let remove = |path: &Path| match remove_tree(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    };
+    for dir in removed {
+        if until.is_some() {
+            for entry in dir.read_dir()? {
+                remove(&entry?.path())?;
+                if until.is_some_and(|until| Instant::now() >= until) {
+                    return Ok(unused);
+                }
+            }
         }
+        remove(&dir)?;
     }
     Ok(unused)
 }
@@ -574,7 +595,7 @@ mod tests {
                         [OTHER, LIB]
                     };
                     provide(root.path(), &root.shared(&paths), slot).unwrap();
-                    collect(root.path()).unwrap();
+                    collect(root.path(), None).unwrap();
                 });
             }
         });
@@ -593,7 +614,7 @@ mod tests {
         provide(root.path(), &other, &two).unwrap();
         // The slot of `tool` is now also that of another shell, with fewer signed inputs.
         provide(root.path(), &root.shared(&[LIB]), &one).unwrap();
-        collect(root.path()).unwrap();
+        collect(root.path(), None).unwrap();
         assert_eq!(root.names().len(), 3);
 
         // As an older mise empties a slot, which knows nothing of the list.
@@ -601,14 +622,14 @@ mod tests {
         // A list that can't be read could name anything.
         fs::rename(two.join(LIST), two.join("moved")).unwrap();
         fs::create_dir(two.join(LIST)).unwrap();
-        assert!(collect(root.path()).is_err());
+        assert!(collect(root.path(), None).is_err());
         assert_eq!(root.names().len(), 3);
         fs::remove_dir(two.join(LIST)).unwrap();
         fs::rename(two.join("moved"), two.join(LIST)).unwrap();
 
         // What an interrupted one moved away.
         fs::create_dir(root.path().join("runtime/i-old-x")).unwrap();
-        collect(root.path()).unwrap();
+        collect(root.path(), None).unwrap();
         assert!(!place(&tool, TOOL).exists());
         assert!(place(&other, OTHER).is_dir() && place(&other, LIB).is_dir());
         let entries = store(root.path()).read_dir().unwrap();

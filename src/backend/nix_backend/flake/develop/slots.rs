@@ -27,7 +27,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(test)]
 use crate::backend::nix_backend::roots::slots::lock_all;
@@ -40,8 +40,9 @@ const _: () = assert!("/runtime/l/00".len() <= "/.dXXXX/dYYYYYY/s".len());
 const KEEP: usize = 4;
 /// Slots in use at once, by concurrent commands of different shells.
 const MAX: usize = 100;
-/// How long terminals may use a slot without a lock after its record named another one, until
-/// their next prompt. [remove_unused] waits for that even if nothing else has to.
+/// How long terminals may use a slot without a lock and a record: until their next prompt after
+/// its record named another one, or after `mise env --flake`. [remove_unused] waits for that
+/// even if nothing else has to.
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A shell and what it needs in a slot.
@@ -166,7 +167,7 @@ pub(super) fn note_replaced(runtime: &Path, n: usize, identity: &str) {
     };
     let slot = Slot::new(&root.join(SLOTS), n);
     if is_filled(root, n, identity)
-        && let Err(err) = touch(&slot.id).and_then(|()| write_id(&slot.replaced, &digest(identity)))
+        && let Err(err) = touch(&slot.id)
     {
         debug!("could not note that flake shell inputs {n:02} were replaced: {err}");
     }
@@ -195,10 +196,10 @@ fn touch(path: &Path) -> io::Result<()> {
     file.set_modified(SystemTime::now())
 }
 
-/// [touch], but at most once a day.
-fn touch_daily(path: &Path) -> io::Result<()> {
+/// [touch], but at most once an hour, as open terminals watch the file.
+fn touch_hourly(path: &Path) -> io::Result<()> {
     let age = path.metadata()?.modified()?.elapsed();
-    if age.is_ok_and(|age| age > DAY) {
+    if age.is_ok_and(|age| age > DAY / 24) {
         touch(path)?;
     }
     Ok(())
@@ -314,7 +315,7 @@ pub(super) fn acquire<T>(
                 Ok(value) => {
                     // An older mise doesn't note them.
                     slot.note_inputs(&id, wanted.inputs);
-                    if let Err(err) = touch_daily(&slot.id) {
+                    if let Err(err) = touch_hourly(&slot.id) {
                         debug!("could not note the use of flake shell inputs {n:02}: {err}");
                     }
                     clean(root, &dir, n, false);
@@ -385,7 +386,6 @@ pub(super) fn acquire<T>(
             // interrupted fill is never taken for these inputs.
             remove_if_present(&slot.id)?;
             remove_if_present(&slot.same)?;
-            remove_if_present(&slot.replaced)?;
             reset(&slot.inputs)?;
             let value = match fill(&slot.inputs, Fill::Reusable) {
                 Err(err) if unsupported(&err) => {
@@ -449,9 +449,6 @@ struct Slot {
     /// An older mise doesn't know this file and leaves it, so it only counts
     /// with the same identity as in `id`.
     same: PathBuf,
-    /// The identity of the shell whose record named this slot until it named another one.
-    /// It too only counts with the same identity as in `id`.
-    replaced: PathBuf,
 }
 
 impl Slot {
@@ -462,7 +459,6 @@ impl Slot {
             lock: dir.join(format!("{name}.lock")),
             id: dir.join(format!("{name}.id")),
             same: dir.join(format!("{name}.inputs")),
-            replaced: dir.join(format!("{name}.replaced")),
         }
     }
 
@@ -498,15 +494,10 @@ impl Slot {
         fs::read_to_string(&self.id).ok()
     }
 
-    /// Whether terminals may use it without a lock, although no record names it.
-    fn is_replaced(&self) -> bool {
-        self.id().is_some() && fs::read_to_string(&self.replaced).ok() == self.id()
-    }
-
     /// Remove what is in it. The lock file stays, so a process that opened it keeps a valid
     /// lock, which the caller holds exclusively.
     fn empty(&self) -> io::Result<()> {
-        for file in [&self.id, &self.same, &self.replaced] {
+        for file in [&self.id, &self.same] {
             remove_if_present(file)?;
         }
         // jdix makes it beside the inputs, a few megabytes for a large shell.
@@ -569,12 +560,20 @@ fn candidates(
     order
 }
 
-/// The filled slots that records of prepared shells name.
+/// The filled slots that records of prepared shells name, or may name: if one can't be read,
+/// that is all of them.
 fn kept(dir: &Path) -> BTreeSet<usize> {
     let Some(runtime) = dir.parent() else {
         return BTreeSet::new();
     };
-    filled(dir, super::prepared::kept_slots(runtime))
+    match super::prepared::records(runtime, true).complete() {
+        Ok(records) => filled(dir, records.kept),
+        Err(err) => {
+            debug!("{err}");
+            let all = slots(dir).unwrap_or_default().into_iter();
+            all.filter(|n| Slot::new(dir, *n).id().is_some()).collect()
+        }
+    }
 }
 
 /// The slots `n` with these derivations that still have their inputs.
@@ -594,17 +593,19 @@ pub(in super::super) struct Unused {
     /// The shared inputs that only those list.
     pub(in super::super) shared: Vec<PathBuf>,
     /// How many slots stay as open terminals can still use them.
-    pub(in super::super) replaced: usize,
+    pub(in super::super) recent: usize,
 }
 
 /// Empty the slots that no record names and that nothing used for `grace`, each under its
 /// exclusive lock, and remove the shared inputs that no other slot lists. With `dry_run`, only
-/// say which.
+/// say which. After `until` it stops, but not before one slot is empty, and the next call goes
+/// on. An error if a record can't be read.
 pub(in super::super) fn remove_unused(
     root: &Path,
     now: SystemTime,
     grace: Duration,
     dry_run: bool,
+    until: Option<Instant>,
 ) -> io::Result<Unused> {
     let mut unused = Unused::default();
     let dir = root.join(SLOTS);
@@ -633,15 +634,18 @@ pub(in super::super) fn remove_unused(
             idle.push(n);
         }
     }
-    if idle.is_empty() {
+    if idle.is_empty() && (dry_run || !super::shared::has_removed(root)) {
         return Ok(unused);
     }
-    let records = super::prepared::records(&root.join("runtime"), !dry_run);
+    let records = super::prepared::records(&root.join("runtime"), !dry_run).complete()?;
     let (recorded, gone) = (filled(&dir, records.kept), filled(&dir, records.gone));
     let mut emptied = BTreeSet::new();
     for n in idle {
         if recorded.contains(&n) {
             continue;
+        }
+        if !unused.slots.is_empty() && until.is_some_and(|until| Instant::now() >= until) {
+            break;
         }
         let slot = Slot::new(&dir, n);
         let lock = open_lock(&slot.lock)?;
@@ -652,13 +656,13 @@ pub(in super::super) fn remove_unused(
         let Some(used) = used(&slot)?.filter(|used| is_older(*used, grace)) else {
             continue;
         };
-        let now_kept = super::prepared::records(&root.join("runtime"), false).kept;
-        if filled(&dir, now_kept).contains(&n) {
+        let now = super::prepared::records(&root.join("runtime"), false).complete()?;
+        if filled(&dir, now.kept).contains(&n) {
             continue;
         }
         let is_gone = gone.contains(&n);
-        if !is_gone && slot.is_replaced() && !is_older(used, DAY) {
-            unused.replaced += 1;
+        if !is_gone && !is_older(used, DAY) {
+            unused.recent += 1;
             continue;
         }
         if dry_run {
@@ -671,7 +675,7 @@ pub(in super::super) fn remove_unused(
     if dry_run {
         unused.shared = super::shared::unused(root, &emptied)?;
     } else {
-        unused.shared = super::shared::collect(root)?;
+        unused.shared = super::shared::collect(root, until)?;
     }
     Ok(unused)
 }
@@ -727,7 +731,7 @@ fn trim(dir: &Path, ours: usize) -> bool {
 /// emptied.
 fn clean(root: &Path, dir: &Path, ours: usize, emptied: bool) {
     if (trim(dir, ours) || emptied)
-        && let Err(err) = super::shared::collect(root)
+        && let Err(err) = super::shared::collect(root, None)
     {
         debug!("could not remove unused flake shell inputs: {err}");
     }
@@ -833,6 +837,7 @@ mod tests {
         let record = serde_json::json!({
             "format": 1, "mise": "0", "drv": name, "attribute": "default", "dir": flake,
             "root": flake, "slot": slot, "variables": {}, "reads": [], "index": null, "more": false,
+            "device": path.parent().unwrap().metadata().unwrap().dev(),
         });
         fs::write(path, record.to_string()).unwrap();
     }
@@ -1239,29 +1244,82 @@ mod tests {
         let left = || slots.iter().map(|slot| slot.1.exists()).collect::<Vec<_>>();
         let now = SystemTime::now();
         let run = |days: u32, grace: Duration, dry_run| {
-            remove_unused(root.path(), now + DAY * days, grace, dry_run)
+            remove_unused(root.path(), now + DAY * days, grace, dry_run, None)
         };
 
         // The time since the last use counts, also for a deleted flake.
         assert_eq!(run(6, DAY * 7, false)?, Unused::default());
-        // The record is gone by now, and the time of its last use has moved to the slot.
-        save(&records.join("gone.json"), slots[1].0, "gone");
-        fs::remove_file(records.join("gone.d/flake.nix"))?;
+        // Its record still says why its slot can go, also after other commands looked at it.
+        assert_eq!(kept(&root.path().join(SLOTS)), [slots[0].0].into());
+        assert!(records.join("gone.json").exists());
         let unused = run(0, Duration::ZERO, true)?;
-        let gone_and_idle = [(slots[1].1.clone(), true), (slots[3].1.clone(), false)];
-        assert_eq!(unused.slots, gone_and_idle);
-        assert_eq!(unused.replaced, 1);
+        assert_eq!(unused.slots, [(slots[1].1.clone(), true)]);
+        // Open terminals can use the one that was replaced and the one without a record.
+        assert_eq!(unused.recent, 2);
         assert_eq!(left(), [true; 5]);
         assert!(records.join("gone.json").exists());
 
         assert_eq!(run(0, Duration::ZERO, false)?, unused);
-        assert_eq!(left(), [true, false, true, false, true]);
-        // Open terminals have moved on after a day.
-        assert_eq!(run(1, Duration::ZERO, false)?.slots.len(), 1);
+        assert_eq!(left(), [true, false, true, true, true]);
+        super::super::prepared::records(&root.path().join("runtime"), true);
+        assert!(!records.join("gone.json").exists());
+        // They have moved on after a day.
+        assert_eq!(run(1, Duration::ZERO, false)?.slots.len(), 2);
         assert_eq!(left(), [true, false, false, false, true]);
         drop(used);
         assert_eq!(run(8, DAY * 7, false)?.slots.len(), 1);
         assert_eq!(left(), [true, false, false, false, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn no_slot_goes_or_is_filled_for_others_while_a_record_can_not_be_read() -> jdx_err::Result<()>
+    {
+        let root = root();
+        let record = records(root.path()).join("a.json");
+        fs::write(&record, "damaged")?;
+        let mut slots = BTreeSet::new();
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            slots.insert(acquire(root.path(), wanted(name), shell(name))?.0.slot());
+        }
+        assert_eq!(slots.len(), 6);
+        let later = SystemTime::now() + DAY * 30;
+        for dry_run in [true, false] {
+            let err = remove_unused(root.path(), later, Duration::ZERO, dry_run, None);
+            let err = err.unwrap_err().to_string();
+            assert!(err.contains(record.to_str().unwrap()), "{err}");
+        }
+        assert_eq!(kept(&root.path().join(SLOTS)), slots);
+        fs::remove_file(record)?;
+        assert_eq!(kept(&root.path().join(SLOTS)), BTreeSet::new());
+        let unused = remove_unused(root.path(), later, Duration::ZERO, false, None)?;
+        assert_eq!(unused.slots.len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cleanup_without_time_left_empties_one_slot() -> jdx_err::Result<()> {
+        let root = root();
+        for name in ["a", "b", "c"] {
+            acquire(root.path(), wanted(name), shell(name))?;
+        }
+        let now = SystemTime::now() + DAY * 30;
+        let run = |until| remove_unused(root.path(), now, DAY * 7, false, until);
+        assert_eq!(run(Some(Instant::now()))?.slots.len(), 1);
+        assert_eq!(run(None)?.slots.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_command_notes_the_use_of_a_slot_within_the_day_that_it_stays() -> jdx_err::Result<()> {
+        let root = root();
+        let (hold, _) = acquire(root.path(), wanted("a"), shell("a"))?;
+        let id = Slot::new(&root.path().join(SLOTS), hold.slot()).id;
+        let hours = |n: u64| Duration::from_secs(n * 60 * 60);
+        let file = File::options().write(true).open(&id)?;
+        file.set_modified(SystemTime::now() - hours(20))?;
+        acquire(root.path(), wanted("a"), shell("a"))?;
+        assert!(id.metadata()?.modified()?.elapsed().unwrap() < hours(1));
         Ok(())
     }
 

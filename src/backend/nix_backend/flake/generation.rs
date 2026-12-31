@@ -339,15 +339,21 @@ pub(super) fn is_there(dir: &Path, device: Option<u64>) -> bool {
     })
 }
 
-/// Whether `path`, a folder that was on the disk `device`, was deleted, moved or renamed. If its
-/// disk may only be missing for now, it was not.
+/// Whether `path`, which was on the disk `device`, was certainly deleted, moved or renamed. Its
+/// disk may only be missing for now, unless what is left of the folders around it is on it. The
+/// number of a disk can change with a restart. Then this can't be told, as with any error.
 pub(super) fn is_deleted(path: &Path, device: Option<u64>) -> bool {
-    let (true, Some(parent)) = (path.is_absolute(), path.parent()) else {
+    let is_not_found = |err: &io::Error| err.kind() == io::ErrorKind::NotFound;
+    let is_missing = || path.symlink_metadata().is_err_and(|err| is_not_found(&err));
+    if device.is_none() || !path.is_absolute() || !is_missing() {
         return false;
-    };
-    // Any other error doesn't say so.
-    (path.symlink_metadata()).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
-        && is_there(parent, device)
+    }
+    let mut around = path.ancestors().skip(1).map(Path::metadata);
+    match around.find(|meta| !meta.as_ref().is_err_and(is_not_found)) {
+        // Again, as the disk can have come back in between.
+        Some(Ok(left)) => Some(left.dev()) == device && is_missing(),
+        _ => false,
+    }
 }
 
 /// What a local build was made from, for its cleanup only. The time of the file is that of

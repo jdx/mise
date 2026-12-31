@@ -592,10 +592,23 @@ impl Prepared {
     }
 
     fn load(path: &Path) -> Option<Self> {
-        let bytes = fs::read(path).ok()?;
-        serde_json::from_slice::<Self>(&bytes)
-            .ok()
-            .filter(|prepared| prepared.format == format_with(&prepared.separate))
+        Self::read(path).ok().flatten()
+    }
+
+    /// `None` if there is no record.
+    fn read(path: &Path) -> io::Result<Option<Self>> {
+        let bytes = match fs::read(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            bytes => bytes?,
+        };
+        let prepared: Self = serde_json::from_slice(&bytes)?;
+        if prepared.format != format_with(&prepared.separate) {
+            let format = prepared.format;
+            return Err(io::Error::other(format!(
+                "this mise doesn't know format {format}"
+            )));
+        }
+        Ok(Some(prepared))
     }
 
     /// A file that is not as evaluation read it.
@@ -694,19 +707,9 @@ impl Prepared {
         self.slot
     }
 
-    /// Whether the flake was deleted.
+    /// Whether the flake was certainly deleted. If not, its record stays for [KEEP].
     fn is_gone(&self) -> bool {
-        if self.dir.is_dir() {
-            return !self.dir.join("flake.nix").exists();
-        }
-        // The folders around it can be gone too. If what is left of them is on its disk, that
-        // isn't missing. For a local build this isn't certain enough, as the number of a disk
-        // can change. A shell is only downloaded again.
-        let is_disk_there = || {
-            let left = self.dir.ancestors().find_map(|dir| dir.metadata().ok());
-            left.is_some_and(|left| Some(left.dev()) == self.device)
-        };
-        generation::is_deleted(&self.dir, self.device) || is_disk_there()
+        generation::is_deleted(&self.dir.join("flake.nix"), self.device)
     }
 
     /// The shell's environment, with its inputs in the Nix root `root`.
@@ -766,26 +769,56 @@ pub(super) struct Records {
     pub(super) kept: BTreeSet<(usize, String)>,
     /// Those that only the records of deleted flakes name.
     pub(super) gone: BTreeSet<(usize, String)>,
+    /// Why one can't be read. It may keep any slot.
+    unreadable: Option<String>,
 }
 
-/// The slots below `runtime` that records keep, by number and derivation.
-/// Records that are unused for [KEEP], or whose flake is gone, are removed.
-pub(super) fn kept_slots(runtime: &Path) -> BTreeSet<(usize, String)> {
-    records(runtime, true).kept
+impl Records {
+    /// An error if a record can't be read, as then no slot is known to be unused.
+    pub(super) fn complete(self) -> io::Result<Self> {
+        match self.unreadable {
+            Some(why) => Err(io::Error::other(why)),
+            None => Ok(self),
+        }
+    }
+
+    fn note_unreadable(&mut self, path: &Path, err: &io::Error) {
+        self.unreadable.get_or_insert_with(|| {
+            format!(
+                "can't tell which flake shell {} is for, so all flake shells and their downloads \
+                 stay: {err}. If a newer mise wrote it, clean up with that one. If the file is \
+                 damaged, delete it, and run `mise install` in its project again",
+                path.display()
+            )
+        });
+    }
 }
 
-/// As [kept_slots], with the slots of deleted flakes. Without `clean`, no record is removed.
+/// What the records below `runtime` say. With `clean`, those that are unused for [KEEP] are
+/// removed, and those of deleted flakes once their slot is empty. One that can't be read stays.
 pub(super) fn records(runtime: &Path, clean: bool) -> Records {
     let mut found = Records::default();
     let dir = runtime.join("shells");
-    let Ok(records) = dir.read_dir() else {
-        return found;
+    let records = match dir
+        .read_dir()
+        .and_then(Iterator::collect::<io::Result<Vec<_>>>)
+    {
+        Ok(records) => records,
+        Err(err) => {
+            if err.kind() != io::ErrorKind::NotFound {
+                found.note_unreadable(&dir, &err);
+            }
+            return found;
+        }
     };
     let is_live = |path: &Path, prepared: &Prepared| {
         !prepared.is_gone() && unused_for(path).is_ok_and(|age| age <= KEEP)
     };
     let load = |path: &Path| Prepared::load(path).filter(|prepared| is_live(path, prepared));
-    for entry in records.flatten() {
+    let is_filled = |last: &Prepared| {
+        (runtime.parent()).is_some_and(|root| super::slots::is_filled(root, last.slot, &last.drv))
+    };
+    for entry in records {
         let path = entry.path();
         if path.extension().is_none_or(|ext| ext != "json") {
             continue;
@@ -795,18 +828,28 @@ pub(super) fn records(runtime: &Path, clean: bool) -> Records {
             // It can have been prepared again since.
             let _lock = clean.then(|| lock(&dir));
             prepared = load(&path);
-            if prepared.is_none()
-                && let Some(last) = Prepared::load(&path)
-            {
+            if prepared.is_none() {
+                let last = match Prepared::read(&path) {
+                    Ok(Some(last)) => last,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        found.note_unreadable(&path, &err);
+                        continue;
+                    }
+                };
                 if clean && let Ok(used) = path.metadata().and_then(|meta| meta.modified()) {
                     super::slots::note_use(runtime, last.slot, &last.drv, used);
+                }
+                // Until then it says why the slot can go.
+                let is_needed = last.is_gone()
+                    && is_filled(&last)
+                    && unused_for(&path).is_ok_and(|age| age <= KEEP);
+                if !is_needed && matches!(_lock, Some(Ok(_))) {
+                    let _ = fs::remove_file(&path);
                 }
                 if last.is_gone() {
                     found.gone.insert((last.slot, last.drv));
                 }
-            }
-            if prepared.is_none() && matches!(_lock, Some(Ok(_))) {
-                let _ = fs::remove_file(&path);
             }
         }
         (found.kept).extend(prepared.map(|prepared| (prepared.slot, prepared.drv)));
@@ -815,15 +858,16 @@ pub(super) fn records(runtime: &Path, clean: bool) -> Records {
     found
 }
 
-/// Whether a record besides `ours` names slot `n` for a derivation that `is_its`.
+/// Whether a record besides `ours` names slot `n` for a derivation that `is_its`, or may do so,
+/// as it can't be read.
 pub(super) fn is_named_by_another(ours: &Path, n: usize, is_its: impl Fn(&str) -> bool) -> bool {
     let records = ours.parent().and_then(|dir| dir.read_dir().ok());
     let records = records.into_iter().flatten().flatten();
     records
         .map(|entry| entry.path())
         .filter(|path| path != ours && path.extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|path| Prepared::load(&path))
-        .any(|prepared| prepared.slot == n && is_its(&prepared.drv))
+        .filter_map(|path| Prepared::read(&path).transpose())
+        .any(|read| read.map_or(true, |prepared| prepared.slot == n && is_its(&prepared.drv)))
 }
 
 /// The files that decide whether the record at `path` still holds, for
@@ -1276,11 +1320,11 @@ mod tests {
         write(&project.join("flake.nix"), "{ }");
         let shell = shell(&project, false, "");
         let path = shell.record(tmp.path());
-        assert_eq!(kept_slots(&runtime).len(), 0);
+        assert_eq!(records(&runtime, true).kept.len(), 0);
         prepared(&project, reads(&[], &[]))
             .save(&path, &shell)
             .unwrap();
-        let kept = |drv: &str| kept_slots(&runtime).contains(&(3, drv.to_string()));
+        let kept = |drv: &str| records(&runtime, true).kept.contains(&(3, drv.to_string()));
         assert!(kept("a.drv"));
         // Another shell's record can name the slot it had before.
         let mut other = prepared(&project, reads(&[], &[]));
@@ -1302,9 +1346,9 @@ mod tests {
         };
         age(KEEP + NOTE);
         note_use(&path);
-        assert_eq!(kept_slots(&runtime).len(), 1);
+        assert_eq!(records(&runtime, true).kept.len(), 1);
         fs::remove_file(project.join("flake.nix")).unwrap();
-        assert_eq!(kept_slots(&runtime).len(), 0);
+        assert_eq!(records(&runtime, true).kept.len(), 0);
         assert!(!path.exists());
     }
 
@@ -1324,11 +1368,67 @@ mod tests {
         assert_eq!(gone(), (true, false));
         fs::remove_dir_all(base.join("disk")).unwrap();
         assert_eq!(gone(), (true, false));
-        // The folder around it has other things.
+        // The folder around it has other things, as /Volumes on a Mac.
         fs::create_dir_all(base.join("disk/work/other")).unwrap();
-        assert_eq!(gone(), (true, true));
+        assert_eq!(gone(), (true, false));
+        // An empty mount point.
         fs::create_dir(&project).unwrap();
-        assert_eq!(gone(), (true, true));
+        assert_eq!(gone(), (true, false));
+        // From a mise that didn't note the disk.
+        elsewhere.device = None;
+        assert!(!elsewhere.is_gone());
+        // A link into something that isn't there now.
+        std::os::unix::fs::symlink(base.join("no"), project.join("flake.nix")).unwrap();
+        assert!(!here.is_gone());
+    }
+
+    #[test]
+    fn a_flake_in_a_folder_without_access_is_not_gone() {
+        // Root has access anyway.
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, base) = root();
+        let project = base.join("work/p");
+        fs::create_dir_all(&project).unwrap();
+        write(&project.join("flake.nix"), "{ }");
+        let record = prepared(&project, reads(&[], &[]));
+        for closed in [&project, &base.join("work")] {
+            let access = |mode| {
+                fs::set_permissions(closed, fs::Permissions::from_mode(mode)).unwrap();
+            };
+            access(0o000);
+            let is_gone = record.is_gone();
+            access(0o755);
+            assert!(!is_gone, "{}", closed.display());
+        }
+    }
+
+    #[test]
+    fn a_record_that_can_not_be_read_stays_and_is_named() {
+        let (_temp, base) = root();
+        let runtime = base.join("runtime");
+        let project = base.join("p");
+        fs::create_dir(&runtime).unwrap();
+        fs::create_dir(&project).unwrap();
+        write(&project.join("flake.nix"), "{ }");
+        let shell = shell(&project, false, "");
+        let path = shell.record(&base);
+        let record = prepared(&project, reads(&[], &[]));
+        record.save(&path, &shell).unwrap();
+        assert!(records(&runtime, true).complete().is_ok());
+        let mut newer = record.clone();
+        newer.format = 99;
+        for text in ["{", &serde_json::to_string(&newer).unwrap()] {
+            write(&path, text);
+            let err = records(&runtime, true).complete().map(drop).unwrap_err();
+            assert!(err.to_string().contains(path.to_str().unwrap()), "{err}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            // It may name any slot.
+            let other = path.with_file_name("other.json");
+            assert!(is_named_by_another(&other, 3, |_| true));
+        }
     }
 
     /// An older mise reads format 1 and ignores fields it does not know.

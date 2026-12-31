@@ -51,6 +51,7 @@ assert_contains "mise nix store gc --now --dry-run 2>&1" "[dryrun] 0 flake shell
 rm -rf "$nix_tmp/signed" "$nix_tmp/built"
 # Not at once without --now.
 assert_not_contains "mise nix store gc --dry-run 2>&1" "flake shell"
+assert_not_contains "mise nix store gc 2>&1" "flake shell"
 listed=$(mise nix store gc --now --dry-run 2>&1) || fail "$listed"
 assert_contains "echo '$listed'" "as its flake is gone"
 assert_contains "echo '$listed'" "[dryrun] 2 flake shells and"

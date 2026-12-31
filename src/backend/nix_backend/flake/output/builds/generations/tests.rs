@@ -767,11 +767,6 @@ fn a_project_that_may_only_be_out_of_reach_is_not_deleted() -> Result<()> {
         fs::set_permissions(&disk, fs::Permissions::from_mode(0o755))?;
         assert_eq!(removed?, 0);
     }
-    // The folder above is gone too, as with a disk that the system mounts by its name.
-    fs::remove_dir_all(&disk)?;
-    assert_eq!(fixture.collect()?, 0);
-    // An empty mount point, which is on another disk than the project was.
-    fs::create_dir(&disk)?;
     let record = build.join(".origin.json");
     let text = fs::read_to_string(&record)?;
     let mut origin: serde_json::Value = serde_json::from_str(&text)?;
@@ -779,9 +774,18 @@ fn a_project_that_may_only_be_out_of_reach_is_not_deleted() -> Result<()> {
     origin["device"] = (device + 1).into();
     fs::write(&record, origin.to_string())?;
     fixture.used(&build, 90)?;
+    fs::remove_dir(&project)?;
+    // Other disks are beside it, as in /Volumes on a Mac.
+    fs::create_dir(disk.join("other"))?;
+    assert_eq!(fixture.collect()?, 0);
+    // An empty mount point, which is on another disk than the project was.
+    fs::remove_dir(disk.join("other"))?;
+    assert_eq!(fixture.collect()?, 0);
+    // The folder above is gone too, as with a disk that the system mounts by its name.
+    fs::remove_dir(&disk)?;
     assert_eq!(fixture.collect()?, 0);
     assert!(build.exists());
-    // On the same disk, an empty folder is just empty.
+    // What is left is on its disk, so that isn't missing.
     origin["device"] = device.into();
     fs::write(&record, origin.to_string())?;
     fixture.used(&build, 90)?;

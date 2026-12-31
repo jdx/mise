@@ -401,7 +401,7 @@ fn unneeded<'a>(
     Ok(due)
 }
 
-/// What an interrupted removal left in the folder `records`.
+/// What an interrupted removal left in the folder `records`, but not [super::originals::left].
 pub(super) fn interrupted(records: &Path) -> Result<Vec<PathBuf>> {
     let entries = match generation::entries(records) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -410,7 +410,10 @@ pub(super) fn interrupted(records: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     // [unused] lists this too, and reports what can't be listed.
     for entry in entries.flatten() {
-        if (entry.file_name().as_encoded_bytes()).starts_with(REMOVING.as_bytes()) {
+        let name = entry.file_name();
+        if (name.as_encoded_bytes()).starts_with(REMOVING.as_bytes())
+            && !super::originals::is_ours(&name)
+        {
             found.push(entry.path());
         }
     }

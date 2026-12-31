@@ -7,15 +7,20 @@
 //! The receipt always goes first, as one without its packages would be an error, while the
 //! packages alone are only downloaded once more.
 use super::super::super::{develop, generation, runtime};
-use super::{Errors, Pass, REMOVING, Records, delete, is_missing, is_not_found, older, unused};
+use super::{
+    Errors, Pass, REMOVING, Records, delete_until, is_missing, is_not_found, is_stamp_due, older,
+    unused,
+};
 use crate::backend::nix_backend::{gc, roots};
 use crate::daemons::prune::dir_size;
-use jdx_err::{Result, WrapErr, err};
+use jdx_err::{Result, WrapErr, ensure, err};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// When the automatic cleanup last looked, at most once a day.
 const STAMP: &str = ".last-originals-gc";
@@ -23,6 +28,8 @@ const STAMP: &str = ".last-originals-gc";
 const SINCE: &str = ".receipts-since";
 /// How many packages the automatic cleanup removes at once.
 const BATCH: usize = 64;
+/// What the names of packages to delete have after [REMOVING].
+const OURS: &str = "store-";
 
 /// What went, or would go.
 #[derive(Debug, Default, PartialEq)]
@@ -72,7 +79,7 @@ impl Needed {
             }
         }
         Ok(Self {
-            shells: develop::recorded_shells(root, !pass.is_dry_run()),
+            shells: develop::recorded_shells(root, !pass.is_dry_run())?,
             outputs,
             doomed,
         })
@@ -158,26 +165,41 @@ fn logical(name: &str) -> String {
     format!("/nix/store/{name}")
 }
 
-fn is_due(root: &Path, now: SystemTime) -> Result<bool> {
-    match older(&root.join("runtime").join(STAMP), now, super::INTERVAL) {
-        Err(err) if is_not_found(&err) => Ok(true),
-        due => due,
-    }
+/// Whether a file in [Records] is a package that was moved there to be deleted.
+pub(super) fn is_ours(name: &OsStr) -> bool {
+    (name.as_encoded_bytes()).starts_with(format!("{REMOVING}{OURS}").as_bytes())
+}
+
+/// The packages that an earlier pass had no time to delete.
+fn left(root: &Path) -> Result<Vec<PathBuf>> {
+    let dir = root.join("runtime/builds");
+    let entries = match generation::entries(&dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let entries = entries
+        .flatten()
+        .filter(|entry| is_ours(&entry.file_name()));
+    Ok(entries.map(|entry| entry.path()).collect())
 }
 
 fn stamp(root: &Path, name: &str, now: SystemTime) -> Result<()> {
     Ok(File::create(root.join("runtime").join(name))?.set_modified(now)?)
 }
 
-/// Remove the packages that nothing needs any more. Call it after the cleanup of outputs.
+/// Remove the packages that nothing needs any more. Call it after the cleanup of outputs. After
+/// `until` it stops, but not before one is gone, and the next pass goes on.
 pub(super) fn collect(
     (root, data): (&Path, &Path),
     now: SystemTime,
     pass: Pass,
+    until: Option<Instant>,
 ) -> Result<Removed> {
     let store = root.join("runtime/store");
     let mut removed = Removed::default();
-    if is_missing(&store) || (pass == Pass::Automatic && !is_due(root, now)?) {
+    if is_missing(&store)
+        || (pass == Pass::Automatic && !is_stamp_due(&root.join("runtime").join(STAMP), now)?)
+    {
         return Ok(removed);
     }
     // Every command that uses a package or a receipt holds the root shared.
@@ -186,14 +208,27 @@ pub(super) fn collect(
     };
     // A program can outlive a mise that was killed. Then its marker is still there.
     drop(roots::lock_workloads(root)?);
-    if !pass.is_dry_run() && is_missing(&root.join("runtime").join(SINCE)) {
-        stamp(root, SINCE, now)?;
+    if !pass.is_dry_run()
+        && is_missing(&root.join("runtime").join(SINCE))
+        && let Err(err) = stamp(root, SINCE, now)
+    {
+        // Without a time to wait for, it isn't needed, and a full disk is why this runs.
+        ensure!(pass.grace().is_zero(), err);
+        debug!("could not note since when uses of downloads are noted: {err:#}");
     }
     let due = due(root, now, pass)?;
     for (_, what) in &due.receipts {
         pass.log(
             root,
             format!("the downloads of {what}, unless others need them"),
+        );
+    }
+    let left = left(root)?;
+    if !left.is_empty() {
+        let count = left.len();
+        pass.log(
+            root,
+            format!("packages that an earlier cleanup left: {count}"),
         );
     }
     if pass.is_dry_run() {
@@ -207,19 +242,25 @@ pub(super) fn collect(
     }
     gc::sync_dir(&root.join("runtime"))?;
     let batch = match pass {
-        Pass::Automatic => BATCH,
+        Pass::Automatic => BATCH.saturating_sub(left.len()).max(1),
         Pass::OnDemand { .. } => usize::MAX,
     };
     let mut errors = Errors::default();
-    let mut doomed = Vec::new();
+    let mut doomed = left;
     let trash = Records::open(root)?.dir.clone();
     let mut sizes = BTreeMap::new();
+    // Moving one waits for the disk, so half of the time is for that.
+    let started = Instant::now();
+    let half = until.map(|until| started + until.saturating_duration_since(started) / 2);
     for name in due.packages.iter().take(batch) {
+        if removed.packages > 0 && half.is_some_and(|half| Instant::now() >= half) {
+            break;
+        }
         let path = store.join(name);
         let detach = || -> Result<PathBuf> {
             let meta = path.symlink_metadata()?;
             // Any version of mise deletes what has this name.
-            let to = trash.join(format!("{REMOVING}store-{}-{}", meta.dev(), meta.ino()));
+            let to = trash.join(format!("{REMOVING}{OURS}{}-{}", meta.dev(), meta.ino()));
             jdix_store::detach_object(&store, &logical(name), &to)?
                 .then_some(to)
                 .ok_or_else(|| err!("it is no longer there"))
@@ -233,11 +274,11 @@ pub(super) fn collect(
         }
     }
     removed.size = sizes.values().sum();
-    // Otherwise the next pass goes on, but not with those that can't be removed.
-    if pass == Pass::Automatic && (due.packages.len() <= batch || doomed.is_empty()) {
-        stamp(root, STAMP, now)?;
+    // Also if there is more, so that at most one command a day takes longer.
+    if pass == Pass::Automatic {
+        errors.note(&root.join("runtime").join(STAMP), stamp(root, STAMP, now));
     }
-    delete(&guard, doomed, usize::MAX, &mut errors)?;
+    delete_until(&guard, doomed, (usize::MAX, until), &mut errors)?;
     errors.result(removed)
 }
 

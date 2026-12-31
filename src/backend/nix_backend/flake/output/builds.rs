@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 mod generations;
 mod originals;
@@ -28,6 +28,11 @@ const BATCH: usize = 8;
 /// Links followed before giving up, as the kernel does.
 const MAX_HOPS: usize = 40;
 const STAMP: &str = ".last-gc";
+/// When the automatic cleanup last looked for unused flake shells, in the folder above.
+const SHELLS_STAMP: &str = ".last-shells-gc";
+/// How long the automatic cleanup deletes flake shells and packages, which can be thousands of
+/// large trees. It looks at the time after each, and a pass on another day goes on.
+const LIMIT: Duration = Duration::from_millis(200);
 const REMOVING: &str = ".removing-";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -415,8 +420,9 @@ fn remove_finished(
     let outputs = collect(root, data, now, pass);
     let builds = generations::collect((root, data), now, using, pass);
     // After the others, as what they removed needs no packages any more.
-    let shells = remove_shells(root, now, pass);
-    let packages = originals::collect((root, data), now, pass);
+    let until = (pass == Pass::Automatic).then(|| Instant::now() + LIMIT);
+    let shells = remove_shells(root, now, pass, until);
+    let packages = originals::collect((root, data), now, pass, until);
     let mut finished = Finished {
         builds: *builds.as_ref().unwrap_or(&0),
         ..Default::default()
@@ -443,15 +449,28 @@ struct Finished {
 
 /// Remove flake shells that no project uses any more. Each has a lock of its own, so this
 /// works while others are in use. Returns how many, and their size.
-fn remove_shells(root: &Path, now: SystemTime, pass: Pass) -> Result<(usize, u64)> {
+fn remove_shells(
+    root: &Path,
+    now: SystemTime,
+    pass: Pass,
+    until: Option<Instant>,
+) -> Result<(usize, u64)> {
     let mut size = 0;
-    if pass != Pass::Automatic {
+    if pass == Pass::Automatic {
+        let stamp = root.join("runtime").join(SHELLS_STAMP);
+        if is_missing(&root.join("runtime/l")) || !is_stamp_due(&stamp, now)? {
+            return Ok((0, 0));
+        }
+        File::create(stamp)?.set_modified(now)?;
+    } else {
         // Before anything goes.
-        let unused = develop::remove_unused_shells(root, now, pass.grace(), true)?;
+        let unused = develop::remove_unused_shells(root, now, pass.grace(), true, None)?;
         for (slot, is_gone) in &unused.slots {
             let why = match (is_gone, pass.grace()) {
                 (true, _) => "as its flake is gone",
-                (_, Duration::ZERO) => "as no project uses it",
+                (_, Duration::ZERO) => {
+                    "as no project has prepared it, and nothing used it for a day"
+                }
                 _ => "as nothing used it for 7 days",
             };
             pass.log(
@@ -459,11 +478,11 @@ fn remove_shells(root: &Path, now: SystemTime, pass: Pass) -> Result<(usize, u64
                 format!("the flake shell in {}, {why}", slot.display()),
             );
         }
-        if unused.replaced > 0 {
+        if unused.recent > 0 {
             info!(
-                "{} {} flake shells stay until a day after they were replaced, as open terminals may use them",
+                "{} {} flake shells without a project stay until a day after their last use, as open terminals may use them",
                 root.display(),
-                unused.replaced
+                unused.recent
             );
         }
         let slots = unused.slots.iter().map(|(slot, _)| slot);
@@ -472,7 +491,7 @@ fn remove_shells(root: &Path, now: SystemTime, pass: Pass) -> Result<(usize, u64
             return Ok((unused.slots.len(), size));
         }
     }
-    let unused = develop::remove_unused_shells(root, now, pass.grace(), false)?;
+    let unused = develop::remove_unused_shells(root, now, pass.grace(), false, until)?;
     Ok((unused.slots.len(), size))
 }
 
@@ -607,13 +626,27 @@ fn remove_inputs(root: &Path, data: &Path, pass: Pass) -> Result<usize> {
 /// takes over if not, and what is more than `limit`. Those that fail don't count, or they would
 /// keep the others forever.
 fn delete(guard: &File, doomed: Vec<PathBuf>, limit: usize, errors: &mut Errors) -> Result<()> {
+    delete_until(guard, doomed, (limit, None), errors)
+}
+
+/// [delete], but also stop at a time, if there is one, once one tree is gone.
+fn delete_until(
+    guard: &File,
+    doomed: Vec<PathBuf>,
+    (limit, until): (usize, Option<Instant>),
+    errors: &mut Errors,
+) -> Result<()> {
     guard.unlock()?;
     if guard.try_lock_shared().is_ok() {
+        let is_late = || until.is_some_and(|until| Instant::now() >= until);
         let mut trees = doomed.iter();
         let removed = trees
             .by_ref()
             .filter_map(|path| errors.note(path, remove_tree(path)));
-        removed.take(limit).for_each(drop);
+        removed
+            .take(limit)
+            .take_while(|_| !is_late())
+            .for_each(drop);
     }
     Ok(())
 }
@@ -631,7 +664,12 @@ fn is_due(root: &Path, now: SystemTime) -> Result<bool> {
     if !records.is_dir() {
         return Ok(false);
     }
-    match older(&records.join(STAMP), now, INTERVAL) {
+    is_stamp_due(&records.join(STAMP), now)
+}
+
+/// Whether the file `stamp` was not written for [INTERVAL].
+fn is_stamp_due(stamp: &Path, now: SystemTime) -> Result<bool> {
+    match older(stamp, now, INTERVAL) {
         Err(err) if is_not_found(&err) => Ok(true),
         due => due,
     }

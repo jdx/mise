@@ -85,12 +85,13 @@ impl Fixture {
         let record = serde_json::json!({
             "format": 1, "mise": "0", "drv": drv, "attribute": "default", "dir": flake,
             "root": flake, "slot": 0, "variables": {}, "reads": [], "index": null, "more": false,
+            "device": flake.metadata().unwrap().dev(),
         });
         fs::write(shells.join("a.json"), record.to_string()).unwrap();
     }
 
     fn collect(&self, now: SystemTime, pass: Pass) -> Result<usize> {
-        Ok(collect((&self.root, &self.data), now, pass)?.packages)
+        Ok(collect((&self.root, &self.data), now, pass, None)?.packages)
     }
 }
 
@@ -197,5 +198,49 @@ fn nothing_goes_if_a_receipt_or_a_marker_says_that_it_may_be_in_use() -> Result<
     assert_eq!(fixture.packages().len(), 5);
     drop(runtime);
     assert_eq!(fixture.collect(fixture.now, NOW)?, 5);
+    Ok(())
+}
+
+#[test]
+fn a_shell_record_that_can_not_be_read_keeps_all_downloads() -> Result<()> {
+    let fixture = Fixture::new();
+    let receipt = fixture.receipt("shell:/nix/store/a.drv", &[1]);
+    fixture.record("/nix/store/a.drv");
+    let record = fixture.root.join("runtime/shells/a.json");
+    fs::write(&record, "damaged")?;
+    let err = fixture.collect(fixture.now, NOW).unwrap_err();
+    assert!(format!("{err:#}").contains(&record.display().to_string()));
+    assert!(record.exists() && receipt.exists());
+    assert_eq!(fixture.packages().len(), 5);
+    fs::remove_file(&record)?;
+    assert_eq!(fixture.collect(fixture.now, NOW)?, 5);
+    Ok(())
+}
+
+#[test]
+fn the_automatic_cleanup_stops_after_its_time_until_another_day() -> Result<()> {
+    let fixture = Fixture::new();
+    let place = (&*fixture.root, &*fixture.data);
+    let left = || left(&fixture.root).map(|left| left.len());
+    let days = |n: u32| fixture.now + GRACE + DAY * n;
+    stamp(&fixture.root, SINCE, fixture.now)?;
+    let pass = |day| {
+        let until = Some(Instant::now());
+        collect(place, days(day), Pass::Automatic, until).map(|removed| removed.packages)
+    };
+    // Those that an earlier pass had no time to delete.
+    let builds = Records::open(&fixture.root)?.dir.clone();
+    for n in 1..=3 {
+        fs::create_dir(builds.join(format!("{REMOVING}{OURS}{n}")))?;
+    }
+    // It moves one, and deletes one.
+    assert_eq!(pass(1)?, 1);
+    assert_eq!((fixture.packages().len(), left()?), (4, 3));
+    // Neither the next command nor another cleanup goes on.
+    assert_eq!((pass(1)?, left()?), (0, 3));
+    assert!(super::super::generations::interrupted(&builds)?.is_empty());
+    assert_eq!((pass(2)?, left()?), (1, 3));
+    // Without a limit, all of it goes.
+    assert_eq!((fixture.collect(days(2), NOW)?, left()?), (3, 0));
     Ok(())
 }
