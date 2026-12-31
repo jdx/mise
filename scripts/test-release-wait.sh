@@ -20,7 +20,7 @@ case "$2" in
 esac
 answer="$(head -1 "$file")"
 if (($(wc -l <"$file") > 1)); then sed -i.bak 1d "$file"; fi
-[[ $answer != error ]] || exit 1
+[[ $answer != error ]] || { echo "upstream unavailable" && exit 1; }
 echo "$answer"
 GH
 chmod +x "$work/bin/gh"

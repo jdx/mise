@@ -30,6 +30,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          # A release is tested as the commit that gets published, not merged with main.
+          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
       - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         if: inputs.trusted
         with:

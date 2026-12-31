@@ -14,11 +14,15 @@ fail() {
 	exit 1
 }
 
-# One failed request must not end hours of waiting.
+# One failed request must not end hours of waiting. What it printed is dropped,
+# because gh also prints the body of an error.
 retry() {
-	local attempt
+	local attempt answer
 	for attempt in 1 2 3 4 5; do
-		if "$@"; then return; fi
+		if answer="$("$@")"; then
+			printf '%s\n' "$answer"
+			return
+		fi
 		[[ $attempt == 5 ]] || sleep "${RELEASE_WAIT_RETRY_SECONDS:-30}"
 	done
 	return 1

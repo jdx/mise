@@ -531,6 +531,12 @@ if [[ $step == publish ]]; then
 		fi
 	fi
 
+	# The tags of the subcrates go first: once the mise tag is out, a repeated run
+	# stops at the top. They are pushed apart from it, because GitHub creates no
+	# push events when more than three tags are pushed at once, and the release and
+	# Docker workflows need the one for the mise tag.
+	git push --tags
+
 	mise_tag="v$cur_version"
 	changelog="$(git cliff --tag "$mise_tag" --strip all --unreleased)"
 	changelog="$(echo "$changelog" | tail -n +3)"
@@ -543,10 +549,6 @@ if [[ $step == publish ]]; then
 		git push origin "refs/tags/$mise_tag"
 	fi
 
-	# GitHub does not create push events when more than three tags are pushed at
-	# once. Push the mise tag separately so release and Docker workflows always
-	# receive the event, then publish any subcrate tags in bulk.
-	git push --tags
 	exit 0
 elif [[ $step != prepare ]]; then
 	echo "Usage: release-plz prepare|publish" >&2

@@ -282,6 +282,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          # A release is tested as the commit that gets published, not merged with main.
+          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
       # Every trusted run keeps mbx's store and Cargo's downloads on a Namespace
       # volume. Only pushes to main can save a volume; other runs read the copy
       # main saved.
@@ -340,6 +342,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
       # The self-hosted runner keeps its Cargo state and mbx store between jobs, so there is
       # nothing to restore, and saving would upload gigabytes from a home connection.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -508,6 +511,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
@@ -551,6 +555,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
           # A pull request checks out its merge commit. The plugin version check
           # compares that with its first parent to find what the PR changes.
           fetch-depth: 2
@@ -689,6 +694,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
       - parallel:
           - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
             with:
@@ -781,6 +787,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
       - uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
         with:
           tool: cross
@@ -800,6 +807,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: mise-ubuntu-latest
@@ -831,6 +839,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: ${{ needs.classify-changes.outputs.windows-self-hosted != 'true' }}
         with:
@@ -865,6 +874,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: ${{ needs.classify-changes.outputs.windows-self-hosted != 'true' }}
         with:
@@ -916,6 +926,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: mise-windows-latest

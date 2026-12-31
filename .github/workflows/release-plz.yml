@@ -137,6 +137,18 @@ jobs:
           ref: ${{ needs.plan.outputs.commit }}
           fetch-depth: 0
           token: ${{ secrets.MISE_GH_TOKEN }}
+      # start-release may have replaced the release while this waited.
+      - name: Check that the branch still has this commit
+        run: |
+          set -o pipefail
+          head="$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)"
+          if [[ $head != "$COMMIT" ]]; then
+            echo "::error::$BRANCH is at ${head:-no commit}, not at the confirmed $COMMIT. Nothing was published. Confirm the run of the newer release instead"
+            exit 1
+          fi
+        env:
+          BRANCH: ${{ inputs.branch }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
       - uses: jdx/workflows/gpg-import@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
