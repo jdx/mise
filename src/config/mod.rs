@@ -124,13 +124,13 @@ pub use tasks::declared::is_declared_task_script;
 pub use tasks::definitions::TASK_INPUT_GROUP_PREFIX;
 pub(crate) use tasks::definitions::resolve_template_for_late_task;
 pub use tasks::include_glob::is_glob_pattern;
-pub(crate) use tasks::includes::{
-    default_task_includes, local_global_task_packages, local_task_packages_for_dir,
-    take_remote_task_include_artifacts, task_creation_dir_for_dir,
-};
 pub use tasks::includes::{
-    is_task_path_excluded, skip_remote_task_includes, task_excludes_for_dir,
+    default_task_includes, is_task_path_excluded, skip_remote_task_includes, task_excludes_for_dir,
     task_includes_and_bounds_for_dir, task_includes_for_dir, use_cached_remote_task_includes,
+};
+pub(crate) use tasks::includes::{
+    local_global_task_packages, local_task_packages_for_dir, take_remote_task_include_artifacts,
+    task_creation_dir_for_dir,
 };
 pub use tasks::load_tasks_in_dir;
 #[cfg(all(test, windows))]

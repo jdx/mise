@@ -48,4 +48,4 @@ for uri in mise://tools mise://tasks mise://env mise://config; do
 done
 
 mise trust
-assert_contains "python3 mcp_read.py mise://env" '"MCP_VAR": "value"'
+assert_contains "python3 mcp_read.py mise://env" '"MCP_VAR":"value"'

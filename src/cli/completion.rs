@@ -190,18 +190,7 @@ pub(super) fn mise_for_line(
         // the words are as typed, so the shell has not expanded a `~` yet
         child.arg("-C").arg(crate::file::replace_path(dir));
     }
-    for env in cli.env.iter().flatten() {
-        child.arg("-E").arg(env);
-    }
-    for profile in cli.profile.iter().flatten() {
-        child.arg("-P").arg(profile);
-    }
-    if cli.no_config {
-        child.arg("--no-config");
-    }
-    if cli.no_env {
-        child.arg("--no-env");
-    }
+    child.args(cli.config_selection_args());
     Some((cli, child))
 }
 

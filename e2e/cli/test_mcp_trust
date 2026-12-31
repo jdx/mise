@@ -63,7 +63,7 @@ assert_fail "mise where dummy@1.0.0"
 mise trust
 assert_contains "$run_touch" "status=ok"
 assert "test -e '$marker' && echo ran" "ran"
-assert_contains "$install_dummy" '"version": "1.0.0"'
+assert_contains "$install_dummy" '"version":"1.0.0"'
 
 # The check above covers the project config. Anything else the child reaches
 # must stay untrusted too: here a templated task include in a subdirectory of

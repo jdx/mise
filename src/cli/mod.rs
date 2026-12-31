@@ -1241,6 +1241,25 @@ fn subcommand_names() -> Vec<String> {
 }
 
 impl Cli {
+    /// The flags among these that decide which config loads, for another mise that has to read
+    /// the same config. `--cd` is not one of them: a caller may already have changed directory.
+    fn config_selection_args(&self) -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> = vec![];
+        for env in self.env.iter().flatten() {
+            args.extend(["-E".into(), env.into()]);
+        }
+        for profile in self.profile.iter().flatten() {
+            args.extend(["-P".into(), profile.into()]);
+        }
+        if self.no_config {
+            args.push("--no-config".into());
+        }
+        if self.no_env {
+            args.push("--no-env".into());
+        }
+        args
+    }
+
     /// The settings layer the global flags set on top of `command_local`,
     /// for `Settings::add_cli_matches`.
     fn settings_layer(&self, command_local: SettingsPartial) -> SettingsPartial {
