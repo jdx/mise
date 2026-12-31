@@ -27,16 +27,37 @@ use mise_util::file;
 use crate::hooks;
 use crate::host::Config;
 use crate::managed_files::{
-    ApplyReport, ManagedDirectoryRequest, ManagedFileRequest, ManagedState, OnChange,
+    ApplyBatches, ApplyReport, ManagedDirectoryRequest, ManagedFilePhase, ManagedFileRequest,
+    ManagedState, OnChange, preview_on_change,
 };
+use crate::resources::{ON_CHANGE_KIND, ResourceAction, ResourceId, ResourceOrigin, ResourcePlan};
 
 const VERSION: u32 = 1;
 
 /// An entry with `on_change`: the config that declares it and its target.
+///
+/// `config` is relative for a project that `mise bootstrap remote` sent: each
+/// run unpacks it into a new directory, and an entry recorded under that
+/// directory would never be found again.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Entry {
-    pub(crate) config: PathBuf,
-    pub(crate) path: PathBuf,
+    config: PathBuf,
+    path: PathBuf,
+}
+
+impl Entry {
+    pub(crate) fn new(config: &Path, path: &Path) -> Self {
+        let config = crate::remote::path_in_staged_project(config).unwrap_or(config);
+        Self {
+            config: config.to_path_buf(),
+            path: path.to_path_buf(),
+        }
+    }
+
+    /// Whether a project that `mise bootstrap remote` sent declares it.
+    fn is_from_remote_project(&self) -> bool {
+        self.config.is_relative()
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -152,11 +173,7 @@ pub async fn run(
     }
     let mut pending = read_after_writes(&path, dry_run);
     // an unreadable record may hide pending commands, so do not report success
-    let declares = files.iter().any(|file| !file.on_change.commands.is_empty())
-        || directories
-            .iter()
-            .any(|directory| !directory.on_change.commands.is_empty());
-    if !dry_run && declares {
+    if !dry_run && declares(files, directories) {
         load(&path).wrap_err_with(|| {
             format!(
                 "on_change: cannot tell which commands are pending in {}",
@@ -184,22 +201,7 @@ pub async fn run(
     }
 
     // render everything first, so a broken template runs nothing
-    let mut rendered = vec![];
-    for due in &due {
-        let what = format!("[{}].\"{}\" on_change", due.table, due.entry.path.display());
-        let commands = due
-            .on_change
-            .commands
-            .iter()
-            .map(|command| {
-                if due.on_change.rendered {
-                    return Ok(command.clone());
-                }
-                hooks::render_command(config, command, &due.entry.config, dry_run, &what)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        rendered.push(commands);
-    }
+    let rendered = render(config, &due, dry_run)?;
     let shell = hooks::inline_shell()?;
     let order = merge(&rendered);
     if dry_run {
@@ -237,9 +239,127 @@ pub async fn run(
     Ok(())
 }
 
+/// The commands [`run`] would run for `files` and `directories` as they are
+/// now, in order, as resources of the kind [`ON_CHANGE_KIND`]. There are none
+/// when nothing is due, or when `enabled` is false.
+pub fn plans(
+    config: &Config,
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+    batches: ApplyBatches,
+    enabled: bool,
+) -> Result<Vec<ResourcePlan>> {
+    if !enabled || !declares(files, directories) {
+        return Ok(vec![]);
+    }
+    let path = default_path();
+    let recorded = match load(&path) {
+        Ok(recorded) => recorded,
+        // the apply fails on it too
+        Err(err) => {
+            return Ok(vec![ResourcePlan::new(
+                ResourceId::new(ON_CHANGE_KIND, "pending"),
+                format!("unknown ({}: {err:#})", path.display()),
+                "no pending commands",
+                ResourceAction::Unknown,
+            )]);
+        }
+    };
+    let phases = match batches {
+        ApplyBatches::One => vec![None],
+        ApplyBatches::PerPhase => vec![
+            Some(ManagedFilePhase::PrePackages),
+            Some(ManagedFilePhase::PostPackages),
+        ],
+    };
+    let mut plans = vec![];
+    for phase in phases {
+        let in_batch = |entry: ManagedFilePhase| phase.is_none_or(|phase| phase == entry);
+        let files = files
+            .iter()
+            .filter(|file| in_batch(file.phase))
+            .cloned()
+            .collect::<Vec<_>>();
+        let directories = directories
+            .iter()
+            .filter(|directory| in_batch(directory.phase))
+            .cloned()
+            .collect::<Vec<_>>();
+        let report = preview_on_change(&files, &directories)?;
+        let mut pending = recorded.clone();
+        pending.retain(|entry, _| !report.skipped.contains(entry));
+        let due = due(&files, &directories, &report.changed, None, &pending);
+        let rendered = render(config, &due, true)?;
+        for (index, command) in merge(&rendered).into_iter().enumerate() {
+            let sources = due
+                .iter()
+                .zip(&rendered)
+                .filter(|(_, commands)| commands.contains(&command))
+                .map(|(due, _)| due)
+                .collect::<Vec<_>>();
+            let current = if sources
+                .iter()
+                .any(|due| report.changed.contains(&due.entry))
+            {
+                "not run"
+            } else {
+                "failed or not run earlier"
+            };
+            let name = match phase {
+                Some(phase) => format!("{}:{}", phase.as_str(), index + 1),
+                None => (index + 1).to_string(),
+            };
+            let mut plan = ResourcePlan::new(
+                ResourceId::new(ON_CHANGE_KIND, name),
+                current,
+                command,
+                ResourceAction::Run,
+            );
+            plan.phase = phase;
+            plan.origin = sources.first().map(|due| due.origin.clone());
+            plan.depends_on = sources
+                .iter()
+                .map(|due| ResourceId::new(due.kind, due.entry.path.to_string_lossy()))
+                .collect();
+            plans.push(plan);
+        }
+    }
+    Ok(plans)
+}
+
+/// Whether any entry has `on_change`.
+fn declares(files: &[ManagedFileRequest], directories: &[ManagedDirectoryRequest]) -> bool {
+    files.iter().any(|file| !file.on_change.commands.is_empty())
+        || directories
+            .iter()
+            .any(|directory| !directory.on_change.commands.is_empty())
+}
+
+/// The commands of each of `due`, with their templates rendered.
+fn render(config: &Config, due: &[Due<'_>], dry_run: bool) -> Result<Vec<Vec<String>>> {
+    due.iter()
+        .map(|due| {
+            let what = format!("[{}].\"{}\" on_change", due.table, due.entry.path.display());
+            due.on_change
+                .commands
+                .iter()
+                .map(|command| {
+                    if due.on_change.rendered {
+                        return Ok(command.clone());
+                    }
+                    hooks::render_command(config, command, &due.origin.config, dry_run, &what)
+                })
+                .collect()
+        })
+        .collect()
+}
+
 struct Due<'a> {
     table: &'static str,
+    /// the resource kind of the entry
+    kind: &'static str,
     entry: Entry,
+    origin: &'a ResourceOrigin,
     on_change: &'a OnChange,
     /// the write to drop once the commands succeed: this apply's own for an
     /// entry it changed, so another apply's later write stays
@@ -267,8 +387,8 @@ fn due<'a>(
     absent.sort_by_key(|directory| std::cmp::Reverse(depth(directory)));
     let directory = |directory: &'a ManagedDirectoryRequest| {
         (
-            "bootstrap.directories",
-            &directory.origin.config,
+            ("bootstrap.directories", "directory"),
+            &directory.origin,
             &directory.path,
             &directory.on_change,
         )
@@ -278,19 +398,16 @@ fn due<'a>(
         .map(directory)
         .chain(files.iter().map(|file| {
             (
-                "bootstrap.files",
-                &file.origin.config,
+                ("bootstrap.files", "file"),
+                &file.origin,
                 &file.path,
                 &file.on_change,
             )
         }))
         .chain(absent.into_iter().map(directory))
         .filter(|(_, _, _, on_change)| !on_change.commands.is_empty())
-        .filter_map(|(table, config, path, on_change)| {
-            let entry = Entry {
-                config: config.clone(),
-                path: path.clone(),
-            };
+        .filter_map(|((table, kind), origin, path, on_change)| {
+            let entry = Entry::new(&origin.config, path);
             let changed = changed.contains(&entry);
             let id = recorded
                 .filter(|_| changed)
@@ -298,7 +415,9 @@ fn due<'a>(
                 .or_else(|| pending.get(&entry).cloned());
             (changed || pending.contains_key(&entry)).then_some(Due {
                 table,
+                kind,
                 entry,
+                origin,
                 on_change,
                 id,
             })
@@ -343,7 +462,8 @@ fn merge(lists: &[Vec<String>]) -> Vec<String> {
 
 /// Drop the entries of loaded configs that no longer declare `on_change` for
 /// them. Entries of configs this run did not load, or whose `[bootstrap]` safe
-/// mode hides, are kept.
+/// mode hides, are kept. So are those of a project that `mise bootstrap remote`
+/// sent, since another project can have a config at the same relative path.
 ///
 /// [`run`] does this, and `mise bootstrap` also does it when neither files
 /// phase has an entry left to apply.
@@ -378,10 +498,7 @@ fn forget_undeclared(config: &Config, path: &Path, before: &Snapshot) {
                 for target in files.chain(directories) {
                     // a target this OS cannot resolve is one it never records
                     if let Ok(path) = crate::managed_files::absolute_target(&target) {
-                        declared.insert(Entry {
-                            config: config.clone(),
-                            path,
-                        });
+                        declared.insert(Entry::new(&config, &path));
                     }
                 }
             }
@@ -391,6 +508,7 @@ fn forget_undeclared(config: &Config, path: &Path, before: &Snapshot) {
     update(path, |pending| {
         pending.retain(|entry, id| {
             before.0.get(entry) != Some(id)
+                || entry.is_from_remote_project()
                 || !loaded.contains(&entry.config)
                 || declared.contains(entry)
         });
@@ -427,11 +545,8 @@ fn load(path: &Path) -> Result<Pending> {
         .pending
         .into_iter()
         .map(|stored| {
-            let entry = Entry {
-                config: stored.config,
-                path: stored.path,
-            };
-            (entry, stored.id)
+            // an older mise recorded the directory a remote run was unpacked in
+            (Entry::new(&stored.config, &stored.path), stored.id)
         })
         .collect())
 }
@@ -531,6 +646,46 @@ mod tests {
         );
         update(&path, |pending| pending.clear());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_project_sent_to_this_host_is_the_same_in_every_run() {
+        let entry = |config: &str| Entry::new(Path::new(config), Path::new("/etc/a"));
+        let sent = entry("/tmp/mise-bootstrap.aaaaaaaaaa/project/sub/mise.toml");
+        assert!(sent.is_from_remote_project());
+        assert_eq!(sent.config, Path::new("sub/mise.toml"));
+        // another run, and one on macOS
+        for staging in ["/tmp/mise-bootstrap.b", "/private/tmp/mise-bootstrap.c"] {
+            assert_eq!(entry(&format!("{staging}/project/sub/mise.toml")), sent);
+        }
+        for local in [
+            "/c/mise.toml",
+            "/tmp/project/mise.toml",
+            "/tmp/mise-bootstrap.a/mise.toml",
+            "/srv/mise-bootstrap.a/project/mise.toml",
+        ] {
+            assert_eq!(entry(local).config, Path::new(local));
+        }
+
+        // what an older mise recorded for two runs is one entry
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.toml");
+        std::fs::write(
+            &path,
+            ["a", "b"]
+                .map(|run| {
+                    format!(
+                        "[[pending]]\nconfig = \"/tmp/mise-bootstrap.{run}/project/mise.toml\"\n\
+                         path = \"/etc/a\"\nid = \"{run}\"\n"
+                    )
+                })
+                .concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            load(&path).unwrap().into_keys().collect::<Vec<_>>(),
+            [Entry::new(Path::new("mise.toml"), Path::new("/etc/a"))]
+        );
     }
 
     #[test]

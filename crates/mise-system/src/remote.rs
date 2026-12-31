@@ -858,7 +858,7 @@ async fn run_staged(
         sudo_password,
         first_run_grant,
     } = access;
-    let project = format!("{staging}/project");
+    let project = format!("{staging}/{STAGED_PROJECT}");
     let preview_setup = options.dry_run
         && match repository {
             Some(repository) => {
@@ -1411,7 +1411,7 @@ pub async fn ssh(
         validate_staging_path(&path)?;
         staging = Some(path);
         let staging = staging.as_deref().unwrap();
-        let project = format!("{staging}/project");
+        let project = format!("{staging}/{STAGED_PROJECT}");
         session.output_async(&["mkdir", "-p", &project]).await?;
         let provisioned = provision_mise(
             &session,
@@ -3660,6 +3660,24 @@ pub(crate) fn validate_staging_path(path: &str) -> Result<()> {
         bail!("remote mktemp returned an unsafe staging path: {path:?}");
     }
     Ok(())
+}
+
+/// Where the staging directory holds the project of a run.
+const STAGED_PROJECT: &str = "project";
+
+/// `path` relative to the project it is in, when a remote bootstrap unpacked
+/// that project on this host. Each run unpacks it into a new directory, so
+/// this is what names the same file from one run to the next.
+pub(crate) fn path_in_staged_project(path: &Path) -> Option<&Path> {
+    // macOS resolves /tmp to /private/tmp
+    let path = path
+        .strip_prefix("/tmp")
+        .or_else(|_| path.strip_prefix("/private/tmp"))
+        .ok()?;
+    let mut components = path.components();
+    let staging = components.next()?.as_os_str().to_str()?;
+    validate_staging_path(&format!("/tmp/{staging}")).ok()?;
+    (components.next()?.as_os_str() == STAGED_PROJECT).then_some(components.as_path())
 }
 
 fn validated_remote_command(command: &str) -> Result<String> {

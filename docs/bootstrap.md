@@ -308,7 +308,9 @@ directories, system and user services, firewall policy and rules, Compose
 projects, and Git repositories (`create` to clone, `update` to pull). Commands
 in `[bootstrap.hooks]` are listed with the action `run` and a `hook_phase`,
 since a command cannot be diffed; they run on every bootstrap, so they do not
-count as changes. The plan does not cover dotfiles, shell activation, macOS
+count as changes. The [`on_change` commands](/bootstrap/files.html#run-a-command-after-a-change)
+of files and directories are listed with the action `run` only while they are
+due, and do count. The plan does not cover dotfiles, shell activation, macOS
 defaults, LaunchAgents and LaunchDaemons, systemd user units, the login shell,
 tools, or the `bootstrap` task. Use `mise bootstrap --dry-run` for those.
 

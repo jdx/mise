@@ -180,20 +180,40 @@ pub struct ApplyReport {
 
 impl ApplyReport {
     fn skip_on_change(&mut self, path: &Path, origin: &ResourceOrigin) {
-        self.skipped.push(crate::on_change::Entry {
-            config: origin.config.clone(),
-            path: path.to_path_buf(),
-        });
+        self.skipped
+            .push(crate::on_change::Entry::new(&origin.config, path));
     }
 
     fn note_on_change(&mut self, path: &Path, origin: &ResourceOrigin, on_change: &OnChange) {
         if !on_change.commands.is_empty() {
-            self.changed.push(crate::on_change::Entry {
-                config: origin.config.clone(),
-                path: path.to_path_buf(),
-            });
+            self.changed
+                .push(crate::on_change::Entry::new(&origin.config, path));
         }
     }
+}
+
+/// The entries with `on_change` that an apply would change, and those whose
+/// target it would report and leave, without previewing anything else.
+pub(crate) fn preview_on_change(
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+) -> Result<ApplyReport> {
+    let mut report = ApplyReport::default();
+    for directory in directories {
+        if directory.plan()?.action.is_change() {
+            report.note_on_change(&directory.path, &directory.origin, &directory.on_change);
+        }
+    }
+    for file in files {
+        if file.is_metadata_only()
+            && (file.is_missing_metadata_only_target() || file.refusal().is_some())
+        {
+            report.skip_on_change(&file.path, &file.origin);
+        } else if file.plan()?.action.is_change() {
+            report.note_on_change(&file.path, &file.origin, &file.on_change);
+        }
+    }
+    Ok(report)
 }
 
 pub fn pending_notifications(

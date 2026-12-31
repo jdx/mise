@@ -11,9 +11,13 @@ description: "Show the state of the configured system files and directories"
 
 Show the state of the configured system files and directories
 
+Also lists each `on_change` command that is due with the action `run`:
+its file or directory would change, or an earlier apply changed it and the
+command has not succeeded since.
+
 ## Flags
 - **`-J --json`** — Output in JSON format
-- **`--missing`** — Exit with status 1 if any file or directory differs from the config (all are still listed)
+- **`--missing`** — Exit with status 1 if any file or directory differs from the config or an `on_change` command is due (all are still listed)
 - **`--prompt-secrets`** — Prompt securely for missing bootstrap secret inputs
 - **`-h --help`** — Print help
 

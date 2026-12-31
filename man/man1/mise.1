@@ -2202,6 +2202,10 @@ mise bootstrap files apply \-\-yes
 .RE
 .SH "MISE BOOTSTRAP FILES STATUS"
 Show the state of the configured system files and directories
+
+Also lists each `on_change` command that is due with the action `run`:
+its file or directory would change, or an earlier apply changed it and the
+command has not succeeded since.
 .PP
 \fBUsage:\fR mise bootstrap files status [OPTIONS]
 .PP
@@ -2212,7 +2216,7 @@ Show the state of the configured system files and directories
 Output in JSON format
 .TP
 \fB\-\-missing\fR
-Exit with status 1 if any file or directory differs from the config (all are still listed)
+Exit with status 1 if any file or directory differs from the config or an `on_change` command is due (all are still listed)
 .TP
 \fB\-\-prompt\-secrets\fR
 Prompt securely for missing bootstrap secret inputs
@@ -3395,11 +3399,14 @@ Show what applying bootstrap resources would change
 
 Covers the hostname and timezone, accounts, packages, files and
 directories, system and user services, the firewall, Compose projects, Git
-repositories, and macOS Spotlight indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
-they do not count as changes for `\-\-detailed\-exitcode`. Dotfiles, shell
-activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
-units, the login shell, tools, and the `bootstrap` task are not planned;
-preview the whole run with `mise bootstrap \-\-dry\-run`.
+repositories, and macOS Spotlight indexing, in dependency order. Hooks are
+listed with the action `run`, since a command cannot be diffed; they do not
+count as changes for `\-\-detailed\-exitcode`. The `on_change` commands of
+files and directories are listed the same way while they are due, and do
+count. Dotfiles, shell activation, macOS defaults, LaunchAgents and
+LaunchDaemons, systemd user units, the login shell, tools, and the
+`bootstrap` task are not planned; preview the whole run with
+`mise bootstrap \-\-dry\-run`.
 .PP
 \fBUsage:\fR mise bootstrap plan [OPTIONS]
 .PP
@@ -4788,8 +4795,9 @@ Checking dotfiles can render trusted templates, which may run `exec()`.
 The rest of `[bootstrap.settings]` is not checked yet: use
 `mise bootstrap settings status`.
 
-`\-\-missing` exits with status 1 if anything differs from the config; it
-still lists every entry.
+`\-\-missing` exits with status 1 if anything differs from the config, or if
+an `on_change` command of a file or directory is due; it still lists every
+entry.
 .PP
 \fBUsage:\fR mise bootstrap status [OPTIONS]
 .PP
