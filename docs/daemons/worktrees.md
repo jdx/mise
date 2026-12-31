@@ -792,6 +792,8 @@ If something forwards port 443 to the proxy, such as the redirect
 `pitchfork proxy setup` installs for an unprivileged port, advertise that port
 in pitchfork's user config to leave the port out of these URLs:
 
+<!-- schema: skip -->
+
 ```toml
 # ~/.config/pitchfork/config.toml
 [settings.proxy]
