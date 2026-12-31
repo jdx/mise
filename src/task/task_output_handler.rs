@@ -8,7 +8,7 @@ use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::SingleReport;
 use crate::ui::style;
 use indexmap::IndexMap;
-use mise_util::output::print_line;
+use mise_util::output::{eprint_line, print_line};
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -885,11 +885,16 @@ impl OutputHandler {
                 (TaskOutput::Summary, TaskCacheOutput::Stderr(line)) => {
                     self.summary_stderr(task, prefix, line);
                 }
-                (TaskOutput::Interleave | TaskOutput::Quiet, TaskCacheOutput::Stdout(line)) => {
-                    let printed = if console::colors_enabled() {
-                        print_line(format_args!("{line}\x1b[0m"))
-                    } else {
-                        print_line(format_args!("{line}"))
+                (TaskOutput::Interleave | TaskOutput::Quiet, line) => {
+                    let printed = match line {
+                        TaskCacheOutput::Stdout(line) if console::colors_enabled() => {
+                            print_line(format_args!("{line}\x1b[0m"))
+                        }
+                        TaskCacheOutput::Stdout(line) => print_line(format_args!("{line}")),
+                        TaskCacheOutput::Stderr(line) if console::colors_enabled_stderr() => {
+                            eprint_line(format_args!("{line}\x1b[0m"))
+                        }
+                        TaskCacheOutput::Stderr(line) => eprint_line(format_args!("{line}")),
                     };
                     // A reader that is gone is no reason to fail, but a full disk is: the
                     // same task without a cache can't write its output either.
@@ -897,13 +902,6 @@ impl OutputHandler {
                         && err.kind() != ErrorKind::BrokenPipe
                     {
                         return Err(err);
-                    }
-                }
-                (TaskOutput::Interleave | TaskOutput::Quiet, TaskCacheOutput::Stderr(line)) => {
-                    if console::colors_enabled_stderr() {
-                        safe_eprintln!("{line}\x1b[0m");
-                    } else {
-                        safe_eprintln!("{line}");
                     }
                 }
             }

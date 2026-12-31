@@ -97,12 +97,27 @@ run_on_closed_stdout run --quiet cached
 [[ $status == 0 ]] || fail "a cached task exited $status on a closed stdout: $(cat stderr.txt)"
 assert "cat stderr.txt" "err"
 assert "cat runs.txt" "ran"
+rm -f reader_closed
+mkfifo reader_closed
+status=0
+{
+  read -r _ <reader_closed
+  exec mise run --quiet cached 2>&1 >stdout.txt
+} | {
+  exec 0<&-
+  echo >reader_closed
+} || status=$?
+[[ $status == 0 ]] || fail "a cached task exited $status on a closed stderr"
+assert "cat stdout.txt" "out"
 # A full disk is a failure, as it is for a task that runs.
 if [[ -e /dev/full ]]; then
   status=0
   mise run --quiet cached >/dev/full 2>stderr.txt || status=$?
   [[ $status == 1 ]] || fail "a cached task exited $status on a full disk"
   assert_contains "cat stderr.txt" "can't print the cached output"
+  status=0
+  mise run --quiet cached >stdout.txt 2>/dev/full || status=$?
+  [[ $status == 1 ]] || fail "a cached task exited $status with its stderr on a full disk"
 fi
 unset MISE_TASK_OUTPUT
 
