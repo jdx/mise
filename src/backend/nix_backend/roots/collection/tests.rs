@@ -1050,7 +1050,7 @@ fn a_copy_that_another_mise_still_fills_stops_the_cleanup() -> Result<()> {
 #[test]
 fn a_tool_without_a_receipt_stays_with_its_packages_and_the_rest_is_removed() -> Result<()> {
     type Lay = fn(&Path, &Path) -> Result<()>;
-    let cases: [(&str, bool, Lay); 10] = [
+    let cases: [(&str, bool, Lay); 11] = [
         ("installed", true, |prefix, slot| {
             symlink(prefix, slot.join(".mise-nix"))?;
             Ok(symlink(prefix.join("r/ABC-example/bin"), slot.join("bin"))?)
@@ -1095,6 +1095,17 @@ fn a_tool_without_a_receipt_stays_with_its_packages_and_the_rest_is_removed() ->
             symlink(prefix, slot.join(".mise-nix"))?;
             Ok(fs::write(slot.join(".mise-nix-record"), b"record")?)
         }),
+        (
+            "installed, and moved behind a link",
+            false,
+            |prefix, slot| {
+                symlink(prefix, slot.join(".mise-nix"))?;
+                symlink(prefix.join("r/ABC-example/bin"), slot.join("bin"))?;
+                let moved = slot.with_file_name("moved");
+                fs::rename(slot, &moved)?;
+                Ok(symlink(moved, slot)?)
+            },
+        ),
         ("not linked", false, |_, _| Ok(())),
         // It can be on a disk that is not there now.
         ("without its folder", false, |_, slot| {

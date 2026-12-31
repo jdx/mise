@@ -920,8 +920,32 @@ fn owned_prefix_of(
         // and we cannot claim an unmarked directory.
         return Ok(None);
     }
+    let is_unnamed = prefix.join(".owner").symlink_metadata();
+    if is_unnamed.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        if has_programs_in(slot, &prefix)? {
+            return Ok(Some((prefix, guard)));
+        }
+        // Then it stays, and `mise nix store gc` names it if nothing is known to use it.
+        debug!(
+            "{} is not removed with {}",
+            prefix.display(),
+            slot.display()
+        );
+        return Ok(None);
+    }
     check_prefix(root, &prefix, &owner(slot)?)?;
     Ok(Some((prefix, guard)))
+}
+
+/// Whether the programs of `slot` are in the copy `prefix`, which has lost its `.owner`. A build
+/// or a running program can have got the short name of a copy that is gone, and has no `.owner`
+/// either. But its packages have other names, with a hash.
+fn has_programs_in(slot: &Path, prefix: &Path) -> Result<bool> {
+    if prefix.join(".mise-flake-build").try_exists()? {
+        return Ok(false);
+    }
+    let bin = fs::read_link(slot.join("bin"));
+    Ok(bin.is_ok_and(|bin| bin.starts_with(prefix.join("r")) && bin.is_dir()))
 }
 
 pub(super) fn uninstall(slot: &Path) -> Result<()> {
@@ -970,8 +994,6 @@ fn remove_copy(prefix: &Path, client: &jdix_lib::nix::Client) -> Result<()> {
     Ok(())
 }
 
-/// Whether the copy `prefix`, to which `slot` links, is one of `slot`. It can have lost its
-/// `.owner`. A copy of another tool that got the same short name has one.
 fn check_prefix(root: &Path, prefix: &Path, slot: &Path) -> Result<()> {
     let id = prefix.file_name().and_then(|n| n.to_str());
     ensure!(
@@ -982,10 +1004,7 @@ fn check_prefix(root: &Path, prefix: &Path, slot: &Path) -> Result<()> {
     );
     private(prefix)?;
     let marker = prefix.join(".owner");
-    let meta = match marker.symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        meta => meta?,
-    };
+    let meta = marker.symlink_metadata()?;
     ensure!(
         meta.is_file()
             && meta.len() == slot.as_os_str().len() as u64
@@ -1633,6 +1652,46 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_copy_without_an_owner_goes_only_with_the_tool_that_runs_from_it() -> Result<()> {
+        let tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let base = tmp.path().canonicalize()?;
+        let (root, slot) = (base.join("custom"), base.join("1.0"));
+        let prefix = root.join("ab");
+        let mut env = mise_util::testing::EnvVarGuard::new();
+        env.set("MISE_NIX_ROOT", &root);
+        // The package in the copy that has the name now, and whether that is a build.
+        let cases = [("ABC-tool", false), ("ABC-tool", true), ("XYZ-tool", false)];
+        for (package, is_build) in cases {
+            let is_own = package == "ABC-tool" && !is_build;
+            fs::create_dir(&slot)?;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(prefix.join("r").join(package).join("bin"))?;
+            if is_build {
+                fs::write(prefix.join(".mise-flake-build"), "")?;
+            }
+            symlink(&prefix, slot.join(".mise-nix"))?;
+            symlink(prefix.join("r/ABC-tool/bin"), slot.join("bin"))?;
+            check_uninstall(&slot)?;
+            uninstall(&slot)?;
+            assert_eq!(prefix.exists(), !is_own, "{package} {is_build}");
+            // The same after `mise install --force`, which has moved the slot.
+            let aside = base.join(".1.0.mise-previous");
+            fs::rename(&slot, &aside)?;
+            uninstall_aside(&aside, &slot)?;
+            assert_eq!(prefix.exists(), !is_own, "{package} {is_build}");
+            fs::remove_dir_all(&aside)?;
+            if !is_own {
+                fs::remove_dir_all(&prefix)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn removal_requires_a_private_prefix_owned_by_this_slot() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -1649,9 +1708,6 @@ pub(super) mod tests {
         symlink(&prefix, &link)?;
         assert!(check_prefix(root, &link, slot).is_err());
         assert!(prefix.exists());
-        check_prefix(root, &prefix, slot)?;
-        // Also after its name was lost.
-        fs::remove_file(prefix.join(".owner"))?;
         check_prefix(root, &prefix, slot)?;
         remove_copy(&prefix, &Default::default())?;
         assert!(!prefix.exists());

@@ -36,6 +36,8 @@ pub(super) fn check(prefix: &Path, slot: &Path) -> Option<Unclear> {
     debug!("{} may be in use: {why:#}", prefix.display());
     let used = slot.join(".mise-nix").canonicalize();
     let is_used = used.is_ok_and(|used| prefix.canonicalize().is_ok_and(|real| used == real));
+    // `mise install --force` refuses a folder that is behind a link by now.
+    let is_used = is_used && slot.canonicalize().is_ok_and(|real| real == slot);
     Some(Unclear {
         prefix: prefix.to_owned(),
         tool: is_used.then(|| tool(slot)),
