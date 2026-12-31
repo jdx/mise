@@ -2,6 +2,7 @@
 
 # `mise upgrade` moves the skills `[skills]` declares to what their `ref` names
 # now. A tag that moved is staged with a lockfile that remembers where it was.
+use_saved_github_commits
 new=0fcd81954543cce79e4777fda01ad3d32872efcf
 old=0598cd2e63273c447f436eab9643907c3b36e200
 skill=.agents/skills/registry-submission
