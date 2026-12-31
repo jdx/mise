@@ -16,6 +16,7 @@ assert_fail_contains "mise install" "can take hours and several GB"
 # Once, and not again for each platform that the lockfile would get.
 failed=$(quiet_assert_fail "MISE_LOCKFILE_MODE=generate mise install")
 assert_contains_text "$failed" "$license, and $driver"
+[[ $(grep -c "mise ERROR .*$license" <<<"$failed") == 1 ]] || fail "$failed"
 assert_not_contains_text "$failed" "failed to resolve"
 assert_not_contains_text "$failed" "Failed to install tools"
 assert_contains "mise lock --platform linux-x64 2>&1 || true" "$license"
