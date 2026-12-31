@@ -666,11 +666,16 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     // arbitre reads actions.lock to keep the tags it covers. An older one would also
     // relock every candidate through the gh extension before they are filtered, so
     // that one does not see it and pins commits.
-    let sees_lock = lock.exists() && can_skip_relock(command(tool));
-    if sees_lock {
+    // Read once: the tags it keeps are only right with the lockfile that is relocked.
+    let locked = match lock.try_exists()? {
+        true => Some(std::fs::read_to_string(&lock)?),
+        false => None,
+    };
+    let sees_lock = locked.is_some() && can_skip_relock(command(tool));
+    if let Some(text) = locked.as_ref().filter(|_| sees_lock) {
         let copy = work.join(LOCK);
         std::fs::create_dir_all(copy.parent().expect("project file"))?;
-        std::fs::copy(&lock, copy)?;
+        std::fs::write(copy, text)?;
     }
     let policy = configs.iter().min_by_key(|(path, _)| {
         CONFIGS
@@ -807,8 +812,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         }
         plan.edit(root, &path, before, after);
     }
-    if !opts.dry_run && !plan.changes.is_empty() && root.join(LOCK).try_exists()? {
-        let original = std::fs::read_to_string(root.join(LOCK))?;
+    if let Some(original) = locked.filter(|_| !opts.dry_run && !plan.changes.is_empty()) {
         std::fs::write(work.join(LOCK), &original)?;
         for args in [
             &["--no-interactive", "--no-narrow"][..],

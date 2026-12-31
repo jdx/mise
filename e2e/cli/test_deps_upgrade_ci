@@ -140,6 +140,7 @@ case "$*" in
   *) exit 2 ;;
 esac
 grep -q "owner/test@v1.2" .github/workflows/actions.lock
+if [ -n "${DELETE_LOCK:-}" ]; then rm "$DELETE_LOCK"; fi
 sed 's/@v5$/@v6/; s/@v1.2$/@v1.3/' .github/workflows/ci.yaml >tmp
 mv tmp .github/workflows/ci.yaml
 echo '[]'
@@ -160,6 +161,11 @@ workflows:
         - 'owner/test@v1.2'
 YAML
 assert "$upgrade --dry-run --json | jq -r '.[].to'" "v1.3"
+# The new tags are not written when the lockfile goes away during the update.
+cp .github/workflows/actions.lock saved.lock
+assert_fail_contains "DELETE_LOCK=$PWD/.github/workflows/actions.lock $upgrade --bump" "actions.lock changed while upgrading"
+assert_contains "cat .github/workflows/ci.yaml" "uses: owner/test@v1.2"
+mv saved.lock .github/workflows/actions.lock
 $upgrade --bump
 assert_contains "cat .github/workflows/ci.yaml" "uses: owner/test@v1.3"
 assert_contains "cat .github/workflows/ci.yaml" "uses: actions/checkout@v6"
