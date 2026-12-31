@@ -1636,20 +1636,20 @@ where
                     }
                 }
             }
-            if !closed
-                && let Some(pull) = open.filter(|pull| {
-                    pull.merges_automatically
-                        && (fixups > 0 || (review && !pull.is_left_for_review()))
-                })
-            {
-                let label = repo.label(pull.number);
-                match fixups {
-                    0 => info!("{label} waits for review, as its group is set up"),
-                    _ => info!(
-                        "{label} has fixup commits, so it is left for review rather than merged automatically"
-                    ),
+            if !closed && let Some(pull) = open {
+                let review = review && !pull.is_left_for_review();
+                if pull.merges_automatically && (review || fixups > 0) {
+                    let label = repo.label(pull.number);
+                    match fixups {
+                        0 => info!("{label} waits for review, as its group is set up"),
+                        _ => info!(
+                            "{label} has fixup commits, so it is left for review rather than merged automatically"
+                        ),
+                    }
+                    repo.disable_auto_merge(&pull).await?;
                 }
-                repo.disable_auto_merge(&pull).await?;
+                // Also when it was off already, so that a later run leaves it on
+                // once someone turns it on.
                 if review {
                     repo.mark_left_for_review(pull.number).await?;
                 }

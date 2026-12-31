@@ -1271,6 +1271,22 @@ assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-family" "Mis
 git reset -q --hard HEAD~1
 curl -fsS -H "Authorization: Bearer test-token" "http://127.0.0.1:$HTTP_PORT/api/graphql" \
   -d "{\"query\": \"disablePullRequestAutoMerge\", \"variables\": {\"id\": \"PR_$family_pull\"}}" >/dev/null
+# So does one that was off already when such a run came.
+PLUG_BREAKING=false mise upgrade --pr --group family >/dev/null
+assert_not_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-family" "Mise-Upgrade-Auto-Merge"
+curl -fsS -H "Authorization: Bearer test-token" "http://127.0.0.1:$HTTP_PORT/api/graphql" \
+  -d "{\"query\": \"disablePullRequestAutoMerge\", \"variables\": {\"id\": \"PR_$family_pull\"}}" >/dev/null
+sed 's/^automerge = true$/automerge = false/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+printf 'cat >/dev/null\necho "[]"\n' >plan.sh
+git commit -qam "nothing to update"
+mise upgrade --pr --group family >/dev/null
+curl -fsS -H "Authorization: Bearer test-token" "http://127.0.0.1:$HTTP_PORT/api/graphql" \
+  -d "{\"query\": \"enablePullRequestAutoMerge\", \"variables\": {\"id\": \"PR_$family_pull\", \"method\": \"MERGE\"}}" >/dev/null
+disabled=$(grep -c disablePullRequestAutoMerge "$API_LOG")
+mise upgrade --pr --group family >/dev/null
+assert "grep -c disablePullRequestAutoMerge \"$API_LOG\"" "$disabled"
+git reset -q --hard HEAD~1
 
 # breaking = "grouped" gives the breaking updates of a group one pull request,
 # which takes over from those that "separate" opened.
