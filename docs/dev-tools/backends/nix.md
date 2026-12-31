@@ -743,6 +743,9 @@ mise unpacks large archives in its cache folder and not in memory. While it does
 needs about twice its unpacked size there. If less than 1 GiB of the disk would stay
 free, or mise can't write there, it unpacks them in memory instead.
 
+One archive may unpack to 3 GiB, and all inputs of a flake together to 6 GiB. In memory
+it is 1 GiB and 4 GiB. A Git input may always have 1 GiB.
+
 #### Separate pins below a dependency {#separate-pins}
 
 A dependency can say in its `flake.nix` that an input of its own dependency
