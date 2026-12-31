@@ -16,7 +16,8 @@ use super::forgejo::{self, ForgejoRepo};
 use super::github::GithubRepo;
 use super::gitlab::{self, GitlabRepo};
 use super::{
-    BODY_MARKER, Target, closed, has_rebase_box, notes, rebase_box, rebase_ticked, untick_rebase,
+    BODY_MARKER, REVIEW_MARKER, Target, closed, has_rebase_box, notes, rebase_box, rebase_ticked,
+    untick_rebase,
 };
 
 /// The environment variables that say who a commit is by. None leave it to git.
@@ -410,6 +411,13 @@ impl PullRequest {
     pub(super) fn is_mise(&self) -> bool {
         self.body.as_deref().is_some_and(is_mise_body)
     }
+
+    /// Whether mise turned auto-merge off since it wrote this description, so that
+    /// it is someone else who turned it on again.
+    pub(super) fn is_left_for_review(&self) -> bool {
+        let body = self.body.as_deref();
+        body.is_some_and(|body| body.contains(REVIEW_MARKER))
+    }
 }
 
 /// Whether mise wrote the description `body`.
@@ -461,6 +469,23 @@ impl dyn Forge + '_ {
     ) -> Result<Option<PullRequest>> {
         let open = self.open_pull(&target.branch, &target.base).await?;
         Ok(open.filter(|pull| only.is_none_or(|number| pull.number == number)))
+    }
+
+    /// Notes in the description of pull request `number` that mise turned off its
+    /// auto-merge.
+    pub(super) async fn mark_left_for_review(&self, number: u64) -> Result<()> {
+        let pull = self.pull(number).await?;
+        if !pull.is_mise() || pull.is_left_for_review() {
+            return Ok(());
+        }
+        let body = pull.body.unwrap_or_default();
+        let body = format!("{}\n{REVIEW_MARKER}\n", body.trim_end());
+        let edit = PullEdit {
+            body: Some(&body),
+            ..Default::default()
+        };
+        self.edit_pull(number, edit).await?;
+        Ok(())
     }
 
     /// Unticks the rebase box of pull request `number`, if mise wrote its

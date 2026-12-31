@@ -189,6 +189,9 @@ const MAX_FIXUPS: usize = 20;
 /// Says that mise left auto-merge off for a group's commit, so that a pull request
 /// that has it on got it from someone else. mise turns off only its own.
 const REVIEW_TRAILER: &str = "Mise-Upgrade-Auto-Merge: off";
+/// Says the same in a pull request's description, for a run that turned auto-merge
+/// off without a new commit. The next update replaces the description.
+const REVIEW_MARKER: &str = "<!-- mise auto-merge off -->";
 /// Ends an update trailer whose update is breaking.
 const BREAKING_MARK: &str = " (breaking)";
 
@@ -1634,8 +1637,10 @@ where
                 }
             }
             if !closed
-                && (review || fixups > 0)
-                && let Some(pull) = open.filter(|pull| pull.merges_automatically)
+                && let Some(pull) = open.filter(|pull| {
+                    pull.merges_automatically
+                        && (fixups > 0 || (review && !pull.is_left_for_review()))
+                })
             {
                 let label = repo.label(pull.number);
                 match fixups {
@@ -1645,6 +1650,9 @@ where
                     ),
                 }
                 repo.disable_auto_merge(&pull).await?;
+                if review {
+                    repo.mark_left_for_review(pull.number).await?;
+                }
             }
         }
         if !opts.tools {
@@ -2071,7 +2079,9 @@ where
             None => false,
         };
         let last = own.as_ref().map(|own| git.message(&own.commit));
-        if !behind || opts.stops_auto_merge(breaking, last.transpose()?.as_deref()) {
+        let review = opts.stops_auto_merge(breaking, last.transpose()?.as_deref())
+            && !open.is_left_for_review();
+        if !behind || review {
             repo.disable_auto_merge(&open).await?;
         }
     }

@@ -1254,7 +1254,23 @@ printf 'cat >/dev/null\necho "[]"\n' >plan.sh
 git commit -qam "nothing to update"
 assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group family 2>&1" "waits for review, as its group is set up"
 assert "grep -c disablePullRequestAutoMerge \"$API_LOG\"" "$((disabled + 2))"
+# One that a person turns on after that stays on, here and with the next update.
+family_pull=$(curl -fsS "$PULLS_URL?state=open&base=main" | jq '.[] | select(.head.ref == "mise/upgrade-family").number')
+curl -fsS -H "Authorization: Bearer test-token" "http://127.0.0.1:$HTTP_PORT/api/graphql" \
+  -d "{\"query\": \"enablePullRequestAutoMerge\", \"variables\": {\"id\": \"PR_$family_pull\", \"method\": \"MERGE\"}}" >/dev/null
+mise upgrade --pr --group family >/dev/null
+assert "grep -c disablePullRequestAutoMerge \"$API_LOG\"" "$((disabled + 2))"
 git reset -q --hard HEAD~1
+sed 's/^automerge = true$/automerge = false/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "leave the family for review"
+git push -q -f "$REMOTE" HEAD:main
+mise upgrade --pr --group family >/dev/null
+assert "grep -c disablePullRequestAutoMerge \"$API_LOG\"" "$((disabled + 2))"
+assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-family" "Mise-Upgrade-Auto-Merge: off"
+git reset -q --hard HEAD~1
+curl -fsS -H "Authorization: Bearer test-token" "http://127.0.0.1:$HTTP_PORT/api/graphql" \
+  -d "{\"query\": \"disablePullRequestAutoMerge\", \"variables\": {\"id\": \"PR_$family_pull\"}}" >/dev/null
 
 # breaking = "grouped" gives the breaking updates of a group one pull request,
 # which takes over from those that "separate" opened.
