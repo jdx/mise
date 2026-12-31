@@ -740,11 +740,13 @@ else about you:
   `mise nix lock` does use the proxy, and the proxy then decides what it reaches.
 
 mise unpacks large archives in its cache folder and not in memory. While it does, one
-needs about twice its unpacked size there. If less than 1 GiB of the disk would stay
-free, or mise can't write there, it unpacks them in memory instead.
+needs about twice its unpacked size there, and all inputs of a flake need at most 12 GiB
+besides what stays in the cache. If less than 1 GiB of the disk would stay free, or mise
+can't write there, it unpacks them in memory instead.
 
 One archive may unpack to 3 GiB, and all inputs of a flake together to 6 GiB. In memory
-it is 1 GiB and 4 GiB. A Git input may always have 1 GiB.
+it is 1 GiB and 4 GiB. If an input is too large for that, the error also says why mise
+couldn't use the disk. A Git input may always have 1 GiB.
 
 #### Separate pins below a dependency {#separate-pins}
 

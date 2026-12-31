@@ -1,14 +1,14 @@
 use super::super::install;
 use super::{cache::Cache, fetches};
 use crate::ui::resolve_progress;
-use jdix_nix_build::{BuildError, FetchedSources, FlakeClosure, LocalFlake, Request};
+use jdix_nix_build::{BuildError, FetchedSources, FlakeClosure, LocalFlake, Request, SourceCache};
 use jdix_store::{derivation::FixedHash, identity};
 use jdx_err::{Result, WrapErr};
 use std::io::{self, Read};
 
 pub(super) fn fetch_pinned(lock: &str, cache: &Cache, offline: bool) -> Result<FetchedSources> {
     use sha2::{Digest, Sha256};
-    Ok(or_in_memory(cache, || {
+    or_in_memory(lock, cache, || {
         let mut send = transport(offline);
         FetchedSources::fetch_with(
             lock,
@@ -21,22 +21,77 @@ pub(super) fn fetch_pinned(lock: &str, cache: &Cache, offline: bool) -> Result<F
                 send(request)
             },
         )
-    })?)
+    })
+    .map_err(Failed::report)
 }
 
-/// Fetch large inputs through files in `cache`, or in memory if that fails. The files are
-/// gone by then, and what is in the cache already is not fetched again.
+/// Why inputs could not be fetched.
+struct Failed {
+    err: BuildError,
+    /// If that was in memory: why not through files, and what helps.
+    in_memory: Option<String>,
+}
+
+impl Failed {
+    fn report(self) -> jdx_err::Report {
+        let err = jdx_err::Report::from(self.err);
+        match self.in_memory {
+            Some(why) => err.wrap_err(why),
+            None => err,
+        }
+    }
+}
+
+/// Fetch the large inputs of `lock` through files in `cache`, or in memory if that fails.
+/// The files are gone by then, and what is in the cache already is not fetched again.
 fn or_in_memory<T>(
+    lock: &str,
     cache: &Cache,
     mut fetch: impl FnMut() -> Result<T, BuildError>,
-) -> Result<T, BuildError> {
-    match fetch() {
-        Err(BuildError::Io(err)) if cache.use_memory() => {
-            debug!("fetching flake inputs again in memory: {err}");
-            fetch()
+) -> Result<T, Failed> {
+    let first = match fetch() {
+        Err(BuildError::Io(err)) if cache.use_memory() => err,
+        result => {
+            return result.map_err(|err| Failed {
+                err,
+                in_memory: None,
+            });
         }
-        result => result,
-    }
+    };
+    debug!("fetching flake inputs again in memory: {first}");
+    let missing = !all_cached(lock, cache);
+    fetch().map_err(|err| {
+        let mut why = no_files(&first);
+        // An input in the cache is read from its file and needs no more space, whatever its
+        // size. But that has to be news, and a damaged one would be unpacked again.
+        if missing && all_cached(lock, cache) && !err.to_string().contains("damaged") {
+            why.push_str(
+                ". All inputs are in mise's cache now, so running the command again can help",
+            );
+        }
+        Failed {
+            err,
+            in_memory: Some(why),
+        }
+    })
+}
+
+/// Why large inputs were unpacked in memory, where less is allowed. `err` names the folder.
+pub(super) fn no_files(err: &io::Error) -> String {
+    format!(
+        "large flake inputs were unpacked in memory, because files could not be used: {}",
+        super::lock::shown(&err.to_string())
+    )
+}
+
+/// Whether the cache has every input that `lock` pins by its contents.
+fn all_cached(lock: &str, cache: &Cache) -> bool {
+    let Ok(lock) = serde_json::from_str::<serde_json::Value>(lock) else {
+        return false;
+    };
+    let nodes = lock["nodes"].as_object().into_iter().flatten();
+    let mut hashes = nodes.filter_map(|(_, node)| node["locked"]["narHash"].as_str());
+    hashes.all(|hash| matches!(cache.open_file(hash), Ok(Some(_))))
 }
 
 pub(super) fn fetch(project: &LocalFlake, cache: &Cache, offline: bool) -> Result<FetchedSources> {
@@ -56,9 +111,7 @@ pub(super) fn fetch_for(
     let mut unchecked = sandboxed && !offline;
     let mut refused = None;
     let fetched = fetch_with(project, cache, |request| {
-        if unchecked
-            && let Err(error) = super::sandbox::check()
-        {
+        if unchecked && let Err(error) = super::sandbox::check() {
             refused = Some(error);
             return Err(io::Error::other("the sandbox does not work here"));
         }
@@ -76,10 +129,12 @@ fn fetch_with(
     cache: &Cache,
     mut send: impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>>,
 ) -> Result<FetchedSources> {
-    let fetched = or_in_memory(cache, || project.fetch_with(cache, &mut send));
-    fetched.map_err(|err| {
-        let input = failed_input(project.lock(), &err);
-        let err = jdx_err::Report::from(err);
+    let fetched = or_in_memory(project.lock(), cache, || {
+        project.fetch_with(cache, &mut send)
+    });
+    fetched.map_err(|failed| {
+        let input = failed_input(project.lock(), &failed.err);
+        let err = failed.report();
         match input {
             Some(name) => err.wrap_err(format!("flake input '{name}'")),
             None => err,
@@ -376,6 +431,78 @@ fn github_archive(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_in_memory_says_why_files_were_not_used() -> Result<()> {
+        let lock = r#"{"nodes": {
+            "big": {"locked": {"narHash": "sha256-big="}},
+            "new": {"locked": {"narHash": "sha256-new="}},
+            "near": {"locked": {"path": "./near", "type": "path"}},
+            "root": {"inputs": {}}
+        }}"#;
+        let full = || io::Error::new(io::ErrorKind::StorageFull, "no room in /cache");
+        let limit = r#"cached source node "big": exceeds the remaining byte budget"#;
+        let again = "running the command again can help";
+        // What is cached before, what the attempt in memory adds, its error, and whether
+        // the same command finds everything in the cache then.
+        for (before, added, second, helps) in [
+            (&["big"][..], &["new"][..], limit, true),
+            (
+                &["big"],
+                &["new"],
+                "big is damaged and was not replaced",
+                false,
+            ),
+            (&["big"], &[], limit, false),
+            (&[], &["new"], limit, false),
+            (&["big", "new"], &[], limit, false),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let cache = Cache::new(dir.path().join("inputs"))?;
+            let store = |names: &[&str]| -> io::Result<()> {
+                let mut names = names.iter();
+                names.try_for_each(|name| cache.store(&format!("sha256-{name}="), b"nar"))
+            };
+            store(before)?;
+            let attempts = std::cell::Cell::new(0);
+            let failed = or_in_memory(lock, &cache, || -> Result<(), BuildError> {
+                attempts.set(attempts.get() + 1);
+                if cache.spool().is_some() {
+                    return Err(full().into());
+                }
+                store(added)?;
+                Err(BuildError::Invalid(second.into()))
+            });
+            let text = format!("{:#}", failed.map_err(Failed::report).unwrap_err());
+            assert_eq!(attempts.get(), 2);
+            assert!(text.contains("no room in /cache"), "{text}");
+            assert!(text.contains(second), "{text}");
+            assert_eq!(text.contains(again), helps, "{before:?} {added:?}: {text}");
+        }
+
+        // The usual errors stay as they are: another reason, and one in memory from the start.
+        let dir = tempfile::tempdir()?;
+        let cache = Cache::new(dir.path().join("inputs"))?;
+        let report = |err: fn() -> BuildError| {
+            let failed = or_in_memory(lock, &cache, || Err::<(), _>(err()));
+            failed.map_err(Failed::report).unwrap_err().to_string()
+        };
+        let refused = || BuildError::Invalid("refused".into());
+        assert_eq!(report(refused), refused().to_string());
+        assert!(cache.use_memory());
+        assert_eq!(
+            report(|| io::Error::other("cut").into()),
+            "private build I/O: cut"
+        );
+        // And in memory it can work.
+        let cache = Cache::new(dir.path().join("inputs"))?;
+        let fetched = or_in_memory(lock, &cache, || match cache.spool() {
+            Some(_) => Err(full().into()),
+            None => Ok(1),
+        });
+        assert!(matches!(fetched, Ok(1)));
+        Ok(())
+    }
 
     #[test]
     fn a_build_loads_the_locked_inputs_only_for_an_input_tree() -> Result<()> {

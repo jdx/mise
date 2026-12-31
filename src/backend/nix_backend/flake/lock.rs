@@ -3,7 +3,10 @@
 //! leaves the checkout alone. `mise.lock` plays no part.
 
 use super::super::{roots, status};
-use super::{advice, cache::keep_free, ensure_enabled, fetches, open_project, project::Project, quoted};
+use super::{
+    advice, cache::keep_free, ensure_enabled, fetches, inputs::no_files, open_project,
+    project::Project, quoted,
+};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::dirs;
 use crate::file::display_path;
@@ -269,10 +272,12 @@ fn resolve(
             send(request)
         })
     };
+    let mut in_memory = None;
     let in_files = spool.map(|spool| run(&locker.clone().with_spool(spool)));
     let result = match in_files {
         Some(Err(BuildError::Io(err))) if !refused.get() => {
             debug!("resolving flake inputs again in memory: {err}");
+            in_memory = Some(no_files(&err));
             run(locker)
         }
         Some(result) => result,
@@ -285,7 +290,12 @@ fn resolve(
             // With every cause, since a failed request names its URL there.
             let text = format!("{:#}", jdx_err::Report::from(error));
             let short = advice::unlockable(&text);
-            Err(err!(short.unwrap_or_else(|| shown(reason(&text)))))
+            let err = err!(short.unwrap_or_else(|| shown(reason(&text))));
+            // Nothing is in the cache now that wasn't before, so a repeat is no help.
+            Err(match in_memory {
+                Some(why) => err.wrap_err(why),
+                None => err,
+            })
         }
         Ok(outcome) => Ok(Some(outcome)),
     }
