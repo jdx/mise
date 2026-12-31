@@ -6,7 +6,7 @@ use jdx_err::{Result, WrapErr, bail};
 
 use super::bootstrap_hooks_enabled;
 use super::parts::{BootstrapPartArg, bootstrap_part_name, warn_legacy_part_aliases};
-use super::source::parse_adopt_source;
+use super::source::parse_repository_source;
 
 use crate::config::Config;
 use crate::system;
@@ -781,7 +781,11 @@ impl BootstrapRemote {
             }
             None => vec![None; selected.len()],
         };
-        let repository = self.adopt.as_deref().map(parse_adopt_source).transpose()?;
+        let repository = self
+            .adopt
+            .as_deref()
+            .map(parse_repository_source)
+            .transpose()?;
         if let Some((origin, _)) = &repository {
             system::remote_repository::validate_origin(origin)?;
         }

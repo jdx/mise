@@ -164,11 +164,12 @@ pub(crate) struct Bootstrap {
     /// Clone a bootstrap project (a Git repository with a mise.toml) and apply it
     ///
     /// The checkout is reused on later runs; add `--update` to fast-forward it
-    /// first. Append `?ref=<branch|tag|commit>` to check out a ref instead of the
-    /// default branch, for example
-    /// `https://github.com/example/workstation.git?ref=v1`. See
+    /// first. `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`. To
+    /// check out a branch, tag or commit instead of the default branch, append
+    /// `@<ref>` to `OWNER/REPO` or `?ref=<ref>` to a URL, for example
+    /// `example/workstation@v1`. See
     /// https://mise.jdx.dev/bootstrap/from-repository.html.
-    #[usage(long, value_name = "GIT_URL")]
+    #[usage(long, value_name = "GIT_URL|OWNER/REPO")]
     from: Option<String>,
 
     /// Clone a repository of global mise config or dotfile history, then apply it
@@ -177,8 +178,8 @@ pub(crate) struct Bootstrap {
     /// cloned into the global config directory, normally ~/.config/mise. A setup
     /// repository shared with `mise dotfiles origin set` restores its tracked
     /// files instead. `OWNER/REPO` is short for
-    /// `https://github.com/OWNER/REPO.git`. Append `?ref=<branch>` to adopt a
-    /// branch other than the default branch.
+    /// `https://github.com/OWNER/REPO.git`. Append `@<branch>` to it, or
+    /// `?ref=<branch>` to a URL, to adopt a branch other than the default branch.
     #[usage(long, value_name = "GIT_URL|OWNER/REPO", conflicts = "from")]
     adopt: Option<String>,
 
