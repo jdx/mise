@@ -4,8 +4,12 @@
 # repository with its submodules by Git's own protocol. The derivation pins
 # the result by hash.
 detect_platform
-[[ $MISE_PLATFORM == linux-x64 ]] || exit 0
-if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+case $MISE_PLATFORM in
+  linux-x64) system=x86_64-linux ;;
+  macos-arm64) system=aarch64-darwin ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
   echo "skipping: local Nix builds need a working Bubblewrap sandbox"
   exit 0
 fi
@@ -19,12 +23,12 @@ mkdir project
 cd project || exit
 # shellcheck source=e2e/fixtures/nix_flake_workflow.sh
 source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
-cat >flake.nix <<'NIX'
+cat >flake.nix <<NIX
 {
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/dd3cfcafd3168dacca0c76edcb40f60247041ade";
   outputs = { self, nixpkgs }:
     let
-      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      pkgs = nixpkgs.legacyPackages.$system;
       # 330 kB with its submodule.
       source = args: pkgs.fetchFromGitHub ({
         name = "mise-e2e-source";
@@ -35,11 +39,11 @@ cat >flake.nix <<'NIX'
         hash = "sha256-ce/gJXiXD+HOxGIeXwBhrt166CiVEJxDKSU7gbhswIA=";
       } // args);
       app = src: pkgs.writeShellScriptBin "source" ''
-        test -x ${src}/tpm && test -f ${src}/lib/tmux-test/README.md && echo complete
+        test -x \${src}/tpm && test -f \${src}/lib/tmux-test/README.md && echo complete
       '';
       wrong = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     in {
-      packages.x86_64-linux = {
+      packages.$system = {
         default = app (source { });
         wrong = app (source { hash = wrong; });
         # No such commit.
@@ -51,7 +55,7 @@ cat >flake.nix <<'NIX'
           hash = wrong;
         });
       };
-      devShells.x86_64-linux.default = pkgs.mkShell { packages = [ (app (source { })) ]; };
+      devShells.$system.default = pkgs.mkShell { packages = [ (app (source { })) ]; };
     };
 }
 NIX

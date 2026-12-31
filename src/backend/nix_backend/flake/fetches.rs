@@ -123,7 +123,8 @@ pub(super) fn locked_inputs() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn 
 
 /// Send one Git request for a source of a local build, whose derivation pins the result by
 /// hash. The boundary is that of [guarded_get], which gets the other sources: the
-/// derivation names the URL, so only public addresses are reached, with no login.
+/// derivation names the URL, so a direct connection reaches only public addresses, and
+/// there is no login. Behind a proxy, the proxy decides where the request goes.
 pub(super) fn guarded_git(request: &Request<'_>) -> io::Result<Box<dyn Read>> {
     refuse_secret(request.url)?;
     sender(Transport::new(Mode::new(false, true)))(request)

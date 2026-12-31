@@ -31,7 +31,7 @@ pub(super) fn explain(error: BuildError, closure: &FlakeClosure) -> Report {
     let package = name(&closure.drv_path);
     Report::from(error).wrap_err(format!(
         "{package} needs the Git source {source}, which no cache has and mise could not get. \
-         mise asks only public HTTPS servers for it, without a login. Check that the repository \
+         mise asks for it over HTTPS, without a login. Check that the repository \
          and the commit are still there and public. If the server has a problem, try again later"
     ))
 }
