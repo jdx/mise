@@ -7,6 +7,7 @@ use super::provider::NixGroup;
 use crate::backend::{
     NixRoot,
     nix_backend::{admission::admit, cache_transport, nixpkgs as inputs, private},
+    nix_status,
 };
 use crate::{file, hash};
 use jdix_core::{PackageEnvironment, PackageRequest};
@@ -18,6 +19,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn system() -> Result<&'static str> {
     match (std::env::consts::ARCH, std::env::consts::OS) {
@@ -48,7 +50,25 @@ pub(super) fn same_source(group: &NixGroup) -> Result<bool> {
     inputs::can_replay(locked_hash(group)?)
 }
 
-pub(super) fn resolve(
+/// Run `work` where it may block. mise waits for Ctrl-C in the same task that runs the command, so
+/// work that blocks this task would hold up the interrupt. mise then only waits for work that has
+/// a [mise_util::wind_down::Guard].
+async fn detached<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work).await?
+}
+
+/// [select_from_source], which an interrupt can leave at any time: it only fills caches.
+pub(super) async fn resolve(
+    requests: Vec<PackageRequest>,
+    locked: Option<NixGroup>,
+    before_date: Option<jiff::Timestamp>,
+) -> Result<(NixGroup, Vec<Output>)> {
+    detached(move || select_from_source(&requests, locked.as_ref(), before_date)).await
+}
+
+fn select_from_source(
     requests: &[PackageRequest],
     locked: Option<&NixGroup>,
     before_date: Option<jiff::Timestamp>,
@@ -57,12 +77,10 @@ pub(super) fn resolve(
         locked.is_some() || before_date.is_none(),
         "cannot apply a release cutoff to a pinned nixpkgs source"
     );
-    file::run_blocking(|| {
-        let select_group = |source: &LargeSource<'_>| select(source, requests, locked);
-        match locked {
-            Some(group) => inputs::locked_source(locked_hash(group)?)?.with_source(select_group),
-            None => inputs::with_source(select_group),
-        }
+    let select_group = |source: &LargeSource<'_>| select(source, requests, locked);
+    nix_status::lookup(|| match locked {
+        Some(group) => inputs::locked_source(locked_hash(group)?)?.with_source(select_group),
+        None => inputs::with_source(select_group),
     })
 }
 
@@ -79,6 +97,7 @@ fn select(
     for request in requests {
         let attr = &request.name;
         let permit = admit();
+        let evaluating = nix_status::phase("evaluating nixpkgs");
         let library = match &mut remaining {
             Some(records) => {
                 // The lock supplies only the expected identities. The evaluator
@@ -91,6 +110,7 @@ fn select(
             None => nixpkgs::select_library(source, system, attr),
         }
         .wrap_err_with(|| format!("cannot select nix:{attr} library outputs"))?;
+        evaluating.finish();
         drop(permit);
         for selected in library {
             let record = selected.record();
@@ -458,22 +478,26 @@ pub(super) fn environment(
     })
 }
 
-pub(super) fn install(group: &NixGroup, outputs: &[Output]) -> Result<()> {
-    file::run_blocking(|| {
+pub(super) async fn install(group: NixGroup, outputs: Arc<Vec<Output>>) -> Result<()> {
+    detached(move || {
         let root = NixRoot::prepare()?;
         let parent = root.path();
-        publication::materialize(
-            parent,
-            &root.store(),
-            group,
-            outputs,
-            &jdix_lib::nix::Client::default(),
-            cache_transport(),
-        )
+        nix_status::shown(|| {
+            let _all = nix_status::phase("installing packages");
+            publication::materialize(
+                parent,
+                &root.store(),
+                &group,
+                &outputs,
+                &jdix_lib::nix::Client::default(),
+                cache_transport(),
+            )
+        })
         .map_err(|err| crate::backend::nix_backend::hint_short_root(err, parent))?;
         root.after_install();
         Ok(())
     })
+    .await
 }
 
 #[cfg(test)]

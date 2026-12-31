@@ -1,6 +1,6 @@
 //! Explicit, trusted development commands on Linux and macOS. Discovery and resolution
 //! only evaluate the selected derivation and never invoke stdenv.
-use super::super::roots::NixRoot;
+use super::super::{roots::NixRoot, status};
 use super::build::go;
 use super::project::Project;
 use super::runtime::{self, Runtime};
@@ -11,6 +11,7 @@ use jdix_nix_build::{
     check_sandbox,
 };
 use jdx_err::{Result, WrapErr, ensure};
+use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitStatus;
@@ -19,6 +20,7 @@ use std::sync::Arc;
 #[cfg(target_os = "macos")]
 mod darwin;
 mod layer;
+pub(super) use layer::runs_unchanged;
 #[cfg(target_os = "linux")]
 mod nested;
 mod prepared;
@@ -28,9 +30,28 @@ mod shared;
 pub(crate) use shared::Packages;
 pub(crate) mod slots;
 
-pub use layer::{FlakeLayer, Prepare, last_layer, prepare_layer};
+pub use layer::{
+    FlakeLayer, Prepare, Record, forget_command_layers, last_command_layer, last_layer,
+    prepare_layer,
+};
 pub(crate) use prepared::{activate, watched_by};
 pub use slots::Inputs;
+pub(super) use slots::remove_unused as remove_unused_shells;
+
+/// What to say, at most once a day, if the record of a shell in `root` can't be read.
+pub(super) fn record_warning(root: &Path, now: std::time::SystemTime) -> Option<String> {
+    prepared::warning(&root.join("runtime"), now)
+}
+
+/// The derivations of the shells that a record in `root` has. Without `clean`, no record that
+/// is out of use is removed. An error if one can't be read.
+pub(super) fn recorded_shells(root: &Path, clean: bool) -> io::Result<BTreeSet<String>> {
+    let kept = prepared::records(&root.join("runtime"), clean)
+        .complete()?
+        .kept;
+    let drvs = kept.keys().map(|(_, identity)| slots::drv_path(identity));
+    Ok(drvs.map(str::to_owned).collect())
+}
 
 /// Per-invocation opt-ins. None are persisted in the shell receipt.
 #[derive(Clone, Copy, Default)]
@@ -124,6 +145,7 @@ pub async fn develop(
                 // A detached macOS command has no dependency on the host cwd.
                 project.root.clone()
             };
+            runtime::note_uses(&NixRoot::peek()?, &resolved.closure);
             super::output::builds::clean(Some(snapshot.nar_hash()));
             let root = NixRoot::for_project(&project.root)?;
             let client = Client::default();
@@ -253,9 +275,11 @@ impl Session<'_> {
         } else {
             None
         };
+        let preparing = status::phase("preparing the flake shell");
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
         let (plan, lease, in_system_store) = (self.plan(client, offline, fetch))
             .map_err(|error| go::explain_shell(error).unwrap_or_else(|explained| explained))?;
+        preparing.finish();
         // Linux children mount the verbatim store and can outlive mise.
         // Darwin runs from its own relocated scratch tree, keeping only the
         // shared lease, except in the user's own /nix/store, where it runs in

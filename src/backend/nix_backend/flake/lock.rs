@@ -2,7 +2,8 @@
 //! `mise nix update` come here: every other flake command reads the lock and
 //! leaves the checkout alone. `mise.lock` plays no part.
 
-use super::{ensure_enabled, fetches, open_project, project::Project, quoted};
+use super::super::status;
+use super::{advice, ensure_enabled, fetches, open_project, project::Project, quoted};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
 use jdix_nix_build::{
@@ -40,7 +41,7 @@ pub enum LockMode {
 /// Nothing is evaluated beyond the declarations of inputs, and nothing is built.
 pub async fn lock(config: Arc<Config>, request: LockRequest) -> Result<()> {
     ensure_enabled()?;
-    tokio::task::spawn_blocking(move || {
+    status::spawn(move || {
         let (project, output) = open_project(&config, &request.reference, false)?;
         ensure!(
             output.is_empty(),
@@ -94,7 +95,7 @@ impl LockedAt {
 /// all of them without any, and write nothing. The flake needs a lock.
 pub async fn relock(config: Arc<Config>, inputs: Vec<String>) -> Result<Relock> {
     ensure_enabled()?;
-    tokio::task::spawn_blocking(move || {
+    status::spawn(move || {
         let (project, _) = open_project(&config, "", false)?;
         let dir = project.root.join(&project.flake_dir);
         let path = dir.join("flake.lock");
@@ -239,6 +240,7 @@ fn resolve(
     let offline = Settings::get().offline();
     let refused = Cell::new(false);
     let mut send = fetches::unlocked();
+    let resolving = status::phase("looking up flake inputs");
     let result = locker.resolve_with_source(source, |request| {
         if mode == LockMode::Check {
             refused.set(true);
@@ -251,12 +253,14 @@ fn resolve(
         }
         send(request)
     });
+    resolving.finish();
     match result {
         Err(_) if refused.get() => Ok(None),
         Err(error) => {
             // With every cause, since a failed request names its URL there.
             let text = format!("{:#}", jdx_err::Report::from(error));
-            Err(err!(shown(reason(&text))))
+            let short = advice::unlockable(&text);
+            Err(err!(short.unwrap_or_else(|| shown(reason(&text)))))
         }
         Ok(outcome) => Ok(Some(outcome)),
     }

@@ -328,7 +328,7 @@ pub(crate) fn already_shown(notice: &Notice) -> bool {
 pub const SHOWN_ENV: &str = "__MISE_FLAKE_SHOWN";
 
 /// Print `notice` unless it was [already_shown].
-fn show(notice: &Notice) {
+pub fn show(notice: &Notice) {
     if already_shown(notice) {
         return;
     }
@@ -460,7 +460,7 @@ pub async fn prepare_and_record(
     let prepare = nix_flake::Prepare {
         hook: false,
         selection: selection.clone(),
-        record: true,
+        record: nix_flake::Record::Project,
         reuse: install.is_none(),
         rebuild: install.as_ref().is_some_and(|install| install.force),
         repeat: install.is_some(),

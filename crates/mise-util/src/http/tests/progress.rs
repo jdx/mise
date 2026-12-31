@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn slow_download_detector_reports_a_crawling_window_once_it_is_full() {
     let start = Instant::now();
-    let mut detector = SlowDownloadDetector::new(start);
+    let mut detector = SlowDownloadDetector::new(start, SLOW_DOWNLOAD_WINDOW);
     // ~3 kB/s, like a throttled CDN edge.
     assert_eq!(
         detector.observe(start + Duration::from_secs(30), 90_000),
@@ -18,7 +18,7 @@ fn slow_download_detector_reports_a_crawling_window_once_it_is_full() {
 #[test]
 fn slow_download_detector_ignores_healthy_windows() {
     let start = Instant::now();
-    let mut detector = SlowDownloadDetector::new(start);
+    let mut detector = SlowDownloadDetector::new(start, SLOW_DOWNLOAD_WINDOW);
     assert_eq!(
         detector.observe(start + Duration::from_secs(60), 60 * 1024 * 1024),
         None
@@ -28,7 +28,7 @@ fn slow_download_detector_ignores_healthy_windows() {
 #[test]
 fn slow_download_detector_measures_each_window_from_its_own_start() {
     let start = Instant::now();
-    let mut detector = SlowDownloadDetector::new(start);
+    let mut detector = SlowDownloadDetector::new(start, SLOW_DOWNLOAD_WINDOW);
     // A healthy first minute does not hide a crawling second minute.
     assert_eq!(
         detector.observe(start + Duration::from_secs(60), 60 * 1024 * 1024),
@@ -59,7 +59,7 @@ fn download_bytes_total_survives_retries() {
 #[test]
 fn slow_download_detector_restart_drops_the_previous_window() {
     let start = Instant::now();
-    let mut detector = SlowDownloadDetector::new(start);
+    let mut detector = SlowDownloadDetector::new(start, SLOW_DOWNLOAD_WINDOW);
     // 50 s at 1 kB/s from one host, then a retry reaches another host.
     detector.restart(start + Duration::from_secs(50), 50_000);
     // Without the restart this minute would already be judged.
@@ -146,4 +146,20 @@ fn download_progress_names_the_host_that_served_the_response() {
             .map(|s| s.host.as_str()),
         Some("mirror.example")
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_finished_transfer_is_not_too_slow() {
+    let progress = DownloadProgress::default();
+    let window = Duration::from_millis(20);
+    let limit = Duration::from_millis(200);
+    progress.received.store(true, Ordering::Relaxed);
+    let waited = tokio::time::timeout(limit, wait_until_too_slow(window, &progress)).await;
+    assert!(
+        waited.is_err(),
+        "writing to disk was taken for a slow server"
+    );
+
+    progress.start_attempt();
+    assert_eq!(wait_until_too_slow(window, &progress).await, 0);
 }

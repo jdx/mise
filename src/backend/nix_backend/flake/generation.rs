@@ -392,6 +392,25 @@ pub(super) fn is_there(dir: &Path, device: Option<u64>) -> bool {
     })
 }
 
+/// Whether `path`, which was on the disk `device`, was certainly deleted, moved or renamed. Its
+/// disk may only be missing for now, unless what is left of the folders around it is on it. The
+/// number of a disk can change with a restart. Then this can't be told, as with any error. An
+/// equal number is no full proof either: what was missing can be a folder of the same disk that
+/// was mounted there, or two disks can have swapped their numbers. What goes can be made again.
+pub(super) fn is_deleted(path: &Path, device: Option<u64>) -> bool {
+    let is_not_found = |err: &io::Error| err.kind() == io::ErrorKind::NotFound;
+    let is_missing = || path.symlink_metadata().is_err_and(|err| is_not_found(&err));
+    if device.is_none() || !path.is_absolute() || !is_missing() {
+        return false;
+    }
+    let mut around = path.ancestors().skip(1).map(Path::metadata);
+    match around.find(|meta| !meta.as_ref().is_err_and(is_not_found)) {
+        // Again, as the disk can have come back in between.
+        Some(Ok(left)) => Some(left.dev()) == device && is_missing(),
+        _ => false,
+    }
+}
+
 /// What a local build was made from, for its cleanup only. The time of the file is that of
 /// the last use. See [super::output::builds]. It has a path of this computer, so nothing
 /// else may take it over, such as a lock or a receipt.
@@ -476,15 +495,13 @@ impl Origin {
     /// Whether the project's folder was deleted, moved or renamed. If its disk may only be
     /// missing for now, it is not.
     pub(super) fn is_gone(&self) -> bool {
-        let project = Path::new(&self.project);
-        let (true, Some(parent)) = (project.is_absolute(), project.parent()) else {
-            return false;
-        };
-        // Any other error doesn't say so.
-        if !(project.symlink_metadata()).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
-            return false;
-        }
-        is_there(parent, self.device)
+        is_deleted(Path::new(&self.project), self.device)
+    }
+
+    /// Whether the project's folder isn't there, for whatever reason.
+    pub(super) fn is_missing(&self) -> bool {
+        let meta = Path::new(&self.project).symlink_metadata();
+        meta.is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
     }
 
     /// `None` without a record, as mise 2026.12.21 and older made none. A damaged one is an error.

@@ -309,6 +309,7 @@ pub(crate) async fn download_file(
     let options = DownloadOptions {
         max_bytes,
         max_retries: github::release_asset_from_url(url).map(|_| github::BROWSER_ASSET_MAX_RETRIES),
+        ..Default::default()
     };
     let reason = match HTTP
         .download_file_linked_with_options(url, dest, &headers_for(url)?, pin, pr, options)

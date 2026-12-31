@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+
+# `mise nix store gc --now` frees what the flake shell of a deleted project used, and nothing
+# that another project needs.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: a flake shell needs a working Bubblewrap sandbox"
+  exit 0
+fi
+# Only mise's own root is cleaned, and that needs a short path.
+nix_tmp=$(mktemp -d /tmp/mn.XXXXXX)
+trap 'chmod -R u+w "$nix_tmp" && rm -rf "$nix_tmp"' EXIT
+export HOME="$nix_tmp/h" MISE_DATA_DIR="$nix_tmp/h/data"
+export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="$nix_tmp" MISE_NIX_AUTO_GC=0
+unset MISE_NIX_ROOT
+mkdir -p "$MISE_DATA_DIR"
+chmod 700 "$HOME" "$MISE_DATA_DIR"
+runtime="$HOME/.mpkg/runtime"
+
+project() {
+  mkdir "$nix_tmp/$1"
+  cd "$nix_tmp/$1" || exit
+  # shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+  source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+  printf '[flake]\nshell = "%s"\n' "$2" >mise.toml
+  assert_succeed "mise install"
+}
+project signed default
+project built local
+project kept ci
+assert "mise x -- hello" "Hello, world!"
+
+# How many copies of jq (only for `signed`) and hello (for `kept`) there are as downloaded and
+# for shells. With a long path, as here on macOS, shells don't share them in `i`.
+stored() { find "$runtime/store" -path "*/bin/$1" -type f | wc -l | tr -d ' '; }
+used() { find "$runtime/i" "$runtime/l" -path "*/bin/$1" -type f | wc -l | tr -d ' '; }
+export -f stored used
+export runtime
+assert_not "stored jq" "0"
+assert_not "used jq" "0"
+assert "stored hello" "1"
+assert "used hello" "1"
+
+cd "$nix_tmp/kept" || exit
+# As long as the projects are there, all that is unused are copies of their own files.
+assert_contains "mise nix store gc --now --dry-run 2>&1" "[dryrun] 0 flake shells and 2 packages"
+rm -rf "$nix_tmp/signed" "$nix_tmp/built"
+# Not at once without --now.
+assert_not_contains "mise nix store gc --dry-run 2>&1" "flake shell"
+assert_not_contains "mise nix store gc 2>&1" "flake shell"
+listed=$(mise nix store gc --now --dry-run 2>&1) || fail "$listed"
+assert_contains "echo '$listed'" "as its flake is gone"
+assert_contains "echo '$listed'" "[dryrun] 2 flake shells and"
+assert_not "stored jq" "0"
+
+assert_contains "mise nix store gc --now 2>&1" "removed 2 flake shells and"
+assert "stored jq" "0"
+assert "used jq" "0"
+assert "stored hello" "1"
+assert "used hello" "1"
+assert "find '$runtime/local' -mindepth 1 -maxdepth 1 | wc -l | tr -d ' '" "0"
+assert "find '$runtime/l' -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' '" "1"
+assert_succeed "test \$(find '$runtime/l' -name '.mise-pkg-fingerprint-*' | wc -l) -le 1"
+assert "mise x -- hello" "Hello, world!"
+# What was downloaded for it is still complete.
+chmod -R u+w "$runtime/l" "$runtime/i"
+rm -rf "$runtime/l" "$runtime/i" "$runtime/shells"
+assert_succeed "MISE_OFFLINE=1 mise install"
+assert "MISE_OFFLINE=1 mise x -- hello" "Hello, world!"
+
+# A project that comes back downloads its shell again.
+project signed default
+assert "mise x -- jq --version" "jq-1.8.2"
+
+# A shell that commands only use again, as they prepared it, counts as used, also for its downloads
+# and after `mise install` has removed the record of it.
+rm -rf "$nix_tmp/kept"
+# That project had the same shell, and its record says when it was used.
+assert_succeed "mise nix store gc --now"
+assert "stored hello" "0"
+assert "mise x --flake=.#ci -- hello" "Hello, world!"
+long_ago() { touch -t 202001010000 "$runtime"/l/*.id "$runtime"/*.json "$runtime/.receipts-since"; }
+# That of the last command.
+record=$(find "$runtime/shells" -name "*.command.json" -exec ls -t {} + | head -n 1)
+long_ago
+touch -t "$(date -d '6 days ago' +%Y%m%d%H%M 2>/dev/null || date -v-6d +%Y%m%d%H%M)" "$record"
+assert "MISE_OFFLINE=1 mise x --flake=.#ci -- hello" "Hello, world!"
+assert "find '$record' -mtime -1" "$record"
+long_ago
+assert_succeed "mise install"
+assert_fail "test -e '$record'"
+assert_not_contains "mise nix store gc 2>&1" "flake shell"
+assert "stored hello" "1"
+assert "used hello" "1"
+assert "MISE_OFFLINE=1 mise x --flake=.#ci -- hello" "Hello, world!"

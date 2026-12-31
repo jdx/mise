@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# nixpkgs has `null` for some packages on a platform that lacks them, as fuse2fs on macOS. The
+# others are locked, but only if nixpkgs really says so.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64*) other=macos-arm64 system=aarch64-darwin called=macOS there="MISE_OS=macos MISE_ARCH=arm64" ;;
+  linux-arm64* | macos-arm64) other=linux-x64 system=x86_64-linux called="Linux on x64" there="MISE_OS=linux MISE_ARCH=x64" ;;
+  *) exit 0 ;;
+esac
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_LOCKFILE_MODE=generate MISE_NIX_INDEX=nixpkgs
+# Nothing here needs a network.
+export HTTPS_PROXY="http://127.0.0.1:1" https_proxy="http://127.0.0.1:1"
+unset NO_PROXY no_proxy
+# The sandbox name is part of the path, which must be short on macOS.
+MISE_NIX_ROOT=$(dirname "$HOME")/n
+export MISE_NIX_ROOT
+
+# nixpkgs EXPRESSION: what `sample` is on the other platform.
+nixpkgs() {
+  export MISE_NIXPKGS_NAR="$PWD/${#1}.nar"
+  MISE_NIXPKGS_NAR_HASH="$(
+    python3 - "$MISE_NIXPKGS_NAR" "$system" "$1" <<'PY'
+import base64, hashlib, sys
+from pathlib import Path
+
+path, other, expression = sys.argv[1:]
+module = f"""{{ system, ... }}: rec {{
+  package = derivation {{
+    inherit system;
+    name = "sample";
+    builder = "/unused";
+  }} // {{
+    version = "1.0";
+    meta.mainProgram = "sample";
+  }};
+  sample = if system == "{other}" then {expression} else package;
+  nowhere = null;
+}}"""
+nar = bytearray()
+for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
+              "default.nix", "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
+    data = token.encode()
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+Path(path).write_bytes(nar)
+print("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+  )"
+  export MISE_NIXPKGS_NAR_HASH
+}
+request() {
+  printf '[tools]\n"nix:%s" = "%s"\n' "$1" "$2" >mise.toml
+  rm -f mise.lock
+}
+# not_locked COMMAND REASON
+not_locked() {
+  assert_fail_contains "$1" "$2"
+  assert_not_contains "$1 2>&1 || true" "$message"
+  assert_fail "test -e mise.lock"
+}
+lock="mise lock --platform $MISE_PLATFORM,$other"
+message="nix:sample@1.0 is not available for $other: pinned nixpkgs does not provide it there"
+
+nixpkgs null
+for mode in generate merge; do
+  for version in latest 1.0; do
+    request sample "$version"
+    assert_contains "MISE_LOCKFILE_MODE=$mode $lock 2>&1" "$message"
+    assert "grep -c '^nix_record = ' mise.lock" "1"
+    assert_contains "cat mise.lock" "platforms.$MISE_PLATFORM\"]"
+    assert_contains "cat mise.lock" "unsupported_platforms = [\"$other\"]"
+  done
+done
+assert_succeed "mise lock --check"
+cp mise.lock without.lock
+
+# There, it is an error that names the tool and the platform, and always one in locked mode.
+assert_fail_contains "$there mise install nix:sample@1.0" "nix:sample is not available for $called"
+assert_fail_contains "$there mise latest nix:sample" "nix:sample is not available for $called"
+recorded="nix:sample@1.0 is not available for $other, as the lockfile records (--locked mode)"
+assert_fail_contains "$there mise install --locked" "$recorded"
+assert_fail_contains "$there mise install --locked" "skip $other with the tool's \`os\` option"
+assert_not_contains "$there mise install --locked 2>&1 || true" "mise lock"
+assert_fail_contains "mise lock --check --platform $other" "$recorded"
+assert_succeed "cmp without.lock mise.lock"
+# If the lockfile doesn't say that, mise names the command that finds out.
+sed '/^unsupported_platforms/d' without.lock >mise.lock
+cp mise.lock silent.lock
+add="mise lock --platform $other"
+no_entry="has no entry for nix:sample@1.0 on $other (--locked mode)"
+for command in "mise install --locked" "mise install --locked nix:sample" "MISE_LOCKED=1 mise install"; do
+  assert_fail_contains "$there $command" "~/workdir/mise.lock $no_entry"
+  assert_fail_contains "$there $command" "hint: Run \`$add\` to add it"
+done
+assert_succeed "cmp silent.lock mise.lock"
+# nixpkgs doesn't have it there. The command says so and records it.
+assert_contains "$there $add 2>&1" "$message"
+assert_fail_contains "$there mise install --locked" "$recorded"
+
+# Other problems don't mean that there is no package: a nixpkgs with a wrong hash, one that is not
+# there, a hosted index that can't be reached, and an evaluation that fails.
+request sample 1.0
+not_locked "MISE_NIXPKGS_NAR_HASH=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= $lock" "source NAR SHA-256 mismatch"
+not_locked "MISE_NIXPKGS_NAR=$PWD/none.nar $lock" "No such file or directory"
+not_locked "MISE_STATE_DIR=$PWD/state env -u MISE_NIX_INDEX $lock" "hosted Nix index unavailable"
+nixpkgs 'package // { type = null; }'
+not_locked "$lock" "mise could not find out whether nixpkgs has it for $other"
+# Nor can a package that no platform has be locked.
+request nowhere latest
+not_locked "$lock" "nix:nowhere is not available for"
+
+# Once nixpkgs has it there, it is locked there too.
+nixpkgs package
+request sample 1.0
+cp without.lock mise.lock
+assert_succeed "$lock"
+assert "grep -c '^nix_record = ' mise.lock" "2"
+assert_not_contains "cat mise.lock" "unsupported_platforms"
+
+# That command also adds an entry that is only missing, on that platform and in locked mode, and
+# keeps the locked version of a request for the latest one.
+added() { # LOCKFILE COMMAND
+  assert_succeed "$2 --platform $MISE_PLATFORM"
+  assert "grep -c '^nix_record = ' $1" "1"
+  assert_not_contains "cat $1" "$other"
+  assert_fail_contains "$there mise install --locked" "$1 $no_entry"
+  assert_fail_contains "$there mise install --locked" "hint: Run \`$2 --platform $other\` to add it"
+  assert_succeed "$there MISE_LOCKED=1 $2 --platform $other"
+  assert_contains "cat $1" "platforms.$other\"]"
+  assert "grep -c '^nix_record = ' $1" "2"
+  assert "grep '^version = ' $1" 'version = "1.0"'
+  # The entry is enough. Only the real platform can install it.
+  assert_fail_contains "$there mise install --locked --dry-run" "requires a matching native host"
+}
+request sample latest
+added "~/workdir/mise.lock" "mise lock"
+mv mise.toml mise.local.toml
+rm mise.lock
+added "~/workdir/mise.local.lock" "mise lock"
+mkdir -p "$MISE_CONFIG_DIR"
+mv mise.local.toml "$MISE_CONFIG_DIR/config.toml"
+rm mise.local.lock
+added "~/.config/mise/mise.lock" "mise lock --global"
+rm "$MISE_CONFIG_DIR/config.toml" "$MISE_CONFIG_DIR/mise.lock"
+
+# The command also works after `-C` and `-E`, which it repeats.
+mkdir "a project"
+printf '[tools]\n"nix:sample" = "latest"\n' >"a project/mise.ci.toml"
+dir=$(cd "a project" && pwd -P) args="lock --platform $other"
+assert_succeed "mise -C 'a project' -E ci lock --platform $MISE_PLATFORM"
+assert_fail_contains "$there mise -C 'a project' -E ci install --locked" "a project/mise.ci.lock $no_entry"
+assert_fail_contains "$there mise -C 'a project' -E ci install --locked" "Run \`mise -C '$dir' -E ci $args\`"
+assert_fail_contains "cd 'a project' && $there mise -E ci install --locked" "Run \`mise -E ci $args\`"
+assert_fail_contains "cd 'a project' && $there MISE_ENV=ci mise install --locked" "Run \`mise $args\`"
+hint=$(eval "$there mise -C 'a project' -E ci install --locked" 2>&1 | sed -n 's/.*Run `\(.*\)` to add it.*/\1/p' || true)
+assert_succeed "$there $hint"
+assert_contains "cat 'a project/mise.ci.lock'" "platforms.$other\"]"
