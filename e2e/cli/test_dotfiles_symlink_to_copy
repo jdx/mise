@@ -82,6 +82,19 @@ for mode in copy symlink-each; do
 done
 entry copy
 
+# a source that cannot be read leaves the link, which still shows the other files
+if [[ "$(id -u)" != 0 ]]; then
+  reset
+  ln -s "$PWD/tree" "$HOME/out"
+  chmod 000 tree/config
+  assert_fail "mise dot apply --yes" "tree/config"
+  assert "readlink ~/out" "$PWD/tree"
+  assert "cat ~/out/sub/f" "nested"
+  chmod 644 tree/config
+  assert_succeed "mise dot apply --yes"
+  assert_fail "test -L ~/out"
+fi
+
 # unapply before the apply does not reach through the link
 reset
 ln -s "$PWD/tree" "$HOME/out"

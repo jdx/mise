@@ -4085,6 +4085,18 @@ fn check_symlink_each(req: &FileRequest) -> Result<FileState> {
     }
 }
 
+/// An error when a file the directory copy `req` places cannot be opened.
+/// Asked before a link is replaced with a directory: the link shows the
+/// application its files, which a copy that then fails would not.
+fn ensure_sources_copyable(req: &FileRequest) -> Result<()> {
+    for (source, target) in walk_source_files(req)? {
+        if copy_kind(req, &source)? == CopyKind::Content {
+            CopySource::open(&source, &target)?;
+        }
+    }
+    Ok(())
+}
+
 fn check_copy(source: &Path, target: &Path) -> Result<FileState> {
     check_content(target, &file::read(source)?)
 }
@@ -4094,6 +4106,7 @@ fn check_copy(source: &Path, target: &Path) -> Result<FileState> {
 /// symlink-each
 fn check_copy_dir(req: &FileRequest) -> Result<FileState> {
     if let Some(link) = outgrown_links(req)?.first() {
+        ensure_sources_copyable(req)?;
         return Ok(FileState::Differs(outgrown_reason(link)));
     }
     if !req.target.exists() {
@@ -7936,7 +7949,12 @@ fn execute_layer(
                     .and_then(|()| unfold_source_links(req, written)),
                 FileMode::Absent => Ok(()),
                 _ if removes_target(req, rendered.as_deref()) => Ok(()),
-                _ => outgrown_links(req).and_then(|links| unfold_links(links, written)),
+                _ => outgrown_links(req).and_then(|links| {
+                    if !links.is_empty() && shares_target(req) {
+                        ensure_sources_copyable(req)?;
+                    }
+                    unfold_links(links, written)
+                }),
             };
             let unfolded = written[unfolded..].to_vec();
             if records_created_dirs(req) {
