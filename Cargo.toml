@@ -155,10 +155,10 @@ mise-tls = { path = "crates/mise-tls", version = "0.1", default-features = false
 mise-settings = { path = "crates/mise-settings", version = "2026" }
 mise-daemons = { path = "crates/mise-daemons", version = "0.1" }
 mise-lsp = { path = "crates/mise-lsp", version = "0.1" }
-jdix-lib = { version = "1.12", default-features = false }
-jdix-conda = "1.12"
-jdix-core = "1.12"
-jdix-env = "1.12"
+jdix-lib = { version = "1.13", default-features = false }
+jdix-conda = "1.13"
+jdix-core = "1.13"
+jdix-env = "1.13"
 mise-oci = { path = "crates/mise-oci", version = "0.1" }
 mise-system = { path = "crates/mise-system", version = "0.1" }
 mise-config = { path = "crates/mise-config", version = "0.1" }
@@ -327,11 +327,11 @@ zipsign-api = { version = "0.3", optional = true }
 mimalloc = { version = "0.1", features = ["no_thp"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-jdix-index = { version = "1.12", optional = true }
-jdix-nix-build = { version = "1.12", optional = true, default-features = false }
-jdix-nix-eval = { version = "1.12", optional = true }
-jdix-relocate = { version = "1.12", optional = true }
-jdix-store = { version = "1.12", optional = true }
+jdix-index = { version = "1.13", optional = true }
+jdix-nix-build = { version = "1.13", optional = true, default-features = false }
+jdix-nix-eval = { version = "1.13", optional = true }
+jdix-relocate = { version = "1.13", optional = true }
+jdix-store = { version = "1.13", optional = true }
 rustix = { version = "1", features = ["fs", "process", "termios"] }
 tokio-util = { version = "0.7", features = ["io-util"] }
 
