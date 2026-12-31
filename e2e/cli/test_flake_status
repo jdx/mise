@@ -41,6 +41,30 @@ flake = '''{ outputs = { self }: {
 '''
 open("flake.nix", "w").write(flake % digest)
 LABEL = "evaluating the default package"
+
+# A nixpkgs in which looking up a tool takes much longer than this test.
+module = """{ system, ... }: let
+  numbers = builtins.genList (n: n);
+  text = builtins.foldl' (text: _: text + text) "0123456789abcdef" (numbers 14);
+  search = _: builtins.stringLength (builtins.replaceStrings [ "zz" "yy" "xx" ] [ "a" "b" "c" ] text);
+in {
+  slow = derivation { inherit system; name = "slow"; builder = "/unused"; } // {
+    meta.mainProgram = "slow";
+    version = builtins.foldl' (version: n: builtins.seq (search n) version) "1.0.0" (numbers 100000);
+  };
+}"""
+nar = b""
+for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name", "default.nix",
+              "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
+    data = token.encode()
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+open("../nixpkgs.nar", "wb").write(nar)
+NIXPKGS = {
+    "MISE_OFFLINE": "1",
+    "MISE_NIX_INDEX": "nixpkgs",
+    "MISE_NIXPKGS_NAR": os.path.abspath("../nixpkgs.nar"),
+    "MISE_NIXPKGS_NAR_HASH": "sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode(),
+}
 HEIGHT, WIDTH = 40, 120
 ESCAPE = re.compile(r"\x1b\[([0-9;?]*)([a-zA-Z])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[=>78]")
 
@@ -81,13 +105,17 @@ def screen(text):
     return "\n".join("".join(row).rstrip() for row in rows).strip()
 
 
-def run(name, *flags, tty=True, answer=content, interrupt=False):
-    """Hold the file back until the line shows, or for a while if it must not."""
+def run(name, *flags, tty=True, answer=content, interrupt=False, lookup=False, command=("nix", "eval", "path:.")):
+    """Hold the file back until the line shows, or for a while if it must not. Or look up a tool."""
     env = dict(os.environ, MISE_CACHE_DIR=os.path.abspath(f"../cache-{name}"))
     read, write = pty.openpty() if tty else os.pipe()
     if tty:
         fcntl.ioctl(write, termios.TIOCSWINSZ, struct.pack("HHHH", HEIGHT, WIDTH, 0, 0))
-    command = ["mise", *flags, "nix", "eval", "path:."]
+    command = ["mise", *flags, *command]
+    label, pipe = LABEL, None
+    if lookup:
+        command, label = ["mise", "latest", "nix:slow"], "evaluating nixpkgs"
+        env.update(NIXPKGS)
     proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=write, env=env)
     os.close(write)
     errors, answered, opened = b"", False, None
@@ -104,14 +132,16 @@ def run(name, *flags, tty=True, answer=content, interrupt=False):
                 errors += chunk
             if answered:
                 continue
-            if opened is None:
+            if opened is None and lookup:
+                opened = time.monotonic()
+            elif opened is None:
                 try:
                     # This fails until mise has opened the file.
                     pipe = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
                     opened = time.monotonic()
                 except OSError:
                     continue
-            if LABEL.encode() in errors or time.monotonic() - opened > 1.5:
+            if label.encode() in errors or time.monotonic() - opened > (30 if lookup else 1.5):
                 answered = True
                 if interrupt:
                     proc.send_signal(signal.SIGINT)
@@ -119,7 +149,7 @@ def run(name, *flags, tty=True, answer=content, interrupt=False):
                     os.write(pipe, answer)
                     os.close(pipe)
         code = proc.wait(timeout=10)
-        if interrupt:
+        if interrupt and pipe is not None:
             os.close(pipe)
     finally:
         if proc.poll() is None:
@@ -144,6 +174,28 @@ assert "SHA-256" in screen(errors) and LABEL + " " not in screen(errors), screen
 code, out, errors = run("interrupt", interrupt=True)
 assert code == 130 and LABEL in errors, (code, errors)
 assert LABEL not in screen(errors), screen(errors)
+
+# mise doesn't wait for the lookup, which goes on until mise exits.
+code, out, errors = run("lookup", interrupt=True, lookup=True)
+assert code == 130 and "evaluating nixpkgs" in errors, (code, errors)
+assert screen(errors) == "", screen(errors)
+
+# Tasks that one task starts at the same time write to the terminal, so there is no line while
+# one of them prepares the shell of its folder.
+os.mkdir("sub")
+open("sub/flake.nix", "w").write(open("flake.nix").read().replace("packages = ", "devShells = "))
+open("sub/flake.lock", "w").write(open("flake.lock").read())
+open("sub/mise.toml", "w").write('[flake]\nshell = "default"\n[tasks.wait]\nrun = "true"\n')
+open("mise.toml", "w").write("""monorepo_root = true
+[monorepo]
+config_roots = ["sub"]
+[tasks]
+both.run = [{ tasks = ["//sub:wait", "//:write"] }]
+write = "echo written"
+""")
+_, _, errors = run("group", command=("run", "//:both"))
+assert "evaluating dev shell" not in errors, errors
+os.remove("mise.toml")
 
 # No line without a terminal, unless it takes long, nor if the user wants none.
 assert run("pipe", tty=False)[2] == ""

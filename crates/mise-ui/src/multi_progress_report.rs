@@ -225,7 +225,7 @@ impl MultiProgressReport {
     /// Serialize append-only snapshots with prompt ownership. Holding this lock
     /// through the write prevents a prompt from starting between the check and
     /// the heartbeat's output.
-    pub(crate) fn with_progress_unpaused(&self, render: impl FnOnce()) {
+    pub fn with_progress_unpaused(&self, render: impl FnOnce()) {
         let state = self.pause_state.lock().unwrap();
         if state.count == 0 {
             render();

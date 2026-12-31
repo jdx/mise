@@ -11,7 +11,7 @@ use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::{SingleReport, StatusLine};
 use crate::ui::resolve_progress;
 use jdix_core::progress::{Event, Sink, Task, TaskId, Unit, current, scoped};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -37,6 +37,8 @@ static SHARED_TERMINAL: AtomicBool = AtomicBool::new(false);
 
 /// Draw no status line from now on, since tasks that run at the same time write to the terminal.
 pub fn share_terminal() {
+    // Questions of the tasks only stop the output of a report that is there already.
+    MultiProgressReport::get();
     SHARED_TERMINAL.store(true, Ordering::Relaxed);
 }
 
@@ -207,8 +209,8 @@ struct State {
     view: View,
     /// What runs now, the latest last.
     phases: Vec<Phase>,
-    /// Downloads that run now. Their bytes count for the phase that is shown.
-    downloads: HashSet<TaskId>,
+    /// Downloads that run now, each with the task that it is a part of.
+    downloads: HashMap<TaskId, Option<TaskId>>,
     /// When the first of all phases started, and the first of those since something else ran.
     started: Option<Instant>,
     busy_since: Option<Instant>,
@@ -230,7 +232,7 @@ impl State {
         Self {
             view,
             phases: vec![],
-            downloads: HashSet::new(),
+            downloads: HashMap::new(),
             started: None,
             busy_since: None,
             is_shown: false,
@@ -242,10 +244,11 @@ impl State {
         match event {
             Event::Start {
                 id,
+                parent,
                 unit: Unit::Bytes,
                 ..
             } => {
-                self.downloads.insert(*id);
+                self.downloads.insert(*id, *parent);
             }
             Event::Start {
                 id, label, total, ..
@@ -267,8 +270,8 @@ impl State {
                     phase.total = Some(*total);
                 }
             }
-            Event::Advance { id, by } if self.downloads.contains(id) => {
-                if let Some(phase) = self.phases.last_mut() {
+            Event::Advance { id, by } if self.downloads.contains_key(id) => {
+                if let Some(phase) = self.downloading(self.downloads[id]) {
                     phase.bytes += by;
                 }
             }
@@ -277,7 +280,7 @@ impl State {
                     phase.done += by;
                 }
             }
-            Event::Finish { id, .. } if !self.downloads.remove(id) => {
+            Event::Finish { id, .. } if self.downloads.remove(id).is_none() => {
                 self.phases.retain(|phase| phase.id != *id);
                 if self.phases.is_empty() {
                     self.clear();
@@ -285,6 +288,15 @@ impl State {
             }
             _ => {}
         }
+    }
+
+    /// The phase that a download belongs to: its parent, or the latest that can download. A build
+    /// can't, and it can run next to downloads.
+    fn downloading(&mut self, parent: Option<TaskId>) -> Option<&mut Phase> {
+        let of_parent = |phase: &Phase| Some(phase.id) == parent && !phase.is_build();
+        let at = (self.phases.iter().position(of_parent))
+            .or_else(|| self.phases.iter().rposition(|phase| !phase.is_build()))?;
+        self.phases.get_mut(at)
     }
 
     /// Nothing runs any more. This returns once the line is off the screen.
@@ -304,6 +316,10 @@ impl State {
     }
 
     fn tick(&mut self, now: Instant) {
+        // Ctrl-C leaves the work alone while mise exits, and nothing would remove the line then.
+        if mise_util::wind_down::requested() {
+            return self.clear();
+        }
         let (Some(phase), Some(started), Some(since)) =
             (self.phases.last(), self.started, self.busy_since)
         else {
@@ -331,13 +347,17 @@ impl State {
             }
             View::Text(next, wait) => {
                 let elapsed = now.duration_since(started);
-                if elapsed >= *next && may_show() {
+                if elapsed < *next || !may_show() {
+                    return;
+                }
+                // Not into an open question. The line then comes after the answer.
+                MultiProgressReport::get().with_progress_unpaused(|| {
                     (*next, *wait) = after(elapsed, *wait);
                     // A build has such lines of its own.
                     if !self.phases.iter().any(Phase::is_build) {
                         info!("still {text}");
                     }
-                }
+                });
             }
             View::Row {
                 row,
@@ -448,11 +468,12 @@ mod tests {
     }
 
     #[derive(Debug, Default)]
-    struct Row(Mutex<Vec<String>>);
+    struct Row(Mutex<Vec<String>>, Condvar);
 
     impl SingleReport for Row {
         fn set_message(&self, message: String) {
             self.0.lock().unwrap().push(message);
+            self.1.notify_all();
         }
         fn set_detail(&self, detail: String) {
             self.0.lock().unwrap().push(format!("↳ {detail}"));
@@ -534,6 +555,48 @@ mod tests {
     }
 
     #[test]
+    fn a_build_downloads_nothing() {
+        let part_of = |parent| Event::Start {
+            id: TaskId(9),
+            parent,
+            label: "downloading".into(),
+            unit: Unit::Bytes,
+            total: None,
+        };
+        // Whether jdix says what it belongs to, says that it is the build, or doesn't know.
+        for parent in [Some(TaskId(2)), Some(TaskId(3)), None] {
+            let events = [
+                start(1, "preparing the package", None),
+                start(2, "fetching flake inputs", None),
+                start(3, "building x", None),
+                part_of(parent),
+                advance(9, 2_000_000),
+                finish(3),
+            ];
+            let expected = [
+                "preparing the package",
+                "reading flake inputs",
+                "building x",
+                "downloading flake inputs",
+                "↳ 2 MB",
+            ];
+            assert_eq!(seen(true, &events), expected, "{parent:?}");
+        }
+        // Of two phases, the parent gets the bytes.
+        let events = [
+            start(1, "fetching flake inputs", None),
+            start(2, "looking up store paths", None),
+            part_of(Some(TaskId(1))),
+            advance(9, 2_000_000),
+        ];
+        let expected = [
+            "reading flake inputs",
+            "looking up packages in the Nix cache",
+        ];
+        assert_eq!(seen(true, &events), expected);
+    }
+
+    #[test]
     fn a_label_cannot_control_the_terminal() {
         let events = [start(1, "evaluating \u{1b}[2Jx\u{7}", None)];
         assert_eq!(seen(true, &events), ["evaluating x"]);
@@ -556,6 +619,25 @@ mod tests {
     }
 
     #[test]
+    fn a_line_without_a_terminal_waits_until_a_question_is_answered() {
+        let report = MultiProgressReport::get();
+        let mut state = State::new(View::Text(FIRST_WAIT, FIRST_WAIT * 2));
+        let started = Instant::now();
+        state.event(&start(1, "reading the flake", None), started);
+        let next = |state: &State| match state.view {
+            View::Text(next, _) => next,
+            _ => unreachable!(),
+        };
+        let question = report.pause_progress();
+        state.tick(started + FIRST_WAIT * 2);
+        assert_eq!(next(&state), FIRST_WAIT);
+        drop(question);
+        state.tick(started + FIRST_WAIT * 2);
+        assert_eq!(next(&state), FIRST_WAIT * 4);
+        state.clear();
+    }
+
+    #[test]
     fn work_ends_the_status_and_keeps_its_result() {
         let row = Arc::new(Row::default());
         let result = shown_in(row.clone(), || {
@@ -564,7 +646,14 @@ mod tests {
             let mut text = String::new();
             body.read_to_string(&mut text).unwrap();
             // The work can start another status, which would be a second line.
-            shown(|| std::thread::sleep(Duration::from_millis(300)));
+            shown(|| {
+                let shown = row.0.lock().unwrap();
+                let limit = Duration::from_secs(30);
+                drop(
+                    row.1
+                        .wait_timeout_while(shown, limit, |shown| shown.is_empty()),
+                );
+            });
             text
         });
         assert_eq!(result, "abc");
