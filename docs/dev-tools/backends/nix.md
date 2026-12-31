@@ -743,6 +743,9 @@ mise shell --unset --flake  # back to what the project selects
 - A task with `sources` does not run again just because the shell changed, as
   with a tool that `mise.lock` updates. Add `flake.nix` and `flake.lock` to its
   `sources` if its outputs depend on the shell.
+- In a Git project, a flake has a folder only while a tracked file in it exists.
+  Commands notice when you delete the last one or bring it back, even if the folder
+  itself stays. The prompt does not.
 - Commands and tasks with [sandbox](/sandboxing.html) restrictions run without
   the shell, with a warning.
 
