@@ -2084,6 +2084,9 @@ Show what would change without changing anything
 \fB\-y, \-\-yes\fR
 Skip the confirmation prompt
 .TP
+\fB\-\-prompt\-secrets\fR
+Prompt securely for missing bootstrap secret inputs
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBExamples:\fR
@@ -2112,6 +2115,9 @@ Output in JSON format
 .TP
 \fB\-\-missing\fR
 Exit with status 1 if any Compose project differs from the config (all are still listed)
+.TP
+\fB\-\-prompt\-secrets\fR
+Prompt securely for missing bootstrap secret inputs
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -4364,8 +4370,9 @@ mise bootstrap repos update ~/src/mise
 Inspect bootstrap secret inputs without revealing their values
 
 Secret inputs are values declared in `[bootstrap.secrets]` that file and
-dotfile templates read with `secret()`. mise reads them from environment
-variables, or prompts for missing ones with `\-\-prompt\-secrets`.
+dotfile templates read with `secret()`, and Compose projects list in
+`secrets`. mise reads them from environment variables or fnox, or prompts
+for missing ones with `\-\-prompt\-secrets`.
 .PP
 \fBUsage:\fR mise bootstrap secrets [OPTIONS] <COMMAND>
 .PP
@@ -10223,11 +10230,13 @@ The store path from the error, as /nix/store/... or in mise's store
 [experimental] Set up a /nix/store of your own, with no relocation
 
 mise keeps Nix objects in its own private store by default and needs no
-root. With a /nix/store that you own, flake commands keep inputs at their
-original paths, so macOS development shells run without copying or
-re\-signing their inputs. Installed `nix:` tools (`mise install nix:<tool>`)
-still use mise's private store. Setup prints each root command, asks, then
-runs it through sudo. Steps that are already done are skipped, so after an
+root. With a /nix/store that you own, `mise nix dev` uses inputs at their
+original paths, on macOS without copying or re\-signing them. Shells from
+`[flake]` or `\-\-flake` still run from a private copy. `mise nix build`,
+`mise nix run` (without `\-\-sandbox`) and installed `nix:` tools
+(`mise install nix:<tool>`) still use mise's private store. Setup prints
+each root command, asks, then runs it through sudo. Steps that are already
+done are skipped, so after an
 interruption, a reboot or a macOS update, run it again to finish. It refuses
 a /nix that belongs to a Nix installation or to someone else.
 

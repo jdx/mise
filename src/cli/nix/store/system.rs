@@ -9,11 +9,13 @@ const REOPEN: &str = "  then: reopen /nix/store, which an unfinished teardown cl
 /// [experimental] Set up a /nix/store of your own, with no relocation
 ///
 /// mise keeps Nix objects in its own private store by default and needs no
-/// root. With a /nix/store that you own, flake commands keep inputs at their
-/// original paths, so macOS development shells run without copying or
-/// re-signing their inputs. Installed `nix:` tools (`mise install nix:<tool>`)
-/// still use mise's private store. Setup prints each root command, asks, then
-/// runs it through sudo. Steps that are already done are skipped, so after an
+/// root. With a /nix/store that you own, `mise nix dev` uses inputs at their
+/// original paths, on macOS without copying or re-signing them. Shells from
+/// `[flake]` or `--flake` still run from a private copy. `mise nix build`,
+/// `mise nix run` (without `--sandbox`) and installed `nix:` tools
+/// (`mise install nix:<tool>`) still use mise's private store. Setup prints
+/// each root command, asks, then runs it through sudo. Steps that are already
+/// done are skipped, so after an
 /// interruption, a reboot or a macOS update, run it again to finish. It refuses
 /// a /nix that belongs to a Nix installation or to someone else.
 ///
@@ -40,6 +42,7 @@ impl Setup {
             if system::status().is_healthy() {
                 if !self.dry_run {
                     crate::backend::nix_flake::reopen_system_store()?;
+                    forget_lost_receipts();
                 } else if crate::backend::nix_flake::system_store_closed()? {
                     // A dry run never lifts the fence an unfinished
                     // teardown left.
@@ -75,6 +78,7 @@ impl Setup {
             bail!("{status}. {SETTING} is unchanged");
         }
         crate::backend::nix_flake::reopen_system_store()?;
+        forget_lost_receipts();
         if enable {
             crate::cli::settings::set(SETTING, "true", false, false, false)?;
         }
@@ -96,6 +100,13 @@ pub(super) struct Teardown {
     /// Print the plan without changing anything
     #[usage(long)]
     pub(super) dry_run: bool,
+}
+
+/// The store works without this, so setup goes on if it fails.
+fn forget_lost_receipts() {
+    if let Err(err) = crate::backend::nix_flake::forget_lost_receipts() {
+        warn!("could not remove the receipts of an earlier /nix/store: {err:#}");
+    }
 }
 
 impl Teardown {
@@ -139,6 +150,10 @@ impl Teardown {
         }
         // Never delete inputs a running command still uses.
         crate::backend::nix_flake::close_system_store()?;
+        // Setup keeps them if this is interrupted and leaves some packages.
+        if let Err(err) = crate::backend::nix_flake::forget_system_receipts() {
+            warn!("could not remove the receipts of /nix/store: {err:#}");
+        }
         run(&plan)?;
         if system::plan(Action::Teardown)?.is_done() {
             println!("The /nix/store mise set up is removed");
@@ -162,8 +177,8 @@ impl Status {
         let closed = crate::backend::nix_flake::system_store_closed()?;
         match (enabled, status.is_healthy(), closed) {
             (true, false, _) | (true, _, true) => warn!(
-                "{SETTING} is on but the store is not usable, so Nix commands fail. \
-                 Run `mise nix store setup` to finish it, or `mise settings unset {SETTING}`"
+                "{SETTING} is on but the store is not usable, so commands that use it, such as \
+                 `mise nix dev`, fail. Run `mise nix store setup` to finish it, or `mise settings unset {SETTING}`"
             ),
             (false, true, true) => info!(
                 "the store is closed by an unfinished teardown. \
