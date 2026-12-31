@@ -310,6 +310,8 @@ impl Doctor {
         if let Some(config) = &config {
             self.warnings
                 .extend(crate::secrets::doctor_warnings(config).await);
+            #[cfg(nix_store)]
+            self.analyze_flake_sandbox(config);
             match config.get_toolset().await {
                 Ok(toolset) => ts = Some(toolset),
                 Err(err) => self.errors.push(format!("failed to load toolset: {err:#}")),
@@ -722,6 +724,8 @@ impl Doctor {
         info::section("plugins", render_plugins())?;
         self.warnings
             .extend(crate::secrets::doctor_warnings(config).await);
+        #[cfg(nix_store)]
+        self.analyze_flake_sandbox(config);
 
         for backend in backend::list() {
             if let Some(plugin) = backend.plugin()
@@ -784,6 +788,15 @@ impl Doctor {
         Ok(())
     }
 
+    /// Whether the flake shell that this environment includes can run here. That doesn't depend on
+    /// the tools, which can fail to load.
+    #[cfg(nix_store)]
+    fn analyze_flake_sandbox(&mut self, config: &Config) {
+        if crate::flake::selection(config).is_some() {
+            self.warnings.extend(backend::nix_flake::sandbox_problem());
+        }
+    }
+
     /// The folders of mise's Nix store, if this config uses any. Only reads the disk.
     #[cfg(nix_store)]
     fn nix_stores(
@@ -791,9 +804,6 @@ impl Doctor {
         config: &Arc<Config>,
         ts: &Toolset,
     ) -> Vec<backend::nix_store_report::StoreReport> {
-        if crate::flake::wanted(config) {
-            self.warnings.extend(backend::nix_flake::sandbox_problem());
-        }
         let uses = backend::nix_store_report::Uses {
             tools: ts
                 .versions
