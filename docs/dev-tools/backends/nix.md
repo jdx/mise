@@ -1019,7 +1019,7 @@ Packages that `mise nix run` or `mise nix build` built in the same project aren'
 again for the shell, and the other way round. The same goes for the project's other
 shells. mise checks every file against its hash from the build first, and takes nothing
 that another version of mise built. Other projects and `nix:` tools with `build = true`
-build for themselves.
+build for themselves. So does a command with `--go-vendor`, but others can use what it built.
 
 `mise install --force` builds only the shell in `[flake]` again. A package that you run
 with `mise nix run` keeps its own finished build until you next change the project, and
@@ -1067,10 +1067,12 @@ mise exec --flake --hook -- mise run test
 
 The next command with the same `--flake` uses the shell again if nothing that it
 depends on changed. As with [`[flake]`](#project-flake), it then evaluates,
-downloads, and checks nothing except that you trust the project. With `--hook`,
+downloads, and checks nothing except that you trust the project. A flake that depends
+on its whole folder or its Git revision is still evaluated each time, but if that
+gives the same shell, mise uses it as it is. With `--hook`,
 every command prepares the shell. What `--flake` prepares changes nothing for the
 project's `[flake]` or your prompt. It is kept until its flake is gone or no command
-used it for 7 days, and it makes room for the shells of `[flake]` first. If a
+used it for about 7 days, and it makes room for the shells of `[flake]` first. If a
 program of it stopped working, run `mise install` in the project, or in one whose
 `[flake]` selects a shell of that flake. The next command then checks all of the shell's files, unless the install did.
 

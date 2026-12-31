@@ -361,6 +361,7 @@ impl Install {
                     // A postinstall hook can have changed the config, which was
                     // then read again.
                     let current = Config::get().await.unwrap_or_else(|_| config.clone());
+                    super::flake_args::forget_commands_of_selected(&current);
                     Box::pin(super::flake_args::install(&current, false, self.force)).await?;
                     if idle {
                         info!("{ALL_INSTALLED}");

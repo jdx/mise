@@ -954,6 +954,9 @@ pub(super) struct Records {
     pub(super) kept: BTreeMap<(usize, String), KeptFor>,
     /// Those that only the records of deleted flakes name.
     pub(super) gone: BTreeSet<(usize, String)>,
+    /// When a record that keeps nothing any more says that its shell was last used. With `clean`,
+    /// [super::slots::note_use] has noted that too.
+    pub(super) last_used: BTreeMap<(usize, String), SystemTime>,
     /// Why one can't be read. It may keep any slot that has no [Self::proof] against that.
     unreadable: Option<String>,
     /// Identifies all those records as they are now. `None` if that isn't possible.
@@ -1108,8 +1111,15 @@ pub(super) fn records(runtime: &Path, clean: bool) -> Records {
                         continue;
                     }
                 };
-                if clean && let Ok(used) = path.metadata().and_then(|meta| meta.modified()) {
-                    super::slots::note_use(runtime, last.slot, &last.drv, used);
+                if let Ok(used) = path.metadata().and_then(|meta| meta.modified()) {
+                    if clean {
+                        super::slots::note_use(runtime, last.slot, &last.drv, used);
+                    }
+                    // As there, a time in the future counts as now.
+                    let used = used.min(SystemTime::now());
+                    let slot = (last.slot, last.drv.clone());
+                    let latest = found.last_used.entry(slot).or_insert(used);
+                    *latest = used.max(*latest);
                 }
                 // Until then it says why the slot can go.
                 let is_needed = last.is_gone()

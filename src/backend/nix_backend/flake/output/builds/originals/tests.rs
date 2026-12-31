@@ -174,6 +174,35 @@ fn others_go_after_seven_days_without_use() -> Result<()> {
 }
 
 #[test]
+fn a_dry_run_counts_the_last_use_that_only_a_shell_record_knows() -> Result<()> {
+    let fixture = Fixture::new();
+    let receipt = fixture.receipt("shell:/nix/store/a.drv", &[1, 2, 3, 4, 5]);
+    fixture.record("/nix/store/a.drv shared 7");
+    fs::remove_file(fixture.data.join("project/flake.nix"))?;
+    let runtime = fixture.root.join("runtime");
+    File::create(runtime.join(SINCE))?.set_modified(fixture.now - DAY * 20)?;
+    for (path, days) in [(&receipt, 10), (&runtime.join("shells/a.json"), 1)] {
+        let file = File::options().write(true).open(path)?;
+        file.set_modified(fixture.now - DAY * days)?;
+    }
+    let noted = receipt.metadata()?.modified()?;
+    let [dry, real] = [true, false].map(|dry_run| Pass::OnDemand {
+        dry_run,
+        now: false,
+    });
+    let later = fixture.now + DAY * 30;
+    // The packages themselves are new.
+    assert_eq!(fixture.collect(fixture.now, dry)?, 0);
+    assert_eq!(due(&fixture.root, fixture.now, dry)?.receipts.len(), 0);
+    assert_eq!(due(&fixture.root, later, dry)?.receipts.len(), 1);
+    assert_eq!(receipt.metadata()?.modified()?, noted);
+    assert_eq!(fixture.collect(fixture.now, real)?, 0);
+    assert!(receipt.exists() && receipt.metadata()?.modified()? > noted);
+    assert_eq!(fixture.collect(later, real)?, 5);
+    Ok(())
+}
+
+#[test]
 fn nothing_goes_if_a_receipt_or_a_marker_says_that_it_may_be_in_use() -> Result<()> {
     let fixture = Fixture::new();
     let damaged = fixture.receipt("shell:/nix/store/a.drv", &[1]);

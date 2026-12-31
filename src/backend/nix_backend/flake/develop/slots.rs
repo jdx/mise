@@ -739,14 +739,22 @@ pub(in super::super) fn remove_unused(
         if lock.try_lock().is_err() {
             continue;
         }
-        // Another command can have used or recorded it since.
-        let Some(used) = used(&slot)?.filter(|used| is_older(*used, grace)) else {
-            continue;
-        };
+        // Another command can have used or recorded it since. First the records, then the time:
+        // whoever drops a record notes its last use in the slot before, and needs no lock for it.
         let now = super::prepared::records(&root.join("runtime"), false).complete()?;
         if filled(&dir, now.kept).contains_key(&n) {
             continue;
         }
+        let mut used = used(&slot)?;
+        if dry_run {
+            // Without a dry run, the slot has these times by now.
+            let noted = now.last_used.into_iter();
+            let noted = noted.filter(|((of, drv), _)| *of == n && is_filled(root, n, drv));
+            used = used.map(|used| noted.map(|(_, time)| time).fold(used, SystemTime::max));
+        }
+        let Some(used) = used.filter(|used| is_older(*used, grace)) else {
+            continue;
+        };
         let is_gone = is_gone(n, &slot);
         if !is_gone && !is_older(used, DAY) {
             unused.recent += 1;
@@ -1427,6 +1435,76 @@ mod tests {
         let lock = open_lock(&root.path().join(SLOTS).join(format!("{n:02}.lock")))?;
         lock.lock()?;
         assert!(reuse(root.path(), n, "a").is_none());
+        Ok(())
+    }
+
+    /// `mise install` notes the use in the slot, then removes the record, without the slot's lock.
+    #[test]
+    fn a_use_noted_while_a_cleanup_reads_the_records_counts() -> jdx_err::Result<()> {
+        let root = root();
+        let runtime = root.path().join("runtime");
+        let (hold, inputs) = acquire(root.path(), wanted("a"), shell("a"))?;
+        let n = hold.slot();
+        drop(hold);
+        let dir = root.path().join(SLOTS);
+        let id = File::options()
+            .write(true)
+            .open(dir.join(format!("{n:02}.id")))?;
+        id.set_modified(SystemTime::now() - DAY * 3)?;
+        // The record of another project is a pipe, so this knows when the cleanup reads it.
+        let record = records(root.path()).join("b.json");
+        save(&record, n + 1, "b");
+        let text = fs::read(&record)?;
+        let pipe = |path: &Path| nix::unistd::mkfifo(path, nix::sys::stat::Mode::S_IRWXU);
+        let next = record.with_extension("next");
+        fs::remove_file(&record)?;
+        pipe(&record)?;
+        pipe(&next)?;
+        let unused = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Before it has the slot's lock.
+                let mut first = File::options().write(true).open(&record).unwrap();
+                fs::rename(&next, &record).unwrap();
+                io::Write::write_all(&mut first, &text).unwrap();
+                drop(first);
+                // With the lock.
+                let mut second = File::options().write(true).open(&record).unwrap();
+                let lock = open_lock(&dir.join(format!("{n:02}.lock"))).unwrap();
+                assert!(lock.try_lock_shared().is_err());
+                note_use(&runtime, n, "a", SystemTime::now());
+                io::Write::write_all(&mut second, &text).unwrap();
+            });
+            remove_unused(root.path(), SystemTime::now(), Duration::ZERO, false, None)
+        })?;
+        assert_eq!((unused.slots.len(), unused.recent), (0, 1));
+        assert!(inputs.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_dry_run_counts_the_last_use_that_only_a_record_knows() -> jdx_err::Result<()> {
+        let root = root();
+        let record = records(root.path()).join("a.json");
+        let (hold, inputs) = acquire(root.path(), wanted("a"), shell("a"))?;
+        let n = hold.slot();
+        drop(hold);
+        save(&record, n, "a");
+        fs::remove_file(record.with_extension("d").join("flake.nix"))?;
+        let id = root.path().join(SLOTS).join(format!("{n:02}.id"));
+        let now = SystemTime::now();
+        for (path, days) in [(&id, 10), (&record, 1)] {
+            let file = File::options().write(true).open(path)?;
+            file.set_modified(now - DAY * days)?;
+        }
+        let noted = id.metadata()?.modified()?;
+        let run = |now, dry_run| remove_unused(root.path(), now, DAY * 7, dry_run, None);
+        // Before the real one, which notes that use in the slot.
+        assert_eq!(run(now, true)?, Unused::default());
+        assert_eq!(run(now + DAY * 6, true)?.slots, [(inputs.clone(), true)]);
+        assert_eq!(id.metadata()?.modified()?, noted);
+        assert_eq!(run(now, false)?, Unused::default());
+        assert!(id.metadata()?.modified()? > noted && inputs.exists());
+        assert_eq!(run(now + DAY * 6, false)?.slots, [(inputs, true)]);
         Ok(())
     }
 
