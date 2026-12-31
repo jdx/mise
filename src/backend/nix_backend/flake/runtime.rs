@@ -108,7 +108,7 @@ pub(super) fn plan_options<'a>(
     inputs: Option<&'a jdix_nix_build::FetchedSources>,
 ) -> jdix_nix_build::PlanOptions<'a> {
     let options = jdix_nix_build::PlanOptions::new()
-        .with_fetches(fetched)
+        .with_fetches(fetched.sources())
         .with_fixed_builders();
     match inputs {
         Some(inputs) => options.with_inputs(inputs),

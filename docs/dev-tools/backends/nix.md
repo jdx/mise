@@ -1097,14 +1097,38 @@ checked against their pinned hash. For these builders:
   private modules, for example with `GOPRIVATE`, because it could send their
   names to public servers.
 
-To forbid local builds and only substitute from the signed cache (equivalent to
-Nix's `--max-jobs 0`), pass `--no-build` or set
+To forbid local builds and only install from the signed cache, pass `--no-build` or set
 [`nix.local_builds`](/dev-tools/backends/nix.html#nix.local_builds) to `false`:
 
 ```toml
 [settings]
 nix.local_builds = false
 ```
+
+mise then runs no builder, and doesn't download fixed outputs such as source
+tarballs that the cache lacks. It still downloads what it needs to evaluate a
+[trusted](#prepare-flake) flake, much like Nix with `--max-jobs 0`:
+
+- The inputs in `flake.lock`.
+- Sources that the flake's code pins by hash, for example with
+  `builtins.fetchTree`, `builtins.fetchTarball` or `builtins.fetchurl`.
+- Git repositories on github.com, gitlab.com, codeberg.org and git.sr.ht that it pins by a full
+  commit, with `builtins.fetchGit`. The commit ID, a SHA-1 hash, covers every file and submodule.
+  Git LFS files stay pointers. With `lfs = true`, mise refuses the source without a request.
+
+Unlike Nix, mise then refuses GitHub's archive of a commit without a `narHash`, as in
+`builtins.getFlake "github:owner/repo/<commit>"` or `builtins.fetchTree` with
+`type = "github"`, because it can't be checked against the commit. If an earlier run without
+this limit, in any project, has recorded the archive, mise uses that copy. To get the same
+commit from GitHub without a hash, use `builtins.fetchGit`.
+
+The flake's code chooses the hosts for these downloads, and its URLs can contain what it
+reads from the project. mise can check a source only after the download.
+Some commands, such as `mise exec`, `mise run` and `mise install`,
+[trust a project](/security.html#implicit-trust) with `[flake]` in its `mise.toml` themselves, and
+so do most mise commands that you type at a terminal. They download such sources even if you never
+ran `mise trust` there. [Paranoid mode](/paranoid.html#config) for `config` prevents this.
+To download nothing at all, use `MISE_OFFLINE=1`.
 
 Some flakes require explicit opt-in flags because they build generated evaluation
 inputs or fetch additional external sources:
