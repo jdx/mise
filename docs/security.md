@@ -343,8 +343,8 @@ repository with a mise config that command trusts the project and runs the hook.
 Without `--hook`, mise leaves out the variables it knows to run code, such as
 `BASH_ENV`, and variables a mise started in the shell decides trust by, such as
 `MISE_PARANOID`, `XDG_STATE_HOME` and `CI`. No list of such variables is complete.
-mise applies a variable it doesn't know, without a warning. Variables that belong to your own
-shell, such as `SHELL` and `SECONDS`, are never taken from the flake's
+mise applies a variable it doesn't know, without a warning. Variables that belong
+to your own shell, such as `SHELL` and `SECONDS`, are never taken from the flake's
 variables; only a hook you run can set them. The flake's programs still come
 first on `PATH`, and running one runs the flake's code. `PYTHONPATH` and four
 [other library paths](/dev-tools/backends/nix.html#flake-libraries) are set without

@@ -132,6 +132,8 @@ const LANGUAGE_STARTUP: &[&str] = &[
     "RHOME",
     // R runs the file at every start, even with `--vanilla`.
     "R_TESTS",
+    // Options of `R CMD BATCH`, which can name another file to run.
+    "R_BATCH_OPTIONS",
     // As `R_DEFAULT_PACKAGES` and `R_ENVIRON` in jdix's list, for `Rscript` and `R CMD`.
     "R_SCRIPT_DEFAULT_PACKAGES",
     "R_BUILD_ENVIRON",

@@ -94,10 +94,10 @@ assert "MISE_FLAKE=$project#ci mise x -- hello" "Hello, world!"
 # project itself isn't.
 cp flake.nix ../flake.nix
 export project
-perl -0pi -e 's|PAGER = |RUBYLIB = "\${./src}"; R_LIBS_SITE = "$ENV{project}/src"; PAGER = |' flake.nix
-mkdir src
-echo first >src/own.rb
-git add src
+perl -0pi -e 's|PAGER = |RUBYLIB = "\${./ruby-lib}"; R_LIBS_SITE = "$ENV{project}/ruby-lib"; PAGER = |' flake.nix
+mkdir ruby-lib
+echo first >ruby-lib/own.rb
+git add ruby-lib
 assert_contains "mise install 2>&1" "applied only with --hook: PAGER, R_LIBS_SITE"
 assert_contains "mise x -- printenv RUBYLIB" "$MISE_NIX_ROOT/runtime/l/"
 assert_fail "mise x -- printenv R_LIBS_SITE"
@@ -105,11 +105,11 @@ assert_fail "mise x -- printenv R_LIBS_SITE"
 at_prompt() { bash -c 'eval "$(mise hook-env -s bash 2>/dev/null)"; cat "$RUBYLIB/own.rb"'; }
 export -f at_prompt
 assert "at_prompt" "first"
-echo second >src/own.rb
+echo second >ruby-lib/own.rb
 assert "at_prompt" "first"
 assert "mise x -- sh -c 'cat \$RUBYLIB/own.rb'" "second"
 assert "at_prompt" "second"
-git rm -rqf src
+git rm -rqf ruby-lib
 cp ../flake.nix flake.nix
 mise install
 
