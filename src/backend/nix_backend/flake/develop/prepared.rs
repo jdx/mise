@@ -11,7 +11,7 @@ use super::super::super::roots::{
     slots::{SLOTS, open_lock},
 };
 use super::super::evaluations::Reads;
-use super::super::generation::Origin;
+use super::super::generation::{self, Origin};
 use super::super::project::{self, Location, Project};
 use super::super::{authorize, ensure_enabled, lock as flake_lock, parse_reference, separate};
 use super::slots;
@@ -157,6 +157,9 @@ pub(super) struct Prepared {
     /// was first recorded if warnings were hidden then. None from a mise that did not record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     told: Option<Vec<String>>,
+    /// The disk that `dir` is on, to tell a deleted one from one whose disk is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<u64>,
 }
 
 /// What a shell was evaluated from.
@@ -406,6 +409,7 @@ impl Prepared {
             },
             separate,
             told: None,
+            device: shell.dir.metadata().ok().map(|meta| meta.dev()),
         }
     }
 
@@ -690,6 +694,21 @@ impl Prepared {
         self.slot
     }
 
+    /// Whether the flake was deleted.
+    fn is_gone(&self) -> bool {
+        if self.dir.is_dir() {
+            return !self.dir.join("flake.nix").exists();
+        }
+        // The folders around it can be gone too. If what is left of them is on its disk, that
+        // isn't missing. For a local build this isn't certain enough, as the number of a disk
+        // can change. A shell is only downloaded again.
+        let is_disk_there = || {
+            let left = self.dir.ancestors().find_map(|dir| dir.metadata().ok());
+            left.is_some_and(|left| Some(left.dev()) == self.device)
+        };
+        generation::is_deleted(&self.dir, self.device) || is_disk_there()
+    }
+
     /// The shell's environment, with its inputs in the Nix root `root`.
     pub(super) fn env(&self, root: &Path, position: FlakePosition) -> FlakeEnv {
         FlakeEnv {
@@ -740,36 +759,60 @@ pub(super) fn note_use(path: &Path) {
     }
 }
 
+/// What the records below a Nix root say.
+#[derive(Default)]
+pub(super) struct Records {
+    /// The slots that they keep, by number and derivation.
+    pub(super) kept: BTreeSet<(usize, String)>,
+    /// Those that only the records of deleted flakes name.
+    pub(super) gone: BTreeSet<(usize, String)>,
+}
+
 /// The slots below `runtime` that records keep, by number and derivation.
 /// Records that are unused for [KEEP], or whose flake is gone, are removed.
 pub(super) fn kept_slots(runtime: &Path) -> BTreeSet<(usize, String)> {
-    let mut kept = BTreeSet::new();
+    records(runtime, true).kept
+}
+
+/// As [kept_slots], with the slots of deleted flakes. Without `clean`, no record is removed.
+pub(super) fn records(runtime: &Path, clean: bool) -> Records {
+    let mut found = Records::default();
     let dir = runtime.join("shells");
     let Ok(records) = dir.read_dir() else {
-        return kept;
+        return found;
     };
-    let load = |path: &Path| {
-        let used = unused_for(path).is_ok_and(|age| age <= KEEP);
-        Prepared::load(path).filter(|prepared| used && prepared.dir.join("flake.nix").exists())
+    let is_live = |path: &Path, prepared: &Prepared| {
+        !prepared.is_gone() && unused_for(path).is_ok_and(|age| age <= KEEP)
     };
+    let load = |path: &Path| Prepared::load(path).filter(|prepared| is_live(path, prepared));
     for entry in records.flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
         let mut prepared = load(&path);
-        if prepared.is_none()
-            && let Ok(_lock) = lock(&dir)
-        {
+        if prepared.is_none() {
             // It can have been prepared again since.
+            let _lock = clean.then(|| lock(&dir));
             prepared = load(&path);
-            if prepared.is_none() {
+            if prepared.is_none()
+                && let Some(last) = Prepared::load(&path)
+            {
+                if clean && let Ok(used) = path.metadata().and_then(|meta| meta.modified()) {
+                    super::slots::note_use(runtime, last.slot, &last.drv, used);
+                }
+                if last.is_gone() {
+                    found.gone.insert((last.slot, last.drv));
+                }
+            }
+            if prepared.is_none() && matches!(_lock, Some(Ok(_))) {
                 let _ = fs::remove_file(&path);
             }
         }
-        kept.extend(prepared.map(|prepared| (prepared.slot, prepared.drv)));
+        (found.kept).extend(prepared.map(|prepared| (prepared.slot, prepared.drv)));
     }
-    kept
+    found.gone.retain(|slot| !found.kept.contains(slot));
+    found
 }
 
 /// Whether a record besides `ours` names slot `n` for a derivation that `is_its`.
@@ -1263,6 +1306,29 @@ mod tests {
         fs::remove_file(project.join("flake.nix")).unwrap();
         assert_eq!(kept_slots(&runtime).len(), 0);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_flake_is_not_gone_while_its_disk_may_be_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let project = base.join("disk/work/p");
+        fs::create_dir_all(&project).unwrap();
+        write(&project.join("flake.nix"), "{ }");
+        let here = prepared(&project, reads(&[], &[]));
+        let mut elsewhere = here.clone();
+        elsewhere.device = here.device.map(|device| device + 1);
+        let gone = || (here.is_gone(), elsewhere.is_gone());
+        assert_eq!(gone(), (false, false));
+        fs::remove_dir_all(&project).unwrap();
+        assert_eq!(gone(), (true, false));
+        fs::remove_dir_all(base.join("disk")).unwrap();
+        assert_eq!(gone(), (true, false));
+        // The folder around it has other things.
+        fs::create_dir_all(base.join("disk/work/other")).unwrap();
+        assert_eq!(gone(), (true, true));
+        fs::create_dir(&project).unwrap();
+        assert_eq!(gone(), (true, true));
     }
 
     /// An older mise reads format 1 and ignores fields it does not know.

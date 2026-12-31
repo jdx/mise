@@ -6744,6 +6744,9 @@ only building a `nix:` tool needed, and the sources and tools that mise kept
 of old local flake builds. Those are old if nothing used them for seven
 days, and a build of the same package or shell from other sources was used
 later or the project's folder is gone. An --out-link to the output keeps them.
+It is the same for flake shells whose project is gone, and for the packages
+that mise downloaded for flakes and that no shell or output needs any more.
+With --now, what `mise nix dev` and `mise nix run` downloaded goes too.
 
 After Nix installs and tool removals, mise also checks eligible stores
 it created, removing up to eight objects per store per day. Then, and

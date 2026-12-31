@@ -31,6 +31,20 @@ pub(crate) mod slots;
 pub use layer::{FlakeLayer, Prepare, last_layer, prepare_layer};
 pub(crate) use prepared::{activate, watched_by};
 pub use slots::Inputs;
+pub(super) use slots::remove_unused as remove_unused_shells;
+
+/// The derivations of the shells that a record in `root` has. Without `clean`, no record that
+/// is out of use is removed.
+pub(super) fn recorded_shells(root: &Path, clean: bool) -> std::collections::BTreeSet<String> {
+    let kept = prepared::records(&root.join("runtime"), clean).kept;
+    let drv = |identity: String| match identity.split_once(' ') {
+        Some((drv, _)) => drv.to_owned(),
+        None => identity,
+    };
+    kept.into_iter()
+        .map(|(_, identity)| drv(identity))
+        .collect()
+}
 
 /// Per-invocation opt-ins. None are persisted in the shell receipt.
 #[derive(Clone, Copy, Default)]
@@ -121,6 +135,7 @@ pub async fn develop(
                 // A detached macOS command has no dependency on the host cwd.
                 project.root.clone()
             };
+            runtime::note_uses(&NixRoot::peek()?, &resolved.closure);
             super::output::builds::clean(Some(snapshot.nar_hash()));
             let root = NixRoot::for_project(&project.root)?;
             let client = Client::default();

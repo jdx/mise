@@ -2,10 +2,12 @@
 //!
 //! Only a prefix recorded here when it was created is ever a candidate, so
 //! outputs built before this record existed, whose links mise never saw, stay.
+use super::super::develop;
 use super::super::generation::{self, TRANSFORM};
 use super::retained::MARKER;
 use crate::backend::nix_backend::install::installs_of;
 use crate::backend::nix_backend::{BUILT_LINK, gc, roots};
+use crate::daemons::prune::{dir_size, human_size};
 use jdx_err::{Result, WrapErr, ensure, err};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
@@ -17,6 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 mod generations;
+mod originals;
 
 const GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -400,20 +403,77 @@ fn old_markers(
 }
 
 /// All cleanups of `root` but [remove_unfinished]. If one of them fails, the others still run.
-/// Returns how many local builds went, and the errors.
+/// Returns what went, and the errors.
 fn remove_finished(
     root: &Path,
     data: &Path,
     now: SystemTime,
     using: Option<&str>,
     pass: Pass,
-) -> (usize, Vec<jdx_err::Report>) {
+) -> (Finished, Vec<jdx_err::Report>) {
     let inputs = remove_inputs(root, data, pass);
     let outputs = collect(root, data, now, pass);
     let builds = generations::collect((root, data), now, using, pass);
-    let count = *builds.as_ref().unwrap_or(&0);
-    let errors = [inputs, outputs, builds].into_iter();
-    (count, errors.filter_map(Result::err).collect())
+    // After the others, as what they removed needs no packages any more.
+    let shells = remove_shells(root, now, pass);
+    let packages = originals::collect((root, data), now, pass);
+    let mut finished = Finished {
+        builds: *builds.as_ref().unwrap_or(&0),
+        ..Default::default()
+    };
+    let shells = shells.map(|(count, size)| (finished.shells, finished.size) = (count, size));
+    let packages = packages.map(|removed| {
+        finished.packages = removed.packages;
+        finished.size += removed.size;
+    });
+    let errors = [inputs.map(drop), outputs.map(drop), builds.map(drop)].into_iter();
+    let errors = errors.chain([shells, packages]);
+    (finished, errors.filter_map(Result::err).collect())
+}
+
+/// How many went, or would go.
+#[derive(Default)]
+struct Finished {
+    builds: usize,
+    shells: usize,
+    packages: usize,
+    /// Of the shells and packages. The automatic cleanup doesn't look.
+    size: u64,
+}
+
+/// Remove flake shells that no project uses any more. Each has a lock of its own, so this
+/// works while others are in use. Returns how many, and their size.
+fn remove_shells(root: &Path, now: SystemTime, pass: Pass) -> Result<(usize, u64)> {
+    let mut size = 0;
+    if pass != Pass::Automatic {
+        // Before anything goes.
+        let unused = develop::remove_unused_shells(root, now, pass.grace(), true)?;
+        for (slot, is_gone) in &unused.slots {
+            let why = match (is_gone, pass.grace()) {
+                (true, _) => "as its flake is gone",
+                (_, Duration::ZERO) => "as no project uses it",
+                _ => "as nothing used it for 7 days",
+            };
+            pass.log(
+                root,
+                format!("the flake shell in {}, {why}", slot.display()),
+            );
+        }
+        if unused.replaced > 0 {
+            info!(
+                "{} {} flake shells stay until a day after they were replaced, as open terminals may use them",
+                root.display(),
+                unused.replaced
+            );
+        }
+        let slots = unused.slots.iter().map(|(slot, _)| slot);
+        size = slots.chain(&unused.shared).map(|path| dir_size(path)).sum();
+        if pass.is_dry_run() {
+            return Ok((unused.slots.len(), size));
+        }
+    }
+    let unused = develop::remove_unused_shells(root, now, pass.grace(), false)?;
+    Ok((unused.slots.len(), size))
 }
 
 /// `Ok` without errors, otherwise one with all of them, as warnings are not shown with --quiet.
@@ -457,14 +517,23 @@ pub(in super::super::super) fn collect_local_builds(dry_run: bool, now: bool) ->
     let mut found = false;
     for root in &roots {
         let has = |name| root.join("runtime").join(name).is_dir();
-        if !has("local") && !has("builds") {
+        if !["local", "builds", "l", "store"].into_iter().any(has) {
             continue;
         }
         found = true;
         let pass = Pass::OnDemand { dry_run, now };
-        let (count, errs) = remove_finished(root, &data, SystemTime::now(), None, pass);
-        if errs.is_empty() || count > 0 {
-            info!("{} {done} {count} old local builds", root.display());
+        let (went, errs) = remove_finished(root, &data, SystemTime::now(), None, pass);
+        if errs.is_empty() || went.builds > 0 {
+            info!("{} {done} {} old local builds", root.display(), went.builds);
+        }
+        if went.shells + went.packages > 0 {
+            info!(
+                "{} {done} {} flake shells and {} packages that only flakes used, up to {}",
+                root.display(),
+                went.shells,
+                went.packages,
+                human_size(went.size)
+            );
         }
         errors.extend(errs.into_iter().map(|err| failed(root, err)));
     }

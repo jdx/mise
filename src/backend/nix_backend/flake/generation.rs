@@ -339,6 +339,17 @@ pub(super) fn is_there(dir: &Path, device: Option<u64>) -> bool {
     })
 }
 
+/// Whether `path`, a folder that was on the disk `device`, was deleted, moved or renamed. If its
+/// disk may only be missing for now, it was not.
+pub(super) fn is_deleted(path: &Path, device: Option<u64>) -> bool {
+    let (true, Some(parent)) = (path.is_absolute(), path.parent()) else {
+        return false;
+    };
+    // Any other error doesn't say so.
+    (path.symlink_metadata()).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        && is_there(parent, device)
+}
+
 /// What a local build was made from, for its cleanup only. The time of the file is that of
 /// the last use. See [super::output::builds]. It has a path of this computer, so nothing
 /// else may take it over, such as a lock or a receipt.
@@ -398,15 +409,7 @@ impl Origin {
     /// Whether the project's folder was deleted, moved or renamed. If its disk may only be
     /// missing for now, it is not.
     pub(super) fn is_gone(&self) -> bool {
-        let project = Path::new(&self.project);
-        let (true, Some(parent)) = (project.is_absolute(), project.parent()) else {
-            return false;
-        };
-        // Any other error doesn't say so.
-        if !(project.symlink_metadata()).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
-            return false;
-        }
-        is_there(parent, self.device)
+        is_deleted(Path::new(&self.project), self.device)
     }
 
     /// `None` without a record, as mise 2026.12.21 and older made none. A damaged one is an error.

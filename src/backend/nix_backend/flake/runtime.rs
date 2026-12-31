@@ -4,11 +4,13 @@ use super::super::{gc, roots};
 use jdx_err::{Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 mod boot;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -225,7 +227,11 @@ impl Runtime {
     }
 
     pub(super) fn read<T: DeserializeOwned>(&self) -> Result<Option<T>> {
-        read_receipt(&self.metadata)
+        let receipt = read_receipt(&self.metadata)?;
+        if receipt.is_some() {
+            note_use(&self.metadata);
+        }
+        Ok(receipt)
     }
 
     pub(super) fn publish(&self, receipt: &impl Serialize) -> Result<()> {
@@ -262,6 +268,108 @@ fn read_receipt<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 pub(super) fn receipt_file(cache: &Path, key: &str) -> PathBuf {
     let digest = hex::encode(Sha256::digest(key));
     cache.join(format!("{digest}.json"))
+}
+
+/// Note that the receipt at `path` is used, if there is one, so that its packages stay. At most
+/// once a day.
+fn note_use(path: &Path) {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    let note = || -> io::Result<()> {
+        let age = path.symlink_metadata()?.modified()?.elapsed();
+        if age.is_ok_and(|age| age > DAY) {
+            File::options()
+                .write(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(path)?
+                .set_modified(SystemTime::now())?;
+        }
+        Ok(())
+    };
+    match note() {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            debug!("could not note the use of {}: {err}", path.display());
+        }
+        _ => {}
+    }
+}
+
+/// [note_use] for the receipts of what `closure` is, before a cleanup that comes first.
+pub(super) fn note_uses(root: &Path, closure: &jdix_nix_build::FlakeClosure) {
+    let outputs = closure.outputs().values();
+    let outputs = outputs.map(|path| format!("output:{path}"));
+    for key in outputs.chain([format!("shell:{}", closure.drv_path)]) {
+        note_use(&receipt_file(&root.join("runtime"), &key));
+    }
+}
+
+/// What a receipt is for, and what it needs from the store.
+pub(super) struct Needs {
+    pub(super) drv_path: Option<String>,
+    pub(super) root: Option<String>,
+    pub(super) build_id: Option<String>,
+    pub(super) in_system_store: bool,
+    /// The names of the packages in the store.
+    pub(super) packages: BTreeSet<String>,
+}
+
+impl std::fmt::Display for Needs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.drv_path, &self.root) {
+            (Some(drv), _) => write!(f, "the shell {drv}"),
+            (_, Some(root)) => write!(f, "{root}"),
+            _ => write!(f, "a flake"),
+        }
+    }
+}
+
+impl Needs {
+    fn read(cache: &Path, path: &Path) -> Result<Option<Self>> {
+        #[derive(Deserialize)]
+        struct Receipt {
+            drv_path: Option<String>,
+            root: Option<String>,
+            build_id: Option<String>,
+            narinfos: BTreeMap<String, String>,
+        }
+        let Some(receipt) = read_receipt::<Receipt>(path)? else {
+            return Ok(None);
+        };
+        ensure!(
+            receipt.drv_path.is_some() || receipt.root.is_some(),
+            "unknown Nix runtime receipt"
+        );
+        let mut packages = BTreeSet::new();
+        for text in receipt.narinfos.values() {
+            let name = (text.lines())
+                .find_map(|line| line.strip_prefix("StorePath: /nix/store/"))
+                .ok_or_else(|| jdx_err::err!("a package in it has no store path"))?;
+            packages.insert(name.trim_end().to_owned());
+        }
+        Ok(Some(Self {
+            drv_path: receipt.drv_path,
+            root: receipt.root,
+            build_id: receipt.build_id,
+            in_system_store: is_system_receipt(cache, path),
+            packages,
+        }))
+    }
+}
+
+/// All receipts in `cache`, each with its path. The caller keeps other commands out.
+pub(super) fn receipts(cache: &Path) -> Result<Vec<(PathBuf, Result<Needs>)>> {
+    let mut receipts = Vec::new();
+    for entry in fs::read_dir(cache)? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|name| name.to_str());
+        let is_receipt = name
+            .and_then(|name| name.strip_suffix(".json"))
+            .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()));
+        if is_receipt && let Some(needs) = Needs::read(cache, &path).transpose() {
+            receipts.push((path, needs));
+        }
+    }
+    receipts.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(receipts)
 }
 
 fn receipt_keys(selection: &str) -> Result<Vec<String>> {

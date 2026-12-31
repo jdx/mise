@@ -239,6 +239,7 @@ pub async fn prepare_layer(
             if let Some(last) = last(&peeked) {
                 last.note_build(&peeked);
             }
+            super::super::runtime::note_uses(&peeked, closure);
             super::super::output::builds::clean(Some(snapshot.nar_hash()));
             let root = NixRoot::for_project(&project.root)?;
             let path = shell.record(root.path());

@@ -997,7 +997,7 @@ fn a_failed_output_cleanup_does_not_skip_the_local_builds() -> Result<()> {
     let place = (&*fixture.root, &*fixture.data);
     let run = super::super::remove_finished;
     let (count, errors) = run(place.0, place.1, later, None, Pass::Automatic);
-    assert_eq!((count, errors.len()), (1, 1), "{errors:?}");
+    assert_eq!((count.builds, errors.len()), (1, 1), "{errors:?}");
     Ok(())
 }
 
@@ -1020,7 +1020,7 @@ fn now_does_not_wait_but_keeps_what_is_in_use() -> Result<()> {
         let pass = Pass::OnDemand { dry_run, now };
         let (count, errors) = super::super::remove_finished(place.0, place.1, later, None, pass);
         assert!(errors.is_empty(), "{errors:?}");
-        count
+        count.builds
     };
     assert_eq!(run(false, false), 0);
     assert_eq!(run(true, true), 1);
@@ -1068,7 +1068,7 @@ fn a_dry_run_lists_a_tool_once() -> Result<()> {
     };
     let (count, errors) = super::super::remove_finished(place.0, place.1, later, None, pass);
     assert!(errors.is_empty(), "{errors:?}");
-    assert_eq!(count, 0);
+    assert_eq!(count.builds, 0);
     assert!(!output.exists() && !tool.exists());
     Ok(())
 }

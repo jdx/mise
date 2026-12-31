@@ -17,6 +17,7 @@ use jdix_core::sealed;
 use jdix_nix_build::{BuildError, DevShellPlan};
 use jdix_relocate::{SharedObjects, remove_tree};
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -253,22 +254,50 @@ fn read_list(path: &Path) -> io::Result<BTreeSet<String>> {
     }
 }
 
-/// Remove the shared inputs that no slot lists, and nothing if one list can't be read.
-pub(super) fn collect(root: &Path) -> io::Result<()> {
+/// The shared inputs that no slot lists besides those in `emptied`. An error if one list can't
+/// be read. The caller holds the lock.
+fn unlisted(root: &Path, emptied: &BTreeSet<usize>) -> io::Result<Vec<OsString>> {
+    let mut used = BTreeSet::new();
+    for n in slots(&root.join(SLOTS))? {
+        if !emptied.contains(&n) {
+            let slot = root.join(SLOTS).join(format!("{n:02}"));
+            used.extend(read_list(&slot.join(LIST))?);
+        }
+    }
+    let mut unlisted = Vec::new();
+    for entry in root.join(DIR).read_dir()? {
+        let name = entry?.file_name();
+        if name != STATE && !name.to_str().is_some_and(|name| used.contains(name)) {
+            unlisted.push(name);
+        }
+    }
+    Ok(unlisted)
+}
+
+/// What [collect] would remove once the slots `emptied` are empty.
+pub(super) fn unused(root: &Path, emptied: &BTreeSet<usize>) -> io::Result<Vec<PathBuf>> {
     let dir = root.join(DIR);
     if !dir.is_dir() {
-        return Ok(());
+        return Ok(Vec::new());
+    }
+    let _lock = lock(root)?;
+    let names = unlisted(root, emptied)?.into_iter();
+    Ok(names.map(|name| dir.join(name)).collect())
+}
+
+/// Remove the shared inputs that no slot lists, and nothing if one list can't be read. Returns
+/// where they were.
+pub(super) fn collect(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let dir = root.join(DIR);
+    let mut unused = Vec::new();
+    if !dir.is_dir() {
+        return Ok(unused);
     }
     let runtime = store(root);
     let mut removed = Vec::new();
     {
         let _lock = lock(root)?;
-        let mut used = BTreeSet::new();
-        for n in slots(&root.join(SLOTS))? {
-            used.extend(read_list(
-                &root.join(SLOTS).join(format!("{n:02}")).join(LIST),
-            )?);
-        }
+        let names = unlisted(root, &BTreeSet::new())?;
         // What an interrupted one left.
         for entry in runtime.read_dir()? {
             let entry = entry?;
@@ -277,11 +306,7 @@ pub(super) fn collect(root: &Path) -> io::Result<()> {
             }
         }
         let mut old = None;
-        for entry in dir.read_dir()? {
-            let name = entry?.file_name();
-            if name == STATE || name.to_str().is_some_and(|name| used.contains(name)) {
-                continue;
-            }
+        for name in names {
             let old = match &old {
                 Some(old) => old,
                 None => {
@@ -295,6 +320,7 @@ pub(super) fn collect(root: &Path) -> io::Result<()> {
             };
             sealed::rename(&dir.join(&name), &old.join(&name))?;
             let _ = fs::remove_file(dir.join(STATE).join(&name));
+            unused.push(dir.join(name));
         }
     }
     for path in removed {
@@ -304,7 +330,7 @@ pub(super) fn collect(root: &Path) -> io::Result<()> {
             return Err(err);
         }
     }
-    Ok(())
+    Ok(unused)
 }
 
 #[cfg(test)]

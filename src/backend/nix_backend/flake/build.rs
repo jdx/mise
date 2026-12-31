@@ -205,6 +205,7 @@ pub(super) async fn with_selection<T: Send + 'static>(
         move |selection, _, project, flake, (fetched, cache), go| {
             let trees = selection.build_trees(grant_count)?;
             if matches!(target, Target::App) {
+                runtime::note_uses(&NixRoot::peek()?, &selection.resolved().closure);
                 output::builds::clean(Some(flake.nar_hash()));
             }
             let root = NixRoot::for_project(&project.root)?;
