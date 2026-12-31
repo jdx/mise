@@ -69,6 +69,9 @@ fn raise_nofile_limit() {
 }
 
 fn main() -> ExitCode {
+    // First, while this is the only thread and before anything can start a command.
+    #[cfg(target_os = "macos")]
+    mise_util::macos_fork::set_up_libnotify();
     #[cfg(all(nix_store, target_os = "linux"))]
     if let Some(code) = crate::backend::nix_flake::maybe_reap_workers() {
         return ExitCode::from(code);
