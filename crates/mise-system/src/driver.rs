@@ -224,10 +224,13 @@ async fn run_manager(
     if !d.dry_run {
         mp.manager.prepare_mutation(&mp.requests, opts).await?;
     }
-    let statuses = mp
-        .manager
-        .installed_with_options(&mp.requests, &mp.options)
-        .await?;
+    let statuses = mise_ui::multi_progress_report::MultiProgressReport::during_lookup(
+        name,
+        format!("checking {} configured package(s)", mp.requests.len()),
+        d.dry_run,
+        mp.manager.installed_with_options(&mp.requests, &mp.options),
+    )
+    .await?;
     if let Some(reason) = unavailable_package_reason(d, &statuses) {
         bail!("{reason}");
     }

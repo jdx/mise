@@ -921,6 +921,17 @@ impl TaskExecutor {
         // The run replaces the task's log only once its process started: a run cancelled
         // first, or whose program is missing or not executable, keeps the last log.
         let spawned_log = run_log.clone();
+        #[cfg(unix)]
+        let activity = if output == TaskOutput::Silent || task.silent.suppresses_stderr() {
+            cmd = cmd.env_remove("CLX_PROGRESS_FD");
+            None
+        } else {
+            let activity = mise_ui::activity::Activity::start(&task.name, None);
+            if let Some(activity) = &activity {
+                cmd = cmd.env("CLX_PARENT_ID", activity.id());
+            }
+            activity
+        };
         let result = cmd
             // Cleanup the run owes keeps running when another task fails.
             .spare_from_failure_kill(allow_during_interruption)
@@ -930,6 +941,10 @@ impl TaskExecutor {
                 !allow_during_interruption && crate::ui::ctrlc::is_cancelled()
             })
             .await;
+        #[cfg(unix)]
+        if let Some(activity) = activity {
+            activity.finish(result.is_ok());
+        }
         if let Some(audit) = audit {
             audit.report(task).await;
         }

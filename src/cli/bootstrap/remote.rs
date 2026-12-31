@@ -981,7 +981,23 @@ impl BootstrapRemote {
                 rolled.outcomes
             }),
             None => {
-                system::remote_fleet::run_hosts(&run_names, remaining, is_interrupt, apply).await
+                use mise_ui::activity::Activity;
+                let fleet = Activity::start("Fleet", Some(run_names.len()));
+                let result =
+                    system::remote_fleet::run_hosts(&run_names, remaining, is_interrupt, |index| {
+                        Activity::track(fleet.as_ref(), &run_names[index], apply(index), |result| {
+                            result.is_ok()
+                        })
+                    })
+                    .await;
+                if let Some(fleet) = fleet {
+                    fleet.finish(result.as_ref().is_ok_and(|hosts| {
+                        hosts
+                            .iter()
+                            .all(|host| host.result == system::remote_fleet::HostResult::Ok)
+                    }));
+                }
+                result
             }
         };
         let mut ran = match ran {

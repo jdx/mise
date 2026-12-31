@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+
+# A non-Rust task can join the display without a clx binary. Never send
+# command output or arguments to the progress stream.
+cat >mise.toml <<'TOML'
+[tasks.check]
+run = "python3 worker.py private-argument"
+
+[tasks.fail]
+run = "exit 7"
+
+[tasks.muted]
+silent = true
+run = 'test -z "$CLX_PROGRESS_FD"'
+TOML
+
+cat >worker.py <<'PY'
+import json, os
+
+assert os.environ["CLX_PROTOCOL_VERSION"] == "1"
+fd = int(os.environ["CLX_PROGRESS_FD"])
+def send(**event):
+    os.write(fd, (json.dumps(dict(id="worker", **event)) + "\n").encode())
+send(event="start", parent=os.environ["CLX_PARENT_ID"], label="Tests", total=1)
+send(event="advance")
+send(event="finish", outcome="success")
+print("test result")
+PY
+
+MISE_CLX=ci MISE_CLX_EVENTS=events mise run --output interleave check >out 2>err
+assert "cat out" "test result"
+assert_not_contains "cat err" $'\033['
+assert_not_contains "cat events" "private-argument"
+assert_not_contains "cat events" "test result"
+python3 - <<'PY'
+import json
+
+with open("events") as stream:
+    task, worker, advance, child_end, end = map(json.loads, stream)
+assert task["label"] == "check" and task["parent"] == "root"
+assert worker["parent"] == task["id"] and worker["label"] == "Tests"
+assert advance["event"] == "advance" and child_end["outcome"] == "success"
+assert end["id"] == task["id"] and end["outcome"] == "success"
+PY
+
+status=0
+MISE_CLX=agent MISE_CLX_EVENTS=failed mise run fail 2>err || status=$?
+[[ $status == 7 ]]
+assert_contains "cat failed" '"outcome":"failure"'
+MISE_CLX=ci MISE_CLX_EVENTS=silent mise run muted
+[[ ! -s silent ]]
+
+# Refuse to truncate an existing event log.
+assert_fail "MISE_CLX=ci MISE_CLX_EVENTS=events mise run check"
+assert_contains "cat events" '"label":"Tests"'

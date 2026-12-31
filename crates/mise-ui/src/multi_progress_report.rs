@@ -161,10 +161,14 @@ impl MultiProgressReport {
         // Prefer text output in known CI environments even when stderr looks interactive:
         // CI systems often allocate a PTY for colors, then strip cursor controls into
         // thousands of spinner-frame log rows.
+        #[cfg(unix)]
+        let attached = progress::pipe::attached();
+        #[cfg(not(unix))]
+        let attached = false;
         let use_progress_ui = !settings.raw
             && !settings.quiet
             && !settings.verbose
-            && (force_progress || (has_stderr && !ci));
+            && (attached || force_progress || (has_stderr && !ci));
         if !use_progress_ui {
             progress::set_output(ProgressOutput::Text);
         }
@@ -272,6 +276,36 @@ impl MultiProgressReport {
         self.use_progress_ui
     }
 
+    /// Keep fast cache hits silent. A slow lookup gets a transient spinner
+    /// or a single log line. Hide only this job, even on cancellation.
+    pub async fn during_lookup<T>(
+        prefix: &str,
+        message: String,
+        dry_run: bool,
+        lookup: impl Future<Output = T>,
+    ) -> T {
+        if dry_run {
+            return lookup.await;
+        }
+        tokio::pin!(lookup);
+        tokio::select! {
+            biased;
+            result = &mut lookup => return result,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+        }
+        struct Row(Box<dyn SingleReport>);
+        impl Drop for Row {
+            fn drop(&mut self) {
+                // Clear the frame synchronously so the next line of
+                // subprocess output cannot be erased by a late redraw.
+                print_above_progress(|| self.0.abandon());
+            }
+        }
+        let row = Row(Self::get().add(prefix));
+        row.0.set_message(message);
+        lookup.await
+    }
+
     pub fn add(&self, prefix: &str) -> Box<dyn SingleReport> {
         self.add_with_options(prefix, false)
     }
@@ -318,6 +352,14 @@ impl MultiProgressReport {
     }
 
     pub fn init_footer(&self, dry_run: bool, _message: &str, total_count: usize) {
+        self.start_header(dry_run, None, total_count);
+    }
+
+    pub fn init_package_footer(&self, manager: &str, total_count: usize) {
+        self.start_header(false, Some(manager), total_count);
+    }
+
+    fn start_header(&self, dry_run: bool, manager: Option<&str>, total_count: usize) {
         // Only create header once - check if already initialized
         if self.header_job.lock().unwrap().is_some() {
             return;
@@ -348,11 +390,19 @@ impl MultiProgressReport {
             let by_text = format!("{}", style::edim("by @jdx"));
 
             // Template showing: "mise VERSION by @jdx                  [cur/total]"
-            let header_body = "{{ mise }} {{ version }} {{ by | flex_fill }} {{ progress }}";
+            let header_body = if manager.is_some() {
+                "{{ mise }} {{ manager | flex_fill }} {{ progress_bar(width=20) }} {{ progress }}"
+            } else {
+                "{{ mise }} {{ version }} {{ by | flex_fill }} {{ progress }}"
+            };
 
-            let job = ProgressJobBuilder::new()
+            let builder = ProgressJobBuilder::new();
+            #[cfg(unix)]
+            let builder = builder.activity(manager.unwrap_or("Tools"));
+            let job = builder
                 .body(header_body)
                 .prop("mise", &mise_text)
+                .prop("manager", manager.unwrap_or_default())
                 .prop("version", &version_text)
                 .prop("by", &by_text)
                 .prop("progress", &format!("[0/{}]", total_count))
@@ -388,6 +438,13 @@ impl MultiProgressReport {
 
         progress_trace!("footer_finish: completed={}, total={}", completed, total);
 
+        if let Some(job) = self.header_job.lock().unwrap().take() {
+            job.set_status(if completed < total {
+                progress::ProgressStatus::Failed
+            } else {
+                progress::ProgressStatus::Done
+            });
+        }
         self.finish_progress();
     }
 
@@ -420,6 +477,17 @@ impl MultiProgressReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lookup_keeps_the_original_result_after_the_spinner_starts() {
+        let result =
+            MultiProgressReport::during_lookup("brew", "checking packages".into(), false, async {
+                tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+                Err::<(), _>("lookup failed")
+            })
+            .await;
+        assert_eq!(result, Err("lookup failed"));
+    }
 
     #[tokio::test]
     async fn test_multi_progress_report() {

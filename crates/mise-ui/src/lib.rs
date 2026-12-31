@@ -17,6 +17,7 @@ macro_rules! progress_trace {
 }
 
 pub use prompt::confirm;
+pub mod activity;
 
 #[cfg_attr(windows, path = "ctrlc_windows.rs")]
 pub mod ctrlc;
