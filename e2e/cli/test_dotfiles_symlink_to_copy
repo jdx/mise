@@ -66,6 +66,22 @@ nested"
   assert_source_intact
 done
 
+# a source with no file to deploy gets a directory of its own too
+for mode in copy symlink-each; do
+  rm -rf "$HOME/out" tree
+  mkdir tree
+  ln -s "$PWD/tree" "$HOME/out"
+  entry "$mode"
+  assert_contains "mise dot status --json ~/out" '"state": "differs"'
+  assert_succeed "mise dot apply --yes"
+  assert_fail "test -L ~/out"
+  assert_succeed "test -d ~/out"
+  assert_contains "mise dot status --json ~/out" '"state": "applied"'
+  echo late >tree/late
+  assert_fail "test -e ~/out/late"
+done
+entry copy
+
 # unapply before the apply does not reach through the link
 reset
 ln -s "$PWD/tree" "$HOME/out"

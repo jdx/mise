@@ -3917,8 +3917,23 @@ pub(crate) fn folded_source_links(req: &FileRequest) -> Result<Vec<(PathBuf, boo
     let Ok(source_root) = dunce::canonicalize(&req.source) else {
         return Ok(vec![]);
     };
+    if !source_root.is_dir() {
+        return Ok(vec![]);
+    }
     let mut seen = HashSet::new();
     let mut found: Vec<(PathBuf, bool)> = vec![];
+    let mut check = |target_dir: &Path, source_dir: &Path| {
+        if file::is_symlink_or_junction(target_dir)
+            && let Ok(resolved) = dunce::canonicalize(target_dir)
+            && resolved.starts_with(&source_root)
+        {
+            let at_its_place = dunce::canonicalize(source_dir).is_ok_and(|dir| dir == resolved);
+            found.push((target_dir.to_path_buf(), at_its_place));
+        }
+    };
+    // the target itself, also when the source has no file to deploy
+    check(&req.target, &req.source);
+    seen.insert(req.target.clone());
     for (source, target) in walk_source_files(req)? {
         // the source path has as many components as the target path beneath
         // the entry (dot_prefix renames, never adds or drops one)
@@ -3926,16 +3941,7 @@ pub(crate) fn folded_source_links(req: &FileRequest) -> Result<Vec<(PathBuf, boo
             if !target_dir.starts_with(&req.target) || !seen.insert(target_dir.to_path_buf()) {
                 break;
             }
-            if file::is_symlink_or_junction(target_dir)
-                && let Ok(resolved) = dunce::canonicalize(target_dir)
-                && resolved.starts_with(&source_root)
-            {
-                let at_its_place = dunce::canonicalize(source_dir).is_ok_and(|dir| dir == resolved);
-                found.push((target_dir.to_path_buf(), at_its_place));
-            }
-            if target_dir == req.target {
-                break;
-            }
+            check(target_dir, source_dir);
         }
     }
     // a link beneath another one is reached through it, and goes with it
