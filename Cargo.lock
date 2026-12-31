@@ -7262,6 +7262,7 @@ dependencies = [
  "demand",
  "deno_task_shell",
  "diffy",
+ "dirs",
  "duct",
  "dunce",
  "ed25519-dalek",

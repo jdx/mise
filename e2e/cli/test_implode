@@ -36,3 +36,14 @@ done=$(implode --yes)
 [[ $done == *'  ~/.bashrc:2: eval "$(~/bin2/mise activate bash)"'* ]] || fail "expected the line in: $done"
 assert_fail "test -e ~/bin2/mise"
 assert_succeed "cmp ~/.bashrc ~/bashrc.before"
+
+# Also if something after the binary can't be removed. Root can remove everything.
+if [[ $(id -u) != 0 ]]; then
+  install_mise
+  mkdir -p ~/kept/system
+  chmod 500 ~/kept
+  failed=$(MISE_SYSTEM_DATA_DIR="$HOME/kept/system" implode --yes) && fail "expected an error: $failed"
+  chmod 700 ~/kept
+  assert_fail "test -e ~/bin2/mise"
+  [[ $failed == *'  ~/.bashrc:2: eval "$(~/bin2/mise activate bash)"'* ]] || fail "expected the line in: $failed"
+fi

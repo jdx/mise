@@ -46,6 +46,15 @@ impl Implode {
     }
 
     pub(crate) fn run(self) -> Result<()> {
+        let result = self.remove();
+        // What failed can come after the binary, which is gone then.
+        if (self.dry_run && result.is_ok()) || !env::MISE_BIN.exists() {
+            show_activation_lines();
+        }
+        result
+    }
+
+    fn remove(&self) -> Result<()> {
         let mut files: BTreeSet<&Path> = [*dirs::STATE, *dirs::DATA, *dirs::CACHE, &*env::MISE_BIN]
             .into_iter()
             .collect();
@@ -117,9 +126,6 @@ impl Implode {
                 file::remove_file(f)?;
             }
         }
-        if self.dry_run || !env::MISE_BIN.exists() {
-            show_activation_lines();
-        }
 
         Ok(())
     }
@@ -167,16 +173,37 @@ fn show_activation_lines() {
 /// The files that shells read at startup, if they exist.
 fn startup_files() -> Vec<PathBuf> {
     let home: &Path = &dirs::HOME;
-    let config: &Path = &env::XDG_CONFIG_HOME;
     let zsh = std::env::var_os("ZDOTDIR")
         .filter(|dir| !dir.is_empty())
         .map_or_else(|| home.to_path_buf(), PathBuf::from);
+    let documents = user_dirs::document_dir().unwrap_or_else(|| home.join("Documents"));
+    let mut files = startup_paths(
+        home,
+        &zsh,
+        &env::XDG_CONFIG_HOME,
+        user_dirs::config_dir().as_deref(),
+        &documents,
+    );
+    let mut seen = BTreeSet::new();
+    files.retain(|path| path.is_file() && seen.insert(path.clone()));
+    files
+}
+
+/// Where shells look for startup files, with `config` for `XDG_CONFIG_HOME`, and
+/// `system_config` for the system's own folder, such as `%APPDATA%`.
+fn startup_paths(
+    home: &Path,
+    zsh: &Path,
+    config: &Path,
+    system_config: Option<&Path>,
+    documents: &Path,
+) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = [".bashrc", ".bash_profile", ".bash_login", ".profile"]
         .iter()
         .map(|name| home.join(name))
         .collect();
     // zsh reads .zshenv in the home directory, which often sets ZDOTDIR.
-    for dir in [home, &zsh] {
+    for dir in [home, zsh] {
         files.extend([".zshenv", ".zprofile", ".zshrc", ".zlogin"].map(|name| dir.join(name)));
     }
     files.push(config.join("fish/config.fish"));
@@ -189,21 +216,16 @@ fn startup_files() -> Vec<PathBuf> {
         .collect();
     snippets.sort();
     files.extend(snippets);
-    files.extend(
-        [
-            "nushell/env.nu",
-            "nushell/config.nu",
-            "xonsh/rc.xsh",
-            "elvish/rc.elv",
-        ]
-        .map(|name| config.join(name)),
-    );
+    for dir in [Some(config), system_config].into_iter().flatten() {
+        files.extend(["nushell/env.nu", "nushell/config.nu"].map(|name| dir.join(name)));
+    }
+    files.extend(["xonsh/rc.xsh", "elvish/rc.elv"].map(|name| config.join(name)));
     files.extend([".xonshrc", ".elvish/rc.elv"].map(|name| home.join(name)));
     // PowerShell keeps its profiles below the documents on Windows.
     let powershell = [
         config.join("powershell"),
-        home.join("Documents/PowerShell"),
-        home.join("Documents/WindowsPowerShell"),
+        documents.join("PowerShell"),
+        documents.join("WindowsPowerShell"),
     ];
     for dir in powershell {
         files.extend(
@@ -215,19 +237,45 @@ fn startup_files() -> Vec<PathBuf> {
             .map(|name| dir.join(name)),
         );
     }
-    let mut seen = BTreeSet::new();
-    files.retain(|path| path.is_file() && seen.insert(path.clone()));
     files
 }
 
 /// The lines of a startup file that run `mise activate`, numbered from 1, without comments.
 fn activation_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    // mise can have a path, a file extension, quotes and options before the command.
-    let activate = xx::regex!(r#"(^|[^\w.-])mise(\.exe)?["']?(\s+-\S+)*\s+activate\b"#);
+    // mise can have a path, a file extension, quotes and options before the command. The value of
+    // an option can be a word of its own.
+    let activate = xx::regex!(
+        r#"(^|[^\w.-])mise(\.exe)?["']?(\s+(-[CEPj]|--(cd|env|profile|jobs|log-level))\s+[^\s-]\S*|\s+-\S+)*\s+activate\b"#
+    );
     text.lines()
         .enumerate()
         .map(|(index, line)| (index + 1, line.trim()))
-        .filter(move |(_, line)| !line.starts_with('#') && activate.is_match(line))
+        .filter(move |(_, line)| activate.is_match(before_comment(line)))
+}
+
+/// `line` up to a comment, or up to a `#` that may start one. Only some shells take a backslash
+/// for an escape, so it counts both ways. Nor does a `#` count as quoted if the quote stays open.
+fn before_comment(line: &str) -> &str {
+    let end = |has_escapes: bool| {
+        let (mut quote, mut quoted, mut last) = (None, None, ' ');
+        let mut chars = line.char_indices();
+        while let Some((index, char)) = chars.next() {
+            match char {
+                '\\' if has_escapes && quote != Some('\'') => {
+                    chars.next();
+                }
+                '"' | '\'' if quote.is_none() => quote = Some(char),
+                _ if quote == Some(char) => (quote, quoted) = (None, None),
+                '#' if quote.is_some() => quoted = quoted.or(Some(index)),
+                // Not in a word, as in `$#` and `.#ci`.
+                '#' if last.is_whitespace() || ";&|()<>".contains(last) => return index,
+                _ => {}
+            }
+            last = char;
+        }
+        quoted.unwrap_or(line.len())
+    };
+    &line[..end(true).min(end(false))]
 }
 
 #[cfg(test)]
@@ -247,6 +295,11 @@ mod tests {
             "(&mise activate pwsh) | Out-String | Invoke-Expression",
             r#"(& "C:\bin\mise.exe" activate pwsh) | Out-String | Invoke-Expression"#,
             "mise -q activate bash",
+            r#"eval "$(mise --log-level warn activate bash)""#,
+            "mise --log-level=warn -C /tmp -q activate bash",
+            r#"[ $# -gt 0 ] || eval "$(mise activate bash)""#,
+            r##"echo "# start" '#' && eval "$(mise activate bash)""##,
+            r#"eval "$(mise activate bash)" # tools"#,
         ] {
             let text = format!("# first\n\n{line}\nexport A=1\n");
             let found: Vec<_> = activation_lines(&text).collect();
@@ -260,8 +313,36 @@ mod tests {
             "mise activated",
             "mise run activate",
             "conda activate mise",
+            "mise --verbose run activate",
+            "mise --log-level warn run activate",
+            r#"export EDITOR=vim # formerly eval "$(mise activate bash)""#,
+            r#"export EDITOR=vim;# eval "$(mise activate bash)""#,
+            r#"export EDITOR="vim" # eval "$(mise activate bash)""#,
+            r#"$env:A = "C:\bin\" # (&mise activate pwsh) | Out-String | iex"#,
+            r#"echo \" # eval '$(mise activate bash)'"#,
+            r#"echo don\'t # eval '$(mise activate bash)'"#,
+            r#"text that ends here' # eval "$(mise activate bash)""#,
         ] {
             assert_eq!(activation_lines(line).count(), 0, "{line}");
         }
+    }
+
+    #[test]
+    fn looks_in_the_folders_of_the_system_too() {
+        let [home, config, system, documents] =
+            ["home", "config", "system", "OneDrive/Documents"].map(Path::new);
+        let paths = |system| startup_paths(home, home, config, system, documents);
+        let found = paths(Some(system));
+        for path in [
+            "home/.bashrc",
+            "config/nushell/env.nu",
+            "system/nushell/env.nu",
+            "system/nushell/config.nu",
+            "OneDrive/Documents/PowerShell/profile.ps1",
+            "OneDrive/Documents/WindowsPowerShell/profile.ps1",
+        ] {
+            assert!(found.contains(&PathBuf::from(path)), "{path}");
+        }
+        assert_eq!(paths(None).len(), found.len() - 2);
     }
 }
