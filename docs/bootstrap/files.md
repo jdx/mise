@@ -407,6 +407,10 @@ on_change = "sudo sysctl --system"
 [bootstrap.files."/etc/udev/rules.d/70-keyboard.rules"]
 source = "udev/70-keyboard.rules"
 on_change = ["sudo udevadm control --reload-rules", "sudo udevadm trigger"]
+
+[bootstrap.files."/etc/default/grub.d/50-console.cfg"]
+content = 'GRUB_CMDLINE_LINUX="console=ttyS0"'
+on_change = "sudo update-grub"
 ```
 
 The value is one command or a list of them. Commands run like
@@ -422,7 +426,7 @@ directories are written:
 
 - In `mise bootstrap`, `pre-packages` commands run before packages are
   installed, and all `on_change` commands run before the services step (so
-  before reloads and restarts that `notify` asks for).
+  before reloads and restarts that `notify` asks for, and before the firewall).
 - In `mise bootstrap files apply`, both phases apply together, and `on_change`
   commands run before `notify` reloads and restarts.
 - A command that removes a unit or rule can use `on_change` on a
@@ -452,10 +456,39 @@ The record holds the entry's path and config file, not the command. A later run
 uses the command the config declares then, so you can correct a command that
 failed, and removing `on_change` or the entry drops it.
 
+Retries also work with [`mise bootstrap remote`](/bootstrap/remote.html), which
+unpacks the project into a new directory on each run: mise tells projects apart
+by their Git origin and their path in that repository, or by their path on the
+machine you run it from when there is no origin. If that changes, a command that
+was still pending is not retried. In
+[pull mode](/bootstrap/pull.html), a failed command fails the commit, and the
+retry of that commit runs it.
+
+### See which commands are due
+
+`mise bootstrap files status`, `mise bootstrap status`, and
+`mise bootstrap plan` list each command that the next apply would run, with the
+action `run`. That covers the commands of entries that would change and the ones
+still pending from an earlier run, whose files already match:
+
+<!-- cli: skip -->
+
+```text
+$ mise bootstrap files status
+unchanged  file:/etc/default/grub.d/50-console.cfg  file mode 0644 uid 0 gid 0  file mode 0644    ~/fleet/mise.toml
+run        on-change:1                              failed or not run earlier   sudo update-grub  ~/fleet/mise.toml
+```
+
+A command that is due counts as a difference: `status --missing` exits with
+status 1, `plan --detailed-exitcode` with status 2, and
+`mise bootstrap remote status` reports the host as drifted. In JSON, its `id`
+has the kind `on-change`, and `depends_on` names the files and directories that
+ask for it.
+
 `--dry-run` prints the commands without running them.
 `mise --no-hooks bootstrap`, the `no_hooks` setting, and safe mode run none,
-and leave them pending; their dry runs print none, as with hooks. Status, plans,
-and shell activation never run them.
+and leave them pending; their dry runs, plans, and status list none, as with
+hooks. Status, plans, and shell activation never run them.
 
 `on_change` in [`[bootstrap.services]`](/bootstrap/services.html#system-services)
 is a different key: it picks what a notification does to the service.
@@ -510,7 +543,7 @@ declarations. See
 ```sh
 mise bootstrap files status            # state of each declared path
 mise bootstrap files status --json     # the same, with origin details
-mise bootstrap files status --missing  # exit 1 if anything would change
+mise bootstrap files status --missing  # exit 1 if anything would change or run
 mise bootstrap files apply --dry-run   # print the changes without making them
 mise bootstrap files apply             # apply after a confirmation prompt
 mise bootstrap files apply --yes       # apply without prompting

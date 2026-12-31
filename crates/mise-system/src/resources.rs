@@ -7,8 +7,8 @@ use crate::host::Config;
 use crate::packages::{PackageRequest, PackageState};
 
 pub use mise_bootstrap::{
-    BootstrapPlan, BootstrapPlanOutput, PlanSummary, ResourceAction, ResourceId, ResourceOrigin,
-    ResourcePlan, serialize_path,
+    BootstrapPlan, BootstrapPlanOutput, ON_CHANGE_KIND, PlanSummary, ResourceAction, ResourceId,
+    ResourceOrigin, ResourcePlan, serialize_path,
 };
 
 /// Whether `skip = true` is why the plan has no resource `id`.
@@ -39,12 +39,15 @@ fn is_skipped_resource(config: &Config, id: &ResourceId) -> Result<bool> {
 /// that skips settings never reads.
 /// `inspect_compose = false` leaves Compose projects uninspected, so a run
 /// that skips them neither calls Compose nor reads their secrets.
+/// `include_on_change = false` leaves out the `on_change` commands that files
+/// and directories have due, as when hooks are disabled.
 pub async fn plan(
     config: &Config,
     secrets: &super::secrets::SecretValues,
     include_firewall: bool,
     include_host: bool,
     inspect_compose: bool,
+    include_on_change: bool,
     principals: super::managed_files::PlannedPrincipals,
 ) -> Result<BootstrapPlan> {
     let mut plan = BootstrapPlan::default();
@@ -236,6 +239,14 @@ pub async fn plan(
     for resource in unavailable_files {
         plan.insert(resource)?;
     }
+    let on_change = super::on_change::plans(
+        config,
+        &files,
+        &directories,
+        super::managed_files::ApplyBatches::PerPhase,
+        include_on_change,
+    )?;
+    let on_change = insert_on_change(&mut plan, on_change)?;
     let builtin_packages = super::packages_from_config(config)?
         .into_iter()
         .filter(|packages| !packages.manager.is_plugin())
@@ -263,10 +274,18 @@ pub async fn plan(
         for dependency in &service_dependencies {
             plan.add_dependency(&id, dependency.clone())?;
         }
+        for command in &on_change {
+            plan.add_ordering(&id, command.clone())?;
+        }
     }
     let user_service_requests = super::user_services::requests_from_config(config)?;
     for status in super::user_services::status(&user_service_requests).await? {
-        plan.insert(status.plan())?;
+        let resource = status.plan();
+        let id = resource.id.clone();
+        plan.insert(resource)?;
+        for command in &on_change {
+            plan.add_ordering(&id, command.clone())?;
+        }
     }
     let firewall = if include_firewall {
         super::firewall::prepare_request_from_config(config)?
@@ -300,11 +319,17 @@ pub async fn plan(
             for dependency in &dependencies {
                 plan.add_dependency(rule_id, dependency.clone())?;
             }
+            for command in &on_change {
+                plan.add_ordering(rule_id, command.clone())?;
+            }
             // Backends apply allow rules before activating default-deny policy.
             plan.add_dependency(&policy_id, rule_id.clone())?;
         }
         for dependency in &dependencies {
             plan.add_dependency(&policy_id, dependency.clone())?;
+        }
+        for command in &on_change {
+            plan.add_ordering(&policy_id, command.clone())?;
         }
     }
     let mut compose = super::compose::prepare_requests_from_config(config)?;
@@ -350,6 +375,9 @@ pub async fn plan(
         plan.insert(resource)?;
         for dependency in dependencies {
             plan.add_dependency(&id, dependency)?;
+        }
+        for command in &on_change {
+            plan.add_ordering(&id, command.clone())?;
         }
     }
     // macOS power settings, and the host checks bootstrap cannot converge,
@@ -415,6 +443,36 @@ pub async fn plan(
     // Validate dependency references and cycles even when callers only need JSON.
     plan.output()?;
     Ok(plan)
+}
+
+/// Add the `on_change` commands that are due, each after every file and
+/// directory of its phase and after the commands before it.
+fn insert_on_change(
+    plan: &mut BootstrapPlan,
+    commands: Vec<ResourcePlan>,
+) -> Result<Vec<ResourceId>> {
+    let mut ids: Vec<ResourceId> = vec![];
+    for command in commands {
+        let id = command.id.clone();
+        let earlier = plan
+            .values()
+            .filter(|resource| resource.phase == command.phase)
+            .filter(|resource| !command.depends_on.contains(&resource.id))
+            .filter(|resource| {
+                matches!(
+                    resource.id.kind.as_str(),
+                    "file" | "directory" | ON_CHANGE_KIND
+                )
+            })
+            .map(|resource| resource.id.clone())
+            .collect::<Vec<_>>();
+        plan.insert(command)?;
+        for resource in earlier {
+            plan.add_ordering(&id, resource)?;
+        }
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 /// Add the `[bootstrap.repos]` repositories and, when `hooks_enabled`, the
