@@ -159,3 +159,32 @@ assert "test -d '$stub_dir'"
 assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$stub_dir")"
 mv "$plugins/one" one-plugin
 assert_not_contains "mise prune --dry-run 2>&1" "$(basename "$stub_dir")"
+
+echo "=== a runtime that a kept tool is bound to ==="
+mv one-plugin "$plugins/one"
+rm stub
+for runtime in node ruby; do
+  printf '[tool_alias]\n%s = "one:%s"\n[tools]\n%s = "1.0.0"\n' "$runtime" "$runtime" "$runtime" >"$global"
+  assert "mise install"
+  old="$(mise where "$runtime")"
+  # a tool in the default layout that runs on it
+  if [[ $runtime == node ]]; then
+    bound="$installs/npm-bound"
+    mkdir -p "$bound/1.0.0"
+    printf 'short = "npm:bound"\nfull = "npm:bound"\n' >"$bound/.mise.backend.toml"
+    printf '{"request":"1.0.0","version":"1.0.0","node":"%s"}' "$old/plugin" >"$bound/1.0.0/.mise-node.json"
+  else
+    bound="$installs/gem-bound"
+    mkdir -p "$bound/1.0.0/libexec/bin"
+    printf 'short = "gem:bound"\nfull = "gem:bound"\n' >"$bound/.mise.backend.toml"
+    ln -s "$old/plugin" "$bound/1.0.0/libexec/bin/ruby"
+  fi
+  printf '[tool_alias]\n%s = "two:%s"\n[tools]\n%s = "1.0.0"\n' "$runtime" "$runtime" "$runtime" >"$global"
+  assert "mise install"
+  assert_not_contains "MISE_PRUNE_EXCLUDE=npm:bound,gem:bound mise prune --dry-run 2>&1" "$(basename "$old")"
+  # it goes together with the tool
+  assert_contains "mise prune --dry-run 2>&1" "$(basename "$old")"
+  assert "mise prune --yes"
+  assert_fail "test -e '$old'"
+  assert_fail "test -e '$bound/1.0.0'"
+done

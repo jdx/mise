@@ -1010,6 +1010,25 @@ pub(crate) fn recorded_installs() -> Vec<RecordedInstall> {
         .collect()
 }
 
+/// The complete installation that holds `path`, whichever backend it came from.
+/// [`installs_of`] misses one that its tool no longer resolves to.
+pub(crate) fn install_containing(path: &Path) -> Option<PathBuf> {
+    if !enabled() {
+        return None;
+    }
+    stores().into_iter().find_map(|store| {
+        [Some(store.clone()), store.canonicalize().ok()]
+            .into_iter()
+            .flatten()
+            .find_map(|spelling| {
+                let name = path.strip_prefix(spelling).ok()?.components().next()?;
+                let name = name.as_os_str().to_str()?;
+                let dir = store.join(name);
+                (has_hash_suffix(name) && has_receipt(&dir)).then_some(dir)
+            })
+    })
+}
+
 /// Whether installations from the canonical `backend` count as installs of `ba`.
 pub(crate) fn installs_from(ba: &crate::args::BackendArg, backend: &str) -> bool {
     backends_of(ba).iter().any(|b| b == backend)

@@ -3034,6 +3034,11 @@ fn receipt_python_containing(
                     .map(ReceiptPython::Legacy)
             })
     })
+    // Fully resolved only: a virtualenv's own interpreter is inside an installation too.
+    .or_else(|| {
+        crate::install_layout::resolver::install_containing(&python.canonicalize().ok()?)
+            .map(ReceiptPython::Identity)
+    })
 }
 
 /// Whether a receipt's interpreter lives in `dir`. A path that only matches once the
@@ -3096,6 +3101,13 @@ fn receipt_python_install(
         .iter()
         .find_map(|root| receipt_legacy_install_name(&resolved, root))
         .map(ReceiptPython::Legacy)
+        // The runtime came from a backend its tool no longer resolves to.
+        .or_else(|| {
+            [python, &resolved]
+                .into_iter()
+                .find_map(crate::install_layout::resolver::install_containing)
+                .map(ReceiptPython::Identity)
+        })
 }
 
 /// The legacy installation directory (`python/<version>`) that `python` resolves into, for a
