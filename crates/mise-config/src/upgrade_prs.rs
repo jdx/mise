@@ -347,6 +347,26 @@ pub enum Breaking {
     Grouped,
 }
 
+/// `[upgrade_prs]` as a mise.toml has it. Every command loads the file, and only
+/// the ones that work on update pull requests need this table, so one written for
+/// a newer mise stops those and nothing else.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(transparent)]
+pub struct UpgradePrsTable(toml::Value);
+
+impl UpgradePrsTable {
+    /// The table, or what this mise cannot read in it.
+    pub fn read(&self) -> Result<UpgradePrsConfig, toml::de::Error> {
+        let mut config: UpgradePrsConfig = self.0.clone().try_into()?;
+        if config.extends.is_some()
+            && let toml::Value::Table(table) = &self.0
+        {
+            config.written = table.clone();
+        }
+        Ok(config)
+    }
+}
+
 fn take_groups(table: &mut toml::Table) -> toml::Table {
     match table.remove("groups") {
         Some(toml::Value::Table(groups)) => groups,
@@ -424,6 +444,31 @@ mod tests {
         assert!(aube.bump);
         assert!(!aube.providers.contains_key("bump"));
         assert_eq!(config.groups["cargo"].breaking, Breaking::Separate);
+    }
+
+    #[test]
+    fn a_table_for_a_newer_mise_fails_only_when_read() {
+        #[derive(Deserialize)]
+        struct File {
+            upgrade_prs: UpgradePrsTable,
+        }
+        let read = |body: &str| toml::from_str::<File>(body).unwrap().upgrade_prs.read();
+        for (body, error) in [
+            ("[upgrade_prs]\nnot_a_key = 1", "unknown field `not_a_key`"),
+            (
+                "[upgrade_prs.groups.a]\nbreaking = \"later\"",
+                "unknown variant `later`",
+            ),
+            ("upgrade_prs = 1", "invalid type"),
+        ] {
+            let err = read(body).unwrap_err().to_string();
+            assert!(err.contains(error), "{err}");
+        }
+        let config = read("[upgrade_prs]\n[upgrade_prs.groups.b]\n[upgrade_prs.groups.a]").unwrap();
+        assert_eq!(config.groups.keys().collect::<Vec<_>>(), ["b", "a"]);
+        assert!(config.written.is_empty());
+        let config = read("[upgrade_prs]\nextends = \"x\"\nautomerge = false").unwrap();
+        assert!(config.written.contains_key("automerge"));
     }
 
     #[test]

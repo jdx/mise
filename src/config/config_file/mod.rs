@@ -611,7 +611,10 @@ pub trait ConfigFile: Debug + Send + Sync {
     }
 
     /// `[upgrade_prs]`, the groups `mise upgrade --pr` opens a pull request for each of.
-    fn upgrade_prs_config(&self) -> Option<mise_config::upgrade_prs::UpgradePrsConfig> {
+    /// An error is about a key or value this mise does not know.
+    fn upgrade_prs_config(
+        &self,
+    ) -> Option<jdx_err::Result<mise_config::upgrade_prs::UpgradePrsConfig>> {
         None
     }
 
