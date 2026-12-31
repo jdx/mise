@@ -20,21 +20,25 @@ pub(super) fn clone(path: &str, output: &str) -> Option<String> {
         name.starts_with(|c: char| c.is_ascii_alphanumeric())
             && (name.chars()).all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
     };
-    // Git would take a ref with a dash in front as an option.
-    if !named(owner) || !named(repo) || git_ref.is_some_and(|git_ref| git_ref.starts_with('-')) {
+    // Git would take a ref with a dash in front as an option. After a `?` come parameters such as
+    // `dir`, which this doesn't read.
+    let unusable = |git_ref: &str| git_ref.starts_with('-') || git_ref.contains('?');
+    if !named(owner) || !named(repo) || git_ref.is_some_and(unusable) {
         return None;
     }
+    // As git names it.
+    let folder = repo.strip_suffix(".git").unwrap_or(repo);
     let checkout = git_ref.map_or(String::new(), |git_ref| {
-        format!(" && git -C {repo} checkout {}", quoted(git_ref))
+        format!(" && git -C {folder} checkout {}", quoted(git_ref))
     });
     let output = match output {
         "" => String::new(),
         output => format!("#{output}"),
     };
-    let flake = quoted(&format!("./{repo}{output}"));
+    let flake = quoted(&format!("./{folder}{output}"));
     Some(format!(
         "Run `git clone https://github.com/{owner}/{repo}{checkout}`, review it, allow it with \
-         `mise trust ./{repo}`, then use its directory, as in `mise nix run {flake}`"
+         `mise trust ./{folder}`, then use its directory, as in `mise nix run {flake}`"
     ))
 }
 
@@ -220,6 +224,15 @@ mod tests {
             "{said}"
         );
         assert!(said.ends_with(&run("mise nix run './tool#cli'")), "{said}");
+        // Git leaves the ending out of the name of the folder.
+        let said = clone("github:example/tool.git/main", "").unwrap();
+        assert!(
+            said.contains(
+                "`git clone https://github.com/example/tool.git && git -C tool checkout main`"
+            ),
+            "{said}"
+        );
+        assert!(said.ends_with(&run("mise nix run ./tool")), "{said}");
         for other in [
             "github:example",
             "github:example/",
@@ -227,6 +240,8 @@ mod tests {
             "github:example/a;b",
             "github:../tool",
             "github:example/tool/--help",
+            "github:example/tool?dir=sub",
+            "github:example/tool/main?dir=sub",
             "gitlab:example/tool",
             "tools",
         ] {
