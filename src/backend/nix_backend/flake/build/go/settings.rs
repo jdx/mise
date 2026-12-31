@@ -464,6 +464,33 @@ enum Dotenv {
     Unknown(Vec<&'static str>),
 }
 
+/// Which of [user_go::NAMES] a JSON, YAML or TOML file sets, each as often as it does. A value
+/// can mention them, too.
+struct Keys(Vec<&'static str>);
+
+impl<'de> serde::Deserialize<'de> for Keys {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Keys;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a mapping of environment variables")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Keys, A::Error> {
+                let mut keys = vec![];
+                while let Some(key) = map.next_key::<String>()? {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                    keys.extend(user_go::NAMES.into_iter().find(|name| *name == key));
+                }
+                Ok(Keys(keys))
+            }
+        }
+        from.deserialize_map(Visitor)
+    }
+}
+
 /// Only plain values of a file with nothing unusual are taken from its text.
 fn dotenv(path: &Path) -> Result<Dotenv> {
     match std::fs::metadata(path) {
@@ -475,9 +502,16 @@ fn dotenv(path: &Path) -> Result<Dotenv> {
     }
     let text = decode_text(&std::fs::read(path)?)?;
     let ext = path.extension().and_then(|ext| ext.to_str());
-    if ext.is_some_and(|ext| ["json", "yaml", "toml"].contains(&ext)) {
-        let text = user_go::without_escapes(&text);
-        return Ok(Dotenv::Unread(user_go::assigned_in(&text)));
+    if let Some(ext @ ("json" | "yaml" | "toml")) = ext {
+        let keys = match ext {
+            "json" => serde_json::from_str(&text).ok(),
+            "yaml" => mise_util::yaml::from_str(&text).ok(),
+            _ => toml::from_str(&text).ok(),
+        };
+        return Ok(Dotenv::Unread(match keys {
+            Some(Keys(keys)) => keys,
+            None => user_go::assigned_in(&user_go::without_escapes(&text)),
+        }));
     }
     let names = user_go::assigned_in(&user_go::without_comments(&text));
     if names.is_empty() {

@@ -81,7 +81,18 @@ unreadable "$project/mise.toml" ""
 echo '{"GOPRIVATE": "ENC[AES256_GCM,data:YQ==,iv:YQ==,tag:YQ==,type:str]", "sops": {"mac": "x"}}' >project/x.json
 env_of '_.file = "x.json"' >project/mise.toml
 unreadable "$project/x.json" "MISE_SOPS_STRICT=false"
-rm project/mise.toml project/x.json
+# A name in another value is no setting, also if the file has a setting too.
+echo '{"HELP": "GOPRIVATE=git.example.com"}' >project/x.json
+sent "mise nix build"
+echo '{"HELP": "GOPRIVATE=git.example.com", "GOPRIVATE": "github.com/google/*"}' >project/x.json
+refuses "" "is private" "mise nix build"
+echo 'HELP: "GOPRIVATE=git.example.com"' >project/x.yaml
+echo 'HELP = "GOPRIVATE=git.example.com"' >project/x.toml
+env_of '_.file = ["x.yaml", "x.toml"]' >project/mise.toml
+sent "mise nix build"
+printf '"GO\\x50RIVATE": "github.com/google/*"\n' >project/x.yaml
+refuses "" "is private" "mise nix build"
+rm project/mise.toml project/x.json project/x.yaml project/x.toml
 printf 'A=1\nBROKEN line\n%s\n' "GOPRIVATE=github.com/google/*" >project/.env
 unreadable "$project/.env" "MISE_ENV_FILE=.env"
 # This is how PowerShell writes a file.
