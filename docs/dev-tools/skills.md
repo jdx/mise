@@ -51,6 +51,13 @@ directories and unrelated links alone, reports any conflicting names as skipped,
 and git still sees them. Run sync again after a version change to update the
 links.
 
+If the skipped skill is one [`[skills]` declares](#declared-skills), `mise skills sync`
+links everything else, then exits with an error that lists the paths in the way.
+Move them away and sync again. To use your own copy instead, remove the entry, or
+[declare your copy](#local-skills) as its `path:` source. A
+skill that comes with a tool only causes a warning, and so does any skipped skill
+when `mise install` or `mise use` links skills through `skills.auto_sync`.
+
 ## Choose a skill directory {#choose-a-skill-directory}
 
 Without `--dir`, sync uses the [`skills.dir`](/configuration/settings.html#skills.dir)

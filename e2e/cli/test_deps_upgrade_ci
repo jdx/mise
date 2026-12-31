@@ -126,6 +126,29 @@ assert "cat .github/workflows/actions.lock" "relocked"
 $upgrade --bump
 assert_contains "cat .github/workflows/ci.yaml" "# v6"
 
+# An action whose tag actions.lock covers gets the new tag, as the lockfile
+# holds the commit. One it does not list is pinned.
+cp .github/workflows/ci.yaml pinned.yaml
+cat >.github/workflows/ci.yaml <<'YAML'
+jobs:
+  test:
+    steps:
+      - uses: actions/checkout@v5
+      - uses: owner/test@v1.2
+YAML
+cat >.github/workflows/actions.lock <<'YAML'
+version: 'v0.0.3'
+workflows:
+    '.github/workflows/ci.yaml':
+        - 'owner/test@v1.2'
+YAML
+assert "$upgrade --dry-run --json | jq -r '.[].to'" "v1.3"
+$upgrade --bump
+assert_contains "cat .github/workflows/ci.yaml" "uses: owner/test@v1.3"
+assert_contains "cat .github/workflows/ci.yaml" "checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v6"
+assert "cat .github/workflows/actions.lock" "relocked"
+mv pinned.yaml .github/workflows/ci.yaml
+
 # The update policy is the project's .github/arbitre.yaml, or the older
 # jactionlint name when no arbitre file exists.
 assert_fail_contains "WANT_CONFIG=.github/arbitre.yaml $upgrade --dry-run" "config was ''"
