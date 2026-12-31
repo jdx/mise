@@ -246,7 +246,10 @@ pub(super) fn materialize<R: Read>(
         "Nix group selection changed"
     );
     let receipt_path = receipt_path(parent, group)?;
-    let _guard = LockFile::at(&receipt_path.with_extension("lock")).lock()?;
+    let _lock = LockFile::at(&receipt_path.with_extension("lock")).lock()?;
+    // From now on an interrupt stops the downloads, and mise exits once the rest is removed.
+    let _guard = mise_util::wind_down::installation();
+    ensure!(!mise_util::wind_down::requested(), "interrupted");
     if let Some(journal) = pending_journal(&receipt_path)? {
         recover_group(parent, group, client, &receipt_path, &journal, None)?;
     }

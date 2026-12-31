@@ -169,11 +169,14 @@ impl NativeLock {
 
     /// Explicit `mise lock --check` can re-evaluate a source. Incidental
     /// lock reads and child activation must never take this path.
-    pub(super) fn verify_for_lock_check(&self, _path: &std::path::Path) -> Result<()> {
+    pub(super) async fn verify_for_lock_check(&self, _path: &std::path::Path) -> Result<()> {
         let requests = self.requests()?;
         match &self.group {
             #[cfg(nix_store)]
-            Group::Nix(group) => nix::resolve(&requests, Some(group), None).map(|_| ()),
+            Group::Nix(group) => {
+                nix::resolve(requests, Some(group.clone()), None).await?;
+                Ok(())
+            }
             #[cfg(not(nix_store))]
             Group::Nix(_) => bail!(
                 "Nix packages require mise's Nix backend (Linux or macOS, built with the `nix` feature)"
@@ -228,7 +231,7 @@ pub(super) struct Resolution {
 enum Inputs {
     Conda(Vec<rattler_conda_types::RepoDataRecord>),
     #[cfg(nix_store)]
-    Nix(Vec<jdix_lib::nix::nixpkgs::Output>),
+    Nix(std::sync::Arc<Vec<jdix_lib::nix::nixpkgs::Output>>),
 }
 
 #[cfg(unix)]
@@ -241,7 +244,9 @@ impl Resolution {
                     .map(|_| ())
             }
             #[cfg(nix_store)]
-            (Group::Nix(group), Inputs::Nix(outputs)) => nix::install(group, outputs),
+            (Group::Nix(group), Inputs::Nix(outputs)) => {
+                nix::install(group.clone(), outputs.clone()).await
+            }
             _ => bail!("mismatched native package inputs"),
         }
     }
@@ -281,11 +286,11 @@ pub(super) async fn resolve(
         #[cfg(nix_store)]
         Provider::Nix => {
             let locked = match locked {
-                Some(Group::Nix(group)) => Some(group),
+                Some(Group::Nix(group)) => Some(group.clone()),
                 _ => None,
             };
-            let (group, outputs) = nix::resolve(&requests, locked, before_date)?;
-            (Group::Nix(group), Inputs::Nix(outputs))
+            let (group, outputs) = nix::resolve(requests, locked, before_date).await?;
+            (Group::Nix(group), Inputs::Nix(outputs.into()))
         }
         #[cfg(not(nix_store))]
         Provider::Nix => bail!(
