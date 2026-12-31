@@ -6,7 +6,8 @@
 export MISE_EXPERIMENTAL=1
 
 git init -q -b main
-for table in 'not_a_key = 1' 'schedule = "yearly"' $'[upgrade_prs.groups.a]\nbreaking = "later"'; do
+for table in 'not_a_key = 1' 'not_a_key = 99999999999999999999' \
+  'not_a_key = { "$__toml_private_datetime" = "none" }' 'schedule = "yearly"' $'[upgrade_prs.groups.a]\nbreaking = "later"'; do
   cat >mise.toml <<TOML
 [env]
 GREETING = "hello"

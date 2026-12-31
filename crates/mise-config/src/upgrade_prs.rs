@@ -350,16 +350,25 @@ pub enum Breaking {
 /// `[upgrade_prs]` as a mise.toml has it. Every command loads the file, and only
 /// the ones that work on update pull requests need this table, so one written for
 /// a newer mise stops those and nothing else.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(transparent)]
-pub struct UpgradePrsTable(toml::Value);
+#[derive(Debug, Clone)]
+pub struct UpgradePrsTable(Result<toml::Value, String>);
+
+impl<'de> Deserialize<'de> for UpgradePrsTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Some TOML does not fit a `toml::Value`, such as an integer over 64
+        // bits. The file is parsed already, so the keys after it are still read.
+        let value = toml::Value::deserialize(deserializer);
+        Ok(Self(value.map_err(|err| err.to_string())))
+    }
+}
 
 impl UpgradePrsTable {
     /// The table, or what this mise cannot read in it.
     pub fn read(&self) -> Result<UpgradePrsConfig, toml::de::Error> {
-        let mut config: UpgradePrsConfig = self.0.clone().try_into()?;
+        let value = self.0.as_ref().map_err(serde::de::Error::custom)?;
+        let mut config: UpgradePrsConfig = value.clone().try_into()?;
         if config.extends.is_some()
-            && let toml::Value::Table(table) = &self.0
+            && let toml::Value::Table(table) = value
         {
             config.written = table.clone();
         }
@@ -460,6 +469,11 @@ mod tests {
                 "unknown variant `later`",
             ),
             ("upgrade_prs = 1", "invalid type"),
+            ("[upgrade_prs]\na = 99999999999999999999", "integer"),
+            (
+                "[upgrade_prs]\na = { \"$__toml_private_datetime\" = \"none\" }",
+                "",
+            ),
         ] {
             let err = read(body).unwrap_err().to_string();
             assert!(err.contains(error), "{err}");
