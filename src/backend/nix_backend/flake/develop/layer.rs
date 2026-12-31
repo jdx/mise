@@ -166,6 +166,7 @@ fn conditions(system: &str, build_local: bool) -> serde_json::Result<String> {
         build_local,
         // Earlier versions had approvals of Go modules here.
         (),
+        super::super::evaluations::READS,
     );
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(
         &conditions,
