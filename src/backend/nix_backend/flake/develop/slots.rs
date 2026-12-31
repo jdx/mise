@@ -717,7 +717,11 @@ pub(in super::super) fn remove_unused(
             idle.push(n);
         }
     }
-    if idle.is_empty() && (dry_run || !super::shared::has_removed(root)) {
+    // An interrupted cleanup can have left shared inputs, also of the last slot that was filled.
+    let has_left = || -> io::Result<bool> {
+        Ok(!dry_run && super::shared::has_removed(root) || super::shared::has_unlisted(root)?)
+    };
+    if idle.is_empty() && !has_left()? {
         return Ok(unused);
     }
     let records = super::prepared::records(&root.join("runtime"), !dry_run).complete()?;
@@ -1580,6 +1584,57 @@ mod tests {
         // The slot of `a` can be that of the damaged one, but not those from here on.
         assert!(!share("a", "b")?);
         assert!(share("b", "c")? && share("c", "d")?);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_inputs_that_an_interrupted_cleanup_left_go_without_an_idle_slot()
+    -> jdx_err::Result<()> {
+        let root = root();
+        let dir = root.path().join(SLOTS);
+        let place = |name: &str| root.path().join("runtime/i").join(name);
+        // A shell whose only shared input is `name`.
+        let fill = |name: &'static str| -> jdx_err::Result<Slot> {
+            let (hold, inputs) = acquire(root.path(), wanted(name), shell(name))?;
+            fs::write(inputs.join("shared"), format!("{name}\n"))?;
+            for name in [".jdix", name] {
+                fs::create_dir_all(place(name))?;
+            }
+            Ok(Slot::new(&dir, hold.slot()))
+        };
+        let now = SystemTime::now();
+        let run = |dry_run| remove_unused(root.path(), now, DAY * 7, dry_run, None);
+        let shared = |name| Unused {
+            shared: vec![place(name)],
+            ..Default::default()
+        };
+
+        // It stopped before it removed what only this slot had.
+        fill("a")?.empty()?;
+        assert_eq!(run(true)?, shared("a"));
+        assert!(place("a").exists());
+        assert_eq!(run(false)?, shared("a"));
+        assert!(!place("a").exists());
+        for dry_run in [true, false] {
+            assert_eq!(run(dry_run)?, Unused::default());
+        }
+
+        // The same with a shell that is in use, whose list can't be read at first.
+        let (last, used) = (fill("a")?, fill("b")?);
+        last.empty()?;
+        let list = used.inputs.join("shared");
+        fs::rename(&list, list.with_extension("moved"))?;
+        fs::create_dir(&list)?;
+        for dry_run in [true, false] {
+            assert!(run(dry_run).is_err());
+        }
+        assert!(place("a").exists() && place("b").exists());
+        fs::remove_dir(&list)?;
+        fs::rename(list.with_extension("moved"), &list)?;
+        for dry_run in [true, false] {
+            assert_eq!(run(dry_run)?, shared("a"));
+        }
+        assert!(!place("a").exists() && place("b").exists());
         Ok(())
     }
 
