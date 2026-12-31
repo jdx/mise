@@ -23,41 +23,7 @@ pub(super) fn fetch_pinned(lock: &str, cache: &Cache, offline: bool) -> Result<F
 }
 
 pub(super) fn fetch(project: &LocalFlake, cache: &Cache, offline: bool) -> Result<FetchedSources> {
-    fetch_with(project, cache, transport(offline))
-}
-
-/// [fetch] before an evaluation, whose result is `sandboxed` or not. If it is and the sandbox
-/// doesn't work here, this fails before the first download, which can take minutes.
-pub(super) fn fetch_for(
-    project: &LocalFlake,
-    cache: &Cache,
-    offline: bool,
-    sandboxed: bool,
-) -> Result<FetchedSources> {
-    let mut send = transport(offline);
-    let mut unchecked = sandboxed && !offline;
-    let mut refused = None;
-    let fetched = fetch_with(project, cache, |request| {
-        if std::mem::take(&mut unchecked)
-            && let Err(error) = super::sandbox::check()
-        {
-            refused = Some(error);
-            return Err(io::Error::other("the sandbox does not work here"));
-        }
-        send(request)
-    });
-    match refused {
-        Some(refused) => Err(refused),
-        None => fetched.wrap_err("verifying locked flake inputs"),
-    }
-}
-
-fn fetch_with(
-    project: &LocalFlake,
-    cache: &Cache,
-    send: impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>>,
-) -> Result<FetchedSources> {
-    let fetched = project.fetch_with(cache, send);
+    let fetched = project.fetch_with(cache, transport(offline));
     fetched.map_err(|err| {
         let input = failed_input(project.lock(), &err);
         let err = jdx_err::Report::from(err);
