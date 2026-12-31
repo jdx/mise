@@ -474,49 +474,69 @@ impl Locked {
     }
 
     /// `updated`, where arbitre pinned every action of `current` to a commit, with
-    /// the new tag instead for each action whose tag the lockfile covers: it holds
-    /// the commit. The lockfile has no calls of reusable workflows.
-    fn keep_tags(&self, path: &Path, current: &str, updated: String) -> String {
+    /// the new tag instead for each action whose tag in `before`, the project's own
+    /// file, the lockfile covers: it holds the commit.
+    fn keep_tags(&self, path: &Path, before: &str, current: &str, updated: String) -> String {
         let Some(locked) = self.0.get(path) else {
             return updated;
         };
         // `merge` refuses an update that adds or removes lines.
-        if current.lines().count() != updated.lines().count() {
+        let count = updated.lines().count();
+        if [before, current].iter().any(|t| t.lines().count() != count) {
             return updated;
         }
-        let lines = current
+        let lines = before
             .split_inclusive('\n')
+            .zip(current.split_inclusive('\n'))
             .zip(updated.split_inclusive('\n'));
         lines
-            .map(|(old, new)| match keep_tag(locked, old, new) {
-                Some(line) => Cow::Owned(line),
-                None => Cow::Borrowed(new),
+            .map(|((before, current), new)| {
+                let is_kept = is_locked(locked, before);
+                match is_kept.then(|| with_tag(current, new)).flatten() {
+                    Some(line) => Cow::Owned(line),
+                    None => Cow::Borrowed(new),
+                }
             })
             .collect()
     }
 }
 
-/// The line `old` with the tag of the release that `new` pins to a commit, if
-/// `locked` has the tag of `old`.
-fn keep_tag(locked: &BTreeSet<String>, old: &str, new: &str) -> Option<String> {
-    let (before, after) = (USE.captures(old)?, USE.captures(new)?);
-    if before[2] != after[2] || is_commit(&before[3]) || !is_commit(&after[3]) {
-        return None;
-    }
+/// Whether `line` uses an action by a tag that is in `locked`. The lockfile has no
+/// calls of reusable workflows, only maybe an action of the same repository.
+fn is_locked(locked: &BTreeSet<String>, line: &str) -> bool {
+    let Some(uses) = USE.captures(line) else {
+        return false;
+    };
+    let is_workflow = [".yml", ".yaml"].iter().any(|ext| uses[2].ends_with(ext));
     // An action in a directory is locked by its repository.
-    let repo = before[2].splitn(3, '/').take(2).join("/");
-    if !locked.contains(&format!("{repo}@{}", &before[3]).to_ascii_lowercase()) {
+    let repo = uses[2].splitn(3, '/').take(2).join("/");
+    !is_workflow
+        && !is_commit(&uses[3])
+        && locked.contains(&format!("{repo}@{}", &uses[3]).to_ascii_lowercase())
+}
+
+/// The line `current` with the tag of the release that `new` pins to a commit, if
+/// the comment that arbitre wrote gives it in full.
+fn with_tag(current: &str, new: &str) -> Option<String> {
+    let (old, after) = (USE.captures(current)?, USE.captures(new)?);
+    if old[2] != after[2] || is_commit(&old[3]) || !is_commit(&after[3]) {
         return None;
     }
-    // arbitre keeps a comment that is still true, so `@v1.2.0 # v1` can say less
-    // than the tag did.
     let tag = after.get(4)?.as_str();
     let parts = |tag: &str| tag.split('.').count();
-    if parts(tag) < parts(&before[3]) {
+    let comment = old.get(4).map(|comment| comment.as_str());
+    // arbitre keeps a comment that is still true, so the one of `@v1.2.0 # v1` can
+    // say less than the tag did, and the one of `@v1 # v1` hides a new release.
+    if parts(tag) < parts(&old[3]) || (comment == Some(tag) && parts(tag) < 3) {
         return None;
     }
-    let at = before.get(3)?.range();
-    Some(format!("{}{tag}{}", &old[..at.start], &old[at.end..]))
+    let (at, pin) = (old.get(3)?.range(), after.get(3)?.range());
+    // arbitre updates a version in the comment, and adds one where there is none.
+    let rest = match comment {
+        Some(_) => &new[pin.end..],
+        None => &current[at.end..],
+    };
+    Some(format!("{}{tag}{rest}", &current[..at.start]))
 }
 
 /// The action a line uses, and its version. A commit without one is its own.
@@ -783,7 +803,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let mut files = Vec::new();
     for (path, before) in inputs {
         let copy = work.join(&path);
-        let updated = locked.keep_tags(&path, &before, std::fs::read_to_string(&copy)?);
+        let updated = locked.keep_tags(&path, &before, &before, std::fs::read_to_string(&copy)?);
         let after = merge(tool, &path, [&before, &before, &updated], |change, _| {
             takes(change)
         })?;
@@ -837,7 +857,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             for (path, before, after) in &mut files {
                 let copy = work.join(&*path);
                 let updated = std::fs::read_to_string(&copy)?;
-                let updated = locked.keep_tags(path, after, updated);
+                let updated = locked.keep_tags(path, before, after, updated);
                 *after = merge(tool, path, [before, after, &updated], |change, current| {
                     takes(change)
                         && advisories::action_repo(&change.name) == repo
@@ -1067,6 +1087,7 @@ mod tests {
         - 'acme/major@v1'
         - 'acme/vague@v1.2.0'
         - 'acme/pinned@cccccccccccccccccccccccccccccccccccccccc'
+        - 'acme/flows@v1.2.0'
 ",
         );
         let commit = "a".repeat(40);
@@ -1074,7 +1095,7 @@ mod tests {
         let keep = |path: &Path, old: &str, new: &str| {
             let old = format!("steps:\n      - uses: {old}\n");
             let new = format!("steps:\n      - uses: {new}\n");
-            let kept = locked.keep_tags(path, &old, new);
+            let kept = locked.keep_tags(path, &old, &old, new);
             let uses = kept.strip_prefix("steps:\n      - uses: ").unwrap();
             uses.trim_end().to_string()
         };
@@ -1091,17 +1112,39 @@ mod tests {
             keep(ci, "'acme/scan@v1.2.0' # for SARIF", &new),
             "'acme/scan@v1.3.0' # for SARIF"
         );
+        // A version in the comment is updated with the tag.
+        let new = pinned("acme/scan", "v1.3.0 for SARIF");
+        assert_eq!(
+            keep(ci, "acme/scan@v1.2.0 # v1.2.0 for SARIF", &new),
+            "acme/scan@v1.3.0 # v1.3.0 for SARIF"
+        );
+        let new = pinned("acme/scan", "v1.2.0");
+        let old = "acme/scan@v1.2.0 # v1.2.0";
+        assert_eq!(keep(ci, old, &new), old);
         // Without a new release, nothing changes.
         let new = pinned("acme/scan", "v1.2.0");
         assert_eq!(keep(ci, "acme/scan@v1.2.0", &new), "acme/scan@v1.2.0");
         let new = pinned("acme/major", "v2.0.1");
         assert_eq!(keep(ci, "acme/major@v1", &new), "acme/major@v2.0.1");
 
-        // These get a commit: a tag that is not in the lockfile, one in a workflow
-        // it does not list, a commit, and a comment that says less than the tag.
+        // A fix for an advisory can come after an update that the lockfile does not
+        // have yet.
+        let line = |uses: &str| format!("      - uses: {uses}\n");
+        let (before, current) = (line("acme/scan@v1.2.0"), line("acme/scan@v1.3.0"));
+        let new = line(&pinned("acme/scan", "v1.3.1"));
+        assert_eq!(
+            locked.keep_tags(ci, &before, &current, new),
+            line("acme/scan@v1.3.1")
+        );
+
+        // These get a commit: a reusable workflow, also when an action of its
+        // repository is in the lockfile, a tag that is not there, one in a workflow
+        // it does not list, a commit, and a comment that may hide the new version.
         let new = pinned("acme/flows/.github/workflows/a.yml", "v1.3.0");
         let old = "acme/flows/.github/workflows/a.yml@v1.2.0";
         assert_eq!(keep(ci, old, &new), new);
+        let new = pinned("acme/other", "v1.3.0");
+        assert_eq!(keep(ci, "acme/other@v1.2.0", &new), new);
         let new = pinned("acme/scan", "v1.3.0");
         assert_eq!(keep(Path::new("action.yml"), "acme/scan@v1.2.0", &new), new);
         let new = pinned("acme/pinned", "v1.3.0");
@@ -1109,6 +1152,8 @@ mod tests {
         assert_eq!(keep(ci, &old, &new), new);
         let new = pinned("acme/vague", "v1");
         assert_eq!(keep(ci, "acme/vague@v1.2.0 # v1", &new), new);
+        let new = pinned("acme/major", "v1");
+        assert_eq!(keep(ci, "acme/major@v1 # v1", &new), new);
     }
 
     #[test]
