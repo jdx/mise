@@ -126,9 +126,25 @@ assert "cat .github/workflows/actions.lock" "relocked"
 $upgrade --bump
 assert_contains "cat .github/workflows/ci.yaml" "# v6"
 
-# An action whose tag actions.lock covers gets the new tag, as the lockfile
-# holds the commit. One it does not list is pinned.
+# An arbitre that can leave the relock to mise sees actions.lock, so that it keeps
+# the tags in the workflows the lockfile lists. The runs above are with an older
+# one, which must not see it.
 cp .github/workflows/ci.yaml pinned.yaml
+mv bin/arbitre old-arbitre
+cat >bin/arbitre <<'SH'
+#!/bin/sh
+set -eu
+case "$*" in
+  "update --help") echo "  --no-relock  leave actions.lock as it is" && exit ;;
+  *--freeze*--no-relock*) ;;
+  *) exit 2 ;;
+esac
+grep -q "owner/test@v1.2" .github/workflows/actions.lock
+sed 's/@v5$/@v6/; s/@v1.2$/@v1.3/' .github/workflows/ci.yaml >tmp
+mv tmp .github/workflows/ci.yaml
+echo '[]'
+SH
+chmod +x bin/arbitre
 cat >.github/workflows/ci.yaml <<'YAML'
 jobs:
   test:
@@ -140,14 +156,16 @@ cat >.github/workflows/actions.lock <<'YAML'
 version: 'v0.0.3'
 workflows:
     '.github/workflows/ci.yaml':
+        - 'actions/checkout@v5'
         - 'owner/test@v1.2'
 YAML
 assert "$upgrade --dry-run --json | jq -r '.[].to'" "v1.3"
 $upgrade --bump
 assert_contains "cat .github/workflows/ci.yaml" "uses: owner/test@v1.3"
-assert_contains "cat .github/workflows/ci.yaml" "checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v6"
+assert_contains "cat .github/workflows/ci.yaml" "uses: actions/checkout@v6"
 assert "cat .github/workflows/actions.lock" "relocked"
 mv pinned.yaml .github/workflows/ci.yaml
+mv old-arbitre bin/arbitre
 
 # The update policy is the project's .github/arbitre.yaml, or the older
 # jactionlint name when no arbitre file exists.

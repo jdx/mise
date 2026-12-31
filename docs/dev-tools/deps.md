@@ -1347,10 +1347,11 @@ the upgrade stops if it changes before mise writes the new pins. If the reposito
 tracks `.github/workflows/actions.lock`, mise also runs GitHub's standalone
 `gh-actions-lock` to refresh and verify it.
 
-An action that names a tag, such as `actions/checkout@v7.0.1`, gets the new tag
-instead of a commit when `actions.lock` lists it for that workflow, since the
+In a workflow that `actions.lock` lists, an action that names a tag, such as
+`actions/checkout@v7.0.1`, gets the new tag instead of a commit, since the
 lockfile holds the commit. Commit SHAs stay commit SHAs. Calls of reusable
-workflows, which the lockfile does not cover, are pinned to a commit too.
+workflows, which the lockfile does not cover, are pinned to a commit. This needs
+arbitre 3.3.0 or newer; with an older one, mise pins every action to a commit.
 
 mise installs both tools when neither the project nor `PATH` has them, also for
 `--dry-run`, which needs them to see what would change. It takes the version the
