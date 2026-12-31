@@ -853,14 +853,19 @@ pub(crate) async fn create_staging(session: &SshSession<'_>) -> Result<Staging> 
         staging_creation_script()
     );
     let output = session.output_async(&["sh", "-c", &script]).await?;
-    let output = output.trim();
-    let (os, path) = output.rsplit_once('\n').unwrap_or(("", output));
+    let (macos, path) = parse_staging(&output);
     let path = path.to_string();
     validate_staging_path(&path)?;
-    let awake = (os.trim() == "Darwin")
-        .then(|| session.keep_awake())
-        .flatten();
+    let awake = macos.then(|| session.keep_awake()).flatten();
     Ok(Staging { path, awake })
+}
+
+/// Whether the host is a Mac, and its staging directory: the last two lines of
+/// the output, after whatever the login shell's startup files print.
+fn parse_staging(output: &str) -> (bool, &str) {
+    let mut lines = output.trim().lines().rev().map(str::trim);
+    let path = lines.next().unwrap_or_default();
+    (lines.next() == Some("Darwin"), path)
 }
 
 /// Holds off idle sleep (`-i`, and `-s` on AC power) while its input keeps
@@ -4562,6 +4567,19 @@ mod tests {
         assert!(child.wait()?.success());
         drop(stdin);
         Ok(())
+    }
+
+    #[test]
+    fn staging_output_names_the_os_and_the_directory() {
+        let path = "/tmp/mise-bootstrap.x";
+        assert_eq!(parse_staging(&format!("Darwin\n{path}\n")), (true, path));
+        assert_eq!(
+            parse_staging(&format!("welcome\nDarwin\n{path}\n")),
+            (true, path)
+        );
+        assert_eq!(parse_staging(&format!("Linux\n{path}\n")), (false, path));
+        assert_eq!(parse_staging(&format!("{path}\n")), (false, path));
+        assert_eq!(parse_staging(""), (false, ""));
     }
 
     #[cfg(unix)]
