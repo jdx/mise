@@ -970,12 +970,18 @@ impl Applying<'_> {
     /// **An unsaved edit is saved before it is replaced**, an edited mode
     /// included. The checkpoint this operation started with leaves out
     /// manual-save files and ones history does not save, and `undo` restores
-    /// from history alone. A file history leaves out is not replaced. A path
-    /// that only other machines have saved so far cannot be saved here before
-    /// the pull, so that one is replaced with a warning.
+    /// from history alone. Only history says what is saved: a path that only
+    /// other machines have saved so far is planned with its live file as the
+    /// saved version. Such a path cannot be saved here before the pull, so it
+    /// is replaced with a warning. Any other edit that history still does not
+    /// hold stops the pull.
     fn protect_unsaved_edits(&mut self) -> Result<()> {
         let repo = self.pull.repo;
-        let holds = |head: Option<&str>, step: &Step, saved: Option<Object>| -> Result<bool> {
+        let is_saved = |head: Option<&str>, step: &Step| -> Result<bool> {
+            let saved = head
+                .map(|head| repo.restored_object_at(head, &step.pending.branch_path))
+                .transpose()?
+                .flatten();
             Ok(same_object(&step.before, &saved)
                 && step.before_mode
                     == saved_permissions(
@@ -986,25 +992,27 @@ impl Applying<'_> {
                         &step.path,
                     )?)
         };
-        let is_saved = |head: Option<&str>, step: &Step| -> Result<bool> {
-            let saved = head
-                .map(|head| repo.restored_object_at(head, &step.pending.branch_path))
-                .transpose()?
-                .flatten();
-            holds(head, step, saved)
-        };
         let planned = self.application_head.as_deref();
         let mut unsaved = vec![];
         for step in self.ready.iter().copied() {
             let replaced = step.before.is_some()
                 && (step.before != step.pending.object || step.before_mode != step.desired_mode);
-            if replaced
-                && !holds(planned, step, step.pending.local.clone())?
-                && !is_saved(planned, step)?
-            {
+            if replaced && !is_saved(planned, step)? {
                 unsaved.push(step);
             }
         }
+        if unsaved.is_empty() {
+            return Ok(());
+        }
+        // a file that is still as this machine last saved it, before another
+        // machine saved a newer version, holds no edit
+        let unheld = super::share::current(repo, self.pull.tracked)?.unheld;
+        unsaved.retain(|step| {
+            !matches!(
+                unheld.get(&step.pending.branch_path),
+                Some(base @ Some(_)) if same_object(&step.before, base)
+            )
+        });
         if unsaved.is_empty() {
             return Ok(());
         }
@@ -1023,13 +1031,31 @@ impl Applying<'_> {
             }
         }
         if !missing.is_empty() {
-            let omitted = self.pull.tracked.walk()?.omitted;
+            let walk = self.pull.tracked.walk()?;
+            let left_out = |step: &Step, reasons: &[crate::history::store::PathReason]| {
+                reasons
+                    .iter()
+                    .find(|left_out| {
+                        step.path
+                            .starts_with(mise_util::file::replace_path(&left_out.path))
+                    })
+                    .map(|left_out| left_out.reason.clone())
+            };
             for step in missing {
-                if let Some(omission) = omitted.iter().find(|omission| {
-                    step.path
-                        .starts_with(mise_util::file::replace_path(&omission.path))
-                }) {
-                    return Err(unsavable(step, &omission.reason));
+                if let Some(reason) = left_out(step, &walk.omitted) {
+                    return Err(unsavable(step, &reason));
+                }
+                let branch_path = &step.pending.branch_path;
+                let saved_here = !unheld.contains_key(branch_path)
+                    && planned
+                        .map(|head| repo.object_at(head, branch_path))
+                        .transpose()?
+                        .flatten()
+                        .is_some();
+                if saved_here {
+                    let reason = left_out(step, &walk.incomplete)
+                        .unwrap_or_else(|| "the checkpoint does not hold it".into());
+                    return Err(unsavable(step, &reason));
                 }
                 warn!(
                     "history: this machine's version of {} is not saved, so `mise dot undo` cannot bring it back",
