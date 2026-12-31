@@ -657,8 +657,13 @@ pub async fn add_repos_and_hooks(
             let name = phase.to_string();
             let id = ResourceId::new("hook", format!("{name}:{index}"));
             plan.insert(
-                ResourcePlan::new(id.clone(), "not run", hook.run.clone(), ResourceAction::Run)
-                    .with_hook_phase(name),
+                ResourcePlan::new(
+                    id.clone(),
+                    "not run",
+                    super::hooks::planned_command(&hook.run, hook.as_root),
+                    ResourceAction::Run,
+                )
+                .with_hook_phase(name),
             )?;
             if let Some(previous) = previous.take() {
                 plan.add_ordering(&id, previous)?;

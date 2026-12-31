@@ -153,7 +153,7 @@ cat <<'EOF3' >>"$config/mise.toml"
 run = "echo from the task >>~/account-hook"
 EOF3
 tar -C "$config" -cf "$PWD/config.tar" .
-hook='{"phase":"post-tools","run":"sh scripts/setup.sh {{ config_root }}","description":null,"silent":false,"as_bootstrap_user":true,"config_path":"mise.toml"}'
+hook='{"phase":"post-tools","run":"sh scripts/setup.sh {{ config_root }}","description":null,"silent":false,"as_bootstrap_user":true,"as_root":false,"config_path":"mise.toml"}'
 as_user="__MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --run hooks"
 copy=$(cd "$state/bootstrap-user/config" && pwd -P)
 assert_succeed "$as_user --hook '$hook' <'$PWD/config.tar'"
@@ -178,10 +178,10 @@ assert_not_contains "mise -C own bootstrap --dry-run 2>&1" "# as"
 assert_succeed "mise -C own bootstrap --yes --only final-hook"
 assert "cat ~/own-hook" "own"
 # a value that mise does not know never runs the hook
-sed 's/bootstrap-user/root/' own/mise.toml >own/other.toml
+sed 's/bootstrap-user/admin/' own/mise.toml >own/other.toml
 mv own/other.toml own/mise.toml
 rm ~/own-hook
-assert_contains "mise -C own bootstrap --yes --only final-hook 2>&1" 'expected `run_as` to be "bootstrap-user"'
+assert_contains "mise -C own bootstrap --yes --only final-hook 2>&1" 'expected `run_as` to be "bootstrap-user" or "root"'
 assert_fail "test -e ~/own-hook"
 
 # the services parts: a unit or service of the account's own systemd user

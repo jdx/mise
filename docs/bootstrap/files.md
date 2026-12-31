@@ -402,21 +402,26 @@ such as one that makes the system read the new file:
 ```toml
 [bootstrap.files."/etc/sysctl.d/99-inotify.conf"]
 content = "fs.inotify.max_user_watches = 524288"
-on_change = "sudo sysctl --system"
+on_change = { run = "sysctl --system", run_as = "root" }
 
 [bootstrap.files."/etc/udev/rules.d/70-keyboard.rules"]
 source = "udev/70-keyboard.rules"
-on_change = ["sudo udevadm control --reload-rules", "sudo udevadm trigger"]
+on_change = { run = ["udevadm control --reload-rules", "udevadm trigger"], run_as = "root" }
 
 [bootstrap.files."/etc/default/grub.d/50-console.cfg"]
 content = 'GRUB_CMDLINE_LINUX="console=ttyS0"'
-on_change = "sudo update-grub"
+on_change = { run = "update-grub", run_as = "root" }
 ```
 
-The value is one command or a list of them. Commands run like
-[bootstrap hooks](/bootstrap.html#hooks): in the default inline shell, as the user
-running mise, with the same template variables. Add `sudo` to a command that
-needs root, even when the file itself is written with it. A config has to be
+The value is one command, a list of them, or a table with `run` and `run_as`.
+Commands run like [bootstrap hooks](/bootstrap.html#hooks): in the default inline
+shell, as the user running mise, with the same template variables.
+
+A command that needs root has to ask for it, even when the file itself is written
+with root. `run_as = "root"` runs the commands of the entry
+[as root](/bootstrap.html#run-as-root), the way mise writes the file: through
+`sudo`, or directly when mise already runs as root. mise versions without it
+refuse the table. A config has to be
 [trusted](/cli/trust.html) for any of this to apply.
 
 ### When `on_change` commands run
@@ -476,7 +481,7 @@ still pending from an earlier run, whose files already match:
 ```text
 $ mise bootstrap files status
 unchanged  file:/etc/default/grub.d/50-console.cfg  file mode 0644 uid 0 gid 0  file mode 0644    ~/fleet/mise.toml
-run        on-change:1                              failed or not run earlier   sudo update-grub  ~/fleet/mise.toml
+run        on-change:1                              failed or not run earlier   update-grub (as root)  ~/fleet/mise.toml
 ```
 
 A command that is due counts as a difference: `status --missing` exits with
@@ -639,7 +644,7 @@ contents, declare it absent with `recursive = true`.
 | `phase`        | both        | `"pre-packages"` or `"post-packages"`                                       | `"post-packages"`                                         |
 | `os`           | both        | Selector or list of selectors                                               | Every platform                                            |
 | `notify`       | both        | Names of system services in `[bootstrap.services]`                          | `[]`                                                      |
-| `on_change`    | both        | A command or list of commands to run after a change                         | `[]`                                                      |
+| `on_change`    | both        | A command, a list of commands, or a table, to run after a change            | `[]`                                                      |
 
 An absent file cannot set `source`, `content`, `block`, or `remove_empty`. A
 file without `source`, `content`, or `block` that sets no `mode`, `owner`, or

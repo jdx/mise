@@ -502,6 +502,34 @@ These hooks run on the machine being bootstrapped, so in a
 run on your own machine before and after a remote run, or around each host, see
 [`[bootstrap.remote.hooks]`](/bootstrap/remote-fleet.html#controller-hooks).
 
+### Run a hook as root {#run-as-root}
+
+Hooks run as the user running mise. Set `run_as = "root"` on a hook that needs
+root:
+
+```toml
+[bootstrap.hooks.post-packages]
+run = "systemctl daemon-reload"
+run_as = "root"
+```
+
+mise then elevates the command the way it does for its own steps, with `sudo`,
+`run0`, or `doas`, and follows the
+[`system_packages.sudo`](/configuration/settings.html#system_packages.sudo) and
+[`system_packages.elevate_with`](/configuration/settings.html#system_packages.elevate_with)
+settings. When mise already runs as root, as in a container or in
+[pull mode](/bootstrap/pull.html), the command runs directly, so the machine does
+not need `sudo`. That is the difference from writing `sudo` in the command.
+
+The whole command runs as root, with the environment that `sudo` gives it.
+[`on_change`](/bootstrap/files.html#run-a-command-after-a-change) takes the same
+key. On Windows the key does nothing.
+
+mise versions without `run_as = "root"` warn and leave the hook out, and the rest
+of the bootstrap goes on. Versions from before `run_as` warn and run the command
+without root. Set [`min_version`](/configuration.html#minimum-mise-version) so
+that they stop instead.
+
 ### Run a hook as the bootstrap user {#run-as}
 
 When [pull mode](/bootstrap/pull.html#user) acts for an account, hooks run as
