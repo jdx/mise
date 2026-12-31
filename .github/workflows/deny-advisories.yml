@@ -40,9 +40,8 @@ jobs:
       # A separately installed cargo-deny drifted behind it once: 0.19 reports
       # every transitive unmaintained crate, while 0.22 reports only those the
       # workspace depends on directly.
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         with:
-          min_version: 2026.12.15
           install_args: cargo-deny
           cache: false
       - name: Check advisories
