@@ -11,7 +11,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use jdx_err::{Result, WrapErr, bail};
 use mise_config::managed_files::{Acl, AclAccess};
@@ -263,15 +263,29 @@ impl Drop for ProcessToken {
 /// administrators out, and give a file any owner, as root can on Unix. Windows gives
 /// administrators these privileges turned off. They are off again after it, so the commands
 /// mise starts do not inherit them.
-pub(crate) struct BackupPrivileges(Vec<TOKEN_PRIVILEGES>);
+pub(crate) struct BackupPrivileges(());
+
+/// The privileges belong to the process, so they stay on until the last of the values that need
+/// them is dropped.
+struct HeldPrivileges {
+    holders: usize,
+    /// What restores them.
+    previous: Vec<TOKEN_PRIVILEGES>,
+}
+
+static HELD_PRIVILEGES: Mutex<HeldPrivileges> = Mutex::new(HeldPrivileges {
+    holders: 0,
+    previous: vec![],
+});
 
 impl BackupPrivileges {
     pub(crate) fn enable() -> Self {
-        if !is_elevated() {
-            return Self(vec![]);
-        }
-        Self(
-            ["SeBackupPrivilege", "SeRestorePrivilege"]
+        let mut held = HELD_PRIVILEGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        held.holders += 1;
+        if held.holders == 1 && is_elevated() {
+            held.previous = ["SeBackupPrivilege", "SeRestorePrivilege"]
                 .into_iter()
                 .filter_map(|name| match Self::enable_one(name) {
                     Ok(previous) => Some(previous),
@@ -280,8 +294,9 @@ impl BackupPrivileges {
                         None
                     }
                 })
-                .collect(),
-        )
+                .collect();
+        }
+        Self(())
     }
 
     /// Turns the privilege on, returning what restores it.
@@ -321,7 +336,14 @@ impl BackupPrivileges {
 
 impl Drop for BackupPrivileges {
     fn drop(&mut self) {
-        for previous in &self.0 {
+        let mut held = HELD_PRIVILEGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        held.holders -= 1;
+        if held.holders > 0 {
+            return;
+        }
+        for previous in &std::mem::take(&mut held.previous) {
             if let Err(error) = Self::adjust(previous) {
                 debug!("could not restore a privilege: {error}");
             }

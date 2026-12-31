@@ -141,14 +141,15 @@ pub(super) fn one_spelling(path: &Path) -> PathBuf {
             _ => unit,
         }
     };
-    let mut ignores = Some(true);
+    let _privileges = BackupPrivileges::enable();
+    let mut case = NameCase::Ignored;
     let mut spelled = PathBuf::new();
     for component in path.components() {
-        if matches!(component, Component::Normal(_)) {
-            ignores = ignores.and_then(|above| ignores_case(&spelled, above));
+        if matches!(component, Component::Normal(_)) && case != NameCase::Unreachable {
+            case = name_case(&spelled, case);
         }
         let path = spelled.join(component);
-        spelled = if ignores == Some(true) {
+        spelled = if case == NameCase::Ignored {
             let name = component.as_os_str().encode_wide().map(upper).collect();
             let mut spellings = SPELLINGS.lock().unwrap_or_else(PoisonError::into_inner);
             spellings.entry((spelled, name)).or_insert(path).clone()
@@ -159,27 +160,48 @@ pub(super) fn one_spelling(path: &Path) -> PathBuf {
     spelled
 }
 
-/// Whether names in `directory` that differ only in case are the same name. A directory that does
-/// not exist will be like the one above it. `None` when mise cannot tell, for this directory and
-/// for everything below it.
-fn ignores_case(directory: &Path, above: bool) -> Option<bool> {
+/// Whether names in a directory that differ only in case are the same name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NameCase {
+    Ignored,
+    Matters,
+    /// Windows does not say, but may for a directory below.
+    Unknown,
+    /// An elevated run looks no further, since there is or may be an untrusted link.
+    Unreachable,
+}
+
+/// The [`NameCase`] of `directory`, which will be that of the one above when it does not exist.
+fn name_case(directory: &Path, above: NameCase) -> NameCase {
+    let unknown = if is_elevated() {
+        NameCase::Unreachable
+    } else {
+        NameCase::Unknown
+    };
     let mut handle = match open_no_follow(directory, READ_ATTRIBUTES, SHARE_ALL) {
         Ok(handle) => handle,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(above),
-        Err(_) => return None,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return above,
+        Err(_) => return unknown,
     };
-    if handle.metadata().ok()?.file_type().is_symlink() {
-        if is_elevated() {
-            let link = open_no_follow(directory, READ_CONTROL, SHARE_ALL).ok()?;
-            if link_is_untrusted(&link).ok()? {
-                return None;
-            }
+    let Ok(metadata) = handle.metadata() else {
+        return unknown;
+    };
+    if metadata.file_type().is_symlink() {
+        let trusted = !is_elevated()
+            || open_no_follow(directory, READ_CONTROL, SHARE_ALL)
+                .and_then(|link| link_is_untrusted(&link))
+                .is_ok_and(|untrusted| !untrusted);
+        if !trusted {
+            return NameCase::Unreachable;
         }
-        handle = fs::OpenOptions::new()
+        let target = fs::OpenOptions::new()
             .access_mode(READ_ATTRIBUTES)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(directory)
-            .ok()?;
+            .open(directory);
+        let Ok(target) = target else {
+            return unknown;
+        };
+        handle = target;
     }
     let mut information = FILE_CASE_SENSITIVE_INFO { Flags: 0 };
     // SAFETY: the handle is open and the structure is the one this class fills
@@ -192,10 +214,11 @@ fn ignores_case(directory: &Path, above: bool) -> Option<bool> {
         )
     });
     match read {
-        Ok(()) => Some(information.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR == 0),
+        Ok(()) if information.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0 => NameCase::Matters,
+        Ok(()) => NameCase::Ignored,
         // File systems without the attribute ignore case.
-        Err(error) if is_unsupported(&error) => Some(true),
-        Err(_) => None,
+        Err(error) if is_unsupported(&error) => NameCase::Ignored,
+        Err(_) => NameCase::Unknown,
     }
 }
 

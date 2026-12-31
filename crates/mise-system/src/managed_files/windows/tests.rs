@@ -660,3 +660,48 @@ fn names_stay_apart_where_case_matters() {
         "foo"
     );
 }
+
+#[test]
+fn case_is_known_below_directories_that_shut_the_user_out() {
+    let temp = tempfile::tempdir().unwrap();
+    let closed = temp.path().join("closed");
+    let inner = closed.join("inner");
+    let open = inner.join("open");
+    for directory in [&closed, &inner, &open] {
+        create_directory(directory, None, Some(&acl()), false).unwrap();
+    }
+    // Opened before access is lost, to give it back afterwards
+    let [closed, inner] = [&closed, &inner]
+        .map(|path| open_no_follow(path, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap());
+    let set = |directory: &File, acl: &Acl| {
+        set_security(directory, &resolve(None, Some(acl), false).unwrap()).unwrap();
+    };
+    let system = Acl::from([(SYSTEM.to_string(), AclAccess::Full)]);
+    set(&inner, &system);
+    set(&closed, &system);
+    let same = |directory: &Path| {
+        one_spelling(&directory.join("name")) == one_spelling(&directory.join("NAME"))
+    };
+    let (below_closed, below_open) = (same(open.parent().unwrap()), same(&open));
+    set(&closed, &acl());
+    set(&inner, &acl());
+    assert_eq!(below_closed, is_elevated());
+    assert!(below_open);
+}
+
+#[test]
+fn privileges_stay_on_until_nothing_needs_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("directory");
+    create_directory(&directory, None, Some(&acl()), false).unwrap();
+    let handle = open_no_follow(&directory, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+    let set = |acl: &Acl| {
+        set_security(&handle, &resolve(None, Some(acl), false).unwrap()).unwrap();
+    };
+    let _needed = BackupPrivileges::enable();
+    drop(BackupPrivileges::enable());
+    set(&Acl::from([(SYSTEM.to_string(), AclAccess::Full)]));
+    let listed = fs::read_dir(&directory).is_ok();
+    set(&acl());
+    assert_eq!(listed, is_elevated());
+}
