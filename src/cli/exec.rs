@@ -838,6 +838,20 @@ impl Exec {
         // does not wait for it instead: it would be between every command of
         // the project and the signals sent to it.
         let flake_paths = ts.explicit_flake().map(|flake| flake.path());
+        #[cfg(all(nix_store, target_os = "macos"))]
+        if let Some(flake) = &ts.flake
+            && !*env::IS_RUNNING_AS_SHIM
+            && env::MISE_SHIM_PATH.read().unwrap().is_none()
+            && crate::toolset::apple_git::may_hint(flake)
+        {
+            let path = env.get("PATH").or_else(|| env::PRISTINE_ENV.get("PATH"));
+            let path = path.map(std::env::split_paths).into_iter().flatten();
+            crate::toolset::apple_git::hint(
+                flake,
+                flake_paths.iter().flatten().cloned().chain(path),
+                env.get("DEVELOPER_DIR").map(String::as_str),
+            );
+        }
         // shell_body_mode: true only for the `-c`/`--command` path, where
         // parse_command synthesized `shell + [flags.., body]`. A positional
         // command must not be reinterpreted as a shell body.

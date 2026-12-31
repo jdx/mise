@@ -50,7 +50,7 @@ reads = [
 ]
 record = dict(
     format=1, mise=version, conditions=os.environ.get('CONDITIONS', ''), drv=drv, attribute=f'devShells.{name or "default"}',
-    dir=project, root=project, slot=number, reads=reads, more=False, index=None,
+    dir=project, root=project, store=str(root), slot=number, reads=reads, more=False, index=None,
     variables=dict(NO_PATH='1') if os.environ.get('NO_PATH') else dict(
         PATH=':'.join(filter(None, [str(tools), os.environ.get('EXTRA_PATH')])), MIXED=value, FLAKE_ONLY=value,
                    PAGER='flake-pager', BASH_ENV='/flake-bash-env'))

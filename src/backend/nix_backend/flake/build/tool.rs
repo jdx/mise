@@ -7,7 +7,7 @@ use super::{Local, go, realize_held};
 use crate::backend::nix_backend::roots::{self, NixRoot};
 use crate::ui::progress_report::SingleReport;
 use jdix_lib::nix::nixpkgs::Record;
-use jdix_nix_build::{GoSettings, SourceCache};
+use jdix_nix_build::{ClosureProfile, GoSettings, SourceCache};
 use jdx_err::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -70,10 +70,10 @@ fn build_blocking(package: &Package, go_env: &BTreeMap<String, String>) -> Resul
     })?);
     let project = write_flake(package)?;
     let options = Evaluation {
-        large_eval: false,
+        // Nobody was asked to trust it.
+        profile: ClosureProfile::Standard,
         build_import: Vec::new(),
         downloads: true,
-        prompt_trust: false,
         grants: None,
     };
     let permit = admit();
