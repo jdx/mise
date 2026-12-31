@@ -2,7 +2,6 @@ mod interrupt;
 mod worker;
 
 use super::super::build;
-use super::super::test_dir::TestDir;
 use super::*;
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
@@ -324,7 +323,7 @@ fn tracked_app_preserves_exit_status_and_arguments() -> Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn sandbox_receipts_recheck_the_current_program_and_signatures_offline() -> Result<()> {
-    let temp = TestDir::new()?;
+    let temp = super::super::test_dir::TestDir::new()?;
     let root = temp.path().canonicalize()?;
     let resolved = resolve_app(Some("demo"))?;
     let path = &resolved.closure.outputs()["bin"];
