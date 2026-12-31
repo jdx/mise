@@ -4,7 +4,7 @@
 //! `nix:` tools and the flakes of trusted projects need no approval, but nothing is sent
 //! for a module that the Go settings keep private ([Approvals::for_tool] and
 //! [Approvals::for_flake]). With approvals on the command line, only those count.
-use super::super::super::install;
+use super::super::super::{hosted, install};
 use super::super::fetches;
 use super::{Config, Settings, SettingsExt};
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
@@ -644,13 +644,7 @@ fn unreachable_host(host: &str, route: Option<&Intercept>, error: reqwest::Error
         }
         None => String::new(),
     };
-    let error = error.without_url();
-    let causes = std::iter::successors(std::error::Error::source(&error), |e| e.source());
-    let mut reason = causes.last().map_or(error.to_string(), ToString::to_string);
-    if reason == "tunnel error: unsuccessful" {
-        // Any answer but 200 and 407.
-        reason = "the proxy did not connect to it".into();
-    }
+    let reason = hosted::root_cause(&error.without_url());
     io::Error::other(format!("can't reach {host}{through}: {reason}"))
 }
 

@@ -28,11 +28,7 @@ pub(super) fn first_use(state: &Path) -> Result<bool> {
             } else {
                 parent.metadata()?
             };
-            ensure!(
-                meta.is_dir() && crate::config::config_file::metadata_owned_by_user(&meta),
-                "expected a trusted mise state directory at {}",
-                parent.display()
-            );
+            super::check_state(parent, &meta)?;
             break;
         }
     }
@@ -78,6 +74,31 @@ pub(in crate::backend::nix_backend) fn is_outage(error: &io::Error) -> bool {
         }
     }
     false
+}
+
+/// Why the request behind `error` failed: the last of its causes.
+pub(in crate::backend::nix_backend) fn root_cause(error: &reqwest::Error) -> String {
+    let causes = std::iter::successors(error.source(), |e| (*e).source());
+    let reason = causes.last().map_or(error.to_string(), ToString::to_string);
+    if reason == "tunnel error: unsuccessful" {
+        // Any answer but 200 and 407.
+        return "the proxy did not connect to it".into();
+    }
+    reason
+}
+
+/// The host that could not be reached, and why, if that is what `error` says.
+pub(super) fn unreached(error: &io::Error) -> Option<(String, String)> {
+    let cause = error.get_ref()?;
+    if let Some(inner) = cause.downcast_ref::<io::Error>() {
+        return unreached(inner);
+    }
+    let request = cause.downcast_ref::<reqwest::Error>()?;
+    if !(request.is_connect() || request.is_dns()) || !got_no_answer(error) {
+        return None;
+    }
+    let host = request.url()?.host_str()?.to_owned();
+    Some((host, root_cause(request)))
 }
 
 /// Whether asking a server came to nothing: it could not be reached, the connection ended

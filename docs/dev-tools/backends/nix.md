@@ -312,8 +312,8 @@ your machine if `cache.nixos.org` does not have it:
 mise still asks the cache first, and only builds if the cache has no such package. If it
 cannot reach the cache, the install fails instead. The build uses the recipe from mise's
 nixpkgs version and runs in the same sandbox as a [local flake build](#local-builds).
-It can take from minutes to hours and several gigabytes of disk space, because compilers
-and other build inputs are downloaded too.
+A package that is only unpacked is quick. Compiling one can take hours and several
+gigabytes of disk space, because compilers and other build inputs are downloaded too.
 
 The entry in `mise.lock` says that the package is built (`nixpkgs-build-v1-sha256:`), and
 nobody has signed the result. So:
@@ -387,10 +387,10 @@ cache does not have it:
       pkgs = import nixpkgs {
         inherit system;
         config.allowUnfreePredicate = pkg:
-          builtins.elem (nixpkgs.lib.getName pkg) [ "terraform" ];
+          builtins.elem (nixpkgs.lib.getName pkg) [ "claude-code" ];
       };
     in {
-      default = pkgs.mkShell { packages = [ pkgs.terraform ]; };
+      default = pkgs.mkShell { packages = [ pkgs.claude-code ]; };
     });
   };
 }
@@ -978,9 +978,9 @@ uninstalls. mise never runs automatic cleanup, `mise nix store gc`, or
 
 ### Optional `/nix/store` without relocation {#system-store}
 
-If you do not have Nix installed and want flake commands to keep inputs at
-their original `/nix/store` paths, you can let mise create a `/nix/store` owned
-by your user:
+If you do not have Nix installed and want `mise nix dev` to use inputs at their
+original `/nix/store` paths, you can let mise create a `/nix/store` owned by
+your user:
 
 ```sh
 mise nix store setup --dry-run
@@ -995,17 +995,19 @@ before running it, refuses any `/nix` owned by an existing Nix installation or
 another user, and enables [`nix.system_store = true`](/dev-tools/backends/nix.html#nix.system_store) in
 your global config.
 
-Using `/nix/store` lets macOS flake development shells run without copying or
-re-signing their inputs. Keep three caveats in mind:
+On macOS, `mise nix dev` then runs without copying or re-signing its inputs, unless
+it builds some of them locally. Keep these caveats in mind:
 
-- Installed `nix:` tools (`mise install nix:<tool>`) still use mise's private
-  store, and `mise nix build` and `mise nix run` still relocate their published
-  outputs.
-- Receipts are stored per store, so an offline flake command that previously
-  ran from the private store needs one online run after switching to
-  `/nix/store`.
-- If `nix.system_store = true` is set when `/nix/store` is not ready, mise
-  fails rather than falling back silently.
+- Shells from [`[flake]` or `--flake`](#flake-layer) download into `/nix/store`
+  too, but still run from a relocated copy in mise's private folder. For them the
+  setting saves neither time nor space.
+- `mise nix build`, `mise nix run` and installed `nix:` tools
+  (`mise install nix:<tool>`) still use mise's private store and relocate what
+  they run or publish. On Linux, `mise nix run --sandbox` uses `/nix/store`.
+- Receipts are stored per store, so an offline shell that previously ran from
+  the private store needs one online run after switching to `/nix/store`.
+- If `nix.system_store = true` is set when `/nix/store` is not ready, commands
+  that use it fail rather than falling back silently.
 
 To remove a mise-created `/nix/store` and unset `nix.system_store`:
 

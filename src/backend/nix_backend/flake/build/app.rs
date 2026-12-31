@@ -23,8 +23,9 @@ pub(in super::super) fn sandbox_program<R: Read>(
         .map(|policy| policy.prepare(resolved, app.output()))
         .transpose()?;
     let path = app.store_path();
-    let cache = output::signed_output(root, path)?;
     let selection = format!("output:{path}");
+    // The sandbox mounts the objects from either store, without a copy.
+    let cache = runtime::Runtime::open(root, &selection)?;
     if let Some(saved) = cache
         .read::<output::SignedOutput>()
         .map_err(|err| runtime::replay_error(err, &selection))?
