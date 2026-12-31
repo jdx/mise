@@ -587,6 +587,10 @@ jobs:
           - run: bash scripts/test-release-preview.sh
           - run: bash scripts/test-release-dry-run.sh
           - run: mise run test:registry-add-bins
+          # Nothing builds the packaged crates, and releases publish them with
+          # --no-verify, so a file missing from `include` breaks `cargo install`.
+          - run: python3 scripts/test-check-crate-includes.py
+          - run: python3 scripts/check-crate-includes.py
           # Online checks (action refs, known-vulnerable actions, impostor commits)
           # run here only; locally: ARBITRE_ONLINE=1 hk check --all
           # lint:clippy is skipped here: the Clippy steps below run the same
