@@ -1379,7 +1379,7 @@ async fn plan_bump(
     if req.breaking == Some(true) && !packages.iter().any(|package| package.breaking) {
         for name in packages.iter().map(|package| &package.name).unique() {
             warn!(
-                "no breaking update for {name}: it needs another package to move with it, and breaking = \"separate\" keeps them apart"
+                "no breaking update for {name}: it needs another package to move with it, which the group updates in another pull request"
             );
         }
     }

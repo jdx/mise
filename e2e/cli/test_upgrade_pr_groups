@@ -418,7 +418,10 @@ cat >/dev/null
 out=""
 add() { out="${out:+$out,}$1"; }
 if grep -q '^ecto 1.0$' mix.exs; then
-  add '{"name":"ecto","path":"mix.exs","from":"1.0","to":"3.0","published_at":"2025-01-01T00:00:00Z"}'
+  add '{"name":"ecto","path":"mix.exs","from":"1.0","to":"3.0","breaking":'"${ECTO_BREAKING:-false}"',"published_at":"2025-01-01T00:00:00Z"}'
+fi
+if grep -q '^jason 1.0$' mix.exs; then
+  add '{"name":"jason","path":"mix.exs","from":"1.0","to":"1.4","published_at":"2025-01-01T00:00:00Z"}'
 fi
 # With PLAN_DRIFT set, each plan counts itself there, and from the call after
 # PLAN_DRIFT_AFTER on it plans a later plug, or with DRIFT_BREAKING, a
@@ -445,7 +448,7 @@ SH
 cat >apply.sh <<'SH'
 set -eu
 input=$(cat)
-for name in ecto plug; do
+for name in ecto jason plug; do
   [ "$name" = plug ] && [ -n "${PLUG_SKIP:-}" ] && continue
   case "$input" in
     *"\"name\":\"$name\""*)
@@ -533,6 +536,16 @@ assert_contains "grep enablePullRequestAutoMerge \"$API_LOG\" | tail -1" '"PR_6"
 cp ../mise.toml.bak mise.toml
 git commit -qam "leave mix for review"
 git push -q "$REMOTE" HEAD:main
+# Without automerge, the next run turns off what mise turned on, on both. One
+# that a person turns on after that stays on.
+disabled=$(grep -c disablePullRequestAutoMerge "$API_LOG" || true)
+mise upgrade --pr --group mix >/dev/null
+assert "grep -c disablePullRequestAutoMerge \"$API_LOG\"" "$((disabled + 2))"
+assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix" "Mise-Upgrade-Auto-Merge: off"
+curl -fsS -H "Authorization: Bearer test-token" "http://127.0.0.1:$HTTP_PORT/api/graphql" \
+  -d '{"query": "enablePullRequestAutoMerge", "variables": {"id": "PR_6", "method": "MERGE"}}' >/dev/null
+mise upgrade --pr --group mix >/dev/null
+assert "grep -c disablePullRequestAutoMerge \"$API_LOG\"" "$((disabled + 2))"
 
 # While plug's breaking update is held back, a minor one goes to the group's
 # pull request, and plug's own stays open: nothing carries its update yet.
@@ -1201,3 +1214,112 @@ git push -q "$REMOTE" HEAD:main
 tick "$low_pull"
 assert_contains "mise upgrade --pr --pr-rebase $low_pull 2>&1" "mise/upgrade-low was not rebased"
 assert_contains "python3 ../box.py $low_pull show" '- [ ] <!-- mise rebase -->'
+
+# automerge leaves a pull request with a breaking update for review, also when
+# the update is in the group's own.
+rm -f mix.extra
+printf 'ecto 1.0\njason 1.0\nplug 1.0\n' >mix.exs
+cat >mise.toml <<'TOML'
+[deps.mix.upgrade]
+files = ["mix.exs"]
+plan = 'sh "{{ config_root }}/plan.sh"'
+apply = 'sh "$MISE_DEPS_ROOT/apply.sh"'
+
+[upgrade_prs.groups.family]
+mix = ["*"]
+automerge = true
+TOML
+git add -A
+git commit -qm "a family of packages"
+git push -q -f "$REMOTE" HEAD:main
+enabled=$(grep -c enablePullRequestAutoMerge "$API_LOG")
+disabled=$(grep -c disablePullRequestAutoMerge "$API_LOG")
+mise upgrade --pr --group family >/dev/null
+assert "git -C \"$REMOTE\" show mise/upgrade-family:mix.exs" "ecto 3.0
+jason 1.4
+plug 2.0"
+assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$enabled"
+# It merges on its own while it has none, and waits again once it has one.
+PLUG_BREAKING=false mise upgrade --pr --group family >/dev/null
+assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$((enabled + 1))"
+assert "grep -c disablePullRequestAutoMerge \"$API_LOG\"" "$disabled"
+mise upgrade --pr --group family >/dev/null
+assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$((enabled + 1))"
+assert "grep -c disablePullRequestAutoMerge \"$API_LOG\"" "$((disabled + 1))"
+# One that stays open with nothing new to update stops merging on its own too.
+PLUG_BREAKING=false mise upgrade --pr --group family >/dev/null
+sed 's/^automerge = true$/automerge = false/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+printf 'cat >/dev/null\necho "[]"\n' >plan.sh
+git commit -qam "nothing to update"
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group family 2>&1" "waits for review, as its group is set up"
+assert "grep -c disablePullRequestAutoMerge \"$API_LOG\"" "$((disabled + 2))"
+# One that a person turns on after that stays on, here and with the next update.
+family_pull=$(curl -fsS "$PULLS_URL?state=open&base=main" | jq '.[] | select(.head.ref == "mise/upgrade-family").number')
+curl -fsS -H "Authorization: Bearer test-token" "http://127.0.0.1:$HTTP_PORT/api/graphql" \
+  -d "{\"query\": \"enablePullRequestAutoMerge\", \"variables\": {\"id\": \"PR_$family_pull\", \"method\": \"MERGE\"}}" >/dev/null
+mise upgrade --pr --group family >/dev/null
+assert "grep -c disablePullRequestAutoMerge \"$API_LOG\"" "$((disabled + 2))"
+git reset -q --hard HEAD~1
+sed 's/^automerge = true$/automerge = false/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "leave the family for review"
+git push -q -f "$REMOTE" HEAD:main
+mise upgrade --pr --group family >/dev/null
+assert "grep -c disablePullRequestAutoMerge \"$API_LOG\"" "$((disabled + 2))"
+assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-family" "Mise-Upgrade-Auto-Merge: off"
+git reset -q --hard HEAD~1
+curl -fsS -H "Authorization: Bearer test-token" "http://127.0.0.1:$HTTP_PORT/api/graphql" \
+  -d "{\"query\": \"disablePullRequestAutoMerge\", \"variables\": {\"id\": \"PR_$family_pull\"}}" >/dev/null
+# So does one that was off already when such a run came.
+PLUG_BREAKING=false mise upgrade --pr --group family >/dev/null
+assert_not_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-family" "Mise-Upgrade-Auto-Merge"
+curl -fsS -H "Authorization: Bearer test-token" "http://127.0.0.1:$HTTP_PORT/api/graphql" \
+  -d "{\"query\": \"disablePullRequestAutoMerge\", \"variables\": {\"id\": \"PR_$family_pull\"}}" >/dev/null
+sed 's/^automerge = true$/automerge = false/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+printf 'cat >/dev/null\necho "[]"\n' >plan.sh
+git commit -qam "nothing to update"
+mise upgrade --pr --group family >/dev/null
+curl -fsS -H "Authorization: Bearer test-token" "http://127.0.0.1:$HTTP_PORT/api/graphql" \
+  -d "{\"query\": \"enablePullRequestAutoMerge\", \"variables\": {\"id\": \"PR_$family_pull\", \"method\": \"MERGE\"}}" >/dev/null
+disabled=$(grep -c disablePullRequestAutoMerge "$API_LOG")
+mise upgrade --pr --group family >/dev/null
+assert "grep -c disablePullRequestAutoMerge \"$API_LOG\"" "$disabled"
+git reset -q --hard HEAD~1
+
+# breaking = "grouped" gives the breaking updates of a group one pull request,
+# which takes over from those that "separate" opened.
+export ECTO_BREAKING=true
+echo 'breaking = "separate"' >>mise.toml
+git commit -qam "a pull request for each"
+git push -q -f "$REMOTE" HEAD:main
+mise upgrade --pr --group family >/dev/null
+assert_contains "git -C \"$REMOTE\" branch --list 'mise/upgrade-family--*'" "mise/upgrade-family--mix/plug"
+sed 's/^breaking = "separate"$/breaking = "grouped"/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "one pull request for all"
+git push -q -f "$REMOTE" HEAD:main
+assert "mise upgrade --pr --dry-run --json --group family | jq -r '.[] | .branch + \" \" + (.packages | map(.name) | join(\",\"))'" "mise/upgrade-family jason
+mise/upgrade-family--breaking ecto,plug"
+enabled=$(grep -c enablePullRequestAutoMerge "$API_LOG")
+retired=$(grep -c "no longer plans this update" "$API_LOG")
+mise upgrade --pr --group family >/dev/null
+assert "git -C \"$REMOTE\" show mise/upgrade-family:mix.exs" "ecto 1.0
+jason 1.4
+plug 1.0"
+assert "git -C \"$REMOTE\" show mise/upgrade-family--breaking:mix.exs" "ecto 3.0
+jason 1.0
+plug 2.0"
+assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-family--breaking" "chore(deps): update family breaking dependencies"
+assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-family--breaking" "Mise-Upgrade-Auto-Merge: off"
+assert_not_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-family" "Mise-Upgrade-Auto-Merge"
+assert "grep -c 'no longer plans this update' \"$API_LOG\"" "$((retired + 2))"
+assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$enabled"
+# automerge_breaking merges that one too.
+echo 'automerge_breaking = true' >>mise.toml
+git commit -qam "merge them all"
+git push -q -f "$REMOTE" HEAD:main
+mise upgrade --pr --group family >/dev/null
+assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$((enabled + 1))"
+assert_empty "git status --porcelain"
