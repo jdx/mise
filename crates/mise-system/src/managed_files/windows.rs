@@ -1047,6 +1047,11 @@ pub(super) fn change_needs_elevation(
         return Ok(false);
     }
     let path = &planned.locate(&request.path, false);
+    let inspection = if planned.is_new(path) {
+        &PathInspection::Missing
+    } else {
+        inspection
+    };
     let allows = |path: &Path, access| planned.allow(path, access);
     let parent_allows = |access| {
         path.parent()
@@ -1124,9 +1129,6 @@ pub(super) fn change_needs_elevation(
 
 /// Whether this user may remove everything in `directory`.
 fn tree_is_removable(directory: &Path, planned: &PlannedDirectories) -> Result<bool> {
-    if planned.is_new(directory) {
-        return Ok(true);
-    }
     let children = match fs::read_dir(directory) {
         Ok(children) => children,
         Err(error) => return Ok(error.kind() != io::ErrorKind::PermissionDenied),

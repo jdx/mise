@@ -845,3 +845,29 @@ fn a_directory_that_would_shut_its_creator_out_is_not_created() {
         assert!(create_directory(&parent.join("child"), None, None, false).is_err());
     }
 }
+
+#[test]
+fn what_a_new_directory_replaces_is_not_judged() {
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().join("top");
+    let mut change = request(&top, None);
+    change.directory = true;
+    change.acl = Some(acl());
+    let mut planned = PlannedDirectories::default();
+    let file = request(&top.join("file"), Some("content"));
+    let mut removal = request(&top.join("directory"), None);
+    removal.directory = true;
+    removal.check_metadata = false;
+    removal.recursive = true;
+    // Seen through a link that was at `top`
+    let refused = |request: &PrivilegedPathInspection, planned: &PlannedDirectories| {
+        change_needs_elevation(request, &PathInspection::NeedsElevation, planned).unwrap()
+    };
+    for request in [&file, &removal] {
+        assert_eq!(refused(request, &planned), !is_elevated());
+    }
+    planned.add(&change, &PathInspection::Missing);
+    for request in [&file, &removal] {
+        assert!(!refused(request, &planned));
+    }
+}
