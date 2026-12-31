@@ -13,5 +13,5 @@ mise install >out 2>log || fail "mise install failed: $(<log)"
 for count in 100 120; do
   assert "grep -c '$count builds have to run on this machine' log" "1"
 done
-assert "cat out" ""
+assert_empty "cat out"
 assert_contains "mise x nix:hundred -- sample" "hundred"
