@@ -58,8 +58,7 @@ pub(in super::super) fn explain_layer(error: Report, project: &Project, name: &s
     if !unapproved {
         return error;
     }
-    let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
-    let command = dev_command(&dir.to_string_lossy(), project.explicit_path, name);
+    let command = shell_command(project, name, APPROVE);
     error.wrap_err(format!(
         "the flake's shell needs Go modules that no cache has. [flake] and --flake can't \
          approve them yet. Use `{command}`, with one --public-go-module for each module, if their \
@@ -75,9 +74,19 @@ fn needs_vendored(package: &str) -> Report {
     )
 }
 
-/// The command that approves Go modules for the shell `name` of the flake in `dir`, from any
-/// directory. A flake is always a local directory, never a URL, so it holds no login.
-fn dev_command(dir: &str, explicit_path: bool, name: &str) -> String {
+/// The option that approves a Go module, for [shell_command].
+const APPROVE: &str = "--public-go-module <MODULE>@<VERSION> ";
+
+/// The `mise nix dev` command for the shell `name` of `project`, from any directory. `options`
+/// ends with a space if there are any.
+pub(in super::super) fn shell_command(project: &Project, name: &str, options: &str) -> String {
+    let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
+    dev_command(&dir.to_string_lossy(), project.explicit_path, name, options)
+}
+
+/// [shell_command] for the flake in `dir`. That is always a local directory, never a URL, so it
+/// holds no login.
+fn dev_command(dir: &str, explicit_path: bool, name: &str, options: &str) -> String {
     let scheme = if explicit_path { "path:" } else { "" };
     let name = match name {
         "" | "default" => String::new(),
@@ -90,7 +99,7 @@ fn dev_command(dir: &str, explicit_path: bool, name: &str) -> String {
         (String::new(), dir)
     };
     let flake = quoted(&format!("{scheme}{dir}{name}"));
-    format!("{cd}mise nix dev --public-go-module <MODULE>@<VERSION> {flake} -- <COMMAND>")
+    format!("{cd}mise nix dev {options}{flake} -- <COMMAND>")
 }
 
 /// Explicit --public-go-module approvals on one command line.
@@ -768,7 +777,7 @@ mod tests {
     #[test]
     fn the_command_to_approve_modules_has_the_selected_shell() {
         let flake = |dir, explicit, name| {
-            let command = dev_command(dir, explicit, name);
+            let command = dev_command(dir, explicit, name, APPROVE);
             let (cd, rest) = command.split_once("mise nix dev ").unwrap();
             let flake = rest
                 .strip_prefix("--public-go-module <MODULE>@<VERSION> ")

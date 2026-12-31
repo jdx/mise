@@ -34,6 +34,7 @@ pub use develop::{
     DevelopOptions, FlakeLayer, GoApprovals, Inputs, Prepare, develop, last_layer, prepare_layer,
 };
 pub(crate) use develop::{activate, watched_by};
+pub(super) use lock::shown;
 pub use lock::{InputChange, LockMode, LockRequest, LockedAt, Relock, lock, relock};
 #[cfg(target_os = "linux")]
 pub use run::cleanup::maybe_reap_workers;
