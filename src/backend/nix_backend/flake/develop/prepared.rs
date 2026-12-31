@@ -1212,7 +1212,6 @@ mod tests {
         assert_eq!(last(), "old.drv");
     }
 
-    /// The slot gets another identity, then the record another derivation.
     #[test]
     fn a_shell_without_its_packages_is_prepared_again() {
         let (_tmp, dir) = root();
@@ -1270,6 +1269,7 @@ mod tests {
         assert!(Prepared::load_for(&record, &shell).is_none());
     }
 
+    /// The slot gets another identity, then the record another derivation.
     #[test]
     fn a_shell_is_found_while_an_edit_takes_over_its_slot() {
         let (_tmp, dir) = root();
