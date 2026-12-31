@@ -1156,10 +1156,14 @@ If mise can't be sure, it downloads no module and says why:
     that are not installed
   - a plugin or `_.source` script, if another entry or file has Go settings too
   - `_.file`, `_.source` and plugins with `MISE_NO_ENV=1` or in safe mode
-  - the `[env]` of a mise config that sets a variable such as `MISE_CONFIG_DIR`, which can hide your
-    config from a mise in a task or an activated shell
-  - a project's [`.miserc.toml`](/configuration.html#miserc) that can hide configs. Your own
+  - the `[env]` of a mise config that sets or removes any `MISE_*` or `XDG_*` variable or `HOME`,
+    which can hide your config from a mise in a task or an activated shell
+  - a project's [`.miserc.toml`](/configuration.html#miserc) that can hide configs or gives another
+    meaning to an environment that you chose, and one that can't be read. Your own
     `~/.config/mise/miserc.toml` may do that.
+  - a mise config, `.env` or `.env.*` file that mentions Go settings, but that nothing loads here:
+    in your mise config folder, the project or a folder above it. One example is
+    `mise.work.toml` without `MISE_ENV=work`.
 
 A mise that another mise starts, in a task, a hook or `mise x` for example, downloads no module if
 your own Go settings were changed or hidden for it, as by the `env` of a task or

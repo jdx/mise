@@ -249,20 +249,37 @@ pub(crate) fn hiding_configs(dir: &Path) -> Option<PathBuf> {
         return None;
     }
     let hides = |path: &PathBuf| {
-        let settings = load_miserc_files(vec![path.clone()]);
-        settings.map_or(true, |settings| {
-            settings.ceiling_paths.is_some()
-                || settings.ignored_config_paths.is_some()
-                || settings.override_config_filenames.is_some()
-                || settings.override_tool_versions_filenames.is_some()
-                || settings.env_conf_d.is_some()
-        })
+        // Loading leaves out one that can't be read.
+        let settings = match std::fs::File::open(path) {
+            Ok(_) => load_miserc_files(vec![path.clone()]),
+            Err(_) => return true,
+        };
+        let Ok(settings) = settings else {
+            return true;
+        };
+        // Without `..`, so that nobody adds a key and forgets to decide here whether it can hide
+        // a config. The first three are compared below.
+        let MisercSettings {
+            env: _,
+            env_sets: _,
+            auto_env: _,
+            ceiling_paths,
+            env_conf_d,
+            ignored_config_paths,
+            override_config_filenames,
+            override_tool_versions_filenames,
+        } = settings;
+        ceiling_paths.is_some()
+            || env_conf_d.is_some()
+            || ignored_config_paths.is_some()
+            || override_config_filenames.is_some()
+            || override_tool_versions_filenames.is_some()
     };
-    let chosen_by_user = env::explicit_environment(&env::ARGS.read().unwrap()).is_some();
+    let chosen_by_user = env::explicit_environment(&env::ARGS.read().unwrap());
     // As a run with only these files has them, so with what a project file can't take away.
     let environments = |files: &[PathBuf]| {
         let settings = load_miserc_files(files.to_vec()).unwrap_or_default();
-        let names = settings.env.filter(|_| !chosen_by_user);
+        let names = chosen_by_user.clone().or(settings.env);
         let mut names = expand_with(names.unwrap_or_default(), settings.env_sets.as_ref());
         let global_auto = get_global_auto_env().filter(|on| *on);
         let auto = (env::var_bool("MISE_AUTO_ENV").or(global_auto)).or(settings.auto_env);

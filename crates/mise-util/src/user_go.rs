@@ -5,8 +5,9 @@
 //! fingerprint of what the user has in its own environment when it starts ([hand_on]), and in
 //! [crate::env::PRISTINE_ENV], from which it builds each environment that doesn't inherit its
 //! own. A mise that finds another fingerprint than its own settings give sends no name.
-use crate::env_diff::EnvMap;
+use crate::env_diff::{EnvDiff, EnvMap};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::LazyLock as Lazy;
 
@@ -113,12 +114,34 @@ pub fn is_own(name: &str) -> bool {
         && (INHERITED.is_some() || !RUN_BY_MISE.into_iter().any(is_set))
 }
 
-/// A variable that chooses configs, if the `[env]` of a config changed it for this process. This
-/// doesn't see what a task or `deny_env` does.
+/// Whether a variable can choose configs. Any of mise that is not known to be harmless counts.
+fn can_choose_configs(name: &str) -> bool {
+    // mise sets this itself, for a flake shell.
+    let harmless = name == "MISE_FLAKE";
+    CONFIGS.contains(&name) || !harmless && (name.starts_with("MISE_") || name.starts_with("XDG_"))
+}
+
+/// Note in the diff for a mise in a command which of [CONFIGS] its environment lacks. The diff has
+/// no other removed variables, as they can be secrets.
+pub fn note_removed(diff: &mut EnvDiff, pristine: &EnvMap, removed: &BTreeSet<String>) {
+    for name in CONFIGS.into_iter().filter(|name| removed.contains(*name)) {
+        if let Some(value) = pristine.get(name).filter(|_| !diff.new.contains_key(name)) {
+            diff.old.insert(name.into(), value.clone());
+        }
+    }
+}
+
+/// A variable that can choose configs, if the `[env]` of a config set or removed it for this
+/// process. This doesn't see what a task or `deny_env` does.
 pub fn changed_config() -> Option<&'static str> {
-    let before = crate::env::pristine_vars(&CONFIGS);
+    let diff = &crate::env::__MISE_DIFF;
+    let others = (diff.old.keys().chain(diff.new.keys())).map(String::as_str);
+    let names: Vec<&'static str> = (CONFIGS.into_iter().chain(others))
+        .filter(|name| can_choose_configs(name))
+        .collect();
+    let before = crate::env::pristine_vars(&names);
     let now = |name: &str| std::env::var_os(name).map(crate::env::text_of);
-    CONFIGS.into_iter().find(|name| {
+    names.into_iter().find(|name| {
         let default = match *name {
             "XDG_CONFIG_HOME" => ".config",
             "XDG_STATE_HOME" => ".local/state",
@@ -128,8 +151,10 @@ pub fn changed_config() -> Option<&'static str> {
         };
         // Many set these to what they are anyway.
         let folder = |value: Option<String>, home: Option<String>| {
-            (value.filter(|value| !value.is_empty()).map(PathBuf::from))
-                .or_else(|| Some(PathBuf::from(home?).join(default)))
+            (value
+                .filter(|value| !value.is_empty())
+                .map(crate::file::replace_path))
+            .or_else(|| Some(PathBuf::from(home?).join(default)))
         };
         let before = |name: &str| before.get(name).cloned();
         folder(now(name), now("HOME")) != folder(before(name), before("HOME"))

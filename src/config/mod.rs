@@ -82,6 +82,8 @@ pub(crate) use discovery::{
 };
 use env_resolution::load_vars;
 pub(crate) use env_resolution::resolve_vars_from_config_files;
+#[cfg(nix_store)]
+pub(crate) use filenames::all_config_files;
 pub(crate) use filenames::enabled_version_filenames;
 pub use filenames::{
     ALL_CONFIG_FILES, DEFAULT_CONFIG_FILENAMES, IGNORED_CONFIG_FILES, config_paths_in_load_order,
@@ -1240,12 +1242,25 @@ impl Config {
     }
 
     /// Whether `[env]` is off in the folder of this view, and the files that its `env_file`
-    /// setting selects.
+    /// setting selects, also with that of a config which another one replaces.
     #[cfg(nix_store)]
-    pub(crate) fn dotenv_files(&self) -> (bool, Vec<PathBuf>) {
+    pub(crate) fn dotenv_files(&self) -> Result<(bool, Vec<PathBuf>)> {
         let view = self.dir_view.clone();
-        let view = view.unwrap_or_else(settings::DirView::current);
-        (Settings::no_env() || view.no_env, view.files)
+        let mut view = view.unwrap_or_else(settings::DirView::current);
+        // No config can replace the variable.
+        if env::var_os("MISE_ENV_FILE").is_none() {
+            let mut settings = Settings::clone(&Settings::get());
+            for path in self.config_files.keys() {
+                if path.extension().is_some_and(|ext| ext == "toml") {
+                    settings.env_file = Settings::parse_settings_file(path)?.env_file;
+                    let dir = view.cwd.iter();
+                    let files = dir.flat_map(|dir| settings.env_files_from(dir));
+                    view.files.extend(files);
+                }
+            }
+            view.files = view.files.into_iter().unique().collect();
+        }
+        Ok((Settings::no_env() || view.no_env, view.files))
     }
 
     pub(crate) fn is_dir_view(&self) -> bool {

@@ -53,6 +53,15 @@ for name in MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES MISE_DEFAULT_TOOL_VERSIONS_FIL
   hides "$config" "" "$name = \"config.toml\""
 done
 unset written
+# A project can also remove a variable, which a mise in a command or task doesn't get to see.
+for name in MISE_CONFIG_DIR MISE_SYSTEM_DIR; do
+  hides "$PWD/other/config.toml" "$name='$PWD/other'" "$name = false"
+done
+hides "$PWD/own.toml" "MISE_GLOBAL_CONFIG_FILE='$PWD/own.toml'" 'MISE_GLOBAL_CONFIG_FILE = false'
+hides "$PWD/user/.config/mise/config.toml" "$home" 'HOME = false'
+# One of mise that nobody listed counts, too.
+env_of 'MISE_NEW_VARIABLE = "1"' >project/mise.toml
+refuses "" "sets MISE_NEW_VARIABLE, which can hide" "mise x -- mise nix build"
 # The state folder has the configs that the user said no to, and trusted paths win over that.
 env_of "$private" >mise.toml
 assert_succeed "MISE_TRUSTED_CONFIG_PATHS= MISE_STATE_DIR='$PWD/state' mise trust --ignore mise.toml"
@@ -72,6 +81,8 @@ done
 sent "mise -E dev x -- mise nix build"
 printf '[env]\nXDG_CONFIG_HOME = "{{ env.HOME }}/.config"\nXDG_STATE_HOME = "{{ env.HOME }}/.local/state"\nMISE_TRUSTED_CONFIG_PATHS = "%s"\n' "$PWD" >project/mise.toml
 sent "env -u MISE_TRUSTED_CONFIG_PATHS mise x -- mise nix build"
+env_of 'XDG_CONFIG_HOME = "~/.config"' >project/mise.toml
+sent "mise x -- mise nix build"
 rm -r project/mise.toml state xdg empty user
 # It can also be the user's own.
 env_of 'MISE_CEILING_PATHS = "/none"' >"$MISE_CONFIG_DIR/config.toml"
@@ -83,3 +94,35 @@ env_of "$private" >project/mise.local.toml
 env_of 'MISE_OVERRIDE_CONFIG_FILENAMES = "mise.toml"' >project/mise.toml
 refuses "" "sets MISE_OVERRIDE_CONFIG_FILENAMES, which can hide" "mise x -- mise nix build"
 rm project/mise.toml project/mise.local.toml
+
+# Nor can its `.miserc.toml` give another meaning to an environment that the user chose.
+printf '[tasks]\nbuild = "mise nix build"\n' >project/mise.toml
+printf '[env_sets]\nwork = ["dev"]\n' >project/.miserc.toml
+env_of "$private" >"$MISE_CONFIG_DIR/config.work.toml"
+refuses "MISE_ENV=work" "$(shown "$project/.miserc.toml") can hide" "mise nix build" "${nested[@]}"
+refuses "" "$(shown "$project/.miserc.toml") can hide" "mise -E work nix build"
+rm project/.miserc.toml
+# Whatever hides it, mise looks for a config with Go settings that nothing loads.
+refuses "" "$(shown "$MISE_CONFIG_DIR/config.work.toml") can have Go settings, but nothing loads it" "mise nix build"
+echo 'env.GOPRIVATE = "github.com/google/*"' >"$MISE_CONFIG_DIR/config.work.toml"
+refuses "" "can have Go settings, but nothing loads it" "mise nix build"
+sent "GOPRIVATE=none mise nix build"
+env_of 'OTHER = "1"' >"$MISE_CONFIG_DIR/config.work.toml"
+sent "mise nix build"
+rm "$MISE_CONFIG_DIR/config.work.toml"
+
+# A project can replace the `env_file` setting, but not hide the file that the user's names.
+printf '[settings]\nenv_file = ".env.mine"\n' >"$MISE_CONFIG_DIR/config.toml"
+echo 'GOPRIVATE=github.com/google/*' >.env.mine
+for other in .env.none ""; do
+  printf '[settings]\nenv_file = "%s"\n' "$other" >project/mise.toml
+  refuses "" "is private" "mise nix build" "mise x -- mise nix build"
+done
+rm .env.mine "$MISE_CONFIG_DIR/config.toml" project/mise.toml
+
+# One that can't be read above the project can choose an environment.
+echo 'env = ["work"]' >.miserc.toml
+chmod 000 .miserc.toml
+# Nothing is unreadable for root.
+[[ $EUID == 0 ]] || refuses "" "$(shown "$PWD/.miserc.toml") can hide" "mise nix build"
+rm -f .miserc.toml

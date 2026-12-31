@@ -23,10 +23,15 @@ for choice in "auto_env = true:auto_env = false" 'env = ["work"]:env = ["dev"]' 
   echo "${choice#*:}" >project/.miserc.toml
   asks "$(shown "$project/.miserc.toml") can hide a mise config" ""
 done
-# The user can choose them, too.
+# The user can choose them, too. That hides nothing, but the configs that it leaves out still count.
 echo 'env = ["work"]' >.miserc.toml
 echo 'env = ["dev"]' >project/.miserc.toml
+refuses "MISE_ENV=other" "$(shown "$above/mise.linux.toml") can have Go settings, but nothing loads it" "mise nix build"
+mkdir aside
+mv mise.linux.toml mise.work.toml aside
 sent "MISE_ENV=other mise nix build"
+mv aside/* .
+rmdir aside
 # A project can't take away what the global file selects, so nothing is hidden.
 printf 'env = ["work"]\nauto_env = true\n' >"$MISE_CONFIG_DIR/miserc.toml"
 printf 'env = ["work"]\nauto_env = true\n' >.miserc.toml

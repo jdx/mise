@@ -10,7 +10,7 @@ use super::super::super::dirs;
 use crate::config::env_directive::{
     EnvResults, SKIP_TOOLS_ENV, is_env_module_installed, is_templated,
 };
-use crate::config::{Config, Settings, SettingsExt, miserc};
+use crate::config::{Config, Settings, SettingsExt, all_config_files, miserc};
 use crate::env::PRISTINE_ENV;
 use crate::file::{decode_text, display_path};
 use crate::toolset::Toolset;
@@ -139,10 +139,13 @@ pub(super) fn of_flake(config: &Arc<Config>, flake: &Path) -> Result<Vec<Layer>>
     let mut found = Found {
         layers: vec![Layer::new(Origin::User, user_var)?],
         open: None,
+        seen: BTreeSet::new(),
     };
     if let Some(name) = user_go::changed_config() {
-        let sets =
-            |entry: &EnvDirective| matches!(entry, EnvDirective::Val(other, ..) if other == name);
+        let sets = |entry: &EnvDirective| {
+            matches!(entry, EnvDirective::Val(other, ..) | EnvDirective::Rm(other, _)
+                if other == name)
+        };
         let file = (config.config_files.iter())
             .find(|(_, file)| file.env_entries().is_ok_and(|all| all.iter().any(sets)));
         // One that it hides itself is not known here.
@@ -169,6 +172,7 @@ pub(super) fn of_flake(config: &Arc<Config>, flake: &Path) -> Result<Vec<Layer>>
                 view.wrap_err_with(|| format!("reading the mise config of {}", display_path(dir)))?;
             found.read(&view, dir).await?;
         }
+        found.look_for_others(&[&cwd, flake]);
         Ok::<_, jdx_err::Report>(())
     })?;
     if let Some(open) = found
@@ -190,9 +194,37 @@ struct Found {
     layers: Vec<Layer>,
     /// The first thing that could have Go settings which mise doesn't see, and what to do.
     open: Option<String>,
+    /// The config and dotenv files that these come from.
+    seen: BTreeSet<PathBuf>,
 }
 
 impl Found {
+    /// Whatever hid it, a file with Go settings in a usual place that is not among those seen
+    /// stops the build, except for one that the user's own settings ignore.
+    fn look_for_others(&mut self, dirs: &[&Path]) {
+        let real = |path: &PathBuf| path.canonicalize().unwrap_or_else(|_| path.clone());
+        let seen: BTreeSet<_> = self.seen.iter().map(real).collect();
+        let ignored = &*crate::env::MISE_GLOBAL_IGNORED_CONFIG_PATHS;
+        for path in all_config_files(dirs) {
+            let is_ignored = (ignored.iter()).any(|ignored| path.starts_with(ignored));
+            if is_ignored || seen.contains(&real(&path)) {
+                continue;
+            }
+            let text = std::fs::read(&path).map_err(Into::into);
+            let has = |text: &str| {
+                let text = user_go::without_comments(&user_go::without_escapes(text));
+                user_go::SETTINGS.iter().any(|name| text.contains(name))
+            };
+            // Any mention counts, as in `env.GOPRIVATE`.
+            if (text.and_then(|text| decode_text(&text))).map_or(true, |text| has(&text)) {
+                return self.open(format!(
+                    "{} can have Go settings, but nothing loads it here. Load it, or remove them",
+                    display_path(&path)
+                ));
+            }
+        }
+    }
+
     fn open(&mut self, what: String) {
         self.open.get_or_insert(what);
     }
@@ -206,7 +238,8 @@ impl Found {
                 display_path(dirs::CONFIG.join("miserc.toml"))
             ));
         }
-        let (no_env, mut files) = config.dotenv_files();
+        let (no_env, mut files) = config.dotenv_files()?;
+        self.seen.extend(config.config_files.keys().cloned());
         let off = no_env || Settings::safe_mode();
         let mut all = vec![config.env_results().await?.clone()];
         let is_set = |env: &EnvResults, name: &str| {
@@ -311,6 +344,7 @@ impl Found {
         };
         let mut unknown = vec![];
         files.extend(all.iter().flat_map(|env| env.env_files.clone()));
+        self.seen.extend(files.iter().cloned());
         for path in files.into_iter().collect::<BTreeSet<_>>() {
             let set = match dotenv(&path) {
                 Ok(Dotenv::Plain(set)) => set,
