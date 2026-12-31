@@ -927,13 +927,7 @@ fn evaluate_project<T, A>(
         "the flake input cache must be outside the project"
     );
     let cache = cache::Cache::new(cache_dir)?;
-    if sandboxed {
-        sandbox::check()?;
-    }
-    let verify_inputs = || {
-        inputs::fetch(&root, &cache, Settings::get().offline())
-            .wrap_err("verifying locked flake inputs")
-    };
+    let verify_inputs = || inputs::fetch_for(&root, &cache, Settings::get().offline(), sandboxed);
     // Sources the evaluated code locks itself (fetchTarball, fetchTree),
     // as pure Nix allows. Unlocked fetches stay refused. The same trees
     // are planned with any local build of this selection.

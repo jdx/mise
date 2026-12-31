@@ -376,14 +376,28 @@ impl Session<'_> {
     /// Only plans over the runtime store can run in place in the user's
     /// /nix/store. Local builds keep their own generation stores.
     ///
-    /// Every shell with a plan starts the sandbox, so this fails if that doesn't work here.
+    /// Whoever has a plan starts the sandbox, so this fails if that doesn't work here. Offline, a
+    /// shell that lacks something is that error instead, as no sandbox would help.
     fn plan<R: Read>(
         &self,
         client: &Client,
         offline: bool,
         fetch: impl Fn(&str) -> io::Result<R> + Sync,
     ) -> Result<(jdix_nix_build::DevShellPlan, Arc<runtime::Lease>, bool)> {
+        if !offline {
+            sandbox::check()?;
+        }
+        let plan = self.find_plan(client, offline, fetch)?;
         sandbox::check()?;
+        Ok(plan)
+    }
+
+    fn find_plan<R: Read>(
+        &self,
+        client: &Client,
+        offline: bool,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
+    ) -> Result<(jdix_nix_build::DevShellPlan, Arc<runtime::Lease>, bool)> {
         let closure = &self.resolved.closure;
         let key = format!("shell:{}", closure.drv_path);
         let cache = Runtime::open(self.root, &key)?;
