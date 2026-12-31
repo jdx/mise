@@ -926,8 +926,74 @@ fn nothing_is_below_a_file() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("file");
     fs::write(&file, "content").unwrap();
-    let inspection = inspect_path(request(&file.join("child"), None)).unwrap();
-    assert!(matches!(inspection, PathInspection::Missing));
+    for path in [file.join("child"), file.join("sub").join("child")] {
+        let mut below = request(&path, Some("content"));
+        let error = inspect_path(below.clone()).unwrap_err();
+        assert!(is_not_a_directory(&error), "{error:?}");
+        // There is nothing to remove.
+        below.expected_content = None;
+        below.check_metadata = false;
+        let inspection = inspect_path(below).unwrap();
+        assert!(matches!(inspection, PathInspection::Missing));
+    }
+}
+
+#[test]
+fn a_block_edit_keeps_the_owner() {
+    let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let entry = Entry::open(&windows, 0).unwrap().unwrap();
+    assert_eq!(
+        foreign_owner(&entry).unwrap().as_ref(),
+        entry.security.owner()
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("file");
+    let block = BlockEdit {
+        comment: "#".to_string(),
+        id: "test".to_string(),
+    };
+    let _privileges = BackupPrivileges::enable();
+    write_file(
+        &path,
+        b"before\n",
+        is_elevated().then_some(SYSTEM),
+        None,
+        false,
+    )
+    .unwrap();
+    let owner = security(&path).owner().cloned();
+    edit_block(&path, &block, "a", None, None).unwrap();
+    assert_eq!(security(&path).owner(), owner.as_ref());
+    assert!(fs::read_to_string(&path).unwrap().starts_with("before"));
+}
+
+#[test]
+fn a_directory_whose_permissions_cannot_be_read_takes_elevation() {
+    if is_elevated() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    let handle = open_no_follow(&parent, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+    let mut child = request(&parent.join("child"), None);
+    child.directory = true;
+    let refused = |rights: &str| {
+        // S-1-3-4 stands for the owner, who could otherwise always read the permissions.
+        let entries = format!("(A;;{rights};;;S-1-3-4)(A;OICIIO;FA;;;WD)");
+        let security = DesiredSecurity {
+            owner: None,
+            access: Some(AccessList::of_user_and(rights, &entries)),
+        };
+        set_security(&handle, &security).unwrap();
+        let planned = PlannedDirectories::default();
+        change_needs_elevation(&child, &PathInspection::Missing, &planned).unwrap()
+    };
+    let with_read_control = refused("0x1f01ff");
+    let without = refused("0x1d01ff");
+    set_security(&handle, &resolve(None, Some(&acl()), true).unwrap()).unwrap();
+    assert_eq!((with_read_control, without), (false, true));
 }
 
 #[test]

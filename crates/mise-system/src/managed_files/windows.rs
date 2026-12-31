@@ -627,7 +627,8 @@ fn replace_file(
     let existing = match existing {
         Some(entry) if entry.kind == ManagedPathKind::File => {
             // What the entry does not declare stays as it is. Only an elevated run can give the
-            // new file another owner; without one, it belongs to the user like any other.
+            // new file another owner; without one, it belongs to the user like any other, as on
+            // Unix. A block edit has set the owner by now.
             if security.owner.is_none() && is_elevated() {
                 security.owner = entry.security.owner().cloned();
             }
@@ -672,10 +673,15 @@ fn edit_block(
     owner: Option<&str>,
     acl: Option<&Acl>,
 ) -> Result<()> {
-    let security = resolve(owner, acl, false)?;
+    let mut security = resolve(owner, acl, false)?;
     let (parent, name) = open_file_parent(path)?;
     let target = parent.directory.join(name);
     let existing = open_existing(&target, READ_DATA)?;
+    if let Some(entry) = &existing
+        && security.owner.is_none()
+    {
+        security.owner = foreign_owner(entry)?;
+    }
     let text = match &existing {
         Some(entry) if entry.kind != ManagedPathKind::File => {
             bail!("refusing to edit non-file path {}", path.display())
@@ -700,6 +706,17 @@ fn edit_block(
         existing,
         false,
     )
+}
+
+/// The owner that replacing `entry` would change, which is any but this user. An edit keeps it,
+/// so it takes administrator rights.
+fn foreign_owner(entry: &Entry) -> Result<Option<Sid>> {
+    let user = Sid::current_user()?;
+    Ok(entry
+        .security
+        .owner()
+        .filter(|owner| **owner != user)
+        .cloned())
 }
 
 fn set_file_security(path: &Path, owner: Option<&str>, acl: Option<&Acl>) -> Result<()> {
@@ -909,8 +926,10 @@ pub(super) fn inspect_path(request: PrivilegedPathInspection) -> Result<PathInsp
             match walk(parent) {
                 Ok(walk) if walk.missing.is_empty() => held.insert(walk).directory.join(name),
                 Ok(_) => return Ok(PathInspection::Missing),
-                // As without administrator rights: there is nothing below a file.
-                Err(error) if is_not_a_directory(&error) => return Ok(PathInspection::Missing),
+                // Nothing is below a file, so there is nothing to remove.
+                Err(error) if is_not_a_directory(&error) && !request.check_metadata => {
+                    return Ok(PathInspection::Missing);
+                }
                 Err(error) => {
                     return match error
                         .chain()
@@ -928,6 +947,9 @@ pub(super) fn inspect_path(request: PrivilegedPathInspection) -> Result<PathInsp
     };
     let access = request.expected_content.as_ref().map_or(0, |_| READ_DATA);
     let Some(entry) = open_existing(&target, access)? else {
+        if request.check_metadata {
+            refuse_below_file(&target)?;
+        }
         return Ok(PathInspection::Missing);
     };
     if let Some(walk) = &held {
@@ -957,6 +979,22 @@ pub(super) fn inspect_path(request: PrivilegedPathInspection) -> Result<PathInsp
             )?,
         content_matches,
     })
+}
+
+/// Fail when a file is where a directory above `path` would be, which Windows reports like a
+/// missing one. Nothing can be created there, and it is better to say so before the first change.
+fn refuse_below_file(path: &Path) -> Result<()> {
+    for ancestor in path.ancestors().skip(1) {
+        match fs::metadata(ancestor) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(io::Error::from(io::ErrorKind::NotADirectory))
+                    .wrap_err_with(|| format!("failed to open directory {}", ancestor.display()));
+            }
+            _ => break,
+        }
+    }
+    Ok(())
 }
 
 /// Whether an account other than the user's has to own a path, which only an elevated run can
@@ -1132,8 +1170,8 @@ pub(super) fn change_needs_elevation(
             Ok(parent) => opens(&parent.inherited(None, true)?, READ_CONTROL, || {
                 Ok(parent.allows(READ_DATA)?)
             }),
-            // Not known, so creating it decides.
-            Err(error) if is_permission_denied(&error) => Ok(true),
+            // Not known. Creating it would tell, but leave it behind if it cannot be opened.
+            Err(error) if is_permission_denied(&error) => Ok(false),
             Err(error) => Err(error),
         }
     };
@@ -1174,11 +1212,20 @@ pub(super) fn change_needs_elevation(
             if request.expected_content.is_some() {
                 // A block is put into the content that is there.
                 let read = READ_CONTROL | request.block.as_ref().map_or(0, |_| READ_DATA);
+                let keeps_foreign_owner = || -> Result<bool> {
+                    Ok(request.block.is_some()
+                        && request.owner.is_none()
+                        && match open_existing(path, 0)? {
+                            Some(entry) => foreign_owner(&entry)?.is_some(),
+                            None => false,
+                        })
+                };
                 (!metadata_matches || *content_matches != Some(true))
                     && (owner_refused()?
                         || !parent_allows(WRITE_DATA)?
                         || !removable()?
-                        || !allows(path, read)?)
+                        || !allows(path, read)?
+                        || keeps_foreign_owner()?)
             } else if same_kind {
                 let refused = || -> Result<bool> {
                     let mut security =
