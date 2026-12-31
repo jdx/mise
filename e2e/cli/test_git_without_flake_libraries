@@ -3,6 +3,8 @@
 # can break it. A user's own LD_LIBRARY_PATH stays. No real library or network is needed.
 case $(uname -s) in Linux | Darwin) ;; *) exit 0 ;; esac
 export MISE_NIX_ROOT="$PWD/nix" MISE_GIX=0 MISE_LIBGIT2=0
+# The runner hands over the caller's.
+unset LD_LIBRARY_PATH
 libs="$MISE_NIX_ROOT/runtime/l/00/r/A-made-up/lib"
 mkdir -p "$libs" bin own
 git init -q -b main plugin
@@ -48,7 +50,20 @@ run = "mise plugins update tiny"
 TOML
 assert_succeed "mise run update"
 check "$PWD/own"
-assert_succeed "eval \"\$(mise hook-env -s bash)\" && mise plugins update tiny"
+assert_succeed 'eval "$(mise hook-env -s bash)" && mise plugins update tiny'
 check "$PWD/own"
 # The command itself still gets all of it.
 assert "mise x -- sh -c 'echo \$LD_LIBRARY_PATH'" "$libs:$PWD/own:/nix/store/a-made-up/lib"
+
+# Commands that aren't git keep the libraries, also where mise prepares them for a checkout.
+rm mise.toml
+git init -q -b main project
+printf '[tasks.show]\nrun = "echo \\"task $LD_LIBRARY_PATH\\" >>%s/kept"\n' "$PWD" >project/mise.toml
+git -C project add .
+git -C project -c user.name=t -c user.email=t@t commit -qm project
+rm -f seen
+export SETUP="echo \"setup \$LD_LIBRARY_PATH\" >>'$PWD/kept'"
+assert_succeed "LD_LIBRARY_PATH='$libs' mise -C project run --at HEAD --at-setup \"\$SETUP\" show"
+assert "cat kept" "setup $libs
+task $libs"
+check ""

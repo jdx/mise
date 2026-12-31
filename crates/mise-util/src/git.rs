@@ -616,10 +616,8 @@ impl Git {
     }
 
     pub fn get_root() -> jdx_err::Result<PathBuf> {
-        Ok(cmd!("git", "rev-parse", "--show-toplevel")
-            .read()?
-            .trim()
-            .into())
+        let cmd = cmd!("git", "rev-parse", "--show-toplevel");
+        Ok(without_nix_libraries_in(cmd).read()?.trim().into())
     }
 
     /// Returns the object ID at `path` in `revision`, such as the commit a submodule's
@@ -837,7 +835,8 @@ impl Git {
 
     pub fn get_path<P: AsRef<Path>>(path: P) -> jdx_err::Result<PathBuf> {
         let root = Self::get_root()?;
-        let path = cmd!("git", "-C", &root, "rev-parse", "--git-path", path.as_ref()).read()?;
+        let cmd = cmd!("git", "-C", &root, "rev-parse", "--git-path", path.as_ref());
+        let path = without_nix_libraries_in(cmd).read()?;
         let path = PathBuf::from(path.trim());
         Ok(if path.is_absolute() {
             path
@@ -894,7 +893,7 @@ pub fn github_credential_config(host: &str) -> String {
 }
 
 fn get_git_version() -> Result<String> {
-    let version = cmd!("git", "--version").read()?;
+    let version = without_nix_libraries_in(cmd!("git", "--version")).read()?;
     Ok(version.trim().into())
 }
 
@@ -902,42 +901,55 @@ fn sanitize_git_env(cmd: Expression) -> Expression {
     let cmd = GIT_CONTEXT_ENV
         .iter()
         .fold(cmd, |cmd, env| cmd.env_remove(env));
-    match &*LIBRARY_PATH {
+    without_nix_libraries_in(cmd)
+}
+
+/// [without_nix_libraries] for an [Expression].
+fn without_nix_libraries_in(cmd: Expression) -> Expression {
+    match library_path_for_git() {
         Some(value) => cmd.env(LD_LIBRARY_PATH, value),
         None => cmd,
     }
 }
 
-fn sanitize_git_cmd_runner<'a>(cmd: CmdLineRunner<'a>) -> CmdLineRunner<'a> {
+pub fn sanitize_git_cmd_runner<'a>(cmd: CmdLineRunner<'a>) -> CmdLineRunner<'a> {
     let cmd = GIT_CONTEXT_ENV
         .iter()
         .fold(cmd, |cmd, env| cmd.env_remove(env));
-    match &*LIBRARY_PATH {
+    match library_path_for_git() {
         Some(value) => cmd.env(LD_LIBRARY_PATH, value),
         None => cmd,
     }
 }
 
+/// For a command that is `git`. For any other, use [clear_git_context].
 pub fn sanitize_git_command(cmd: &mut std::process::Command) {
+    clear_git_context(cmd);
+    without_nix_libraries(cmd);
+}
+
+/// Start a command that isn't `git` itself, but can start it, so that its `git` finds the
+/// repository from its folder. Its libraries stay, since the command can need them.
+pub fn clear_git_context(cmd: &mut std::process::Command) {
     for env in GIT_CONTEXT_ENV {
         cmd.env_remove(env);
     }
-    without_nix_libraries(cmd);
 }
 
 const LD_LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
 
 /// What `git` gets as `LD_LIBRARY_PATH` instead of mise's own value, if that has libraries to
 /// leave out.
-static LIBRARY_PATH: LazyLock<Option<String>> = LazyLock::new(|| {
+fn library_path_for_git() -> Option<String> {
     use crate::env::{HOME, MISE_DATA_DIR, PRISTINE_ENV};
+    let value = std::env::var(LD_LIBRARY_PATH).ok()?;
     let custom = std::env::var_os("MISE_NIX_ROOT").map(PathBuf::from);
     let mut roots = vec![HOME.join(".mpkg"), MISE_DATA_DIR.join("nix")];
     roots.extend(custom.filter(|root| root.is_absolute()));
     roots.extend(roots.clone().iter().filter_map(|r| r.canonicalize().ok()));
     let before = PRISTINE_ENV.get(LD_LIBRARY_PATH).map_or("", String::as_str);
-    libraries_for_git(&std::env::var(LD_LIBRARY_PATH).ok()?, before, &roots)
-});
+    libraries_for_git(&value, before, &roots)
+}
 
 /// `value` without the folders of Nix packages that a flake shell or `[env]` added, or `None` if
 /// it has none. The system's `git` can fail with their libraries. Those in `roots` are mise's own.
@@ -956,7 +968,7 @@ fn libraries_for_git(value: &str, before: &str, roots: &[PathBuf]) -> Option<Str
 
 /// Start `git` without the libraries of a flake shell. [sanitize_git_command] does this, too.
 pub fn without_nix_libraries(cmd: &mut std::process::Command) {
-    if let Some(value) = &*LIBRARY_PATH {
+    if let Some(value) = library_path_for_git() {
         cmd.env(LD_LIBRARY_PATH, value);
     }
 }
