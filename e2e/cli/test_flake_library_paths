@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+
+# A Python module among the packages of a flake's shell can be imported in the shell, in
+# every way to use it, without the shell's hook. A PYTHONPATH that also names anything else
+# is left out, and so is one of a project that isn't trusted. This test writes the record
+# that `mise install` leaves, so it needs no network and no sandbox;
+# test_flake_activate_slow prepares a real shell.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | linux-arm64 | macos-arm64 | macos-x64) ;;
+  *) exit 0 ;;
+esac
+export MISE_EXPERIMENTAL=1
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
+export MISE_NIX_ROOT
+trap 'rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+
+mkdir -p project/lib outside mine tool/bin
+project=$(cd project && pwd -P)
+export project
+cd project
+echo '{ outputs = { self }: throw "evaluated"; }' >flake.nix
+echo '{ "nodes": { "root": {} }, "root": "root", "version": 7 }' >flake.lock
+slot=$MISE_NIX_ROOT/runtime/l/00
+own=$slot/r/ABCDEFGHIJ-python3-own/lib
+shared=$MISE_NIX_ROOT/runtime/i/KLMNOPQRST-python3-shared/lib
+other=$MISE_NIX_ROOT/runtime/i/ABCDEFGHIJ-python3-other/lib
+mkdir -p "$own" "$shared" "$other" "$MISE_NIX_ROOT/runtime/shells"
+chmod 700 "$MISE_NIX_ROOT/runtime" "$MISE_NIX_ROOT/runtime/l" "$MISE_NIX_ROOT/runtime/shells"
+echo KLMNOPQRST-python3-shared >"$slot/shared"
+echo 'name = "own"' >"$own/flake_own.py"
+echo 'name = "shared"' >"$shared/flake_shared.py"
+echo 'name = "mine"' >../mine/user_lib.py
+cat >../import <<'PY'
+import importlib, sys
+def name(module):
+    try:
+        return importlib.import_module(module).name
+    except ImportError:
+        return "none"
+print(name("flake_own"), name("flake_shared"), name("user_lib"), *sys.argv[1:])
+PY
+printf '#!/bin/sh\npython3 "$project/../import" "$@"\n' >../tool/bin/try-import
+chmod +x ../tool/bin/try-import
+
+# prepare PYTHONPATH: the record of a prepared shell of this project. TOLD is the list of
+# variables that the user was told are left out. Older mises don't record it.
+prepare() {
+  python3 - "$MISE_NIX_ROOT" "$project" "$1" "$(mise version --json | jq -r '.version | split("[ -]"; "")[0]')" <<'PY'
+import hashlib, json, os, sys
+from pathlib import Path
+root, project, pythonpath, version = sys.argv[1:]
+digest = lambda data: hashlib.sha256(data).hexdigest()
+drv = '/nix/store/default.drv'
+(Path(root) / 'runtime/l/00.id').write_text(digest(drv.encode()))
+reads = [
+    dict(path=path, stamp=None, state={'File': dict(
+        sha256=digest((Path(project) / path).read_bytes()), executable=False)})
+    for path in ['flake.nix', 'flake.lock']
+]
+record = dict(
+    format=1, mise=version, conditions=os.environ.get('CONDITIONS', ''), drv=drv,
+    attribute='devShells.default', dir=project, root=project, slot=0, reads=reads, more=False,
+    index=None, variables=dict(PYTHONPATH=pythonpath, FLAKE_ONLY='flake', PYTHONSTARTUP='/x'))
+if os.environ.get('VARIABLE'):
+    record['variables'][os.environ['VARIABLE']] = project + '/lib'
+if os.environ.get('TOLD'):
+    record['told'] = os.environ['TOLD'].split()
+key = digest(project.encode() + b'\0\0')[:32]
+(Path(root) / f'runtime/shells/{key}.json').write_text(json.dumps(record))
+PY
+}
+
+mise link node@9.9.9 ../tool
+cat >mise.toml <<'TOML'
+[flake]
+shell = "default"
+
+[tools]
+node = "9.9.9"
+
+[tasks.import]
+run = "try-import"
+
+[wrappers.wrapped]
+command = "try-import"
+TOML
+export MISE_TRUSTED_CONFIG_PATHS="$project"
+mise reshim
+shim=$MISE_DATA_DIR/shims/try-import
+export shim
+
+# mise doesn't use a shell that was prepared with other settings, and says what it expects.
+prepare ""
+if MISE_DEBUG=1 mise x -- true >../log 2>&1; then
+  fail "mise used a shell that was prepared with other settings"
+fi
+CONDITIONS=$(sed -n 's/.*not prepared under the conditions \([0-9a-f]*\).*/\1/p' ../log)
+[[ -n $CONDITIONS ]] || fail "$(<../log)"
+export CONDITIONS
+
+# ways EXPECTED: what a program can import in each way to use the shell. The user has a
+# PYTHONPATH, which the shell's replaces and which is back outside.
+cat >../ways.sh <<'SH'
+set -eu
+expected=$1
+is() { [ "$2" = "$3" ] || { echo "$1: expected '$3', got '$2'"; exit 1; }; }
+export PYTHONPATH="$project/../mine"
+mine=$PYTHONPATH
+is exec "$(mise x -- try-import)" "$expected"
+is run "$(mise run import 2>/dev/null)" "$expected"
+is shim "$("$shim")" "$expected"
+is env "$(eval "$(mise env -s bash)"; try-import)" "$expected"
+is MISE_FLAKE "$(MISE_FLAKE=$project mise x -- try-import)" "$expected"
+is no-flake "$(mise x --no-flake -- try-import)" "none none mine"
+eval "$(mise activate bash)"
+prompt() { eval "$(mise hook-env -s bash 2>>../messages)"; }
+cd "$project"; prompt
+is hook-env "$(try-import)" "$expected"
+is nested "$(mise x -- try-import)" "$expected"
+is nested-no-flake "$(mise x --no-flake -- try-import)" "none none mine"
+cd ../outside; prompt
+is outside "$PYTHONPATH" "$mine"
+# As `mise shell --flake` sets it once it has prepared the shell.
+export MISE_FLAKE="$project"; prompt
+is shell "$(python3 ../import)" "$expected"
+unset MISE_FLAKE; prompt
+is unset "$PYTHONPATH" "$mine"
+cd "$project"; prompt; is again "$(try-import)" "$expected"
+mise deactivate >/dev/null
+is deactivated "$PYTHONPATH" "$mine"
+SH
+ways() {
+  rm -f ../messages
+  assert_succeed "bash ../ways.sh '$1'"
+}
+
+prepare "$own:$shared"
+ways "own shared none"
+# Only what is left out is listed.
+assert_contains "cat ../messages" "applied only with --hook: PYTHONSTARTUP"
+assert_not_contains "cat ../messages" "PYTHONPATH"
+assert_not_contains "mise env -s bash" "PYTHONSTARTUP"
+
+# A copy of project files in the store is a package of the shell too. The folder in the
+# project itself isn't, see below.
+copy=$slot/r/UVWXYZABCD-src
+mkdir "$copy"
+echo 'name = "own"' >"$copy/flake_own.py"
+prepare "$copy"
+ways "own none none"
+
+# What would get around the check of the entries.
+VARIABLE=NIX_PYTHONPATH prepare "$own"
+assert_contains "mise env -s bash" "PYTHONPATH=$own"
+assert_not_contains "mise env -s bash" "NIX_PYTHONPATH"
+assert_contains "mise hook-env -s bash 2>&1 >/dev/null" "--hook: NIX_PYTHONPATH, PYTHONSTARTUP"
+
+# One other entry, and the whole variable is left out.
+ln -s "$project/lib" "$own/out"
+for entry in "" lib "$project/lib" "$HOME" "$other" "$own/out" "$own/../lib" "$own/missing" "$slot" /nix/store; do
+  prepare "$own:$entry"
+  assert_not_contains "mise env -s bash" "PYTHONPATH"
+  assert_contains "mise hook-env -s bash 2>&1 >/dev/null" "PYTHONPATH, PYTHONSTARTUP"
+done
+prepare "$own:$project/lib"
+ways "none none mine"
+assert_contains "cat ../messages" "applied only with --hook: PYTHONPATH, PYTHONSTARTUP"
+
+# The files count as they are now, not as they were when the shell was prepared. What is
+# left out since then is said on stderr, unless the prompt has said it.
+lost="no longer sets PYTHONPATH without --hook"
+says() {
+  assert_contains "mise env -s bash 2>&1 >/dev/null" "$lost"
+  assert_contains "mise x -- true 2>&1 >/dev/null" "$lost"
+  assert_contains "mise run import 2>&1 >/dev/null" "$lost"
+  assert_contains "$shim 2>&1 >/dev/null" "$lost"
+  assert "$shim 2>/dev/null" "none none none"
+  assert_not_contains "mise env -s bash 2>&1" "PYTHONSTARTUP"
+}
+says_nothing() {
+  for command in "mise env -s bash" "mise x -- true" "$shim"; do
+    assert_not_contains "$command 2>&1 >/dev/null" "--hook"
+  done
+}
+TOLD=PYTHONSTARTUP prepare "$shared"
+assert_contains "mise env -s bash" "PYTHONPATH=$shared"
+says_nothing
+mv "$shared" "$shared.old"
+ln -s "$project/lib" "$shared"
+assert_not_contains "mise env -s bash 2>/dev/null" "PYTHONPATH"
+says
+cat >../prompt.sh <<'SH'
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash)"
+echo "then:" >&2
+mise x -- true
+"$shim"
+SH
+assert_contains "bash ../prompt.sh 2>&1 >/dev/null | sed '/^then:/,\$d'" "--hook: PYTHONPATH, PYTHONSTARTUP"
+assert_not_contains "bash ../prompt.sh 2>&1 >/dev/null | sed '1,/^then:/d'" "--hook"
+# Not if it was said when the shell was prepared, or if that isn't known.
+TOLD="PYTHONPATH PYTHONSTARTUP" prepare "$shared"
+says_nothing
+prepare "$shared"
+says_nothing
+TOLD=PYTHONSTARTUP prepare "$shared"
+rm "$shared"
+says
+mv "$shared.old" "$shared"
+says_nothing
+
+# In paranoid mode, also with its `config` category alone, only an approved hook applies it.
+prepare "$own"
+for paranoid in 1 config; do
+  assert_contains "MISE_PARANOID=$paranoid mise hook-env -s bash 2>&1 >/dev/null" "--hook: PYTHONPATH, PYTHONSTARTUP"
+  assert_not_contains "MISE_PARANOID=$paranoid mise hook-env -s bash 2>/dev/null" "PYTHONPATH"
+done
+TOLD=PYTHONSTARTUP prepare "$own"
+says_nothing
+assert_contains "MISE_PARANOID=config mise env -s bash 2>&1 >/dev/null" "$lost"
+assert_contains "MISE_PARANOID=config $shim 2>&1 >/dev/null" "$lost"
+says_nothing
+assert_contains "MISE_PARANOID=plugins mise hook-env -s bash 2>/dev/null" "PYTHONPATH=$own"
+
+# mise also runs a wrapper again, and prints what an agent's new shell needs again, without
+# loading the config. Each has to notice that a path is no longer the shell's, that paranoid
+# mode was turned on, and that the project isn't trusted any more.
+cat >../saved.sh <<'SH'
+set -eu
+fail() { echo "$what, $1"; exit 1; }
+agent() { mise hook-env -s bash --env-only --session-dir ../agent; }
+entry() { ls -i ../agent; }
+terminal() {
+  eval "$(mise activate bash 2>/dev/null)"
+  eval "$(mise hook-env -s bash 2>/dev/null)"
+  wrapped >/dev/null
+  for plan in "$MISE_CACHE_DIR"/wrapper-plans/*.json; do
+    jq -c '.args = ["again"]' "$plan" >"$plan.new"
+    mv "$plan.new" "$plan"
+  done
+  [ "$(wrapped 2>&1)" = "own none none again" ] || fail "wrapper before: $(wrapped 2>&1)"
+  eval "$change"
+  got=$(wrapped 2>../messages) || true
+  # Without trust there is no wrapper either.
+  [ "$got" = "none none none" ] || [ "$what $got" = "trust " ] || fail "wrapper: $got"
+  grep -q "$expected" ../messages || fail "wrapper says: $(cat ../messages)"
+  eval "$(mise hook-env -s bash 2>../messages)"
+  [ -z "${PYTHONPATH-}" ] || fail "prompt: $PYTHONPATH"
+  grep -q "$expected\|--hook: PYTHONPATH" ../messages || fail "prompt says: $(cat ../messages)"
+}
+what=$1 change=$2 undo=$3 expected=$4
+rm -rf ../agent "$MISE_CACHE_DIR/wrapper-plans"
+# A file that was just written could change again unnoticed.
+sleep 0.1
+agent >/dev/null 2>&1
+before=$(entry)
+agent 2>/dev/null | grep -q PYTHONPATH || fail "agent before"
+[ "$(entry)" = "$before" ] || fail "agent does not print it again"
+(eval "$change"; agent >../out 2>../messages)
+! grep -q "PYTHONPATH=" ../out || fail "agent: $(grep PYTHONPATH= ../out)"
+grep -q "$expected\|--hook: PYTHONPATH" ../messages || fail "agent says: $(cat ../messages)"
+(eval "$undo")
+sleep 0.1
+(terminal)
+(eval "$undo")
+SH
+saved() { assert_succeed "bash ../saved.sh '$1' '$2' '$3' '$4'"; }
+export own
+TOLD=PYTHONSTARTUP prepare "$own"
+saved "swapped" 'mv "$own" "$own.old"; ln -s "$project/lib" "$own"' 'rm "$own"; mv "$own.old" "$own"' "$lost"
+saved "gone" 'mv "$own" "$own.old"' 'mv "$own.old" "$own"' "$lost"
+saved "a parent swapped" 'mv "${own%/lib}" "${own%/*/*}/old"; ln -s "$project" "${own%/lib}"' 'rm "${own%/lib}"; mv "${own%/*/*}/old" "${own%/lib}"' "$lost"
+saved "paranoid variable" 'export MISE_PARANOID=config' : "$lost"
+saved "paranoid setting" 'mise settings paranoid=config' 'mise settings unset paranoid' "$lost"
+export MISE_YES=0
+(
+  unset MISE_TRUSTED_CONFIG_PATHS CI GITHUB_ACTIONS GITHUB_ACTION
+  mise trust
+  saved "trust" 'mise trust --untrust >/dev/null 2>&1' 'mise trust >/dev/null 2>&1' "not trusted"
+)
+
+# Nothing is applied for a project that isn't trusted.
+export MISE_TRUSTED_CONFIG_PATHS=/nonexistent MISE_STATE_DIR="$PWD/../untrusted"
+unset CI GITHUB_ACTIONS GITHUB_ACTION
+for command in "mise hook-env -s bash" "mise env -s bash" "$shim" "cd ../outside && MISE_FLAKE=$project mise hook-env -s bash"; do
+  assert_not_contains "($command) 2>&1 </dev/null || true" "$MISE_NIX_ROOT"
+done
+assert_contains "cd ../outside && mise hook-env -s bash 2>&1; MISE_FLAKE=$project mise hook-env -s bash 2>&1 || true" "untrusted flake project"

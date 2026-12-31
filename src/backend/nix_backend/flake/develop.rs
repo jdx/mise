@@ -25,6 +25,7 @@ mod prepared;
 #[cfg(any(target_os = "macos", test))]
 mod reuse;
 mod shared;
+pub(crate) use shared::Packages;
 pub(crate) mod slots;
 
 pub use layer::{
@@ -256,7 +257,8 @@ impl Session<'_> {
             None
         };
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-        let (plan, lease, in_system_store) = self.plan(client, offline, fetch)?;
+        let (plan, lease, in_system_store) = (self.plan(client, offline, fetch))
+            .map_err(|error| go::explain_shell(error).unwrap_or_else(|explained| explained))?;
         // Linux children mount the verbatim store and can outlive mise.
         // Darwin runs from its own relocated scratch tree, keeping only the
         // shared lease, except in the user's own /nix/store, where it runs in

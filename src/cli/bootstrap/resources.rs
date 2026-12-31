@@ -530,6 +530,10 @@ struct BootstrapComposeApply {
     /// Skip the confirmation prompt
     #[usage(long, short)]
     yes: bool,
+
+    /// Prompt securely for missing bootstrap secret inputs
+    #[usage(long)]
+    prompt_secrets: bool,
 }
 
 /// Show the state of Docker Compose projects from `[bootstrap.compose]`
@@ -552,13 +556,18 @@ struct BootstrapComposeStatus {
     /// Exit with status 1 if any Compose project differs from the config (all are still listed)
     #[usage(long)]
     missing: bool,
+
+    /// Prompt securely for missing bootstrap secret inputs
+    #[usage(long)]
+    prompt_secrets: bool,
 }
 
 /// Inspect bootstrap secret inputs without revealing their values
 ///
 /// Secret inputs are values declared in `[bootstrap.secrets]` that file and
-/// dotfile templates read with `secret()`. mise reads them from environment
-/// variables, or prompts for missing ones with `--prompt-secrets`.
+/// dotfile templates read with `secret()`, and Compose projects list in
+/// `secrets`. mise reads them from environment variables or fnox, or prompts
+/// for missing ones with `--prompt-secrets`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
 pub(super) struct BootstrapSecrets {
@@ -1175,7 +1184,12 @@ impl BootstrapComposeApply {
 
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
-        let requests = system::compose::requests_from_config(&config)?;
+        let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
+        let mut requests = system::compose::prepare_requests_from_config(&config)?;
+        if !self.dry_run {
+            system::compose::preflight_secrets(&config, &secrets, &requests)?;
+        }
+        system::compose::inspect_requests(&config, &secrets, &mut requests);
         system::compose::apply(&requests, self.dry_run, self.yes)
     }
 }
@@ -1183,7 +1197,8 @@ impl BootstrapComposeApply {
 impl BootstrapComposeStatus {
     async fn run(self) -> Result<()> {
         let config = Config::get().await?;
-        let requests = system::compose::requests_from_config(&config)?;
+        let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
+        let requests = system::compose::requests_from_config(&config, &secrets)?;
         let resources = system::compose::plans(&requests, false);
         let missing = resources
             .iter()

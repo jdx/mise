@@ -117,7 +117,8 @@ pub(crate) use self::install::{
     install_lock_wait_message, removes_with_sudo,
 };
 pub(crate) use self::lookup::{
-    LoadedTools, alias_backends, list_installed_excluded_by_settings, remove, swap_loaded_tools,
+    LoadedTools, alias_backends, backend_for_removal, list_installed_excluded_by_settings, remove,
+    swap_loaded_tools,
 };
 pub use self::lookup::{arg_to_backend, get, list, load_tools, platform_unsupported_reason, reset};
 pub use self::option_spec::OptionSpec;
@@ -716,6 +717,18 @@ pub trait Backend: Debug + Send + Sync {
     /// not pin.
     fn resolves_locked_url_from_checksum(&self) -> bool {
         false
+    }
+
+    /// The entry to write for `tv` on `platform_key` when nothing about the tool changed, if
+    /// `locked`, the one in the lockfile, already decides what resolving it again would give.
+    /// Only for a backend whose complete entries are not reused as they are.
+    fn kept_lock_info(
+        &self,
+        _tv: &ToolVersion,
+        _platform_key: &str,
+        _locked: &PlatformInfo,
+    ) -> Option<PlatformInfo> {
+        None
     }
 
     /// Why `--locked` would refuse to install `tv` on `platform_key` from

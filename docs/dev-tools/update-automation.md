@@ -23,16 +23,19 @@ Prerequisites and safeguards:
   mergeable, so mise merges that pull request directly. If branch protection
   requires no status checks, that happens immediately; make your CI checks
   required so pull requests wait for them.
-- A breaking update split off by `breaking = "separate"` waits for review. Set
-  `automerge_breaking = true` next to `automerge = true`, under `[upgrade_prs]`
-  or on a group, to merge those once their required checks pass too.
+- A pull request with an update that its package manager's version rules call
+  breaking, such as a new major version, waits for review. Set
+  [`breaking`](/dev-tools/update-groups.html#breaking-updates) to keep those apart, so
+  that the group's other updates still merge. To merge them too, set
+  `automerge_breaking = true` next to `automerge = true`, under `[upgrade_prs]` or on a
+  group. mise cannot tell which tool versions are breaking, nor which releases are that
+  arrive with a lockfile refresh, so those do not wait.
 - [Fixup commits](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request) count as commits besides
   mise's, so a run that keeps them turns auto-merge off until a new update
   replaces them.
-- Removing `automerge = true` or setting `automerge = false` does not turn
-  auto-merge off on a pull request that already has it, because someone may
-  have enabled it manually. Turn it off on the pull request to hold it for
-  review.
+- When you remove `automerge = true`, or a pull request gets a breaking update, the
+  next run that takes its group turns auto-merge off. If someone turns it on after that,
+  it stays on, also when a later run changes the update.
 
 ### On GitLab {#auto-merge-gitlab}
 
@@ -77,7 +80,7 @@ chore(deps): update cargo dependencies
 Set `commit_message` under `[upgrade_prs]` or on an individual group to change
 it. It is a [Tera](/templates.html) template with three variables: `summary`
 (what mise changed, starting in lowercase), `group` (the group name), and
-`breaking` (`true` in a split-off breaking pull request):
+`breaking` (`true` in a pull request that `breaking = "separate"` or `"grouped"` splits off):
 
 ```toml [mise.toml]
 [upgrade_prs]
@@ -205,52 +208,70 @@ change the workflow's publishing token, delete the descriptions of existing open
 pull requests, close them, and let the next run open new ones (and delete any
 branches carrying non-mise commits after moving what you need).
 
-## Security fixes every day {#security-only}
+## Schedule updates {#schedule}
 
-Groups can wait for a weekly run without security fixes waiting too. Generate the
-workflow with `--daily-security`:
+`schedule` says on which days groups run. Run `mise upgrade --pr` every day, and
+mise works out what is due:
 
-```sh
-mise generate github-action --upgrade-pr --daily-security --token-secret UPGRADE_TOKEN --write
+```toml [mise.toml]
+[upgrade_prs]
+schedule = "tuesday"
+
+[upgrade_prs.groups.internal]
+cargo = ["acme-*"]
+schedule = "daily"
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
 ```
 
-It adds a second schedule, every day at 06:30 UTC, that runs:
+Here `internal` updates every day and `cargo` on Tuesdays. On the other days,
+`cargo` takes only [security fixes](#security-only).
 
-```sh
-mise upgrade --pr --pr-security
+- A schedule is `"daily"`, a day such as `"monday"`, or a list such as
+  `["monday", "thursday"]`. Without one, a group runs its updates every time.
+- With an empty list, a group never runs its regular updates and takes only
+  security fixes.
+- Days are in UTC, whatever the time zone of the machine.
+- A run on a scheduled day does the updates each time, and a day without a run is
+  skipped until the next scheduled day.
+- `--group` runs the groups it names on any day. `mise upgrade --pr --group '*'`
+  runs all of them.
+- [Rebases](#rebase-a-pull-request) and [conflicts](#merge-conflicts) do not wait
+  for the schedule.
+
+[`mise generate github-action --upgrade-pr`](/cli/generate/github-action.html)
+writes a workflow that runs every day when `[upgrade_prs]` or one of its groups has
+a `schedule`, and every Monday otherwise. Generate it again after adding the first
+one. Starting that workflow by hand runs every group. On GitLab, Forgejo and Gitea,
+change the schedule to every day, such as `0 6 * * *`.
+
+Add `--dry-run` to see what a run would do today.
+
+## Security fixes on the other days {#security-only}
+
+On a day that its `schedule` leaves out, a group takes only packages for which
+[OSV.dev](https://osv.dev) lists an advisory that a release fixes. This covers the
+`cargo`, `npm`, `uv`, `bundler`, `go`, `composer`, `nuget` and `github-actions`
+providers. On a scheduled day, the group's regular update brings the fixes. For
+tools, run [`mise upgrade --vulnerable`](/cli/upgrade.html).
+
+To do nothing on those days, turn this off for every group, or for one:
+
+```toml [mise.toml]
+[upgrade_prs]
+schedule = "tuesday"
+security = false
 ```
 
-That run takes only packages for which [OSV.dev](https://osv.dev) lists an
-advisory that a release fixes. It covers the `cargo`, `npm`, `uv`, `bundler`,
-`go`, `composer`, `nuget` and `github-actions` providers of your groups, or of the built-in ones. Add
-`--dry-run` to see what it would open. For tools, run
-[`mise upgrade --vulnerable`](/cli/upgrade.html).
-
-On GitLab, add this rule to the [job in the setup](/dev-tools/upgrade-prs.html#gitlab-ci),
-above the one for schedules, and a second pipeline schedule for every day that
-sets the variable `MISE_SECURITY` to `1`:
-
-```yaml [.gitlab-ci.yml]
-- if: $CI_PIPELINE_SOURCE == "schedule" && $MISE_SECURITY
-  variables:
-    MISE_UPGRADE_ARGS: --pr-security --pr-base $CI_DEFAULT_BRANCH
-```
-
-On Forgejo and Gitea, copy the [workflow in the setup](/dev-tools/upgrade-prs.html#forgejo-workflow)
-to a second file. Keep only `schedule` and `workflow_dispatch` under `on`, change
-the schedule to every day, such as `30 6 * * *`, and replace the last line with:
-
-```sh
-~/.local/bin/mise upgrade --pr --pr-security --pr-base main
-```
-
-Each group gets one more pull request for these, on its own branch:
+The fixes go in a pull request of their own, on another branch:
 
 | Pull request                  | Branch                                  |
 | ----------------------------- | --------------------------------------- |
 | The group's regular updates   | `mise/upgrade-deps`                     |
 | Its security fixes            | `mise/upgrade-deps--security`           |
 | A breaking fix that was split | `mise/upgrade-deps--security--npm/vite` |
+| Breaking fixes that share one | `mise/upgrade-deps--security--breaking` |
 
 The branch is separate so that a fix can merge without the rest of the group,
 and so that neither run replaces what the other one opened. New ones get the
@@ -372,7 +393,8 @@ A run of some groups, such as one with `--group`, updates those groups and keeps
 what the issue says about the others. A group whose run failed, or that has a
 branch someone else pushed to, keeps what was listed before and adds what the
 run found. `--pr-conflicts` and `--pr-rebase` runs only update which pull
-requests are open. Dry runs and [single pull request runs](#single-pull-request)
+requests are open, and so does a group on a day that its [schedule](#schedule)
+leaves out. Dry runs and [single pull request runs](#single-pull-request)
 leave the issue alone.
 
 The publishing token needs `issues: write`. Run

@@ -343,6 +343,7 @@ nix = { version = "0.32", features = [
   "feature",
   "fs",
   "hostname",
+  "net",
   "resource",
   "signal",
   "term",

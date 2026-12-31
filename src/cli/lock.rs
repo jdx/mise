@@ -932,6 +932,8 @@ struct LockSetup<'a> {
     /// Leave alone the lockfiles of config roots that set `tool_config.locked`:
     /// an install must not update them, as in locked mode.
     skip_tool_config_locked: bool,
+    /// See [`lockfile::generate::Retained::recheck`].
+    recheck: bool,
     config: &'a Arc<Config>,
     generate: bool,
     auto_prune: bool,
@@ -1155,7 +1157,7 @@ impl SkipWarnings {
                 self.unsupported.record(short, version, platform);
             }
             // Fatal errors are reported by failing the command.
-            LockResolutionStatus::Required => {}
+            LockResolutionStatus::Required | LockResolutionStatus::Unsolvable => {}
             LockResolutionStatus::Optional
             | LockResolutionStatus::Unreachable
             | LockResolutionStatus::NotKnown => {
@@ -1482,6 +1484,8 @@ impl Lock {
             not_checked_out,
             installed,
             skip_tool_config_locked: installed.is_some() && !mode.allow_locked(),
+            // Only `mise lock` and `mise upgrade` allow locked files to change.
+            recheck: mode.allow_locked(),
             config: &config,
             generate,
             auto_prune,
@@ -2260,6 +2264,7 @@ impl Lock {
                 .then_some(lockfile::CURRENT_LOCKFILE_VERSION),
             config: Some(run.setup.config),
             after_install: run.setup.installed.is_some(),
+            recheck: run.setup.recheck,
             not_known: Some(&run.not_known),
             refresh_rolling: self.bump,
         };
@@ -4842,8 +4847,11 @@ impl Lock {
                     let version = resolution.1.clone();
                     let platform_key = resolution.3.to_key();
                     let resolution_error = resolution.4.as_ref().err().cloned();
-                    let error_is_fatal =
-                        resolution.7 == crate::lockfile::LockResolutionStatus::Required;
+                    let error_is_fatal = matches!(
+                        resolution.7,
+                        crate::lockfile::LockResolutionStatus::Required
+                            | crate::lockfile::LockResolutionStatus::Unsolvable
+                    );
                     let no_build =
                         resolution.7 == crate::lockfile::LockResolutionStatus::Unsupported;
                     if let Some(msg) = &resolution_error {

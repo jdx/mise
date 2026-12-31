@@ -139,6 +139,20 @@ impl PrOptions {
     fn scope(&self) -> ConfigScope {
         self.scope.unwrap_or(ConfigScope::LocalOnly)
     }
+
+    /// Whether a pull request, with a breaking update or without, merges on its own.
+    fn merges(&self, breaking: bool) -> bool {
+        self.automerge && (self.automerge_breaking || !breaking)
+    }
+
+    /// Whether auto-merge on a pull request goes off, which has mise's commit with
+    /// `message`: the group no longer has it, and it may be mise that turned it on.
+    fn stops_auto_merge(&self, breaking: bool, message: Option<&str>) -> bool {
+        self.group.is_some()
+            && !self.merges(breaking)
+            && !message
+                .is_some_and(|message| trailer_block(message).iter().any(|l| l == REVIEW_TRAILER))
+    }
 }
 
 /// The branch every upgrade goes to unless `--pr-branch` names another.
@@ -172,6 +186,12 @@ const UPDATE_TRAILER: &str = "Mise-Upgrade-Update";
 const FIXUP_TRAILER: &str = "Mise-Upgrade-Fixup";
 /// The most fixup commits mise looks through for its own commit.
 const MAX_FIXUPS: usize = 20;
+/// Says that mise left auto-merge off for a group's commit, so that a pull request
+/// that has it on got it from someone else. mise turns off only its own.
+const REVIEW_TRAILER: &str = "Mise-Upgrade-Auto-Merge: off";
+/// Says the same in a pull request's description, for a run that turned auto-merge
+/// off without a new commit. The next update replaces the description.
+const REVIEW_MARKER: &str = "<!-- mise auto-merge off -->";
 /// Ends an update trailer whose update is breaking.
 const BREAKING_MARK: &str = " (breaking)";
 
@@ -239,8 +259,11 @@ pub(super) struct PrOptions {
     /// Set once the pull request is published, even if the run fails
     /// afterwards, as when the checkout cannot be put back.
     pub published: std::rc::Rc<std::cell::Cell<bool>>,
-    /// Turn on auto-merge for the pull request once it is published.
+    /// Turn on auto-merge for the pull request once it is published, unless it has
+    /// a breaking update.
     pub automerge: bool,
+    /// With `automerge`, turn it on with a breaking update too.
+    pub automerge_breaking: bool,
     /// Whether to comment the release notes on the pull request. None goes by
     /// the project's `[upgrade_prs]`.
     pub release_notes: Option<bool>,
@@ -934,7 +957,7 @@ impl OpenPulls {
         authors: &[String],
         wanted: impl Fn(&str) -> bool,
     ) -> Result<Self> {
-        let (git, repo, base) = remote_repo(base, "--pr-security")?;
+        let (git, repo, base) = remote_repo(base, "--pr")?;
         git.check_push_urls(&*repo)?;
         let mut pulls = vec![];
         let open = repo.open_mise_pulls(&base).await?;
@@ -1521,7 +1544,15 @@ where
                 // and the tip's trailers don't show who pushed it. The next
                 // run that pushes mise's commit turns it on.
             }
-            let open = match close || fixups > 0 {
+            // This run made no commit, so the one on the branch says what the
+            // pull request has.
+            let message = match &own {
+                Some(own) => Some(git.message(&own.commit)?),
+                None => None,
+            };
+            let breaking = message.as_deref().is_some_and(names_breaking);
+            let review = opts.stops_auto_merge(breaking, message.as_deref());
+            let open = match close || review || fixups > 0 {
                 true => repo
                     .open_target_pull(target, opts.only)
                     .await?
@@ -1605,15 +1636,23 @@ where
                     }
                 }
             }
-            if !closed
-                && fixups > 0
-                && let Some(pull) = open.filter(|pull| pull.merges_automatically)
-            {
-                info!(
-                    "{} has fixup commits, so it is left for review rather than merged automatically",
-                    repo.label(pull.number)
-                );
-                repo.disable_auto_merge(&pull).await?;
+            if !closed && let Some(pull) = open {
+                let review = review && !pull.is_left_for_review();
+                if pull.merges_automatically && (review || fixups > 0) {
+                    let label = repo.label(pull.number);
+                    match fixups {
+                        0 => info!("{label} waits for review, as its group is set up"),
+                        _ => info!(
+                            "{label} has fixup commits, so it is left for review rather than merged automatically"
+                        ),
+                    }
+                    repo.disable_auto_merge(&pull).await?;
+                }
+                // Also when it was off already, so that a later run leaves it on
+                // once someone turns it on.
+                if review {
+                    repo.mark_left_for_review(pull.number).await?;
+                }
             }
         }
         if !opts.tools {
@@ -1731,8 +1770,9 @@ where
         &updates,
     );
     let mut message = commit_message(&title, &tools, &changes);
+    let updates = group_updates(opts);
+    let breaking = updates.iter().any(|(_, breaking)| *breaking);
     if let Some(group) = &opts.group {
-        let updates = group_updates(opts);
         *named.borrow_mut() = updates.iter().map(|(id, _)| id.clone()).collect();
         let updates = updates
             .iter()
@@ -1741,8 +1781,12 @@ where
                 format!("{UPDATE_TRAILER}: {update}{breaking}\n")
             })
             .collect::<String>();
+        let review = match opts.merges(breaking) {
+            true => String::new(),
+            false => format!("{REVIEW_TRAILER}\n"),
+        };
         message = format!(
-            "{}\n\n{updates}{GROUP_TRAILER}: {group}\n",
+            "{}\n\n{review}{updates}{GROUP_TRAILER}: {group}\n",
             message.trim_end()
         );
     }
@@ -2008,7 +2052,8 @@ where
     // Auto-merge turned on earlier merges whatever is pushed. Unless the
     // checkout is the base's tip or behind it, the push carries its other
     // commits, so it goes off first; `auto_merge` turns it on again for
-    // mise's commit alone. A failure here stops the push rather than leave
+    // mise's commit alone. It also goes off for an update that waits for
+    // review, unless someone else turned it on. A failure here stops the push rather than leave
     // it on. GitHub answers whether the checkout is behind, since a shallow
     // clone's history may not reach it; a base or commit it can't compare
     // counts as one the checkout is ahead of.
@@ -2033,7 +2078,10 @@ where
                 .unwrap_or(false),
             None => false,
         };
-        if !behind {
+        let last = own.as_ref().map(|own| git.message(&own.commit));
+        let review = opts.stops_auto_merge(breaking, last.transpose()?.as_deref())
+            && !open.is_left_for_review();
+        if !behind || review {
             repo.disable_auto_merge(&open).await?;
         }
     }
@@ -2052,7 +2100,7 @@ where
     if opts.rebasable() {
         repo.offer_rebase(&pull, &target.base, &boxes).await;
     }
-    if opts.automerge {
+    if opts.merges(breaking) {
         auto_merge(repo, &pull, &commit).await;
     }
     if release_notes && pull.is_mise() {
@@ -3160,6 +3208,13 @@ fn trailer_block(message: &str) -> Vec<String> {
     unfolded
 }
 
+/// Whether mise's commit `message` names a breaking update.
+fn names_breaking(message: &str) -> bool {
+    trailer_block(message)
+        .iter()
+        .any(|line| line.starts_with(UPDATE_TRAILER) && line.ends_with(BREAKING_MARK))
+}
+
 /// Whether `carried` holds what mise's commit `message` is for: every
 /// breaking update its update trailers name, or, with none breaking, every
 /// update they name, each as many times as it names it. A companion update of
@@ -4212,6 +4267,21 @@ mod tests {
     }
 
     #[test]
+    fn the_auto_merge_note_is_no_edit_of_the_description() {
+        use forge::{with_review_marker, without_review_marker};
+        let body = format!("- [x] {REBASE_MARKER} Tick\n\n{BODY_MARKER}\n");
+        let noted = with_review_marker(&body);
+        assert!(noted.contains(REVIEW_MARKER));
+        assert!(rebase_ticked(&noted));
+        assert!(untick_rebase(&noted).contains(REVIEW_MARKER));
+        assert_eq!(without_review_marker(&noted), without_review_marker(&body));
+        assert_eq!(with_review_marker(&noted), noted);
+        // Someone else's edit still is one.
+        let edited = noted.replace("Tick", "Tack");
+        assert_ne!(without_review_marker(&edited), without_review_marker(&body));
+    }
+
+    #[test]
     fn rebase_box_comment_is_found() {
         let comment = rebase_box("main", "needs a workflow");
         assert!(comment.contains("from the latest `main`"));
@@ -4256,6 +4326,38 @@ mod tests {
             group_trailer("Update plug\n\nMise-Upgrade-Group: mix\n\nMise-Upgrade-Tree: abc\n"),
             None
         );
+    }
+
+    #[test]
+    fn auto_merge_goes_off_unless_someone_else_turned_it_on() {
+        let opts = |automerge, automerge_breaking| PrOptions {
+            group: Some("mix".into()),
+            automerge,
+            automerge_breaking,
+            ..Default::default()
+        };
+        assert!(opts(true, false).merges(false));
+        assert!(!opts(true, false).merges(true));
+        assert!(opts(true, true).merges(true));
+        assert!(!opts(false, true).merges(true));
+
+        let commit = |review: &str| {
+            let message = format!(
+                "Update plug\n\n{review}{UPDATE_TRAILER}: plug (breaking)\n{GROUP_TRAILER}: mix\n"
+            );
+            with_trailers(&message, "mise/upgrade-mix", "abc")
+        };
+        // mise turned it on for this commit, or an older mise made it.
+        let merging = commit("");
+        assert!(names_breaking(&merging));
+        assert!(opts(true, false).stops_auto_merge(true, Some(&merging)));
+        assert!(opts(false, false).stops_auto_merge(false, Some(&merging)));
+        assert!(!opts(true, false).stops_auto_merge(false, Some(&merging)));
+        let waiting = commit(&format!("{REVIEW_TRAILER}\n"));
+        assert_eq!(group_trailer(&waiting).as_deref(), Some("mix"));
+        assert!(!opts(true, false).stops_auto_merge(true, Some(&waiting)));
+        // Without a group nothing says that it should be off.
+        assert!(!PrOptions::default().stops_auto_merge(false, Some(&merging)));
     }
 
     #[test]

@@ -112,7 +112,10 @@ impl NixBackend {
         if let Some(versions) = known.as_ref().filter(|_| !refresh) {
             return Ok(versions.clone());
         }
-        let versions = Output::versions(&self.tool_name(), &self.get_platform_key()).await?;
+        let versions = Output::versions(&self.tool_name(), &self.get_platform_key()).await;
+        #[cfg(nix_store)]
+        let versions = versions.map_err(hosted::explain_no_connection);
+        let versions = versions?;
         *known = Some(versions.clone());
         Ok(versions)
     }
@@ -230,6 +233,97 @@ impl NixBackend {
             tv.lock_platforms.get(platform),
         )
         .await
+    }
+
+    /// Select what to install, and check it.
+    async fn prepare(&self, _ctx: &InstallContext, tv: ToolVersion) -> Result<ToolVersion> {
+        let platform = self.get_platform_key();
+        let locked = tv.lock_platforms.get(&platform);
+        ensure!(!_ctx.locked || locked.is_some(), "missing Nix lock entry");
+        #[cfg(nix_store)]
+        if !may_build(&tv)? && catalog::is_build(locked) {
+            let name = self.tool_name();
+            // The license matters for the decision, but the answer is the same without it.
+            let output = self.fetch(&platform, &tv.version, locked, false).await;
+            let licenses = output.and_then(|output| catalog::unfree(&output, true));
+            let licenses = licenses.unwrap_or_default().into_iter();
+            jdx_err::bail!(
+                "mise.lock expects mise to build nix:{name}, but its `build` option is not set. {}{}",
+                licenses.map(|line| line + ". ").collect::<String>(),
+                catalog::to_build(&name, &tv.version)
+            );
+        }
+        let output = self.fetch(&platform, &tv.version, locked, true).await?;
+        // The entry of another platform decides which output of the package this one gets, as
+        // when locking.
+        #[cfg(nix_store)]
+        let output = match self.locked_elsewhere(&tv) {
+            Some(info) if locked.is_none() && output.has_choice() => {
+                let output = self.fetch(&platform, &tv.version, Some(info), true).await?;
+                output.with_build(false)
+            }
+            _ => output,
+        };
+        #[cfg(nix_store)]
+        let licenses = catalog::unfree(&output, may_build(&tv)?)?;
+        #[cfg(nix_store)]
+        let output = {
+            let output = match locked {
+                Some(info) => output.keep_man(info),
+                None => output,
+            };
+            // Before choose_build may replace the entry with one for a build.
+            let output = if locked.is_some() {
+                output.check_lock(locked)?;
+                output
+            } else {
+                output.or_named(may_build(&tv)?).await?
+            };
+            self.choose_build(_ctx, &tv, locked, output).await?
+        };
+        output.ensure_native()?;
+        #[cfg(nix_store)]
+        for license in licenses {
+            info!("{license}");
+        }
+        ensure!(
+            !tv.install_path_is_explicit,
+            "Nix outputs require a private user install and cannot use --system, --shared or an explicit destination"
+        );
+        #[cfg(nix_store)]
+        let output = if _ctx.dry_run {
+            output
+        } else {
+            roots::prepare_data()?;
+            if output.is_build() {
+                // A build has the root of flake builds, and checks it itself.
+                output
+            } else {
+                let root = roots::installation_root(&output, false)?;
+                match locked {
+                    Some(_) => output,
+                    None => output.choose_man(Some(&root)).await?,
+                }
+            }
+        };
+        #[cfg(nix_store)]
+        if locked.is_none() {
+            output.warn_ignored_output(_ctx.dry_run);
+        }
+        let mut tv = tv;
+        #[cfg(nix_store)]
+        if output.is_build() && !catalog::is_build(tv.lock_platforms.get(&platform)) {
+            // Without a lock entry, or with one that choose_build may replace.
+            tv.lock_platforms.insert(platform.clone(), output.lock());
+        }
+        if let Some(info) = tv.lock_platforms.get(&platform) {
+            output.check_lock(Some(info))?;
+        } else if !_ctx.locked {
+            // Bind an unlocked selection across the wait for the slot lock.
+            // Never manufacture a missing --locked entry.
+            tv.lock_platforms.insert(platform, output.lock());
+        }
+        Ok(tv)
     }
 }
 
@@ -406,7 +500,7 @@ impl Backend for NixBackend {
         }
         #[cfg(nix_store)]
         let unreachable = |error| match hosted::is_unreachable(&error) {
-            true => error.wrap_err(crate::errors::Unreachable),
+            true => hosted::explain_no_connection(error).wrap_err(crate::errors::Unreachable),
             false => error,
         };
         #[cfg(nix_store)]
@@ -452,6 +546,29 @@ impl Backend for NixBackend {
         Ok(output.lock())
     }
 
+    /// An entry from a pinned nixpkgs names its revision and a digest of what was selected
+    /// there, so evaluating that revision again gives the same entry. If the digest is wrong,
+    /// installs refuse the entry and `mise lock` corrects it. The signed catalog can supersede
+    /// its entries, so those are looked up again, which needs no evaluation.
+    #[cfg(nix_store)]
+    fn kept_lock_info(
+        &self,
+        tv: &ToolVersion,
+        platform: &str,
+        locked: &PlatformInfo,
+    ) -> Option<PlatformInfo> {
+        // The lockfile does not have the `build` option among those that an entry must match.
+        // With it, an entry that is not a build becomes one if the cache lost the package.
+        if may_build(tv).ok()? != catalog::is_build(Some(locked))
+            || self
+                .locked_entry_error(tv, platform, Some(locked))
+                .is_some()
+        {
+            return None;
+        }
+        catalog::unevaluated(locked)
+    }
+
     fn locked_entry_error(
         &self,
         _tv: &ToolVersion,
@@ -469,93 +586,10 @@ impl Backend for NixBackend {
         _ctx: &InstallContext,
         tv: ToolVersion,
     ) -> Result<ToolVersion> {
-        let platform = self.get_platform_key();
-        let locked = tv.lock_platforms.get(&platform);
-        ensure!(!_ctx.locked || locked.is_some(), "missing Nix lock entry");
+        let prepared = self.prepare(_ctx, tv).await;
         #[cfg(nix_store)]
-        if !may_build(&tv)? && catalog::is_build(locked) {
-            let name = self.tool_name();
-            // The license matters for the decision, but the answer is the same without it.
-            let output = self.fetch(&platform, &tv.version, locked, false).await;
-            let licenses = output.and_then(|output| catalog::unfree(&output, true));
-            let licenses = licenses.unwrap_or_default().into_iter();
-            jdx_err::bail!(
-                "mise.lock expects mise to build nix:{name}, but its `build` option is not set. {}{}",
-                licenses.map(|line| line + ". ").collect::<String>(),
-                catalog::to_build(&name, &tv.version)
-            );
-        }
-        let output = self.fetch(&platform, &tv.version, locked, true).await?;
-        // The entry of another platform decides which output of the package this one gets, as
-        // when locking.
-        #[cfg(nix_store)]
-        let output = match self.locked_elsewhere(&tv) {
-            Some(info) if locked.is_none() && output.has_choice() => {
-                let output = self.fetch(&platform, &tv.version, Some(info), true).await?;
-                output.with_build(false)
-            }
-            _ => output,
-        };
-        #[cfg(nix_store)]
-        let licenses = catalog::unfree(&output, may_build(&tv)?)?;
-        #[cfg(nix_store)]
-        let output = {
-            let output = match locked {
-                Some(info) => output.keep_man(info),
-                None => output,
-            };
-            // Before choose_build may replace the entry with one for a build.
-            let output = if locked.is_some() {
-                output.check_lock(locked)?;
-                output
-            } else {
-                output.or_named(may_build(&tv)?).await?
-            };
-            self.choose_build(_ctx, &tv, locked, output).await?
-        };
-        output.ensure_native()?;
-        #[cfg(nix_store)]
-        for license in licenses {
-            info!("{license}");
-        }
-        ensure!(
-            !tv.install_path_is_explicit,
-            "Nix outputs require a private user install and cannot use --system, --shared or an explicit destination"
-        );
-        #[cfg(nix_store)]
-        let output = if _ctx.dry_run {
-            output
-        } else {
-            roots::prepare_data()?;
-            if output.is_build() {
-                // A build has the root of flake builds, and checks it itself.
-                output
-            } else {
-                let root = roots::installation_root(&output, false)?;
-                match locked {
-                    Some(_) => output,
-                    None => output.choose_man(Some(&root)).await?,
-                }
-            }
-        };
-        #[cfg(nix_store)]
-        if locked.is_none() {
-            output.warn_ignored_output(_ctx.dry_run);
-        }
-        let mut tv = tv;
-        #[cfg(nix_store)]
-        if output.is_build() && !catalog::is_build(tv.lock_platforms.get(&platform)) {
-            // Without a lock entry, or with one that choose_build may replace.
-            tv.lock_platforms.insert(platform.clone(), output.lock());
-        }
-        if let Some(info) = tv.lock_platforms.get(&platform) {
-            output.check_lock(Some(info))?;
-        } else if !_ctx.locked {
-            // Bind an unlocked selection across the wait for the slot lock.
-            // Never manufacture a missing --locked entry.
-            tv.lock_platforms.insert(platform, output.lock());
-        }
-        Ok(tv)
+        let prepared = prepared.map_err(hosted::explain_no_connection);
+        prepared
     }
 
     #[cfg(nix_store)]
@@ -618,7 +652,8 @@ impl Backend for NixBackend {
                 let root = roots::installation_root(&output, true)
                     .unwrap_or_else(|_| crate::dirs::DATA.to_path_buf());
                 let err = nixpkgs::explain_full_disk(err, &root);
-                return Err(catalog::explain_not_built(&output, may_build(&tv)?, err).await);
+                let err = catalog::explain_not_built(&output, may_build(&tv)?, err).await;
+                return Err(hosted::explain_no_connection(err));
             }
             tv.lock_platforms.insert(platform, lock);
             Ok(tv)
@@ -757,6 +792,75 @@ mod tests {
     }
 
     #[test]
+    fn only_a_complete_entry_from_nixpkgs_is_kept_without_evaluation() {
+        use confique::Layer;
+        let _guard = crate::test::SettingsGuard::lock();
+        // Another test sets the variables that choose the index and nixpkgs.
+        let _env = mise_util::testing::EnvVarGuard::new();
+        let mut settings = crate::config::settings::SettingsPartial::empty();
+        settings.experimental = Some(true);
+        Settings::reset(Some(settings));
+        let backend = NixBackend::from_arg("nix:sample".into());
+        let tv = |build: bool| {
+            let mut options = crate::toolset::ToolVersionOptions::default();
+            if build {
+                options.opts.insert("build".into(), true.into());
+            }
+            let request = crate::toolset::ToolRequest::new_with_options(
+                Arc::new("nix:sample".into()),
+                "1.0",
+                options,
+                crate::toolset::ToolSource::Argument,
+            )
+            .unwrap();
+            ToolVersion::new(request, "1.0".into())
+        };
+        let digest = "0".repeat(64);
+        let source = nixpkgs::source_hash().unwrap();
+        let checksum = hex::encode(nixpkgs::digest(&source).unwrap());
+        let source = nixpkgs::locked_source(&source).unwrap();
+        let entry = |prefix: &str| PlatformInfo {
+            url: source.url(),
+            checksum: Some(format!("sha256:{checksum}")),
+            nix_record: Some(format!("{prefix}{digest}")),
+            ..Default::default()
+        };
+        let kept = |build, info: &PlatformInfo| {
+            (backend.kept_lock_info(&tv(build), "macos-arm64", info)).map(|kept| kept.nix_record)
+        };
+        let (signed, built) = (
+            entry("nixpkgs-v1-sha256:"),
+            entry("nixpkgs-build-v1-sha256:"),
+        );
+        assert_eq!(kept(false, &signed), Some(signed.nix_record.clone()));
+        assert_eq!(kept(true, &built), Some(built.nix_record.clone()));
+        // The `build` option changed.
+        assert_eq!(kept(true, &signed), None);
+        assert_eq!(kept(false, &built), None);
+        // The signed catalog can have another record by now.
+        assert_eq!(kept(false, &entry("v1-sha256:")), None);
+        // An incomplete entry, or one that no install accepts.
+        let changed = |change: fn(&mut PlatformInfo)| {
+            let mut info = signed.clone();
+            change(&mut info);
+            kept(false, &info)
+        };
+        assert_eq!(changed(|info| info.nix_record = None), None);
+        assert_eq!(changed(|info| info.checksum = None), None);
+        assert_eq!(
+            changed(|info| info.checksum = Some(format!("sha256:{}", "0".repeat(64)))),
+            None
+        );
+        assert_eq!(
+            changed(|info| info.url = Some("https://example.invalid/nixpkgs".into())),
+            None
+        );
+        assert_eq!(changed(|info| info.nix_man = Some("wrong".into())), None);
+        // There is no such package for this platform.
+        assert!((backend.kept_lock_info(&tv(false), "windows-x64", &signed)).is_none());
+    }
+
+    #[test]
     fn only_accepts_the_indexed_narinfo() {
         let output = Output::lookup("jq", "linux-x64").unwrap();
         assert!(output.check_lock(None).is_err());
@@ -764,8 +868,15 @@ mod tests {
         output.check_lock(Some(&lock)).unwrap();
         lock.url = None;
         output.check_lock(Some(&lock)).unwrap();
+        for record in [None, Some(format!("v1-sha256:{}", "0".repeat(64)))] {
+            lock.nix_record = record;
+            let error = output.check_lock(Some(&lock)).unwrap_err().to_string();
+            assert!(error.contains("run `mise lock nix:jq`"), "{error}");
+        }
+        lock = output.lock();
         lock.checksum = Some(format!("sha256:{}", "0".repeat(64)));
-        assert!(output.check_lock(Some(&lock)).is_err());
+        let error = output.check_lock(Some(&lock)).unwrap_err().to_string();
+        assert!(error.contains("run `mise lock nix:jq`"), "{error}");
         lock = output.lock();
         lock.url = Some("https://example.invalid/cache".into());
         assert!(output.check_lock(Some(&lock)).is_err());

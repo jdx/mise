@@ -224,7 +224,7 @@ impl BootstrapStatus {
             &user_services,
         )?;
         let notified_services = system::managed_files::pending_notifications(&files, &directories)?;
-        let compose_requests = system::compose::requests_from_config(config)?;
+        let compose_requests = system::compose::requests_from_config(config, secrets)?;
         // Dotfile templates may consume bootstrap secrets. Inspect them before
         // reporting used secrets, but append their rows in the usual order.
         let mut dotfiles_report = BootstrapStatusReport::new();

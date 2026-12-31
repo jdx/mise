@@ -1031,12 +1031,13 @@ pub(crate) fn report_tracked_problem(message: &str) {
     report_tracked_cause("config or stub warning", message);
 }
 
+/// Configs are parsed several times in one run, so each message is shown once.
 pub(crate) fn report_tracked_cause(cause: &'static str, message: &str) {
     REPORTED_PROBLEMS.fetch_add(1, Ordering::Relaxed);
     if count_quiet_tracked_problem(cause) {
         debug!("{message}");
     } else {
-        warn!("{message}");
+        warn_once!("{message}");
     }
 }
 

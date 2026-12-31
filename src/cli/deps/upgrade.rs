@@ -215,7 +215,8 @@ pub(super) struct DepsUpgrade {
     #[usage(skip)]
     listed: bool,
 
-    /// Take only the releases that fix an advisory, as `--pr-security` does.
+    /// Take only the releases that fix an advisory, as an `[upgrade_prs]`
+    /// group does on the days its schedule leaves out.
     #[usage(skip)]
     security: bool,
 
@@ -375,6 +376,7 @@ impl DepsUpgrade {
             fixup_authors: vec![],
             published: Default::default(),
             automerge: false,
+            automerge_breaking: false,
             release_notes: None,
         };
         crate::cli::upgrade_pr::run(&opts, async { Ok(()) })

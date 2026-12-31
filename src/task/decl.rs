@@ -6,26 +6,88 @@ use super::task_env::literal_directive_values;
 use crate::config::{Config, ConfigMap};
 use crate::lockfile;
 use indexmap::IndexMap;
-use mise_config::task::{Silent, TaskDecl};
+use mise_config::task::TaskDecl;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Boolean fields present in a structured TOML task definition.
+/// Where the value of a task's boolean field came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum BoolSource {
+    /// Nothing set it, so the value is the type's default.
+    #[default]
+    Unset,
+    /// `[monorepo.task_defaults]` filled it in. Anything a task or its template says wins.
+    WorkspaceDefault,
+    /// The task set it, or the template it named with `extends` did.
+    Declared,
+}
+
+impl BoolSource {
+    fn declared_if(declared: bool) -> Self {
+        if declared {
+            Self::Declared
+        } else {
+            Self::Unset
+        }
+    }
+
+    /// Take a template's value when the task has none of its own.
+    pub(super) fn inherit<T: Clone + Default + PartialEq>(
+        &mut self,
+        value: &mut T,
+        template: &Option<T>,
+        source: Self,
+    ) {
+        if let Some(template) = template
+            && *self == Self::Unset
+            && *value == T::default()
+        {
+            *value = template.clone();
+            *self = source;
+        }
+    }
+
+    /// Apply an overlay's value. One the overlay only got from a workspace default does not
+    /// replace what the base declares.
+    fn overlay<T: Default + PartialEq>(&mut self, value: &mut T, overlay: T, source: Self) {
+        let is_set = overlay != T::default();
+        let applies = match source {
+            Self::Declared => true,
+            Self::Unset => is_set,
+            Self::WorkspaceDefault => *self == Self::Unset && *value == T::default(),
+        };
+        if applies {
+            *value = overlay;
+            *self = match source {
+                Self::WorkspaceDefault => source,
+                Self::Declared | Self::Unset => Self::Declared,
+            };
+        }
+    }
+}
+
+/// Where each boolean field of a task came from.
 ///
-/// `Task` keeps resolved booleans for runtime use, but an overlay also needs to
+/// `Task` keeps resolved booleans for runtime use, but templates and overlays also need to
 /// distinguish an omitted field from an explicit `false`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct TaskTomlBoolPresence {
-    pub(super) hide: bool,
-    pub(super) raw: bool,
-    pub(super) raw_args: bool,
-    pub(super) interactive: bool,
-    pub(super) quiet: bool,
-    pub(super) silent: bool,
+pub(crate) struct TaskBoolSources {
+    pub(super) hide: BoolSource,
+    pub(super) raw: BoolSource,
+    pub(super) raw_args: BoolSource,
+    pub(super) interactive: BoolSource,
+    pub(super) quiet: BoolSource,
+    pub(super) silent: BoolSource,
 }
 
 impl Task {
+    /// Whether `raw_args` only comes from `[monorepo.task_defaults]`. The `#MISE` header of a
+    /// script that is not fetched yet can still change it.
+    pub fn raw_args_is_workspace_default(&self) -> bool {
+        self.bool_sources.raw_args == BoolSource::WorkspaceDefault
+    }
+
     pub fn is_toml_include(&self) -> bool {
         self.is_toml_include
     }
@@ -160,12 +222,6 @@ impl Task {
             self.add_config_source(source);
         }
 
-        fn merge_bool(base: &mut bool, overlay: bool, explicit: bool) {
-            if explicit || overlay {
-                *base = overlay;
-            }
-        }
-
         if other.run_windows_declared {
             self.run_windows = other.run_windows;
             self.run_windows_declared = true;
@@ -273,22 +329,28 @@ impl Task {
             self.dir = Some(raw.into());
             self.dir_rendered = false;
         }
-        merge_bool(&mut self.hide, other.hide, other.toml_bool_presence.hide);
-        merge_bool(&mut self.raw, other.raw, other.toml_bool_presence.raw);
-        merge_bool(
+        self.bool_sources
+            .hide
+            .overlay(&mut self.hide, other.hide, other.bool_sources.hide);
+        self.bool_sources
+            .raw
+            .overlay(&mut self.raw, other.raw, other.bool_sources.raw);
+        self.bool_sources.raw_args.overlay(
             &mut self.raw_args,
             other.raw_args,
-            other.toml_bool_presence.raw_args,
+            other.bool_sources.raw_args,
         );
-        merge_bool(
+        self.bool_sources.interactive.overlay(
             &mut self.interactive,
             other.interactive,
-            other.toml_bool_presence.interactive,
+            other.bool_sources.interactive,
         );
-        merge_bool(&mut self.quiet, other.quiet, other.toml_bool_presence.quiet);
-        if other.toml_bool_presence.silent || !matches!(other.silent, Silent::Off) {
-            self.silent = other.silent;
-        }
+        self.bool_sources
+            .quiet
+            .overlay(&mut self.quiet, other.quiet, other.bool_sources.quiet);
+        self.bool_sources
+            .silent
+            .overlay(&mut self.silent, other.silent, other.bool_sources.silent);
         if other.output.is_some() {
             self.output = other.output;
         }
@@ -413,13 +475,13 @@ impl Task {
     /// Sets every field a [`TaskDecl`] declares, keeping the rest: where the task was loaded
     /// from, its name, and its runtime state.
     pub(crate) fn apply_decl(&mut self, decl: TaskDecl) {
-        let toml_bool_presence = TaskTomlBoolPresence {
-            hide: decl.hide.is_some(),
-            raw: decl.raw.is_some(),
-            raw_args: decl.raw_args.is_some(),
-            interactive: decl.interactive.is_some(),
-            quiet: decl.quiet.is_some(),
-            silent: decl.silent.is_some(),
+        let bool_sources = TaskBoolSources {
+            hide: BoolSource::declared_if(decl.hide.is_some()),
+            raw: BoolSource::declared_if(decl.raw.is_some()),
+            raw_args: BoolSource::declared_if(decl.raw_args.is_some()),
+            interactive: BoolSource::declared_if(decl.interactive.is_some()),
+            quiet: BoolSource::declared_if(decl.quiet.is_some()),
+            silent: BoolSource::declared_if(decl.silent.is_some()),
         };
         *self = Task {
             description: decl.description,
@@ -486,7 +548,7 @@ impl Task {
             allow_env: decl.allow_env,
             pass_through_env: decl.pass_through_env,
             extends: decl.extends,
-            toml_bool_presence,
+            bool_sources,
             ..std::mem::take(self)
         };
     }

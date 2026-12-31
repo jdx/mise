@@ -1019,6 +1019,7 @@ machine.
         cmd apply help="Apply Docker Compose projects from `[bootstrap.compose]`" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
+            flag --prompt-secrets help="Prompt securely for missing bootstrap secret inputs"
             flag "-h --help" help="Print help" action=help builtin=#true
             example "mise bootstrap compose apply --dry-run" help="Preview Docker Compose project changes"
             example "mise bootstrap compose apply --yes" help="Apply Docker Compose projects without prompting"
@@ -1026,6 +1027,7 @@ machine.
         cmd status help="Show the state of Docker Compose projects from `[bootstrap.compose]`" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any Compose project differs from the config (all are still listed)"
+            flag --prompt-secrets help="Prompt securely for missing bootstrap secret inputs"
             flag "-h --help" help="Print help" action=help builtin=#true
             example "mise bootstrap compose status" help="Show the state of configured Docker Compose projects"
             example "mise bootstrap compose status --missing" help="Exit with status 1 if any Compose project differs"
@@ -3052,8 +3054,9 @@ with a `ref` is checked out at that ref.
 Inspect bootstrap secret inputs without revealing their values
 
 Secret inputs are values declared in `[bootstrap.secrets]` that file and
-dotfile templates read with `secret()`. mise reads them from environment
-variables, or prompts for missing ones with `--prompt-secrets`.
+dotfile templates read with `secret()`, and Compose projects list in
+`secrets`. mise reads them from environment variables or fnox, or prompts
+for missing ones with `--prompt-secrets`.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
         cmd status help="Show whether declared bootstrap secret inputs are available" effect=read {
@@ -5205,9 +5208,10 @@ committing the workflow.
 With --upgrade-pr, the workflow instead runs `mise upgrade --pr` every Monday
 and on manual dispatch, through jdx/mise-action/upgrade. That opens pull requests for the project's tools, each
 package manager's dependencies, GitHub Actions and Docker images, or for the
-`[upgrade_prs]` groups when mise.toml has some, and --daily-group runs some
-groups on the other days too. --daily-security adds a daily run that only
-updates packages with a known vulnerability. With --task, for a mise.toml without groups,
+`[upgrade_prs]` groups when mise.toml has some. With a `schedule` there, it
+runs every day, and mise updates the groups whose day it is and looks for
+security fixes for the others, except those with `security = false`. With --task,
+which ignores `schedule` and runs every week, for a mise.toml without groups,
 it keeps one pull request open with the newest versions of the tools
 instead, and of the dependencies with --deps, which the task must pass
 before it is opened or updated.
@@ -5243,21 +5247,11 @@ GitHub starts no workflows for pull requests opened with the workflow's own GITH
 """#
             arg <SECRET>
         }
-        flag --daily-group help="Also run the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them, on the other days of the week (repeatable)" var=#true requires=--upgrade-pr {
-            arg <GLOB>
-        }
-        flag --daily-security help="Also run every day for packages with a known vulnerability only, which get pull requests of their own" requires=--upgrade-pr {
-            long_help #"""
-Also run every day for packages with a known vulnerability only, which get pull requests of their own
-
-That run is `mise upgrade --pr --pr-security`.
-"""#
-        }
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise generate github-action" help="Print a workflow that runs the ci task"
         example "mise generate github-action --write" help="Save it as .github/workflows/ci.yml"
         example "mise generate github-action --task lint --name lint --write" help="Save a workflow that runs the lint task as .github/workflows/lint.yml"
-        example "mise generate github-action --upgrade-pr --write" help="Save a weekly workflow that opens upgrade pull requests as .github/workflows/mise-upgrade.yml"
+        example "mise generate github-action --upgrade-pr --write" help="Save a scheduled workflow that opens upgrade pull requests as .github/workflows/mise-upgrade.yml"
     }
     cmd install-script help="Generate a script that downloads and runs a pinned mise" effect=write {
         long_help #"""
@@ -5849,9 +5843,11 @@ List the installations of the identity install layout
 
 Every installation is listed separately, so variants of one version (made
 with different options, or pinned to different artifacts by lockfiles) can
-be told apart. The Status column marks the installation mise uses when no
-lockfile pins one (`selected`), installations a lockfile pins (`pinned`), and
-installations in a read-only shared installs directory (`shared`).
+be told apart. The Backend column names the backend that made the
+installation, which can differ from the one its tool uses now. The Status
+column marks the installation mise uses when no lockfile pins one
+(`selected`), installations a lockfile pins (`pinned`), and installations in
+a read-only shared installs directory (`shared`).
 """#
         flag "-J --json" help="Output in JSON format"
         flag --no-header help="Do not print the table header"
@@ -6772,11 +6768,13 @@ workload and fails while one holds the store.
 [experimental] Set up a /nix/store of your own, with no relocation
 
 mise keeps Nix objects in its own private store by default and needs no
-root. With a /nix/store that you own, flake commands keep inputs at their
-original paths, so macOS development shells run without copying or
-re-signing their inputs. Installed `nix:` tools (`mise install nix:<tool>`)
-still use mise's private store. Setup prints each root command, asks, then
-runs it through sudo. Steps that are already done are skipped, so after an
+root. With a /nix/store that you own, `mise nix dev` uses inputs at their
+original paths, on macOS without copying or re-signing them. Shells from
+`[flake]` or `--flake` still run from a private copy. `mise nix build`,
+`mise nix run` (without `--sandbox`) and installed `nix:` tools
+(`mise install nix:<tool>`) still use mise's private store. Setup prints
+each root command, asks, then runs it through sudo. Steps that are already
+done are skipped, so after an
 interruption, a reboot or a macOS update, run it again to finish. It refuses
 a /nix that belongs to a Nix installation or to someone else.
 
@@ -10754,14 +10752,6 @@ With --pr, only redo open pull requests that have merge conflicts
 
 Update pull requests can change the same files, so merging one can leave another with conflicts. This redoes those from the checkout and leaves every other pull request as it is. It opens none. As in any run, a branch with commits mise did not make is left alone. The workflow `mise generate github-action --upgrade-pr` writes runs this after each push to the default branch.
 """#
-    }
-    flag --pr-security help="With --pr, only update packages that have a known vulnerability" requires=--pr {
-        long_help #"""
-With --pr, only update packages that have a known vulnerability
-
-Each group opens a pull request with the packages that an advisory on OSV.dev affects and a release fixes, on a branch of its own that ends in `--security`, or in `--security--<provider>/<package>` for a breaking update that the group separates. The group's regular pull requests stay as they are, and an update one of them has already is left out. The group's settings apply, and a fix that one of them holds back is reported. Only cargo, npm, uv, bundler, go, composer, nuget and github-actions packages are looked up; for tools, see `--vulnerable`. The workflow `mise generate github-action --upgrade-pr --daily-security` writes runs this every day.
-"""#
-        conflicts "--pr-rebase" "--pr-conflicts"
     }
     flag --pr-base help="Branch the pull request targets [default: the current branch]" requires=--pr {
         arg <BRANCH>

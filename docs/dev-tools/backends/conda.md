@@ -30,6 +30,22 @@ depend on platform-specific packages, so it is not guaranteed to install on
 every host. Native requirements such as a compatible libc or GPU driver still
 come from the host.
 
+In a project with a [lockfile](/dev-tools/mise-lock.html), a package that the
+channel builds for your platform but not for another one still installs.
+`mise.lock` lists the other platform in the tool's
+[`unsupported_platforms`](/dev-tools/mise-lock-reference.html#tool-entry-fields).
+When there is a build for the other platform but its dependencies can't be
+solved, `mise install` and `mise exec` warn and leave that platform out of the
+lockfile, while `mise lock` fails. A platform the lockfile already has is not
+dropped this way: if it can no longer be locked, or an upgrade would lose it,
+the command fails and `mise.lock` stays as it was. Set the tool's `os` option to the platforms
+you use to skip the others:
+
+```toml [mise.toml]
+[tools]
+"conda:valgrind" = { version = "latest", os = ["linux"] }
+```
+
 ## Usage
 
 Install FFmpeg in the current project and run it:

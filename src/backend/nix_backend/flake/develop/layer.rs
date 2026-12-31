@@ -12,7 +12,7 @@ use super::super::{
 use super::{DevelopOptions, GoApprovals, Session, prepared, shared, signed_transport, slots};
 use crate::config::Config;
 use crate::flake::Notice;
-use crate::toolset::FlakeEnv;
+use crate::toolset::{FlakeEnv, FlakePosition};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{BuildError, DevShellEnv, DevShellPlan};
 use jdix_relocate::SharedObjects;
@@ -121,8 +121,7 @@ pub fn last_layer(
     let Some(root) = NixRoot::existing()? else {
         return Ok(Err(missing()));
     };
-    let path = shell.record(root.path());
-    layer_of(&shell, &path, root, selection)
+    layer_of(&shell, Record::Project, root, selection)
 }
 
 /// The shell of a `--flake` as it was last prepared, if preparing it again would certainly
@@ -137,16 +136,10 @@ pub fn last_command_layer(
         let Some(root) = NixRoot::existing()? else {
             return Ok(Err(prepared::not_prepared(&shell)));
         };
-        let path = shell.command_record(root.path());
-        layer_of(&shell, &path, root, selection)
+        layer_of(&shell, Record::Command, root, selection)
     };
     match last() {
-        Ok(Ok(mut last)) => {
-            // Each command says it, since no prompt does.
-            let left_out = prepared::left_out(&last.layer.attribute, &last.layer.env.variables);
-            last.notices.extend(left_out.map(Notice::from));
-            last.exact.then_some(last)
-        }
+        Ok(Ok(last)) => last.exact.then_some(last),
         Ok(Err(missing)) => {
             debug!("{missing}");
             None
@@ -170,11 +163,15 @@ pub fn forget_command_layers(dir: &Path) {
 
 fn layer_of(
     shell: &prepared::Shell,
-    path: &Path,
+    kind: Record,
     root: NixRoot,
     selection: &crate::flake::Selection,
 ) -> Result<Result<LastLayer, String>> {
     let missing = || prepared::not_prepared(shell);
+    let path = &match kind {
+        Record::Command => shell.command_record(root.path()),
+        Record::No | Record::Project => shell.record(root.path()),
+    };
     let found = prepared::Prepared::load_with(path, shell, |record| {
         let hold = slots::hold(root.path(), record.slot(), &record.drv)?;
         Some((record.separate.is_empty() || separate::can_warn()).then_some(hold))
@@ -186,7 +183,7 @@ fn layer_of(
     };
     prepared::note_use(path);
     record.note_build(root.path());
-    let notices = record.notices(shell);
+    let mut notices = record.notices(shell);
     let needs_warning = !record.separate.is_empty();
     // With `nix.local_builds` turned off, a shell that needed a local build is refused.
     let conditions = conditions(super::super::system()?, local_builds_enabled(false), None)?;
@@ -197,10 +194,18 @@ fn layer_of(
     let unchanged = record.is_unchanged(shell) && same_conditions;
     let exact = unchanged && !record.needs_evaluation();
     let (attribute, dir) = (record.attribute.clone(), record.dir.clone());
-    let env = record.env(shell.position(selection));
-    // What is left out of it was said when it was prepared.
-    if let Some(left_out) = prepared::left_out(&attribute, &env.variables) {
-        debug!("{left_out}");
+    let env = record.env(root.path(), shell.position(selection));
+    let left_out = prepared::left_out(&attribute, &env);
+    match kind {
+        // Each command says all of it, since no prompt does.
+        Record::Command => notices.extend(left_out.map(Notice::from)),
+        // What else is left out of it was said when it was prepared.
+        Record::No | Record::Project => {
+            notices.extend(record.lost(&env));
+            if let Some(left_out) = left_out {
+                debug!("{left_out}");
+            }
+        }
     }
     Ok(Ok(LastLayer {
         layer: FlakeLayer {
@@ -336,19 +341,20 @@ pub async fn prepare_layer(
                     "flake shell {} is the one prepared before",
                     closure.attribute
                 );
+                let position = prepared::position(last.dir(), &selected);
+                let env = last.env(root.path(), position);
                 if let Some(left_out) =
-                    prepared::left_out(&closure.attribute, last.variables()).map(Notice::from)
+                    prepared::left_out(&closure.attribute, &env).map(Notice::from)
                     && !crate::flake::already_shown(&left_out)
                 {
-                    // It was said when the shell was prepared.
-                    match record != Record::No && !repeat {
-                        true => debug!("{}", left_out.text),
-                        false => warn!("{}", left_out.text),
-                    }
+                    let known = record != Record::No && !repeat;
+                    say_left_out(&left_out, known.then_some(&last), &env);
                 }
+                let told = last.told_with(&env, separate::can_warn());
                 if last.is_unchanged(&shell)
                     && last.has_reads(&shell, &reads)
                     && last.separate == warnings
+                    && (record == Record::No || last.has_told(&told))
                 {
                     prepared::note_use(&path);
                 } else if record != Record::No {
@@ -356,13 +362,13 @@ pub async fn prepare_layer(
                     let is_ours = || Ok(slots::is_filled(root.path(), last.slot(), &last.drv));
                     let saved = last
                         .read_again(&shell, &source(reads)?, warnings)
+                        .with_told(told)
                         .save_with(&path, &shell, is_ours);
                     recorded(record, saved)?;
                 }
                 let dir = last.dir().to_owned();
-                let position = prepared::position(&dir, &selected);
                 return Ok(FlakeLayer {
-                    env: Arc::new(last.env(position)),
+                    env: Arc::new(env),
                     hook: None,
                     functions: String::new(),
                     function_names: Vec::new(),
@@ -422,10 +428,10 @@ pub async fn prepare_layer(
             if wanted.shared {
                 (wanted.identity, wanted.inputs) = (&shared_identity, &shared_digest);
             }
-            let made_before = record != Record::No
-                && !repeat
-                && prepared::Prepared::load_for(&path, &shell)
-                    .is_some_and(|last| last.is_of_derivation(&closure.drv_path));
+            let made_before = (record != Record::No)
+                .then(|| prepared::Prepared::load_for(&path, &shell))
+                .flatten()
+                .filter(|last| last.is_of_derivation(&closure.drv_path));
             let mut tries = 0;
             let (hold, env) = loop {
                 let acquired = slots::acquire(root.path(), wanted, |inputs, fill| {
@@ -458,6 +464,11 @@ pub async fn prepare_layer(
                     warnings.clone(),
                 )
                 .made_with(conditions.clone(), session.local_build()?);
+                let told = made_before.as_ref().unwrap_or(&prepared).told_with(
+                    &prepared.env(root.path(), FlakePosition::Top),
+                    separate::can_warn(),
+                );
+                let prepared = prepared.with_told(told);
                 let saved = prepared.save_with(&path, &shell, || slots::claim(&hold, &wanted));
                 let saved = recorded(record, saved)?;
                 // All files were just checked, so a command needs no preparation of its own.
@@ -489,32 +500,30 @@ pub async fn prepare_layer(
             if hook && !runs_hook {
                 debug!("flake shell {} has no shellHook", closure.attribute);
             }
+            let dir = project.root.join(&project.flake_dir);
+            let layer = FlakeEnv {
+                root: dir.clone(),
+                shell: wanted.identity.to_string(),
+                variables: env.variables,
+                trusted: runs_hook,
+                inputs: hold.inputs().to_owned(),
+                position: prepared::position(&dir, &selected),
+            };
             if !runs_hook
                 && let Some(left_out) =
-                    prepared::left_out(&closure.attribute, &env.variables).map(Notice::from)
+                    prepared::left_out(&closure.attribute, &layer).map(Notice::from)
                 && !crate::flake::already_shown(&left_out)
             {
                 // A shell that is evaluated for every command gets here each time.
-                match made_before {
-                    true => debug!("{}", left_out.text),
-                    false => warn!("{}", left_out.text),
-                }
+                say_left_out(&left_out, made_before.as_ref().filter(|_| !repeat), &layer);
             }
             debug!(
                 "flake shell {} uses inputs in {}",
                 closure.attribute,
                 hold.inputs().display()
             );
-            let dir = project.root.join(&project.flake_dir);
-            let position = prepared::position(&dir, &selected);
             Ok(FlakeLayer {
-                env: Arc::new(FlakeEnv {
-                    root: dir.clone(),
-                    shell: wanted.identity.to_string(),
-                    variables: env.variables,
-                    trusted: runs_hook,
-                    position,
-                }),
+                env: Arc::new(layer),
                 hook: env.hook,
                 functions: env.functions,
                 function_names: env.function_names,
@@ -537,6 +546,16 @@ fn recorded(record: Record, saved: Result<bool>) -> Result<bool> {
             Ok(true)
         }
         saved => saved.wrap_err("recording the flake development shell"),
+    }
+}
+
+/// Warn about what is left out of `env`. If the user was told when `last` was recorded, only
+/// about what was not left out then.
+fn say_left_out(all: &Notice, last: Option<&prepared::Prepared>, env: &FlakeEnv) {
+    match last.map(|last| last.lost(env)) {
+        None => warn!("{}", all.text),
+        Some(Some(lost)) => warn!("{}", lost.text),
+        Some(None) => debug!("{}", all.text),
     }
 }
 

@@ -53,6 +53,7 @@ once_cell = "1"
 path-absolutize = "4"
 pathdiff = "0.2"
 plist = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
 rand = "0.10"
 regex = "1"
 rmp-serde = "1"
