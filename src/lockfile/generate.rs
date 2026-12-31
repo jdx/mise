@@ -1300,8 +1300,8 @@ impl Retained<'_> {
 /// `mise lock`.
 #[derive(Default)]
 struct Unchecked {
-    /// Platforms for which mise can't tell whether they have the version, whether an entry
-    /// was kept for them, and the first error
+    /// Platforms for which mise can't tell whether they have the version, or can't install
+    /// it with what it needs, whether an entry was kept for them, and the first error
     not_known: BTreeMap<(String, bool), (Vec<String>, String)>,
     /// Platforms whose entry stays as it was
     kept: BTreeMap<String, Vec<String>>,
@@ -1953,7 +1953,22 @@ pub async fn generate(
     for (_, request, resolution) in resolved {
         let specifier = request.version();
         let (short, version, backend, platform, mut info, options, conda, status) = resolution;
+        // Whether the lockfile already has the platform for this very version.
+        let already_locked = previous.tools_for(&short).into_iter().flatten().any(|old| {
+            old.version == version
+                && old.options == options
+                && old.backend.as_deref() == Some(backend.as_str())
+                && old.platforms.contains_key(&platform.to_key())
+        });
         if status == LockResolutionStatus::Unsupported {
+            // A conda channel can remove a build. The entry has the only record of it.
+            if already_locked
+                && request.backend()?.get_type() == BackendType::Conda
+                && let Err(error) = &info
+            {
+                report.abandon();
+                bail!("{error}, but the lockfile has an entry for it");
+            }
             unsupported.record(&short, &version, &platform.to_key());
             candidate.set_unsupported_platform(
                 &short,
@@ -1993,6 +2008,20 @@ pub async fn generate(
                 continue;
             };
             info = Ok(kept);
+        }
+        // The tool works here, and `mise lock` still reports it. The platform mise runs on
+        // must be locked, and an entry it has already must not get lost.
+        if retained.after_install
+            && status == LockResolutionStatus::Unsolvable
+            && let Err(error) = &info
+        {
+            let key = platform.to_key();
+            let own = request.backend()?.get_platform_key() == key;
+            if !own && !already_locked {
+                unchecked.not_known(&short, &version, &key, false, error);
+                not_unsupported.push((short, version, options, key));
+                continue;
+            }
         }
         if retained.after_install && status == LockResolutionStatus::Unreachable {
             let key = platform.to_key();
