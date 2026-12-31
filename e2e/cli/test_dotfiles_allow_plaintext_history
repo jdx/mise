@@ -49,9 +49,23 @@ assert "git --git-dir=$origin rev-parse main" "$initial"
 # Fetching works, but does not make the refusal go away.
 assert_contains 'mise dot sync --fetch-only 2>&1' 'still cannot publish'
 assert_contains 'mise dot status' 'last error: cannot publish'
-assert_fail 'mise doctor 2>&1' 'this machine cannot publish'
+refused='[.errors[]? | select(contains("this machine cannot publish"))] | length'
+assert "(mise doctor --json 2>/dev/null || true) | jq '$refused'" 1
+# Nor does failing to reach the origin hide it, or publishing that fails.
+mv "$origin" "$origin.away"
+assert_fail 'mise dot sync --fetch-only'
+assert_contains 'mise dot status' 'cannot publish'
+assert "(mise doctor --json 2>/dev/null || true) | jq '$refused'" 1
+mv "$origin.away" "$origin"
+mkdir -p "$origin/hooks"
+printf '#!/bin/sh\nexit 1\n' >"$origin/hooks/pre-receive"
+chmod +x "$origin/hooks/pre-receive"
+assert_fail 'mise dot sync --allow-plaintext-history'
+rm "$origin/hooks/pre-receive"
+assert_contains 'mise dot sync --fetch-only 2>&1' 'still cannot publish'
 assert_succeed 'mise dot sync --allow-plaintext-history'
 assert_not_contains 'mise dot status' 'cannot publish'
+assert "(mise doctor --json 2>/dev/null || true) | jq '$refused'" 0
 assert "git --git-dir=$origin show $plaintext:home/.private-value" 'old-secret'
 assert_contains "git --git-dir=$origin show main:home/.private-value | head -1" 'mise-encrypted-file-v1'
 

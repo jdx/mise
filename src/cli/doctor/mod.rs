@@ -113,12 +113,13 @@ struct DotfilesDiagnosis {
     /// Paths held by a sync conflict, with the reason.
     sync_conflicts: Vec<(String, String)>,
     /// The last sync error, and how long syncs have been failing when that
-    /// is longer than a few fetch intervals (a transient error is not) or
-    /// publishing is refused.
+    /// is longer than a few fetch intervals (a transient error is not).
     sync_error: Option<String>,
     sync_failing_for_secs: Option<u64>,
     /// Failed syncs in a row, since the last success.
     sync_failures: u32,
+    /// Why saved versions may not be published.
+    publish_refused: Option<String>,
     /// Whether conflict notifications can reach the user.
     notifications: String,
 }
@@ -179,6 +180,7 @@ async fn check_disabled_dotfiles() -> Option<DotfilesDiagnosis> {
         sync_error: None,
         sync_failing_for_secs: None,
         sync_failures: 0,
+        publish_refused: None,
         notifications: "disabled".to_string(),
     })
 }
@@ -1090,6 +1092,7 @@ impl Doctor {
             sync_error: None,
             sync_failing_for_secs: None,
             sync_failures: 0,
+            publish_refused: None,
             notifications: crate::system::history::notify::summary(),
         };
         if let Some(reason) = unavailable {
@@ -1185,6 +1188,14 @@ impl Doctor {
                 ));
                 diagnosis.sync_conflicts.push((path, reason));
             }
+            // unlike a failed sync, a refusal does not pass by itself
+            if let Some(refusal) = &status.publish_refusal {
+                diagnosis.publish_refused = Some(refusal.error.clone());
+                self.errors.push(format!(
+                    "dotfiles: this machine {}.\n     Local checkpoints continue; nothing is published until this is resolved.\n     Inspect with: mise dot status",
+                    refusal.error
+                ));
+            }
             if let Some(error) = &status.last_error {
                 diagnosis.sync_error = Some(error.clone());
                 diagnosis.sync_failures = status.consecutive_failures;
@@ -1196,17 +1207,7 @@ impl Doctor {
                 let failing_for = sync_failure_duration(&status, jiff::Timestamp::now());
                 // a single failed attempt is transient; a repository that has
                 // not answered for a few fetch intervals is a problem
-                // a refusal to publish does not pass with time
-                let refused = status
-                    .publish_refusal
-                    .as_ref()
-                    .is_some_and(|refusal| &refusal.error == error);
-                if refused {
-                    diagnosis.sync_failing_for_secs = failing_for;
-                    self.warnings.push(format!(
-                        "dotfiles: this machine {error}.\n     Local checkpoints continue; nothing is published until this is resolved.\n     Inspect with: mise dot status"
-                    ));
-                } else if failing_for.is_some_and(|secs| secs > fetch_interval.saturating_mul(3)) {
+                if failing_for.is_some_and(|secs| secs > fetch_interval.saturating_mul(3)) {
                     diagnosis.sync_failing_for_secs = failing_for;
                     self.warnings.push(format!(
                         "dotfiles: syncing with the setup repository keeps failing ({error}; {} attempt(s)).\n     Local checkpoints continue; nothing is published or pulled until it succeeds.\n     Inspect with: mise dot status",
@@ -1301,6 +1302,9 @@ impl Doctor {
                 }
                 None => {}
             }
+        }
+        if diagnosis.publish_refused.is_some() {
+            lines.push("publishing is refused; see the problem below".to_string());
         }
         lines.push(format!("notifications: {}", diagnosis.notifications));
         info::section("dotfiles", lines.join("\n"))?;
