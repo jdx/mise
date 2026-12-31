@@ -21,7 +21,7 @@ use jdix_nix_build::BuildError;
 use jdix_relocate::TRANSFORM_VERSION;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -29,6 +29,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use super::prepared::KeptFor;
 #[cfg(test)]
 use crate::backend::nix_backend::roots::slots::lock_all;
 pub(super) use crate::backend::nix_backend::roots::slots::open_lock;
@@ -148,6 +149,11 @@ impl Inputs {
     }
 }
 
+/// The derivation of the shell that a slot of `identity` is for: see [shared_identity].
+pub(super) fn drv_path(identity: &str) -> &str {
+    identity.split_once(' ').map_or(identity, |(drv, _)| drv)
+}
+
 fn digest(identity: &str) -> String {
     hex::encode(Sha256::digest(identity))
 }
@@ -170,6 +176,7 @@ pub(super) fn note_replaced(runtime: &Path, n: usize, identity: &str) {
     let Some(root) = runtime.parent() else {
         return;
     };
+    super::super::runtime::note_shell(runtime, drv_path(identity), SystemTime::now());
     let slot = Slot::new(&root.join(SLOTS), n);
     if is_filled(root, n, identity)
         && let Err(err) = touch(&slot.id)
@@ -184,6 +191,7 @@ pub(super) fn note_use(runtime: &Path, n: usize, identity: &str, used: SystemTim
     let Some(root) = runtime.parent() else {
         return;
     };
+    super::super::runtime::note_shell(runtime, drv_path(identity), used);
     let id = Slot::new(&root.join(SLOTS), n).id;
     let note = || -> io::Result<()> {
         if is_filled(root, n, identity) && id.metadata()?.modified()? < used {
@@ -390,7 +398,7 @@ pub(super) fn acquire<T>(
                 continue;
             }
             // Its last user can have recorded it before letting it go.
-            if !recorded.contains(&n) && kept(&dir).contains(&n) {
+            if kept(&dir).get(&n) > recorded.get(&n) {
                 continue;
             }
             // Remove the identity first and write it last, so an
@@ -560,18 +568,18 @@ impl Slot {
 /// Slots to fill, in order of preference: the one that failed verification,
 /// then any never filled, then a new one while fewer than [KEEP] exist, then
 /// the least recently filled, then new ones up to [MAX] when every kept slot
-/// is in use. The ones that records of prepared shells keep come last, and not
-/// at all if this shell has `old` inputs, which work but for one program.
+/// is in use. The ones that records of prepared shells keep come last, those of a
+/// project after those of `--flake`, and not at all if this shell has `old` inputs, which work but for one program.
 fn candidates(
     dir: &Path,
     existing: &[usize],
-    recorded: &BTreeSet<usize>,
+    recorded: &BTreeMap<usize, KeptFor>,
     stale: Option<usize>,
     old: bool,
 ) -> Vec<usize> {
     let mut kept: Vec<(Option<SystemTime>, usize)> = existing
         .iter()
-        .filter(|n| Some(**n) != stale && !recorded.contains(n))
+        .filter(|n| Some(**n) != stale && !recorded.contains_key(n))
         .map(|&n| {
             let filled = Slot::new(dir, n)
                 .id
@@ -595,16 +603,23 @@ fn candidates(
     order.extend(filled.iter().map(|(_, n)| n));
     order.extend(fresh);
     if !old {
-        order.extend(recorded.iter().filter(|n| Some(**n) != stale));
+        let mut recorded: Vec<_> = recorded.iter().map(|(n, kept_for)| (kept_for, n)).collect();
+        recorded.sort();
+        order.extend(
+            recorded
+                .iter()
+                .map(|(_, n)| *n)
+                .filter(|n| Some(**n) != stale),
+        );
     }
     order
 }
 
 /// The filled slots that records of prepared shells name, or may name: if one can't be read,
 /// that is each slot that was filled before the record was in that state.
-fn kept(dir: &Path) -> BTreeSet<usize> {
+fn kept(dir: &Path) -> BTreeMap<usize, KeptFor> {
     let Some(runtime) = dir.parent() else {
-        return BTreeSet::new();
+        return BTreeMap::new();
     };
     let mut records = super::prepared::records(runtime, true);
     let mut kept = filled(dir, std::mem::take(&mut records.kept));
@@ -613,22 +628,19 @@ fn kept(dir: &Path) -> BTreeSet<usize> {
             let slot = Slot::new(dir, *n);
             slot.id().is_some() && !slot.is_proven(records.proof())
         };
-        kept.extend(
-            slots(dir)
-                .unwrap_or_default()
-                .iter()
-                .filter(|n| may_be_named(n)),
-        );
+        let all = slots(dir).unwrap_or_default().into_iter();
+        // A project's, as far as anybody knows.
+        kept.extend(all.filter(may_be_named).map(|n| (n, KeptFor::Project)));
     }
     kept
 }
 
 /// The slots `n` with these derivations that still have their inputs.
-fn filled(dir: &Path, named: BTreeSet<(usize, String)>) -> BTreeSet<usize> {
-    let named = named.into_iter();
+fn filled(dir: &Path, named: BTreeMap<(usize, String), KeptFor>) -> BTreeMap<usize, KeptFor> {
     named
-        .filter(|(n, drv)| Slot::new(dir, *n).id().as_deref() == Some(digest(drv).as_str()))
-        .map(|(n, _)| n)
+        .into_iter()
+        .filter(|((n, drv), _)| Slot::new(dir, *n).id().as_deref() == Some(digest(drv).as_str()))
+        .map(|((n, _), kept_for)| (n, kept_for))
         .collect()
 }
 
@@ -685,10 +697,14 @@ pub(in super::super) fn remove_unused(
         return Ok(unused);
     }
     let records = super::prepared::records(&root.join("runtime"), !dry_run).complete()?;
-    let (recorded, gone) = (filled(&dir, records.kept), filled(&dir, records.gone));
+    let recorded = filled(&dir, records.kept);
+    let is_gone = |n, slot: &Slot| {
+        let mut gone = records.gone.iter().filter(|(of, _)| *of == n);
+        gone.any(|(_, drv)| slot.id().as_deref() == Some(digest(drv).as_str()))
+    };
     let mut emptied = BTreeSet::new();
     for n in idle {
-        if recorded.contains(&n) {
+        if recorded.contains_key(&n) {
             continue;
         }
         if !unused.slots.is_empty() && until.is_some_and(|until| Instant::now() >= until) {
@@ -704,10 +720,10 @@ pub(in super::super) fn remove_unused(
             continue;
         };
         let now = super::prepared::records(&root.join("runtime"), false).complete()?;
-        if filled(&dir, now.kept).contains(&n) {
+        if filled(&dir, now.kept).contains_key(&n) {
             continue;
         }
-        let is_gone = gone.contains(&n);
+        let is_gone = is_gone(n, &slot);
         if !is_gone && !is_older(used, DAY) {
             unused.recent += 1;
             continue;
@@ -739,7 +755,7 @@ fn trim(dir: &Path, ours: usize) -> bool {
     let recorded = kept(dir);
     let mut filled: Vec<(SystemTime, usize)> = existing
         .iter()
-        .filter(|&&n| n != ours && !recorded.contains(&n))
+        .filter(|&&n| n != ours && !recorded.contains_key(&n))
         .filter_map(|&n| {
             let modified = Slot::new(dir, n).id.metadata().and_then(|m| m.modified());
             modified.ok().map(|time| (time, n))
@@ -760,7 +776,7 @@ fn trim(dir: &Path, ours: usize) -> bool {
             continue;
         };
         // Its last user can have recorded it before letting it go.
-        if lock.try_lock().is_err() || kept(dir).contains(&n) {
+        if lock.try_lock().is_err() || kept(dir).contains_key(&n) {
             continue;
         }
         match slot.empty() {
@@ -919,7 +935,7 @@ mod tests {
             assert!(is_filled(root, n, if name == "b" { "a" } else { "b" }));
             assert!(claim(&hold, &edited(name, &record))?);
             save(&record, n, name);
-            assert!(is_filled(root, n, name) && kept(&root.join(SLOTS)).contains(&n));
+            assert!(is_filled(root, n, name) && kept(&root.join(SLOTS)).contains_key(&n));
         }
         let after = inputs.join("closure").metadata()?;
         assert_eq!(
@@ -1205,7 +1221,7 @@ mod tests {
             acquire(root.path(), wanted(name), shell(name))?;
         }
         let existing = slots(&dir)?;
-        let recorded = [0, 1].into();
+        let recorded = [(0, KeptFor::Project), (1, KeptFor::Project)].into();
         let order = candidates(&dir, &existing, &recorded, None, false);
         // Two others are filled, so there is room for new ones first.
         assert_eq!(order[..4], [4, 2, 3, 5]);
@@ -1216,6 +1232,11 @@ mod tests {
         assert_eq!(order[..4], [4, 2, 3, 5]);
         assert_eq!(order.len(), MAX - 2);
         assert!(!order.contains(&0) && !order.contains(&1));
+        // Those of `--flake` give way before the ones of a project.
+        let recorded = [(0, KeptFor::Project), (3, KeptFor::Command)].into();
+        let order = candidates(&dir, &existing, &recorded, None, false);
+        assert_eq!(order[..4], [4, 1, 2, 5]);
+        assert_eq!(order[MAX - 2..], [3, 0]);
         Ok(())
     }
 
@@ -1297,7 +1318,10 @@ mod tests {
         // The time since the last use counts, also for a deleted flake.
         assert_eq!(run(6, DAY * 7, false)?, Unused::default());
         // Its record still says why its slot can go, also after other commands looked at it.
-        assert_eq!(kept(&root.path().join(SLOTS)), [slots[0].0].into());
+        assert_eq!(
+            kept(&root.path().join(SLOTS)),
+            [(slots[0].0, KeptFor::Project)].into()
+        );
         assert!(records.join("gone.json").exists());
         let unused = run(0, Duration::ZERO, true)?;
         assert_eq!(unused.slots, [(slots[1].1.clone(), true)]);
@@ -1336,7 +1360,7 @@ mod tests {
             fill(&format!("edit {n}"))?;
         }
         // Those that were filled since aren't for that record, so they make room for each other.
-        assert_eq!(kept(&dir), before.into());
+        assert_eq!(kept(&dir), before.map(|n| (n, KeptFor::Project)).into());
         let filled = || {
             slots(&dir).map(|all| {
                 all.into_iter()
@@ -1355,7 +1379,7 @@ mod tests {
         fs::write(&record, "damaged in another way")?;
         assert_eq!(kept(&dir).len(), before.len() + KEEP);
         fs::remove_file(record)?;
-        assert_eq!(kept(&dir), BTreeSet::new());
+        assert_eq!(kept(&dir), BTreeMap::new());
         let unused = remove_unused(root.path(), later, Duration::ZERO, false, None)?;
         assert_eq!(unused.slots.len(), before.len() + KEEP);
         Ok(())
@@ -1516,7 +1540,7 @@ mod tests {
         save(&records(root.path()).join("a.json"), hold.slot(), &identity);
         assert_eq!(
             kept(&root.path().join(SLOTS)),
-            BTreeSet::from([hold.slot()])
+            BTreeMap::from([(hold.slot(), KeptFor::Project)])
         );
         // One with the last transform version has other shared inputs.
         let last = format!("{drv} shared {}", TRANSFORM_VERSION - 1);

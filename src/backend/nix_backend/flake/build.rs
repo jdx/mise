@@ -1,5 +1,5 @@
 //! Explicit package realization against the current evaluation and trust keys.
-use super::super::roots::NixRoot;
+use super::super::{roots::NixRoot, status};
 use super::{Config, Selection, Settings, SettingsExt, Target, evaluate_with_trees};
 use super::{asked, output, runtime};
 use jdix_lib::nix::Client;
@@ -134,6 +134,7 @@ fn realize_held(
     root: &Path,
     local: Option<Local<'_>>,
 ) -> Result<(PathBuf, Option<PathBuf>, std::fs::File)> {
+    let preparing = status::phase("preparing the package");
     let path = realize(
         resolved,
         name,
@@ -144,6 +145,7 @@ fn realize_held(
         runtime::transport(),
     )
     .wrap_err_with(|| format!("realizing {} output {name}", resolved.closure.attribute))?;
+    preparing.finish();
     // Without a fresh record, cleanup could remove what was just built.
     let cleanup = match keep_build(&path, None) {
         Ok(()) => Some(root.to_owned()),

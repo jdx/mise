@@ -75,3 +75,25 @@ assert "MISE_OFFLINE=1 mise x -- hello" "Hello, world!"
 # A project that comes back downloads its shell again.
 project signed default
 assert "mise x -- jq --version" "jq-1.8.2"
+
+# A shell that commands only use again, as they prepared it, counts as used, also for its downloads
+# and after `mise install` has removed the record of it.
+rm -rf "$nix_tmp/kept"
+# That project had the same shell, and its record says when it was used.
+assert_succeed "mise nix store gc --now"
+assert "stored hello" "0"
+assert "mise x --flake=.#ci -- hello" "Hello, world!"
+long_ago() { touch -t 202001010000 "$runtime"/l/*.id "$runtime"/*.json "$runtime/.receipts-since"; }
+# That of the last command.
+record=$(find "$runtime/shells" -name "*.command.json" -exec ls -t {} + | head -n 1)
+long_ago
+touch -t "$(date -d '6 days ago' +%Y%m%d%H%M 2>/dev/null || date -v-6d +%Y%m%d%H%M)" "$record"
+assert "MISE_OFFLINE=1 mise x --flake=.#ci -- hello" "Hello, world!"
+assert "find '$record' -mtime -1" "$record"
+long_ago
+assert_succeed "mise install"
+assert_fail "test -e '$record'"
+assert_not_contains "mise nix store gc 2>&1" "flake shell"
+assert "stored hello" "1"
+assert "used hello" "1"
+assert "MISE_OFFLINE=1 mise x --flake=.#ci -- hello" "Hello, world!"

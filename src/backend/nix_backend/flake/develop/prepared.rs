@@ -13,7 +13,9 @@ use super::super::super::roots::{
 use super::super::evaluations::Reads;
 use super::super::generation::{self, Origin};
 use super::super::project::{self, Location, Project};
-use super::super::{authorize, ensure_enabled, lock as flake_lock, parse_reference, separate};
+use super::super::{
+    authorize, ensure_enabled, lock as flake_lock, parse_reference, quoted, separate,
+};
 use super::{shared, slots};
 use crate::config::Config;
 use crate::file::display_path;
@@ -36,7 +38,7 @@ const SHELLS: &str = "runtime/shells";
 const FORMAT: u32 = 1;
 /// The format of a record with [Prepared::separate]. A mise that does not know
 /// the field would use the shell without its warnings, so it must ignore the
-/// record.
+/// record. Any later format has to keep `slot` and `drv`, and name no other slot: see [named].
 const SEPARATE_FORMAT: u32 = 2;
 /// In `runtime`. Its time says when [warning] last had something to say.
 const TOLD: &str = ".last-record-warning";
@@ -45,6 +47,10 @@ const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Uses closer together than this are not noted, so that the prompt writes
 /// nothing.
 const NOTE: Duration = Duration::from_secs(24 * 60 * 60);
+/// [KEEP] for a [Shell::command_record].
+const KEEP_COMMAND: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// The end of the name of a [Shell::command_record].
+const COMMAND: &str = ".command.json";
 
 /// A selected shell in a project the user trusts.
 pub(super) struct Shell {
@@ -81,17 +87,53 @@ impl Shell {
         Ok(Self::new(found, explicit_path, name))
     }
 
+    /// The record that `[flake]` and the prompt use.
     pub(super) fn record(&self, root: &Path) -> PathBuf {
+        root.join(SHELLS).join(format!("{}.json", self.key()))
+    }
+
+    /// The record that `--flake` uses. Only such commands do, so that a flag changes nothing
+    /// for the project's `[flake]`. `mise install` removes it: see [forget_commands].
+    pub(super) fn command_record(&self, root: &Path) -> PathBuf {
+        root.join(SHELLS).join(format!("{}{COMMAND}", self.key()))
+    }
+
+    fn key(&self) -> String {
         let mut sha = Sha256::new();
         sha.update(self.dir.as_os_str().as_encoded_bytes());
         sha.update([0, u8::from(self.explicit_path)]);
         sha.update(self.name.as_bytes());
-        let key = hex::encode(sha.finalize());
-        root.join(SHELLS).join(format!("{}.json", &key[..32]))
+        hex::encode(&sha.finalize()[..16])
     }
 
     pub(super) fn position(&self, selection: &Selection) -> FlakePosition {
         position(&self.dir, selection)
+    }
+
+    /// The flag that selects this shell for a command in the current directory, to copy into a
+    /// terminal. None if no such text is safe or possible.
+    fn flag(&self) -> Option<String> {
+        let nearest = || Location::find(Path::new("."), false).ok();
+        self.flag_from(nearest().map(|found| found.flake).as_deref())
+    }
+
+    /// [Self::flag], where `nearest` is the directory of the closest flake.
+    fn flag_from(&self, nearest: Option<&Path>) -> Option<String> {
+        let is_nearest = !self.explicit_path && nearest == Some(&self.dir);
+        let dir = match self.dir.to_str() {
+            _ if is_nearest => ".",
+            Some(dir) if !dir.contains(['#', '?']) => dir,
+            _ => return None,
+        };
+        let scheme = if self.explicit_path { "path:" } else { "" };
+        let reference = match &*self.name {
+            "" if is_nearest => return Some("--flake".into()),
+            "" => format!("{scheme}{dir}"),
+            name => format!("{scheme}{dir}#{name}"),
+        };
+        // Quotes don't help against these in a message with backticks.
+        let is_safe = |c: char| !c.is_control() && c != '`';
+        (reference.chars().all(is_safe)).then(|| format!("--flake={}", quoted(&reference)))
     }
 }
 
@@ -162,6 +204,9 @@ pub(super) struct Prepared {
     /// The disk that `dir` is on, to tell a deleted one from one whose disk is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device: Option<u64>,
+    /// Whether the shell has a hook, also an empty one. None from a mise that did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) has_hook: Option<bool>,
     /// The Nix root it was saved in, which `variables` name. None from a mise that did not
     /// record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,6 +461,7 @@ impl Prepared {
             separate,
             told: None,
             device: shell.dir.metadata().ok().map(|meta| meta.dev()),
+            has_hook: None,
             // Known when it is saved.
             store: None,
         }
@@ -424,6 +470,11 @@ impl Prepared {
     pub(super) fn made_with(mut self, conditions: String, build: Option<String>) -> Self {
         self.conditions = conditions;
         self.build = build;
+        self
+    }
+
+    pub(super) fn with_hook(mut self, has_hook: bool) -> Self {
+        self.has_hook = Some(has_hook);
         self
     }
 
@@ -448,20 +499,25 @@ impl Prepared {
     /// Says which variables `env`, this shell as it is now, lost since the user was told what
     /// is left out: a library path that names something else now, or paranoid mode. A
     /// terminal whose prompt has listed all that is left out does not need it.
-    pub(super) fn lost(&self, env: &FlakeEnv) -> Option<Notice> {
+    pub(super) fn lost(&self, shell: &Shell, env: &FlakeEnv) -> Option<Notice> {
         let told = self.told.as_ref()?;
         let is_new = |name: &&str| !told.iter().any(|told| told == name);
         let lost: Vec<&str> = env.left_out().into_iter().filter(is_new).collect();
         if lost.is_empty() {
             return None;
         }
-        let mark = Notice::from(left_out(&self.attribute, env)?).mark;
+        let mark = self.left_out(shell, env)?.mark;
         let text = format!(
             "flake shell {} no longer sets {} without --hook: not every path in it is in the shell's packages any more, or paranoid mode is on. Run `mise install` to prepare the shell again",
             self.attribute,
             lost.join(", ")
         );
         Some(Notice::marked(text, mark))
+    }
+
+    /// [left_out] of `env`, this shell as it is now.
+    pub(super) fn left_out(&self, shell: &Shell, env: &FlakeEnv) -> Option<Notice> {
+        left_out(shell, &self.attribute, self.has_hook, env)
     }
 
     /// Whether this is the shell that an evaluation gave now.
@@ -493,9 +549,11 @@ impl Prepared {
     /// evaluation, too.
     pub(super) fn read_again(&self, shell: &Shell, source: &Source, separate: Vec<String>) -> Self {
         let what = (&*self.drv, &*self.attribute, self.slot);
-        Self::new(shell, source, what, &self.variables, separate)
+        let mut again = Self::new(shell, source, what, &self.variables, separate)
             .made_with(self.conditions.clone(), self.build.clone())
-            .with_told(self.told.clone())
+            .with_told(self.told.clone());
+        again.has_hook = self.has_hook;
+        again
     }
 
     /// Note that the local build of this shell is in use, so that it is not cleaned up.
@@ -510,6 +568,12 @@ impl Prepared {
 
     pub(super) fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Whether the record at `path` still has the shell in the same slot as this one. For a
+    /// `claim` of [Self::save_with]: `mise install` can have removed it since it was loaded.
+    pub(super) fn is_recorded(&self, path: &Path) -> bool {
+        Self::load(path).is_some_and(|now| now.slot == self.slot && now.drv == self.drv)
     }
 
     /// Save the record of `shell`. The caller still holds the slot, so no other
@@ -543,11 +607,18 @@ impl Prepared {
         }
         let mut record = self.clone();
         record.store = root.map(Path::to_owned);
-        // A terminal that has said it about this shell need not repeat it.
-        if let Some(last) = &last
-            && self.is_same_shell(last)
+        // A terminal that has said it about this shell need not repeat it. For a command,
+        // that is what the prompt said about the project's.
+        let project = match KeptFor::of(path) {
+            KeptFor::Command => root.and_then(|root| Self::load(&shell.record(root))),
+            KeptFor::Project => None,
+        };
+        if let Some(said) = project
+            .iter()
+            .chain(&last)
+            .find(|last| self.is_same_shell(last))
         {
-            record.secret.clone_from(&last.secret);
+            record.secret.clone_from(&said.secret);
         }
         // Created readable by the user alone: variables may be private.
         let temp = tempfile::NamedTempFile::new_in(dir)?;
@@ -801,6 +872,42 @@ fn unused_for(path: &Path) -> io::Result<Duration> {
     Ok(used.elapsed().unwrap_or_default())
 }
 
+/// Remove each [Shell::command_record] of a flake that is around `dir` or below it.
+pub(super) fn forget_commands(root: &Path, dir: &Path) {
+    let shells = root.join(SHELLS);
+    let Ok(records) = shells.read_dir() else {
+        return;
+    };
+    let is_of_project = |path: &Path| {
+        KeptFor::of(path) == KeptFor::Command
+            && Prepared::load(path).is_some_and(|last| {
+                [&last.dir, &last.root]
+                    .iter()
+                    .any(|flake| dir.starts_with(flake) || flake.starts_with(dir))
+            })
+    };
+    let paths = records.flatten().map(|entry| entry.path());
+    let paths: Vec<_> = paths.filter(|path| is_of_project(path)).collect();
+    if paths.is_empty() {
+        return;
+    }
+    // A command that saves its record after this has checked the files, or finds that the record
+    // it used is gone: see [Prepared::is_recorded].
+    let _lock = lock(&shells);
+    for path in paths {
+        // Only the record knows how lately a command used the shell.
+        let used = path.metadata().and_then(|meta| meta.modified());
+        if let (Some(last), Ok(used)) = (Prepared::load(&path), used) {
+            slots::note_use(&root.join("runtime"), last.slot, &last.drv, used);
+        }
+        if let Err(err) = fs::remove_file(&path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            warn!("could not remove {}: {err}", path.display());
+        }
+    }
+}
+
 /// Note that the record at `path` is in use, so that it keeps its slot.
 pub(super) fn note_use(path: &Path) {
     if unused_for(path).is_ok_and(|age| age > NOTE)
@@ -813,11 +920,38 @@ pub(super) fn note_use(path: &Path) {
     }
 }
 
+/// What a slot is kept for. The least comes first where slots run out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum KeptFor {
+    /// A [Shell::command_record].
+    Command,
+    /// A [Shell::record].
+    Project,
+}
+
+impl KeptFor {
+    fn of(record: &Path) -> Self {
+        let name = record.as_os_str().as_encoded_bytes();
+        match name.ends_with(COMMAND.as_bytes()) {
+            true => Self::Command,
+            false => Self::Project,
+        }
+    }
+
+    /// How long a record that nothing uses keeps it.
+    fn time(self) -> Duration {
+        match self {
+            Self::Command => KEEP_COMMAND,
+            Self::Project => KEEP,
+        }
+    }
+}
+
 /// What the records below a Nix root say.
 #[derive(Default)]
 pub(super) struct Records {
     /// The slots that they keep, by number and derivation.
-    pub(super) kept: BTreeSet<(usize, String)>,
+    pub(super) kept: BTreeMap<(usize, String), KeptFor>,
     /// Those that only the records of deleted flakes name.
     pub(super) gone: BTreeSet<(usize, String)>,
     /// Why one can't be read. It may keep any slot that has no [Self::proof] against that.
@@ -829,6 +963,11 @@ pub(super) struct Records {
 }
 
 impl Records {
+    fn keep(&mut self, slot: (usize, String), kept_for: KeptFor) {
+        let last = self.kept.entry(slot).or_insert(kept_for);
+        *last = kept_for.max(*last);
+    }
+
     /// An error if a record can't be read, as then no slot is known to be unused.
     pub(super) fn complete(self) -> io::Result<Self> {
         match self.unreadable {
@@ -844,7 +983,7 @@ impl Records {
 
     /// What to tell the user about records that can't be read.
     pub(super) fn warning(self) -> Option<String> {
-        let blocked = |why| format!("mise no longer cleans up flake shells: {why}");
+        let blocked = |why| format!("mise can no longer clean up all flake shells: {why}");
         self.unreadable.map(blocked).or(self.foreign)
     }
 
@@ -921,7 +1060,7 @@ pub(super) fn warning(runtime: &Path, now: SystemTime) -> Option<String> {
     Some(warning)
 }
 
-/// What the records below `runtime` say. With `clean`, those that are unused for [KEEP] are
+/// What the records below `runtime` say. With `clean`, those that are unused for [KeptFor::time] are
 /// removed, and those of deleted flakes once their slot is empty. One that can't be read stays.
 pub(super) fn records(runtime: &Path, clean: bool) -> Records {
     let mut found = Records::default();
@@ -939,7 +1078,7 @@ pub(super) fn records(runtime: &Path, clean: bool) -> Records {
         }
     };
     let is_live = |path: &Path, prepared: &Prepared| {
-        !prepared.is_gone() && unused_for(path).is_ok_and(|age| age <= KEEP)
+        !prepared.is_gone() && unused_for(path).is_ok_and(|age| age <= KeptFor::of(path).time())
     };
     let load = |path: &Path| Prepared::load(path).filter(|prepared| is_live(path, prepared));
     let is_filled = |last: &Prepared| {
@@ -961,7 +1100,7 @@ pub(super) fn records(runtime: &Path, clean: bool) -> Records {
                     Ok(None) => continue,
                     Err(err) => {
                         if let Some(slot) = named(runtime, &path) {
-                            found.kept.insert(slot);
+                            found.keep(slot, KeptFor::of(&path));
                             found.foreign.get_or_insert_with(|| foreign(&path, &err));
                         } else {
                             found.note_unreadable(&path, &err);
@@ -975,7 +1114,7 @@ pub(super) fn records(runtime: &Path, clean: bool) -> Records {
                 // Until then it says why the slot can go.
                 let is_needed = last.is_gone()
                     && is_filled(&last)
-                    && unused_for(&path).is_ok_and(|age| age <= KEEP);
+                    && unused_for(&path).is_ok_and(|age| age <= KeptFor::of(&path).time());
                 if !is_needed && matches!(_lock, Some(Ok(_))) {
                     let _ = fs::remove_file(&path);
                 }
@@ -984,9 +1123,11 @@ pub(super) fn records(runtime: &Path, clean: bool) -> Records {
                 }
             }
         }
-        (found.kept).extend(prepared.map(|prepared| (prepared.slot, prepared.drv)));
+        if let Some(prepared) = prepared {
+            found.keep((prepared.slot, prepared.drv), KeptFor::of(&path));
+        }
     }
-    found.gone.retain(|slot| !found.kept.contains(slot));
+    found.gone.retain(|slot| !found.kept.contains_key(slot));
     found
 }
 
@@ -1002,7 +1143,8 @@ fn foreign(path: &Path, err: &io::Error) -> String {
 }
 
 /// Whether a record besides `ours` names slot `n` for a derivation that `is_its`, or may do so,
-/// as it can't be read. The caller knows whether that `can_be` so for this slot.
+/// as it can't be read. The caller knows whether that `can_be` so for this slot. The one of a
+/// project ignores those of commands, which then prepare their shell again.
 pub(super) fn is_named_by_another(
     ours: &Path,
     n: usize,
@@ -1015,6 +1157,7 @@ pub(super) fn is_named_by_another(
     records
         .map(|entry| entry.path())
         .filter(|path| path != ours && path.extension().is_some_and(|ext| ext == "json"))
+        .filter(|path| KeptFor::of(path) >= KeptFor::of(ours))
         .any(|path| match Prepared::read(&path) {
             Ok(None) => false,
             Ok(Some(found)) => found.slot == n && is_its(&found.drv),
@@ -1069,15 +1212,50 @@ pub(super) fn out_of_date(shell: &Shell, changed: &str) -> String {
     )
 }
 
-/// Which variables the shell sets that are left out of the environment.
-pub(super) fn left_out(attribute: &str, env: &FlakeEnv) -> Option<String> {
+/// Which variables `shell` sets that are left out of its environment `env`, and what to do
+/// if programs miss one. `attribute` is what the evaluation found for it, and `has_hook` whether
+/// that has a hook, if known: without one, --hook applies nothing.
+pub(super) fn left_out(
+    shell: &Shell,
+    attribute: &str,
+    has_hook: Option<bool>,
+    env: &FlakeEnv,
+) -> Option<Notice> {
     let code = env.left_out();
-    (!code.is_empty()).then(|| {
+    if code.is_empty() {
+        return None;
+    }
+    let what = |how: &str| {
         format!(
-            "flake shell {attribute} sets variables that run code or affect what mise trusts, applied only with --hook: {}",
+            "flake shell {attribute} sets variables that run code or affect what mise trusts, {how}: {}",
             code.join(", ")
         )
-    })
+    };
+    let with_hook = what("applied only with --hook");
+    // The rest depends on the current directory. It is not news in another one.
+    let mark = Notice::from(with_hook.clone()).mark;
+    let mut text = match has_hook {
+        Some(false) => what("which are left out"),
+        _ => with_hook,
+    };
+    // What fails without it says nothing of this shell.
+    if cfg!(target_os = "linux") && code.contains(&"LD_LIBRARY_PATH") {
+        text.push_str(". Without LD_LIBRARY_PATH, Python packages with compiled parts, such as numpy, may not find their libraries. ");
+        text.push_str(&match (has_hook, shell.flag()) {
+            (Some(false), _) => "The shell has no `shellHook`, so --hook doesn't set it either. To make --hook work, add `shellHook = \"\";` to the shell, or set LD_LIBRARY_PATH in [env]".into(),
+            (Some(true), Some(flag)) => {
+                format!("To set it for one command, run `mise exec {flag} --hook -- COMMAND`")
+            }
+            (None, Some(flag)) => format!(
+                "If the shell has a `shellHook`, `mise exec {flag} --hook -- COMMAND` sets it for one command"
+            ),
+            (Some(true), None) => {
+                "To set it for one command, use the same shell with `mise exec` and --hook".into()
+            }
+            (None, None) => "If the shell has a `shellHook`, `mise exec` with the same shell and --hook sets it for one command".into(),
+        });
+    }
+    Some(Notice::marked(text, mark))
 }
 
 /// The selected shell as last prepared, for the prompt. See
@@ -1124,7 +1302,7 @@ fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activa
     prepared.note_build(&root);
     let mut notices = prepared.notices(&shell);
     let env = prepared.env(&root, shell.position(selection));
-    notices.extend(left_out(&prepared.attribute, &env).map(Notice::from));
+    notices.extend(prepared.left_out(&shell, &env));
     let watch = watch.map(|watch| watch.with_libraries(env.libraries()));
     Ok(Activation {
         needs_warning: !prepared.separate.is_empty(),
@@ -1503,6 +1681,134 @@ mod tests {
         assert!(!named(&other, 4, "b.drv") && !named(&other, 3, "a.drv"));
     }
 
+    #[test]
+    fn a_record_of_a_command_gives_way_to_one_of_a_project() {
+        let (_tmp, dir) = root();
+        let runtime = dir.join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        let project = dir.join("p");
+        fs::create_dir(&project).unwrap();
+        write(&project.join("flake.nix"), "{ }");
+        let shell = shell(&project, false, "");
+        let (ours, command) = (shell.record(&dir), shell.command_record(&dir));
+        assert_ne!(ours, command);
+        let prepared = prepared(&project, reads(&[], &[]));
+        prepared.save(&command, &shell).unwrap();
+        // `[flake]` and the prompt don't see it.
+        assert!(Prepared::load(&ours).is_none());
+        let other = ours.with_file_name("other.json");
+        let other_command = ours.with_file_name("other.command.json");
+        let named = |ours: &Path| is_named_by_another(ours, 3, |is| is == "a.drv", false);
+        assert!(!named(&other) && named(&other_command));
+        let kept = || {
+            records(&runtime, true)
+                .kept
+                .into_values()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(), [KeptFor::Command]);
+        prepared.save(&ours, &shell).unwrap();
+        assert!(named(&other) && named(&other_command));
+        assert_eq!(kept(), [KeptFor::Project]);
+
+        // It is kept for less long.
+        for path in [&ours, &command] {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() - KEEP_COMMAND - NOTE)
+                .unwrap();
+        }
+        assert_eq!(kept(), [KeptFor::Project]);
+        assert!(ours.exists() && !command.exists());
+    }
+
+    #[test]
+    fn an_install_forgets_the_commands_of_its_project_only() {
+        let (_tmp, dir) = root();
+        fs::create_dir(dir.join("runtime")).unwrap();
+        let mut records = vec![];
+        for name in ["p", "p/nix", "q"] {
+            let project = dir.join(name);
+            fs::create_dir(&project).unwrap();
+            write(&project.join("flake.nix"), "{ }");
+            let shell = shell(&project, false, "");
+            let prepared = prepared(&project, reads(&[], &[]));
+            for path in [shell.record(&dir), shell.command_record(&dir)] {
+                prepared.save(&path, &shell).unwrap();
+                records.push(path);
+            }
+        }
+        let left = || records.iter().map(|path| path.exists()).collect::<Vec<_>>();
+        fs::create_dir(dir.join("other")).unwrap();
+        forget_commands(&dir, &dir.join("other"));
+        assert_eq!(left(), [true; 6]);
+        forget_commands(&dir, &dir.join("p"));
+        assert_eq!(left(), [true, false, true, false, true, true]);
+        forget_commands(&dir, &dir.join("q/src"));
+        assert_eq!(left(), [true, false, true, false, true, false]);
+    }
+
+    /// An older use counts for the cleanup only where nothing newer is known.
+    #[test]
+    fn a_forgotten_command_leaves_its_last_use() {
+        let (_tmp, dir) = root();
+        let runtime = dir.join("runtime");
+        fs::create_dir_all(runtime.join("l/03")).unwrap();
+        let project = dir.join("p");
+        fs::create_dir(&project).unwrap();
+        write(&project.join("flake.nix"), "{ }");
+        let shell = shell(&project, false, "");
+        let path = shell.command_record(&dir);
+        // As of a slot with shared inputs.
+        let mut prepared = prepared(&project, reads(&[], &[]));
+        prepared.drv = slots::shared_identity("a.drv");
+        let id = runtime.join("l/03.id");
+        write(&id, &hex::encode(Sha256::digest(&prepared.drv)));
+        let receipt = super::super::super::runtime::receipt_file(&runtime, "shell:a.drv");
+        write(&receipt, "{}");
+        let set = |path: &Path, time| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let time = |path: &Path| path.metadata().unwrap().modified().unwrap();
+        let (old, new) = (SystemTime::UNIX_EPOCH, SystemTime::now() - NOTE);
+        for (kept, used) in [(old, new), (new, old)] {
+            prepared.save(&path, &shell).unwrap();
+            set(&path, used);
+            set(&id, kept);
+            set(&receipt, kept);
+            forget_commands(&dir, &project);
+            assert!(!path.exists());
+            assert_eq!((time(&id), time(&receipt)), (new, new));
+        }
+    }
+
+    /// The files were not checked for it since.
+    #[test]
+    fn a_command_does_not_save_a_forgotten_record_again() {
+        let (_tmp, dir) = root();
+        fs::create_dir(dir.join("runtime")).unwrap();
+        let project = dir.join("p");
+        fs::create_dir(&project).unwrap();
+        write(&project.join("flake.nix"), "{ }");
+        let shell = shell(&project, false, "");
+        let path = shell.command_record(&dir);
+        prepared(&project, reads(&[], &[]))
+            .save(&path, &shell)
+            .unwrap();
+        let last = Prepared::load_for(&path, &shell).unwrap();
+        let again = || last.save_with(&path, &shell, || Ok(last.is_recorded(&path)));
+        assert!(again().unwrap());
+        forget_commands(&dir, &project);
+        assert!(!again().unwrap());
+        assert!(!path.exists());
+        // An install that prepared the shell has given it a slot of its own.
+        let mut newer = last.clone();
+        newer.slot += 1;
+        newer.save(&path, &shell).unwrap();
+        assert!(!again().unwrap());
+        assert_eq!(Prepared::load(&path).unwrap().slot, newer.slot);
+    }
+
     /// The same shell gets another slot too: see
     /// [super::super::slots::acquire].
     #[test]
@@ -1542,7 +1848,11 @@ mod tests {
         prepared(&project, reads(&[], &[]))
             .save(&path, &shell)
             .unwrap();
-        let kept = |drv: &str| records(&runtime, true).kept.contains(&(3, drv.to_string()));
+        let kept = |drv: &str| {
+            records(&runtime, true)
+                .kept
+                .contains_key(&(3, drv.to_string()))
+        };
         assert!(kept("a.drv"));
         // Another shell's record can name the slot it had before.
         let mut other = prepared(&project, reads(&[], &[]));
@@ -1669,7 +1979,10 @@ mod tests {
             &hex::encode(Sha256::digest("a.drv")),
         );
         let found = records(&runtime, true).complete().unwrap();
-        assert_eq!(found.kept, [(3, "a.drv".to_string())].into());
+        assert_eq!(
+            found.kept,
+            [((3, "a.drv".to_string()), KeptFor::Project)].into()
+        );
         assert!(path.exists());
         let named =
             |n, drv: &str| is_named_by_another(&shells.join("b.json"), n, |is| is == drv, true);
@@ -1686,7 +1999,7 @@ mod tests {
         write(&path, "damaged");
         let text = warning(&runtime, now + NOTE).unwrap();
         assert!(
-            text.contains("no longer cleans up") && text.contains("delete it"),
+            text.contains("no longer clean up all") && text.contains("delete it"),
             "{text}"
         );
         fs::remove_file(&path).unwrap();
@@ -1926,11 +2239,12 @@ mod tests {
             record.variables.insert(name.into(), "/x".into());
         }
         let env = record.env(&dir, FlakePosition::Top);
+        let shell = shell(&dir, true, "");
         let lost = |told: Option<&[&str]>| {
             let told = told.map(|told| told.iter().map(|name| name.to_string()).collect());
-            record.clone().with_told(told).lost(&env)
+            record.clone().with_told(told).lost(&shell, &env)
         };
-        let all = Notice::from(left_out(&record.attribute, &env).unwrap());
+        let all = record.left_out(&shell, &env).unwrap();
         let said = lost(Some(&["PYTHONSTARTUP"])).unwrap();
         assert!(said.text.contains("no longer sets PYTHONPATH without"));
         assert!(!said.text.contains("PYTHONSTARTUP"));
@@ -1942,11 +2256,14 @@ mod tests {
         let json = serde_json::to_string(&record).unwrap();
         assert!(!json.contains("told"));
 
-        let shell = shell(&dir, true, "");
         let project = project(&dir, true);
         let record = record.with_told(Some(vec!["PYTHONSTARTUP".into()]));
-        let again = record.read_again(&shell, &source(&project, reads(&[], &[])), vec![]);
-        assert_eq!(again.told, record.told);
+        let again = (record.clone().with_hook(true)).read_again(
+            &shell,
+            &source(&project, reads(&[], &[])),
+            vec![],
+        );
+        assert_eq!((&again.told, again.has_hook), (&record.told, Some(true)));
 
         // While warnings are hidden, what the user was told stays. The first record has what
         // was left out then, so that a library path that applied is missed later.
@@ -1954,6 +2271,86 @@ mod tests {
         assert_eq!(record.told_with(&env, true).unwrap().len(), 2);
         let first = record.with_told(None).told_with(&env, false).unwrap();
         assert_eq!(first, ["PYTHONPATH", "PYTHONSTARTUP"]);
+    }
+
+    #[test]
+    fn a_left_out_library_path_says_what_may_fail() {
+        let _guard = crate::test::SettingsGuard::lock();
+        let (_tmp, dir) = root();
+        write(&dir.join("flake.nix"), "{ }");
+        let mut record = prepared(&dir, reads(&[], &[]));
+        record.variables.insert("PYTHONSTARTUP".into(), "/x".into());
+        let said = |record: &Prepared| {
+            // Not the default shell of the test's own directory.
+            let shell = shell(&dir, false, "group.ci");
+            let env = record.env(&dir, FlakePosition::Top);
+            record.left_out(&shell, &env).unwrap()
+        };
+        let text = said(&record).text;
+        assert!(text.ends_with("only with --hook: PYTHONSTARTUP"));
+        record
+            .variables
+            .insert("LD_LIBRARY_PATH".into(), "/x".into());
+        // The variable does nothing on macOS.
+        let is_linux = cfg!(target_os = "linux");
+        let command = format!(
+            "`mise exec --flake='{}#group.ci' --hook -- COMMAND`",
+            dir.display()
+        );
+        let unknown = said(&record);
+        assert!(
+            (unknown.text).contains("only with --hook: LD_LIBRARY_PATH, PYTHONSTARTUP"),
+            "{}",
+            unknown.text
+        );
+        assert_eq!(unknown.text.contains("numpy"), is_linux);
+        assert_eq!(
+            unknown.text.contains("If the shell has a `shellHook`"),
+            is_linux
+        );
+        assert_eq!(unknown.text.contains(&command), is_linux);
+        let with = said(&record.clone().with_hook(true));
+        assert_eq!(with.text.ends_with(&command), is_linux, "{}", with.text);
+        // Without a hook, --hook applies nothing.
+        let without = said(&record.with_hook(false));
+        assert!(!without.text.contains("mise exec"), "{}", without.text);
+        assert!(
+            (without.text).contains("which are left out: LD_LIBRARY_PATH, PYTHONSTARTUP"),
+            "{}",
+            without.text
+        );
+        assert_eq!(
+            without.text.contains("or set LD_LIBRARY_PATH in [env]"),
+            is_linux
+        );
+        // A terminal says it once.
+        assert_eq!((&with.mark, &without.mark), (&unknown.mark, &unknown.mark));
+    }
+
+    #[test]
+    fn a_shell_has_the_flag_that_selects_it() {
+        let nearest = Path::new("/p");
+        let flag = |dir: &str, explicit, name: &str| {
+            shell(Path::new(dir), explicit, name).flag_from(Some(nearest))
+        };
+        for (dir, explicit, name, expected) in [
+            ("/p", false, "", "--flake"),
+            ("/p", false, "default", "--flake"),
+            ("/p", false, "ci", "--flake='.#ci'"),
+            ("/p", false, "group.default", "--flake='.#group.default'"),
+            ("/p", false, "it's", r"--flake='.#it'\''s'"),
+            ("/p", true, "", "--flake=path:/p"),
+            ("/p/nix", false, "", "--flake=/p/nix"),
+            ("/p/nix", false, "ci", "--flake='/p/nix#ci'"),
+            ("/p/a b", false, "", "--flake='/p/a b'"),
+        ] {
+            assert_eq!(flag(dir, explicit, name).as_deref(), Some(expected));
+        }
+        for (dir, name) in [("/p", "a`b"), ("/p/a#b", ""), ("/p/a\nb", "ci")] {
+            assert_eq!(flag(dir, false, name), None, "{dir}#{name}");
+        }
+        let elsewhere = shell(nearest, false, "").flag_from(None);
+        assert_eq!(elsewhere.as_deref(), Some("--flake=/p"));
     }
 
     #[test]

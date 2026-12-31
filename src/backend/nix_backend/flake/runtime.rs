@@ -482,6 +482,27 @@ pub(super) fn note_uses(root: &Path, closure: &jdix_nix_build::FlakeClosure) {
     }
 }
 
+/// Note that the shell `drv_path` was used at `used`, for its receipt in `cache` if there is one
+/// and it says nothing newer. A shell that is used as it was last prepared doesn't read that.
+pub(super) fn note_shell(cache: &Path, drv_path: &str, used: SystemTime) {
+    let path = receipt_file(cache, &format!("shell:{drv_path}"));
+    let note = || -> io::Result<()> {
+        if path.symlink_metadata()?.modified()? < used {
+            File::options()
+                .write(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(&path)?
+                .set_modified(used)?;
+        }
+        Ok(())
+    };
+    if let Err(err) = note()
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        debug!("could not note the use of {}: {err}", path.display());
+    }
+}
+
 /// What a receipt is for, and what it needs from the store.
 pub(super) struct Needs {
     pub(super) drv_path: Option<String>,

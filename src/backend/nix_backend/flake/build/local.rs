@@ -517,7 +517,7 @@ impl Local<'_> {
             realized.map_err(|err| super::super::git_source::explain(err, closure))?;
         let result = select(&entry, package)?;
         let work = work.keep();
-        entry.publish(&work, &receipt)?;
+        entry.publish(&work, &receipt, false)?;
         Ok(result)
     }
 }

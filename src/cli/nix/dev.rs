@@ -139,6 +139,7 @@ impl Dev {
                 self.command,
                 crate::backend::nix_flake::DevelopOptions {
                     build_local: crate::backend::nix_flake::local_builds_enabled(self.no_build),
+                    rebuild: false,
                     with_packages: self.with_packages,
                     shell_hook: self.shell_hook,
                     snapshot: self.snapshot,
