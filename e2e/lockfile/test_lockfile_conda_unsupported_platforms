@@ -117,6 +117,32 @@ assert_not_contains "mise lock 2>&1" "WARN"
 assert_succeed "mise lock --check"
 assert_contains "mise lock --platform $OTHER 2>&1" "host-only"
 
+echo "=== a platform that is locked already is not replaced when its build is gone ==="
+cat <<TOML >mise.toml
+[tools]
+"conda:host-only" = "latest"
+TOML
+# An md5 is too weak to reuse the entry, so the channel is asked again.
+cat <<TOML >mise.lock
+lockfile_version = 5
+
+[[tools."conda:host-only"]]
+version = "1.0.0"
+backend = "conda:host-only"
+specifiers = ["latest"]
+
+[tools."conda:host-only".options]
+channel = "$MISE_CONDA_CHANNEL"
+
+[tools."conda:host-only"."platforms.$OTHER"]
+checksum = "md5:00000000000000000000000000000000"
+url = "$MISE_CONDA_CHANNEL/noarch/host-only-1.0.0-0.tar.bz2"
+conda_deps = []
+TOML
+cp mise.lock mise.lock.before
+assert_fail "mise lock --platform $OTHER" "host-only@1.0.0 has no build for $OTHER"
+assert_succeed "cmp mise.lock.before mise.lock"
+
 echo "=== a version the channel does not have is still an error ==="
 cat <<TOML >mise.toml
 [tools]
