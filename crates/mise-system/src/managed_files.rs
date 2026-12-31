@@ -3252,6 +3252,14 @@ fn inspect_kept_paths(
             Err(error) if is_permission_denied(&error) => {
                 privileged.push(request);
                 targets.push(Target::Directory(index));
+                // What is there may show even if it cannot be opened.
+                if directory.state == ManagedState::Present
+                    && directory.replace
+                    && fs::symlink_metadata(&directory.path)
+                        .is_ok_and(|metadata| !metadata.is_dir())
+                {
+                    replaced.push(directory.path.clone());
+                }
                 continue;
             }
             Err(error) => return Err(error),

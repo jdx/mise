@@ -49,6 +49,26 @@ fn declared_directory(path: &Path, acl: Option<Acl>) -> ManagedDirectoryRequest 
     }
 }
 
+fn declared_file(path: &Path) -> ManagedFileRequest {
+    ManagedFileRequest {
+        phase: Default::default(),
+        path: path.to_path_buf(),
+        content: Some("content".to_string()),
+        owner: None,
+        group: None,
+        mode: None,
+        state: ManagedState::Present,
+        replace: false,
+        notify: vec![],
+        on_change: Default::default(),
+        origin: origin(),
+        rendered_empty: false,
+        block: None,
+        inspection: None,
+        acl: None,
+    }
+}
+
 fn security(path: &Path) -> FileSecurity {
     Entry::open(path, 0).unwrap().unwrap().security
 }
@@ -1011,23 +1031,7 @@ fn one_run_fills_the_directory_that_replaces_a_link() {
     }
     let mut directory = declared_directory(&top, None);
     directory.replace = true;
-    let mut file = ManagedFileRequest {
-        phase: Default::default(),
-        path: top.join("file"),
-        content: Some("content".to_string()),
-        owner: None,
-        group: None,
-        mode: None,
-        state: ManagedState::Present,
-        replace: false,
-        notify: vec![],
-        on_change: Default::default(),
-        origin: origin(),
-        rendered_empty: false,
-        block: None,
-        inspection: None,
-        acl: None,
-    };
+    let mut file = declared_file(&top.join("file"));
     let (files, directories) = (
         std::slice::from_mut(&mut file),
         std::slice::from_mut(&mut directory),
@@ -1161,4 +1165,35 @@ fn a_new_directory_is_predicted_to_open_as_windows_opens_it() {
     }
     assert!(outcomes.iter().any(|outcome| outcome.3));
     assert!(outcomes.iter().any(|outcome| !outcome.3));
+}
+
+#[test]
+fn a_replaced_file_that_cannot_be_opened_does_not_stop_the_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().join("top");
+    fs::write(&top, "").unwrap();
+    let handle = open_no_follow(&top, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+    let system_only = Acl::from([(SYSTEM.to_string(), AclAccess::Full)]);
+    set_security(&handle, &resolve(None, Some(&system_only), false).unwrap()).unwrap();
+    drop(handle);
+
+    let mut directory = declared_directory(&top, None);
+    directory.replace = true;
+    let mut file = declared_file(&top.join("file"));
+    let (files, directories) = (
+        std::slice::from_mut(&mut file),
+        std::slice::from_mut(&mut directory),
+    );
+    crate::managed_files::inspect_requests(files, directories).unwrap();
+    assert_eq!(files[0].plan().unwrap().action, ResourceAction::Create);
+    let result =
+        crate::managed_files::apply_labeled(files, directories, "test", &[], false, true, true);
+    if is_elevated() {
+        result.unwrap();
+        assert_eq!(fs::read_to_string(top.join("file")).unwrap(), "content");
+    } else {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("Run as administrator"), "{error}");
+        assert!(fs::symlink_metadata(&top).unwrap().is_file());
+    }
 }
