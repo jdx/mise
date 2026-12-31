@@ -100,21 +100,29 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
 }
 
+// Keep every revision in the owning project's directory so trust removal
+// also reaches records for inactive or retired snapshots.
+fn owner_key(owner: &Path) -> String {
+    let stable = staged_owner().filter(|(staged, _)| staged == owner);
+    let owner = stable.as_ref().map_or(owner, |(_, stable)| stable);
+    crate::hash::hash_sha256_to_str(&owner.to_string_lossy())
+}
+
+pub(super) fn project_storage(project: &Path) -> PathBuf {
+    directory().join(owner_key(&project.join(".mise")))
+}
+
 impl Folder {
     pub fn path(&self, owner: &Path, name: &str) -> PathBuf {
         // Derive the path rather than trusting arbitrary paths in an index.
-        let stable = staged_owner().filter(|(staged, _)| staged == owner);
-        let owner = stable.as_ref().map_or(owner, |(_, stable)| stable);
         let key = crate::hash::hash_sha256_to_str(&format!(
-            "{}\0{name}\0{}\0{}\0{}",
-            owner.display(),
-            self.source,
-            self.commit,
-            self.digest
+            "{name}\0{}\0{}\0{}",
+            self.source, self.commit, self.digest
         ));
         self.preview
             .clone()
             .unwrap_or_else(directory)
+            .join(owner_key(owner))
             .join(key)
             .join("mise/conf.d")
             .join(name)
@@ -147,13 +155,21 @@ pub(super) fn empty() -> bool {
 }
 
 pub(super) fn folders(owner: &Path, envs: &[String]) -> Vec<PathBuf> {
+    matching_folders(owner, |f| f.selected(envs))
+}
+
+pub(super) fn all_project_folders(project: &Path) -> Vec<PathBuf> {
+    matching_folders(&project.join(".mise"), |_| true)
+}
+
+fn matching_folders(owner: &Path, include: impl Fn(&Folder) -> bool) -> Vec<PathBuf> {
     let index = ACTIVE.read().unwrap();
     let Some(entries) = index.get(owner) else {
         return vec![];
     };
     entries
         .iter()
-        .filter(|(name, f)| valid_name(name) && f.selected(envs))
+        .filter(|(name, f)| valid_name(name) && include(f))
         .map(|(name, f)| f.path(owner, name))
         .collect()
 }

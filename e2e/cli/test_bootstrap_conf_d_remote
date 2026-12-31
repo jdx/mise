@@ -97,7 +97,7 @@ assert_empty 'find remote -name .git -o -name secret'
 
 # The target's global set wins. Do not fetch the missing source for "other".
 mkdir -p remote/.config/mise
-printf '[env_sets]\nlaptop = ["work"]\n' >remote/.config/mise/miserc.toml
+printf '[env_sets]\nlaptop = ["work", "unix"]\n' >remote/.config/mise/miserc.toml
 sed -i.bak 's/^laptop = .*/laptop = ["work", "other"]/' source/.miserc.toml
 assert_succeed "$run --update --dry-run"
 # A target cannot request an extra private folder in the same way.
@@ -118,7 +118,11 @@ assert_succeed "$run --update --dry-run"
 # manifest from the controller, or filter a folder declared in the bundle.
 REAL_GIT=$(command -v git)
 export HOST_HOME="$PWD/adopted" REAL_GIT SHARED="$PWD/shared.git"
-mkdir -p adopted/bin setup shared.git/editor/target
+mkdir -p adopted/bin adopted/.config/mise setup shared.git/editor/target
+cat >adopted/.config/mise/miserc.local.toml <<EOF
+[conf.d]
+personal = "git::file://$PWD/shared.git//personal?ref=main"
+EOF
 echo 'in the bundle' >shared.git/editor/target/data
 git -C shared.git add .
 git -C shared.git -c user.name=Test -c user.email=test@example.invalid commit -qm target
@@ -142,4 +146,5 @@ chmod +x fakebin/git adopted/bin/git
 printf '[bootstrap.remote]\nexclude = ["miserc.toml"]\n' >mise.toml
 assert_succeed "mise bootstrap remote --host test --adopt '$PWD/setup' --remote-mise '$binary' --only dotfiles --yes"
 assert "cat adopted/.profile-test" "hello"
+assert_contains "cat adopted/.local/share/mise/conf-d/installed.json" '"personal"'
 assert_fail "test -e adopted/fetched"

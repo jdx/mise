@@ -181,7 +181,7 @@ pub(crate) fn auto_env_default_for_version(v: &versions::Versioning) -> bool {
 /// Ordered least to most specific: os family ("unix"), os, Linux distro family,
 /// "wsl", "{os}-{arch}".
 /// On Windows the family equals the os so it dedupes to ["windows", "windows-{arch}"].
-pub(crate) fn platform_env_names() -> Vec<String> {
+pub fn platform_env_names() -> Vec<String> {
     let linux = *crate::platform::OS == "linux";
     // Other systems, such as FreeBSD, have an os-release file too.
     let distro = linux

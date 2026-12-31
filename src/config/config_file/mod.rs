@@ -1097,6 +1097,14 @@ pub fn config_project(path: &Path) -> PathBuf {
 /// there for an environment that is not selected.
 pub fn trusted_configs_of_project(project: &Path) -> Vec<PathBuf> {
     let project = record_identity(project);
+    // A revision can reappear after an update or a change of branch.
+    // Its approval must not outlive an untrust of its owning project.
+    let storage = config::conf_d::project_storage(dunce::simplified(&project));
+    let snapshots = if storage.is_dir() && !storage.is_symlink() {
+        trusted_paths_below(&storage)
+    } else {
+        vec![]
+    };
     trusted_paths_below(&project)
         .into_iter()
         .filter(|path| {
@@ -1104,8 +1112,9 @@ pub fn trusted_configs_of_project(project: &Path) -> Vec<PathBuf> {
                 && !(config::is_global_config(path)
                     && !config::is_project_link_to_global_config(path))
                 && !config::is_global_config_for_any_env(path)
-                && !TrustRecord::find(path).is_env_file_approval()
         })
+        .chain(snapshots)
+        .filter(|path| !TrustRecord::find(path).is_env_file_approval())
         .collect()
 }
 

@@ -18,6 +18,7 @@ struct HostFolders {
     sources: Declarations,
     envs: Vec<String>,
     excludes: Option<ProjectExcludes>,
+    preserve_local: bool,
     fetches: Arc<Mutex<git::Fetches>>,
     yes: bool,
     update: bool,
@@ -74,6 +75,7 @@ pub(in crate::cli::bootstrap) fn archives(
                 sources,
                 envs,
                 excludes,
+                preserve_local: repository.is_some() && !dir.join("miserc.local.toml").exists(),
                 yes,
                 update,
                 fetches: fetches.clone(),
@@ -227,6 +229,11 @@ impl FolderSource for HostFolders {
         }
         drop(fetches);
         package.save()?;
+        if self.preserve_local {
+            // Only a file absent from the adopted bundle can supply local
+            // sources. A missing pin from a sent file must stay an error.
+            std::fs::File::create(temp.path().join(super::PRESERVE_LOCAL))?;
+        }
         let archive = NamedTempFile::new()?;
         let status = tar()
             .args(["-czf", "-", "-C"])

@@ -117,7 +117,11 @@ impl Ssh {
                 cwd.join(".mise")
             };
             let state = crate::system::remote::FolderState {
-                platforms: crate::env::AUTO_ENV_NAMES.clone(),
+                // AUTO_ENV_NAMES omits explicit selections such as "unix".
+                platforms: crate::env::platform_env_names()
+                    .into_iter()
+                    .filter(|name| crate::env::MISE_ENV_WITH_AUTO.contains(name))
+                    .collect(),
                 envs: crate::env::MISE_ENV.clone(),
                 installed: conf_d::read()?
                     .get(&owner)

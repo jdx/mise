@@ -147,7 +147,9 @@ These rules decide each host's final settings:
   When sending a project, an excluded miserc file contributes no folders.
   If an exclusion matches part of a selected Git folder, mise stops before
   sending the folder. `--adopt` sends the complete Git bundle. Project
-  exclusions do not apply to that bundle or its Git folders.
+  exclusions do not apply to that bundle or its Git folders. If the bundle
+  leaves the account's `miserc.local.toml` in place, the host fetches its
+  personal folders with its own Git credentials.
   With `--initial-user`, enable experimental features for both the initial
   account and the inventory user so the account and authorized key steps
   can use those folders. The target account handles its own global sources

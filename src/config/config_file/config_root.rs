@@ -111,6 +111,11 @@ pub fn nested_root_project(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let path = path.absolutize().ok()?.to_path_buf();
+    // An installed Git folder belongs to its declaring project even
+    // though its files are stored outside that project's directory.
+    if let Some(project) = crate::config::conf_d::project(&path) {
+        return Some(project);
+    }
     let root = config_root(&path);
     let project = outer_project(&path);
     (project != root && root.starts_with(&project)).then_some(project)

@@ -98,5 +98,17 @@ snapshot=$(find "$MISE_DATA_DIR/conf-d" -path '*/pinned/mise.toml' | head -1)
 assert_succeed "mise trust '$snapshot'"
 assert_succeed "mise --cd secure bootstrap --yes --only packages"
 assert_contains "mise --cd secure env -s bash" "conf.d/pinned"
+dev_snapshot=$(dirname "$snapshot")/mise.dev.toml
+assert_succeed "mise trust '$dev_snapshot'"
+assert_contains "mise --cd secure -E dev env -s bash" "PROJECT_ROLE=enabled"
+assert_succeed 'mise trust --ignore secure'
+assert_not_contains "mise --cd secure -E dev env -s bash" "PROJECT_ROLE=enabled"
+assert_not_contains "mise --cd secure env -s bash" "conf.d/pinned"
+assert_succeed 'mise trust --untrust secure'
+assert_succeed 'mise trust secure/mise.toml'
+assert_fail "mise --cd secure env -s bash" "not trusted"
+assert_succeed "mise trust '$snapshot'"
+assert_fail "mise --cd secure -E dev env -s bash" "not trusted"
+assert_succeed 'mise trust secure/.config/miserc.toml'
 echo '# changed' >>secure/.config/miserc.toml
 assert_fail "mise --cd secure bootstrap --yes --only packages" "approve the source list"

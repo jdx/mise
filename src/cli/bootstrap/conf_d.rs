@@ -368,10 +368,13 @@ impl Request {
     }
 }
 
+const PRESERVE_LOCAL: &str = "preserve-miserc-local";
+
 struct Preparation {
-    // A transferred project does not supply the target account's own
-    // global declarations. Keep that scope independent of the package.
+    // A transferred project leaves all global sources to the account.
+    // An adopted bundle can leave its personal miserc.local.toml in place.
     target_global: Option<Package>,
+    in_global_dir: bool,
     package: Package,
     fetches: git::Fetches,
     yes: bool,
@@ -390,7 +393,17 @@ impl Preparation {
                 || d.env
                     .iter()
                     .any(|e| crate::env::MISE_ENV_WITH_AUTO.contains(e));
-            if !selected || (!self.update && !self.review && matches.is_some()) {
+            let local_global = request.global
+                && (!self.in_global_dir || d.manifest.ends_with("miserc.local.toml"));
+            let package = if local_global {
+                self.target_global.as_mut().unwrap_or(&mut self.package)
+            } else {
+                &mut self.package
+            };
+            // A first-run handover previews the received update without
+            // publishing it in the initial account's own configuration.
+            let supplied = package.sealed && package.pins.contains_key(&d.source);
+            if !selected || (!self.update && !self.review && !supplied && matches.is_some()) {
                 if let Some(prev) = matches {
                     if selected {
                         git::validate_commit(&git::parse(&d.source)?, &prev.commit)?;
@@ -405,11 +418,6 @@ impl Preparation {
                 }
                 continue;
             }
-            let package = if request.global {
-                self.target_global.as_mut().unwrap_or(&mut self.package)
-            } else {
-                &mut self.package
-            };
             let pin = package
                 .resolve(&mut self.fetches, &d.source, self.yes, self.review)
                 .await?;
@@ -494,7 +502,10 @@ pub(super) async fn prepare(dry_run: bool, update: bool, yes: bool) -> Result<Op
         r.validate(index.get(&r.owner).unwrap_or(&Folders::new()))?;
     }
     let scratch = tempfile::tempdir()?;
-    let target_global = if received.is_some() && !in_global_dir {
+    let target_global = if received
+        .as_ref()
+        .is_some_and(|dir| !in_global_dir || dir.join(PRESERVE_LOCAL).is_file())
+    {
         Some(Package::new(scratch.path().join("global"), false)?)
     } else {
         None
@@ -505,6 +516,7 @@ pub(super) async fn prepare(dry_run: bool, update: bool, yes: bool) -> Result<Op
         .unwrap_or_else(|| scratch.path().to_owned());
     let mut prep = Preparation {
         target_global,
+        in_global_dir,
         package: Package::new(dir, sealed)?,
         fetches: git::Fetches::default(),
         yes: yes && review.is_none(),

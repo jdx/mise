@@ -563,6 +563,9 @@ pub fn config_files_in_dir_for_any_env(dir: &Path) -> IndexSet<PathBuf> {
 pub fn project_config_files(dir: &Path, filenames: &[String]) -> IndexSet<PathBuf> {
     let mut files = config_files_in_dir_for_any_env(dir);
     files.extend(filenames.iter().flat_map(|f| config_glob(dir, f)));
+    for folder in super::conf_d::all_project_folders(dir) {
+        files.extend(config_glob(&folder, "mise*.toml"));
+    }
     files
 }
 

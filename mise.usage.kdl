@@ -8933,6 +8933,7 @@ See https://mise.jdx.dev/bootstrap/github-relay.html
         arg <REPOSITORY_PREVIEW_DIRECTORY>
     }
     flag --global-config-directory hide=#true
+    flag --conf-d-state hide=#true
     flag --sudo-askpass help="Internal `SUDO_ASKPASS` helper of `mise bootstrap remote`: print the password the controlling mise serves on this socket" hide=#true {
         arg <SOCKET>
     }

@@ -115,6 +115,8 @@ With [paranoid config trust](/paranoid.html), pin every source to a full
 commit SHA. For a project, approve the file declaring the sources with
 `mise trust .miserc.toml` and each snapshot config with `mise trust` using
 the path bootstrap reports. Changing a file invalidates its approval.
+`mise untrust <project>` also revokes approvals for that project's managed
+snapshots, including files for inactive environments.
 
 - Bootstrap prepares the folders before the package phase and runs the
   combined hooks once. A dry run or plan uses temporary copies. The JSON plan

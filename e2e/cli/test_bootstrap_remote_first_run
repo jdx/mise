@@ -36,7 +36,7 @@ while test "$#" -gt 0; do
     case "$1" in
     starter@*) export FAKE_UID=0 ;;
     *)
-      if ! test -s "$HOME/.ssh/authorized_keys"; then
+      if ! test -s "$HOME/.ssh/authorized_keys" || { test -n "$EXPECT_REFRESH" && ! grep -q refreshed "$HOME/.ssh/authorized_keys"; }; then
         echo "$1: Permission denied (publickey)." >&2
         exit 255
       fi
@@ -194,3 +194,11 @@ access = "git::file://$(cd ../access.git && pwd)//access?ref=main"
 EOF2
 assert_succeed "mise bootstrap remote box --initial-user starter --yes"
 assert_contains "cat $HOME/.ssh/authorized_keys" "$key"
+
+# The fake accounts share a data directory. Handover must use the delivered
+# update even when the initial account has a previous snapshot.
+rm "$HOME/.ssh/authorized_keys"
+sed -i.bak 's/ e2e"/ refreshed"/' ../access.git/access/mise.toml
+git -C ../access.git -c user.name=Test -c user.email=test@example.invalid commit -qam refreshed
+assert_succeed "EXPECT_REFRESH=1 mise bootstrap remote box --initial-user starter --yes --update"
+assert_contains "cat $HOME/.ssh/authorized_keys" "refreshed"
