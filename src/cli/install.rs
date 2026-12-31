@@ -70,7 +70,7 @@ pub(crate) struct Install {
     /// Reinstall even if already installed
     ///
     /// With no TOOL arguments, reinstalls every configured tool.
-    /// It also builds the packages of a `[flake]` shell again that are in no cache.
+    /// It also builds the packages of a `[flake]` shell again that the binary caches don't have.
     #[usage(long, short, verbatim_doc_comment)]
     force: bool,
 
