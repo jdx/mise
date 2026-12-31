@@ -165,13 +165,16 @@ assert_succeed "mise dot apply --yes"
 assert_fail "test -L ~/ungrouped/taken"
 assert "cat ~/ungrouped/taken/f" "f"
 assert_fail "test -e ~/ungrouped/real/f"
-# the record makes nothing an orphan, and --prune takes nothing because of it
+# a link that left the source is not listed as an orphan, and only --prune
+# removes it
 ln -s real tree/left
 assert_succeed "mise dot apply --yes"
 rm tree/left
 assert_not_contains "mise dot status | grep orphaned || true" "~/ungrouped/"
-assert_succeed "mise dot apply --prune --yes"
+assert_succeed "mise dot apply --yes"
 assert_link "$HOME/ungrouped/left" real
+assert_succeed "mise dot apply --prune --yes"
+assert_fail "test -L ~/ungrouped/left"
 assert "cat ~/ungrouped/link/S.md" "link"
 assert_succeed "mise dot unapply --yes ~/ungrouped"
 assert_fail "test -e ~/ungrouped/link/S.md"

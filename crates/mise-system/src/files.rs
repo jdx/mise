@@ -8800,6 +8800,7 @@ pub fn execute_unapply(
         }
         let pending = journal::begin_changes_with(DOTFILES_PART, &plan.req.target_raw, paths)?;
         unapply_one(plan)?;
+        crate::copied_dirs::forget_missing(plan.req);
         if plan.clear_symlink_each_state {
             remove_symlink_each_state(plan.req)?;
         }

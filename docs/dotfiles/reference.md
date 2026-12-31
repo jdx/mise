@@ -365,6 +365,7 @@ what it wrote.
 | `$MISE_STATE_DIR/dotfiles/targets/`            | For each target, a digest of what mise last wrote there and the parent directories it created                                                                                                                                            |
 | `$MISE_STATE_DIR/dotfiles/created_dirs.toml`   | The directories mise created under the target of each `symlink-each` or `copy` directory entry                                                                                                                                           |
 | `$MISE_STATE_DIR/dotfiles/copied_links.toml`   | The symlinks each `copy` directory entry recreated                                                                                                                                                                                       |
+| `$MISE_STATE_DIR/dotfiles/copies/`             | For each `copy` directory entry outside of a group, the files it copied with a digest of each, so [`--prune`](/dotfiles/managed.html#prune-directory-copies) can find those it no longer deploys                                         |
 | `$MISE_STATE_DIR/dotfiles/groups/`             | What each [group](/dotfiles/groups.html) deployed, so its files can be found after the group stops deploying them                                                                                                                        |
 | `$MISE_STATE_DIR/dotfiles/merges/`             | For each merge entry with `prune = true`, the keys it last wrote and a digest of each value                                                                                                                                              |
 | `$MISE_STATE_DIR/history/repo.git`             | The history: a bare Git repository of checkpoints                                                                                                                                                                                        |
@@ -379,7 +380,7 @@ already identical to the rendered output records it too: that file counts as
 written by mise, and any later edit to it makes a removal a conflict. Without
 these records, mise cannot remove links or directories it created earlier,
 cannot tell its own template output from your edits, and cannot find orphaned
-group files.
+group files or leftover copies.
 
 ## Checkpoint contents {#what-a-checkpoint-records}
 

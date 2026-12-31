@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
+use itertools::Itertools;
 use jdx_err::Result;
 
 use crate::config::{Config, Settings};
@@ -28,10 +29,12 @@ use crate::system;
 /// the apply (with `--dry-run` they are printed, not run), and the matching
 /// `[history.reload]` commands run for the targets it wrote.
 ///
-/// With `--prune`, also removes files that dotfile groups deployed but no
-/// active entry deploys now: files of a group that is no longer selected or
-/// declared, and files a group stopped deploying because of a new `exclude` or
-/// a deleted source.
+/// With `--prune`, also removes files that dotfile groups and `copy` entries
+/// with a directory source deployed but no active entry deploys now: files of a
+/// group that is no longer selected or declared, of an entry removed from its
+/// config file, and files that are no longer deployed because of a new `exclude`
+/// or a deleted or renamed source. Files that mise did not deploy, or that
+/// changed since, stay.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example("mise dot apply", help = "Deploy every entry that is out of date"),
@@ -42,7 +45,7 @@ use crate::system;
     ),
     example(
         "mise dot apply --prune",
-        help = "Also remove files left by dotfile groups"
+        help = "Also remove files left by dotfile groups and directory copies"
     ),
     example(
         "mise dot apply --force --yes",
@@ -66,8 +69,8 @@ pub(crate) struct DotfilesApply {
     #[usage(long, short)]
     yes: bool,
 
-    /// Also remove files that dotfile groups deployed but no active entry deploys
-    /// now
+    /// Also remove files that dotfile groups and directory copies deployed but no
+    /// active entry deploys now
     #[usage(long)]
     prune: bool,
 
@@ -104,7 +107,7 @@ impl DotfilesApply {
         // narrowed to some; like `unapply --group`, it refuses targets
         if self.prune && !self.targets.is_empty() {
             jdx_err::bail!(
-                "--prune removes orphaned files of every group and cannot be combined with target arguments"
+                "--prune removes orphaned files of every group and directory copy and cannot be combined with target arguments"
             );
         }
         if self.prune {
@@ -192,7 +195,7 @@ impl DotfilesApply {
         })
     }
 
-    /// Remove what deselected or undeclared groups left behind.
+    /// Remove what groups and directory copies left behind.
     fn prune(&self, config: &Config, written: &mut Vec<PathBuf>) -> Result<()> {
         prune_orphans(config, self.dry_run, self.force, self.yes, written)
     }
@@ -268,8 +271,8 @@ pub(crate) fn write_and_reload_with(
     result
 }
 
-/// Remove the files that dotfile groups deployed but no active entry deploys
-/// now, appending each removed path to `written`. Shared by `mise dot apply
+/// Remove the files that dotfile groups deployed, or directory copies copied, but
+/// no active entry deploys now, appending each removed path to `written`. Shared by `mise dot apply
 /// --prune` and `mise bootstrap --prune-dotfiles`.. Declining the confirmation prompt
 /// skips the prune and nothing else.
 pub(crate) fn prune_orphans(
@@ -284,17 +287,21 @@ pub(crate) fn prune_orphans(
     let active = system::files::files_from_config(config)?;
     let opts = system::dotfile_groups::RemoveOpts { dry_run, force };
     let orphaned = system::dotfile_groups::orphaned(&active);
+    let copies = system::copied_dirs::orphaned(config, &active);
     let present = orphaned
         .iter()
         .flat_map(|record| &record.paths)
         .filter(|path| path.target.symlink_metadata().is_ok())
+        .chain(copies.iter().flat_map(|record| record.removable(&opts)))
         .map(|path| path.target.display_user())
+        .unique()
         .collect::<Vec<_>>();
-    if present.is_empty() {
+    if present.is_empty() && copies.is_empty() {
         return Ok(());
     }
     // removal is confirmed like any other apply change
     if !dry_run
+        && !present.is_empty()
         && crate::ui::prompt::should_ask(yes)
         && !crate::ui::prompt::confirm(format!("files: remove orphaned {}?", present.join(", ")))?
             .is_yes()
@@ -304,6 +311,10 @@ pub(crate) fn prune_orphans(
     }
     for record in orphaned {
         written.extend(system::dotfile_groups::remove_recorded(&record, &opts)?);
+    }
+    // after the groups, so a file that a group took over is gone already
+    for record in copies {
+        written.extend(system::copied_dirs::remove(&record, &opts)?);
     }
     Ok(())
 }

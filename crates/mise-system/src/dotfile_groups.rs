@@ -156,6 +156,11 @@ fn unexpanded() -> std::sync::MutexGuard<'static, HashSet<String>> {
     UNEXPANDED.lock().unwrap_or_else(|err| err.into_inner())
 }
 
+/// Whether a declared group could not be expanded, so what it deploys is not known.
+pub(crate) fn any_unexpanded() -> bool {
+    !unexpanded().is_empty()
+}
+
 /// Forget the groups an earlier composition could not expand, before another
 /// one decides afresh: a config the apply replaced may no longer declare them.
 pub(crate) fn reset_unexpanded() {
@@ -1067,6 +1072,27 @@ impl RecordedPath {
         }
     }
 
+    /// Whether both say that the path holds the same.
+    pub(crate) fn holds_the_same(&self, other: &Self) -> bool {
+        self.digest == other.digest && self.link_text == other.link_text
+    }
+
+    /// Whether [`remove_paths`] would remove what is there now.
+    pub(crate) fn is_removable(&self, opts: &RemoveOpts) -> bool {
+        self.exists()
+            && self.safe_to_remove()
+            && (self.is_owned() || opts.force && self.digest.is_some() && !self.target.is_dir())
+    }
+
+    /// Whether a file or a link is there, whoever wrote it.
+    pub(crate) fn is_file_or_link(&self) -> bool {
+        file::is_symlink_or_junction(&self.target)
+            || self
+                .target
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_file())
+    }
+
     fn exists(&self) -> bool {
         self.target.symlink_metadata().is_ok() && !self.is_replaced_link()
     }
@@ -1089,7 +1115,7 @@ impl RecordedPath {
     /// link. A path that physically lies inside `dotfiles.root` is a source
     /// file, whatever it was recorded as. As root, neither is a path reached
     /// through a link another user could have made above the entry target.
-    fn safe_to_remove(&self) -> bool {
+    pub(crate) fn safe_to_remove(&self) -> bool {
         !behind_symlink(&self.target, &self.root)
             && !inside_dotfiles_root(&self.target)
             && crate::managed_files::untrusted_parent_as_root(&self.target)
@@ -1176,7 +1202,7 @@ fn save_record(record: &GroupRecord) {
 }
 
 /// Paths `req` has deployed and still owns.
-fn deployed_paths(req: &FileRequest) -> Vec<RecordedPath> {
+pub(crate) fn deployed_paths(req: &FileRequest) -> Vec<RecordedPath> {
     let link = |source: PathBuf, target: PathBuf| {
         files::link_points_to(&source, &target).then(|| RecordedPath {
             target,
@@ -1234,7 +1260,8 @@ fn deployed_paths(req: &FileRequest) -> Vec<RecordedPath> {
 /// After an apply, record what each group among `requests` now has on disk.
 /// Paths under an applied entry's target are replaced by what it deployed
 /// this time; the rest of the record (other entries of a partially applied
-/// group) is kept. The links a directory copy made are recorded for every entry.
+/// group) is kept. The links a directory copy made are recorded for every entry,
+/// and its files in [`crate::copied_dirs`] for an entry outside of groups.
 pub(crate) fn record_applied<'a>(requests: impl IntoIterator<Item = &'a FileRequest>) {
     let mut by_group: IndexMap<&str, Vec<&FileRequest>> = IndexMap::new();
     for req in requests {
@@ -1244,6 +1271,7 @@ pub(crate) fn record_applied<'a>(requests: impl IntoIterator<Item = &'a FileRequ
         if let Err(err) = crate::copied_links::record(req) {
             warn!("files: {err:#}");
         }
+        crate::copied_dirs::record_applied(req);
     }
     for (group, reqs) in by_group {
         let mut record = load_record(group).unwrap_or_else(|| GroupRecord {
@@ -1279,6 +1307,7 @@ pub(crate) fn record_applied<'a>(requests: impl IntoIterator<Item = &'a FileRequ
 /// replacing what the record held for them, and nothing it did not write.
 pub(crate) fn record_written(req: &FileRequest, written: &[PathBuf]) {
     let Some(group) = &req.group else {
+        crate::copied_dirs::record_written(req, written);
         return;
     };
     let paths = deployed_paths(req)
@@ -1350,7 +1379,7 @@ pub fn without_claimed(record: &GroupRecord, active: &[FileRequest]) -> GroupRec
 /// Whether `path` is one of the `claimed` paths, or a recreated link that one
 /// of them lies beneath: apply puts a directory in its place, and until then
 /// removing the link would take the way to that file along.
-fn is_claimed(path: &RecordedPath, claimed: &HashSet<PathBuf>) -> bool {
+pub(crate) fn is_claimed(path: &RecordedPath, claimed: &HashSet<PathBuf>) -> bool {
     claimed.contains(&path.target)
         || path.link_text.is_some()
             && claimed
@@ -1362,7 +1391,9 @@ fn is_claimed(path: &RecordedPath, claimed: &HashSet<PathBuf>) -> bool {
 /// a tree it walks. Tracking only observes a file, a permissions-only entry
 /// only adjusts one, and an absent entry removes one, so none of them takes
 /// a file over from the group that deployed it.
-fn claimed_paths<'a>(active: impl IntoIterator<Item = &'a FileRequest>) -> HashSet<PathBuf> {
+pub(crate) fn claimed_paths<'a>(
+    active: impl IntoIterator<Item = &'a FileRequest>,
+) -> HashSet<PathBuf> {
     let mut claimed = HashSet::new();
     for req in active {
         if matches!(
@@ -1417,28 +1448,54 @@ pub struct RemoveOpts {
 /// `--force` can still find it. Directories emptied on the way are removed
 /// up to the entry target. Returns the removed paths.
 pub fn remove_recorded(record: &GroupRecord, opts: &RemoveOpts) -> Result<Vec<PathBuf>> {
+    let (removed, kept) = remove_paths(&record.paths, Some(&record.group), opts)?;
+    // `record` may be only part of what the group deployed (see
+    // [`orphaned`]); the rest of the stored record stays
+    if !opts.dry_run
+        && let Some(mut stored) = load_record(&record.group)
+    {
+        let handled = record
+            .paths
+            .iter()
+            .filter(|path| !kept.contains(path))
+            .map(|path| &path.target)
+            .collect::<HashSet<_>>();
+        stored.paths.retain(|path| !handled.contains(&path.target));
+        save_record(&stored);
+    }
+    if !opts.dry_run {
+        files::forget_group_symlink_each_states(&record.group);
+    }
+    Ok(removed)
+}
+
+/// Remove the recorded `paths` for [`remove_recorded`], which describes what
+/// stays. Returns the removed paths, and those left in place. `group` names
+/// the group they belong to in messages.
+pub(crate) fn remove_paths(
+    paths: &[RecordedPath],
+    group: Option<&str>,
+    opts: &RemoveOpts,
+) -> Result<(Vec<PathBuf>, Vec<RecordedPath>)> {
+    let label = group.map_or_else(String::new, |group| format!("group {group}: "));
     let mut removed = vec![];
     let mut kept = vec![];
     let created = crate::created_dirs::CreatedDirs::load();
-    for path in &record.paths {
+    for path in paths {
         if !path.exists() {
             continue;
         }
         if !path.safe_to_remove() {
             warn!(
-                "files: group {}: {} resolves through a linked directory or into dotfiles.root now, leaving it",
-                record.group,
+                "files: {label}{} resolves through a linked directory or into dotfiles.root now, leaving it",
                 path.target.display_user()
             );
             kept.push(path.clone());
             continue;
         }
-        let removable =
-            path.is_owned() || opts.force && path.digest.is_some() && !path.target.is_dir();
-        if !removable {
+        if !path.is_removable(opts) {
             warn!(
-                "files: group {}: {} changed since mise deployed it, leaving it{}",
-                record.group,
+                "files: {label}{} changed since mise deployed it, leaving it{}",
                 path.target.display_user(),
                 if path.digest.is_some() {
                     " (use --force to remove it)"
@@ -1463,38 +1520,21 @@ pub fn remove_recorded(record: &GroupRecord, opts: &RemoveOpts) -> Result<Vec<Pa
         journal::commit_changes(pending);
         if let Err(err) = removal {
             // one path that cannot be removed safely does not stop the rest
-            warn!("files: group {}: {err:#}", record.group);
+            warn!("files: {label}{err:#}");
             kept.push(path.clone());
             continue;
         }
         info!(
-            "files: removed {} (group {})",
+            "files: removed {}{}",
             path.target.display_user(),
-            record.group
+            group.map_or_else(String::new, |group| format!(" (group {group})"))
         );
         removed.push(path.target.clone());
         if let Some(parent) = path.target.parent() {
             remove_empty_dirs(parent, &path.root, &created)?;
         }
     }
-    // `record` may be only part of what the group deployed (see
-    // [`orphaned`]); the rest of the stored record stays
-    if !opts.dry_run
-        && let Some(mut stored) = load_record(&record.group)
-    {
-        let handled = record
-            .paths
-            .iter()
-            .filter(|path| !kept.contains(path))
-            .map(|path| &path.target)
-            .collect::<HashSet<_>>();
-        stored.paths.retain(|path| !handled.contains(&path.target));
-        save_record(&stored);
-    }
-    if !opts.dry_run {
-        files::forget_group_symlink_each_states(&record.group);
-    }
-    Ok(removed)
+    Ok((removed, kept))
 }
 
 /// Remove `target` without following a symlink on the way from `root`: each

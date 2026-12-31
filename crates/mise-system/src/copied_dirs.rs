@@ -1,0 +1,521 @@
+//! What each `[dotfiles]` entry that copies a directory put at its target.
+//!
+//! A directory copy shares its target with files mise does not manage, and a copy whose source was
+//! deleted looks like any of them. This record tells them apart, so `mise dot apply --prune` can
+//! remove it. Files of a dotfile group are in the record of the group instead.
+//!
+//! A path is recorded once an apply left it holding what its source holds, with a digest of that,
+//! and only this proves that it is mise's. So a copy made before the record existed, or by an apply
+//! that was killed, stays until an apply records it, and its source has to be there for that. A
+//! path stays recorded after its source is gone, and after it was edited, which prune reports.
+//!
+//! The same target in another config file is another entry with its own record: two projects can
+//! copy into one directory, and pruning in one must not take the copies of the other.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+
+use jdx_err::{Result, bail};
+use mise_config::dotfiles::DotfilesTomlConfig;
+use mise_util::hash::{file_hash_sha256, hash_to_str};
+use mise_util::lock_file::LockFile;
+use mise_util::path::PathExt;
+use mise_util::{dirs, file};
+use serde::{Deserialize, Serialize};
+
+use crate::dotfile_groups::{self, RecordedPath, RemoveOpts};
+use crate::files::{self, FileMode, FileRequest};
+use crate::host::BootstrapConfig;
+use crate::merge_records::config_identity;
+
+const VERSION: u8 = 1;
+
+/// New fields must default, so a record written by an older mise still loads; bump the version only
+/// for an incompatible change.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CopiedDir {
+    version: u8,
+    target: PathBuf,
+    /// the config file that declared the entry, see [`config_identity`]
+    config: PathBuf,
+    pub paths: Vec<RecordedPath>,
+}
+
+fn records_dir() -> PathBuf {
+    dirs::STATE.join("dotfiles").join("copies")
+}
+
+fn record_path(target: &Path, config: &Path) -> PathBuf {
+    records_dir().join(format!("{}.toml", hash_to_str(&(target, config))))
+}
+
+/// Held while a record is read, changed and written, so that two mise processes do not each
+/// overwrite what the other recorded.
+fn lock() -> Result<fslock::LockFile> {
+    LockFile::at(&records_dir().join("lock")).lock()
+}
+
+/// The record at `path`, or an error when it is there and cannot be used.
+fn read(path: &Path) -> Result<Option<CopiedDir>> {
+    if std::fs::symlink_metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    let record: CopiedDir = toml::from_str(&file::read_to_string(path)?)?;
+    if record.version != VERSION {
+        bail!("it is of another version of mise");
+    }
+    if record.path() != path {
+        bail!("it is not the record of {}", record.target.display_user());
+    }
+    Ok(Some(record))
+}
+
+fn load_all() -> Vec<CopiedDir> {
+    let Ok(entries) = std::fs::read_dir(records_dir()) else {
+        return vec![];
+    };
+    let mut records = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+        .filter_map(|path| match read(&path) {
+            Ok(record) => record,
+            Err(err) => {
+                warn!(
+                    "files: ignoring the record of copied files {}: {err}",
+                    path.display_user()
+                );
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    records.sort_by(|a, b| a.target.cmp(&b.target));
+    records
+}
+
+fn save(record: &CopiedDir) -> Result<()> {
+    let path = record.path();
+    if record.paths.is_empty() {
+        if path.exists() {
+            file::remove_file(&path)?;
+        }
+        return Ok(());
+    }
+    file::write_atomic(&path, toml::to_string_pretty(record)?)
+}
+
+fn is_copied_dir(req: &FileRequest) -> bool {
+    req.group.is_none() && req.mode == FileMode::Copy && req.source.is_dir()
+}
+
+/// Record what `req` has at its target after an apply, if it copies a directory.
+pub(crate) fn record_applied(req: &FileRequest) {
+    record(req, |_| true);
+}
+
+/// After `req` failed partway, record those of its files that it did write.
+pub(crate) fn record_written(req: &FileRequest, written: &[PathBuf]) {
+    record(req, |path| written.contains(&path.target));
+}
+
+/// Without its record a copy stays when its source goes, which only warrants a warning.
+fn record(req: &FileRequest, picked: impl Fn(&RecordedPath) -> bool) {
+    if !is_copied_dir(req) {
+        return;
+    }
+    if let Err(err) = try_record(req, picked) {
+        warn!(
+            "files: failed to record the files copied to {}, so `--prune` may leave some there: {err}",
+            req.target.display_user()
+        );
+    }
+}
+
+fn try_record(req: &FileRequest, picked: impl Fn(&RecordedPath) -> bool) -> Result<()> {
+    let sources = files::directory_source_files(req)?
+        .into_iter()
+        .map(|(source, target)| (target, source))
+        .collect::<HashMap<_, _>>();
+    let mut paths = dotfile_groups::deployed_paths(req);
+    paths.retain(|path| {
+        picked(path)
+            // the record is TOML, which holds only UTF-8 paths
+            && path.target.to_str().is_some()
+            && path.link_text.as_ref().is_none_or(|text| text.to_str().is_some())
+            && path.safe_to_remove()
+            // an edit made since the apply compared or wrote the file is not mise's
+            && path.digest.as_ref().is_none_or(|digest| {
+                sources
+                    .get(&path.target)
+                    .and_then(|source| file_hash_sha256(source, None).ok())
+                    .is_some_and(|source| source == *digest)
+            })
+    });
+    let mut record = CopiedDir {
+        version: VERSION,
+        target: req.target.clone(),
+        config: config_identity(&req.origin.config),
+        paths,
+    };
+    if record.paths.is_empty() && !record.path().exists() {
+        return Ok(());
+    }
+    let _lock = lock()?;
+    // a file that another entry had copied no longer holds what that one wrote
+    for mut other in load_all() {
+        let known = other.paths.len();
+        other.paths.retain(|path| {
+            other.config == record.config && other.target == record.target
+                || !record
+                    .paths
+                    .iter()
+                    .any(|new| new.target == path.target && !new.holds_the_same(path))
+        });
+        if other.paths.len() != known {
+            save(&other)?;
+        }
+    }
+    let old = read(&record.path())?;
+    if let Some(old) = &old {
+        // what the entry does not deploy now stays recorded while it is there, so prune finds it
+        let kept = old.paths.iter().filter(|path| {
+            !record.paths.iter().any(|new| new.target == path.target)
+                && path.is_file_or_link()
+                && path.safe_to_remove()
+        });
+        let kept = kept.cloned().collect::<Vec<_>>();
+        record.paths.extend(kept);
+    }
+    record.paths.sort_by(|a, b| a.target.cmp(&b.target));
+    if old.as_ref() == Some(&record) {
+        return Ok(());
+    }
+    save(&record)
+}
+
+/// Forget the files of `req` that are gone after an unapply: one made there later is the user's,
+/// even with the same content.
+pub(crate) fn forget_missing(req: &FileRequest) {
+    if !records_dir().exists() {
+        return;
+    }
+    let forget = || -> Result<()> {
+        let _lock = lock()?;
+        for mut record in load_all() {
+            let known = record.paths.len();
+            if record.target == req.target {
+                record.paths.retain(|path| !is_gone(&path.target));
+            }
+            if record.paths.len() != known {
+                save(&record)?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(err) = forget() {
+        warn!(
+            "files: failed to update the record of the files copied to {}: {err}",
+            req.target.display_user()
+        );
+    }
+}
+
+fn is_gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The copies that no active entry deploys now: those whose source was deleted, renamed or
+/// excluded, and all of an entry that was removed from its config file. Each returned record holds
+/// only those paths, some of which may have changed since mise wrote them.
+///
+/// Nothing is returned for an entry when it is not certain what it deploys: its source is missing
+/// or empty, as an unmounted disk looks, or the config file that declared it is not loaded, as one
+/// of another project.
+pub fn orphaned(config: &dyn BootstrapConfig, active: &[FileRequest]) -> Vec<CopiedDir> {
+    let mut records = load_all();
+    if records.is_empty() {
+        return vec![];
+    }
+    let claimed = dotfile_groups::claimed_paths(active);
+    let claimed_ids = claimed
+        .iter()
+        .filter_map(|path| file_id(path))
+        .collect::<HashSet<_>>();
+    let loaded = config
+        .bootstrap_config_maps()
+        .into_iter()
+        .flatten()
+        .map(|(path, config_file)| (config_identity(&path), config_file.dotfiles_config()))
+        .collect::<Vec<_>>();
+    // what an entry of a config file that is not loaded copied too may still be wanted there
+    let elsewhere = records
+        .iter()
+        .filter(|record| !loaded.iter().any(|(path, _)| *path == record.config))
+        .flat_map(|record| &record.paths)
+        .map(|path| path.target.clone())
+        .collect::<HashSet<_>>();
+    records.retain_mut(|record| {
+        let root = record.target.clone();
+        record.paths.retain(|path| {
+            path.root == root
+                && is_beneath(&path.target, &root)
+                && path.is_file_or_link()
+                && !elsewhere.contains(&path.target)
+                && !dotfile_groups::is_claimed(path, &claimed)
+                // `Old` and `old` are one file where case is ignored
+                && file_id(&path.target).is_none_or(|id| !claimed_ids.contains(&id))
+        });
+        if record.paths.is_empty() {
+            return false;
+        }
+        match certainty(&loaded, record, active) {
+            Certainty::Certain => true,
+            Certainty::Inactive => false,
+            Certainty::Unknown(reason) => {
+                warn!(
+                    "files: not pruning {}: {reason}",
+                    record.target.display_user()
+                );
+                false
+            }
+        }
+    });
+    records
+}
+
+/// Whether mise knows that the paths of a record are not deployed any more.
+enum Certainty {
+    /// they are not
+    Certain,
+    /// the entry does not copy a directory here now, which is no reason to say anything
+    Inactive,
+    Unknown(String),
+}
+
+fn certainty(
+    loaded: &[(PathBuf, Option<DotfilesTomlConfig>)],
+    record: &CopiedDir,
+    active: &[FileRequest],
+) -> Certainty {
+    if !loaded.iter().any(|(path, _)| *path == record.config) {
+        return Certainty::Inactive;
+    }
+    // the entry that applies at the target now, and whether it is the one that was recorded
+    let mut copies = false;
+    let mut ours = false;
+    for req in active {
+        if matches!(
+            req.mode,
+            FileMode::Track | FileMode::Permissions | FileMode::Absent
+        ) {
+            continue;
+        }
+        let same = req.group.is_none() && req.target == record.target;
+        let overlaps =
+            req.target.starts_with(&record.target) || record.target.starts_with(&req.target);
+        if !same && !overlaps {
+            continue;
+        }
+        let walks = matches!(req.mode, FileMode::Copy | FileMode::SymlinkEach);
+        if !walks {
+            if same {
+                return Certainty::Inactive;
+            }
+            continue;
+        }
+        if !req.source.exists() {
+            return Certainty::Unknown(format!(
+                "the source {} does not exist",
+                req.source.display_user()
+            ));
+        }
+        if !req.source.is_dir() {
+            if same {
+                return Certainty::Inactive;
+            }
+            continue;
+        }
+        match files::directory_source_files(req) {
+            Err(err) => {
+                return Certainty::Unknown(format!(
+                    "cannot list the source {}: {err}",
+                    req.source.display_user()
+                ));
+            }
+            Ok(sources) if same && sources.is_empty() => {
+                return Certainty::Unknown(format!(
+                    "the source {} has no files to copy; if that is intended, remove the entry to prune its copies",
+                    req.source.display_user()
+                ));
+            }
+            Ok(_) => {}
+        }
+        copies |= same;
+        ours |= same && config_identity(&req.origin.config) == record.config;
+    }
+    if ours {
+        return Certainty::Certain;
+    }
+    // the entry was removed from its config file, or only does not apply here
+    let may_apply = loaded.iter().any(|(path, dotfiles)| {
+        // another file's entry that does apply was checked above
+        (!copies || *path == record.config)
+            && dotfiles
+                .as_ref()
+                .is_some_and(|dotfiles| may_declare(dotfiles, &record.target))
+    });
+    if may_apply {
+        return Certainty::Inactive;
+    }
+    if dotfile_groups::any_unexpanded() {
+        return Certainty::Unknown(
+            "a dotfile group that could not be read may deploy its files now".to_string(),
+        );
+    }
+    Certainty::Certain
+}
+
+/// Whether an entry of `dotfiles` is, or could be, the one for `target`: it may be invalid,
+/// disabled, or for another machine, and then nothing says that its copies are retired.
+fn may_declare(dotfiles: &DotfilesTomlConfig, target: &Path) -> bool {
+    let names = |raw: &str| {
+        let path = files::resolve_target_arg(raw);
+        path == target
+            || glob::Pattern::new(&path.to_string_lossy())
+                .is_ok_and(|pattern| pattern.matches_path(target))
+    };
+    dotfiles.0.iter().any(|(key, value)| {
+        names(key)
+            || value
+                .get("variants")
+                .and_then(|variants| variants.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|variant| variant.get("target")?.as_str())
+                // the path a template gives is not known here
+                .any(|raw| raw.contains("{{") || raw.contains("{%") || names(raw))
+    })
+}
+
+/// Whether `path` lies beneath `root` as written, without a `..` that would lead out again.
+fn is_beneath(path: &Path, root: &Path) -> bool {
+    path != root
+        && path.starts_with(root)
+        && !path
+            .components()
+            .any(|component| component == Component::ParentDir)
+}
+
+/// What tells the file or link at `path` from others, following nothing.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn file_id(path: &Path) -> Option<(u32, u64)> {
+    file::windows_file_id(path, false)
+}
+
+impl CopiedDir {
+    fn path(&self) -> PathBuf {
+        record_path(&self.target, &self.config)
+    }
+
+    /// The paths that [`remove()`] would remove now.
+    pub fn removable<'a>(
+        &'a self,
+        opts: &'a RemoveOpts,
+    ) -> impl Iterator<Item = &'a RecordedPath> + 'a {
+        self.paths.iter().filter(|path| path.is_removable(opts))
+    }
+}
+
+/// Remove the copies in `orphan` that still hold what mise wrote, or any with `force`, and the
+/// directories mise made that this empties. Others stay, with a warning, and stay recorded.
+/// Returns the removed paths.
+pub fn remove(orphan: &CopiedDir, opts: &RemoveOpts) -> Result<Vec<PathBuf>> {
+    if opts.dry_run {
+        dotfile_groups::remove_paths(&orphan.paths, None, opts)?;
+        return Ok(vec![]);
+    }
+    let _lock = lock()?;
+    // another mise may have released or written them while this one waited for an answer
+    let Some(mut stored) = read(&orphan.path())? else {
+        return Ok(vec![]);
+    };
+    let paths = orphan
+        .paths
+        .iter()
+        .filter(|path| stored.paths.contains(path))
+        .cloned()
+        .collect::<Vec<_>>();
+    let (removed, _) = dotfile_groups::remove_paths(&paths, None, opts)?;
+    stored
+        .paths
+        .retain(|path| !removed.contains(&path.target) && !is_gone(&path.target));
+    save(&stored)?;
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_that_may_deploy_to_the_target_is_still_declared() {
+        let declares = |entry: &str| {
+            let dotfiles: DotfilesTomlConfig = toml::from_str(entry).unwrap();
+            may_declare(&dotfiles, Path::new("/home/me/out"))
+        };
+        assert!(declares(r#""/home/me/out" = "tree""#));
+        assert!(declares(r#""/home/me/./x/../out" = { mode = "typo" }"#));
+        assert!(declares(r#""/home/me/o*" = "trees/o*""#));
+        assert!(declares(
+            r#"name = { source = "x", variants = [{ os = "macos", target = "/home/me/out" }] }"#
+        ));
+        assert!(declares(
+            r#"name = { source = "x", variants = [{ default = true, target = "{{ dir }}/x" }] }"#
+        ));
+        assert!(!declares(r#""/home/me/out/sub" = "tree""#));
+        assert!(!declares(r#""/home/me/other" = "tree""#));
+        assert!(!declares(
+            r#"name = { source = "x", variants = [{ os = "macos", target = "/home/me/other" }] }"#
+        ));
+    }
+
+    #[test]
+    fn a_path_that_leads_out_of_the_target_is_not_beneath_it() {
+        let root = Path::new("/home/me/out");
+        assert!(is_beneath(Path::new("/home/me/out/a/b"), root));
+        assert!(!is_beneath(root, root));
+        assert!(!is_beneath(Path::new("/home/me/outer/a"), root));
+        assert!(!is_beneath(Path::new("/home/me/out/../precious"), root));
+    }
+
+    /// A source renamed only in case is deployed to the file that is already there on a file
+    /// system that ignores case, so removing the old name would remove the new copy. A second hard
+    /// link stands in for the second name.
+    #[test]
+    fn another_name_of_a_deployed_file_has_its_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let [old, new, other, link] = ["Old", "new", "other", "link"].map(|n| dir.path().join(n));
+        std::fs::write(&old, "x")?;
+        std::fs::write(&other, "x")?;
+        std::fs::hard_link(&old, &new)?;
+        assert_eq!(file_id(&old), file_id(&new));
+        assert_ne!(file_id(&old), file_id(&other));
+        // a link is told from what it leads to, so a retired link to a live copy can go
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&old, &link)?;
+            assert_ne!(file_id(&old), file_id(&link));
+        }
+        assert_eq!(file_id(&dir.path().join("missing")), None);
+        let _ = link;
+        Ok(())
+    }
+}
