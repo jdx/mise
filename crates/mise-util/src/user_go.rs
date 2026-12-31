@@ -116,8 +116,9 @@ pub fn is_own(name: &str) -> bool {
 
 /// Whether a variable can choose configs. Any of mise that is not known to be harmless counts.
 fn can_choose_configs(name: &str) -> bool {
-    // mise sets this itself, for a flake shell.
-    let harmless = name == "MISE_FLAKE";
+    // mise sets the first itself for a flake shell, and nixpkgs' mkShell the second. mise doesn't
+    // read that one.
+    let harmless = ["MISE_FLAKE", "XDG_DATA_DIRS"].contains(&name);
     CONFIGS.contains(&name) || !harmless && (name.starts_with("MISE_") || name.starts_with("XDG_"))
 }
 

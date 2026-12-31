@@ -1181,8 +1181,9 @@ If mise can't be sure, it downloads no module and says why:
     that are not installed
   - a plugin or `_.source` script, if another entry or file has Go settings too
   - `_.file`, `_.source` and plugins with `MISE_NO_ENV=1` or in safe mode
-  - the `[env]` of a mise config that sets or removes any `MISE_*` or `XDG_*` variable or `HOME`,
-    which can hide your config from a mise in a task or an activated shell
+  - the `[env]` of a mise config or a flake shell that sets any `MISE_*` or `XDG_*` variable except
+    `XDG_DATA_DIRS`, or changes `HOME`. That can hide your config from a mise in a task, a flake shell
+    or an activated shell. The same goes for removing one that decides which configs mise reads.
   - a project's [`.miserc.toml`](/configuration.html#miserc) that can hide configs or gives another
     meaning to an environment that you chose, and one that can't be read. Your own
     `~/.config/mise/miserc.toml` may do that.
