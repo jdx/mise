@@ -109,7 +109,13 @@ async fn shown_programs(outputs: &[Output]) -> Result<Vec<Option<bool>>> {
 /// Run `ask` on a thread that may block.
 #[cfg(nix_store)]
 async fn look_up<T: Send + 'static>(ask: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    answer(tokio::task::spawn_blocking(ask)).await
+    let answer = answer(tokio::task::spawn_blocking(ask)).await;
+    // While another tool is being installed, an interrupt also ends the downloads of this one,
+    // and mise then only waits for that tool.
+    if answer.is_err() {
+        mise_util::wind_down::wait_for_exit().await;
+    }
+    answer
 }
 
 /// The result of `task`. Nothing cancels it but the end of mise, for example after Ctrl+C. That

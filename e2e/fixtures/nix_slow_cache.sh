@@ -74,6 +74,10 @@ export MISE_EXTRA_CA_CERTS HTTPS_PROXY
 copies() {
   find "$store" -mindepth 1 -maxdepth 1 -type d -name '??' | wc -l | tr -d ' '
 }
+# Not on every file system, for example not on overlay. This needs a store.
+can_clean() {
+  [[ $(mise nix store gc --dry-run 2>&1) != *"can't clean up the Nix store in"* ]]
+}
 clean() {
   gc=$(NO_COLOR=1 mise nix store gc "$@" 2>&1) || fail "the cleanup failed: $gc"
 }

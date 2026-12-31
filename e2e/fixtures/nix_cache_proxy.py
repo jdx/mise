@@ -5,7 +5,8 @@ request gets the status in DIR/status, or a page that is no narinfo for 200.
 A file in DIR/files with the name of the last part of the path is served instead,
 and one that zstd compressed says so, as the lists of files in the real cache do.
 If DIR/fail-once exists, the next request for a list of files removes it and gets 503.
-If DIR/pace exists, it has the seconds to wait before each 4 KiB of an answer.
+If DIR/pace exists, it has the seconds to wait before each 4 KiB of an answer. DIR/files/NAME.pace
+is the same for that file only.
 Every requested path is added to DIR/requests. The port in DIR/silent-port never
 answers. Linux doesn't complete a connection to it, as if the network dropped the
 packets. macOS does.
@@ -53,7 +54,9 @@ class Proxy(socketserver.BaseRequestHandler):
                 if body.startswith(b"\x28\xb5\x2f\xfd"):
                     headers += "Content-Encoding: zstd\r\n"
                 answer = f"{headers}\r\n".encode() + body
-                pace = folder / "pace"
+                pace = file.with_name(file.name + ".pace")
+                if not pace.exists():
+                    pace = folder / "pace"
                 if not pace.exists():
                     tls.sendall(answer)
                     continue

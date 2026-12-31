@@ -153,7 +153,9 @@ pub(super) fn scan(
         }
         let whose = || {
             let slot = unregistered::slot(&path).ok().filter(|_| tool);
-            let tool = slot.map_or("a package group".into(), |slot| unregistered::tool(&slot));
+            let tool = slot.map_or("a package group".into(), |slot| {
+                unregistered::tool_or_folder(&slot)
+            });
             format!("{tool} at {}", path.display())
         };
         let receipt = gc::Retirement::load(&path, client)

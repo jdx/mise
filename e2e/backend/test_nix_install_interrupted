@@ -44,6 +44,11 @@ printf '[tools]\n"nix:nodenv" = "1.0"\n' >mise.toml
 assert_succeed "mise install"
 nodenv_works
 [[ $(copies) == 1 ]] || fail "there are $(copies) copies"
+cleans=1
+if ! can_clean; then
+  cleans=
+  echo "leaving out the cleanup: mise doesn't clean up a store on this file system"
+fi
 printf '"nix:tfenv" = "1.0"\n"nix:tmuxifier" = "1.0"\n' >>mise.toml
 # Then an automatic cleanup is due, but not when the user waits for mise to exit.
 touch -t 202001010000 "$store/.mise-auto-gc-v1"
@@ -63,9 +68,11 @@ while read -r signal after times expected; do
   elif [[ $signal == SIGKILL ]]; then
     [[ $(copies) == 3 ]] || fail "$what: there are $(copies) copies"
   fi
-  left=$(copies)
-  clean --now
-  [[ $left == 1 || $gc == *"was interrupted"*"mise uninstall nix:t"*"@1.0"* ]] || fail "$what: it said: $gc"
+  if [[ $cleans ]]; then
+    left=$(copies)
+    clean --now
+    [[ $left == 1 || $gc == *"was interrupted"*"mise uninstall nix:t"*"@1.0"* ]] || fail "$what: it said: $gc"
+  fi
   nodenv_works
 done <<'CASES'
 SIGINT 0 once 130
@@ -76,12 +83,29 @@ SIGHUP 0.3 once -1
 SIGKILL 0.4 once -9
 CASES
 
+echo "=== while the cache is still asked about another tool ==="
+cp mise.toml mise.toml.before
+sed -i.bak 's/^"nix:tmuxifier" = .*/"nix:tmuxifier" = { version = "1.0", build = true }/' mise.toml
+info=dk3f4pyagykykq5z5915pkr9h257pfpr.narinfo
+echo 5 >"proxy/files/$info.pace"
+for signal in "SIGINT 130" "SIGTERM -15"; do
+  status=$(python3 interrupt.py "${signal% *}" 0.3 once) || fail "$signal: $status"
+  [[ $(<proxy/requests) == *"$info"* ]] || fail "the cache was not asked: $(<proxy/requests)"
+  [[ $status == "${signal#* }" ]] || fail "$signal: mise ended with $status: $(<log)"
+  [[ $(<log) != *rror* && $(<log) != *ailed* && $(<log) != *interrupted* ]] || fail "$signal: $(<log)"
+done
+rm "proxy/files/$info.pace"
+mv mise.toml.before mise.toml
+
 # The advice for what the last kill left.
 assert_succeed "mise uninstall nix:tfenv@1.0"
 [[ $(copies) == 2 ]] || fail "there are $(copies) copies"
 rm proxy/pace
 assert_succeed "mise install"
-[[ $store/.mise-auto-gc-v1 -nt mise.toml ]] || fail "the automatic cleanup did not run"
 [[ $(copies) == 3 ]] || fail "there are $(copies) copies"
-clean --now
-[[ $gc != *interrupted* ]] || fail "it said: $gc"
+assert_succeed "test -x '$installs/nix-tfenv/1.0/bin/tfenv'"
+if [[ $cleans ]]; then
+  [[ $store/.mise-auto-gc-v1 -nt mise.toml ]] || fail "the automatic cleanup did not run"
+  clean --now
+  [[ $gc != *interrupted* ]] || fail "it said: $gc"
+fi

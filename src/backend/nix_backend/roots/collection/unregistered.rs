@@ -7,7 +7,7 @@ use super::Registry;
 use crate::backend::nix_backend::install::MAN;
 use crate::backend::previous_install;
 use crate::dirs;
-use crate::install_layout::{catalog::Catalog, resolver};
+use crate::install_layout::catalog::Catalog;
 use crate::toolset::install_state;
 use jdix_lib::nix::Object;
 use jdx_err::{Result, ensure, err};
@@ -40,7 +40,7 @@ pub(super) fn check(prefix: &Path, slot: &Path) -> Option<Unclear> {
     let is_used = is_used && slot.canonicalize().is_ok_and(|real| real == slot);
     Some(Unclear {
         prefix: prefix.to_owned(),
-        tool: is_used.then(|| tool(slot)),
+        tool: is_used.then(|| tool(slot)).flatten(),
     })
 }
 
@@ -168,37 +168,43 @@ fn package(name: &OsStr) -> Result<&str> {
         .ok_or_else(|| err!("unexpected package {}", name.display()))
 }
 
-/// The tool of the installation folder `slot` as a user writes it.
-pub(super) fn tool(slot: &Path) -> String {
-    let name = |path: Option<&Path>| {
-        let name = path.and_then(Path::file_name).unwrap_or_default();
-        name.to_string_lossy().into_owned()
-    };
-    if resolver::is_primary_install(slot) {
-        let catalog = Catalog::new(&**dirs::INSTALLS);
+/// The tool of the installation folder `slot` as a user writes it, if that is known. The folder
+/// is recorded without links in its path.
+fn tool(slot: &Path) -> Option<String> {
+    let parent = slot.parent()?;
+    let catalog = Catalog::new(&**dirs::INSTALLS);
+    let store = catalog.store();
+    if parent == store || store.canonicalize().is_ok_and(|store| parent == store) {
         let records = catalog.records();
-        let record = records.iter().find(|r| catalog.install_dir(r) == slot);
-        return record.map_or_else(
-            || name(Some(slot)),
-            |r| format!("{}@{}", r.identity.backend, r.identity.version),
-        );
+        let found = (records.iter()).find(|r| slot.file_name() == Some(OsStr::new(&r.dir)))?;
+        return Some(format!(
+            "{}@{}",
+            found.identity.backend, found.identity.version
+        ));
     }
-    let dir = name(slot.parent());
-    let tool =
-        install_state::recorded_full(&dir).unwrap_or_else(|| dir.replacen("nix-", "nix:", 1));
-    format!("{tool}@{}", name(Some(slot)))
+    let dir = parent.file_name()?.to_str()?;
+    let by_name = || Some(format!("nix:{}", dir.strip_prefix("nix-")?));
+    let tool = install_state::recorded_full(dir).or_else(by_name)?;
+    Some(format!("{tool}@{}", slot.file_name()?.to_str()?))
+}
+
+/// The same, or else the folder itself.
+pub(super) fn tool_or_folder(slot: &Path) -> String {
+    tool(slot).unwrap_or_else(|| slot.display().to_string())
 }
 
 /// What to say about copies that were not completed.
 pub(super) fn unfinished_text(slots: &[PathBuf]) -> Option<String> {
-    let tools: Vec<_> = slots.iter().map(|slot| tool(slot)).collect();
-    (!tools.is_empty()).then(|| {
-        format!(
-            "The installation of {} was interrupted. `mise install` completes it, and `mise uninstall {}` frees its space",
-            tools.join(", "),
+    let names: Vec<_> = slots.iter().map(|slot| tool_or_folder(slot)).collect();
+    let tools: Vec<_> = slots.iter().filter_map(|slot| tool(slot)).collect();
+    let mut text = format!("The installation of {} was interrupted", names.join(", "));
+    if !tools.is_empty() {
+        text += &format!(
+            ". `mise install` completes it, and `mise uninstall {}` frees its space",
             tools.join(" ")
-        )
-    })
+        );
+    }
+    (!slots.is_empty()).then_some(text)
 }
 
 impl Unclear {

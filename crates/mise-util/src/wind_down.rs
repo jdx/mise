@@ -123,10 +123,18 @@ pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }
 
-/// After an error of guarded work: if a signal caused it and also ends mise, this doesn't
-/// return, and mise exits meanwhile.
+/// After an error of guarded work, or of other work while there is some: if a signal caused it
+/// and also ends mise, this doesn't return, and mise exits meanwhile.
 pub async fn wait_for_exit() {
-    if interrupted() && (ending() || termination_signal().is_some()) {
+    if !interrupted() && !(active() && requested()) {
+        return;
+    }
+    // As when a guard is dropped: the one who waits for the signal can be a moment behind.
+    let started = std::time::Instant::now();
+    while !ending() && started.elapsed() < Duration::from_millis(50) {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    if ending() || termination_signal().is_some() {
         std::future::pending::<()>().await;
     }
 }

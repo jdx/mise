@@ -11,15 +11,40 @@ source "$TEST_ROOT/fixtures/nix_slow_cache.sh"
 printf '[tools]\n"nix:nodenv" = "1.0"\n"nix:tfenv" = "1.0"\n' >mise.toml
 assert_succeed "mise install"
 tfenv="$installs/nix-tfenv/1.0"
-copy=$(readlink "$installs/nix-nodenv/1.0/.mise-nix")
+cleans=1
+if ! can_clean; then
+  cleans=
+  echo "leaving out the cleanup: mise doesn't clean up a store on this file system"
+fi
+
+unknown() {
+  [[ $cleans ]] || return 0
+  clean --now
+  [[ $gc == *"mise doesn't know whether something uses $copy"* && $gc != *'`'* ]] || fail "it said: $gc"
+}
+
+echo "=== an installed tool whose copy lost its receipt and the name of its owner ==="
+for repair in "mise install --force nix:tfenv@1.0" "mise uninstall nix:tfenv@1.0"; do
+  copy=$(readlink "$tfenv/.mise-nix")
+  rm "$copy/.owner" "$copy/.mise-gc.json"
+  unknown
+  assert_succeed "test -x '$tfenv/bin/tfenv'"
+  assert_succeed "$repair"
+  [[ ! -e $copy ]] || fail "$copy is still there"
+  [[ $cleans ]] || continue
+  clean --now
+  [[ $gc != *stays* ]] || fail "it said: $gc"
+done
+
+[[ $cleans ]] || exit 0
 
 # The command in the last line that has one, as somebody would copy it.
 advice() {
   grep -o '`mise install [^`]*`' <<<"$gc" | tail -n 1 | tr -d '`'
 }
 
-echo "=== an installed tool ==="
-assert_succeed "mise uninstall nix:tfenv@1.0"
+echo "=== one that only lost its receipt ==="
+copy=$(readlink "$installs/nix-nodenv/1.0/.mise-nix")
 rm "$copy/.mise-gc.json"
 clean --now
 [[ $gc == *"nix:nodenv@1.0 stays"* ]] || fail "it said: $gc"
@@ -31,23 +56,6 @@ assert_succeed "$(advice)"
 clean --now
 [[ $gc != *stays* && $(copies) == 2 ]] || fail "$(copies) copies, it said: $gc"
 nodenv_works
-
-unknown() {
-  clean --now
-  [[ $gc == *"mise doesn't know whether something uses $copy"* && $gc != *'`'* ]] || fail "it said: $gc"
-}
-
-echo "=== one whose copy also lost the name of its owner ==="
-for repair in "mise install --force nix:tfenv@1.0" "mise uninstall nix:tfenv@1.0"; do
-  copy=$(readlink "$tfenv/.mise-nix")
-  rm "$copy/.owner" "$copy/.mise-gc.json"
-  unknown
-  assert_succeed "test -x '$tfenv/bin/tfenv'"
-  assert_succeed "$repair"
-  [[ ! -e $copy ]] || fail "$copy is still there"
-  clean --now
-  [[ $gc != *stays* ]] || fail "it said: $gc"
-done
 
 echo "=== one whose folder the user deleted, and then a part of the copy ==="
 assert_succeed "mise install"
@@ -62,3 +70,27 @@ assert_succeed "mise install"
 assert_succeed "test -x '$tfenv/bin/tfenv'"
 unknown
 nodenv_works
+
+echo "=== one in an install store that is behind a link ==="
+mkdir "$tmp/physical"
+ln -s physical "$tmp/linked"
+export MISE_INSTALL_LAYOUT=identity MISE_INSTALL_STORE_DIR="$tmp/linked"
+printf '[tools]\n"nix:tmuxifier" = "1.0"\n' >mise.toml
+lose_receipt() {
+  slot=$(mise where nix:tmuxifier@1.0)
+  [[ $slot == "$tmp/linked/"* ]] || fail "it is in $slot"
+  copy=$(readlink "$slot/.mise-nix")
+  rm "$copy/.mise-gc.json"
+  clean --now
+}
+assert_succeed "mise install"
+lose_receipt
+[[ $gc == *"nix:tmuxifier@1.0 stays"* ]] || fail "it said: $gc"
+[[ $(advice) == "mise install --force nix:tmuxifier@1.0" ]] || fail "it said: $gc"
+assert_succeed "$(advice)"
+clean --now
+[[ $gc != *tmuxifier* ]] || fail "it said: $gc"
+# Nothing says any more which tool it is.
+find "$installs" -type d -name identities -prune -exec mv {} "$tmp/identities" \;
+lose_receipt
+[[ $gc == *"mise doesn't know whether something uses $copy"* && $gc != *'`'* ]] || fail "it said: $gc"

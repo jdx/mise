@@ -1216,13 +1216,12 @@ pub(super) mod tests {
     /// A second Ctrl+C, or a slow end, stops mise's runtime while a thread still downloads.
     #[test]
     fn a_download_does_not_panic_when_the_runtime_ends() {
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/", server.local_addr().unwrap());
         let client = client().unwrap();
-        for has_head in [false, true] {
+        let check = |has_head: bool| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let request = client.get(format!("http://{}/", server.local_addr().unwrap()));
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let (result, ended) = std::sync::mpsc::channel();
-            let request = client.get(&url);
             runtime.spawn_blocking(move || {
                 let read = send(request).and_then(|mut body| body.read_to_end(&mut Vec::new()));
                 result.send(read.map_err(|err| format!("{err:?}")))
@@ -1233,17 +1232,23 @@ pub(super) mod tests {
                 let head = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart";
                 connection.write_all(head).unwrap();
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(100));
             runtime.shutdown_background();
-            // It waits as before, until the server ends it. A panic would drop the sender.
-            let waited = ended.recv_timeout(Duration::from_millis(300));
+            // It waits as before, until the server ends it. A panic would drop the sender, within
+            // the 50 ms that [unwanted] sleeps.
+            let waited = ended.recv_timeout(Duration::from_millis(150));
             assert_eq!(waited, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
             drop(connection);
             assert!(matches!(
                 ended.recv_timeout(Duration::from_secs(20)),
                 Ok(Err(_))
             ));
-        }
+        };
+        // At the same time, as each one waits for 250 ms.
+        std::thread::scope(|scope| {
+            scope.spawn(|| check(false));
+            check(true);
+        });
     }
 
     #[test]
