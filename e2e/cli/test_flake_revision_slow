@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+
+# `self.rev` exists only in a tree without changes. A prepared shell that asked for it has
+# to be evaluated again after a commit or an edit, also of a file that it doesn't read.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: a flake shell needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="$PWD/project"
+# The store path must stay short.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+
+mkdir project
+cd project || exit
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+commit() { git -c user.name=e2e -c user.email=e2e@example.invalid commit -qam "$1"; }
+shells=$(
+  cat <<'NIX'
+        plain = pkgs.mkShell { SAYS = "plain"; };
+        value = pkgs.mkShell { SAYS = self.rev or "none"; };
+        exists = pkgs.mkShell { SAYS = if self ? rev then "clean" else "changed"; };
+        names = pkgs.mkShell { SAYS = if builtins.elem "rev" (builtins.attrNames self.sourceInfo) then "clean" else "changed"; };
+NIX
+)
+awk -v shells="$shells" '{ print } /devShells\..* = \{/ { print shells }' flake.nix >../flake.nix
+cp ../flake.nix flake.nix
+echo one >README
+git add .
+commit shells
+
+prepare() {
+  for shell in plain value exists names; do
+    assert_succeed "MISE_FLAKE=.#$shell mise install"
+  done
+}
+# check REVISION STATE
+check() {
+  assert "MISE_FLAKE=.#plain mise x -- printenv SAYS" "plain"
+  assert "MISE_FLAKE=.#value mise x -- printenv SAYS" "$1"
+  assert "MISE_FLAKE=.#exists mise x -- printenv SAYS" "$2"
+  assert "MISE_FLAKE=.#names mise x -- printenv SAYS" "$2"
+}
+echo two >README
+prepare
+check none changed
+commit two
+check "$(git rev-parse HEAD)" clean
+prepare
+echo three >README
+check none changed
+
+# A shell that never asked is still used without an evaluation.
+assert_succeed "MISE_FLAKE=.#plain mise install"
+commit three
+assert_not_contains "MISE_DEBUG=1 MISE_FLAKE=.#plain mise x -- true 2>&1" "flake evaluation"
+assert_contains "MISE_DEBUG=1 MISE_FLAKE=.#value mise x -- true 2>&1" "flake evaluation"
