@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 
 use jdx_err::{Result, WrapErr};
 
+#[cfg(unix)]
+mod termux;
+
 /// The shell as written in config: an absolute path, or a bare name such as
 /// `fish` that is resolved to an executable when the shell is checked or applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,12 +135,27 @@ pub struct LoginShellStatus {
     pub current: String,
     /// Absolute path the request resolves to, if any
     pub resolved: Option<String>,
-    pub shell_listed: bool,
+    /// Whether `/etc/shells` has the shell. `None` where that file has no say,
+    /// as in Termux.
+    pub shell_listed: Option<bool>,
     pub state: LoginShellState,
 }
 
 pub fn is_available() -> bool {
+    #[cfg(unix)]
+    if termux::Termux::detect().is_some() {
+        return true;
+    }
     cfg!(unix) && mise_util::file::which("chsh").is_some()
+}
+
+/// The question to ask before [`apply`] changes the login shell to `shell`.
+pub fn prompt(shell: &str) -> String {
+    #[cfg(unix)]
+    if let Some(termux) = termux::Termux::detect() {
+        return termux.prompt(shell);
+    }
+    format!("login_shell: run `chsh -s {shell}`?")
 }
 
 pub fn unavailable_reason() -> String {
@@ -150,14 +168,18 @@ pub fn unavailable_reason() -> String {
 
 pub fn status(request: &LoginShellRequest) -> Result<LoginShellStatus> {
     let user = target_user()?;
+    #[cfg(unix)]
+    if let Some(termux) = termux::Termux::detect() {
+        return termux.status(request, user.name);
+    }
     let current = display_shell(user.shell);
     let resolved = request.resolve();
     let (shell_listed, state) = match &resolved {
         Some(shell) => {
             let listed = shell_is_listed(shell)?;
-            (listed, login_shell_state(&current, shell, listed))
+            (Some(listed), login_shell_state(&current, shell, listed))
         }
-        None => (false, LoginShellState::Unresolved),
+        None => (Some(false), LoginShellState::Unresolved),
     };
     Ok(LoginShellStatus {
         request: request.clone(),
@@ -183,19 +205,28 @@ fn login_shell_state(current: &str, requested: &str, shell_listed: bool) -> Logi
     }
 }
 
-pub fn apply(request: &LoginShellRequest, dry_run: bool) -> Result<()> {
-    let Some(shell) = request.resolve() else {
-        if dry_run {
-            miseprintln!(
-                "# login_shell: `{}` is not installed yet, its path is resolved after installation",
-                request.shell
-            );
-            return Ok(());
-        }
-        jdx_err::bail!(
-            "login_shell: could not find an executable named `{}`, leaving the login shell unchanged",
+/// [`apply`] for a name that no executable matches.
+fn apply_unresolved(request: &LoginShellRequest, dry_run: bool) -> Result<()> {
+    if dry_run {
+        miseprintln!(
+            "# login_shell: `{}` is not installed yet, its path is resolved after installation",
             request.shell
         );
+        return Ok(());
+    }
+    jdx_err::bail!(
+        "login_shell: could not find an executable named `{}`, leaving the login shell unchanged",
+        request.shell
+    );
+}
+
+pub fn apply(request: &LoginShellRequest, dry_run: bool) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(termux) = termux::Termux::detect() {
+        return termux.apply(request, dry_run);
+    }
+    let Some(shell) = request.resolve() else {
+        return apply_unresolved(request, dry_run);
     };
     let user = target_user()?;
     ensure_shell_listed(&shell, dry_run)?;

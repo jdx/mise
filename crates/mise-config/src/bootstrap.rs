@@ -586,7 +586,7 @@ pub fn merge_hook_commands(
 
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct BootstrapUserTomlConfig {
-    /// current user's desired login shell, applied with `chsh -s`; an absolute path or a bare shell name resolved after packages are installed; may be a template
+    /// current user's desired login shell, applied with `chsh -s`, or in Termux by linking `~/.termux/shell` to it; an absolute path or a bare shell name resolved after packages are installed; may be a template
     // The value is rendered and trimmed before the check, so the schema also takes
     // surrounding whitespace and a leading template; a relative path with a separator is rejected.
     #[serde(default)]
