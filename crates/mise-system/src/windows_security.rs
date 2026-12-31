@@ -388,12 +388,12 @@ impl AccessList {
         }
     }
 
-    /// Full access for this user that is not passed on, and the entries given as text.
+    /// The rights for this user, not passed on, and the entries, both given as text.
     #[cfg(test)]
-    pub(crate) fn of_user_and(entries: &str) -> Self {
+    pub(crate) fn of_user_and(rights: &str, entries: &str) -> Self {
         let Sid(user) = Sid::current_user().unwrap();
         Self {
-            sddl: format!("D:P(A;;FA;;;{user}){entries}"),
+            sddl: format!("D:P(A;;{rights};;;{user}){entries}"),
             protected: true,
         }
     }

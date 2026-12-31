@@ -577,6 +577,20 @@ fn a_tree_is_removed_whole_or_not_at_all() {
         change_needs_elevation(&removal, &now, &PlannedDirectories::default()).unwrap()
     };
     assert!(!refused());
+    // A run that is refused leaves the tree whole.
+    let assert_apply_removes_nothing = || {
+        let mut directory = declared_directory(&tree, None);
+        directory.state = ManagedState::Absent;
+        directory.recursive = true;
+        let directories = std::slice::from_mut(&mut directory);
+        crate::managed_files::inspect_requests(&mut [], directories).unwrap();
+        let error =
+            crate::managed_files::apply_labeled(&[], directories, "test", &[], false, true, true)
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("Run as administrator"), "{error}");
+        assert_eq!(names(&tree), ["first", "sub"]);
+    };
 
     // Rights to the directory are not enough to remove a file that only SYSTEM may open.
     let file = open_no_follow(&tree.join("first"), READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
@@ -585,6 +599,7 @@ fn a_tree_is_removed_whole_or_not_at_all() {
     assert_eq!(refused(), !is_elevated());
     if !is_elevated() {
         assert!(fs::remove_file(tree.join("first")).is_err());
+        assert_apply_removes_nothing();
         set(&acl()).unwrap();
         assert!(!refused());
     }
@@ -598,7 +613,9 @@ fn a_tree_is_removed_whole_or_not_at_all() {
     set(&system_only).unwrap();
     assert_eq!(refused(), !is_elevated());
     if !is_elevated() {
+        assert_apply_removes_nothing();
         set(&acl()).unwrap();
+        assert!(closed.join("file").exists());
         assert!(!refused());
     }
     drop(handle);
@@ -795,7 +812,7 @@ fn a_directory_that_would_shut_its_creator_out_is_not_created() {
     let passes_on = |entries: &str| {
         let security = DesiredSecurity {
             owner: None,
-            access: Some(AccessList::of_user_and(entries)),
+            access: Some(AccessList::of_user_and("FA", entries)),
         };
         set_security(&handle, &security).unwrap();
     };
@@ -955,4 +972,29 @@ fn one_run_fills_the_directory_that_replaces_a_link() {
     assert!(!fs::symlink_metadata(&top).unwrap().is_symlink());
     assert_eq!(fs::read_to_string(top.join("file")).unwrap(), "content");
     assert_eq!(names(&real), ["file"]);
+}
+
+#[test]
+fn every_open_asks_for_synchronize() {
+    if is_elevated() {
+        // Other tests turn on privileges that open everything.
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("file");
+    fs::write(&path, "").unwrap();
+    let file = open_no_follow(&path, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+    let may_open_with = |rights: &str, access| {
+        let security = DesiredSecurity {
+            owner: None,
+            access: Some(AccessList::of_user_and(rights, "")),
+        };
+        set_security(&file, &security).unwrap();
+        may_open(&path, access)
+    };
+    // Full access, and the same without `SYNCHRONIZE`
+    for access in [0, DELETE] {
+        assert!(may_open_with("0x1f01ff", access));
+        assert!(!may_open_with("0x0f01ff", access));
+    }
 }
