@@ -133,3 +133,65 @@ cat >foo/bar/baz/abc/123/package.json <<'JSON'
 {"name":"short-app","scripts":{"inferred":"echo inferred-build"}}
 JSON
 assert_contains 'MISE_EXPERIMENTAL=1 mise tasks info //123:inferred' 'node:short-app#inferred'
+
+# A path alias finds a task by every name the full path does: a file task without its script
+# extension, and a task's own aliases (#17981).
+mkdir -p files/mise-tasks/sub
+cat >mise.toml <<'TOML'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["files"]
+
+[monorepo.path_aliases]
+f = "files"
+TOML
+cat >files/mise.toml <<'TOML'
+[tasks.toml]
+alias = "t"
+run = 'echo toml-ran'
+
+[tasks.caller]
+depends = ["//f:hello", "//f:hi"]
+run = 'echo caller-ran'
+
+# `taken` is also an alias of `other`: the name wins, as it does under the full path.
+[tasks.other]
+alias = "taken"
+run = 'echo other-ran'
+
+[tasks.taken]
+run = 'echo taken-ran'
+
+[tasks."dotted.sh"]
+run = 'echo dotted-ran'
+TOML
+cat >files/mise-tasks/hello.sh <<'SH'
+#!/usr/bin/env bash
+echo hello-ran
+SH
+cat >files/mise-tasks/sub/ping.sh <<'SH'
+#!/usr/bin/env bash
+echo ping-ran
+SH
+cat >files/mise-tasks/say_hi.sh <<'SH'
+#!/usr/bin/env bash
+#MISE alias="hi"
+echo say-hi-ran
+SH
+chmod +x files/mise-tasks/hello.sh files/mise-tasks/sub/ping.sh files/mise-tasks/say_hi.sh
+
+for path in files f; do
+  assert "mise run //$path:hello" 'hello-ran'
+  assert "mise run //$path:hello.sh" 'hello-ran'
+  assert "mise run //$path:sub:ping" 'ping-ran'
+  assert "mise run //$path:say_hi" 'say-hi-ran'
+  assert "mise run //$path:hi" 'say-hi-ran'
+  assert "mise run //$path:t" 'toml-ran'
+  assert "mise run //$path:taken" 'taken-ran'
+  assert_contains "mise tasks info //$path:hello" '//files:hello'
+  # A TOML task keeps the name it declares.
+  assert_fail "mise run //$path:dotted" 'no task'
+done
+assert_contains 'mise run //f:caller' 'hello-ran'
+assert_contains 'mise run //f:caller' 'say-hi-ran'

@@ -4,7 +4,9 @@ use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::Tasks;
 use crate::file::display_path;
 use crate::task::task_file_providers::{OCI_INCLUDE_PREFIX, TaskFileArtifact, ZIP_INCLUDE_PREFIX};
-use crate::task::{RunEntry, Task, monorepo_scope};
+use crate::task::{
+    RunEntry, Task, extract_monorepo_path, is_workspace_project_task, monorepo_scope,
+};
 use crate::tera::contains_template_syntax;
 use crate::{dirs, env, file};
 use indexmap::{IndexMap, IndexSet};
@@ -517,31 +519,7 @@ impl Config {
             }
         }
         let path_aliases = self.monorepo_path_aliases()?;
-        for task in tasks.values_mut() {
-            let paths = std::iter::once(task.name.as_str())
-                .chain(task.aliases.iter().map(String::as_str))
-                .filter_map(|name| name.strip_prefix("//")?.split_once(':'))
-                .collect_vec();
-            let mut aliases = Vec::new();
-            for (path, name) in paths {
-                for (alias, target) in &path_aliases {
-                    let suffix = if path == target {
-                        Some("")
-                    } else {
-                        path.strip_prefix(target)
-                            .filter(|suffix| suffix.starts_with('/'))
-                    };
-                    if let Some(suffix) = suffix {
-                        aliases.push(format!("//{alias}{suffix}:{name}"));
-                    }
-                }
-            }
-            for alias in aliases {
-                if !task.aliases.contains(&alias) {
-                    task.aliases.push(alias);
-                }
-            }
-        }
+        add_path_aliases(&mut tasks, &path_aliases);
         let all_tasks = tasks.clone();
         for task in tasks.values_mut() {
             task.display_name = task.display_name(&all_tasks);
@@ -551,6 +529,48 @@ impl Config {
             visible: Arc::new(tasks),
             shadowed_package_tasks,
         })
+    }
+}
+
+/// Give each task under a `[monorepo.path_aliases]` target its names under the alias, for its own
+/// name and for its aliases.
+fn add_path_aliases(tasks: &mut BTreeMap<String, Task>, path_aliases: &BTreeMap<String, String>) {
+    if path_aliases.is_empty() {
+        return;
+    }
+    let mut added = Vec::new();
+    for (key, task) in tasks.iter() {
+        let task_path = extract_monorepo_path(&task.name);
+        // A bare alias belongs to the task's own project. Another task of that project may have
+        // it as its name, and a name wins over an alias (see `build_task_ref_map`).
+        let bare_aliases = task
+            .aliases
+            .iter()
+            .filter(|alias| !alias.starts_with("//") && !is_workspace_project_task(alias))
+            .filter_map(|alias| Some((task_path.as_deref()?, alias.as_str())))
+            .filter(|(path, alias)| !tasks.contains_key(&format!("//{path}:{alias}")));
+        let names = std::iter::once(&task.name)
+            .chain(&task.aliases)
+            .filter_map(|name| name.strip_prefix("//")?.split_once(':'))
+            .chain(bare_aliases);
+        for (path, name) in names {
+            for (alias, target) in path_aliases {
+                let Some(suffix) = path
+                    .strip_prefix(target.as_str())
+                    .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+                else {
+                    continue;
+                };
+                added.push((key.clone(), format!("//{alias}{suffix}:{name}")));
+            }
+        }
+    }
+    for (key, alias) in added {
+        if let Some(task) = tasks.get_mut(&key)
+            && !task.aliases.contains(&alias)
+        {
+            task.aliases.push(alias);
+        }
     }
 }
 

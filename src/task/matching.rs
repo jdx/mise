@@ -64,6 +64,15 @@ pub fn extract_monorepo_path(name: &str) -> Option<String> {
     })
 }
 
+/// Whether two monorepo names differ at most in their project path, like `//short:build.sh` and
+/// `//projects/long/path:build.sh`. As keys of one task, one is the other under a path alias.
+fn is_same_task_in_monorepo(a: &str, b: &str) -> bool {
+    fn task_part(name: &str) -> Option<&str> {
+        Some(name.strip_prefix("//")?.split_once(':')?.1)
+    }
+    task_part(a).is_some_and(|task| task_part(b) == Some(task))
+}
+
 /// Build a map of task names and aliases to task references
 /// For monorepo tasks, creates entries for both prefixed and unprefixed aliases
 /// e.g., task "//:format" with alias "fmt" creates both "//:fmt" and "fmt"
@@ -293,14 +302,15 @@ pub trait GetMatchingExt<T> {
 pub trait TaskMapEntry {
     /// Whether a pattern may give `key` without its script extension ([`strip_extension`]).
     ///
-    /// Only a file task's own name qualifies, so `build` finds `mise-tasks/build.sh`. A
-    /// TOML task's name and any alias are matched only as written.
+    /// Only a file task's own name qualifies, so `build` finds `mise-tasks/build.sh`, also
+    /// when `[monorepo.path_aliases]` shortens the project path in front of it. A TOML task's
+    /// name and any other alias are matched only as written.
     fn drops_script_extension(&self, key: &str) -> bool;
 }
 
 impl TaskMapEntry for Task {
     fn drops_script_extension(&self, key: &str) -> bool {
-        self.name_from_file && key == self.name
+        self.name_from_file && (key == self.name || is_same_task_in_monorepo(key, &self.name))
     }
 }
 
@@ -1018,6 +1028,17 @@ mod tests {
         assert_eq!(names(&pkg, "//pkg:lint.sh"), vec!["//pkg:lint.sh"]);
         assert_eq!(names(&pkg, "//pkg:build"), vec!["//pkg:build.sh"]);
         assert_eq!(names(&pkg, "//pkg:buil?"), vec!["//pkg:build.sh"]);
+
+        // Under a path alias (`p` for `pkg`) the same task answers to the same names. An alias
+        // that is not the task's own name keeps its extension.
+        let mut aliased = pkg.clone();
+        aliased.insert("//p:lint.sh".into(), toml_pkg_lint.clone());
+        aliased.insert("//p:build.sh".into(), file_pkg_build.clone());
+        aliased.insert("//p:other.sh".into(), file_pkg_build.clone());
+        assert_eq!(names(&aliased, "//p:build"), vec!["//pkg:build.sh"]);
+        assert_eq!(names(&aliased, "//p:buil?"), vec!["//pkg:build.sh"]);
+        assert!(names(&aliased, "//p:lint").is_empty());
+        assert!(names(&aliased, "//p:other").is_empty());
     }
 
     #[test]
