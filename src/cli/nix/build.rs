@@ -98,7 +98,7 @@ pub(super) struct Approvals {
     #[usage(long, value_name = "PIN", conflicts = ["no_build", "public_go_module", "go_vendor", "go_toolchain"])]
     allow_shallow_git: Vec<String>,
 
-    /// For local builds, allow this exact public Go module and version
+    /// For local builds, allow only this exact public Go module and version
     /// to be sent to proxy.golang.org for a missing gomod2nix input
     /// or a missing --go-vendor input (.mod and .zip files).
     /// Repeat for each public module and repeat the approvals offline.

@@ -102,6 +102,7 @@ workflows:
         - 'jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041'
         - 'jdx/workflows@70c416727cc1ecd495dfc01330b7c7a120ea0e03'
         - 'taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8'
+    '.github/workflows/runner-check.yml': []
     '.github/workflows/snapcraft-publish.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'

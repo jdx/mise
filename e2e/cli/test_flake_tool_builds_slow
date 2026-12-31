@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+
+# What `mise nix run` or `mise nix build` built is not built again for the project's flake
+# shell, and the other way round.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: a flake shell needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+mkdir project
+cd project
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+# Each program prints when it was built, and so does the library that both need.
+python3 - <<'PY'
+from pathlib import Path
+flake = Path("flake.nix")
+text = flake.read_text()
+start = "    in {\n"
+assert text.count(start) == 1
+text = text.replace(start, """
+      library = pkgs.runCommand "own-library" { } "echo library $(date +%s%N) >$out";
+      program = name: pkgs.runCommand "own-${name}" { meta.mainProgram = name; } ''
+        mkdir -p $out/bin
+        printf '#!%s\\necho ${name} %s\\nread -r line <%s\\necho "$line"\\n' \\
+          ${pkgs.runtimeShell} "$(date +%s%N)" ${library} >$out/bin/${name}
+        chmod +x $out/bin/${name}
+      '';
+    in {
+""")
+start = "        default = pkgs.hello;\n"
+assert text.count(start) == 1
+text = text.replace(start, start + """        first = program "first";
+        second = program "second";
+""")
+start = "default = pkgs.mkShell {\n"
+assert text.count(start) == 1
+text = text.replace(start, """default = pkgs.mkShell {
+          packages = [ (program "first") (program "second") ];
+        };
+        old = pkgs.mkShell {
+""")
+flake.write_text(text)
+PY
+echo first >notes
+git add .
+cat >mise.toml <<'TOML'
+[flake]
+shell = "default"
+TOML
+trusted=$PWD
+export MISE_TRUSTED_CONFIG_PATHS="$trusted"
+
+# run COMMAND...: its output, and what it says goes to ../log.
+run() { "$@" 2>../log || fail "$* failed: $(<../log)"; }
+# prints EXPECTED COMMAND...
+prints() {
+  local expected=$1 got
+  shift
+  got=$(run "$@")
+  [[ $got == "$expected" ]] || fail "$* printed '$got' instead of '$expected'"
+}
+in_shell() { mise x -- "$1" 2>../log || fail "$1 failed: $(<../log)"; }
+built() { grep -q "building $1 in the sandbox" ../log || fail "$1 not built: $(<../log)"; }
+not_built() { ! grep -q "in the sandbox" ../log || fail "built again: $(<../log)"; }
+
+# First the package, then the shell. The shell builds only what the package didn't need.
+first=$(run mise nix run .#first)
+built 2
+run mise install
+built 1
+prints "$first" mise x -- first
+second=$(in_shell second)
+
+# First the shell, then the package.
+prints "$second" mise nix run .#second
+not_built
+prints "$second" "$(run mise nix build .#second)/bin/second"
+
+# After an edit, too.
+echo edited >notes
+prints "$first" mise nix run .#first
+not_built
+
+# A changed file is not used, wherever it is.
+find "$MISE_NIX_ROOT/runtime/local" -path "*/builds/*-own-first/bin/first" >../files
+(($(wc -l <../files) > 1)) || fail "expected several copies: $(<../files)"
+while read -r file; do
+  chmod u+w "$(dirname "$file")" "$file"
+  sed -i.bak 's/echo first /echo bad /' "$file"
+  rm -f "$file.bak"
+done <../files
+echo again >notes
+new=$(run mise nix run .#first)
+built 1
+assert_contains "echo '$new'" "first "
+assert_not_contains "echo '$new'" "bad"
+[[ $(sed -n 1p <<<"$new") != $(sed -n 1p <<<"$first") ]] || fail "a changed file was used"
+assert "sed -n 2p <<<'$new'" "$(sed -n 2p <<<"$first")"
+
+# Everything on request.
+run mise install --force
+built 3
+forced=$(in_shell first)
+[[ $(sed -n 1p <<<"$forced") != $(sed -n 1p <<<"$new") ]] || fail "not built again: $forced"
+[[ $(sed -n 2p <<<"$forced") != $(sed -n 2p <<<"$new") ]] || fail "not built again: $forced"
+# A package keeps its own finished build until the next edit, and then has the new one.
+prints "$new" mise nix run .#first
+not_built
+echo forced >notes
+prints "$forced" mise nix run .#first
+not_built
+
+# Another derivation.
+sed -i.bak 's/echo library /echo changed /' flake.nix
+rm flake.nix.bak
+changed=$(run mise nix run .#first)
+assert_contains "echo '$changed'" "changed "
+built 2
+
+# Another project builds for itself.
+git add .
+git -c user.name=e2e -c user.email=e2e@example.invalid commit -qm all
+git clone -q . ../copy
+cd ../copy
+export MISE_TRUSTED_CONFIG_PATHS="$trusted:$PWD"
+run mise nix run .#first >/dev/null
+built 2
+
+# Nothing is built or taken where that is turned off, or without trust.
+cd ../project
+echo off >notes
+assert_fail "MISE_NIX_LOCAL_BUILDS=0 mise nix run .#second"
+export MISE_TRUSTED_CONFIG_PATHS=/nonexistent MISE_YES=0 MISE_STATE_DIR="$PWD/../untrusted"
+unset CI GITHUB_ACTIONS GITHUB_ACTION
+assert_fail_contains "mise nix run .#second </dev/null" "not trusted"

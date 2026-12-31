@@ -4355,14 +4355,14 @@ mod tests {
     fn removing_a_user_keeps_a_declared_group_of_the_same_name() {
         let mut absent = UserRequest::absent("example");
         absent.platform = Platform::Linux;
-        absent.inspection = present_user(450, &[]);
+        absent.inspection = present_user(4450, &[]);
         let step = |groups: &[GroupRequest]| {
             let mut actions = vec![absent.action().unwrap().unwrap()];
             keep_declared_groups(&mut actions, groups);
             actions.remove(0).linux_step()
         };
         let inspection = GroupInspection::Present {
-            gid: 450,
+            gid: 4450,
             desired_gid_owner: None,
         };
         let declared = group(Platform::Linux, None, inspection);

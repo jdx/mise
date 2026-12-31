@@ -114,6 +114,8 @@ fn main() -> ExitCode {
         return exit::status(code);
     }
     install_panic_hook();
+    // While this is the only thread, and before anything below can start a command.
+    mise_util::user_go::hand_on();
     if cli::Cli::exit_early_for_unchanged_hook_env(&early_args) {
         return ExitCode::SUCCESS;
     }

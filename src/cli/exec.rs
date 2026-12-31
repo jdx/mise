@@ -886,7 +886,9 @@ pub(crate) fn child_env_diff(
         final_env.remove(key);
     }
     final_env.extend(env.clone());
-    EnvDiff::from_final_env(pristine, &final_env).serialize()
+    let mut diff = EnvDiff::from_final_env(pristine, &final_env);
+    mise_util::user_go::note_removed(&mut diff, pristine, env_remove);
+    diff.serialize()
 }
 
 /// The temporary variable that carries `key`'s value to fish. A key that is granted now, or was

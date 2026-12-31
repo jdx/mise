@@ -13,6 +13,7 @@ use indexmap::IndexMap;
 use itertools::Itertools;
 use jdx_err::{Context, err};
 use mise_util::env::env_key_eq;
+use mise_util::user_go;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{Debug, Formatter};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,8 @@ pub(crate) use mise_util::env_value::EnvValue;
 
 mod file;
 mod module;
+#[cfg(nix_store)]
+pub(crate) use module::is_env_module_installed;
 pub use module::skipped_env_modules;
 mod path;
 pub mod prompt;
@@ -169,7 +172,7 @@ impl EnvDirectiveContext<'_> {
 ///
 /// The path such a `_.file` or `_.source` entry names is not fixed by the config that declares
 /// it. `{{cwd}}/.env` and `$PWD/.env` name a different file in every directory.
-fn is_templated(input: &str) -> bool {
+pub(crate) fn is_templated(input: &str) -> bool {
     is_templated_with(input, Settings::get().env_shell_expand)
 }
 
@@ -748,7 +751,7 @@ pub(crate) enum ToolsFilter {
 /// failing before the cleanup.
 pub(crate) const SKIP_TOOLS_ENV_ENV: &str = "__MISE_SKIP_TOOLS_ENV";
 
-static SKIP_TOOLS_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+pub(crate) static SKIP_TOOLS_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     std::env::var_os(SKIP_TOOLS_ENV_ENV).is_some_and(|v| !v.is_empty())
 });
 
@@ -920,6 +923,9 @@ impl EnvResults {
 
     /// Assign `key` over what the directives resolved to.
     pub(crate) fn assign_env(&mut self, key: String, value: String, source: PathBuf) {
+        if key == user_go::HANDED_ON {
+            return;
+        }
         if cfg!(windows) {
             for (name, entry) in self.env.iter_mut() {
                 if env_key_eq(name, &key) {
@@ -1566,6 +1572,9 @@ impl EnvResults {
                 r.env.insert(k, (v, source));
             }
         }
+        // Only mise sets it, and nothing may take it from the commands it starts.
+        r.env.shift_remove(user_go::HANDED_ON);
+        r.env_remove.remove(user_go::HANDED_ON);
         // trace!("resolve: paths: {:#?}", &paths);
         // trace!("resolve: ctx.env: {:#?}", &ctx.get("env"));
         Self::prepend_paths(&mut r.env_paths, &paths, normalize_path);
