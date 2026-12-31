@@ -2269,6 +2269,12 @@ impl Run {
                 .await?;
         }
 
+        // A task can prepare its flake shell while others write to the terminal.
+        #[cfg(nix_store)]
+        if num_tasks > 1 {
+            crate::backend::nix_flake::share_terminal();
+        }
+
         // Step 4: Create TaskExecutor after tool installation
         self.setup_executor()?;
         if let (Some(t), Some(executor)) = (&self.telemetry, &mut self.executor) {

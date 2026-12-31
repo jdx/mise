@@ -50,6 +50,13 @@ slow-timeout = { period = "1s", terminate-after = 3 }
 filter = 'package(mise) & test(backend::conda::repodata_tests::subdir_index_that_decompresses_to_too_much_fails)'
 slow-timeout = { period = "1s", terminate-after = 3 }
 
+# This test waits for the shell that keeps a Mac awake to give up on its input.
+# One second is the shortest time the `read -t` of the Bash in macOS takes, so
+# the test can never finish inside the one-second limit.
+[[profile.default.overrides]]
+filter = 'package(mise-system) & test(remote::tests::keeping_a_mac_awake_ends_without_lines)'
+slow-timeout = { period = "1s", terminate-after = 5 }
+
 # This test lets a health check time out, then waits 1.5s to prove the child the
 # check started (which writes a marker after 1s) was stopped with it. That wait
 # is the point of the test, so it runs past the ordinary ceiling by design.

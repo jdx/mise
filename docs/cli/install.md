@@ -32,6 +32,7 @@ default `~/.local/share/mise/installs/<TOOL>/<VERSION>`.
 - **`-f --force`** — Reinstall even if already installed
 
   With no TOOL arguments, reinstalls every configured tool.
+  It also builds the packages of a `[flake]` shell again that the binary caches don't have.
 - **`-j --jobs <JOBS>`** — How many tools to install in parallel; defaults to the `jobs` setting
 
   Values below 1 are treated as 1.

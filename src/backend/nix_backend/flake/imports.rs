@@ -1,6 +1,7 @@
 //! Only the explicit command line can allow a generated input. Shell
 //! setup, dependency builders and arbitrary download URLs stay disabled.
 use super::super::roots::NixRoot;
+use super::advice;
 use super::fetches::Fetches;
 use super::generation::{Entry, Origin};
 use super::runtime::Runtime;
@@ -8,7 +9,7 @@ use super::{Settings, SettingsExt, dirs, output, runtime};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{
     BuildDirs, BuildError, FetchedSources, FlakeClosure, LocalFlake, PlanOptions, RecordedPlan,
-    SandboxCheck, ShallowGitSources, check_sandbox,
+    SandboxCheck, ShallowGitSources,
 };
 use jdix_store::source::SourceSnapshot;
 use jdx_err::{Result, ensure, err};
@@ -67,7 +68,8 @@ impl<'a> Generator<'a> {
         let request = format!("{}^{name}", producer.drv_path);
         ensure!(
             approvals.contains(&request),
-            "evaluation requires {request}. Review the generator before allowing --build-import '{request}'"
+            "{}",
+            advice::unapproved(&request)
         );
 
         Ok(Self {
@@ -173,7 +175,7 @@ impl<'a> Generator<'a> {
             None
         } else {
             ensure!(
-                check_sandbox()? == SandboxCheck::Verified,
+                super::sandbox::check()? == SandboxCheck::Verified,
                 "could not verify the Linux build sandbox"
             );
             Some(lease.before_launch()?)
@@ -190,7 +192,7 @@ impl<'a> Generator<'a> {
         }
         let (source, receipt) = executed?;
         let work = work.keep();
-        entry.publish(&work, &receipt)?;
+        entry.publish(&work, &receipt, false)?;
         Ok((logical.to_owned(), source))
     }
 }

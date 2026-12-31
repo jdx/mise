@@ -1,6 +1,8 @@
 //! The source SRI is the artifact checksum. The record also binds the
 //! attribute, system, derivation, output, version and predicted main program.
-use super::super::{admission::admit, did_you_mean, flake::shown, hosted, install, nixpkgs};
+use super::super::{
+    admission::admit, did_you_mean, flake::shown, hosted, install, nixpkgs, status,
+};
 use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, target};
 use crate::backend::version_match::fuzzy_match_versions;
 use crate::ui::resolve_progress;
@@ -451,6 +453,7 @@ impl Tools {
         };
         self.share(&key, || {
             let _permit = admit();
+            let _evaluating = status::phase("evaluating nixpkgs");
             resolve_progress::status("evaluating nixpkgs");
             // Any license will do for a name in an error.
             let exists =
@@ -766,7 +769,7 @@ pub(super) async fn evaluate(
     let locked = locked.cloned();
     let has_version = version.is_some();
     let wanted = version.filter(|_| suggest).map(str::to_owned);
-    let selection = resolve_progress::spawn_blocking(move || -> Result<_> {
+    let select = move || -> Result<_> {
         let lookup = |source: &LargeSource<'_>| {
             static TOOLS: Tools = Tools::new();
             let selected = TOOLS.select(source, system, &attr)?;
@@ -804,8 +807,8 @@ pub(super) async fn evaluate(
             let url = nixpkgs::locked_source(pin)?.url();
             Ok((found, url))
         }
-    });
-    let ((found, named, instead), url) = super::answer(selection).await?;
+    };
+    let ((found, named, instead), url) = super::answer(status::spawn_lookup(select)).await?;
     let mut output = from_tool(found.tool, platform, version, url, instead.as_ref())?;
     output.unfree = found.unfree;
     output.named = named;

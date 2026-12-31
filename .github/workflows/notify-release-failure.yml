@@ -10,7 +10,6 @@ name: notify-release-failure
 on:
   workflow_run:
     workflows:
-      - cloudflare-deploy
       - copr-publish
       - docker
       - docs

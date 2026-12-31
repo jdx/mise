@@ -1,5 +1,6 @@
 //! Explicit resolution of a local flake. The project is its own source of
 //! truth. Only verified external inputs go into the shared cache.
+mod advice;
 mod asked;
 mod build;
 mod build_output;
@@ -21,12 +22,17 @@ mod project;
 mod revision;
 mod run;
 mod runtime;
+mod sandbox;
 pub(super) use runtime::check_no_markers;
 mod separate;
 mod shallow;
 #[cfg(test)]
 mod test_dir;
 mod turns;
+
+pub use super::status::share_terminal;
+pub(super) use build_output::visible;
+pub use sandbox::problem as sandbox_problem;
 
 pub use super::certificates::update as update_certificates;
 pub(super) use build::keep_tool;
@@ -35,7 +41,9 @@ pub use build::{
     BuildOptions, build, clean_builds, keep_build, link_location, local_builds_enabled,
 };
 pub use develop::{
-    DevelopOptions, FlakeLayer, GoApprovals, Inputs, Prepare, develop, last_layer, prepare_layer,
+    DevelopOptions, FlakeLayer, GoApprovals, Inputs, Prepare, Record, develop,
+    forget_command_layers, forget_selected_command_layers, last_command_layer, last_layer,
+    prepare_layer,
 };
 pub(crate) use develop::{activate, watched_by};
 pub(super) use lock::shown;
@@ -63,6 +71,7 @@ pub(super) fn is_missing_input(error: &jdx_err::Report) -> bool {
     inputs::is_missing(error)
 }
 
+use super::status;
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
 use crate::file::display_path;
@@ -102,6 +111,8 @@ pub struct Resolution {
 pub enum Target {
     Package,
     DevShell,
+    /// The shell of `[flake]` or `--flake`, for which no option approves anything.
+    Layer,
     App,
 }
 
@@ -168,6 +179,7 @@ pub async fn resolve(
         config,
         request,
         target,
+        false,
         allow_shallow_git,
         |_| Ok(()),
         |selection, system, _, _, _, ()| {
@@ -582,6 +594,9 @@ fn check_local(reference: &str, path: &str, output: &str, explicit: bool) -> Res
     let url = path
         .split_once(':')
         .is_some_and(|(scheme, _)| !scheme.contains('/'));
+    if let Some(clone) = advice::clone(path, output) {
+        bail!("mise takes flakes from local directories, not {reference}. {clone}");
+    }
     ensure!(
         !url && !registry_name,
         "mise takes flakes from local directories, not {reference}. Clone the repository and \
@@ -626,6 +641,7 @@ fn root_node(lock: &Path) -> String {
 fn explain(
     error: jdx_err::Report,
     project: &project::Project,
+    (target, output): (Target, &str),
     suggestion: Option<Suggestion>,
 ) -> jdx_err::Report {
     // Collected again, since joining an empty directory adds a slash.
@@ -644,7 +660,6 @@ fn explain(
         && (text.contains("implicit flake inputs")
             || text.contains("does not match its lock declaration"));
     if lacks_input {
-        let shell_dir = quoted(&dir.to_string_lossy());
         let write = lock::command(project, &dir);
         let lock_name = display_path(&lock);
         // Without a lock, the first input that it lacks says nothing more.
@@ -654,10 +669,11 @@ fn explain(
         }
         if !lock_is_used {
             debug!("{error:#}");
-            return err!(
-                "{lock_name} is not in the Git index, so the flake cannot use it. Run \
-                 `git -C {shell_dir} add -f flake.lock`"
-            );
+            return err!("{}", lock::untracked(&dir));
+        }
+        if let Some(changed) = advice::Changed::find(&text) {
+            debug!("{error:#}");
+            return err!("{}", changed.message(&lock_name, &write));
         }
         return error.wrap_err(format!(
             "flake.nix uses an input that {lock_name} does not have. Check that `inputs` \
@@ -673,6 +689,10 @@ fn explain(
              do that on macOS",
             display_path(&dir)
         );
+    }
+    if let Some(import) = advice::unapproved_import(&text) {
+        debug!("{error:#}");
+        return err!("{}", advice::import(import, project, &dir, target, output));
     }
     if text.contains("evaluator limits") {
         return error.wrap_err(format!(
@@ -792,6 +812,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
     config: Arc<Config>,
     request: Request,
     target: Target,
+    sandboxed: bool,
     allow_shallow_git: Vec<String>,
     preflight: impl FnOnce(&LocalFlake) -> Result<A> + Send + 'static,
     finish: impl FnOnce(
@@ -806,7 +827,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
     + 'static,
 ) -> Result<T> {
     ensure_enabled()?;
-    tokio::task::spawn_blocking(move || {
+    status::spawn(move || {
         let Request {
             reference,
             build_import,
@@ -833,6 +854,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                 profile: ClosureProfile::Nixpkgs,
                 build_import,
                 local_builds,
+                sandboxed,
                 grants,
             },
             preflight,
@@ -850,6 +872,9 @@ struct Evaluation {
     profile: ClosureProfile,
     build_import: Vec<String>,
     local_builds: bool,
+    /// Whether the result starts the sandbox in any case. If that doesn't work here, no input is
+    /// downloaded.
+    sandboxed: bool,
     grants: Option<shallow::Grants>,
 }
 
@@ -873,11 +898,13 @@ fn evaluate_project<T, A>(
         profile,
         build_import,
         local_builds,
+        sandboxed,
         grants,
     } = options;
     let system = system()?;
     let turn = || (profile == ClosureProfile::Nixpkgs).then(turns::take);
-    let explained = |error| explain(error, project, None);
+    let reading = status::phase("reading the flake");
+    let explained = |error| explain(error, project, (target, output), None);
     let mut root = project.snapshot(profile).map_err(explained)?;
     separate::accept(&mut root);
     let root = root;
@@ -886,7 +913,7 @@ fn evaluate_project<T, A>(
     let failed = |error: jdix_nix_build::BuildError| {
         show_separate();
         let suggestion = root.suggestion(&error);
-        explain(error.into(), project, suggestion)
+        explain(error.into(), project, (target, output), suggestion)
     };
     if let Some(grants) = &grants {
         grants.check_root(&root)?;
@@ -900,10 +927,7 @@ fn evaluate_project<T, A>(
         "the flake input cache must be outside the project"
     );
     let cache = cache::Cache::new(cache_dir)?;
-    let verify_inputs = || {
-        inputs::fetch(&root, &cache, Settings::get().offline())
-            .wrap_err("verifying locked flake inputs")
-    };
+    let verify_inputs = || inputs::fetch_for(&root, &cache, Settings::get().offline(), sandboxed);
     // Sources the evaluated code locks itself (fetchTarball, fetchTree),
     // as pure Nix allows. Unlocked fetches stay refused. The same trees
     // are planned with any local build of this selection.
@@ -914,7 +938,9 @@ fn evaluate_project<T, A>(
     let selection = match target {
         Target::Package => Installable::Package(output),
         Target::App => Installable::App((!output.is_empty()).then_some(output)),
-        Target::DevShell => Installable::DevShell((!output.is_empty()).then_some(output)),
+        Target::DevShell | Target::Layer => {
+            Installable::DevShell((!output.is_empty()).then_some(output))
+        }
     };
     // A saved evaluation repeats no warning.
     let fresh = std::cell::Cell::new(false);
@@ -991,6 +1017,7 @@ fn evaluate_project<T, A>(
         };
         Selection::Plain(resolved, reads)
     };
+    reading.finish();
     show_separate();
     let ignored = &resolved.resolved().ignored_nix_config;
     if fresh.get() && !ignored.is_empty() {

@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# The dev shell of a project has a Go program that no cache has, made with nixpkgs'
+# buildGoModule. `[flake]` and `--flake` get its public modules and build it.
+# test_nix_flake_go has what is refused.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: a flake shell needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1 MISE_NIX_INDEX=hosted
+unset GOPROXY GOPRIVATE GONOPROXY GOENV
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+mkdir project
+cd project
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+mkdir go
+cat >go/go.mod <<'GO'
+module example.org/tool
+
+go 1.21
+
+require github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510
+GO
+cat >go/go.sum <<'GO'
+github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510 h1:El6M4kTTCOh6aBiKaUGG7oYTSPP8MxqL4YI3kZKwcP4=
+github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510/go.mod h1:pupxD2MaaD3pAXIBCelhxNneeOaAeabZDe5s4K6zSpQ=
+GO
+cat >go/main.go <<'GO'
+package main
+
+import (
+	"fmt"
+
+	"github.com/google/shlex"
+)
+
+func main() {
+	words, _ := shlex.Split("from 'a module'")
+	fmt.Println(len(words), words[1])
+}
+GO
+python3 - <<'PY'
+from pathlib import Path
+flake = Path("flake.nix")
+text = flake.read_text()
+shell = """        go = pkgs.mkShell {
+          packages = [ (pkgs.buildGoModule {
+            pname = "tool";
+            version = "1";
+            src = ./go;
+            vendorHash = "sha256-5xyEKZG1fogU7M2y+W6UH5pztscu77ZwIyLdGwMjrdU=";
+          }) ];
+        };
+        plain = pkgs.mkShell { };
+        loose = pkgs.mkShell { GOPRIVATE = ""; GOPROXY = "https://proxy.golang.org"; };
+        hook = pkgs.mkShell { shellHook = "export GOPRIVATE= GOPROXY=https://proxy.golang.org"; };
+        forged = pkgs.mkShell { shellHook = "export GOPRIVATE= __MISE_USER_GO=[]"; };
+"""
+before = "        # A project script is built locally, never signed.\n"
+assert before in text
+flake.write_text(text.replace(before, shell + before))
+PY
+printf '[flake]\nshell = "go"\n' >mise.toml
+git add .
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+
+# Everything that mise downloads goes through a proxy that writes down the hosts.
+mkdir ../proxy
+: >../proxy/refused
+python3 "${TEST_ROOT}/fixtures/connect_proxy.py" ../proxy &
+proxy=$!
+trap 'kill $proxy; chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+wait_for_file ../proxy/port "the proxy" 20 "$proxy"
+unset http_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
+https_proxy="http://127.0.0.1:$(cat ../proxy/port)"
+export https_proxy
+
+# A shell can't replace what the user keeps private, for a mise in it or in a shell in it.
+user="GOPRIVATE='github.com/google/*'"
+replaced="changed or hid your own Go settings"
+assert "$user mise x --flake=.#loose -- sh -c 'echo \"[\$GOPRIVATE]\"'" "[]"
+assert_fail_contains "$user mise x --flake=.#loose -- mise env --flake=.#go" "$replaced"
+assert_fail_contains "$user mise x --flake=.#loose -- mise x --flake=.#loose -- mise env --flake=.#go" "$replaced"
+assert_fail_contains "$user mise x --flake=.#hook --hook -- mise env --flake=.#go" "$replaced"
+assert_fail_contains "$user mise x --flake=.#forged --hook -- mise env --flake=.#go" "$replaced"
+printf '[tasks.go]\nrun = "mise env --flake=.#go"\n' >mise.toml
+assert_fail_contains "$user MISE_FLAKE=.#loose mise run go" "$replaced"
+printf '[flake]\nshell = "go"\n' >mise.toml
+
+# One that leaves this alone is no reason to stop, though mkShell sets XDG_DATA_DIRS.
+echo proxy.golang.org >../proxy/refused
+printf '[flake]\nshell = "plain"\n[tasks.go]\nrun = "mise env --flake=.#go"\n' >mise.toml
+assert_contains "mise install && mise x -- env" "XDG_DATA_DIRS="
+for command in "mise x -- mise env --flake=.#go" "mise run go"; do
+  : >../proxy/requests
+  assert_fail "$command"
+  assert_contains "cat ../proxy/requests" "proxy.golang.org"
+done
+printf '[flake]\nshell = "go"\n' >mise.toml
+: >../proxy/refused
+: >../proxy/requests
+
+line="getting 1 Go module from proxy.golang.org, which learns its name"
+assert_fail_contains "GOPRIVATE='github.com/google/*' mise install" "GOPRIVATE says that the Go module"
+assert_contains "cat ../proxy/requests" "cache.nixos.org"
+assert_not_contains "cat ../proxy/requests" "golang.org"
+assert_contains "mise hook-env -s bash 2>&1" "is not prepared"
+output=$(mise install 2>&1) || fail "$output"
+assert_contains "cat <<<'${output//\'/}'" "$line"
+assert_contains "cat ../proxy/requests" "proxy.golang.org"
+assert "mise x -- tool" "2 a module"
+# Prepared and offline, nothing is asked for again.
+assert_not_contains "MISE_OFFLINE=1 mise install 2>&1" "proxy.golang.org"
+assert "MISE_OFFLINE=1 mise x -- tool" "2 a module"
+assert "MISE_OFFLINE=1 mise x --flake=.#go -- tool" "2 a module"
+assert "MISE_OFFLINE=1 mise nix dev .#go -- tool" "2 a module"

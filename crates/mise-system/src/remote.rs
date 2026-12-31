@@ -740,14 +740,12 @@ async fn run_inner(
     };
     info!("bootstrap remote {} ({})", host.name, host.destination());
     let mut staging = None;
+    // outlives the run, so a Mac stays awake until its staging is removed too
+    let mut awake = None;
     let result = interruptible(async {
-        let path = session
-            .output_async(&["sh", "-c", staging_creation_script()])
-            .await?
-            .trim()
-            .to_string();
-        validate_staging_path(&path)?;
-        staging = Some(path);
+        let created = create_staging(&session).await?;
+        staging = Some(created.path);
+        awake = created.awake;
         run_staged(
             &session,
             &tar,
@@ -763,7 +761,9 @@ async fn run_inner(
         .await
     })
     .await;
-    finish_session(&session, staging.as_deref(), options.keep_staging, result).await
+    let result = finish_session(&session, staging.as_deref(), options.keep_staging, result).await;
+    drop(awake);
+    result
 }
 
 // Cleanup deliberately lives outside the interruptible future. Two bounded
@@ -835,6 +835,65 @@ esac
 case "$staging" in /tmp/mise-bootstrap.?*) rmdir "$staging" 2>/dev/null || true ;; esac
 printf 'mktemp returned an unsafe staging path: %s\n' "$staging" >&2
 exit 1"#
+}
+
+/// A new staging directory on a host.
+pub(crate) struct Staging {
+    pub(crate) path: String,
+    /// Keeps a macOS host awake until it is dropped
+    pub(crate) awake: Option<KeepAwake>,
+}
+
+/// Create the staging directory of a run that applies to the host, or previews
+/// that, and keep the host awake from then on if it is a Mac. The host names
+/// its OS in the same command, so no other host is asked anything more.
+pub(crate) async fn create_staging(session: &SshSession<'_>) -> Result<Staging> {
+    let script = format!(
+        "set -eu\nuname -s 2>/dev/null || echo\n{}",
+        staging_creation_script()
+    );
+    let output = session.output_async(&["sh", "-c", &script]).await?;
+    let (macos, path) = parse_staging(&output);
+    let path = path.to_string();
+    validate_staging_path(&path)?;
+    let awake = macos.then(|| session.keep_awake()).flatten();
+    Ok(Staging { path, awake })
+}
+
+/// Whether the host is a Mac, and its staging directory: the last two lines of
+/// the output, after whatever the login shell's startup files print.
+fn parse_staging(output: &str) -> (bool, &str) {
+    let mut lines = output.trim().lines().rev().map(str::trim);
+    let path = lines.next().unwrap_or_default();
+    (lines.next() == Some("Darwin"), path)
+}
+
+/// Holds off idle sleep (`-i`, and `-s` on AC power) while its input keeps
+/// sending lines. sshd ends the input when the session does. A connection that
+/// broke without the host noticing sends nothing more, which ends it as well.
+/// Bash is named by its path because macOS always has it and `read -t` is not
+/// in POSIX.
+const KEEP_AWAKE_ARGV: &[&str] = &[
+    "caffeinate",
+    "-i",
+    "-s",
+    "/bin/bash",
+    "-c",
+    "while IFS= read -r -t 120 _; do :; done",
+];
+
+/// Time between the lines [`KEEP_AWAKE_ARGV`] waits for, well below its limit.
+const KEEP_AWAKE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A session that keeps a Mac awake. Dropping it ends the session.
+pub(crate) struct KeepAwake(tokio::task::JoinHandle<()>);
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        // drops the task's `ssh`, which is killed, and with it the input of
+        // the command on the host
+        self.0.abort();
+    }
 }
 
 /// How the bootstrap on the host gets root.
@@ -3292,6 +3351,41 @@ impl SshSession<'_> {
         Ok(())
     }
 
+    /// Keep the host, a Mac, from idling to sleep until the returned guard is
+    /// dropped. A laptop on battery would otherwise leave the network in the
+    /// middle of a long step. This is best effort: a failure is only logged.
+    ///
+    /// The child is spawned here, not in the task: on macOS a pipe is not
+    /// closed on exec until just after it is made, so a process spawned at the
+    /// same time as another command could keep that command's output open, and
+    /// this one lasts as long as the run.
+    fn keep_awake(&self) -> Option<KeepAwake> {
+        let mut command = tokio::process::Command::new(&self.ssh);
+        command
+            // it must not ask for anything where the control connection of the
+            // run cannot be shared
+            .args(["-o", "BatchMode=yes"])
+            .args(self.args(false, KEEP_AWAKE_ARGV))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let name = self.host.name.clone();
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                debug!("{name}: could not keep the Mac awake: {error}");
+                return None;
+            }
+        };
+        Some(KeepAwake(tokio::spawn(async move {
+            match hold(child, KEEP_AWAKE_INTERVAL).await {
+                Ok(status) => debug!("{name}: keeping the Mac awake ended early: {status}"),
+                Err(error) => debug!("{name}: could not keep the Mac awake: {error}"),
+            }
+        })))
+    }
+
     /// `ssh` for a request to the control connection at `control`.
     fn control_command(&self, control: &Path) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.ssh);
@@ -3600,6 +3694,24 @@ impl SshSession<'_> {
                 "SSH control connection for {} did not confirm closure (failed or timed out)",
                 self.host.name
             );
+        }
+    }
+}
+
+/// Write a line to `child` every `interval`, until it exits.
+async fn hold(
+    mut child: tokio::process::Child,
+    interval: std::time::Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    loop {
+        tokio::select! {
+            status = child.wait() => return status,
+            () = tokio::time::sleep(interval) => {
+                // a failed write means it is exiting, which the next wait sees
+                let _ = stdin.write_all(b"\n").await;
+            }
         }
     }
 }
@@ -4417,6 +4529,70 @@ mod tests {
         assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
         let own = tempfile::NamedTempFile::new()?;
         assert_eq!(metadata.uid(), own.as_file().metadata()?.uid());
+        Ok(())
+    }
+
+    /// Whatever ends the connection ends the input, and `caffeinate` with it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keeping_a_mac_awake_ends_with_its_input() -> Result<()> {
+        let mut child = std::process::Command::new(KEEP_AWAKE_ARGV[0])
+            .args(&KEEP_AWAKE_ARGV[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, b"\n")?;
+        assert!(child.try_wait()?.is_none());
+        drop(stdin);
+        // the shell holds stdout too, so its end means neither is left
+        let output = child.wait_with_output()?;
+        assert!(output.status.success());
+        Ok(())
+    }
+
+    /// An input that stays open but sends nothing, as after a connection broke
+    /// unnoticed, ends it too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keeping_a_mac_awake_ends_without_lines() -> Result<()> {
+        let mut argv = KEEP_AWAKE_ARGV.to_vec();
+        let script = argv.pop().unwrap().replace("-t 120", "-t 1");
+        let mut child = std::process::Command::new(argv[0])
+            .args(&argv[1..])
+            .arg(&script)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let stdin = child.stdin.take();
+        assert!(child.wait()?.success());
+        drop(stdin);
+        Ok(())
+    }
+
+    #[test]
+    fn staging_output_names_the_os_and_the_directory() {
+        let path = "/tmp/mise-bootstrap.x";
+        assert_eq!(parse_staging(&format!("Darwin\n{path}\n")), (true, path));
+        assert_eq!(
+            parse_staging(&format!("welcome\nDarwin\n{path}\n")),
+            (true, path)
+        );
+        assert_eq!(parse_staging(&format!("Linux\n{path}\n")), (false, path));
+        assert_eq!(parse_staging(&format!("{path}\n")), (false, path));
+        assert_eq!(parse_staging(""), (false, ""));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hold_keeps_sending_lines() -> Result<()> {
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", "read -r a && read -r b && read -r c"])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        // it exits by itself only after three lines
+        let status = hold(child, std::time::Duration::from_millis(10)).await?;
+        assert!(status.success());
         Ok(())
     }
 

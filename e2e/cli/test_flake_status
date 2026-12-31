@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# Work on a flake that takes a while shows in a terminal what it does, on one line that is gone
+# before anything else is shown. The flake fetches a file that this test holds back, so that
+# the evaluation lasts until the line was seen.
+
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64 | linux-arm64 | macos-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+require_cmd python3
+# Only debug builds serve https://fixture.invalid. Release runs skip.
+if [[ "$(mise --version)" != *-DEBUG* ]]; then
+  echo "skipping: the fetch fixture needs a debug build of mise"
+  exit 0
+fi
+mkdir fixtures project
+cd project
+export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="$PWD"
+export CI=0 MISE_COLOR=0 MISE_DEBUG=0 MISE_TRACE=0 MISE_LOG_LEVEL=info MISE_FORCE_PROGRESS=0
+export MISE_NIX_FETCH_FIXTURES="$PWD/../fixtures"
+printf '{"nodes":{"root":{}},"root":"root","version":7}' >flake.lock
+
+python3 - <<'PY'
+import base64, fcntl, hashlib, os, pty, re, select, signal, struct, subprocess, termios, time
+
+fifo = "../fixtures/slow"
+os.mkfifo(fifo)
+content = b'"value"'
+digest = base64.b64encode(hashlib.sha256(content).digest()).decode()
+flake = '''{ outputs = { self }: {
+  packages = builtins.listToAttrs (map (system: {
+    name = system;
+    value.default = derivation {
+      inherit system;
+      name = import (builtins.fetchurl { url = "https://fixture.invalid/slow"; sha256 = "sha256-%s"; });
+      builder = "/never-built";
+    };
+  }) [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ]);
+}; }
+'''
+open("flake.nix", "w").write(flake % digest)
+LABEL = "evaluating the default package"
+WAITING = "waiting for another mise process"
+
+# A nixpkgs in which looking up a tool takes much longer than this test.
+module = """{ system, ... }: let
+  numbers = builtins.genList (n: n);
+  text = builtins.foldl' (text: _: text + text) "0123456789abcdef" (numbers 14);
+  search = _: builtins.stringLength (builtins.replaceStrings [ "zz" "yy" "xx" ] [ "a" "b" "c" ] text);
+in {
+  slow = derivation { inherit system; name = "slow"; builder = "/unused"; } // {
+    meta.mainProgram = "slow";
+    version = builtins.foldl' (version: n: builtins.seq (search n) version) "1.0.0" (numbers 100000);
+  };
+}"""
+nar = b""
+for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name", "default.nix",
+              "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
+    data = token.encode()
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+open("../nixpkgs.nar", "wb").write(nar)
+NIXPKGS = {
+    "MISE_OFFLINE": "1",
+    "MISE_NIX_INDEX": "nixpkgs",
+    "MISE_NIXPKGS_NAR": os.path.abspath("../nixpkgs.nar"),
+    "MISE_NIXPKGS_NAR_HASH": "sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode(),
+}
+HEIGHT, WIDTH = 40, 120
+ESCAPE = re.compile(r"\x1b\[([0-9;?]*)([a-zA-Z])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[=>78]")
+
+
+def screen(text):
+    """What is on the terminal in the end."""
+    rows = [[" "] * WIDTH for _ in range(1000)]
+    x = y = at = 0
+    while at < len(text):
+        if found := ESCAPE.match(text, at):
+            at = found.end()
+            number, kind = found.group(1) or "", found.group(2)
+            count = int(number) if number.isdigit() else 1
+            if kind == "A":
+                y = max(0, y - count)
+            elif kind == "B":
+                y += count
+            elif kind == "G":
+                x = count - 1
+            elif kind == "K":
+                start, end = {"": (x, WIDTH), "0": (x, WIDTH), "1": (0, x + 1), "2": (0, WIDTH)}[number]
+                rows[y][start:end] = [" "] * (end - start)
+            elif kind == "J":
+                rows[y][x:] = [" "] * (WIDTH - x)
+                rows[y + 1:] = [[" "] * WIDTH for _ in rows[y + 1:]]
+            continue
+        char = text[at]
+        at += 1
+        if char == "\n":
+            y += 1
+        elif char == "\r":
+            x = 0
+        elif char >= " ":
+            if x == WIDTH:
+                x, y = 0, y + 1
+            rows[y][x] = char
+            x += 1
+    return "\n".join("".join(row).rstrip() for row in rows).strip()
+
+
+def run(name, *flags, tty=True, answer=content, interrupt=False, lookup=False, label=LABEL, command=("nix", "eval", "path:.")):
+    """Hold the file back until the line shows, or for a while if it must not. Or look up a tool."""
+    env = dict(os.environ, MISE_CACHE_DIR=os.path.abspath(f"../cache-{name}"))
+    read, write = pty.openpty() if tty else os.pipe()
+    if tty:
+        fcntl.ioctl(write, termios.TIOCSWINSZ, struct.pack("HHHH", HEIGHT, WIDTH, 0, 0))
+    command = ["mise", *flags, *command]
+    pipe = None
+    if lookup:
+        command, label = ["mise", "latest", "nix:slow"], "evaluating nixpkgs"
+        env.update(NIXPKGS)
+    proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=write, env=env)
+    os.close(write)
+    errors, answered, released, opened = b"", False, False, None
+    deadline = time.monotonic() + 60
+    try:
+        while time.monotonic() < deadline:
+            if select.select([read], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(read, 65536)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    break
+                errors += chunk
+            if answered:
+                continue
+            # An update doesn't read the file.
+            if opened is None and (lookup or "update" in command):
+                opened = time.monotonic()
+            elif opened is None:
+                try:
+                    # This fails until mise has opened the file.
+                    pipe = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    opened = time.monotonic()
+                except OSError:
+                    continue
+            if label == WAITING and pipe is not None and not released:
+                os.write(pipe, answer)
+                os.close(pipe)
+                released, pipe = True, None
+            if label.encode() in errors or time.monotonic() - opened > (1.5 if label == LABEL else 30):
+                answered = True
+                if interrupt:
+                    proc.send_signal(signal.SIGINT)
+                else:
+                    os.write(pipe, answer)
+                    os.close(pipe)
+        code = proc.wait(timeout=10)
+        if interrupt and pipe is not None:
+            os.close(pipe)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(read)
+    assert opened is not None, errors
+    return code, proc.stdout.read().decode(), errors.decode(errors="replace")
+
+
+code, out, errors = run("terminal")
+assert code == 0 and "value" in out, (code, out, errors)
+assert LABEL in errors, errors
+assert LABEL not in out, out
+assert screen(errors) == "", repr(errors)
+
+# An error stands alone, too.
+code, out, errors = run("error", answer=b'"another"')
+assert code != 0 and LABEL in errors, (code, errors)
+assert "SHA-256" in screen(errors) and LABEL + " " not in screen(errors), screen(errors)
+
+# Another mise process that removes the Nix packages keeps others waiting until it is done.
+data = os.environ["MISE_DATA_DIR"]
+os.makedirs(data, exist_ok=True)
+other = os.open(data, os.O_RDONLY)
+fcntl.flock(other, fcntl.LOCK_EX)
+code, out, errors = run("other", interrupt=True, label=WAITING, command=("nix", "build", "path:."))
+os.close(other)
+assert code == 130 and WAITING in errors, (code, errors)
+assert screen(errors) == "", screen(errors)
+
+# So does one that changes the flake.lock.
+other = os.open(".", os.O_RDONLY)
+fcntl.flock(other, fcntl.LOCK_EX)
+code, out, errors = run("lock", interrupt=True, label=WAITING, command=("nix", "update"))
+os.close(other)
+assert code == 130 and WAITING in errors, (code, errors)
+assert screen(errors) == "", screen(errors)
+
+code, out, errors = run("interrupt", interrupt=True)
+assert code == 130 and LABEL in errors, (code, errors)
+assert LABEL not in screen(errors), screen(errors)
+
+# mise doesn't wait for the lookup, which goes on until mise exits.
+code, out, errors = run("lookup", interrupt=True, lookup=True)
+assert code == 130 and "evaluating nixpkgs" in errors, (code, errors)
+assert screen(errors) == "", screen(errors)
+
+# Tasks that one task starts at the same time write to the terminal, so there is no line while
+# one of them prepares the shell of its folder.
+os.mkdir("sub")
+open("sub/flake.nix", "w").write(open("flake.nix").read().replace("packages = ", "devShells = "))
+open("sub/flake.lock", "w").write(open("flake.lock").read())
+open("sub/mise.toml", "w").write('[flake]\nshell = "default"\n[tasks.wait]\nrun = "true"\n')
+open("mise.toml", "w").write("""monorepo_root = true
+[monorepo]
+config_roots = ["sub"]
+[tasks]
+both.run = [{ tasks = ["//sub:wait", "//:write"] }]
+write = "echo written"
+""")
+_, _, errors = run("group", command=("run", "//:both"))
+assert "evaluating dev shell" not in errors, errors
+os.remove("mise.toml")
+
+# No line without a terminal, unless it takes long, nor if the user wants none.
+assert run("pipe", tty=False)[2] == ""
+assert run("quiet", "--quiet")[2] == ""
+assert run("silent", "--silent")[2] == ""
+os.environ["CI"] = "1"
+assert run("ci")[2] == ""
+PY

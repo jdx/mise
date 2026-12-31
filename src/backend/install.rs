@@ -594,7 +594,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         };
         // The store can disappear after the initial health check, including
         // during an always-run hook. Recheck under the same lock as a fresh install.
-        let completion = block_on_lock(|| backend.lock_install_publication())?;
+        let completion = block_on_lock(|| backend.lock_install_publication(Some(&ctx.pr)))?;
         if completion.is_some() {
             backend.verify_install(&ctx, &tv).await?;
         }
@@ -728,7 +728,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         }
         restored.is_ok()
     };
-    let publication = block_on_lock(|| backend.lock_install_publication())?;
+    let publication = block_on_lock(|| backend.lock_install_publication(Some(&ctx.pr)))?;
     if let Err(e) = backend.create_install_dirs(&tv) {
         if restore_kept_symlink(&tv) {
             backend.settle_restored_install(&ctx, &tv).await;
@@ -820,7 +820,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     let finished = match backend
         .finish_install_changes(&ctx, &tv)
         .await
-        .and_then(|()| block_on_lock(|| backend.lock_install_publication()))
+        .and_then(|()| block_on_lock(|| backend.lock_install_publication(Some(&ctx.pr))))
     {
         Ok(guard) => {
             _completion = guard;

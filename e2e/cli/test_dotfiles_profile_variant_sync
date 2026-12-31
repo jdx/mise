@@ -99,7 +99,13 @@ echo fourth-machine >"$fourth/.work"
 assert_fail "d -E work dot pull --yes"
 # a keep-local choice withdrawn for the repository's version
 assert_fail "d -E work dot pull --keep-local $fourth/.work" "keeps this machine's version once it is saved"
-assert_succeed "d -E work dot pull --take-remote $fourth/.work"
+# only other machines have saved this path: a file history can never save is not
+# replaced, any other is, with a warning
+head -c 17000000 /dev/zero >"$fourth/.work"
+assert_fail "d -E work dot pull --take-remote $fourth/.work" "could not save this machine's version of ~/.work before replacing it"
+assert "wc -c <$fourth/.work | tr -d ' '" "17000000"
+echo fourth-machine >"$fourth/.work"
+assert_contains "d -E work dot pull --take-remote $fourth/.work 2>&1" "this machine's version of ~/.work is not saved, so \`mise dot undo\` cannot bring it back"
 assert "cat $fourth/.work" "third-machine"
 assert_succeed "d -E work dot save"
 assert_succeed "d -E work dot sync"

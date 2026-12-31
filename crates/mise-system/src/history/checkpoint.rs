@@ -1583,12 +1583,25 @@ fn observe_held(
     streams: super::held::Streams,
     parent: Option<&str>,
 ) -> Result<()> {
-    held.observe(streams.held, |stream| {
-        Ok(parent
-            .map(|head| repo.object_at(head, stream))
-            .transpose()?
-            .flatten())
-    })?;
+    held.observe(
+        streams.held,
+        |stream| {
+            Ok(parent
+                .map(|head| repo.object_at(head, stream))
+                .transpose()?
+                .flatten())
+        },
+        |stream| {
+            let mut permissions = parent
+                .map(|head| super::manifest::Manifest::read(repo, head))
+                .transpose()?
+                .flatten()
+                .unwrap_or_default()
+                .permissions;
+            permissions.retain(|path, _| under_entry(path, stream));
+            Ok(permissions)
+        },
+    )?;
     held.save(repo)
 }
 
@@ -2035,6 +2048,13 @@ fn changes_from(
 /// What changed from one snapshot tree to another, as one short line, or
 /// `None` when no tracked file differs.
 pub(crate) fn describe_trees(repo: &HistoryRepo, from: &str, to: &str) -> Result<Option<String>> {
+    let changes = changes_between(repo, from, to)?;
+    Ok((!changes.is_empty()).then(|| truncate(describe_changes(&changes))))
+}
+
+/// The tracked files that differ between two snapshot trees, in contents or
+/// in permissions.
+pub(crate) fn changes_between(repo: &HistoryRepo, from: &str, to: &str) -> Result<Changes> {
     let mut changes = changes_from(repo, Some(from), to, None)?;
     // a permission change lives in the manifest, which the tree diff skips
     let before = super::manifest::Manifest::read(repo, from)?.unwrap_or_default();
@@ -2052,7 +2072,7 @@ pub(crate) fn describe_trees(repo: &HistoryRepo, from: &str, to: &str) -> Result
             }
         }
     }
-    Ok((!changes.is_empty()).then(|| truncate(describe_changes(&changes))))
+    Ok(changes)
 }
 
 /// The computed one-line description of a checkpoint.

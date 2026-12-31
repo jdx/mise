@@ -105,6 +105,13 @@ pub(super) fn run_for_shell_integration() -> bool {
         || *COMMAND_ORIGIN.lock().unwrap() == Some(CommandOrigin::ShellIntegration)
 }
 
+/// Whether the prompt or another part of the shell's integration ran mise, so that nobody waits
+/// for a command they typed.
+#[cfg(nix_store)]
+pub(crate) fn run_by_prompt_or_completion() -> bool {
+    is_prompt_hook() || run_for_shell_integration()
+}
+
 fn read_signals(path: &Path, config_root: &Path) -> Signals {
     Signals {
         stdin_tty: std::io::stdin().is_terminal(),
