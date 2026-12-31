@@ -75,8 +75,8 @@ const LIBRARY_PATHS: &[&str] = &[
 /// Variables with which the start-up of a language runs code from a place that nobody
 /// checked, so that they would get around the check of [LIBRARY_PATHS]. So do those that
 /// make a tool which comes with the language run a file, or name the pager, editor or
-/// browser of only that language. jdix doesn't list them. A `python3.withPackages` or a `bundlerEnv` of nixpkgs sets what it needs of these in
-/// its own programs, not in the shell.
+/// browser of only that language. jdix doesn't list them. A `python3.withPackages` or a
+/// `bundlerEnv` of nixpkgs sets what it needs of these in its own programs, not in the shell.
 const LANGUAGE_STARTUP: &[&str] = &[
     // The `sitecustomize` of nixpkgs' Python runs the `.pth` files in the first and takes
     // the other two for where Python is.
