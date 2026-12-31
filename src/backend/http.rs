@@ -1737,6 +1737,14 @@ impl Backend for HttpBackend {
         try_template_string_for_target(&opts.url_for_target(target)?, tv, target)
     }
 
+    fn configured_lock_checksum(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+    ) -> Option<String> {
+        HttpOptions::new(&tv.request.options()).checksum_for_target(target)
+    }
+
     /// A URL template that picks its build with `avx2()` or `libc()` downloads a
     /// different artifact on a no-AVX2 host, so the lockfile key carries the
     /// `baseline` qualifier the way `mise lock` writes it for that variant.

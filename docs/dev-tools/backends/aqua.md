@@ -222,8 +222,9 @@ checksum and provenance checks do not apply where it is used. Neither does
 [`symlink_bins`](#symlink-bins): to limit the executables on `PATH`, set
 `filter_bins` for that platform.
 
-The URL is a template, so it can use `{{ version }}`, `{{ os() }}` and
-`{{ arch() }}`. `avx2()` is not supported.
+The URL is a template, so it can use <code v-pre>{{ version }}</code>,
+<code v-pre>{{ os() }}</code> and <code v-pre>{{ arch() }}</code>. `avx2()` is
+not supported.
 
 ### `rename_exe`
 

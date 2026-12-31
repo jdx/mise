@@ -481,7 +481,7 @@ pub fn is_current(
                 };
                 if !bindings_current
                     || !can_reuse(info, &tv.version)
-                    || !names_configured_url(backend.as_ref(), tv, &platform, info)
+                    || !names_configured_download(backend.as_ref(), tv, &platform, info)
                     || needs_install_tree(backend.as_ref(), tv, &platform, info)
                 {
                     return Ok(false);
@@ -515,11 +515,11 @@ pub fn is_current(
     Ok(true)
 }
 
-/// Whether `info`, the entry of `tv` on `platform`, names the URL the config
-/// sets now, and one the backend accepts for `platform`. An entry for another
+/// Whether `info`, the entry of `tv` on `platform`, names the URL and the checksum
+/// the config sets now, and a URL the backend accepts for `platform`. An entry for another
 /// URL (the `url` of an `http:` tool was edited and the version kept) holds the
 /// checksum of another artifact.
-fn names_configured_url(
+fn names_configured_download(
     backend: &dyn crate::backend::Backend,
     tv: &ToolVersion,
     platform: &Platform,
@@ -536,6 +536,20 @@ fn names_configured_url(
         && backend.configured_lock_url(&tv, &target).is_none_or(|url| {
             crate::backend::static_helpers::is_lock_url(info.url.as_deref(), &url)
         })
+        && backend
+            .configured_lock_checksum(&tv, &target)
+            .zip(info.checksum.as_deref())
+            .is_none_or(|(configured, recorded)| !contradicts(&configured, recorded))
+}
+
+/// Whether two checksums of the same algorithm differ. Those of two algorithms can both be right.
+fn contradicts(configured: &str, recorded: &str) -> bool {
+    match (configured.split_once(':'), recorded.split_once(':')) {
+        (Some((algo, configured)), Some((other, recorded))) => {
+            algo.eq_ignore_ascii_case(other) && !configured.eq_ignore_ascii_case(recorded)
+        }
+        _ => false,
+    }
 }
 
 /// With install verification on, whether `info`, the entry of `tv` on
@@ -1830,7 +1844,7 @@ pub async fn generate(
                 // Online hosted requests must refresh even a warm shard.
                 tv.backend().is_ok_and(|backend| {
                     backend.get_type() != BackendType::Nix
-                        && names_configured_url(backend.as_ref(), &tv, &platform, info)
+                        && names_configured_download(backend.as_ref(), &tv, &platform, info)
                         && !needs_install_tree(backend.as_ref(), &tv, &platform, info)
                 })
             });

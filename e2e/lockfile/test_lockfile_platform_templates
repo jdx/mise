@@ -62,6 +62,47 @@ mise lock --platform linux-x64,macos-arm64
 assert_contains "grep -A3 'platforms.linux-x64\"' mise.lock" "sha256:2222"
 assert_contains "grep -A3 'platforms.macos-arm64\"' mise.lock" "sha256:1111"
 
+# An entry with another platform's checksum, as mise wrote before, is not reused.
+rm mise.lock
+cat <<'EOF' >mise.toml
+[tools."http:tiny"]
+version = "2.0.0"
+url = "https://example.com/tiny-{{ version }}.tar.gz"
+checksum = "{% if os() == 'macos' %}sha256:1111111111111111111111111111111111111111111111111111111111111111{% else %}sha256:2222222222222222222222222222222222222222222222222222222222222222{% endif %}"
+EOF
+mise lock --platform linux-x64,macos-arm64
+cp mise.lock right.lock
+sed -i.bak "s/sha256:1111*/sha256:$(printf '2%.0s' {1..64})/" mise.lock
+assert_fail "diff right.lock mise.lock"
+# the test runner's mode, `merge`, resolves every entry again
+MISE_LOCKFILE_MODE=generate mise lock --platform linux-x64,macos-arm64
+assert_succeed "diff right.lock mise.lock"
+
+# A condition in a `url`, which its backend renders again.
+rm mise.lock
+cat <<'EOF' >mise.toml
+[tools."http:tiny"]
+version = "2.0.0"
+url = "https://github.com/jdx/tiny/releases/download/v{{ version }}/tiny-{{ version }}-{% if os() == 'macos' %}macos{% else %}linux{% endif %}-{{ arch() }}.tar.gz"
+checksum = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+EOF
+mise lock --platform "${platforms// /,}"
+assert_own_urls
+
+# `mise use` and a tool named on the command line take the options from the config.
+rm mise.lock
+cat <<'EOF' >mise.toml
+[tools]
+"github:jdx/tiny" = { version = "2.0.0", asset_pattern = "tiny-{{ version }}-{{ os() }}-{{ arch() }}.tar.gz" }
+EOF
+mise lock --platform "${platforms// /,}" github:jdx/tiny@2.0.0
+assert_own_urls
+if [[ " $platforms " == *" $MISE_PLATFORM "* ]]; then
+  : >mise.lock
+  MISE_LOCKFILE_PLATFORMS="${platforms// /,}" mise use --force github:jdx/tiny@2.0.0
+  assert_own_urls
+fi
+
 # `matching` applies to every platform. An install refuses it for one, and so does `mise lock`.
 rm mise.lock
 cat <<'EOF' >mise.toml

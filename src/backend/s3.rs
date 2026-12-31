@@ -705,6 +705,14 @@ impl Backend for S3Backend {
         super::http_install_operation_count(opts.checksum().is_some(), &self.get_platform_key(), tv)
     }
 
+    fn configured_lock_checksum(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+    ) -> Option<String> {
+        S3Options::new(&tv.request.options()).checksum_for_target(target)
+    }
+
     /// Resolve URL + configured checksum for a target platform during `mise lock`,
     /// without downloading the artifact. Fails closed when no URL is configured
     /// for the target so the lock run reports it as skipped rather than writing

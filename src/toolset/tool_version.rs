@@ -138,9 +138,19 @@ pub struct ToolVersion {
 
 impl ToolVersion {
     /// This version with its options as the config has them on `target`; see
-    /// [`ToolRequest::for_target`].
+    /// [`ToolRequest::for_target`]. Where an install here uses another entry than the one of the
+    /// current platform (`linux-x64-baseline` without AVX2), that one is another platform's too.
     pub fn for_target(&self, target: &PlatformTarget) -> Result<Cow<'_, Self>> {
-        Ok(match self.request.for_target(target)? {
+        let not_installed_here = *target == PlatformTarget::from_current()
+            && self
+                .backend()
+                .is_ok_and(|backend| backend.get_platform_key_for(self) != target.to_key());
+        let request = if not_installed_here {
+            self.request.rendered_for(target)?
+        } else {
+            self.request.for_target(target)?
+        };
+        Ok(match request {
             Cow::Borrowed(_) => Cow::Borrowed(self),
             Cow::Owned(request) => Cow::Owned(Self {
                 request,

@@ -177,6 +177,7 @@ impl TaskToolValueExt for TaskToolValue {
         PlatformOptions::new(
             written,
             |key| map.opts.get(key),
+            !operators,
             move |key, value, target| {
                 let mut tera = tera_for(Some(&dir), target);
                 render_option(key, value, &mut |template| {

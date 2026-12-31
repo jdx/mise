@@ -3,16 +3,30 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use indexmap::IndexMap;
 use jdx_err::Result;
 
 use crate::backend::platform_target::PlatformTarget;
+use crate::config::Settings;
+use crate::config::settings::SettingsExt;
 use crate::tera::contains_template_syntax;
-use crate::toolset::ToolVersionOptions;
+use crate::toolset::{ToolVersionOptions, record_safe_mode_credential_hosts};
 
 /// A call of a template function whose result depends on the platform. It may also match text
 /// that is no call, which only costs a render that changes nothing.
 static PLATFORM_FN: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\b(os|arch|os_family|libc|avx2)\s*\(").unwrap());
+
+/// An expression that is nothing but a call of such a function.
+static PLAIN_CALL: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"\{\{-?\s*(os|arch|os_family|libc|avx2)\s*\([^(){}]*\)\s*-?\}\}").unwrap()
+});
+
+/// Whether every use `template` makes of the platform is a plain `{{ os() }}`, which can be left
+/// for a later render. One in a condition, a comparison or a filter has to be known at once.
+pub(crate) fn only_prints_platform(template: &str) -> bool {
+    !PLATFORM_FN.is_match(&PLAIN_CALL.replace_all(template, ""))
+}
 
 /// Whether a template in `value`, at any depth, may depend on the platform.
 fn reads_platform(value: &toml::Value) -> bool {
@@ -37,7 +51,7 @@ pub(crate) fn written_for_platform<'a>(
 }
 
 /// The options rendered for a platform.
-type ForTarget = dyn Fn(&PlatformTarget) -> Result<BTreeMap<String, toml::Value>> + Send + Sync;
+type ForTarget = dyn Fn(&PlatformTarget) -> Result<IndexMap<String, toml::Value>> + Send + Sync;
 
 /// The options of one tool in a config whose templates call `os()`, `arch()` or another
 /// function that depends on the platform. The config is rendered for this machine, so
@@ -61,9 +75,12 @@ impl std::fmt::Debug for PlatformOptions {
 impl PlatformOptions {
     /// `written` is from [`written_for_platform`], `rendered` looks up what each of those options
     /// rendered to, and `render` renders one of them for a platform. `None` if there are none.
+    /// `project`: not only the operator's own config wrote them, so in safe mode the hosts they
+    /// name get no credentials, as for the options rendered when the config loaded.
     pub(crate) fn new<'a>(
         written: Vec<(String, toml::Value)>,
         rendered: impl Fn(&str) -> Option<&'a toml::Value>,
+        project: bool,
         render: impl Fn(&str, &mut toml::Value, &PlatformTarget) -> Result<()> + Send + Sync + 'static,
     ) -> Option<Arc<Self>> {
         if written.is_empty() {
@@ -74,18 +91,21 @@ impl PlatformOptions {
             .filter_map(|(key, _)| Some((key.clone(), rendered(key)?.clone())))
             .collect();
         // Each platform is rendered once, since a template can run a command.
-        let by_target: Mutex<BTreeMap<String, BTreeMap<String, toml::Value>>> = Default::default();
+        let by_target: Mutex<BTreeMap<String, IndexMap<String, toml::Value>>> = Default::default();
         let for_target = move |target: &PlatformTarget| {
             let mut by_target = by_target.lock().unwrap();
             let platform = target.to_key();
             if let Some(options) = by_target.get(&platform) {
                 return Ok(options.clone());
             }
-            let mut options = BTreeMap::new();
+            let mut options = IndexMap::new();
             for (key, written) in &written {
                 let mut value = written.clone();
                 render(key, &mut value, target)?;
                 options.insert(key.clone(), value);
+            }
+            if Settings::safe_mode() {
+                record_safe_mode_credential_hosts(&options, project);
             }
             by_target.insert(platform, options.clone());
             Ok(options)

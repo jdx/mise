@@ -1833,8 +1833,9 @@ impl Lock {
                         // own source. A declaration that writes another
                         // lockfile was not upgraded and keeps its pin.
                         let source = tv.request.source().clone();
-                        *tv = actual.clone();
+                        let declared = std::mem::replace(tv, actual.clone());
                         tv.request.set_source(source);
+                        tv.request.copy_platform_options(&declared.request);
                         tv.strip_install_path_identity();
                     }
                 }
@@ -4522,6 +4523,7 @@ impl Lock {
                     if let Ok(request) = &mut request {
                         request.set_source(tv.request.source().clone());
                         request.set_lockfile_scope(tv.request.lockfile_scope().clone());
+                        request.copy_platform_options(&tv.request);
                     }
                     let resolve_options = request
                         .as_ref()

@@ -18,7 +18,9 @@ use crate::env;
 use crate::env_diff::EnvMap;
 use crate::file::display_path;
 use crate::tera::{contains_template_syntax, get_tera, render_config_str};
-use crate::toolset::platform_options::{PlatformOptions, written_for_platform};
+use crate::toolset::platform_options::{
+    PlatformOptions, only_prints_platform, written_for_platform,
+};
 use crate::toolset::{ToolRequest, ToolRequestSet, ToolSource, ToolVersionOptions};
 
 use super::super::ensure_tool_request_count;
@@ -186,6 +188,7 @@ impl MiseToml {
         Ok(PlatformOptions::new(
             written,
             |key| options.opts.get(key),
+            !is_global_config(&self.path),
             move |key, value, target| {
                 render_option_value(
                     &path,
@@ -423,7 +426,10 @@ fn render_option_value(
 ) -> jdx_err::Result<()> {
     match value {
         toml::Value::String(s) => {
-            let preserve_os_arch = defer_os_arch && matches!(key, Some("url" | "checksum_url"));
+            // A deferred `os()` is text, which a condition would compare as such.
+            let preserve_os_arch = defer_os_arch
+                && matches!(key, Some("url" | "checksum_url"))
+                && only_prints_platform(s);
             *s = render_option_for_backend(shield_version_expressions(s), |shielded| {
                 render_option_template(path, context, shielded, preserve_os_arch, target)
             })

@@ -643,6 +643,16 @@ pub trait Backend: Debug + Send + Sync {
         None
     }
 
+    /// The checksum this request's options pin for `target`. A recorded entry with another
+    /// one is stale, like one for another [`Self::configured_lock_url`].
+    fn configured_lock_checksum(
+        &self,
+        _tv: &ToolVersion,
+        _target: &PlatformTarget,
+    ) -> Option<String> {
+        None
+    }
+
     /// Whether `url`, of the lockfile's entry for `target`, can be a build for
     /// that platform. An entry that cannot is resolved again, not reused.
     fn locked_url_suits_platform(&self, _target: &PlatformTarget, _url: &str) -> bool {

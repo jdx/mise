@@ -512,4 +512,33 @@ async fn test_options_render_for_the_locked_platform() {
         .opts
         .insert("asset_pattern".into(), "mine-*".into());
     assert_eq!(pattern(&overridden, "macos-arm64"), "mine-*");
+
+    // A request that takes the options from this one renders them as it does.
+    let expected = "tool-{{ version }}-darwin-ARM64.zip";
+    let bare = crate::toolset::ToolRequest::new(
+        Arc::new("github:example/tool".into()),
+        "1.0.0",
+        crate::toolset::ToolSource::Argument,
+    )
+    .unwrap();
+    let mut named = bare.clone();
+    named.apply_config_options(&request);
+    assert_eq!(pattern(&named, "macos-arm64"), expected);
+    assert_eq!(
+        pattern(&bare.clone().provided_by(&request), "macos-arm64"),
+        expected
+    );
+    // One provided by a request with plain options does not bring its own templates.
+    let mut plain = bare.clone();
+    plain.set_options(host.clone());
+    assert_eq!(
+        request.clone().provided_by(&plain).options().opts,
+        request
+            .clone()
+            .provided_by(&plain)
+            .for_target(&windows)
+            .unwrap()
+            .options()
+            .opts
+    );
 }

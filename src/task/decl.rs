@@ -409,6 +409,11 @@ impl Task {
             self.confirm = other.confirm;
         }
         for (k, v) in other.tools {
+            // What renders the options for another platform belongs to the tool replaced.
+            match other.platform_tool_options.remove(&k) {
+                Some(options) => self.platform_tool_options.insert(k.clone(), options),
+                None => self.platform_tool_options.remove(&k),
+            };
             self.tools.insert(k, v);
         }
         if other.packages.len() > other.default_package_count {
@@ -586,6 +591,47 @@ mod tests {
             file_task.config_sources(),
             vec![Path::new(".mise/tasks/build"), Path::new("mise.toml")]
         );
+    }
+
+    #[test]
+    fn test_merge_toml_overlay_takes_platform_options_with_the_tool() {
+        use crate::toolset::platform_options::PlatformOptions;
+
+        let value = toml::Value::from("tool-linux");
+        let platform_options = || {
+            PlatformOptions::new(
+                vec![("asset_pattern".to_string(), "tool-{{ os() }}".into())],
+                |_| Some(&value),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .unwrap()
+        };
+        let task = |tools: &[&str], platform: &[&str]| Task {
+            tools: tools
+                .iter()
+                .map(|tool| {
+                    (
+                        tool.to_string(),
+                        crate::task::TaskToolValue::String("1".into()),
+                    )
+                })
+                .collect(),
+            platform_tool_options: platform
+                .iter()
+                .map(|tool| (tool.to_string(), platform_options()))
+                .collect(),
+            ..Default::default()
+        };
+        let mut file_task = task(&["kept", "literal", "templated"], &["kept", "literal"]);
+        let overlay = task(&["literal", "templated"], &["templated"]);
+        let templated = overlay.platform_tool_options["templated"].clone();
+
+        file_task.merge_toml_overlay(overlay);
+
+        let options = &file_task.platform_tool_options;
+        assert_eq!(options.keys().collect::<Vec<_>>(), ["kept", "templated"]);
+        assert!(std::sync::Arc::ptr_eq(&options["templated"], &templated));
     }
 
     #[test]
