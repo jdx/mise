@@ -88,13 +88,27 @@ export MISE_OFFLINE=1
 mise nix lock >../output 2>&1
 assert_contains "cat ../output" "Created"
 assert_contains "cat ../output" "Added input 'dep'"
-assert_contains "cat ../output" "git -C $project add -f flake.lock"
-# The printed command also works in a project that ignores the file.
+assert_contains "cat ../output" "git -C $project add flake.lock"
+run_printed() {
+  eval "$(sed -n 's/.*Run `\(git [^`]*\)`.*/\1/p' ../output)"
+  assert "git status --porcelain flake.lock" "A  flake.lock"
+  git rm -q --cached flake.lock
+}
+run_printed
+# A project or a user can ignore the file, which needs -f.
 echo flake.lock >.git/info/exclude
-eval "$(sed -n 's/.*Run `\(git [^`]*\)`.*/\1/p' ../output)"
-assert "git status --porcelain flake.lock" "A  flake.lock"
-git rm -q --cached flake.lock
+rm flake.lock
+mise nix lock >../output 2>&1
+assert_contains "cat ../output" "git -C $project add -f flake.lock"
+run_printed
 : >.git/info/exclude
+mkdir -p ~/.config/git
+echo '*.lock' >~/.config/git/ignore
+rm flake.lock
+mise nix lock >../output 2>&1
+assert_contains "cat ../output" "git -C $project add -f flake.lock"
+run_printed
+rm ~/.config/git/ignore
 assert "git status --porcelain flake.lock" "?? flake.lock"
 git add flake.lock
 # Nix writes sorted keys.

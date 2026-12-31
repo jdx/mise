@@ -60,7 +60,7 @@ pub mod task_scheduler;
 mod task_script_parser;
 pub mod task_shard;
 pub mod task_source_checker;
-mod task_source_gitignore;
+pub(crate) mod task_source_gitignore;
 pub(crate) mod task_sources;
 pub(crate) mod task_template;
 pub mod task_tool_installer;

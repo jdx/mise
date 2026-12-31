@@ -6,6 +6,8 @@ use super::super::status;
 use super::{advice, ensure_enabled, fetches, open_project, project::Project, quoted};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
+use crate::task::task_source_gitignore::GitIgnored;
+use ignore::gitignore::Gitignore;
 use jdix_nix_build::{
     ClosureProfile, FlakeLocker, LocalFlake, LockChange, LockOutcome, LockTarget, printable_text,
 };
@@ -331,16 +333,33 @@ pub(super) fn command(project: &Project, dir: &Path) -> String {
 }
 
 /// A flake in Git sees only files in the index. mise leaves the index alone.
-/// Some projects ignore flake.lock, which `git add` refuses without -f.
 fn warn_untracked(project: &Project, dir: &Path) -> Result<()> {
     if project.is_untracked(&project.flake_dir.join("flake.lock"))? {
-        warn!(
-            "{} is not in the Git index, so the flake cannot use it. Run `git -C {} add -f flake.lock`",
-            display_path(dir.join("flake.lock")),
-            quoted(&dir.to_string_lossy())
-        );
+        warn!("{}", untracked(dir));
     }
     Ok(())
+}
+
+/// What to do about the lock in `dir` that the Git index lacks. Some projects
+/// ignore flake.lock, which `git add` refuses without -f.
+pub(super) fn untracked(dir: &Path) -> String {
+    let lock = dir.join("flake.lock");
+    let force = if is_git_ignored(dir, &lock) {
+        "-f "
+    } else {
+        ""
+    };
+    format!(
+        "{} is not in the Git index, so the flake cannot use it. Run `git -C {} add {force}flake.lock`",
+        display_path(&lock),
+        quoted(&dir.to_string_lossy())
+    )
+}
+
+/// Whether a rule of the project or of the user ignores `path` in `dir`.
+fn is_git_ignored(dir: &Path, path: &Path) -> bool {
+    GitIgnored::discover(dir).is_some_and(|git| git.is_ignored(path, false))
+        || Gitignore::global().0.matched(path, false).is_ignore()
 }
 
 /// The text of `flake.nix` in the snapshot that relative inputs come from.
