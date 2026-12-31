@@ -13,8 +13,7 @@
 //! What is killed or gets a signal only has to be seen. The proof also needs a `/proc` that
 //! shows every process, see [Processes::read_all].
 //!
-//! macOS has neither of the two. A process there can leave its process group and its
-//! parent, and then nothing connects it with the build. So the marker stays there.
+//! macOS has neither of the two. See `interrupt_macos.rs` for what it has instead.
 use jdx_err::{Result, ensure};
 use mise_util::wind_down;
 use nix::libc;

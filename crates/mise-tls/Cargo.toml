@@ -28,6 +28,7 @@ rustls = { version = "0.23", default-features = false, features = [
   "aws_lc_rs",
   "std",
 ] }
+tempfile = "3"
 time = "0.3"
 tokio = { version = "1", features = ["macros", "rt"] }
 

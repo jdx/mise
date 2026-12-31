@@ -22,7 +22,9 @@ use mise_util::file::{self, display_path};
 fn root() -> PathBuf {
     #[cfg(test)]
     {
-        std::env::temp_dir().join(format!("mise-test-backups-{}", std::process::id()))
+        // Each test runs on its own thread, so none can delete the backups of another.
+        let (process, thread) = (std::process::id(), std::thread::current().id());
+        std::env::temp_dir().join(format!("mise-test-backups-{process}-{thread:?}"))
     }
     #[cfg(not(test))]
     {
@@ -399,7 +401,18 @@ fn discard(path: &Path) {
     }
 }
 
-/// The backups made of `path` by this test process, oldest first.
+/// Deletes the backups that a test made on this thread, at its end.
+#[cfg(test)]
+pub(crate) struct RemoveBackups;
+
+#[cfg(test)]
+impl Drop for RemoveBackups {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(root());
+    }
+}
+
+/// The backups made of `path` on this thread of the test process, oldest first.
 #[cfg(test)]
 pub(crate) fn backups_of(path: &Path) -> Vec<PathBuf> {
     let Ok(relative) = mirrored(path) else {

@@ -834,6 +834,7 @@ fn is_mise_config(uri: &str) -> bool {
 mod tests {
     use super::*;
     use crate::schema::tests::sample;
+    use crate::test_dir::TestDir;
 
     /// Runs a whole session and returns every message the server wrote.
     fn session(messages: &[Value]) -> Vec<Value> {
@@ -1099,8 +1100,7 @@ mod tests {
 
     #[test]
     fn task_include_files_are_not_configs() {
-        let dir = std::env::temp_dir().join(format!("mise-lsp-server-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("server");
         std::fs::write(
             dir.join("mise.toml"),
             "[task_config]\nincludes = [\"mise.tasks.toml\"]\n",
@@ -1196,7 +1196,7 @@ mod tests {
 
     #[test]
     fn a_dependency_in_another_file_goes_there() {
-        let dir = std::env::temp_dir().join(format!("mise-lsp-defs-{}", std::process::id()));
+        let dir = TestDir::new("defs");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("mise.toml"), "[tasks.lint]\nrun = \"x\"\n").unwrap();
         let uri = includes::path_uri(&dir.join("sub/mise.toml"));
@@ -1302,7 +1302,7 @@ mod tests {
 
     #[test]
     fn a_task_defined_elsewhere_is_not_renamed_here() {
-        let dir = std::env::temp_dir().join(format!("mise-lsp-rename-{}", std::process::id()));
+        let dir = TestDir::new("rename");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("mise.toml"), "[tasks.lint]\nrun = \"x\"\n").unwrap();
         let uri = includes::path_uri(&dir.join("sub/mise.toml"));

@@ -59,13 +59,25 @@ pub(super) fn save(marker: &File) {
 
 /// Whether the computer has certainly restarted since `marker` was made.
 pub(super) fn restarted_since(marker: &File) -> bool {
+    is_over(
+        saved(marker).as_deref(),
+        system::boot().as_ref(),
+        is_local(marker),
+    )
+}
+
+/// Whether `marker` will not count any more after a restart of the computer, as far as that can
+/// be told.
+pub(super) fn ends_with_restart(marker: &File) -> bool {
+    let saved = saved(marker).and_then(|saved| Boot::parse(&saved));
+    is_local(marker) && saved.is_some() && saved == system::boot()
+}
+
+fn saved(marker: &File) -> Option<Vec<u8>> {
     let mut saved = [0; 256];
     // One that is longer is an error.
-    let saved = match fgetxattr(marker, NAME, &mut saved[..]) {
-        Ok(length) => saved.get(..length),
-        Err(_) => None,
-    };
-    is_over(saved, system::boot().as_ref(), is_local(marker))
+    let length = fgetxattr(marker, NAME, &mut saved[..]).ok()?;
+    saved.get(..length).map(<[u8]>::to_vec)
 }
 
 fn is_over(saved: Option<&[u8]>, now: Option<&Boot>, local: bool) -> bool {
