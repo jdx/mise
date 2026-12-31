@@ -12,6 +12,17 @@ on:
         required: false
         type: boolean
         default: false
+      # Run only `check-job` (unit-macos or windows-unit), on the self-hosted machine
+      # with the label `check-runner`. runner-check.yml sets both to check a new runner;
+      # every other caller leaves them empty.
+      check-runner:
+        required: false
+        type: string
+        default: ""
+      check-job:
+        required: false
+        type: string
+        default: ""
     secrets:
       FORGEJO_TOKEN:
         required: false
@@ -60,7 +71,26 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CHECK_RUNNER: ${{ inputs.check-runner }}
+          CHECK_JOB: ${{ inputs.check-job }}
         run: |
+          # A runner check turns the full set of jobs off; `check-job` starts its one job.
+          if [ -n "$CHECK_RUNNER$CHECK_JOB" ]; then
+            if [[ ! "$CHECK_RUNNER" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+              echo "check-runner must be a runner label"
+              exit 1
+            fi
+            case "$CHECK_JOB" in
+              unit-macos | windows-unit) ;;
+              *)
+                echo "check-job must be unit-macos or windows-unit"
+                exit 1
+                ;;
+            esac
+            echo "full-ci=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           echo "full-ci=true" >> "$GITHUB_OUTPUT"
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             exit 0
@@ -101,31 +131,33 @@ jobs:
           echo "deps-changed=$deps_changed" >> "$GITHUB_OUTPUT"
 
       # Windows jobs use the self-hosted pool only for trusted runs with
-      # WINDOWS_SELF_HOSTED=true that did not ask for hosted runners. This step is the
-      # default and makes no API call.
+      # WINDOWS_SELF_HOSTED=true that did not ask for hosted runners, and for a trusted
+      # runner check. This step is the default and makes no API call.
       - name: Choose Windows runner
         id: windows-runner
         env:
-          SELF_HOSTED: ${{ inputs.trusted && !inputs.windows-hosted && vars.WINDOWS_SELF_HOSTED == 'true' && 'true' || 'false' }}
+          SELF_HOSTED: ${{ inputs.trusted && !inputs.windows-hosted && (vars.WINDOWS_SELF_HOSTED == 'true' || inputs.check-job == 'windows-unit') && 'true' || 'false' }}
         run: |
           echo "windows-self-hosted=$SELF_HOSTED" >> "$GITHUB_OUTPUT"
           echo "Windows jobs: self-hosted=$SELF_HOSTED (trusted=${{ inputs.trusted }}, windows-hosted=${{ inputs.windows-hosted }}, WINDOWS_SELF_HOSTED=${{ vars.WINDOWS_SELF_HOSTED }})"
 
       # unit-macos uses the self-hosted Mac minis only for trusted runs with
-      # MACOS_SELF_HOSTED=true. Unset or anything else keeps the Namespace and
-      # GitHub-hosted runners. A job queued for the Macs longer than the threshold
-      # below sends later runs to Namespace, but turn it off before taking the Macs
-      # offline: jobs already queued for an offline self-hosted runner still wait.
+      # MACOS_SELF_HOSTED=true, and for a trusted runner check. Unset or anything
+      # else keeps the Namespace and GitHub-hosted runners. A job queued for the
+      # Macs longer than the threshold below sends later runs to Namespace, but
+      # turn it off before taking the Macs offline: jobs already queued for an
+      # offline self-hosted runner still wait.
       - name: Choose macOS runner
         id: macos-runner
         env:
           TRUSTED: ${{ inputs.trusted }}
           MACOS_SELF_HOSTED: ${{ vars.MACOS_SELF_HOSTED }}
+          CHECK_JOB: ${{ inputs.check-job }}
         run: |
           # Compared in the shell: expression comparisons ignore case, and only
           # exactly "true" opts in.
           SELF_HOSTED=false
-          if [ "$TRUSTED" = true ] && [ "$MACOS_SELF_HOSTED" = true ]; then
+          if [ "$TRUSTED" = true ] && { [ "$MACOS_SELF_HOSTED" = true ] || [ "$CHECK_JOB" = unit-macos ]; }; then
             SELF_HOSTED=true
           fi
           echo "macos-self-hosted=$SELF_HOSTED" >> "$GITHUB_OUTPUT"
@@ -143,10 +175,11 @@ jobs:
       # request that stalls: the step's own time limit fails the step, which
       # continue-on-error passes over, where the job's limit would cancel the job
       # and skip every job that needs it.
+      # A runner check names its machine, so it never overflows.
       # Only API data is used here; nothing from the checkout runs with this token.
       - name: Check self-hosted queue depth
         id: self-hosted-queue
-        if: ${{ steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true' }}
+        if: ${{ inputs.check-job == '' && (steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true') }}
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -234,6 +267,7 @@ jobs:
           done
 
   build-ubuntu:
+    if: inputs.check-job == ''
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu' }}
     timeout-minutes: 60
     env:
@@ -330,10 +364,10 @@ jobs:
 
   unit:
     name: unit-macos
-    runs-on: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && fromJSON('["self-hosted", "jdx-mac-trusted-v1"]') || (!inputs.trusted && 'macos-latest' || 'namespace-profile-endev-macos-arm64;overrides.cache-tag=cache') }}
+    runs-on: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && fromJSON(inputs.check-job == 'unit-macos' && format('["self-hosted", "jdx-mac-trusted-v1", {0}]', toJSON(inputs.check-runner)) || '["self-hosted", "jdx-mac-trusted-v1"]') || (!inputs.trusted && 'macos-latest' || 'namespace-profile-endev-macos-arm64;overrides.cache-tag=cache') }}
     timeout-minutes: 180
     needs: [classify-changes]
-    if: needs.classify-changes.outputs.full-ci == 'true'
+    if: needs.classify-changes.outputs.full-ci == 'true' || inputs.check-job == 'unit-macos'
     env:
       # Enable the mise Cargo wrapper for unit tests and E2E rebuilds.
       MBX_DISABLE: "0"
@@ -768,10 +802,10 @@ jobs:
         run: scripts/test-bootstrap-linux-host.sh target/debug/mise
 
   windows-unit:
-    runs-on: ${{ needs.classify-changes.outputs.windows-self-hosted == 'true' && fromJSON('["self-hosted", "jdx-win-trusted-v1"]') || 'windows-latest' }}
+    runs-on: ${{ needs.classify-changes.outputs.windows-self-hosted == 'true' && fromJSON(inputs.check-job == 'windows-unit' && format('["self-hosted", "jdx-win-trusted-v1", {0}]', toJSON(inputs.check-runner)) || '["self-hosted", "jdx-win-trusted-v1"]') || 'windows-latest' }}
     timeout-minutes: 60
     needs: [classify-changes]
-    if: needs.classify-changes.outputs.full-ci == 'true'
+    if: needs.classify-changes.outputs.full-ci == 'true' || inputs.check-job == 'windows-unit'
     env:
       MISE_DATA_DIR: ~/.local/share/mise
       MISE_CACHE_DIR: ~/.cache/mise
@@ -902,8 +936,8 @@ jobs:
       - windows-lint
       - windows-e2e
     # Evaluate skipped and failed dependencies, but do not waste a runner when
-    # the workflow is cancelled.
-    if: ${{ always() && !cancelled() }}
+    # the workflow is cancelled. A runner check has only the one job's result.
+    if: ${{ always() && !cancelled() && inputs.check-job == '' }}
     steps:
       - name: Check CI job results
         env:
