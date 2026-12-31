@@ -25,6 +25,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      id-token: write # signs in to Claude
       pull-requests: read
     steps:
       # communique picks the previous release from the tags reachable from
@@ -50,5 +51,7 @@ jobs:
             cat "$RUNNER_TEMP/release-coverage.md"
           } >> "$GITHUB_STEP_SUMMARY"
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # The rule only accepts this workflow on main.
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           GITHUB_TOKEN: ${{ github.token }}

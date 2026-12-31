@@ -101,8 +101,8 @@ pub fn at(path: &[&str]) -> Vec<&'static Value> {
     nodes
 }
 
-/// Whether the schema turns the key at `path` off (`"raw": false`) whatever else its table holds,
-/// as a task template does with the task keys it does not read. Another schema of the table still
+/// Whether the schema turns the key at `path` off (`"secrets": false`) whatever else its table holds,
+/// as a task template does with the task keys it cannot set. Another schema of the table still
 /// names such a key, so finding it by name does not mean mise reads it.
 pub fn is_forbidden(path: &[&str]) -> bool {
     let root = &*SCHEMA;

@@ -744,9 +744,12 @@ impl Output {
     }
 
     /// Say that the name of a new selection asks for another output than the one that mise
-    /// installs, as `openssl.dev` does.
+    /// installs, as `openssl.dev` does, or that the user surely means another package.
     #[cfg(nix_store)]
     pub(super) fn warn_ignored_output(&self, dry_run: bool) {
+        if let Some(message) = native::unlikely(self.name()) {
+            warn_once!("{message}");
+        }
         if let Some(message) = self.ignored_output(dry_run) {
             match &self.not_named {
                 Some(reason) => warn_once!("{message}: {reason}"),
@@ -803,14 +806,19 @@ impl Output {
             info.is_some_and(
                 |p| p.checksum == expected.checksum && (p.url.is_none() || p.url == expected.url)
             ),
-            "mise.lock must match the Nix catalog checksum and any supplied cache URL for nix:{}@{} on {}",
-            self.name(),
+            "mise.lock must match the Nix catalog checksum and any supplied cache URL for \
+             nix:{name}@{} on {}. To correct it, run `mise lock nix:{name}`",
             self.version(),
-            self.platform
+            self.platform,
+            name = self.name()
         );
         ensure!(
             info.and_then(|p| p.nix_record.as_deref()) == Some(self.identity.as_str()),
-            "mise.lock Nix record is missing or differs from the verified selection"
+            "mise.lock Nix record is missing or differs from the verified selection for \
+             nix:{name}@{} on {}. To correct it, run `mise lock nix:{name}`",
+            self.version(),
+            self.platform,
+            name = self.name()
         );
         // The catalog has no man pages. A later mise may lock them for its rows, so ignore
         // that there, as earlier versions do.
@@ -818,9 +826,11 @@ impl Output {
         ensure!(
             matches!(self.record, Record::Indexed(_))
                 || info.and_then(|p| p.nix_man.as_ref()) == self.man.as_ref(),
-            "the man pages in mise.lock differ from the verified selection for nix:{}@{}",
-            self.name(),
-            self.version()
+            "the man pages in mise.lock differ from the verified selection for nix:{name}@{} on {}. \
+             To correct it, run `mise lock nix:{name}`",
+            self.version(),
+            self.platform,
+            name = self.name()
         );
         Ok(())
     }

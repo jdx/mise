@@ -269,3 +269,24 @@ fn only_a_folder_without_a_marker_can_be_a_leftover() -> Result<()> {
     assert_eq!(leftover_hint(&root, &data.join("gone")), None);
     Ok(())
 }
+
+#[test]
+fn a_data_folder_that_cannot_be_created_names_the_folder_above() -> Result<()> {
+    // Root can write anywhere.
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let share = tmp.path().join("share");
+    fs::create_dir(&share)?;
+    fs::set_permissions(&share, fs::Permissions::from_mode(0o500))?;
+    let error = create_data(&share.join("mise/data"))
+        .unwrap_err()
+        .to_string();
+    fs::set_permissions(&share, fs::Permissions::from_mode(0o700))?;
+    assert!(
+        error.ends_with(&format!("no permission to write in {}", share.display())),
+        "{error}"
+    );
+    create_data(&share.join("mise/data"))
+}

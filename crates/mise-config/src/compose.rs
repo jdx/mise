@@ -70,6 +70,10 @@ pub struct ComposeTomlConfig {
     /// environment file paths relative to project_dir unless absolute
     #[serde(default)]
     pub env_files: Vec<PathBuf>,
+    /// names of [bootstrap.secrets] inputs that mise sets in the environment of this project's
+    /// Compose commands, each in the variable its `env` names
+    #[serde(default)]
+    pub secrets: Vec<String>,
     /// optional Compose project name
     #[serde(default)]
     pub project_name: Option<String>,

@@ -613,9 +613,47 @@ impl CondaBackend {
         let fetched = fetch.await.map_err(|_| {
             jdx_err::err!("failed to fetch conda repodata for {tool_name} for {target}")
         })?;
+        // Of all the records, so a build the cutoff holds back still counts as one.
+        let has_build = fetched.iter().any(|record| is_requested(&specs, record));
         Self::solve_records(fetched, specs, platform, cutoff).map_err(|_| {
             let before = cutoff.map(|c| c.before);
-            jdx_err::err!("{}", lock_solve_failure(tool_name, target, before))
+            let message = lock_solve_failure(tool_name, target, before);
+            if has_build {
+                crate::errors::Unsolvable(message).into()
+            } else {
+                NoBuild(message).into()
+            }
+        })
+    }
+
+    /// Whether the channel has a build of `spec` for any platform but `platform`, for which it
+    /// has none. Without one the version may just be wrong, which says nothing about
+    /// `platform`. A channel that can't be asked again counts as having none.
+    async fn has_build_elsewhere(
+        spec: &MatchSpec,
+        platform: CondaPlatform,
+        opts: CondaOptions<'_>,
+    ) -> bool {
+        let query = async {
+            let current = Self::current_conda_platform()?;
+            let platforms = LOCKED_CONDA_PLATFORMS
+                .into_iter()
+                .chain([current])
+                .filter(|other| *other != platform)
+                .unique()
+                .collect::<Vec<_>>();
+            let gateway = Self::create_gateway()?;
+            let repodata = gateway
+                .gateway
+                .query([opts.channel()?], platforms, [spec.clone()])
+                .await
+                .map_err(|e| jdx_err::err!("{}", gateway.failure(e)))?;
+            jdx_err::Ok(!Self::flatten_repodata(&repodata).is_empty())
+        };
+        query.await.unwrap_or_else(|_| {
+            // The error can quote a channel URL with a token in it.
+            debug!("conda: could not look for builds of {spec} for other platforms");
+            false
         })
     }
 
@@ -2409,6 +2447,20 @@ impl CondaBackend {
     }
 }
 
+/// The conda subdirs of the platforms mise locks by default.
+const LOCKED_CONDA_PLATFORMS: [CondaPlatform; 5] = [
+    CondaPlatform::Linux64,
+    CondaPlatform::LinuxAarch64,
+    CondaPlatform::Osx64,
+    CondaPlatform::OsxArm64,
+    CondaPlatform::Win64,
+];
+
+/// A solve that failed since the channel has no build of the requested version for the platform.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct NoBuild(String);
+
 /// The `minimum_release_age` cutoff a solve chooses under.
 #[derive(Debug, Clone, Copy)]
 struct ReleaseCutoff {
@@ -2691,7 +2743,21 @@ impl Backend for CondaBackend {
             &target.to_key(),
             ReleaseCutoff::of(tv),
         )
-        .await?;
+        .await;
+        let records = match records {
+            Err(e)
+                if e.is::<NoBuild>()
+                    && Self::has_build_elsewhere(&specs[0], platform, opts).await =>
+            {
+                return Err(crate::errors::Error::UnsupportedTarget(format!(
+                    "conda package {tool_name}@{} has no build for {}",
+                    tv.version,
+                    target.to_key()
+                ))
+                .into());
+            }
+            records => records?,
+        };
 
         let tool_name_norm = tool_name.to_lowercase();
         let mut main_record = None;
@@ -3291,6 +3357,40 @@ mod tests {
         // Without the cutoff the same records solve.
         let solved = lock(Ok(vec![new]), None).await.unwrap();
         assert_eq!(solved.len(), 1);
+    }
+
+    /// Only a version with no build at all may be recorded as one the platform does not have.
+    /// One that is too new, or whose dependencies are missing, has a build.
+    #[tokio::test]
+    async fn a_failed_lock_solve_tells_a_missing_build_from_an_unsolvable_one() {
+        use super::{CondaPlatform, NoBuild, exact_match_spec};
+        use crate::errors::Unsolvable;
+        let lock = |fetched: Vec<_>, before: Option<jiff::Timestamp>| {
+            CondaBackend::lock_records(
+                async { Ok(fetched) },
+                vec![exact_match_spec("vim", "9.2.0").unwrap()],
+                CondaPlatform::NoArch,
+                "vim",
+                "macos-arm64",
+                before.map(|before| super::ReleaseCutoff {
+                    before,
+                    exact_version: false,
+                }),
+            )
+        };
+        let old = released("vim-9.1.0-0", OLD, &[]);
+        let new = released("vim-9.2.0-0", NEW, &[]);
+        let needs_missing = released("vim-9.2.0-0", OLD, &["not-there"]);
+
+        for fetched in [vec![], vec![old]] {
+            let err = lock(fetched, None).await.unwrap_err();
+            assert!(err.is::<NoBuild>(), "{err:#}");
+        }
+        let cutoff = Some("2024-06-01T00:00:00Z".parse().unwrap());
+        for (fetched, before) in [(new, cutoff), (needs_missing, None)] {
+            let err = lock(vec![fetched], before).await.unwrap_err();
+            assert!(err.is::<Unsolvable>(), "{err:#}");
+        }
     }
 
     #[test]

@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+
+# Boolean task fields are inherited from `extends` templates and
+# [monorepo.task_defaults], and an explicit false on the task wins.
+
+cat <<'TOML' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["stacks/*"]
+
+[monorepo.task_defaults.compose]
+run = "echo compose"
+raw = true
+interactive = true
+quiet = true
+raw_args = true
+
+[monorepo.task_defaults.script]
+raw = true
+silent = true
+
+[task_templates.internal]
+run = "echo internal"
+hide = true
+TOML
+
+mkdir -p stacks/a stacks/b stacks/c/mise-tasks
+cat <<'TOML' >stacks/a/mise.toml
+[tasks.compose]
+
+[tasks.helper]
+extends = "internal"
+TOML
+cat <<'TOML' >stacks/b/mise.toml
+[tasks.compose]
+raw = false
+interactive = false
+quiet = false
+raw_args = false
+TOML
+# The block over the script inherits the default too, and must not turn it back on
+cat <<'TOML' >stacks/c/mise.toml
+[tasks.script]
+description = "a script"
+TOML
+cat <<'SH' >stacks/c/mise-tasks/script
+#!/usr/bin/env bash
+#MISE raw=false
+#MISE silent=false
+echo "from script"
+SH
+chmod +x stacks/c/mise-tasks/script
+
+flags='"\(.raw) \(.interactive) \(.quiet)"'
+assert "mise tasks info //stacks/a:compose --json | jq -r '$flags'" "true true true"
+assert "mise tasks info //stacks/b:compose --json | jq -r '$flags'" "false false false"
+assert "mise tasks info //stacks/c:script --json | jq -r .raw" "false"
+assert "mise run //stacks/c:script" "from script"
+
+# raw_args hands --help to the command
+assert "mise run //stacks/a:compose --help" "compose --help"
+assert_not_contains "mise run //stacks/b:compose --help" "compose --help"
+
+assert_not_contains "mise tasks ls --all" "helper"
+assert_contains "mise tasks ls --all --hidden" "helper"
+
+# A remote script's own header decides over a default raw_args, also for --help,
+# which is handled before the script is otherwise fetched
+start_http_server
+cat <<'TOML' >>mise.toml
+
+[monorepo.task_defaults.remote-help]
+raw_args = true
+
+[monorepo.task_defaults.remote-raw]
+raw_args = true
+
+[monorepo.task_defaults.remote-own-raw]
+raw_args = false
+TOML
+cat <<'SH' >remote-help
+#!/usr/bin/env bash
+#MISE raw_args=false
+echo "script ran: $*"
+SH
+cat <<'SH' >remote-raw
+#!/usr/bin/env bash
+echo "script ran: $*"
+SH
+cat <<'SH' >remote-own-raw
+#!/usr/bin/env bash
+#MISE raw_args=true
+echo "script ran: $*"
+SH
+mkdir -p stacks/d
+cat <<TOML >stacks/d/mise.toml
+[tasks.remote-help]
+file = "http://localhost:$HTTP_PORT/remote-help"
+
+[tasks.remote-raw]
+file = "http://localhost:$HTTP_PORT/remote-raw"
+
+[tasks.remote-own-raw]
+file = "http://localhost:$HTTP_PORT/remote-own-raw"
+TOML
+assert_succeed "mise run //stacks/d:remote-help --help"
+assert_not_contains "mise run //stacks/d:remote-help --help" "script ran"
+assert_contains "mise run //stacks/d:remote-raw --help" "script ran: --help"
+assert_contains "mise run //stacks/d:remote-own-raw --help" "script ran: --help"
+
+# Help does not need a script it may not or cannot fetch; running the task does
+mkdir -p stacks/e
+cat <<'TOML' >>mise.toml
+
+[monorepo.task_defaults.gated]
+raw_args = false
+
+[monorepo.task_defaults.unreachable]
+raw_args = false
+
+[monorepo.task_defaults.unreachable-usage]
+raw_args = false
+
+[monorepo.task_defaults.unreachable-raw]
+raw_args = true
+TOML
+cat <<TOML >stacks/e/mise.toml
+[tasks.gated]
+description = "a gated script"
+file = "git::http://localhost:$HTTP_PORT/repo.git//script?ref=main"
+
+[tasks.unreachable]
+description = "a missing script"
+file = "http://localhost:$HTTP_PORT/no-such-script"
+
+[tasks.unreachable-usage]
+file = "http://localhost:$HTTP_PORT/no-such-script"
+usage = 'flag "--from-toml" help="declared in TOML"'
+
+[tasks.unreachable-raw]
+file = "http://localhost:$HTTP_PORT/no-such-script"
+usage = 'flag "--from-toml" help="declared in TOML"'
+TOML
+export MISE_EXPERIMENTAL=0
+assert_contains "mise run //stacks/e:gated --help" "a gated script"
+assert_fail "mise run //stacks/e:gated" "experimental"
+assert_contains "mise run //stacks/e:unreachable --help" "a missing script"
+assert_fail "mise run //stacks/e:unreachable"
+assert_contains "mise run //stacks/e:unreachable-usage --help" "--from-toml"
+assert_contains "mise run //stacks/e:unreachable-raw --help" "--from-toml"

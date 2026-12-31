@@ -6,9 +6,11 @@
 //! see that before the versions leave the machine.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use jdx_err::{Result, bail};
+use pulldown_cmark::{Event, Options, Parser};
 use regex::Regex;
 
 use crate::history::shadow::HistoryRepo;
@@ -152,11 +154,25 @@ fn is_structural_key(line: &str, key_start: usize, key_end: usize) -> bool {
 /// lines), heuristic assignment matches are not flagged, while approved whole
 /// values still cover embedded tokens and unapproved provider token formats and
 /// private key blocks are still flagged.
-fn find_suspicious(line: &str, allowed: &[String], flag_assignments: bool) -> Option<Finding> {
+///
+/// `code_spans` are what the Markdown code spans of the line hold, in order. The
+/// end of one ends an approved value. Any other backtick can be part of a secret.
+fn find_suspicious(
+    line: &str,
+    allowed: &[String],
+    flag_assignments: bool,
+    code_spans: &[Range<usize>],
+) -> Option<Finding> {
     // a shell line is several commands; judge each in turn, without nesting
     let mut offset = 0;
     loop {
-        match scan(&line[offset..], allowed, flag_assignments) {
+        match scan(
+            &line[offset..],
+            allowed,
+            flag_assignments,
+            code_spans,
+            offset,
+        ) {
             Scan::Flagged(finding) => {
                 let mut finding = finding.shift(offset);
                 if let Some(key_len) = finding.assignment_key_len
@@ -174,12 +190,73 @@ fn find_suspicious(line: &str, allowed: &[String], flag_assignments: bool) -> Op
 
 #[cfg(test)]
 fn suspicious(line: &str, allowed: &[String]) -> bool {
-    find_suspicious(line, allowed, true).is_some()
+    find_suspicious(line, allowed, true, &[]).is_some()
+}
+
+#[cfg(test)]
+fn suspicious_in_markdown(line: &str, allowed: &[String]) -> bool {
+    find_suspicious(line, allowed, true, &code_spans(line)).is_some()
 }
 
 /// Whether what follows a captured value ends it: nothing, or whitespace.
 fn ends_value(rest: &str) -> bool {
     rest.chars().next().is_none_or(char::is_whitespace)
+}
+
+/// What each code span of a Markdown file holds, without its backticks, in order.
+/// Code blocks, HTML and front matter have none: they hold code and config, where
+/// a backtick means something else. Neither does a span over several lines count.
+fn code_spans(text: &str) -> Vec<Range<usize>> {
+    let body = front_matter_end(text);
+    let mut spans: Vec<_> = Parser::new_ext(&text[body..], Options::ENABLE_TABLES)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            let span = &text[body..][range.clone()];
+            if !matches!(event, Event::Code(_)) || span.contains(['\n', '\r']) {
+                return None;
+            }
+            let backticks = leading_backticks(span);
+            let held = body + range.start + backticks..body + range.end.checked_sub(backticks)?;
+            (backticks > 0 && held.start <= held.end).then_some(held)
+        })
+        .collect();
+    spans.sort_by_key(|span| span.end);
+    spans
+}
+
+/// Where the YAML or TOML front matter of a Markdown file ends, 0 without any. It
+/// goes on to the end of the file when nothing closes it.
+fn front_matter_end(text: &str) -> usize {
+    let mut lines = text.split_inclusive('\n');
+    let first = lines.next().unwrap_or_default();
+    let fence = first.trim_start_matches('\u{feff}').trim_end();
+    if !matches!(fence, "---" | "+++") {
+        return 0;
+    }
+    let mut end = first.len();
+    for line in lines {
+        end += line.len();
+        let line = line.trim_end();
+        if line == fence || (fence == "---" && line == "...") {
+            break;
+        }
+    }
+    end
+}
+
+fn leading_backticks(text: &str) -> usize {
+    text.len() - text.trim_start_matches('`').len()
+}
+
+/// Whether `after`, what follows what a code span holds, has only punctuation
+/// between the closing backticks and the next space: "`--key=value`, and". More of
+/// a word there can be the rest of a secret.
+fn ends_with_code_span(after: &str) -> bool {
+    after
+        .trim_start_matches('`')
+        .chars()
+        .take_while(|c| !c.is_whitespace())
+        .all(|c| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '|' | '*'))
 }
 
 /// Where a quoted value that opens with a template expression followed directly
@@ -282,7 +359,14 @@ enum Scan {
     Next(usize),
 }
 
-fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
+/// Scans `line`, which starts at `offset` of the line that `code_spans` are in.
+fn scan(
+    line: &str,
+    allowed: &[String],
+    flag_assignments: bool,
+    code_spans: &[Range<usize>],
+    offset: usize,
+) -> Scan {
     let approved = |found: &str| allowed.iter().any(|value| value == found);
     // When assignments are not flagged and nothing is allowlisted, no covered
     // ranges can be produced; skip straight to the high-confidence token scan.
@@ -311,12 +395,9 @@ fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
         let whole = found.get(0).map_or(0..0, |whole| whole.range());
         let key = found.name("key").map_or("", |key| key.as_str());
         let flag = || Scan::Flagged(Finding::assignment(whole.start, key));
-        if covered
-            .last()
-            .is_some_and(|range: &std::ops::Range<usize>| {
-                range.start <= whole.start && whole.end <= range.end
-            })
-        {
+        if covered.last().is_some_and(|range: &Range<usize>| {
+            range.start <= whole.start && whole.end <= range.end
+        }) {
             continue;
         }
         let text = value.as_str();
@@ -337,6 +418,25 @@ fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
         // part of the value, so the capture is incomplete.
         let bare = found.name("bare").is_some();
         let quote = line[..value.start()].chars().next_back().unwrap_or('"');
+        // An approved value stands where it is all that a code span has left. This
+        // only approves: what is flagged is still judged with the backtick and all.
+        let in_span = code_spans
+            .get(code_spans.partition_point(|span| span.end <= offset + whole.start))
+            .filter(|span| span.start <= offset + whole.start)
+            .and_then(|span| line.get(value.start()..span.end - offset))
+            .and_then(|held| match bare {
+                true => Some(held),
+                false => held.strip_suffix(quote),
+            })
+            .filter(|held| approved(held));
+        if let Some(held) = in_span {
+            let end = value.start() + held.len();
+            let after = &line[end + if bare { 0 } else { quote.len_utf8() }..];
+            if ends_with_code_span(after) {
+                covered.push(value.start()..end);
+                continue;
+            }
+        }
         let continues = if bare {
             let rest = &line[value.end()..];
             let tail = rest.trim_start();
@@ -380,7 +480,9 @@ fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
         if let Some(path) = templated {
             // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. The
             // match may have been cut short, so judge what is inside it.
-            if let Some(inner) = find_suspicious(&line[path.clone()], allowed, flag_assignments) {
+            if let Some(inner) =
+                find_suspicious(&line[path.clone()], allowed, flag_assignments, &[])
+            {
                 return Scan::Flagged(inner.shift(path.start));
             }
             // judged whole, token formats inside included
@@ -498,17 +600,42 @@ fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
 /// assignments. High-confidence token formats and private key blocks are still
 /// checked on those lines.
 fn is_minified_candidate_path(path: &str) -> bool {
-    let file_name = path.rsplit('/').next().unwrap_or(path);
-    if !file_name.trim_start_matches('.').contains('.') {
-        return false;
-    }
-    let Some(ext) = file_name.rsplit('.').next() else {
-        return false;
-    };
     matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "js" | "mjs" | "cjs" | "css" | "map"
+        extension(path).as_deref(),
+        Some("js" | "mjs" | "cjs" | "css" | "map")
     )
+}
+
+/// The lowercase extension of a saved path. A dotfile such as `.map` has none.
+fn extension(path: &str) -> Option<String> {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    file_name
+        .trim_start_matches('.')
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+}
+
+/// How the lines of a file are read, by its name. Only `Full` flags all that the
+/// others do.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ScanMode {
+    Full,
+    /// Long lines are checked only for tokens and private keys.
+    Minified,
+    /// A code span ends an approved value.
+    Markdown,
+}
+
+impl ScanMode {
+    fn of(path: &str) -> Self {
+        if is_minified_candidate_path(path) {
+            Self::Minified
+        } else if matches!(extension(path).as_deref(), Some("md" | "markdown")) {
+            Self::Markdown
+        } else {
+            Self::Full
+        }
+    }
 }
 
 struct AllowedPaths {
@@ -596,10 +723,10 @@ pub(crate) fn audit_unpublished(
         Some(upstream) => repo.reachable_objects(upstream)?,
         None => BTreeSet::new(),
     };
-    // Track local scans by (blob OID, minified_candidate) so a minified-mode
-    // scan on a `.js` copy never suppresses a full scan on a `.json` copy with
-    // identical content.
-    let mut scanned: BTreeSet<(String, bool)> = BTreeSet::new();
+    // Track local scans by (blob OID, mode) so a minified-mode scan on a `.js`
+    // copy, or a Markdown one on a `.md` copy, never suppresses a full scan on a
+    // `.json` copy with identical content.
+    let mut scanned: BTreeSet<(String, ScanMode)> = BTreeSet::new();
     // Oldest first, so the report names the commit that introduced the secret.
     for commit in commits.iter().rev() {
         for entry in repo.ls_tree(commit)? {
@@ -611,9 +738,9 @@ pub(crate) fn audit_unpublished(
             {
                 continue;
             }
-            let minified_candidate = is_minified_candidate_path(&entry.path);
-            if scanned.contains(&(entry.oid.clone(), false))
-                || !scanned.insert((entry.oid.clone(), minified_candidate))
+            let mode = ScanMode::of(&entry.path);
+            if scanned.contains(&(entry.oid.clone(), ScanMode::Full))
+                || !scanned.insert((entry.oid.clone(), mode))
             {
                 continue;
             }
@@ -622,11 +749,26 @@ pub(crate) fn audit_unpublished(
                 continue;
             }
             let text = String::from_utf8_lossy(&bytes);
+            let code_spans = match mode {
+                ScanMode::Markdown => code_spans(&text),
+                ScanMode::Full | ScanMode::Minified => Vec::new(),
+            };
+            let mut line_start = 0;
             if let Some((line_idx, column, reason)) =
-                text.lines().enumerate().find_map(|(i, line)| {
+                text.split_inclusive('\n').enumerate().find_map(|(i, raw)| {
+                    let start = line_start;
+                    line_start += raw.len();
+                    let line = raw.strip_suffix('\n').unwrap_or(raw);
+                    let line = line.strip_suffix('\r').unwrap_or(line);
                     let flag_assignments =
-                        !(minified_candidate && line.len() > MINIFIED_LINE_BYTES);
-                    find_suspicious(line, allowed_values, flag_assignments).map(|finding| {
+                        !(mode == ScanMode::Minified && line.len() > MINIFIED_LINE_BYTES);
+                    let first = code_spans.partition_point(|span| span.start < start);
+                    let spans: Vec<_> = code_spans[first..]
+                        .iter()
+                        .take_while(|span| span.end <= start + line.len())
+                        .map(|span| span.start - start..span.end - start)
+                        .collect();
+                    find_suspicious(line, allowed_values, flag_assignments, &spans).map(|finding| {
                         let column = line[..finding.offset].chars().count() + 1;
                         (i, column, finding.reason)
                     })
@@ -965,6 +1107,178 @@ mod tests {
     }
 
     #[test]
+    fn an_allowed_value_in_a_code_span_ends_at_its_backtick() {
+        let line = "sealed with `systemd-creds --user --with-key=host+tpm2`, and a drop-in";
+        assert!(suspicious_in_markdown(line, &[]));
+        let allowed = vec!["host+tpm2".to_string()];
+        for line in [
+            line,
+            "`--with-key=host+tpm2`",
+            "(see `--with-key=host+tpm2`).",
+            "| `--with-key=host+tpm2` | note |",
+            "``--with-key=host+tpm2``, and",
+            "a `code` span, then `--with-key=host+tpm2`: note",
+            "`with-key: host+tpm2`, and a drop-in",
+            "`WITH_KEY=\"host+tpm2\"`, and a drop-in",
+            "`WITH_KEY='host+tpm2'`, and a drop-in",
+            "`--with-key=host+tpm2`; and `--other-key=host+tpm2`.",
+            // the span goes on after the `;` that splits two commands
+            "`API_KEY=a;systemd-creds --with-key=host+tpm2`",
+            // a backtick that opens nothing
+            "see ` then ``--with-key=host+tpm2``.",
+        ] {
+            assert!(!suspicious_in_markdown(line, &allowed), "{line}");
+        }
+        // what a config already allows, the backtick and comma included, still works
+        assert!(!suspicious_in_markdown(line, &["host+tpm2`,".to_string()]));
+        // the value is only part of the word, or there is no span for the backtick to end
+        for line in [
+            "--with-key=host+tpm2`, and a drop-in",
+            "WITH_KEY=host+tpm2`actual-secret`",
+            "with-key: host+tpm2`, actual-secret",
+            "a `code` span, then --with-key=host+tpm2`, and",
+            "`--with-key=host+tpm2`actual-secret",
+            "`--with-key=host+tpm2`,actual-secret",
+            "`--with-key=host+tpm2-actual-secret`, and",
+            "`--with-key=host+tpm2,actual-secret`, and",
+            "`--with-key=actual-secret`, and host+tpm2",
+            "``--with-key=host+tpm2`actual-secret``, and",
+            "`WITH_KEY=\"host+tpm2\"actual-secret`, and",
+            "`WITH_KEY=\"host+tpm2`actual-secret\"`, and",
+            "`with-key: host+tpm2 actual-secret`, and",
+        ] {
+            assert!(suspicious_in_markdown(line, &allowed), "{line}");
+        }
+        // the span ends at its own backtick, not at one in an allowed value
+        let crossing = ["host+tpm2`x".to_string()];
+        assert!(suspicious_in_markdown(
+            "`DB_PASSWORD=host+tpm2`x`!!!",
+            &crossing
+        ));
+        assert!(!suspicious_in_markdown(
+            "``DB_PASSWORD=host+tpm2`x``!!!",
+            &crossing
+        ));
+        // an approved span hides nothing else on its line
+        for line in [
+            "`--with-key=host+tpm2`, then `DB_PASSWORD=hunter2hunter2`",
+            "`--with-key=host+tpm2`; DB_PASSWORD=hunter2hunter2",
+            "`DB_PASSWORD=hunter2hunter2`, then `--with-key=host+tpm2`",
+            "`--with-key=host+tpm2`, `ghp_abcdefghijklmnopqrstuvwxyz0123456789`",
+            "`with-key: host+tpm2`, password: hunter2hunter2",
+            // the span is closed by the time the second command starts
+            "`API_KEY=test;echo ready` DB_PASSWORD=host+tpm2`!!!",
+            // an escaped backtick opens nothing
+            "\\` DB_PASSWORD=host+tpm2`!!!",
+        ] {
+            assert!(suspicious_in_markdown(line, &allowed), "{line}");
+        }
+    }
+
+    #[test]
+    fn secrets_in_and_around_backticks_are_flagged() {
+        for line in [
+            "run `export DB_PASSWORD=hunter2hunter2`, then",
+            "run `export DB_PASSWORD=\"hunter2hunter2\"`, then",
+            "`password: hunter2hunter2`",
+            "``API_KEY=abcdefghijkl``",
+            "password: hunter2`hunter2",
+            "password: abc`defghijkl",
+            "`x` password=abc`defghijkl",
+            "`password=abc`defghijkl",
+            "`password=abc`,defghijkl",
+            "`x password=hunter2hunter2",
+            "`ghp_abcdefghijklmnopqrstuvwxyz0123456789`",
+            "`API_KEY=a;DEPLOY_TOKEN=abcdefghijkl1234`",
+        ] {
+            assert!(suspicious(line, &[]), "{line}");
+            assert!(suspicious_in_markdown(line, &[]), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_backtick_ends_an_allowed_value_only_in_markdown_text() {
+        let allowed = ["host+tpm2".to_string()];
+        let temporary = tempfile::tempdir().unwrap();
+        let repo = HistoryRepo::open_or_init_in(temporary.path())
+            .unwrap()
+            .unwrap();
+        let audit = |path: &str, body: &str| {
+            let saved = commit_path(&repo, None, path, body.as_bytes());
+            audit_unpublished(&repo, &saved, None, &allowed, &[])
+        };
+        let note = "sealed with `--with-key=host+tpm2`, and\n";
+        let yaml = "{note: '`', password: host+tpm2` actual-secret}\n";
+        audit("home/notes.md", note).unwrap();
+        audit("home/NOTES.MD", note).unwrap();
+        audit("home/notes.md", &format!("---\na: b\n---\n{note}")).unwrap();
+        audit("home/notes.md", &format!("```sh\nls\n```\n{note}")).unwrap();
+        audit("home/notes.md", &format!("```inline``` code\n{note}")).unwrap();
+        audit("home/notes.md", &format!("+++\na = 1\n+++\n{note}")).unwrap();
+        audit("home/notes.md", &format!("caf\u{e9}\r\n\r\n- {note}")).unwrap();
+        // a fence ends with the quote or list it is in
+        audit("home/notes.md", &format!("- ```sh\n  ls\n\n{note}")).unwrap();
+        audit("home/notes.md", &format!("> ```sh\n> ls\n\n{note}")).unwrap();
+        audit("home/notes.md", &format!("> > ```sh\n> > ls\n> {note}")).unwrap();
+        // the end of a block can be indented, past the space after `>` or by a tab
+        audit(
+            "home/notes.md",
+            &format!(">```sh\n> ls\n>    ```\n> {note}"),
+        )
+        .unwrap();
+        audit("home/notes.md", &format!("- ```sh\n  ls\n\t```\n  {note}")).unwrap();
+        // in a config file a backtick is part of the value
+        for path in ["home/app.yaml", "home/.bashrc", "home/.md"] {
+            assert!(audit(path, note).is_err(), "{path}");
+            assert!(audit(path, yaml).is_err(), "{path}");
+        }
+        // and in the config a Markdown file holds
+        let mut missed = vec![];
+        for body in [
+            format!("---\n{yaml}---\n"),
+            format!("```yaml\n{yaml}```\n"),
+            format!("````\n```\n{yaml}````\n"),
+            format!("- ~~~\n  {yaml}  ~~~\n"),
+            format!("> ```\n> {yaml}> ```\n"),
+            // these look like the end of the block, and are part of it
+            format!("```\n> ```\n{yaml}```\n"),
+            format!("```\n- ```\n{yaml}```\n"),
+            format!("```\n    ```\n{yaml}```\n"),
+            format!("```\n\t```\n{yaml}```\n"),
+            format!("> ```\n> > ```\n> {yaml}> ```\n"),
+            format!("1. ```\n   {yaml}   ```\n"),
+            format!("text\n\n    {yaml}"),
+            format!("<pre>\n{yaml}</pre>\n"),
+            format!("\u{feff}---\n{yaml}---\n"),
+            format!("---\n\n{yaml}\n---\n"),
+            format!("---\r\n{yaml}\r\n---\r\n"),
+            format!("+++\n{yaml}+++\n"),
+            format!("---\n{yaml}"),
+        ] {
+            if audit("home/notes.md", &body).is_ok() {
+                missed.push(body);
+            }
+        }
+        assert!(missed.is_empty(), "{missed:#?}");
+
+        // a copy of a note under another name is still read in full
+        let oid = repo.hash_blob(note.as_bytes()).unwrap();
+        let file = |path: &str| Overlay {
+            path: path.into(),
+            object: Some(("100644".into(), oid.clone())),
+        };
+        let tree = repo
+            .compose(
+                &repo.empty_object("tree").unwrap(),
+                &[file("home/a.md"), file("home/b.yaml")],
+            )
+            .unwrap();
+        let copies = repo.commit_tree(&tree, vec![], "save").unwrap();
+        let err = audit_unpublished(&repo, &copies, None, &allowed, &[]).unwrap_err();
+        assert!(err.to_string().contains("home/b.yaml"), "{err}");
+    }
+
+    #[test]
     fn an_allowed_value_unblocks_the_audit() {
         let temporary = tempfile::tempdir().unwrap();
         let repo = HistoryRepo::open_or_init_in(temporary.path())
@@ -1076,7 +1390,7 @@ mod tests {
             ),
         ];
         for (line, expected_col, expected_reason, secret) in cases {
-            let finding = find_suspicious(line, &[], true).unwrap_or_else(|| panic!("{line}"));
+            let finding = find_suspicious(line, &[], true, &[]).unwrap_or_else(|| panic!("{line}"));
             let col = line[..finding.offset].chars().count() + 1;
             assert_eq!(col, expected_col, "{line}");
             assert_eq!(finding.reason, expected_reason, "{line}");

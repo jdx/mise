@@ -193,24 +193,21 @@ mod tests {
     #[test]
     fn says_where_a_task_key_belongs_that_a_template_cannot_set() {
         for table in ["task_templates.x", "monorepo.task_defaults.x"] {
-            for key in ["raw", "interactive", "quiet", "hide", "raw_args", "extends"] {
-                let value = if key == "extends" { "\"y\"" } else { "true" };
-                assert_eq!(
-                    warn(&format!("[{table}]\n{key} = {value}\n")),
-                    [format!(
-                        "unknown field in mise.toml:2:1: {table}.{key} (task templates and \
-                         defaults do not accept {key}; set it on the task)"
-                    )]
-                );
-            }
+            assert_eq!(
+                warn(&format!("[{table}]\nextends = \"y\"\n")),
+                [format!(
+                    "unknown field in mise.toml:2:1: {table}.extends (task templates and \
+                     defaults do not accept extends; set it on the task)"
+                )]
+            );
         }
     }
 
     #[test]
     fn does_not_suggest_a_key_the_table_turns_off() {
         assert_eq!(
-            warn("[task_templates.x]\nhidee = true\n"),
-            ["unknown field in mise.toml:2:1: task_templates.x.hidee"]
+            warn("[task_templates.x]\nsecret = []\n"),
+            ["unknown field in mise.toml:2:1: task_templates.x.secret"]
         );
         assert_eq!(
             warn("[task_templates.x]\ndepend = []\n"),
