@@ -16,7 +16,7 @@ use jiff::Timestamp;
 use mise_config::skills::{ROOT_PATH, SkillDecl, group_dir};
 
 use super::add::is_not_found;
-use super::{Declaration, Origin, Pin, is_global_config};
+use super::{Declaration, Layer, Origin, Pin, is_global_config};
 use crate::config::Config;
 use crate::config::config_file::config_root::config_root;
 use crate::lockfile::Lockfile;
@@ -268,6 +268,7 @@ impl Declaration {
     pub(super) fn member(&self, config: &Config, name: &str, pin: &Pin) -> Option<Declaration> {
         let decl = member_decl(&self.decl, &self.group_dir()?, name)?;
         let mut member = Declaration::new(config, &self.config, name.to_string(), decl);
+        member.include = self.include.clone();
         // an entry for another commit is one the group has moved past
         member
             .locked
@@ -288,7 +289,7 @@ impl Declaration {
 
 /// `declarations` with each group followed by its skills, as far as they are
 /// known. A skill declared on its own wins over one of a group, and a group of
-/// a file that ranks higher over a later one. With `by_project` each project of
+/// a file that ranks higher over a later one, where an include ranks below its file. With `by_project` each project of
 /// a monorepo has its own names. With `strict`, two groups of one file that
 /// hold the same name are an error, and without it each gives its skill. So does
 /// each where one is of an npm package: what that holds changes without mise, and
@@ -309,11 +310,11 @@ pub(super) fn expand(
         .collect();
     // the file whose group gives a name, and the one whose group of a repository
     // does
-    let mut taken: HashMap<(String, Option<PathBuf>), PathBuf> = HashMap::new();
-    let mut fetched: HashMap<(String, Option<PathBuf>), PathBuf> = HashMap::new();
+    let mut taken: HashMap<(String, Option<PathBuf>), Layer> = HashMap::new();
+    let mut fetched: HashMap<(String, Option<PathBuf>), Layer> = HashMap::new();
     // the group of a repository that holds a name in each file, whether or not
     // it gives it
-    let mut held: HashMap<(String, PathBuf), String> = HashMap::new();
+    let mut held: HashMap<(String, Layer), String> = HashMap::new();
     let mut expanded = vec![];
     for mut declaration in declarations {
         // skills of a group are made anew from what it stands at now
@@ -332,13 +333,14 @@ pub(super) fn expand(
             continue;
         };
         let mut found = vec![];
+        let layer = declaration.layer();
         for name in &names {
             let key = (name.clone(), project(&declaration.config));
             if own.contains(&key) {
                 continue;
             }
             let clash = pin.as_ref().and_then(|_| {
-                let in_file = (name.clone(), declaration.config.clone());
+                let in_file = (name.clone(), layer.clone());
                 held.insert(in_file, declaration.name.clone())
             });
             if let Some(group) = &clash
@@ -351,16 +353,12 @@ pub(super) fn expand(
             }
             // not strict, only lock entries are being weighed, and either
             // group of a clashing file may hold one
-            let first = taken
-                .entry(key.clone())
-                .or_insert_with(|| declaration.config.clone());
+            let first = taken.entry(key.clone()).or_insert_with(|| layer.clone());
             let giver = match &pin {
-                Some(_) => fetched
-                    .entry(key)
-                    .or_insert_with(|| declaration.config.clone()),
+                Some(_) => fetched.entry(key).or_insert_with(|| layer.clone()),
                 None => first,
             };
-            if *giver == declaration.config || clash.is_some() {
+            if *giver == layer || clash.is_some() {
                 found.extend(match &pin {
                     Some(pin) => declaration.member(config, name, pin),
                     None => declaration.package_member(config, name),

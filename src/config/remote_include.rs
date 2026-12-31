@@ -36,6 +36,8 @@ use crate::task::task_file_providers::{
 use crate::tera::contains_template_syntax;
 use crate::{dirs, hash};
 
+/// Under the cache directory.
+const CACHE_DIR: &str = "config-includes";
 const FRAGMENT_FILE: &str = "mise.toml";
 const DEFAULT_TTL: Duration = Duration::from_secs(60 * 60);
 /// The most text the includes of one project config may hold together in safe mode, where
@@ -367,6 +369,16 @@ pub(super) fn github_repo(url: &str) -> Option<&str> {
     (is_name(owner) && is_name(name)).then_some(repo)
 }
 
+/// Names the fragment at `include`, one of the [`ConfigFile::included_paths`] of `config`, in a
+/// message. The cached copy of a remote one is no file to send a user to.
+pub fn describe(include: &Path, config: &Path) -> String {
+    let config = file::display_path(config);
+    if include.starts_with(dirs::CACHE.join(CACHE_DIR)) {
+        return format!("a remote `include` of {config}");
+    }
+    format!("{}, an `include` of {config}", file::display_path(include))
+}
+
 fn check_fragment(body: &str, parent: &Path, reference: &str) -> Result<()> {
     MiseToml::parse_remote_fragment(body, parent, None)
         .map(|_| ())
@@ -411,9 +423,7 @@ async fn load(parent: &Path, reference: &str, source: Source<'_>) -> Result<(Pat
         Source::Providers(_) => "",
     };
     let key = hash::hash_sha256_to_str(&format!("{}\n{reference}{fetched_by}", parent.display()));
-    let cache = dirs::CACHE
-        .join("config-includes")
-        .join(format!("{key}.toml"));
+    let cache = dirs::CACHE.join(CACHE_DIR).join(format!("{key}.toml"));
     let age = file::modified_duration(&cache).ok();
     let ttl = ttl();
     debug!("config include {reference}: {pin:?}, cached {age:?} ago, ttl {ttl:?}");

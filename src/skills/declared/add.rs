@@ -17,7 +17,8 @@ use super::{Declaration, Fetched, Origin, Pin, fetch, is_shared, write_entries, 
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::config_file::{self, ConfigFile};
 use crate::config::{
-    Config, Settings, global_config_path, is_global_config, is_override_config, is_system_config,
+    Config, Settings, apply_includes, global_config_path, is_global_config, is_override_config,
+    is_system_config,
 };
 use crate::file::display_path;
 use crate::lockfile::skills::LockedSkill;
@@ -592,44 +593,43 @@ async fn declared_names(config: &Config, path: &Path) -> Result<HashSet<String>>
     if let Some((lockfile, _)) =
         lockfile::lockfile_path_for_tool_source(config, &ToolSource::MiseToml(path.to_path_buf()))
     {
-        names.extend(
-            config
-                .config_files
-                .iter()
-                .filter(|(p, _)| other(p) && writes(config, p, &lockfile))
-                .map(|(p, _)| skill_names_on_disk(p))
-                .flatten_ok()
-                .collect::<Result<Vec<_>>>()?,
-        );
+        for path in config.config_files.keys() {
+            if other(path) && writes(config, path, &lockfile) {
+                names.extend(skill_names_on_disk(path).await?);
+            }
+        }
     }
     // whatever its name, the target is written as TOML
     if path.exists() {
-        names.extend(MiseToml::from_file(path)?.skills_config().into_keys());
+        names.extend(skill_names_in(path).await?);
     }
     // a global file that is still to be made is not listed as one yet
     if is_global_config(path) || file::same_file(path, &global_config_path()) {
-        names.extend(
-            config
-                .config_files
-                .iter()
-                .filter(|(p, _)| other(p) && is_global_config(p) && !is_system_config(p))
-                .map(|(p, _)| skill_names_on_disk(p))
-                .flatten_ok()
-                .collect::<Result<Vec<_>>>()?,
-        );
+        for path in config.config_files.keys() {
+            if other(path) && is_global_config(path) && !is_system_config(path) {
+                names.extend(skill_names_on_disk(path).await?);
+            }
+        }
     }
     Ok(names)
 }
 
 /// The names `[skills]` declares in the file at `path` as it is now, which
 /// may no longer be as it was loaded. Only a TOML config holds any.
-fn skill_names_on_disk(path: &Path) -> Result<Vec<String>> {
+async fn skill_names_on_disk(path: &Path) -> Result<Vec<String>> {
     let toml = config_file::is_mise_toml_filename(path)
         || path.extension().is_some_and(|ext| ext == "toml");
     if !toml || !path.exists() {
         return Ok(vec![]);
     }
-    let cf = MiseToml::from_file(path)?;
+    skill_names_in(path).await
+}
+
+/// The names `[skills]` declares in the TOML config at `path`, its includes
+/// merged in.
+async fn skill_names_in(path: &Path) -> Result<Vec<String>> {
+    let cf: Arc<dyn ConfigFile> = Arc::new(MiseToml::from_file(path)?);
+    let cf = Box::pin(apply_includes(cf, None)).await?;
     Ok(cf.skills_config().into_keys().collect())
 }
 
