@@ -1677,21 +1677,49 @@ fn should_use_pgroup() -> bool {
 
 /// Put a non-interactive child in the process tree managed by mise.
 ///
+/// The process group is an attribute of the command and not a `pre_exec` hook: with a hook, Rust
+/// has to start the child with `fork`. On macOS, `fork` can crash in the child while another
+/// thread is inside a system library, before the command runs.
+///
 /// Callers must retain a [`RunningPidGuard`] after spawning the command.
 pub fn prepare_noninteractive_child(_cmd: &mut std::process::Command) {
     #[cfg(unix)]
     if should_use_pgroup() {
-        _cmd.env(TASK_PGID_MANAGED_ENV, "1");
-        unsafe {
-            _cmd.pre_exec(|| {
-                let _ = nix::unistd::setpgid(
-                    nix::unistd::Pid::from_raw(0),
-                    nix::unistd::Pid::from_raw(0),
-                );
-                Ok(())
-            });
-        }
+        use std::os::unix::process::CommandExt;
+        _cmd.env(TASK_PGID_MANAGED_ENV, "1").process_group(0);
     }
+}
+
+/// A command for `program` that is going to run in `cwd` with `path` as its `PATH`.
+///
+/// Rust starts a child with `fork` when its `PATH` is changed and `program` has to be searched
+/// for there. [`prepare_noninteractive_child`] says why macOS should not do that, so on macOS this
+/// does the search first. The program still sees the name it was called by.
+pub(crate) fn command_on_path(program: &str, path: &OsStr, cwd: &Path) -> std::process::Command {
+    #[cfg(target_os = "macos")]
+    if let Some(found) = find_on_path(program, path, cwd) {
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new(found);
+        command.arg0(program);
+        return command;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (path, cwd);
+    std::process::Command::new(program)
+}
+
+/// The file `execvp` runs for `program` in a child with this `path` and `cwd`, where a relative
+/// or empty entry counts from `cwd`. `None` for a program that is a path already.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn find_on_path(program: &str, path: &OsStr, cwd: &Path) -> Option<PathBuf> {
+    if program.contains('/') {
+        return None;
+    }
+    std::env::split_paths(path)
+        .map(|dir| cwd.join(dir).join(program))
+        .find(|file| {
+            file.is_file() && nix::unistd::access(file, nix::unistd::AccessFlags::X_OK).is_ok()
+        })
 }
 
 /// Put a child that runs mise tasks in the process tree managed by mise, isolated the way mise
@@ -3023,19 +3051,7 @@ impl<'a> CmdLineRunner<'a> {
         // an output-limit breach, or a stuck pipe relies on `killpg` reaching
         // descendants, not just the direct child.
         self.stdio.stdin = Some(Stdio::null());
-        #[cfg(unix)]
-        if should_use_pgroup() {
-            self.cmd.env(TASK_PGID_MANAGED_ENV, "1");
-            unsafe {
-                self.cmd.as_std_mut().pre_exec(|| {
-                    let _ = nix::unistd::setpgid(
-                        nix::unistd::Pid::from_raw(0),
-                        nix::unistd::Pid::from_raw(0),
-                    );
-                    Ok(())
-                });
-            }
-        }
+        prepare_noninteractive_child(self.cmd.as_std_mut());
         self.interrupt_on_timeout();
         let mut cp = self
             .spawn_async_with_etxtbsy_retry()
@@ -3289,19 +3305,7 @@ impl<'a> CmdLineRunner<'a> {
         let _read_lock = raw_read_lock().await;
         debug!("$ {self}");
         self.kill_on_drop = true;
-        #[cfg(unix)]
-        if should_use_pgroup() {
-            self.cmd.env(TASK_PGID_MANAGED_ENV, "1");
-            unsafe {
-                self.cmd.as_std_mut().pre_exec(|| {
-                    let _ = nix::unistd::setpgid(
-                        nix::unistd::Pid::from_raw(0),
-                        nix::unistd::Pid::from_raw(0),
-                    );
-                    Ok(())
-                });
-            }
-        }
+        prepare_noninteractive_child(self.cmd.as_std_mut());
         let mut cp = self
             .spawn_async_with_etxtbsy_retry()
             .await
