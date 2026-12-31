@@ -36,7 +36,56 @@ pub struct ManagerOutdated {
 /// Ask every manager at once. Each has `timeout` to answer, and one that fails
 /// or takes too long only costs its own packages their answer.
 pub async fn collect(mgrs: Vec<ManagerPackages>, timeout: Duration) -> Vec<ManagerOutdated> {
-    join_all(mgrs.iter().map(|mp| collect_manager(mp, timeout))).await
+    join_all(mgrs.into_iter().map(|mp| on_own_thread(mp, timeout))).await
+}
+
+/// How much longer to wait for a manager that did not notice its timeout.
+const GRACE: Duration = Duration::from_secs(5);
+
+/// Ask a manager on a thread of its own. Some of what managers do blocks, such
+/// as running `pkgutil` for a cask, and one that got stuck there would keep the
+/// others from answering. Its thread is left behind then, and ends with mise.
+async fn on_own_thread(mp: ManagerPackages, timeout: Duration) -> ManagerOutdated {
+    let name = mp.manager.name().to_string();
+    let requests = present(&mp.requests).cloned().collect::<Vec<_>>();
+    let runtime = tokio::runtime::Handle::current();
+    let (sender, answer) = tokio::sync::oneshot::channel();
+    let thread = std::thread::Builder::new()
+        .name(format!("outdated-{name}"))
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let _ = sender.send(runtime.block_on(collect_manager(&mp, timeout)));
+        });
+    let failure = match thread {
+        Err(err) => format!("could not start a thread: {err}"),
+        Ok(_) => match tokio::time::timeout(timeout + GRACE.min(timeout), answer).await {
+            Ok(Ok(result)) => return result,
+            Ok(Err(_)) => format!("asking {name} stopped unexpectedly"),
+            Err(_) => no_answer(&name, timeout),
+        },
+    };
+    ManagerOutdated {
+        name,
+        skipped: None,
+        packages: all_failed(requests, &failure),
+    }
+}
+
+fn no_answer(name: &str, timeout: Duration) -> String {
+    format!("{name} did not answer within {}s", timeout.as_secs())
+}
+
+/// Every package as failed, when not even the installed versions are known.
+fn all_failed(requests: Vec<PackageRequest>, reason: &str) -> Vec<OutdatedPackage> {
+    requests
+        .into_iter()
+        .map(|request| OutdatedPackage {
+            request,
+            display_name: None,
+            installed: None,
+            update: PackageUpdate::failed(reason),
+        })
+        .collect()
 }
 
 fn present(requests: &[PackageRequest]) -> impl Iterator<Item = &PackageRequest> {
@@ -78,16 +127,7 @@ async fn collect_manager(mp: &ManagerPackages, timeout: Duration) -> ManagerOutd
             statuses
         }
         Err(err) => {
-            let failed = PackageUpdate::failed(format!("{err:#}"));
-            result.packages = requests
-                .into_iter()
-                .map(|request| OutdatedPackage {
-                    request,
-                    display_name: None,
-                    installed: None,
-                    update: failed.clone(),
-                })
-                .collect();
+            result.packages = all_failed(requests, &format!("{err:#}"));
             return result;
         }
     };
@@ -102,7 +142,6 @@ async fn collect_manager(mp: &ManagerPackages, timeout: Duration) -> ManagerOutd
         Err(err) => vec![PackageUpdate::failed(format!("{err:#}")); installed.len()],
     }
     .into_iter();
-    let pins = mp.manager.supports_version_pins();
     for status in statuses {
         let update = match &status.state {
             // nothing to update: `status` lists what is missing
@@ -110,12 +149,12 @@ async fn collect_manager(mp: &ManagerPackages, timeout: Duration) -> ManagerOutd
             state if state.is_unavailable() => continue,
             PackageState::Unresolved { reason } => PackageUpdate::failed(reason),
             _ => match updates.next() {
-                Some(update) => hold_pinned(&status, update, pins),
+                Some(update) => update,
                 None => PackageUpdate::failed("no answer"),
             },
         };
         result.packages.push(OutdatedPackage {
-            installed: status.state.installed_version().map(str::to_string),
+            installed: installed_version(mp, &status).map(str::to_string),
             request: status.request,
             display_name: status.display_name,
             update,
@@ -135,11 +174,7 @@ impl Deadline<'_> {
     async fn limit<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
         match tokio::time::timeout_at(self.at, work).await {
             Ok(answer) => answer,
-            Err(_) => bail!(
-                "{} did not answer within {}s",
-                self.name,
-                self.timeout.as_secs()
-            ),
+            Err(_) => bail!(no_answer(self.name, self.timeout)),
         }
     }
 }
@@ -157,28 +192,48 @@ async fn updates(mp: &ManagerPackages, installed: &[PackageStatus]) -> Result<Ve
             installed.len()
         );
     }
-    Ok(updates)
+    let mut answers = vec![];
+    for (status, update) in installed.iter().zip(updates) {
+        answers.push(hold_pinned(mp, status, update).await?);
+    }
+    Ok(answers)
 }
 
-/// `upgrade` does not move a pinned package past its pin. It does install the
-/// pin where the manager can, so an update to exactly that is a normal one.
-fn hold_pinned(status: &PackageStatus, mut update: PackageUpdate, pins: bool) -> PackageUpdate {
+fn installed_version<'a>(mp: &ManagerPackages, status: &'a PackageStatus) -> Option<&'a str> {
+    let version = status.state.installed_version();
+    version.map(|version| mp.manager.bare_version(version))
+}
+
+/// `upgrade` does not move a pinned package past its pin, so for one only a
+/// newer version that the pin allows is an update.
+async fn hold_pinned(
+    mp: &ManagerPackages,
+    status: &PackageStatus,
+    update: PackageUpdate,
+) -> Result<PackageUpdate> {
     let (Some(pin), UpdateState::Outdated) = (&status.request.version, &update.state) else {
-        return update;
+        return Ok(update);
     };
-    let at_pin = !matches!(status.state, PackageState::VersionMismatch { .. });
-    // a pin may leave out the release
-    let offers_pin = update.available.as_deref().is_some_and(|available| {
-        let rest = available.strip_prefix(pin.as_str());
-        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
-    });
-    if at_pin {
-        update.state = UpdateState::Held(format!("the config pins {pin}"));
-    } else if !(pins && offers_pin) {
-        let reason = format!("the config pins {pin}, which is not installed");
-        update.state = UpdateState::Held(reason);
+    let available = update.available.as_deref().unwrap_or_default();
+    if mp.manager.supports_version_pins() {
+        if mp.manager.pin_allows(pin, available) {
+            return Ok(update);
+        }
+        let mut newest = installed_version(mp, status).unwrap_or_default();
+        let mut found = false;
+        for version in &update.versions {
+            if mp.manager.pin_allows(pin, version)
+                && mp.manager.version_is_newer(version, newest).await?
+            {
+                (newest, found) = (version, true);
+            }
+        }
+        if found {
+            return Ok(PackageUpdate::outdated(newest));
+        }
     }
-    update
+    let reason = format!("the config pins {pin}");
+    Ok(PackageUpdate::held(reason, available))
 }
 
 #[cfg(test)]
@@ -197,6 +252,8 @@ mod tests {
         FailsToList,
         FailsToAsk,
         Hangs,
+        /// like a program run without `await`
+        Blocks,
         Unavailable,
         ShortAnswer,
         /// keeps the default `updates`
@@ -263,6 +320,12 @@ mod tests {
                 })
                 .collect())
         }
+        fn pin_allows(&self, pin: &str, version: &str) -> bool {
+            pin == version || version.starts_with(&format!("{pin}-"))
+        }
+        async fn version_is_newer(&self, version: &str, than: &str) -> Result<bool> {
+            Ok(version > than)
+        }
         async fn updates(
             &self,
             installed: &[PackageStatus],
@@ -271,6 +334,7 @@ mod tests {
             match self.1 {
                 Behavior::FailsToAsk => bail!("could not reach the repository"),
                 Behavior::Hangs => std::future::pending::<()>().await,
+                Behavior::Blocks => std::thread::sleep(Duration::from_millis(500)),
                 Behavior::ShortAnswer => return Ok(vec![]),
                 Behavior::CannotTell => return NoAnswer(false).updates(installed, options).await,
                 Behavior::Plugin => return NoAnswer(true).updates(installed, options).await,
@@ -360,37 +424,53 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_pin_holds_only_what_upgrade_would_not_install() {
-        let state = |pin: &str, installed: &str, offered: &str, pins: bool| {
-            let mut requests = manager("a", Behavior::Answers, &["pinned"]).requests;
-            requests[0].version = Some(pin.to_string());
+    #[tokio::test]
+    async fn a_pin_holds_only_what_upgrade_would_not_install() {
+        let mp = manager("a", Behavior::Answers, &["pinned"]);
+        let answer = async |pin: &str, installed: &str, versions: &[&str]| {
+            let mut request = mp.requests[0].clone();
+            request.version = Some(pin.to_string());
             let status = PackageStatus {
-                request: requests.remove(0),
-                state: if pin == installed {
-                    PackageState::Installed {
-                        version: installed.to_string(),
-                    }
-                } else {
-                    PackageState::VersionMismatch {
-                        installed: installed.to_string(),
-                    }
+                request,
+                state: PackageState::VersionMismatch {
+                    installed: installed.to_string(),
                 },
                 display_name: None,
             };
-            hold_pinned(&status, PackageUpdate::outdated(offered), pins).state
+            let newest = PackageUpdate::outdated(*versions.last().unwrap());
+            let update = newest.with_versions(versions.iter().copied());
+            let update = hold_pinned(&mp, &status, update).await.unwrap();
+            (update.state, update.available.unwrap())
         };
-        assert_eq!(state("2.0", "1.0", "2.0", true), UpdateState::Outdated);
-        assert_eq!(state("2.0", "1.0", "2.0-1", true), UpdateState::Outdated);
-        let held = |reason: &str| UpdateState::Held(reason.to_string());
+        let outdated = |version: &str| (UpdateState::Outdated, version.to_string());
+        let held = |pin: &str, version: &str| {
+            let state = UpdateState::Held(format!("the config pins {pin}"));
+            (state, version.to_string())
+        };
+        assert_eq!(answer("2.0", "1.0", &["2.0"]).await, outdated("2.0"));
+        // the pin is not the newest version
+        let all = ["1.0", "2.0", "2.0-1", "3.0"];
+        assert_eq!(answer("2.0", "1.0", &all).await, outdated("2.0-1"));
+        assert_eq!(answer("2.0", "2.0", &all).await, outdated("2.0-1"));
+        assert_eq!(answer("2.0", "2.0-1", &all).await, held("2.0", "3.0"));
+        // no repository has it, or it is older than what is installed
+        assert_eq!(answer("2.5", "2.0", &all).await, held("2.5", "3.0"));
+        assert_eq!(answer("1.0", "2.0", &all).await, held("1.0", "3.0"));
+    }
+
+    #[tokio::test]
+    async fn a_manager_that_blocks_its_thread_does_not_stop_the_others() {
+        let results = run(vec![
+            manager("stuck", Behavior::Blocks, &["new"]),
+            manager("fine", Behavior::Answers, &["old"]),
+        ])
+        .await;
+        let failed = UpdateState::Failed("stuck did not answer within 0s".to_string());
+        assert_eq!(states(&results[0]), [("new", None, &failed)]);
         assert_eq!(
-            state("1.0", "1.0", "2.0", true),
-            held("the config pins 1.0")
+            states(&results[1]),
+            [("old", Some("1.0"), &UpdateState::Outdated)]
         );
-        let elsewhere = held("the config pins 2.0, which is not installed");
-        assert_eq!(state("2.0", "1.0", "3.0", true), elsewhere);
-        assert_eq!(state("2.0", "1.0", "2.0.1", true), elsewhere);
-        assert_eq!(state("2.0", "1.0", "2.0", false), elsewhere);
     }
 
     #[tokio::test]

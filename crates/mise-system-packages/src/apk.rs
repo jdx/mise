@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::process::Stdio;
 
 use async_trait::async_trait;
@@ -68,13 +69,15 @@ fn parse_apk_updates(
     policy: &str,
     installed: &[PackageStatus],
 ) -> Vec<PackageUpdate> {
-    let mut offered = std::collections::HashSet::new();
-    let mut package = "";
+    let mut offered: HashMap<&str, Vec<&str>> = HashMap::new();
+    let (mut package, mut version) = ("", "");
     for line in policy.lines() {
         if let Some(name) = line.strip_suffix(" policy:") {
             package = name;
-        } else if line.starts_with("    ") && !line.trim().ends_with("apk/db/installed") {
-            offered.insert(package);
+        } else if !line.starts_with("    ") {
+            version = line.trim().trim_end_matches(':');
+        } else if !line.trim().ends_with("apk/db/installed") {
+            offered.entry(package).or_default().push(version);
         }
     }
     installed
@@ -90,8 +93,14 @@ fn parse_apk_updates(
                     .then_some((columns.next()?, columns.next()?))
             });
             match row {
+                Some(("<", available)) if status.request.version.is_some() => {
+                    let versions = offered.get(name).into_iter().flatten().copied();
+                    PackageUpdate::outdated(available).with_versions(versions)
+                }
                 Some(("<", available)) => PackageUpdate::outdated(available),
-                Some(("=" | ">", _)) if offered.contains(name) => PackageUpdate::current(status),
+                Some(("=" | ">", available)) if offered.contains_key(name) => {
+                    PackageUpdate::new(updates::UpdateState::Current, available)
+                }
                 _ => PackageUpdate::unknown("not in the apk index on this machine"),
             }
         })
@@ -145,6 +154,15 @@ impl SystemPackageManager for ApkManager {
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         Ok(parse_apk_info(&stdout, pkgs))
+    }
+
+    async fn version_is_newer(&self, version: &str, than: &str) -> Result<bool> {
+        let order = updates::query_stdout("apk", &["version", "-t", version, than]).await?;
+        match order.trim() {
+            ">" => Ok(true),
+            "<" | "=" => Ok(false),
+            _ => bail!("apk could not compare {version} with {than}"),
+        }
     }
 
     async fn updates(
@@ -258,6 +276,12 @@ mod tests {
                 PackageUpdate::current(&packages[1]),
                 unknown.clone(),
             ]
+        );
+        let mut pinned = packages[0].clone();
+        pinned.request.version = Some("1.2.5-r25".to_string());
+        assert_eq!(
+            parse_apk_updates(versions, policy, &[pinned])[0].versions,
+            ["1.2.5-r25"]
         );
         // nothing printed for a package is not "up to date"
         assert_eq!(parse_apk_updates("", "", &packages), vec![unknown; 3]);

@@ -514,14 +514,23 @@ fn policy_update(
     on_hold: bool,
     newer: bool,
 ) -> PackageUpdate {
-    let offered = policy.is_some_and(|policy| {
-        let mut origins = policy.origins.values().flatten();
-        origins.any(|origin| !origin.ends_with("/dpkg/status"))
-    });
+    let versions = policy
+        .iter()
+        .flat_map(|policy| &policy.origins)
+        .filter(|(_, origins)| {
+            let mut origins = origins.iter();
+            origins.any(|origin| !origin.ends_with("/dpkg/status"))
+        })
+        .map(|(version, _)| version.as_str())
+        .collect::<Vec<_>>();
+    let offered = !versions.is_empty();
     match policy.map(|policy| (&policy.installed, &policy.candidate)) {
         Some((Some(_), Some(candidate))) if offered => match (newer, on_hold) {
-            (false, _) => PackageUpdate::current(status),
+            (false, _) => PackageUpdate::new(updates::UpdateState::Current, candidate),
             (true, true) => PackageUpdate::held("on hold in apt; see apt-mark", candidate),
+            (true, false) if status.request.version.is_some() => {
+                PackageUpdate::outdated(candidate).with_versions(versions)
+            }
             (true, false) => PackageUpdate::outdated(candidate),
         },
         _ => PackageUpdate::unknown("not in the apt package lists on this machine"),
@@ -537,7 +546,11 @@ async fn candidate_is_newer(policy: &PolicyOrigins) -> Result<bool> {
     if installed == candidate {
         return Ok(false);
     }
-    let args = ["--compare-versions", candidate, "gt", installed];
+    dpkg_version_is_newer(candidate, installed).await
+}
+
+async fn dpkg_version_is_newer(version: &str, than: &str) -> Result<bool> {
+    let args = ["--compare-versions", version, "gt", than];
     let output = updates::query("dpkg", &args).await?;
     match output.status.code() {
         Some(0) => Ok(true),
@@ -734,6 +747,10 @@ impl SystemPackageManager for AptManager {
             }
         }
         Ok(names.iter().map(|n| installable.contains(n)).collect())
+    }
+
+    async fn version_is_newer(&self, version: &str, than: &str) -> Result<bool> {
+        dpkg_version_is_newer(version, than).await
     }
 
     async fn updates(
@@ -1258,7 +1275,15 @@ curl:
         // the candidate is older, which `upgrade` does not move to
         assert_eq!(
             policy_update(&libc6, policies.get("libc6"), true, false),
-            PackageUpdate::current(&libc6)
+            PackageUpdate::new(updates::UpdateState::Current, "2.39-0ubuntu8.14")
+        );
+
+        // a pin chooses from what the repositories have
+        let mut pinned = libc6.clone();
+        pinned.request.version = Some("2.39-0ubuntu8.14".to_string());
+        assert_eq!(
+            policy_update(&pinned, policies.get("libc6"), false, true).versions,
+            ["2.39-0ubuntu8.14"]
         );
     }
 }

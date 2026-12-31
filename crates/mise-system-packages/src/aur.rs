@@ -6,7 +6,7 @@ use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use crate::options::ManagerPackageOptions;
-use crate::updates::PackageUpdate;
+use crate::updates::{PackageUpdate, UpdateState};
 use jdx_err::Result;
 use mise_util::cmd::CmdLineRunner;
 
@@ -208,19 +208,14 @@ fn is_vcs_package(name: &str) -> bool {
 }
 
 /// `newer` says whether `available` is newer than the installed version.
-fn aur_update(
-    status: &PackageStatus,
-    name: &str,
-    available: Option<&String>,
-    newer: bool,
-) -> PackageUpdate {
+fn aur_update(name: &str, available: Option<&String>, newer: bool) -> PackageUpdate {
     match available {
         None => PackageUpdate::unknown("not in the AUR"),
         Some(available) if newer => PackageUpdate::outdated(available),
         Some(_) if is_vcs_package(name) => {
             PackageUpdate::unknown("built from the newest source, which the AUR has no version of")
         }
-        Some(_) => PackageUpdate::current(status),
+        Some(available) => PackageUpdate::new(UpdateState::Current, available),
     }
 }
 
@@ -291,7 +286,7 @@ impl SystemPackageManager for AurManager {
                 }
                 _ => false,
             };
-            answers.push(aur_update(status, name, available, newer));
+            answers.push(aur_update(name, available, newer));
         }
         Ok(answers)
     }
@@ -510,27 +505,29 @@ mod tests {
 
     #[test]
     fn updates_do_not_guess_about_packages_without_a_version() {
-        use crate::updates::testing::installed;
         let update = |name: &str, available: Option<&str>| {
             let available = available.map(str::to_string);
             let newer = available.as_deref() > Some("2.0-1");
-            aur_update(&installed(name, "2.0-1"), name, available.as_ref(), newer)
+            aur_update(name, available.as_ref(), newer)
         };
         assert_eq!(
             update("yay", Some("3.0-1")),
             PackageUpdate::outdated("3.0-1")
         );
-        let current = PackageUpdate::current(&installed("yay", "2.0-1"));
-        assert_eq!(update("yay", Some("2.0-1")), current);
-        // built here before the AUR had it
-        assert_eq!(update("yay", Some("1.0-1")), current);
+        // the last one was built here before the AUR had it
+        for available in ["2.0-1", "1.0-1"] {
+            assert_eq!(
+                update("yay", Some(available)),
+                PackageUpdate::new(UpdateState::Current, available)
+            );
+        }
         assert_eq!(
             update("yay", None),
             PackageUpdate::unknown("not in the AUR")
         );
         assert!(matches!(
             update("neovim-git", Some("1.0-1")).state,
-            crate::updates::UpdateState::Unknown(_)
+            UpdateState::Unknown(_)
         ));
         assert_eq!(
             update("neovim-git", Some("3.0-1")),

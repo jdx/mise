@@ -140,19 +140,31 @@ fn parse_updates(
     search: &str,
     installed: &[PackageStatus],
 ) -> Vec<PackageUpdate> {
-    let versions = |output| {
+    let updates = |output| {
         table_rows(output, "Available Version")
             .into_iter()
             .collect::<HashMap<_, _>>()
     };
-    let (available, kept_back) = (versions(list_updates), versions(all_updates));
+    let (available, kept_back) = (updates(list_updates), updates(all_updates));
     let offered = table_rows(search, "Repository");
+    let versions = table_rows(search, "Version");
     installed
         .iter()
         .map(|status| {
             let name = status.request.name.as_str();
             if let Some(available) = available.get(name) {
-                PackageUpdate::outdated(*available)
+                let update = PackageUpdate::outdated(*available);
+                if status.request.version.is_none() {
+                    return update;
+                }
+                let versions = offered.iter().zip(&versions);
+                update.with_versions(
+                    versions
+                        .filter(|((package, repo), _)| {
+                            *package == name && *repo != "(System Packages)"
+                        })
+                        .map(|(_, (_, version))| *version),
+                )
             } else if let Some(available) = kept_back.get(name) {
                 let reason = "zypper keeps it back, such as for a lock or another vendor";
                 PackageUpdate::held(reason, *available)
@@ -224,6 +236,15 @@ impl SystemPackageManager for ZypperManager {
             &String::from_utf8_lossy(&output.stdout),
             pkgs,
         ))
+    }
+
+    fn pin_allows(&self, pin: &str, version: &str) -> bool {
+        let without_release = version.rsplit_once('-').map(|(version, _)| version);
+        version == pin || without_release == Some(pin)
+    }
+
+    async fn version_is_newer(&self, version: &str, than: &str) -> Result<bool> {
+        updates::rpm_version_is_newer(version, than).await
     }
 
     /// Compare with the repository metadata on this machine: only root may
@@ -363,6 +384,12 @@ mod tests {
                 PackageUpdate::current(&packages[0]),
                 PackageUpdate::current(&packages[1]),
             ]
+        );
+        let mut pinned = packages[0].clone();
+        pinned.request.version = Some("4.4".to_string());
+        assert_eq!(
+            parse_updates(list, list, search, &[pinned])[0].versions,
+            ["4.4-150400.27.6.1"]
         );
         // a locked package is only in the list with everything
         let held = &parse_updates(none, list, search, &packages)[0];

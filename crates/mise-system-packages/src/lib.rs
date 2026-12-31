@@ -394,12 +394,29 @@ pub trait SystemPackageManager: Send + Sync {
         true
     }
 
+    /// Whether `version` satisfies `pin`, as `installed` decides it.
+    fn pin_allows(&self, pin: &str, version: &str) -> bool {
+        pin == version
+    }
+
+    /// Whether `version` is newer than `than` by this manager's rules. Only
+    /// asked about the `versions` of its own `updates`.
+    async fn version_is_newer(&self, version: &str, than: &str) -> Result<bool> {
+        jdx_err::bail!("{} cannot compare {version} with {than}", self.name())
+    }
+
+    /// The version in an installed state, without what this manager adds to it
+    /// for display.
+    fn bare_version<'a>(&self, installed: &'a str) -> &'a str {
+        installed
+    }
+
     /// What this manager offers for `installed`, positionally. Every status is
     /// of a package that is on this machine and declared present.
     ///
-    /// Must never elevate, install, or change the package index that installs
-    /// read: refreshing it without upgrading leads to partial upgrades on
-    /// Arch. Versions are ordered by the manager's own rules. A package whose
+    /// Must never elevate, install, or ask for a refresh of the package index
+    /// that installs read: without an upgrade, that leads to partial upgrades
+    /// on Arch. dnf renews its cache by itself once that expires. Versions are ordered by the manager's own rules. A package whose
     /// answer cannot be told is unknown, never current.
     async fn updates(
         &self,

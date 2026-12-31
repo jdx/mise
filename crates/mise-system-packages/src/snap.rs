@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Stdio;
 
 use async_trait::async_trait;
@@ -259,10 +259,12 @@ fn reject_pins(pkgs: &[PackageRequest], action: &str) -> Result<()> {
 }
 
 /// Match `snap refresh --list` to the installed snaps. A refresh follows the
-/// channel a snap tracks, so that is what its answer is about.
+/// channel a snap tracks, so that is what its answer is about. It leaves out a
+/// snap that the store no longer has, which `snap info` shows without channels.
 fn parse_updates(
     refresh: &str,
     list: &str,
+    info: &str,
     installed: &[PackageStatus],
     options: &ManagerPackageOptions,
 ) -> Vec<PackageUpdate> {
@@ -276,6 +278,15 @@ fn parse_updates(
         })
         .collect::<HashMap<_, _>>();
     let list = parse_snap_list(list);
+    let mut in_store = HashSet::new();
+    let mut described = "";
+    for line in info.lines() {
+        if let Some(name) = line.strip_prefix("name:") {
+            described = name.trim();
+        } else if line.starts_with("channels:") {
+            in_store.insert(described);
+        }
+    }
     installed
         .iter()
         .map(|status| {
@@ -290,8 +301,10 @@ fn parse_updates(
                 PackageUpdate::unknown("tracks another channel than the config declares")
             } else if let Some(available) = refresh.get(name) {
                 PackageUpdate::outdated(*available)
-            } else {
+            } else if in_store.contains(name) {
                 PackageUpdate::current(status)
+            } else {
+                PackageUpdate::unknown("the snap store does not list it")
             }
         })
         .collect()
@@ -336,7 +349,13 @@ impl SystemPackageManager for SnapManager {
         Ok(statuses(&parse_snap_list(&output), pkgs, manager_options))
     }
 
-    /// Asks the store through snapd, without privileges.
+    fn bare_version<'a>(&self, installed: &'a str) -> &'a str {
+        let version = installed.split_once(" from ");
+        version.map_or(installed, |(version, _channel)| version)
+    }
+
+    /// Asks the store through snapd, without privileges. A hold does not
+    /// matter: naming a snap, as `upgrade` does, refreshes it anyway.
     async fn updates(
         &self,
         installed: &[PackageStatus],
@@ -344,7 +363,16 @@ impl SystemPackageManager for SnapManager {
     ) -> Result<Vec<PackageUpdate>> {
         let refresh = updates::query_stdout("snap", &["refresh", "--list"]).await?;
         let list = snap_list().await?;
-        Ok(parse_updates(&refresh, &list, installed, manager_options))
+        let names = installed.iter().map(|status| status.request.name.as_str());
+        let info = std::iter::once("info").chain(names).collect::<Vec<_>>();
+        let info = updates::query_stdout("snap", &info).await?;
+        Ok(parse_updates(
+            &refresh,
+            &list,
+            &info,
+            installed,
+            manager_options,
+        ))
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -632,12 +660,14 @@ hello     2.10             42     -                -           -
             installed("node", "22.11.0"),
             installed("hello", "2.10"),
         ];
+        let info = "name:      code\nchannels:\n  latest/stable: 1.96.0\n---\n\
+             name:      core22\nchannels:\n  latest/stable: 20241001\n";
         let refresh = "Name   Version  Rev    Size    Publisher    Notes\n\
              code   1.96.0   179    34.1MB  vscode**     classic\n\
              node   22.12.0  9300   34.1MB  iojs**       classic\n";
         let options = options(&[("node", Some("24/stable"), true)]);
         assert_eq!(
-            parse_updates(refresh, SNAP_LIST, &packages, &options),
+            parse_updates(refresh, SNAP_LIST, info, &packages, &options),
             [
                 PackageUpdate::outdated("1.96.0"),
                 PackageUpdate::current(&packages[1]),
@@ -645,5 +675,13 @@ hello     2.10             42     -                -           -
                 PackageUpdate::unknown("installed from a file, so it tracks no channel"),
             ]
         );
+        // `snap info` prints what is installed when the store has nothing
+        let gone = "name:      core22\ninstalled: 20241001 (1) 78MB base\n";
+        assert_eq!(
+            parse_updates("", SNAP_LIST, gone, &packages[1..2], &options),
+            [PackageUpdate::unknown("the snap store does not list it")]
+        );
+        assert_eq!(SnapManager.bare_version("1.5 from latest/stable"), "1.5");
+        assert_eq!(SnapManager.bare_version("1.5"), "1.5");
     }
 }

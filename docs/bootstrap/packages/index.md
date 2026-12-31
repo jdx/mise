@@ -379,7 +379,8 @@ vscode   golang.go   0.40.0     -          unknown (package plugins can't report
 ```
 
 It installs and upgrades nothing and never uses sudo. Each manager decides by
-its own rules which version is newer.
+its own rules which version is newer. For a pinned package, `Available` is the
+newest version that the pin allows, if that is newer than the installed one.
 
 | State      | Meaning                                                                                         |
 | ---------- | ----------------------------------------------------------------------------------------------- |
@@ -400,7 +401,7 @@ refresh it, but `upgrade` does and can find more:
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `apk`, `apt`, `zypper`    | The index of the last refresh, such as `sudo apt-get update`                                                                                                              |
 | `pacman`                  | The databases of the last `pacman -Syu`, or a fresh private copy if [`checkupdates` and `fakeroot`](/bootstrap/packages/pacman.html#list-available-updates) are installed |
-| `dnf`                     | The enabled repositories, through dnf's metadata cache                                                                                                                    |
+| `dnf`                     | The enabled repositories. dnf renews its own metadata cache once that expires                                                                                             |
 | `aur`                     | The AUR                                                                                                                                                                   |
 | `brew`, `brew-cask`       | Homebrew's published metadata, or the tap                                                                                                                                 |
 | `flatpak`, `flatpak-user` | The configured remotes                                                                                                                                                    |
