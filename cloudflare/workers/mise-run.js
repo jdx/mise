@@ -13,7 +13,8 @@ const REF_OR_ROLE = /^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}$/;
 // What `/gh/OWNER/REPO[@REF][/ROLE]` stands for, as the line that gives the
 // installer its arguments; null for any other path. Nothing is fetched from the
 // repository here: mise does that on the machine, and asks before it runs it.
-// "$@" keeps what was given after `sh -s --`.
+// --prompt-vars lets it ask for what the repository leaves open, such as the
+// machine's name. "$@" keeps what was given after `sh -s --`.
 function bootstrapArguments(path) {
   const [owner, repoAndRef, role, ...rest] = path
     .slice("/gh/".length)
@@ -27,7 +28,7 @@ function bootstrapArguments(path) {
   if (ref !== undefined && !REF_OR_ROLE.test(ref)) return null;
   if (role !== undefined && !REF_OR_ROLE.test(role)) return null;
   const env = role === undefined ? "" : ` -E '${role}'`;
-  return `set -- bootstrap --review --from '${owner}/${repoAndRef}'${env} "$@"\n`;
+  return `set -- bootstrap --review --prompt-vars --from '${owner}/${repoAndRef}'${env} "$@"\n`;
 }
 
 // An error whose body is a script, because `curl | sh` runs it when curl was

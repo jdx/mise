@@ -49,7 +49,13 @@ for (const [path, args] of Object.entries(accepted)) {
     const { status, body, fetched } = await get(path);
     assert.equal(status, 200);
     assert.deepEqual(fetched, ["https://mise.jdx.dev/install.sh"]);
-    const expected = ["bootstrap", "--review", "--from", ...args];
+    const expected = [
+      "bootstrap",
+      "--review",
+      "--prompt-vars",
+      "--from",
+      ...args,
+    ];
     assert.deepEqual(sh(body).stdout.trim().split("\n"), expected);
     // what the user adds comes last
     assert.deepEqual(sh(body, "--dry-run").stdout.trim().split("\n"), [

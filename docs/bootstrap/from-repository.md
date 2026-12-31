@@ -109,7 +109,7 @@ curl -fsSL https://mise.run/gh/you/workstation/mac | sh
 It is short for this:
 
 ```sh
-curl -fsSL https://mise.run | sh -s -- bootstrap --review --from you/workstation -E mac
+curl -fsSL https://mise.run | sh -s -- bootstrap --review --prompt-vars --from you/workstation -E mac
 ```
 
 mise.run only returns mise's installer. mise itself clones the repository, shows
@@ -120,7 +120,7 @@ anything, so the command needs a terminal.
 - Name a branch, tag, or commit after the repository, as in
   `/gh/you/workstation@v1/mac`. For a ref with a `/` in its name, use the long
   form.
-- Add more flags after `sh -s --`, for example `| sh -s -- --prompt-vars`.
+- Add more flags after `sh -s --`, for example `| sh -s -- --dry-run`.
 
 The repository must be public, unless Git on the machine can already read it.
 There is no such address for PowerShell.
