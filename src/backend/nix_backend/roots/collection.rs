@@ -10,7 +10,7 @@ use crate::dirs;
 #[cfg(target_os = "linux")]
 use jdix_lib::nix::gc::{FilesystemSupport, filesystem_support};
 use jdix_lib::nix::{
-    Client, Object,
+    Client,
     gc::{Collected, Entry, Inventory, Registry, Root, RootKind},
 };
 use jdx_err::{Result, WrapErr, ensure, err};
@@ -28,6 +28,7 @@ mod receipts;
 mod repair;
 #[cfg(test)]
 mod tests;
+mod unregistered;
 
 const GRACE: u64 = 7 * 24 * 60 * 60;
 const BATCH: usize = 32;
@@ -66,6 +67,11 @@ impl NixRoot {
             info!("No managed Nix store found");
         }
         for store in &stores.managed {
+            let unfinished = store.receipts.as_ref().map(|r| r.unfinished.as_slice());
+            if let Some(text) = unregistered::unfinished_text(unfinished.unwrap_or_default()) {
+                info!("{text}");
+            }
+            store.warn_unclear();
             let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let path = store.path.display();
             let found = if dry_run {
@@ -207,7 +213,7 @@ struct Store {
     path: PathBuf,
     registry: Registry,
     /// None when locked for repair, which must never reclaim.
-    receipts: Option<Vec<Object>>,
+    receipts: Option<receipts::Receipts>,
     _runtime: Option<File>,
     _parent: File,
 }
@@ -276,7 +282,7 @@ impl Store {
         deadline: Option<Instant>,
     ) -> Result<Self> {
         let mut store = Self::unscanned(path, parent)?;
-        let receipts = receipts::scan(path, client, deadline)
+        let receipts = receipts::scan(path, &store.registry, client, deadline)
             .wrap_err_with(|| format!("cannot verify Nix owners at {}", path.display()))?;
         store.receipts = Some(receipts);
         Ok(store)
@@ -301,8 +307,7 @@ impl Store {
         let receipts = self.receipts.as_ref().ok_or_else(|| {
             io::Error::other("the Nix store was locked without its receipts, so cannot be cleaned")
         })?;
-        Ok(receipts
-            .iter()
+        Ok((receipts.objects.iter())
             .map(|object| Root {
                 kind: RootKind::Receipt,
                 store_path: &object.store_path,
@@ -390,6 +395,13 @@ impl Store {
         self.registry
             .collect(client, now, grace, limit, || self.roots())
             .map_err(crate::backend::nix_backend::gc::name_repair)
+    }
+
+    /// Name the copies without a receipt that may be in use.
+    fn warn_unclear(&self) {
+        for unclear in self.receipts.iter().flat_map(|receipts| &receipts.unclear) {
+            warn!("{}", unclear.text());
+        }
     }
 
     /// Name what the pass that `found` it could not check. Never an error, as

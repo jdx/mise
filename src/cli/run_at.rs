@@ -20,7 +20,7 @@ use crate::config::Settings;
 use crate::config::config_file::{self, REQUIRE_EXPLICIT_TRUST_ENV};
 use crate::env;
 use crate::file::display_path;
-use crate::git::{Git, sanitize_git_command};
+use crate::git::{Git, clear_git_context, sanitize_git_command};
 use crate::task::run_report::{REPORT_FILE_ENV, RunReportWriter};
 use crate::ui::ctrlc;
 
@@ -272,7 +272,7 @@ async fn wait(
     sha: &str,
 ) -> std::io::Result<std::process::ExitStatus> {
     // A `GIT_DIR` inherited from a git hook would point the tasks' git at the user's checkout.
-    sanitize_git_command(cmd.as_std_mut());
+    clear_git_context(cmd.as_std_mut());
     cmd.current_dir(dir)
         // `--cd` was applied here already and is not in the child's arguments; the variable
         // would send the child, or a `mise` in the setup command, back to the user's checkout.

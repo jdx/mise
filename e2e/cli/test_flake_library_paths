@@ -64,7 +64,7 @@ reads = [
 ]
 record = dict(
     format=1, mise=version, conditions=os.environ.get('CONDITIONS', ''), drv=drv,
-    attribute='devShells.default', dir=project, root=project, slot=0, reads=reads, more=False,
+    attribute='devShells.default', dir=project, root=project, store=root, slot=0, reads=reads, more=False,
     index=None, variables=dict(PYTHONPATH=pythonpath, FLAKE_ONLY='flake', PYTHONSTARTUP='/x'))
 if os.environ.get('VARIABLE'):
     record['variables'][os.environ['VARIABLE']] = os.environ.get('VALUE', project + '/lib')
@@ -207,6 +207,58 @@ prepare "$own:$project/lib"
 ways "none none mine"
 assert_contains "cat ../messages" "applied only with --hook: PYTHONPATH, PYTHONSTARTUP"
 
+# Other languages, each with its own kind of list.
+# other VARIABLE VALUE: a shell with PYTHONPATH and this variable. The user has one too.
+other() {
+  VARIABLE=$1 VALUE=$2 prepare "$own"
+  export "$1=user"
+}
+value_of() { echo "mise x -- printenv $1 2>/dev/null"; }
+touch "$own/a.jar"
+while read -r name value; do
+  value=${value//OWN/$own} value=${value//SHARED/$shared}
+  other "$name" "$value"
+  assert "$(value_of "$name")" "$value"
+  assert_not_contains "mise hook-env -s bash 2>&1 >/dev/null" "$name"
+  # Where the user is, or in the project. PYTHONPATH doesn't suffer.
+  other "$name" "${value//$shared/lib}"
+  assert "mise x -- sh -c 'echo \$$name \$PYTHONPATH' 2>/dev/null" "user $own"
+  other "$name" "${value//$shared/$project/lib}"
+  assert "$(value_of "$name")" "user"
+  assert_contains "mise hook-env -s bash 2>&1 >/dev/null | grep 'only with --hook: '" " $name"
+  unset "$name"
+done <<'LIST'
+CLASSPATH OWN/a.jar:SHARED/*
+LUA_CPATH OWN/?.so;SHARED/?.so
+LUA_PATH ;;OWN/?.lua;SHARED/?/init.lua
+LUA_PATH_5_4 SHARED/?.lua
+NODE_PATH OWN:SHARED
+TCLLIBPATH OWN SHARED
+TCL_LIBRARY SHARED
+TK_LIBRARY SHARED
+LIST
+for list in "CLASSPATH $own:" "NODE_PATH :$own" "LUA_PATH ./?.lua;;" "TCLLIBPATH $own {}"; do
+  other "${list%% *}" "${list#* }"
+  assert "$(value_of "${list%% *}")" "user"
+  unset "${list%% *}"
+done
+# Each shell with nixpkgs' Lua has this, which is what Lua does without it.
+other LUA_PATH ";;"
+assert "$(value_of LUA_PATH)" ";;"
+assert "MISE_PARANOID=config $(value_of LUA_PATH)" ";;"
+unset LUA_PATH
+# Only Bundler reads these.
+other BUNDLE_GEMFILE gemfiles/a
+assert "$(value_of BUNDLE_GEMFILE)" "gemfiles/a"
+unset BUNDLE_GEMFILE
+# The project can set what is left out.
+other NODE_PATH "$project/lib"
+cp mise.toml ../mise.toml.before
+printf '[env]\nNODE_PATH = "{{config_root}}/lib"\n' >>mise.toml
+assert "$(value_of NODE_PATH)" "$project/lib"
+mv ../mise.toml.before mise.toml
+unset NODE_PATH
+
 # The files count as they are now, not as they were when the shell was prepared. What is
 # left out since then is said on stderr, unless the prompt has said it.
 lost="no longer sets PYTHONPATH without --hook"
@@ -286,8 +338,8 @@ terminal() {
   [ "$got" = "none none none" ] || [ "$what $got" = "trust " ] || fail "wrapper: $got"
   grep -q "$expected" ../messages || fail "wrapper says: $(cat ../messages)"
   eval "$(mise hook-env -s bash 2>../messages)"
-  [ -z "${PYTHONPATH-}" ] || fail "prompt: $PYTHONPATH"
-  grep -q "$expected\|--hook: PYTHONPATH" ../messages || fail "prompt says: $(cat ../messages)"
+  [ -z "${PYTHONPATH-}${LUA_PATH-}" ] || fail "prompt: ${PYTHONPATH-} ${LUA_PATH-}"
+  grep -q "$expected\|--hook: LUA_PATH, PYTHONPATH" ../messages || fail "prompt says: $(cat ../messages)"
 }
 what=$1 change=$2 undo=$3 expected=$4
 rm -rf ../agent "$MISE_CACHE_DIR/wrapper-plans"
@@ -298,8 +350,8 @@ before=$(entry)
 agent 2>/dev/null | grep -q PYTHONPATH || fail "agent before"
 [ "$(entry)" = "$before" ] || fail "agent does not print it again"
 (eval "$change"; agent >../out 2>../messages)
-! grep -q "PYTHONPATH=" ../out || fail "agent: $(grep PYTHONPATH= ../out)"
-grep -q "$expected\|--hook: PYTHONPATH" ../messages || fail "agent says: $(cat ../messages)"
+! grep -q "PYTHONPATH=\|LUA_PATH=" ../out || fail "agent: $(grep PATH= ../out)"
+grep -q "$expected\|--hook: LUA_PATH, PYTHONPATH" ../messages || fail "agent says: $(cat ../messages)"
 (eval "$undo")
 sleep 0.1
 (terminal)
@@ -307,7 +359,8 @@ sleep 0.1
 SH
 saved() { assert_succeed "bash ../saved.sh '$1' '$2' '$3' '$4'"; }
 export own
-TOLD=PYTHONSTARTUP prepare "$own"
+lost="no longer sets LUA_PATH, PYTHONPATH without --hook"
+TOLD=PYTHONSTARTUP VARIABLE=LUA_PATH VALUE=";;$own/?.lua" prepare "$own"
 saved "swapped" 'mv "$own" "$own.old"; ln -s "$project/lib" "$own"' 'rm "$own"; mv "$own.old" "$own"' "$lost"
 saved "gone" 'mv "$own" "$own.old"' 'mv "$own.old" "$own"' "$lost"
 saved "a parent swapped" 'mv "${own%/lib}" "${own%/*/*}/old"; ln -s "$project" "${own%/lib}"' 'rm "${own%/lib}"; mv "${own%/*/*}/old" "${own%/lib}"' "$lost"

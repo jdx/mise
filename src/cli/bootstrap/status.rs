@@ -121,6 +121,7 @@ impl BootstrapStatusReport {
 
 impl BootstrapStatus {
     pub(super) async fn run(self) -> Result<()> {
+        mise_util::output::ignore_closed_if(self.missing);
         if self.last_applied {
             // an unreadable record is an error, so `null` always means none;
             // `bootstrap remote status` relies on that

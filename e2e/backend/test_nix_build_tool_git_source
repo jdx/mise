@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# With `build = true`, a nix: tool can have a source that only a Git server has.
+# shellcheck source=e2e/fixtures/nix_build_tool.sh
+source "$ROOT/e2e/fixtures/nix_build_tool.sh"
+builder=pkgs/build-support/fetchgit/builder.sh
+curl -fsSL --retry 3 -o fetchgit.sh \
+  "https://raw.githubusercontent.com/NixOS/nixpkgs/dd3cfcafd3168dacca0c76edcb40f60247041ade/$builder"
+nixpkgs 1.0
+touch mise.lock
+tool git-source ", build = true"
+assert_succeed "mise install"
+assert "mise x -- sample" "sample 1.0
+# tmux-test"
+
+# Again without a network, from the finished build.
+assert_succeed "mise uninstall nix:git-source@1"
+assert_succeed "MISE_OFFLINE=1 mise install --locked"
+assert_contains "mise x -- sample" "# tmux-test"
