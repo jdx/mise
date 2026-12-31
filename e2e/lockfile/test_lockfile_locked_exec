@@ -206,7 +206,7 @@ sed -i.bak 's/mise_env = "ci"/mise_env = "team"/' "../a selected/mise.toml"
 assert_fail_contains "mise -C '../a selected' run version 2>&1" "Run \`mise -C '$selected' -E team lock\` to add it"
 mkdir "../a selected/sub"
 echo 'env = ["team"]' >"../a selected/sub/.miserc.toml"
-assert_fail_contains "mise -C '../a selected/sub' x -- dummy --version 2>&1" "Run \`mise -C '$selected' lock\` with an environment that loads"
+assert_fail_contains "mise -C '../a selected/sub' x -- dummy --version 2>&1" "Run \`mise -C '$selected' lock\` with only these environments active: ci, to add it"
 # The folder that the command names may give a set other members, or select nothing itself.
 printf '[env_sets]\nteam = ["dev"]\n' >"../a selected/.miserc.toml"
 printf '[env_sets]\nteam = ["ci"]\n' >"../a selected/sub/.miserc.toml"
@@ -230,6 +230,29 @@ if [[ $(uname) != MINGW* ]]; then
   assert "mise x -- dummy --version" "$good"
   cd ../project
 fi
+
+# Where no command has the same environments active, the hint lists them, as they change the version.
+mkdir -p ../inherited/child
+echo 'auto_env = true' >../inherited/.miserc.toml
+echo 'auto_env = false' >../inherited/child/.miserc.toml
+printf '[vars]\nversion = "1.0.0"\n[tools]\ndummy = "{{vars.version}}"\n' >../inherited/mise.toml
+printf '[vars]\nversion = "2.0.0"\n' >../inherited/mise.ci.toml
+inherited=$(cd ../inherited && pwd -P)
+command="mise -C ../inherited/child -E ci x -- dummy --version"
+assert_fail_contains "$command 2>&1" "Run \`mise -C $inherited lock\` with only these environments active: ci, to add it"
+assert_succeed "MISE_AUTO_ENV=0 mise -C $inherited -E ci lock"
+assert "$command" "$good"
+
+# Whether a `conf.d` file belongs to an environment depends on the folder that the command names.
+mkdir -p ../fragment/.config/mise/conf.d ../fragment/child
+echo 'env_conf_d = true' >../fragment/.miserc.toml
+echo 'env_conf_d = false' >../fragment/child/.miserc.toml
+printf '[tools]\ndummy = "2.0.0"\n' >../fragment/.config/mise/conf.d/tools.ci.toml
+fragment=$(cd ../fragment && pwd -P)
+command="mise -C ../fragment/child -E dev x -- dummy --version"
+assert_fail_contains "$command 2>&1" "Run \`mise -C $fragment -E ci lock\` to add it"
+assert_succeed "mise -C $fragment -E ci lock"
+assert "$command" "$good"
 
 # A task's `mise_env` also replaces `-E` for a tool from the base file.
 printf '[tasks.base]\nmise_env = "ci"\nrun = "dummy --version"\n[tools]\ndummy = "2.0.0"\n' >"../a selected/mise.toml"

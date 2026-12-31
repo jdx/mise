@@ -3,7 +3,7 @@
 //! Resolving leaves such a tool out, which is right for `mise ls` or a prompt. A command that
 //! starts without it would run another program of the same name on `PATH` instead.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -113,11 +113,8 @@ fn hint(request: &ToolRequest, command: &LockCommand, options: &str) -> String {
         }
         _ => "Run",
     };
-    let with = match &command.unselected {
-        Some(file) => format!(" with an environment that loads {}", display_path(file)),
-        None => String::new(),
-    };
-    format!("{when} `{}{options}`{with} to add it", command.line)
+    let LockCommand { line, condition } = command;
+    format!("{when} `{line}{options}`{condition} to add it")
 }
 
 /// The lockfile that lacks an entry of `request` for `platform`, `None` if no config owns the
@@ -138,13 +135,14 @@ pub(crate) fn missing_platform(
 
 struct LockCommand {
     line: String,
-    /// The config that `line` does not load, as mise knows no name that selects its environment.
-    unselected: Option<PathBuf>,
+    /// What the user has to select for `line`, as no `-E` that mise knows does it.
+    condition: String,
 }
 
 /// The `mise lock` that covers the config at `source`, to run where the user started this mise.
-/// It has the same environments active as the command that failed, or else the one that the file
-/// belongs to. `-E` also repeats `MISE_ENV`, which may be set for one command only.
+/// It has the same environments active as the command that failed, since any of them can change
+/// the version. Only for a config that these do not load, such as one that only a task loads, it
+/// names the file's own. `-E` also repeats `MISE_ENV`, which may be set for one command only.
 fn lock_command(config: &Config, source: Option<&ToolSource>) -> LockCommand {
     let path = source.and_then(ToolSource::path);
     let global = path.is_some_and(is_global_config);
@@ -164,27 +162,50 @@ fn lock_command(config: &Config, source: Option<&ToolSource>) -> LockCommand {
             &*env::MISE_ENV,
         ),
     };
+    // That folder may have other environment sets, or another `.miserc.toml` that selects some.
+    let runs_in = dir.clone().or_else(env::original_cwd).unwrap_or_default();
+    let there = |envs: &[String]| {
+        // Without names there is no `-E`.
+        env::environments_in(&runs_in, Some(envs).filter(|envs| !envs.is_empty()))
+    };
     let env_conf_d = if global {
         env::global_env_conf_d()
     } else {
-        env::env_conf_d()
+        env::env_conf_d_in(&runs_in)
     };
-    let own = path.and_then(|path| environment_by_name(path, env_conf_d));
-    let loads = |active: &[String]| own.as_ref().is_none_or(|own| active.contains(own));
-    // That folder may have other environment sets, or another `.miserc.toml` that selects some.
-    let runs_in = dir.clone().or_else(env::original_cwd).unwrap_or_default();
-    let there = |envs: &Option<Vec<String>>| env::environments_in(&runs_in, envs.as_deref());
-    let own_only = own.clone().map(|own| vec![own]);
-    let envs = [selected, Some(names.clone())]
-        .into_iter()
-        .find(|envs| loads(active) && there(envs) == *active)
-        // Such as a config that only a task loads.
-        .or_else(|| Some(own_only).filter(|envs| loads(&there(envs))));
-    let unselected = path.filter(|_| envs.is_none()).map(Path::to_path_buf);
-    let envs = envs.flatten().unwrap_or_default();
+    let own = path
+        .and_then(|path| Some((path, environment_by_name(path, env_conf_d)?)))
+        .filter(|(_, own)| !active.contains(own));
+    let (envs, condition) = match own {
+        None => match [selected.unwrap_or_default(), names.clone()]
+            .into_iter()
+            .find(|envs| there(envs) == *active)
+        {
+            Some(envs) => (envs, String::new()),
+            None if active.is_empty() => (vec![], " with no environment active".to_string()),
+            None => (
+                vec![],
+                format!(
+                    " with only these environments active: {},",
+                    active.join(", ")
+                ),
+            ),
+        },
+        // Naming a platform's environment would let it win over a more specific one.
+        Some((_, own))
+            if !env::platform_env_names().contains(&own)
+                && there(std::slice::from_ref(&own)).contains(&own) =>
+        {
+            (vec![own], String::new())
+        }
+        Some((path, _)) => (
+            vec![],
+            format!(" with an environment that loads {}", display_path(path)),
+        ),
+    };
     LockCommand {
         line: render_lock_command(dir.as_deref(), &envs, global),
-        unselected,
+        condition,
     }
 }
 
