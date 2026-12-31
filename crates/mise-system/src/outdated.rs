@@ -36,29 +36,7 @@ pub struct ManagerOutdated {
 /// Ask every manager at once. Each has `timeout` to answer, and one that fails
 /// or takes too long only costs its own packages their answer.
 pub async fn collect(mgrs: Vec<ManagerPackages>, timeout: Duration) -> Vec<ManagerOutdated> {
-    join_all(mgrs.iter().map(|mp| async move {
-        let name = mp.manager.name().to_string();
-        let answer = tokio::time::timeout(timeout, collect_manager(mp)).await;
-        let failure = match answer {
-            Ok(Ok(result)) => return result,
-            Ok(Err(err)) => format!("{err:#}"),
-            Err(_) => format!("{name} did not answer within {}s", timeout.as_secs()),
-        };
-        let packages = present(&mp.requests)
-            .map(|request| OutdatedPackage {
-                request: request.clone(),
-                display_name: None,
-                installed: None,
-                update: PackageUpdate::failed(&failure),
-            })
-            .collect();
-        ManagerOutdated {
-            name,
-            skipped: None,
-            packages,
-        }
-    }))
-    .await
+    join_all(mgrs.iter().map(|mp| collect_manager(mp, timeout))).await
 }
 
 fn present(requests: &[PackageRequest]) -> impl Iterator<Item = &PackageRequest> {
@@ -67,36 +45,64 @@ fn present(requests: &[PackageRequest]) -> impl Iterator<Item = &PackageRequest>
         .filter(|request| request.desired == PackageDesiredState::Present)
 }
 
-async fn collect_manager(mp: &ManagerPackages) -> Result<ManagerOutdated> {
+async fn collect_manager(mp: &ManagerPackages, timeout: Duration) -> ManagerOutdated {
+    let deadline = Deadline {
+        at: tokio::time::Instant::now() + timeout,
+        timeout,
+        name: mp.manager.name(),
+    };
     let mut result = ManagerOutdated {
         name: mp.manager.name().to_string(),
         skipped: None,
         packages: vec![],
     };
-    result.skipped = if mp.disabled {
-        Some("excluded by the system_packages.managers setting".to_string())
-    } else {
-        mp.manager.unavailable_reason_async().await
-    };
-    let requests = present(&mp.requests).cloned().collect::<Vec<_>>();
-    if result.skipped.is_some() || requests.is_empty() {
-        return Ok(result);
+    if mp.disabled {
+        result.skipped = Some("excluded by the system_packages.managers setting".to_string());
+        return result;
     }
-    let statuses = mp
-        .manager
-        .installed_with_options(&requests, &mp.options)
-        .await?;
+    let requests = present(&mp.requests).cloned().collect::<Vec<_>>();
+    let statuses = async {
+        let skipped = mp.manager.unavailable_reason_async().await;
+        if skipped.is_some() || requests.is_empty() {
+            return Ok((skipped, vec![]));
+        }
+        let statuses = mp
+            .manager
+            .installed_with_options(&requests, &mp.options)
+            .await?;
+        Ok((None, statuses))
+    };
+    let statuses = match deadline.limit(statuses).await {
+        Ok((skipped, statuses)) => {
+            result.skipped = skipped;
+            statuses
+        }
+        Err(err) => {
+            let failed = PackageUpdate::failed(format!("{err:#}"));
+            result.packages = requests
+                .into_iter()
+                .map(|request| OutdatedPackage {
+                    request,
+                    display_name: None,
+                    installed: None,
+                    update: failed.clone(),
+                })
+                .collect();
+            return result;
+        }
+    };
     let installed = statuses
         .iter()
         .filter(|status| status.state.installed_version().is_some())
         .cloned()
         .collect::<Vec<_>>();
     // the installed versions are known by now, so a failure keeps them
-    let mut updates = match updates(mp, &installed).await {
+    let mut updates = match deadline.limit(updates(mp, &installed)).await {
         Ok(updates) => updates,
         Err(err) => vec![PackageUpdate::failed(format!("{err:#}")); installed.len()],
     }
     .into_iter();
+    let pins = mp.manager.supports_version_pins();
     for status in statuses {
         let update = match &status.state {
             // nothing to update: `status` lists what is missing
@@ -104,7 +110,7 @@ async fn collect_manager(mp: &ManagerPackages) -> Result<ManagerOutdated> {
             state if state.is_unavailable() => continue,
             PackageState::Unresolved { reason } => PackageUpdate::failed(reason),
             _ => match updates.next() {
-                Some(update) => hold_pinned(&status, update),
+                Some(update) => hold_pinned(&status, update, pins),
                 None => PackageUpdate::failed("no answer"),
             },
         };
@@ -115,7 +121,27 @@ async fn collect_manager(mp: &ManagerPackages) -> Result<ManagerOutdated> {
             update,
         });
     }
-    Ok(result)
+    result
+}
+
+/// The time one manager has for all of its queries.
+struct Deadline<'a> {
+    at: tokio::time::Instant,
+    timeout: Duration,
+    name: &'a str,
+}
+
+impl Deadline<'_> {
+    async fn limit<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        match tokio::time::timeout_at(self.at, work).await {
+            Ok(answer) => answer,
+            Err(_) => bail!(
+                "{} did not answer within {}s",
+                self.name,
+                self.timeout.as_secs()
+            ),
+        }
+    }
 }
 
 async fn updates(mp: &ManagerPackages, installed: &[PackageStatus]) -> Result<Vec<PackageUpdate>> {
@@ -134,10 +160,23 @@ async fn updates(mp: &ManagerPackages, installed: &[PackageStatus]) -> Result<Ve
     Ok(updates)
 }
 
-/// `upgrade` keeps a pinned package at its pin, whatever the manager offers.
-fn hold_pinned(status: &PackageStatus, mut update: PackageUpdate) -> PackageUpdate {
-    if let (Some(version), UpdateState::Outdated) = (&status.request.version, &update.state) {
-        update.state = UpdateState::Held(format!("the config pins {version}"));
+/// `upgrade` does not move a pinned package past its pin. It does install the
+/// pin where the manager can, so an update to exactly that is a normal one.
+fn hold_pinned(status: &PackageStatus, mut update: PackageUpdate, pins: bool) -> PackageUpdate {
+    let (Some(pin), UpdateState::Outdated) = (&status.request.version, &update.state) else {
+        return update;
+    };
+    let at_pin = !matches!(status.state, PackageState::VersionMismatch { .. });
+    // a pin may leave out the release
+    let offers_pin = update.available.as_deref().is_some_and(|available| {
+        let rest = available.strip_prefix(pin.as_str());
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    });
+    if at_pin {
+        update.state = UpdateState::Held(format!("the config pins {pin}"));
+    } else if !(pins && offers_pin) {
+        let reason = format!("the config pins {pin}, which is not installed");
+        update.state = UpdateState::Held(reason);
     }
     update
 }
@@ -321,10 +360,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_pin_holds_only_what_upgrade_would_not_install() {
+        let state = |pin: &str, installed: &str, offered: &str, pins: bool| {
+            let mut requests = manager("a", Behavior::Answers, &["pinned"]).requests;
+            requests[0].version = Some(pin.to_string());
+            let status = PackageStatus {
+                request: requests.remove(0),
+                state: if pin == installed {
+                    PackageState::Installed {
+                        version: installed.to_string(),
+                    }
+                } else {
+                    PackageState::VersionMismatch {
+                        installed: installed.to_string(),
+                    }
+                },
+                display_name: None,
+            };
+            hold_pinned(&status, PackageUpdate::outdated(offered), pins).state
+        };
+        assert_eq!(state("2.0", "1.0", "2.0", true), UpdateState::Outdated);
+        assert_eq!(state("2.0", "1.0", "2.0-1", true), UpdateState::Outdated);
+        let held = |reason: &str| UpdateState::Held(reason.to_string());
+        assert_eq!(
+            state("1.0", "1.0", "2.0", true),
+            held("the config pins 1.0")
+        );
+        let elsewhere = held("the config pins 2.0, which is not installed");
+        assert_eq!(state("2.0", "1.0", "3.0", true), elsewhere);
+        assert_eq!(state("2.0", "1.0", "2.0.1", true), elsewhere);
+        assert_eq!(state("2.0", "1.0", "2.0", false), elsewhere);
+    }
+
     #[tokio::test]
     async fn a_failing_or_slow_manager_costs_only_its_own_packages() {
         let results = run(vec![
-            manager("slow", Behavior::Hangs, &["new"]),
+            manager("slow", Behavior::Hangs, &["new", "missing"]),
             manager("locked", Behavior::FailsToList, &["new", "absent"]),
             manager("offline", Behavior::FailsToAsk, &["new"]),
             manager("short", Behavior::ShortAnswer, &["new"]),
@@ -334,7 +406,7 @@ mod tests {
         let failed = |reason: &str| UpdateState::Failed(reason.to_string());
         assert_eq!(
             states(&results[0]),
-            [("new", None, &failed("slow did not answer within 0s"))]
+            [("new", Some("1.0"), &failed("slow did not answer within 0s"))]
         );
         assert_eq!(
             states(&results[1]),

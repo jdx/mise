@@ -57,12 +57,28 @@ impl SystemOutdated {
             }
             return table.print();
         }
-        if results.iter().any(|result| !result.packages.is_empty()) {
-            info!("all installed packages in [bootstrap.packages] are up to date");
-        } else {
-            info!("no packages from [bootstrap.packages] are installed");
-        }
+        info!("{}", summary(&results));
         Ok(())
+    }
+}
+
+/// What an empty table means. A manager that was not asked may have packages
+/// with updates, so it is named.
+fn summary(results: &[ManagerOutdated]) -> String {
+    let message = if results.iter().any(|result| !result.packages.is_empty()) {
+        "all installed packages in [bootstrap.packages] are up to date"
+    } else {
+        "no packages from [bootstrap.packages] are installed"
+    };
+    let skipped = results
+        .iter()
+        .filter(|result| result.skipped.is_some())
+        .map(|result| result.name.as_str())
+        .collect::<Vec<_>>();
+    if skipped.is_empty() {
+        message.to_string()
+    } else {
+        format!("{message} (not checked: {})", skipped.join(", "))
     }
 }
 

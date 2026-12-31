@@ -127,6 +127,13 @@ fn requested_tokens(pkgs: &[PackageRequest]) -> BTreeSet<String> {
         .collect()
 }
 
+const SKIPPED_APP_CURRENT: &str = "skipped: installed app is current or newer";
+const SKIPPED_APP_INCOMPARABLE: &str = "skipped: installed app version is incomparable";
+const SKIPPED_APP_UNREADABLE: &str = "skipped: installed app version is unreadable";
+const SKIPPED_PKG_CURRENT: &str = "skipped: installed package is current or newer";
+const SKIPPED_PKG_INCOMPARABLE: &str =
+    "skipped: installed package version is unreadable or incomparable";
+
 fn should_skip_installed(cask: &Cask, version: &str, mode: InstallMode) -> bool {
     version == cask.version || (mode == InstallMode::Install && cask.auto_updates)
 }
@@ -216,9 +223,12 @@ fn installed_skip_reason(
         live.build.as_deref(),
         Some(&receipt.version),
     ) {
-        return Ok(Some(
-            "skipped: installed app is current, newer, or incomparable",
-        ));
+        let (short, build) = (live.short.as_deref(), live.build.as_deref());
+        return Ok(Some(if app_version_reached(&cask.version, short, build) {
+            SKIPPED_APP_CURRENT
+        } else {
+            SKIPPED_APP_INCOMPARABLE
+        }));
     }
     if app_is_running(&live_path) {
         return Ok(Some("skipped: installed app is running and updates itself"));
@@ -290,7 +300,7 @@ fn unreadable_app_version_reason(app: &Path) -> &'static str {
     if writable_by_others(app) || writable_by_others(&app.join("Contents")) {
         "skipped: installed app is writable by other users; run `chmod -R go-w` on it to allow upgrades"
     } else {
-        "skipped: installed app version is unreadable"
+        SKIPPED_APP_UNREADABLE
     }
 }
 
@@ -311,13 +321,13 @@ fn pkg_upgrade_skip_reason(cask_version: &str, versions: &[String]) -> Option<&'
             compare_app_versions(version, cask_short),
             Some(std::cmp::Ordering::Equal | std::cmp::Ordering::Greater)
         ) {
-            return Some("skipped: installed package is current or newer");
+            return Some(SKIPPED_PKG_CURRENT);
         }
     }
     if outdated {
         None
     } else {
-        Some("skipped: installed package version is unreadable or incomparable")
+        Some(SKIPPED_PKG_INCOMPARABLE)
     }
 }
 
@@ -1553,7 +1563,7 @@ impl SystemPackageManager for BrewCaskManager {
                 let cask = self
                     .resolve_cask(&status.request, manager_options, false)
                     .await?;
-                cask_update(status, &cask)
+                cask_update(&cask)
             }))
             .buffered(jobs)
             .map(|update: Result<_>| {
@@ -1605,39 +1615,42 @@ impl SystemPackageManager for BrewCaskManager {
 
 /// What `upgrade` would do with an installed cask, and what keeps it from
 /// upgrading one that is behind.
-fn cask_update(status: &PackageStatus, cask: &Cask) -> Result<PackageUpdate> {
+fn cask_update(cask: &Cask) -> Result<PackageUpdate> {
     if cask.version == "latest" {
         return Ok(PackageUpdate::unknown("the cask does not say its version"));
     }
-    if let Some(version) = homebrew_installed_version(&cask.token)? {
-        return Ok(if version == cask.version {
-            PackageUpdate::current(status)
+    let state = if let Some(version) = homebrew_installed_version(&cask.token)? {
+        if version == cask.version {
+            UpdateState::Current
         } else {
-            let reason = "Homebrew manages it; upgrade it with brew".to_string();
-            PackageUpdate::new(UpdateState::Held(reason), &cask.version)
-        });
-    }
-    let artifacts = cask_artifacts(cask)?;
-    let installed = mise_installed_cask_version(cask)?;
-    let receipt = previous_receipt(cask)?;
-    let reason = installed_skip_reason(
-        cask,
-        &artifacts,
-        receipt.as_ref(),
-        installed.as_deref(),
-        InstallMode::Upgrade,
-    )?;
-    Ok(match reason {
-        // a repair of the installed version is not an update
-        None if installed.as_deref() == Some(&cask.version) => PackageUpdate::current(status),
-        None => PackageUpdate::outdated(&cask.version),
-        Some(reason) => match reason.strip_prefix("skipped: ") {
-            Some(reason) => {
-                PackageUpdate::new(UpdateState::Held(reason.to_string()), &cask.version)
-            }
-            None => PackageUpdate::current(status),
-        },
-    })
+            UpdateState::Held("Homebrew manages it; upgrade it with brew".to_string())
+        }
+    } else {
+        let installed = mise_installed_cask_version(cask)?;
+        let reason = installed_skip_reason(
+            cask,
+            &cask_artifacts(cask)?,
+            previous_receipt(cask)?.as_ref(),
+            installed.as_deref(),
+            InstallMode::Upgrade,
+        )?;
+        match reason {
+            // a repair of the installed version is not an update
+            None if installed.as_deref() == Some(&cask.version) => UpdateState::Current,
+            None => UpdateState::Outdated,
+            // the app updated itself
+            Some(SKIPPED_APP_CURRENT | SKIPPED_PKG_CURRENT) => UpdateState::Current,
+            Some(reason) => match (reason.strip_prefix("skipped: "), reason) {
+                (
+                    Some(why),
+                    SKIPPED_APP_INCOMPARABLE | SKIPPED_APP_UNREADABLE | SKIPPED_PKG_INCOMPARABLE,
+                ) => UpdateState::Unknown(why.to_string()),
+                (Some(why), _) => UpdateState::Held(why.to_string()),
+                (None, _) => UpdateState::Current,
+            },
+        }
+    };
+    Ok(PackageUpdate::new(state, &cask.version))
 }
 
 /// Whether install and upgrade would leave an installed cask to Homebrew.

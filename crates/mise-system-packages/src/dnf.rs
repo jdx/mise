@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 
@@ -119,6 +119,7 @@ async fn ostree_requests() -> Result<OstreeRequests> {
     let output = tokio::process::Command::new("rpm-ostree")
         .args(["status", "--json"])
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -313,6 +314,7 @@ impl DnfManager {
         let output = tokio::process::Command::new("rpm")
             .args(&args)
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -345,6 +347,7 @@ impl DnfManager {
         let version = tokio::process::Command::new("dnf")
             .arg("--version")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output()
             .await?;
         if !version.status.success() {
@@ -362,6 +365,7 @@ impl DnfManager {
         let output = tokio::process::Command::new("dnf")
             .args(&args)
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -380,11 +384,29 @@ impl DnfManager {
     }
 }
 
+/// The packages that `dnf versionlock list` names. dnf 4 prints
+/// `name-epoch:version-release.arch`, with `!` before a version it only leaves
+/// out; dnf 5 prints `Package name: name`.
+fn locked_names(locks: &str) -> HashSet<&str> {
+    locks
+        .lines()
+        .filter_map(|line| {
+            if let Some(name) = line.strip_prefix("Package name:") {
+                return Some(name.trim());
+            }
+            let (name, epoch) = line.trim().split_once(':')?.0.rsplit_once('-')?;
+            let is_lock = !name.starts_with('!') && epoch.chars().all(|c| c.is_ascii_digit());
+            is_lock.then_some(name)
+        })
+        .collect()
+}
+
 /// Match `name version-release` rows from two `dnf repoquery` runs, one with
 /// `--upgrades` and one for everything on offer, to the installed packages.
 fn parse_dnf_updates(
     upgrades: &str,
     offered: &str,
+    locks: &str,
     installed: &[PackageStatus],
 ) -> Vec<PackageUpdate> {
     let rows = |output| -> HashMap<&str, &str> {
@@ -393,12 +415,17 @@ fn parse_dnf_updates(
             .collect()
     };
     let (upgrades, offered) = (rows(upgrades), rows(offered));
+    let locked = locked_names(locks);
     installed
         .iter()
         .map(|status| {
             let name = status.request.name.as_str();
             if group_id(&status.request).is_some() {
                 PackageUpdate::unknown("dnf groups have no version")
+            } else if let Some(available) = offered.get(name).filter(|available| {
+                locked.contains(name) && Some(**available) != status.state.installed_version()
+            }) {
+                PackageUpdate::held("dnf versionlock locks it", *available)
             } else if let Some(available) = upgrades.get(name) {
                 PackageUpdate::outdated(*available)
             } else if offered.contains_key(name) {
@@ -557,7 +584,7 @@ impl SystemPackageManager for DnfManager {
             .map(|status| status.request.name.as_str())
             .collect::<Vec<_>>();
         if names.is_empty() {
-            return Ok(parse_dnf_updates("", "", installed));
+            return Ok(parse_dnf_updates("", "", "", installed));
         }
         // As a normal user, dnf keeps metadata in a cache of that user's own.
         // dnf 5 prints `\t` as it is, so the columns are separated by a space.
@@ -568,7 +595,19 @@ impl SystemPackageManager for DnfManager {
         // one after the other, so the second finds the metadata of the first
         let upgrades = updates::query_stdout("dnf", &upgrades).await?;
         let offered = updates::query_stdout("dnf", &offered).await?;
-        Ok(parse_dnf_updates(&upgrades, &offered, installed))
+        // dnf 4 lists a locked package's update and dnf 5 leaves it out. dnf 4
+        // fails here when its versionlock plugin is not installed.
+        let locks = updates::query("dnf", &["-q", "versionlock", "list"]).await?;
+        let locks = if locks.status.success() {
+            String::from_utf8_lossy(&locks.stdout).into_owned()
+        } else {
+            debug!(
+                "dnf versionlock list failed ({}), so no locks",
+                locks.status
+            );
+            String::new()
+        };
+        Ok(parse_dnf_updates(&upgrades, &offered, &locks, installed))
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -913,6 +952,7 @@ mod tests {
             parse_dnf_updates(
                 "glibc 2.34-290.el9_9.3\n\n",
                 "glibc 2.34-290.el9_9.3\n\nsetup 2.13.7-10.el9\n\n",
+                "",
                 &packages
             ),
             [
@@ -921,6 +961,34 @@ mod tests {
                 PackageUpdate::unknown("not in an enabled dnf repository"),
                 PackageUpdate::unknown("dnf groups have no version"),
             ]
+        );
+    }
+
+    #[test]
+    fn locked_packages_are_held() {
+        use crate::updates::testing::installed;
+        let packages = [
+            installed("bash", "5.1.8-6.el9_1"),
+            installed("curl", "8.9.1-2.fc41"),
+        ];
+        let offered = "bash 5.1.8-9.el9\ncurl 8.9.1-4.fc41\n";
+        let held = |available: &str| PackageUpdate::held("dnf versionlock locks it", available);
+        // dnf 4 lists the update that the lock keeps back
+        let dnf4 = "bash-0:5.1.8-6.el9_1.*\n!curl-0:8.9.1-3.fc41.*\n";
+        assert_eq!(
+            parse_dnf_updates(offered, offered, dnf4, &packages),
+            [held("5.1.8-9.el9"), PackageUpdate::outdated("8.9.1-4.fc41")]
+        );
+        // dnf 5 does not
+        let dnf5 = "# Added by 'versionlock add' command on 2026-12-31 21:53:14\n\
+             Package name: curl\nevr = 8.9.1-2.fc41\n";
+        assert_eq!(
+            parse_dnf_updates("bash 5.1.8-9.el9\n", offered, dnf5, &packages),
+            [PackageUpdate::outdated("5.1.8-9.el9"), held("8.9.1-4.fc41")]
+        );
+        assert_eq!(
+            parse_dnf_updates("", "curl 8.9.1-2.fc41\n", dnf5, &packages)[1],
+            PackageUpdate::current(&packages[1])
         );
     }
 }

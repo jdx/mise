@@ -270,6 +270,7 @@ impl SystemPackageManager for MacportsManager {
             .args(&names)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output()
             .await?;
         if !output.status.success() {

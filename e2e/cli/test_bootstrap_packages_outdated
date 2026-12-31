@@ -15,7 +15,11 @@ case "$1" in
 -Q) printf '%s\n' 'aur-app 1.0-1' 'aur-gone 1.0-1' 'bash 5.3-1' 'local 1.0-1' 'ripgrep 14.1.0-1' ;;
 -Qm) printf '%s\n' 'aur-app 1.0-1' 'aur-gone 1.0-1' 'local 1.0-1' ;;
 # the databases on this machine are older than what checkupdates knows
--Qu) exit 1 ;;
+-Qu)
+	[ "$2" = --dbpath ] && [ -e "$3/synced" ] || exit 1
+	echo 'ripgrep 14.1.0-1 -> 14.1.1-1'
+	echo 'bash 5.3-1 -> 5.4-1 [ignored]'
+	;;
 *)
 	echo "unexpected: pacman $*" >&2
 	exit 99
@@ -40,9 +44,9 @@ cat <<'SH' >fakebin/flatpak
 #!/bin/sh
 case "$*" in
 "list --user --columns=application,version") printf 'org.example.App\t1.0\n' ;;
-"list --user --columns=application,origin") printf 'org.example.App\tflathub\n' ;;
-"remotes --user --columns=name") echo flathub ;;
-"remote-ls --user --updates --columns=application,version") ;;
+"list --user --columns=application,ref,origin") printf 'org.example.App\torg.example.App/x86_64/stable\tflathub\n' ;;
+"remote-ls --user --all --columns=ref,origin") printf 'app/org.example.App/x86_64/stable\tflathub\n' ;;
+"remote-ls --user --all --updates --columns=ref,version") ;;
 *) exit 99 ;;
 esac
 SH
@@ -72,7 +76,9 @@ state() {
 }
 
 # without checkupdates, the databases on this machine are the answer
-assert "$(state pacman ripgrep)" "14.1.0-1 14.1.0-1 current"
+if ! command -v checkupdates || ! command -v fakeroot; then
+  assert "$(state pacman ripgrep)" "14.1.0-1 14.1.0-1 current"
+fi
 assert "$(state pacman local)" "1.0-1  unknown"
 assert "$(state aur aur-app)" "1.0-1 2.0-1 held"
 assert "$(state aur aur-gone)" "1.0-1  unknown"
@@ -87,14 +93,15 @@ assert_not_contains "mise bootstrap packages outdated" "bash"
 # a manager that is not on this machine says so
 assert "mise bootstrap packages outdated --json | jq -c '.mas | [.available, .packages]'" "[false,[]]"
 
-# checkupdates knows newer databases, and exits 2 when there are no updates
-printf '#!/bin/sh\necho "ripgrep 14.1.0-1 -> 14.1.1-1"\n' >fakebin/checkupdates
+# checkupdates syncs databases of its own, and exits 2 when it lists no updates
+export CHECKUPDATES_DB="$PWD/checkup-db"
+printf '#!/bin/sh\nmkdir -p "$CHECKUPDATES_DB"\ntouch "$CHECKUPDATES_DB/synced"\nexit 2\n' >fakebin/checkupdates
 printf '#!/bin/sh\nexit 0\n' >fakebin/fakeroot
 chmod +x fakebin/*
 assert "$(state pacman ripgrep)" "14.1.0-1 14.1.1-1 outdated"
-assert "$(state pacman bash)" "5.3-1 5.3-1 current"
-printf '#!/bin/sh\nexit 2\n' >fakebin/checkupdates
-assert "$(state pacman ripgrep)" "14.1.0-1 14.1.0-1 current"
+# upgrading a named package overrides IgnorePkg, and a full upgrade does not
+assert "MISE_SYSTEM_PACKAGES_PACMAN_FULL_UPGRADE=0 $(state pacman bash)" "5.3-1 5.4-1 outdated"
+assert "MISE_SYSTEM_PACKAGES_PACMAN_FULL_UPGRADE=1 $(state pacman bash)" "5.3-1 5.4-1 held"
 printf '#!/bin/sh\necho "==> ERROR: Cannot fetch updates" >&2\nexit 1\n' >fakebin/checkupdates
 assert "$(state pacman ripgrep)" "14.1.0-1  error"
 assert "$(state flatpak-user org.example.App)" "1.0 1.0 current"

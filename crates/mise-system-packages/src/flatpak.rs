@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 
 use async_trait::async_trait;
@@ -98,38 +98,48 @@ async fn run_flatpak(args: &[String], action: &str) -> Result<()> {
     Ok(())
 }
 
-/// Match `flatpak remote-ls --updates` to the installed refs. A ref from a
-/// remote that `remotes` does not list, such as one installed from a bundle,
-/// has nothing to compare with. flatpak updates to a commit, so an update may
-/// carry the version that is installed, or none.
+/// Match `flatpak remote-ls` to the installed refs. `installed_refs` has
+/// `application, ref, origin` rows, `updates` has `ref, version` rows and
+/// `offered` has `ref, origin` rows. A ref that its remote no longer has, or
+/// that came from a bundle, has nothing to compare with. flatpak updates to a
+/// commit, so an update may carry the version that is installed, or none.
 fn parse_updates(
-    remotes: &str,
-    origins: &str,
+    installed_refs: &str,
     updates: &str,
+    offered: &str,
     installed: &[PackageStatus],
 ) -> Vec<PackageUpdate> {
-    let remotes = remotes.lines().map(str::trim).collect::<Vec<_>>();
-    let updates = updates
-        .lines()
-        .map(|line| line.split_once('\t').unwrap_or((line, "")))
-        .collect::<HashMap<_, _>>();
+    // only `remote-ls` says what kind of ref it is
+    let bare = |name: &'_ str| -> String {
+        let name = name.trim();
+        let bare = name.strip_prefix("app/");
+        let bare = bare.or_else(|| name.strip_prefix("runtime/"));
+        bare.unwrap_or(name).to_string()
+    };
+    let rows = |output: &str| -> Vec<(String, String)> {
+        let split = |line: &str| {
+            let (name, value) = line.split_once('\t').unwrap_or((line, ""));
+            (bare(name), value.trim().to_string())
+        };
+        output.lines().map(split).collect()
+    };
+    let updates = rows(updates).into_iter().collect::<HashMap<_, _>>();
+    let offered = rows(offered).into_iter().collect::<HashSet<_>>();
     installed
         .iter()
         .map(|status| {
-            let name = status.request.name.as_str();
-            let mut origins = origins
+            let refs = installed_refs
                 .lines()
                 .filter_map(|line| line.split_once('\t'))
-                .filter(|(application, _)| *application == name)
-                .peekable();
-            if let Some(version) = updates.get(name) {
-                PackageUpdate::outdated(version.trim())
-            } else if origins.peek().is_some()
-                && origins.all(|(_, origin)| remotes.contains(&origin.trim()))
-            {
+                .filter(|(application, _)| *application == status.request.name)
+                .flat_map(|(_, row)| rows(row))
+                .collect::<Vec<_>>();
+            if let Some(version) = refs.iter().find_map(|(name, _)| updates.get(name)) {
+                PackageUpdate::outdated(version)
+            } else if !refs.is_empty() && refs.iter().all(|row| offered.contains(row)) {
                 PackageUpdate::current(status)
             } else {
-                PackageUpdate::unknown("not from a configured flatpak remote")
+                PackageUpdate::unknown("not in a configured flatpak remote")
             }
         })
         .collect()
@@ -169,6 +179,7 @@ impl SystemPackageManager for FlatpakManager {
         let output = tokio::process::Command::new("flatpak")
             .args(args)
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -191,14 +202,15 @@ impl SystemPackageManager for FlatpakManager {
         _manager_options: &ManagerPackageOptions,
     ) -> Result<Vec<PackageUpdate>> {
         let scope = self.scope_arg();
-        let remotes = ["remotes", scope, "--columns=name"];
-        let remotes = updates::query_stdout("flatpak", &remotes).await?;
-        let origins = ["list", scope, "--columns=application,origin"];
-        let origins = updates::query_stdout("flatpak", &origins).await?;
-        let columns = "--columns=application,version";
-        let available = ["remote-ls", scope, "--updates", columns];
-        let available = updates::query_stdout("flatpak", &available).await?;
-        Ok(parse_updates(&remotes, &origins, &available, installed))
+        let list = ["list", scope, "--columns=application,ref,origin"];
+        let list = updates::query_stdout("flatpak", &list).await?;
+        // without --all, refs that reached their end of life are left out
+        let remote = ["remote-ls", scope, "--all"];
+        let pending = [&remote[..], &["--updates", "--columns=ref,version"]].concat();
+        let pending = updates::query_stdout("flatpak", &pending).await?;
+        let offered = [&remote[..], &["--columns=ref,origin"]].concat();
+        let offered = updates::query_stdout("flatpak", &offered).await?;
+        Ok(parse_updates(&list, &pending, &offered, installed))
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -337,17 +349,30 @@ mod tests {
             installed("org.mozilla.firefox", "128.0"),
             installed("org.example.NoVersion", "unknown"),
             installed("org.example.Bundle", "1.0"),
+            installed("org.example.Dropped", "1.0"),
         ];
-        let origins = "org.gnome.Calculator\tflathub\norg.mozilla.firefox\tflathub\n\
-             org.example.NoVersion\tflathub\norg.example.Bundle\tbundle-origin\n";
-        let updates = "org.gnome.Calculator\t51.0\norg.example.NoVersion\n";
+        let list = "org.gnome.Calculator\torg.gnome.Calculator/x86_64/stable\tflathub\n\
+             org.mozilla.firefox\torg.mozilla.firefox/x86_64/stable\tflathub\n\
+             org.example.NoVersion\torg.example.NoVersion/x86_64/stable\tflathub\n\
+             org.example.Bundle\torg.example.Bundle/x86_64/stable\tbundle-origin\n\
+             org.example.Dropped\torg.example.Dropped/x86_64/old\tflathub\n";
+        let updates = "app/org.gnome.Calculator/x86_64/stable\t51.0\n\
+             app/org.example.NoVersion/x86_64/stable\n\
+             app/org.mozilla.firefox/x86_64/beta\t129.0\n";
+        let offered = "app/org.gnome.Calculator/x86_64/stable\tflathub\n\
+             app/org.mozilla.firefox/x86_64/stable\tflathub\n\
+             app/org.example.NoVersion/x86_64/stable\tflathub\n\
+             app/org.example.Bundle/x86_64/stable\tflathub\n\
+             app/org.example.Dropped/x86_64/stable\tflathub\n";
+        let unknown = PackageUpdate::unknown("not in a configured flatpak remote");
         assert_eq!(
-            parse_updates("flathub\n", origins, updates, &packages),
+            parse_updates(list, updates, offered, &packages),
             [
                 PackageUpdate::outdated("51.0"),
                 PackageUpdate::current(&packages[1]),
                 PackageUpdate::outdated(""),
-                PackageUpdate::unknown("not from a configured flatpak remote"),
+                unknown.clone(),
+                unknown,
             ]
         );
     }

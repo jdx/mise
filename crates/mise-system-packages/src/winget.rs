@@ -156,6 +156,7 @@ async fn query_package(request: &PackageRequest) -> Result<PackageStatus> {
     let output = tokio::process::Command::new("winget")
         .args(args)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()

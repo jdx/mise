@@ -139,12 +139,18 @@ async fn foreign_packages() -> Result<String> {
 /// `pacman -Qm`, with what it printed to stderr. pacman succeeds when a sync
 /// database is missing or broken, and only says so there.
 pub(super) async fn query_foreign_packages() -> Result<(String, String)> {
-    let args = ["-Qm"];
+    query_foreign_packages_in(&[]).await
+}
+
+/// Like [`query_foreign_packages`], with options that choose the databases.
+pub(super) async fn query_foreign_packages_in(options: &[&str]) -> Result<(String, String)> {
+    let args = [&["-Qm"], options].concat();
     debug!("$ pacman {}", args.join(" "));
     let output = tokio::process::Command::new("pacman")
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -201,23 +207,21 @@ fn is_vcs_package(name: &str) -> bool {
         .any(|suffix| name.ends_with(suffix))
 }
 
-/// `newer` says whether its first version is newer than its second, by
-/// pacman's rules.
+/// `newer` says whether `available` is newer than the installed version.
 fn aur_update(
     status: &PackageStatus,
     name: &str,
     available: Option<&String>,
-    newer: impl Fn(&str, &str) -> Result<bool>,
-) -> Result<PackageUpdate> {
-    let installed = status.state.installed_version().unwrap_or_default();
-    Ok(match available {
+    newer: bool,
+) -> PackageUpdate {
+    match available {
         None => PackageUpdate::unknown("not in the AUR"),
-        Some(available) if newer(available, installed)? => PackageUpdate::outdated(available),
+        Some(available) if newer => PackageUpdate::outdated(available),
         Some(_) if is_vcs_package(name) => {
             PackageUpdate::unknown("built from the newest source, which the AUR has no version of")
         }
         Some(_) => PackageUpdate::current(status),
-    })
+    }
 }
 
 #[async_trait(?Send)]
@@ -278,14 +282,18 @@ impl SystemPackageManager for AurManager {
             })
             .collect::<Vec<_>>();
         let versions = aur_versions(&names.iter().map(String::as_str).collect::<Vec<_>>()).await?;
-        installed
-            .iter()
-            .zip(&names)
-            .map(|(status, name)| {
-                let newer = super::pacman::version_is_newer;
-                aur_update(status, name, versions.get(name), newer)
-            })
-            .collect()
+        let mut answers = vec![];
+        for (status, name) in installed.iter().zip(&names) {
+            let available = versions.get(name);
+            let newer = match (available, status.state.installed_version()) {
+                (Some(available), Some(installed)) => {
+                    super::pacman::version_is_newer(available, installed).await?
+                }
+                _ => false,
+            };
+            answers.push(aur_update(status, name, available, newer));
+        }
+        Ok(answers)
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -503,10 +511,10 @@ mod tests {
     #[test]
     fn updates_do_not_guess_about_packages_without_a_version() {
         use crate::updates::testing::installed;
-        let newer = |version: &str, than: &str| Ok(version > than);
         let update = |name: &str, available: Option<&str>| {
             let available = available.map(str::to_string);
-            aur_update(&installed(name, "2.0-1"), name, available.as_ref(), newer).unwrap()
+            let newer = available.as_deref() > Some("2.0-1");
+            aur_update(&installed(name, "2.0-1"), name, available.as_ref(), newer)
         };
         assert_eq!(
             update("yay", Some("3.0-1")),
@@ -528,10 +536,6 @@ mod tests {
             update("neovim-git", Some("3.0-1")),
             PackageUpdate::outdated("3.0-1")
         );
-
-        let failed = |_: &str, _: &str| -> Result<bool> { bail!("no vercmp") };
-        let status = installed("yay", "2.0-1");
-        assert!(aur_update(&status, "yay", Some(&"3.0-1".to_string()), failed).is_err());
     }
 
     #[test]

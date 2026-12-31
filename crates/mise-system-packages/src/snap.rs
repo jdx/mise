@@ -189,6 +189,7 @@ async fn snap_list() -> Result<String> {
         // snap ignores LC_ALL for its translations; it reads LC_MESSAGES and LANG.
         .env("LC_MESSAGES", "C")
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()

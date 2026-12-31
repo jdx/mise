@@ -330,6 +330,18 @@ async fn refresh_once(b: &Bulk) -> bool {
         .await
 }
 
+/// Wait for the lock on the document and its index without blocking the thread,
+/// so that a caller's timeout and its other work still run when the process
+/// that holds it is stuck.
+async fn publication_lock(b: &Bulk) -> Result<fslock::LockFile> {
+    loop {
+        if let Some(lock) = mise_util::lock_file::LockFile::at(&file(b, ".lock")).try_lock()? {
+            return Ok(lock);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Whether a document left by an earlier run may answer for a failed refresh.
 ///
 /// Measured from `checked_path()`, which only moves when upstream actually
@@ -443,7 +455,7 @@ async fn refresh(b: &Bulk) -> Result<()> {
     // document. The lock is held across the synchronous publication only, not
     // across the download above, so a second process waits a moment rather than
     // blocking on a ~19MB transfer.
-    let _lock = mise_util::lock_file::LockFile::at(&file(b, ".lock")).lock()?;
+    let _lock = publication_lock(b).await?;
 
     // Re-check under the lock, because the wait for it can be long enough for
     // the answer to have changed. Two processes both past the window download
@@ -772,7 +784,7 @@ pub(super) async fn entry(b: &Bulk, name: &str, follow_aliases: bool) -> Option<
     //
     // Taken after `refresh`, which acquires and releases it internally, so these
     // never nest. Uncontended except during a publication, which is rare.
-    let _lock = match mise_util::lock_file::LockFile::at(&file(b, ".lock")).lock() {
+    let _lock = match publication_lock(b).await {
         Ok(lock) => lock,
         Err(err) => {
             debug!(

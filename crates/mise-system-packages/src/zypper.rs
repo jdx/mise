@@ -130,17 +130,22 @@ fn table_rows<'a>(output: &'a str, column: &str) -> Vec<(&'a str, &'a str)> {
         .collect()
 }
 
-/// Match `zypper list-updates` and `zypper search --details` to the installed
-/// packages. A package that no repository has is listed under
+/// Match `zypper list-updates`, the same with `--all` and `zypper search
+/// --details` to the installed packages. Only `--all` has updates that zypper
+/// would not install. A package that no repository has is listed under
 /// `(System Packages)`.
 fn parse_updates(
     list_updates: &str,
+    all_updates: &str,
     search: &str,
     installed: &[PackageStatus],
 ) -> Vec<PackageUpdate> {
-    let available = table_rows(list_updates, "Available Version")
-        .into_iter()
-        .collect::<HashMap<_, _>>();
+    let versions = |output| {
+        table_rows(output, "Available Version")
+            .into_iter()
+            .collect::<HashMap<_, _>>()
+    };
+    let (available, kept_back) = (versions(list_updates), versions(all_updates));
     let offered = table_rows(search, "Repository");
     installed
         .iter()
@@ -148,6 +153,9 @@ fn parse_updates(
             let name = status.request.name.as_str();
             if let Some(available) = available.get(name) {
                 PackageUpdate::outdated(*available)
+            } else if let Some(available) = kept_back.get(name) {
+                let reason = "zypper keeps it back, such as for a lock or another vendor";
+                PackageUpdate::held(reason, *available)
             } else if offered
                 .iter()
                 .any(|(package, repo)| *package == name && *repo != "(System Packages)")
@@ -198,6 +206,7 @@ impl SystemPackageManager for ZypperManager {
             .env("LC_ALL", "C")
             .env("LANGUAGE", "C")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output()
             .await?;
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -228,6 +237,8 @@ impl SystemPackageManager for ZypperManager {
         let query = ["--quiet", "--non-interactive", "--no-refresh"];
         let list = [&query[..], &["list-updates"]].concat();
         let list = updates::query_stdout("zypper", &list).await?;
+        let all = [&query[..], &["list-updates", "--all"]].concat();
+        let all = updates::query_stdout("zypper", &all).await?;
         let names = installed.iter().map(|status| status.request.name.as_str());
         let search = ["search", "--details", "--match-exact", "--type", "package"];
         let search = [&query[..], &search, &["--"], &names.collect::<Vec<_>>()].concat();
@@ -237,7 +248,7 @@ impl SystemPackageManager for ZypperManager {
             return Err(updates::query_error("zypper", &search, &output));
         }
         let search = String::from_utf8_lossy(&output.stdout);
-        Ok(parse_updates(&list, &search, installed))
+        Ok(parse_updates(&list, &all, &search, installed))
     }
 
     /// Install missing or mismatched requests, optionally refreshing first.
@@ -338,16 +349,24 @@ mod tests {
              i+ | glibc | package | 2.38-150600.14.46.1 | x86_64 | Updates\n\
              i+ | local | package | 1.0-1               | x86_64 | (System Packages)\n";
         assert_eq!(
-            parse_updates(list, search, &packages),
+            parse_updates(list, list, search, &packages),
             [
                 PackageUpdate::outdated("4.4-150400.27.6.1"),
                 PackageUpdate::current(&packages[1]),
                 PackageUpdate::unknown("not in an enabled zypper repository"),
             ]
         );
+        let none = "No updates found.\n";
         assert_eq!(
-            parse_updates("No updates found.\n", search, &packages)[1],
-            PackageUpdate::current(&packages[1])
+            parse_updates(none, none, search, &packages)[..2],
+            [
+                PackageUpdate::current(&packages[0]),
+                PackageUpdate::current(&packages[1]),
+            ]
         );
+        // a locked package is only in the list with everything
+        let held = &parse_updates(none, list, search, &packages)[0];
+        assert!(matches!(held.state, updates::UpdateState::Held(_)));
+        assert_eq!(held.available.as_deref(), Some("4.4-150400.27.6.1"));
     }
 }

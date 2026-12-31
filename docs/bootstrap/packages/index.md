@@ -384,7 +384,7 @@ its own rules which version is newer.
 | State      | Meaning                                                                                         |
 | ---------- | ----------------------------------------------------------------------------------------------- |
 | `outdated` | The manager offers a newer version, or a newer build of the same version                        |
-| `held`     | There is a newer version, but `upgrade` leaves the package alone, such as for a pin             |
+| `held`     | There is a newer version, but `upgrade` leaves the package alone, such as for a pin or a lock   |
 | `unknown`  | mise can't tell, such as for a package that no configured repository has                        |
 | `error`    | Asking failed. Other managers are still listed, and the command still exits 0                   |
 | `current`  | Up to date. Only in the JSON output, which has every installed package and the `reason`, if any |

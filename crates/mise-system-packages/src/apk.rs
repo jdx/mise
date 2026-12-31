@@ -126,6 +126,7 @@ impl SystemPackageManager for ApkManager {
         let output = tokio::process::Command::new("apk")
             .args(&args)
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()

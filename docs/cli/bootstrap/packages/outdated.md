@@ -7,7 +7,7 @@ description: "List packages from `[bootstrap.packages]` that have an update"
 
 - **Usage:** `mise bootstrap packages outdated [-J --json]`
 - **Effect:** read-only
-- **Source code:** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
+- **Source code:** [`src/cli/system/outdated.rs`](https://github.com/jdx/mise/blob/main/src/cli/system/outdated.rs)
 
 List packages from `[bootstrap.packages]` that have an update
 
