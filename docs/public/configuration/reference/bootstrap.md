@@ -126,6 +126,8 @@ is `success` or `failure`.
 - `bootstrap.compose.<key>.project_dir` (`string`): absolute directory containing the Compose project.
 - `bootstrap.compose.<key>.files` (`string[]`): Compose file paths relative to project_dir unless absolute.
 - `bootstrap.compose.<key>.env_files` (`string[]`): environment file paths relative to project_dir unless absolute.
+- `bootstrap.compose.<key>.secrets` (`string[]`): names of [bootstrap.secrets] inputs that mise sets in the environment of this project's
+Compose commands, each in the variable its `env` names.
 - `bootstrap.compose.<key>.project_name` (`string`): optional Compose project name.
 - `bootstrap.compose.<key>.profiles` (`string[]`): Compose profiles to enable, passed with --profile.
 - `bootstrap.compose.<key>.services` (`string[]`): services to manage; defaults to every service the files and profiles enable.
@@ -466,8 +468,10 @@ is `success` or `failure`.
 - `bootstrap.secrets.<key>.description` (`string`): human-readable description shown in status output and prompts.
 - `bootstrap.secrets.<key>.allow_empty` (`boolean`): accept an empty value; empty values are rejected by default. Default: `false`.
 - `bootstrap.secrets.<key>.fnox` (`string`): name of a fnox secret to fetch with `fnox get` when the environment variable is unset, or is
-empty without `allow_empty`; fnox runs only when a template needs the value.
+empty without `allow_empty`; fnox runs only when a template or Compose project needs the value.
 - `bootstrap.secrets.<key>.fnox_profile` (`string`): fnox profile for `fnox`; defaults to FNOX_PROFILE, then "default".
+- `bootstrap.secrets.<key>.fnox_dir` (`string`): directory where fnox looks for `fnox.toml`, relative to the config root unless absolute or
+under `~/`; defaults to the config root.
 - `bootstrap.groups` (`table`): Linux groups that bootstrap creates or removes, keyed by group name.
 - `bootstrap.groups.<key>` (`table`): local Linux or macOS group that bootstrap creates, updates, or removes.
 - `bootstrap.groups.<key>.state` (`string`): whether the group should exist. Choices: `"present"`, `"absent"`. Default: `"present"`.
@@ -816,6 +820,17 @@ files = ["compose.yaml", "compose.prod.yaml"]
 profiles = ["prod"]
 oneshot = ["migrate"]
 pull = "always"
+```
+
+### `bootstrap.compose.<key>.secrets`
+
+```toml
+[bootstrap.secrets]
+database_password = "DATABASE_PASSWORD"
+
+[bootstrap.compose.app]
+project_dir = "/srv/app"
+secrets = ["database_password"]
 ```
 
 ### `bootstrap.plugins`
@@ -1277,6 +1292,15 @@ description = "Token for the private registry"
 env = "NPM_TOKEN"
 fnox = "NPM_TOKEN"
 fnox_profile = "prod"
+```
+
+### `bootstrap.secrets.<key>.fnox_dir`
+
+```toml
+[bootstrap.secrets.SYNCTHING_API_KEY]
+env = "SYNCTHING_API_KEY"
+fnox = "SYNCTHING_API_KEY"
+fnox_dir = "stacks/household"
 ```
 
 ### `bootstrap.groups`

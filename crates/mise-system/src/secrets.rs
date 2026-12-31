@@ -32,7 +32,7 @@ pub(crate) struct SecretDeclaration {
 pub(crate) struct FnoxSecret {
     pub key: String,
     pub profile: Option<String>,
-    /// Where fnox looks for `fnox.toml`: the declaring config's root.
+    /// Where fnox looks for `fnox.toml`: `fnox_dir`, or the declaring config's root.
     pub dir: std::path::PathBuf,
 }
 
@@ -665,6 +665,16 @@ fn declaration_from_toml(
             if options.fnox_profile.is_some() && options.fnox.is_none() {
                 bail!("bootstrap secret '{name}' sets fnox_profile without fnox");
             }
+            if options.fnox_dir.is_some() && options.fnox.is_none() {
+                bail!("bootstrap secret '{name}' sets fnox_dir without fnox");
+            }
+            let dir = match options.fnox_dir.as_deref() {
+                Some(dir) if dir.trim().is_empty() => {
+                    bail!("bootstrap secret '{name}' has an empty fnox_dir")
+                }
+                Some(dir) => config_root.join(mise_util::file::replace_path(dir)),
+                None => config_root.to_path_buf(),
+            };
             if options
                 .fnox
                 .as_deref()
@@ -675,7 +685,7 @@ fn declaration_from_toml(
             let fnox = options.fnox.map(|key| FnoxSecret {
                 key,
                 profile: options.fnox_profile,
-                dir: config_root.to_path_buf(),
+                dir,
             });
             (options.env, options.description, options.allow_empty, fnox)
         }
@@ -701,12 +711,16 @@ fn valid_env_name(name: &str) -> bool {
 }
 
 /// Asks fnox for the declaration's secret. fnox runs only here, for a secret
-/// a template needs and the environment does not supply.
+/// a template or Compose project needs and the environment does not supply.
 fn fnox_value(declaration: &SecretDeclaration) -> Result<String> {
     let fnox = declaration
         .fnox
         .as_ref()
         .ok_or_else(|| jdx_err::err!("no fnox secret is declared"))?;
+    // spawning in a directory that does not exist reports the same error as a missing fnox
+    if !fnox.dir.is_dir() {
+        bail!("fnox directory does not exist: {}", fnox.dir.display());
+    }
     let missing = || jdx_err::err!("fnox is not installed or not on PATH");
     let mut cmd = crate::tool_path::command_in("fnox", &fnox.dir).ok_or_else(missing)?;
     cmd.arg("get");
@@ -1200,6 +1214,32 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn fnox_dir_is_relative_to_the_config_root() {
+        let root = std::env::temp_dir().join("mise-fnox-dir");
+        let dir = |options: &str| {
+            let options: SecretOptionsTomlConfig = toml::from_str(options).unwrap();
+            declaration_from_toml("token".into(), SecretTomlConfig::Options(options), &root)
+                .map(|declaration| declaration.fnox.unwrap().dir)
+        };
+        assert_eq!(dir("env = 'T'\nfnox = 'T'").unwrap(), root);
+        assert_eq!(
+            dir("env = 'T'\nfnox = 'T'\nfnox_dir = 'stacks/home'").unwrap(),
+            root.join("stacks/home")
+        );
+        let absolute = std::env::temp_dir().join("elsewhere");
+        assert_eq!(
+            dir(&format!(
+                "env = 'T'\nfnox = 'T'\nfnox_dir = '{}'",
+                absolute.display()
+            ))
+            .unwrap(),
+            absolute
+        );
+        assert!(dir("env = 'T'\nfnox = 'T'\nfnox_dir = ''").is_err());
+        assert!(dir("env = 'T'\nfnox_dir = 'stacks/home'").is_err());
     }
 
     #[test]

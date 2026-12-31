@@ -1763,6 +1763,14 @@ profiles = ["prod"]
 oneshot = ["migrate"]
 pull = "always"
 `,
+  "bootstrap.compose.<key>.secrets": toml`
+[bootstrap.secrets]
+database_password = "DATABASE_PASSWORD"
+
+[bootstrap.compose.app]
+project_dir = "/srv/app"
+secrets = ["database_password"]
+`,
   "bootstrap.repeat": toml`
 [bootstrap.repeat.runners]
 for_each = "{{ bootstrap.host.vars.runners | default(value=1) }}"
@@ -1890,6 +1898,12 @@ description = "Token for the private registry"
 env = "NPM_TOKEN"
 fnox = "NPM_TOKEN"
 fnox_profile = "prod"
+`,
+  "bootstrap.secrets.<key>.fnox_dir": toml`
+[bootstrap.secrets.SYNCTHING_API_KEY]
+env = "SYNCTHING_API_KEY"
+fnox = "SYNCTHING_API_KEY"
+fnox_dir = "stacks/household"
 `,
   "bootstrap.groups": toml`
 [bootstrap.groups.deploy]

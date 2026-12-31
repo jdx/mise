@@ -1,5 +1,5 @@
 ---
-description: "Declare the secret values that bootstrap templates need without storing them in mise configuration."
+description: "Declare the secret values that bootstrap templates and Compose projects need without storing them in mise configuration."
 ---
 
 # Secret inputs
@@ -49,6 +49,7 @@ The short form maps a name to an environment variable, as in
 | `allow_empty`  | `false`  | Accept an empty value, which mise otherwise rejects              |
 | `fnox`         | None     | [fnox](#fetch-from-fnox) secret to fetch when `env` has no value |
 | `fnox_profile` | None     | fnox profile for `fnox`                                          |
+| `fnox_dir`     | None     | [Directory](#fnox-dir) where fnox looks for `fnox.toml`          |
 
 Names use ASCII letters, digits, `.`, `_`, and `-`. The environment variable
 name must be a valid shell variable name.
@@ -96,6 +97,24 @@ shell, JSON, TOML, or any other format, so the `.env` example above works only
 for values that fit on one line without quoting. Encode the value for the format
 the service reads, especially when it can contain quotes or newlines.
 
+## Use them in Compose projects
+
+A [`[bootstrap.compose]`](/bootstrap/compose.html#secrets) project lists inputs in
+`secrets`, and mise sets each one's `env` variable when it runs Compose for that
+project:
+
+```toml
+[bootstrap.secrets]
+database_password = "DATABASE_PASSWORD"
+
+[bootstrap.compose.app]
+project_dir = "/opt/app"
+secrets = ["database_password"]
+```
+
+Unlike templates, a project needs its inputs for `status` and `plan` too. A full
+`mise bootstrap` resolves them before it changes anything.
+
 ## Fetch from fnox {#fetch-from-fnox}
 
 Set `fnox` to the name of a [fnox](https://fnox.jdx.dev/) secret and mise runs
@@ -115,7 +134,7 @@ template = "tera"
 
 The environment variable still wins, so a CI secret or a value you exported
 skips fnox. When it has no value, mise asks fnox only for a secret that a
-template actually uses, and runs `fnox get` from the config root of the config
+template or Compose project actually uses, and runs `fnox get` from the config root of the config
 that declares it (`/project` for `/project/.mise/config.toml`), so fnox finds that project's `fnox.toml`. With a
 `merge = "missing"` dotfile, mise asks only when the target lacks a key that
 needs the secret; if every key is present, fnox never runs. Other hooks and
@@ -134,8 +153,24 @@ fnox. A dotfile with
 until `[tools]` are installed, so its secrets can come from an fnox that the
 same run installs.
 
+### Use another directory's `fnox.toml` {#fnox-dir}
+
+Set `fnox_dir` when the secret belongs to a `fnox.toml` that is not at the config
+root or above it, such as one per service in a single repository:
+
+```toml
+[bootstrap.secrets.syncthing_api_key]
+env = "SYNCTHING_API_KEY"
+fnox = "SYNCTHING_API_KEY"
+fnox_dir = "stacks/household"
+```
+
+mise runs `fnox get` there. A relative path starts at the config root, and `~/`
+is your home directory. `fnox_dir` is not a template.
+
 Two [config roots](/bootstrap.html) that declare the same fnox input conflict,
-even with identical settings, because each would read its own `fnox.toml`.
+even with identical settings, because each would read its own `fnox.toml`. They
+do not conflict when `fnox_dir` names the same absolute directory in both.
 
 ## Supply values
 
@@ -157,6 +192,7 @@ echoing it. Prompted values stay in memory for that run and are not exported:
 ```sh
 mise bootstrap --prompt-secrets --yes
 mise bootstrap files apply --prompt-secrets
+mise bootstrap compose apply --prompt-secrets
 mise dot apply --prompt-secrets
 mise bootstrap plan --prompt-secrets
 ```
@@ -268,5 +304,7 @@ command reveals a bootstrap secret.
 
 - [System files and directories](/bootstrap/files.html) for the files these
   templates write.
+- [Docker Compose projects](/bootstrap/compose.html#secrets) for passing inputs
+  to Compose.
 - [Bootstrap](/bootstrap.html#templates) for which bootstrap values are
   templates.
