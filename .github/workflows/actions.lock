@@ -12,7 +12,7 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/deny-advisories.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'jdx/facteur@6cbb0c98d47b37dadaec6b1f915166826578d9b4'
+        - 'jdx/facteur@b3fba6c0438d6b73908147e62312d0504a9e4249'
         - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
     '.github/workflows/dependency-updates.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -211,9 +211,9 @@ dependencies:
         commit: 'sha1-99012661954931238ded8c8b007157a8430204e1'
         owner_id: 5429470
         repo_id: 288487894
-    'jdx/facteur@6cbb0c98d47b37dadaec6b1f915166826578d9b4':
-        ref: 'main'
-        commit: 'sha1-6cbb0c98d47b37dadaec6b1f915166826578d9b4'
+    'jdx/facteur@b3fba6c0438d6b73908147e62312d0504a9e4249':
+        ref: 'v0.1.0'
+        commit: 'sha1-b3fba6c0438d6b73908147e62312d0504a9e4249'
         owner_id: 216188
         repo_id: 1518666504
     'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01':

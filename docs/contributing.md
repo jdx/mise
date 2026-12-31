@@ -378,6 +378,20 @@ Most helpers take the command as a string:
 | `assert_fail_contains`, `assert_fail_matches`               | `cmd` fails and its output contains `text` or matches `regex`        |
 | `assert_directory_exists`, `assert_directory_not_exists`    | The directory does or does not exist                                 |
 
+#### Requests to GitHub {#e2e-github-requests}
+
+GitHub limits API requests, and a test run shares that limit with everything
+else that uses the token. Where a test does not need GitHub itself, call one of
+these before the commands that would ask it:
+
+- `use_saved_github_commits` answers lookups of commits and refs from
+  `e2e/fixtures/github_commits/answers.jsonl`. A lookup without a saved answer
+  fails the test and names the path to pass to `update.py` next to that file.
+  With `TEST_ALL=1` the test asks GitHub instead.
+- `github_has_no_repo OWNER/REPO` answers requests about a made-up repository
+  with a 404. It replaces `MISE_URL_REPLACEMENTS`, so use only one of the two in
+  a test.
+
 ### Windows E2E tests {#windows-e2e-tests}
 
 The Windows tests in `e2e-win/` use Pester 5. Install it, build mise, and run

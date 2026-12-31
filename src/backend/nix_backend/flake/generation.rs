@@ -637,10 +637,9 @@ impl Entry {
         }
     }
 
-    /// The finished builds of the same package or shell in this root, the last used first. The
-    /// caller holds the root, so that no cleanup removes them. One that can't be read is left
-    /// out: then more has to be built.
-    pub(super) fn finished_before(&self) -> Vec<Earlier> {
+    /// The folders of all builds of the same package or shell in this root, with their last
+    /// use. One whose record can't be read is left out.
+    fn of_selection(&self) -> Vec<(SystemTime, PathBuf)> {
         let (Some(origin), Some(local)) = (&self.origin, self.generations.parent()) else {
             return Vec::new();
         };
@@ -655,9 +654,43 @@ impl Entry {
                     found.push((used, dir));
                 }
                 Ok(_) => {}
-                Err(err) => debug!("not reusing a finished build: {err:#}"),
+                Err(err) => debug!("not looking at a finished build: {err:#}"),
             }
         }
+        found
+    }
+
+    /// Everything of this package or shell is built again, so let the project's other states,
+    /// such as the one before an edit, not use what was built for them before. This removes
+    /// only the record that [Self::is_for] needs. The builds stay for whatever runs from
+    /// them, and an install that is running has read the record, or makes a new one.
+    pub(super) fn retire_others(&self) -> Result<()> {
+        for (_, dir) in self.of_selection() {
+            if dir == self.generations {
+                continue;
+            }
+            let pin = self.pin.with_file_name(dir.file_name().unwrap_or_default());
+            let maker = pin.with_extension(MAKER);
+            match fs::remove_file(&maker) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                    return Err(err).wrap_err_with(|| {
+                        format!(
+                            "could not delete {}, a record of an earlier build",
+                            maker.display()
+                        )
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The finished builds of the same package or shell in this root, the last used first. The
+    /// caller holds the root, so that no cleanup removes them. One that can't be read is left
+    /// out: then more has to be built.
+    pub(super) fn finished_before(&self) -> Vec<Earlier> {
+        let mut found = self.of_selection();
         found.sort_by(|a, b| b.cmp(a));
         let read = |dir: PathBuf| match self.read_earlier(&dir) {
             Ok(earlier) => earlier,

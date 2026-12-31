@@ -420,6 +420,7 @@ docker_test_args() {
     -e MISE_LOG_LEVEL="${MISE_LOG_LEVEL:-}"
     -e RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
     -e MISE_E2E_INSIDE_DOCKER=1
+    -e TEST_ALL="${TEST_ALL:-}"
     -e CARGO_TARGET_DIR=/usr/local/lib/mise
     # The limit applies inside the container, where the test's processes are.
     -e E2E_TEST_TIMEOUT_SECONDS="$E2E_TEST_TIMEOUT_SECONDS"

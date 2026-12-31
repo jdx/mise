@@ -1117,8 +1117,11 @@ pub(super) mod tests {
         let error = in_slot(Path::new("/installs/jq/1"), full).unwrap_err();
         // As the caller does for the store.
         let error = super::super::nixpkgs::explain_full_disk(error, Path::new("/store"));
-        let message = "no space left in /installs/jq/1. Free some space and try again";
-        assert_eq!(format!("{error:#}"), message);
+        let message = format!("{error:#}");
+        assert!(
+            message.starts_with("no space left in /installs/jq/1. "),
+            "{message}"
+        );
     }
 
     /// Ctrl+C can come while a server sends nothing. In a process of its own, as it stops

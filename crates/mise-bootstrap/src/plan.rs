@@ -30,10 +30,6 @@ impl PlanSummary {
         }
     }
 
-    pub fn has_changes(self) -> bool {
-        self.create + self.update + self.remove > 0
-    }
-
     pub fn has_unknown(self) -> bool {
         self.unknown > 0
     }
@@ -43,6 +39,12 @@ impl PlanSummary {
 pub struct BootstrapPlanOutput<'a> {
     pub resources: Vec<&'a ResourcePlan>,
     pub summary: PlanSummary,
+}
+
+impl BootstrapPlanOutput<'_> {
+    pub fn has_changes(&self) -> bool {
+        self.resources.iter().any(|resource| resource.is_pending())
+    }
 }
 
 /// A validated resource graph in declaration order.
@@ -268,6 +270,21 @@ mod tests {
             .unwrap();
         let error = plan.output().err().unwrap();
         assert!(error.to_string().contains("dependency cycle"));
+    }
+
+    #[test]
+    fn a_due_on_change_command_is_a_change_and_a_hook_is_not() {
+        for (kind, has_changes) in [("hook", false), (crate::ON_CHANGE_KIND, true)] {
+            let mut plan = BootstrapPlan::default();
+            plan.insert(ResourcePlan::new(
+                ResourceId::new(kind, "1"),
+                "not run",
+                "command",
+                ResourceAction::Run,
+            ))
+            .unwrap();
+            assert_eq!(plan.output().unwrap().has_changes(), has_changes, "{kind}");
+        }
     }
 
     #[test]

@@ -118,6 +118,48 @@ install
 not_built
 assert "values" "$forced"
 
+# A shell with `self.rev` is another one after a commit and after an edit. Everything on request
+# is for both, but not for another shell of the project.
+commit() { git -c user.name=e2e -c user.email=e2e@example.invalid commit -qam "$1"; }
+python3 - <<'PY'
+from pathlib import Path
+flake = Path("flake.nix")
+text = flake.read_text()
+start = "default = pkgs.mkShell {\n"
+assert text.count(start) == 1
+flake.write_text(text.replace(start, """other = pkgs.mkShell {
+          ONE = pkgs.runCommand "own-other" { } "echo other $(date +%s%N) >$out";
+          TWO = "/dev/null";
+          REV = self.rev or "none";
+        };
+        default = pkgs.mkShell {
+          REV = self.rev or "none";
+"""))
+PY
+assert_succeed "MISE_FLAKE=.#other mise install"
+other=$(MISE_FLAKE=.#other values)
+install
+commit revision
+install
+not_built
+clean=$(values)
+assert "values" "$forced"
+install --force
+built 2
+again=$(values)
+for line in 1 2; do
+  [[ $(sed -n ${line}p <<<"$again") != $(sed -n ${line}p <<<"$clean") ]] || fail "not built again: $again"
+done
+echo edited >notes
+assert "mise x -- printenv REV" "none"
+assert "values" "$again"
+assert "mise x --flake=. -- sh -c 'cat \$ONE \$TWO'" "$again"
+assert "MISE_FLAKE=.#other values" "$other"
+commit edited
+install
+not_built
+assert "values" "$again"
+
 # Nothing is built where that is turned off, even if an earlier build has it.
 echo sixth >notes
 assert_fail_contains "MISE_NIX_LOCAL_BUILDS=0 mise install" "nix.local_builds"

@@ -1381,6 +1381,9 @@ impl Lock {
             bail!("`mise lock --upgrade` cannot be combined with tool arguments");
         }
         self.reject_check_conflicts()?;
+        if self.check {
+            mise_util::output::ignore_closed();
+        }
         if self.sidecars {
             return self.list_sidecars(&config).await;
         }

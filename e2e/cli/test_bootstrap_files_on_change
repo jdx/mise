@@ -24,11 +24,35 @@ EOF
 
 write_config one "test -e $PWD/ok && echo two >>$runs"
 
+# a plan lists user services and Compose projects after the commands, as they run
+cat <<EOF >>mise.toml
+
+[bootstrap.services.agent]
+scope = "user"
+command = "true"
+
+[bootstrap.compose.app]
+project_dir = "$PWD"
+EOF
+assert "mise bootstrap plan --json | jq -r '[.resources[].id.kind | select(. == \"on-change\" or . == \"user-service\" or . == \"compose\")] | .[0:4] + (.[4:] | sort) | join(\" \")'" "on-change on-change on-change on-change compose user-service"
+write_config one "test -e $PWD/ok && echo two >>$runs"
+
 # neither a dry run, status, nor a plan runs anything
 assert_contains "mise bootstrap files apply --dry-run" "echo one >>$runs"
 assert_succeed "mise bootstrap files status"
 assert_succeed "mise bootstrap plan"
 assert_succeed "mise env"
+
+# status and a plan list each command once, in the order it would run
+commands='[.. | objects | select(.id.kind? == "on-change") | .desired | split(" ")[1]] | join(" ")'
+write_config one "echo two >>$runs"
+assert "mise bootstrap files status --json | jq -r '$commands'" "dir one two reload"
+assert "mise bootstrap status --json | jq -r '$commands'" "dir one two reload"
+assert "mise bootstrap plan --json | jq -r '$commands'" "dir one two reload"
+assert "mise bootstrap plan --json | jq -c '[.resources[] | select(.id.name == \"post-packages:4\") | .depends_on[].name | split(\"/\")[-1]]'" '["one","two"]'
+assert "mise bootstrap plan --json | jq '.summary.run'" "4"
+assert "mise --no-hooks bootstrap plan --json | jq '.summary.run'" "0"
+write_config one "test -e $PWD/ok && echo two >>$runs"
 assert_fail "test -e '$runs'"
 
 # nor does a dry run given to `bootstrap` itself
@@ -42,8 +66,19 @@ assert "cat ~/on-change/two" "two"
 assert "cat '$runs'" "dir
 one"
 
-# the files match now, and the commands still run
+# the files match now, but what is pending still shows as a difference
 rm "$runs"
+assert "mise bootstrap plan --json | jq -c '.summary | [.create, .update, .unchanged, .run]'" "[0,0,4,3]"
+assert 'mise bootstrap plan --detailed-exitcode >/dev/null 2>&1; echo $?' "2"
+assert_contains "mise bootstrap files status" "failed or not run earlier"
+assert_fail "mise bootstrap files status --missing"
+assert_contains "mise bootstrap status" "echo reload >>$runs"
+assert_fail "mise bootstrap status --missing"
+# except where nothing would run it
+assert_succeed "mise --no-hooks bootstrap files status --missing"
+assert_fail "test -e '$runs'"
+
+# and the commands still run
 assert_contains "mise bootstrap files apply --dry-run" "echo reload >>$runs"
 assert_fail "test -e '$runs'"
 touch ok
@@ -54,6 +89,9 @@ reload"
 
 # nothing changed, nothing runs
 rm "$runs"
+assert_succeed "mise bootstrap files status --missing"
+assert_succeed "mise bootstrap status --missing"
+assert_succeed "mise bootstrap plan --detailed-exitcode"
 assert_succeed "mise bootstrap files apply --yes"
 assert_fail "test -e '$runs'"
 
@@ -177,6 +215,9 @@ record="${MISE_STATE_DIR:-$HOME/.local/state/mise}/bootstrap/pending-on-change.t
 mkdir -p "$(dirname "$record")"
 echo "not [ toml" >"$record"
 assert_fail "mise bootstrap files apply --yes" "cannot tell which commands are pending"
+assert_contains "mise bootstrap files status" "on-change:pending"
+assert_fail "mise bootstrap files status --missing"
+assert_fail "mise bootstrap plan --detailed-exitcode" "unknown state"
 rm "$record"
 assert_succeed "mise bootstrap files apply --yes"
 
@@ -186,3 +227,57 @@ if [[ $(id -u) != 0 ]]; then
   assert_fail "mise bootstrap files apply --yes" "cannot tell which commands are pending"
   chmod 755 "$(dirname "$record")"
 fi
+
+# run_as = "root" elevates the command, unless mise runs as root already
+mkdir root sudo-bin
+cd root || exit 1
+sudo_log="$PWD/sudo.log"
+cat >../sudo-bin/sudo <<EOF
+#!/usr/bin/env bash
+while [[ \$1 == -* ]]; do shift; done
+echo "\$*" >>'$sudo_log'
+exec "\$@"
+EOF
+chmod +x ../sudo-bin/sudo
+export PATH="$PWD/../sudo-bin:$PATH"
+cat >mise.toml <<EOF
+[bootstrap.files."~/as-root"]
+content = "one"
+on_change = { run = "echo {{ 'root' }} >>$PWD/ran", run_as = "root" }
+
+[bootstrap.files."~/as-user"]
+content = "one"
+on_change = "echo root >>$PWD/ran"
+
+[bootstrap.hooks.final]
+run = "echo hook >>$PWD/ran"
+run_as = "root"
+EOF
+assert_contains "mise bootstrap files status" "echo root >>$PWD/ran (as root)"
+assert_contains "mise bootstrap plan" "echo hook >>$PWD/ran (as root)"
+if [[ "$(id -u)" == 0 ]]; then
+  assert_not_contains "mise bootstrap --only files,final-hook --dry-run" "sudo"
+else
+  assert_contains "mise bootstrap --only files,final-hook --dry-run" "sudo sh -o errexit -c 'echo root >>$PWD/ran'"
+  assert_contains "MISE_ENV=ci mise bootstrap --only files,final-hook --dry-run" "sudo env MISE_ENV=ci "
+  assert_contains "MISE_ENV='a b' mise bootstrap --only files,final-hook --dry-run" "sudo env MISE_ENV='a b' "
+  assert_contains "MISE_SYSTEM_PACKAGES_SUDO=0 mise bootstrap --only files,final-hook --dry-run" "'echo root >>$PWD/ran' # fails: needs root"
+  assert_not_contains "MISE_SYSTEM_PACKAGES_SUDO=0 MISE_SYSTEM_PACKAGES_ELEVATE_WITH= mise bootstrap --only files,final-hook --dry-run" "# fails"
+fi
+assert_fail "test -e ran"
+rm -f "$sudo_log"
+assert_succeed "mise bootstrap --only files --yes"
+# the same command with and without root is two commands
+assert "cat ran" "root
+root"
+if [[ "$(id -u)" == 0 ]]; then
+  assert_fail "test -e '$sudo_log'"
+else
+  assert "grep -c 'echo root' '$sudo_log'" "1"
+  # a command that may not be elevated fails, and stays pending
+  sed -i.bak 's/content = "one"/content = "two"/' mise.toml
+  assert_fail "MISE_SYSTEM_PACKAGES_SUDO=0 mise bootstrap files apply --yes" "on_change command failed"
+  assert_contains "mise bootstrap files status" "(as root)"
+fi
+sed -i.bak 's/run_as = "root" }/run_as = "admin" }/' mise.toml
+assert_fail "mise bootstrap files status" "admin"

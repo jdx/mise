@@ -1664,9 +1664,10 @@ where
         );
         return Ok(None);
     }
-    let release_notes = opts
-        .release_notes
-        .unwrap_or_else(|| super::upgrade_groups::release_notes(&config));
+    let release_notes = match opts.release_notes {
+        Some(release_notes) => release_notes,
+        None => super::upgrade_groups::release_notes(&config)?,
+    };
     let mut tools = tool_changes(before, &after);
     for change in &mut tools {
         change.release_urls = release_urls(&config, &after, change).await;

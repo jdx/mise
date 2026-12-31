@@ -18,6 +18,7 @@ use tokio::sync::RwLockReadGuard;
 use xx::regex;
 
 pub mod actions;
+mod not_found;
 pub mod oauth;
 pub mod sigstore;
 
@@ -152,6 +153,8 @@ static COMPLETE_RELEASES_CACHE: Lazy<RwLock<CacheGroup<CompleteReleases>>> =
     Lazy::new(Default::default);
 
 static REPOSITORY_CACHE: Lazy<RwLock<CacheGroup<RepositoryIdentity>>> = Lazy::new(Default::default);
+
+pub(crate) use not_found::RememberedNotFound;
 
 pub static API_URL: &str = "https://api.github.com";
 
@@ -1104,6 +1107,13 @@ where
     }
 }
 
+/// How a 404 for something in a public repository reads, which no token would
+/// change.
+const MIRROR_404: &str = "(404 from mise-versions.jdx.dev)";
+/// The same when mise-versions could not say that the repository is public.
+const MIRROR_404_UNSURE: &str =
+    "(404 from mise-versions.jdx.dev, whose list of the repository's releases could not be read)";
+
 /// After mise-versions answered 404 for `what` in `repo` (a release tag, a
 /// directory): only a repository mise-versions doesn't list at all may be
 /// private. A public repository's missing tag or path is a plain 404, which
@@ -1114,7 +1124,8 @@ async fn after_mirror_404(repo: &str, what: &str) -> Result<()> {
         Ok(None) => ensure_private_repo_lookup(repo, what),
         // A listing that failed can't say the repository is private; the 404
         // stands, so callers still try their next spelling of the tag.
-        Ok(Some(_)) | Err(_) => bail!("{what} not found (404 from mise-versions.jdx.dev)"),
+        Err(_) => bail!("{what} not found {MIRROR_404_UNSURE}"),
+        Ok(Some(_)) => bail!("{what} not found {MIRROR_404}"),
     }
 }
 
@@ -2182,29 +2193,12 @@ pub async fn get_release_with_versions_host(
     tag: &str,
     use_versions_host: bool,
 ) -> Result<GithubRelease> {
-    let key = release_cache_key(API_URL, repo, tag, use_versions_host);
-    let cache = get_release_cache(&key).await;
-    let cache = cache.get(&key).unwrap();
-    let release = cache
-        .get_or_try_init_async_if(
-            async || {
-                Box::pin(get_release_with_options(
-                    API_URL,
-                    repo,
-                    tag,
-                    use_versions_host,
-                ))
-                .await
-            },
-            should_cache_release,
-        )
-        .await
-        .or_else(|err| stale_on_temporary_failure(cache, err))?;
-    ensure_release_tag(&release, repo, tag)?;
-    remember_mirrored_assets([&release]);
-    Ok(release)
+    get_release_for_url_with_versions_host(API_URL, repo, tag, use_versions_host).await
 }
 
+/// A release that is found is cached on disk. One that is not is remembered
+/// for the rest of this command (see [`not_found`]): callers guess a tag's
+/// spelling again for every platform they lock.
 pub async fn get_release_for_url_with_versions_host(
     api_url: &str,
     repo: &str,
@@ -2216,7 +2210,12 @@ pub async fn get_release_for_url_with_versions_host(
     let cache = cache.get(&key).unwrap();
     let release = cache
         .get_or_try_init_async_if(
+            // One caller at a time gets here, so those that waited for a
+            // lookup which found nothing see what it remembered.
             async || {
+                if let Some(not_found) = not_found::remembered_release(api_url, &key) {
+                    return Err(not_found.into());
+                }
                 Box::pin(get_release_with_options(
                     api_url,
                     repo,
@@ -2224,6 +2223,7 @@ pub async fn get_release_for_url_with_versions_host(
                     use_versions_host,
                 ))
                 .await
+                .inspect_err(|err| not_found::remember_release(api_url, &key, err))
             },
             should_cache_release,
         )

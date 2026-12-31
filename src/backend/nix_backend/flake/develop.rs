@@ -724,6 +724,10 @@ impl Session<'_> {
         }
         let (shell, receipt) = realized.wrap_err("building development shell inputs locally")?;
         let work = work.keep();
+        if rebuild {
+            // Before, so that a kill in between leaves nothing old to use beside the new one.
+            entry.retire_others()?;
+        }
         // Only one that can't be used is there, or one that was to be built again.
         entry.publish(&work, &receipt, true)?;
         Ok(shell)

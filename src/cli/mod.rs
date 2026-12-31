@@ -1823,7 +1823,7 @@ fn usage_error(argv: &[&std::ffi::OsStr], err: usage_rs::Error<'_, '_>) -> Repor
         usage_rs::Error::MissingArgsHelp { cmd } => {
             // stderr, which `console` tracks separately from stdout.
             if let Some(page) = invoked_page(argv, cmd, Page::Short, help_style_stderr()) {
-                let _ = calm_io::stderr!("{page}");
+                let _ = mise_util::stderr!("{page}");
             }
             request_exit(2)
         }
@@ -1840,9 +1840,9 @@ fn usage_error(argv: &[&std::ffi::OsStr], err: usage_rs::Error<'_, '_>) -> Repor
             request_exit(0)
         }
         err => {
-            let _ = calm_io::stderr!("{}", usage_rs::render_failure(spec, argv, &err));
+            let _ = mise_util::stderr!("{}", usage_rs::render_failure(spec, argv, &err));
             if let Some(hint) = nix::usage_hint(argv, &err) {
-                let _ = calm_io::stderrln!("\n{hint}");
+                let _ = mise_util::stderrln!("\n{hint}");
             }
             request_exit(2)
         }

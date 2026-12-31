@@ -53,6 +53,78 @@ fn evaluated_root_preserves_the_catalog_path_in_either_order() -> Result<()> {
 }
 
 #[test]
+fn a_link_that_another_first_install_makes_meanwhile_is_no_error() -> Result<()> {
+    let data_dir = || {
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+    };
+    // Whether the root behind the link is one that mise may use.
+    for is_ours in [true, false] {
+        let tmp = data_dir()?;
+        let data = tmp.path().canonicalize()?;
+        let (path, short) = (data.join("nix"), data.join(".mpkg"));
+        let limit = path.as_os_str().len();
+        let choices = std::cell::Cell::new(0);
+        let opened = open_selected(&data, || {
+            choices.set(choices.get() + 1);
+            if !prefer_data_path(&data, limit) {
+                return Ok(short.clone());
+            }
+            // The other install comes in right after this one has made its choice.
+            if is_ours {
+                create_root(&short, &data, false)?;
+            } else {
+                fs::create_dir(&short)?;
+                fs::set_permissions(&short, fs::Permissions::from_mode(0o777))?;
+            }
+            link_short_root(&data, &short)?;
+            Ok(path.clone())
+        });
+        assert_eq!(choices.get(), 2);
+        assert_eq!(path.read_link()?, short);
+        if is_ours {
+            assert_eq!(opened?.0, short);
+        } else {
+            assert!(opened.is_err());
+            assert!(short.read_dir()?.next().is_none());
+        }
+    }
+    // Any other failure is final.
+    let tmp = data_dir()?;
+    let data = tmp.path().canonicalize()?;
+    fs::write(data.join("nix"), "other")?;
+    let choices = std::cell::Cell::new(0);
+    let opened = open_selected(&data, || {
+        choices.set(choices.get() + 1);
+        Ok(data.join("nix"))
+    });
+    assert!(opened.is_err());
+    assert_eq!(choices.get(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_link_that_appears_while_a_root_is_checked_is_no_error() -> Result<()> {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let data = tmp.path().canonicalize()?;
+    let (path, short) = (data.join("nix"), data.join(".mpkg"));
+    create_root(&short, &data, false)?;
+    // As `select_root` does, without creating or opening anything.
+    let chosen = or_again(&data, || {
+        let free = prefer_data_path(&data, path.as_os_str().len());
+        link_short_root(&data, &short)?;
+        let root = if free { &path } else { &short };
+        check_existing(root, &data, false)?;
+        Ok(root.clone())
+    });
+    assert_eq!(chosen?, short);
+    Ok(())
+}
+
+#[test]
 fn evaluated_root_does_not_replace_or_authorize_a_foreign_link() -> Result<()> {
     let tmp = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))

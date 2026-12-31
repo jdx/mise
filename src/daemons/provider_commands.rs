@@ -257,7 +257,7 @@ impl Resource {
         // this small process, so stopping a consumer cannot stop the provider.
         miseprintln!("mise shared resource ready");
         use std::io::Write;
-        std::io::stdout().flush()?;
+        mise_util::output::stdout().flush()?;
         std::future::pending::<()>().await;
         Ok(())
     }
