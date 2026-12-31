@@ -1,6 +1,6 @@
 //! The source SRI is the artifact checksum. The record also binds the
 //! attribute, system, derivation, output, version and predicted main program.
-use super::super::{admission::admit, did_you_mean, hosted, install, nixpkgs};
+use super::super::{admission::admit, did_you_mean, hosted, install, nixpkgs, status};
 use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, target};
 use crate::backend::version_match::fuzzy_match_versions;
 use crate::ui::resolve_progress;
@@ -426,6 +426,7 @@ impl Tools {
         };
         self.share(&key, || {
             let _permit = admit();
+            let _evaluating = status::phase("evaluating nixpkgs");
             resolve_progress::status("evaluating nixpkgs");
             // Any license will do for a name in an error.
             let exists =
@@ -741,44 +742,47 @@ pub(super) async fn evaluate(
     let locked = locked.cloned();
     let has_version = version.is_some();
     let wanted = version.filter(|_| suggest).map(str::to_owned);
-    let ((found, named, instead), url) = resolve_progress::spawn_blocking(move || -> Result<_> {
-        let lookup = |source: &LargeSource<'_>| {
-            static TOOLS: Tools = Tools::new();
-            let selected = TOOLS.select(source, system, &attr)?;
-            let (tool, named) = locked_choice(selected.tool.clone(), locked.as_ref(), |system| {
-                TOOLS.select_only(source, system, &attr)
-            })?;
-            // Only a selection of a version is for a lockfile or an install.
-            let named = named
-                .filter(|_| has_version)
-                .map(|own| Named::new(own, |system| TOOLS.select(source, system, &attr)));
-            let selected = Selected {
-                tool,
-                unfree: selected.unfree.clone(),
+    let ((found, named, instead), url) = resolve_progress::spawn_blocking(move || {
+        status::lookup(|| -> Result<_> {
+            let lookup = |source: &LargeSource<'_>| {
+                static TOOLS: Tools = Tools::new();
+                let selected = TOOLS.select(source, system, &attr)?;
+                let (tool, named) =
+                    locked_choice(selected.tool.clone(), locked.as_ref(), |system| {
+                        TOOLS.select_only(source, system, &attr)
+                    })?;
+                // Only a selection of a version is for a lockfile or an install.
+                let named = named
+                    .filter(|_| has_version)
+                    .map(|own| Named::new(own, |system| TOOLS.select(source, system, &attr)));
+                let selected = Selected {
+                    tool,
+                    unfree: selected.unfree.clone(),
+                };
+                // Not kept in TOOLS, which has the tools that were asked for.
+                let candidate = |attr: &str| {
+                    let _permit = admit();
+                    select_tool(source, system, attr).ok()
+                };
+                let instead = wanted
+                    .as_deref()
+                    .filter(|version| *version != selected.tool.output().record().version)
+                    .and_then(|version| versioned_tool(&selected.tool, version, candidate));
+                Ok((selected, named, instead))
             };
-            // Not kept in TOOLS, which has the tools that were asked for.
-            let candidate = |attr: &str| {
-                let _permit = admit();
-                select_tool(source, system, attr).ok()
-            };
-            let instead = wanted
-                .as_deref()
-                .filter(|version| *version != selected.tool.output().record().version)
-                .and_then(|version| versioned_tool(&selected.tool, version, candidate));
-            Ok((selected, named, instead))
-        };
-        if let Some(source) = source {
-            Ok((source.with_source(lookup)?, source.url()))
-        } else {
-            let found = nixpkgs::with_source(lookup)?;
-            let pin = &found.0.tool.output().record().source_nar_hash;
-            ensure!(
-                pin == &nixpkgs::source_hash()?,
-                "nixpkgs source changed during selection"
-            );
-            let url = nixpkgs::locked_source(pin)?.url();
-            Ok((found, url))
-        }
+            if let Some(source) = source {
+                Ok((source.with_source(lookup)?, source.url()))
+            } else {
+                let found = nixpkgs::with_source(lookup)?;
+                let pin = &found.0.tool.output().record().source_nar_hash;
+                ensure!(
+                    pin == &nixpkgs::source_hash()?,
+                    "nixpkgs source changed during selection"
+                );
+                let url = nixpkgs::locked_source(pin)?.url();
+                Ok((found, url))
+            }
+        })
     })
     .await??;
     let mut output = from_tool(found.tool, platform, version, url, instead.as_ref())?;

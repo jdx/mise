@@ -3,7 +3,7 @@
 //! evaluate, realize the inputs, then keep them in place on the host and
 //! capture what stdenv setup exports, in the sandbox, as data. The command
 //! runs on the host with that environment. Nothing here runs the hook.
-use super::super::super::{certificates, roots::NixRoot};
+use super::super::super::{certificates, roots::NixRoot, status};
 use super::super::build::{go, local_builds_enabled};
 use super::super::evaluations::Reads;
 use super::super::{
@@ -318,6 +318,7 @@ pub async fn prepare_layer(
                     ..Default::default()
                 },
             };
+            let preparing = status::phase("preparing the flake shell");
             // An installed shell asks the cache for nothing.
             let fetched = AtomicBool::new(false);
             let signed = signed_transport(closure, build_local);
@@ -402,6 +403,7 @@ pub async fn prepare_layer(
                     break (hold, env);
                 }
             };
+            preparing.finish();
             // The command uses only the kept copy of the inputs.
             drop(lease);
             if !env.dropped.is_empty() {

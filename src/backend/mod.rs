@@ -74,6 +74,8 @@ pub(crate) mod nix_backend;
 #[cfg(nix_platform)]
 pub use nix_backend::NixStoreRemoval;
 #[cfg(nix_store)]
+pub(crate) use nix_backend::status as nix_status;
+#[cfg(nix_store)]
 pub use nix_backend::{NixRoot, flake as nix_flake, store_report as nix_store_report};
 pub(crate) mod npm;
 pub(crate) mod npm_provenance;

@@ -24,6 +24,9 @@ pub(super) use runtime::check_no_markers;
 mod separate;
 mod shallow;
 
+pub use super::status::share_terminal;
+pub(super) use build_output::visible;
+
 pub use super::certificates::update as update_certificates;
 pub(super) use build::keep_tool;
 pub(super) use build::tool::{Package, build as build_tool};
@@ -58,6 +61,7 @@ pub(super) fn is_missing_input(error: &jdx_err::Report) -> bool {
     inputs::is_missing(error)
 }
 
+use super::status;
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
 use crate::file::display_path;
@@ -805,7 +809,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
     + 'static,
 ) -> Result<T> {
     ensure_enabled()?;
-    tokio::task::spawn_blocking(move || {
+    status::spawn(move || {
         let Request {
             reference,
             large_eval,
@@ -825,19 +829,14 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         // Everything below runs for a trusted project only, also the builders
         // that [runtime::plan_options] gives network access.
         let (project, output) = open_project(&config, &reference, prompt_trust)?;
-        evaluate_project(
-            (&project, output),
-            target,
-            Evaluation {
-                large_eval,
-                build_import,
-                downloads,
-                prompt_trust,
-                grants,
-            },
-            preflight,
-            finish,
-        )
+        let options = Evaluation {
+            large_eval,
+            build_import,
+            downloads,
+            prompt_trust,
+            grants,
+        };
+        evaluate_project((&project, output), target, options, preflight, finish)
     })
     .await?
     .map_err(super::nixpkgs::suggest_free_space)
@@ -883,6 +882,7 @@ fn evaluate_project<T, A>(
     };
     // `--flake` has no --large-eval, and it alone prompts for trust.
     let can_raise_limits = !large_eval && !prompt_trust;
+    let reading = status::phase("reading the flake");
     let explained = |error| explain(error, project, can_raise_limits, None);
     let mut root = project.snapshot(profile).map_err(explained)?;
     separate::accept(&mut root);
@@ -994,6 +994,7 @@ fn evaluate_project<T, A>(
         };
         Selection::Plain(resolved, reads)
     };
+    reading.finish();
     show_separate();
     let ignored = &resolved.resolved().ignored_nix_config;
     if fresh.get() && !ignored.is_empty() {

@@ -35,6 +35,8 @@ pub(crate) mod nixpkgs;
 #[cfg(nix_platform)]
 mod roots;
 #[cfg(nix_store)]
+pub(crate) mod status;
+#[cfg(nix_store)]
 pub(crate) use install::transport as cache_transport;
 #[cfg(nix_store)]
 pub use roots::NixRoot;
@@ -626,7 +628,7 @@ impl Backend for NixBackend {
                     env.insert(name, value.into_string().unwrap_or_default());
                 }
                 let is_reinstall = super::previous_install::is_set_aside(&path);
-                let built = install::install_built(&output, &path, env).await;
+                let built = install::install_built(&output, &path, env, _ctx.pr.clone()).await;
                 // As below. This also keeps the previous installation if the build is done.
                 let built = built.and_then(|()| Ok(install::check_wanted()?));
                 if let Err(err) = built {
@@ -644,7 +646,7 @@ impl Backend for NixBackend {
             // guards if the caller cancelled this future. Keep the write in
             // this poll while allowing Tokio to schedule other tasks.
             let installed = tokio::task::block_in_place(|| {
-                install::install(&output, &path)?;
+                status::shown_in(_ctx.pr.clone(), || install::install(&output, &path))?;
                 // An interrupted reinstall keeps the previous installation, also if it is done.
                 Ok(install::check_wanted()?)
             });
