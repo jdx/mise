@@ -238,6 +238,7 @@ impl DepsInstall {
         effective_env: &std::collections::BTreeMap<String, String>,
         env_remove: &std::collections::BTreeSet<String>,
     ) -> Result<()> {
+        mise_util::output::ignore_closed();
         let Some(provider) = engine.find_provider(provider_id) else {
             let available = engine
                 .list_providers()

@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# A flake's shell needs a package with a file that mise can't move out of /nix/store, such as
+# machine code that ends in a store path. mise says that once, and which command works without it.
+detect_platform
+[[ $MISE_PLATFORM == linux-x64 ]] || exit 0
+if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: a flake shell needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1
+# Inputs relocate into the root, so it must be short.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+# The suggested command quotes this.
+mkdir "a project"
+cd "a project" || exit
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+cat >demo.nix <<'NIX'
+pkgs: pkgs.runCommand "mise-e2e-demo-1.0" { } ''
+  mkdir -p $out/bin $out/lib
+  printf '#!/bin/sh\necho the demo runs\n' >$out/bin/demo
+  chmod +x $out/bin/demo
+  printf '\220\220\000%s\000' $out/lib/loader.bin >$out/lib/stub.bin
+''
+NIX
+sed -i 's/packages = \[ pkgs.jq \];/packages = [ (import .\/demo.nix pkgs) ];/; s/packages = \[ pkgs.hello \];/packages = [ (import .\/demo.nix pkgs) ];/' flake.nix
+printf '[flake]\nshell = "ci"\n[tasks.demo]\nrun = "demo"\n' >mise.toml
+git add .
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+
+message='mise cannot use mise-e2e-demo-1.0 in a flake shell yet: its file stub.bin refers to /nix/store in a format that mise cannot change. To run a command with it, in a sandbox without network access, use'
+says() {
+  local said
+  said=$(eval "$1" 2>&1) && fail "$1 succeeded: $said"
+  [[ $said == *"$message \`mise nix dev '$PWD$2' -- <COMMAND>\`"* ]] || fail "$1 said: $said"
+  [[ $(grep -o "stub\.bin" <<<"$said" | wc -l) == 1 && $said != *"unsupported binary format"* ]] ||
+    fail "$1 said too much: $said"
+}
+says "mise install" "#ci"
+says "mise exec -- demo" "#ci"
+says "mise exec --flake -- demo" ""
+says "mise run demo" "#ci"
+says "mise run --flake demo" ""
+# The paths are there for a bug report.
+assert_contains "mise install --verbose 2>&1 || true" "-mise-e2e-demo-1.0/lib/stub.bin: store reference in an unsupported binary format"
+# What it suggests works.
+assert_contains "cd / && mise nix dev '$PWD#ci' -- demo" "the demo runs"

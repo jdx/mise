@@ -317,3 +317,14 @@ fn an_unevaluated_entry_has_nothing_left_to_download() {
         assert_eq!(unevaluated(&PlatformInfo { url: None, ..weak }), None);
     }
 }
+
+#[tokio::test]
+async fn a_look_up_that_the_end_of_mise_cancels_is_no_failure() {
+    assert_eq!(answer(tokio::spawn(async { Ok(1) })).await.unwrap(), 1);
+    let failed = tokio::spawn(async { Err::<(), _>(jdx_err::err!("why")) });
+    assert_eq!(answer(failed).await.unwrap_err().to_string(), "why");
+    let task = tokio::spawn(std::future::pending::<Result<()>>());
+    task.abort();
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(200), answer(task));
+    assert!(waited.await.is_err());
+}
