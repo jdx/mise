@@ -975,7 +975,7 @@ async fn add_projects(config: &Arc<Config>, shims_dir: &Path) -> Result<()> {
 /// Explicit trust can precede the first invocation of a static shim. Inspect declarations
 /// without loading the config, rendering templates or resolving any versions. The ordinary
 /// shim still checks trust when the command actually runs.
-pub async fn register_trusted_configs(include_cwd: bool, paths: impl FnOnce() -> Vec<PathBuf>) {
+pub async fn register_trusted_configs(dir: Option<&Path>, paths: impl FnOnce() -> Vec<PathBuf>) {
     if cfg!(windows) || Settings::no_config() {
         return;
     }
@@ -1006,12 +1006,13 @@ pub async fn register_trusted_configs(include_cwd: bool, paths: impl FnOnce() ->
             project
         })
         .collect();
-    if include_cwd {
-        // The selected environment can change below the nearest config.
-        add_miserc_projects(&mut projects, BTreeSet::new());
-    } else {
-        add_miserc_projects_for_dirs(&mut projects, BTreeSet::new());
-    }
+    // The command can select an environment below the nearest config or in a
+    // directory with no other config. A named file does not imply the caller's cwd.
+    let listed = dir
+        .into_iter()
+        .filter_map(|dir| std::path::absolute(dir).ok())
+        .collect();
+    add_miserc_projects_for_dirs(&mut projects, listed);
     if projects.is_empty() {
         return;
     }

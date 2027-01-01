@@ -97,6 +97,14 @@ MISE_PARANOID=1 MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise trust idiomat
 # Paranoid mode delegates every command to mise without reading declarations.
 assert_succeed "grep -q /idiomatic/ '$shim_dir/which-one'"
 rm -r idiomatic
+mkdir versions
+touch versions/mise.toml
+echo 22 >versions/.nvmrc
+mise -C versions trust
+assert_fail "grep -q /versions/ '$shim_dir/which-one'"
+MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise -C versions trust -q
+assert_succeed "grep -q /versions/ '$shim_dir/which-one'"
+rm -r versions
 
 mkdir existing
 touch existing/mise.toml
@@ -234,6 +242,11 @@ MISE_ENV=ci mise reshim
 assert_succeed "$is_static"
 runs . 2.0.0
 # a project can select an environment without the variable
+mkdir selected
+echo 'env = ["ci"]' >selected/.miserc.toml
+mise trust selected
+runs selected 3.0.0
+rm -r selected
 mkdir -p parent/selects-trust
 touch parent/mise.toml
 echo 'env = ["ci"]' >parent/selects-trust/.miserc.toml

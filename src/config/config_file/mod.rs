@@ -3732,17 +3732,20 @@ fn path_is_disabled_registry_idiomatic(
     path: &Path,
     settings: &IdiomaticVersionFileSettings,
 ) -> bool {
-    path_matches_registry_idiomatic(path) && !matches_enabled_registry_file(path, settings)
+    path_matches_registry_idiomatic(path)
+        && matching_idiomatic_filenames(path, enabled_registry_files(settings)).is_empty()
 }
 
-/// Recognize an explicitly trusted version file without starting plugin backends to
-/// discover filenames while approving a path that might also be a script or env file.
-pub fn is_enabled_registry_version_file(path: &Path) -> bool {
-    matches_enabled_registry_file(path, &IdiomaticVersionFileSettings::current())
+/// Version files to consider for shim registration without starting plugin backends.
+pub fn enabled_registry_version_files() -> Vec<String> {
+    enabled_registry_files(&IdiomaticVersionFileSettings::current())
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
-fn matches_enabled_registry_file(path: &Path, settings: &IdiomaticVersionFileSettings) -> bool {
-    let active_filenames = REGISTRY
+fn enabled_registry_files(settings: &IdiomaticVersionFileSettings) -> Vec<&'static str> {
+    REGISTRY
         .values()
         .filter(|rt| settings.enable_tools.contains(rt.short))
         .flat_map(|rt| {
@@ -3757,8 +3760,7 @@ fn matches_enabled_registry_file(path: &Path, settings: &IdiomaticVersionFileSet
                 })
                 .map(|file| file.path)
         })
-        .collect::<Vec<_>>();
-    !matching_idiomatic_filenames(path, active_filenames).is_empty()
+        .collect()
 }
 
 enum IdiomaticBackendDetection {
