@@ -340,6 +340,29 @@ impl MachinePath {
         self.value.push_str(entry);
         true
     }
+
+    /// Adds what is missing, and returns which entries that were. An error means that the value
+    /// must not be written.
+    fn add_all(
+        &mut self,
+        entries: &[String],
+        expand: impl Fn(&str) -> String,
+    ) -> Result<Vec<bool>> {
+        let added: Vec<_> = entries
+            .iter()
+            .map(|entry| self.add(entry, &expand))
+            .collect();
+        if added.contains(&true) {
+            check_length("Path", &self.value)?;
+            // or each run would add it again
+            if let Some(entry) = entries.iter().find(|entry| !self.lists(entry, &expand)) {
+                bail!(
+                    "{entry} would not be found in Path, which gets too long or has an open quote once Windows replaces the names in it"
+                );
+            }
+        }
+        Ok(added)
+    }
 }
 
 /// One plan for each entry. An entry that names the directory of an earlier one adds nothing.
@@ -351,22 +374,7 @@ fn path_plans(
 ) -> Vec<ResourcePlan> {
     let added = stored
         .and_then(MachinePath::from_stored)
-        .and_then(|mut path| {
-            let added: Vec<_> = entries
-                .iter()
-                .map(|entry| path.add(entry, &expand))
-                .collect();
-            if added.contains(&true) {
-                check_length("Path", &path.value)?;
-                // or each run would add it again
-                if let Some(entry) = entries.iter().find(|entry| !path.lists(entry, &expand)) {
-                    bail!(
-                        "{entry} would not be found in Path, which gets too long or has an open quote once Windows replaces the names in it"
-                    );
-                }
-            }
-            Ok(added)
-        });
+        .and_then(|mut path| path.add_all(entries, &expand));
     entries
         .iter()
         .enumerate()
@@ -602,14 +610,10 @@ fn write(environment: &Environment, plans: &[ResourcePlan]) -> Result<()> {
     // Read again, so that what an installer added in the meantime stays.
     let stored = registry::read("Path").map_err(|error| err!("cannot read Path: {error}"))?;
     let mut path = MachinePath::from_stored(stored)?;
-    let mut changed = false;
-    for entry in &environment.path {
-        changed |= path.add(entry, |text| expand(environment, text));
-    }
-    if !changed {
+    let added = path.add_all(&environment.path, |text| expand(environment, text))?;
+    if !added.contains(&true) {
         return Ok(());
     }
-    check_length("Path", &path.value)?;
     registry::write("Path", &path.value, path.expands)
         .map_err(|error| err!("cannot change Path: {error}"))
 }
