@@ -1,0 +1,384 @@
+//! Discovery supplies a route only. Compare the TLS exporter on both terminals
+//! before revealing the repository, including when the peer came from mDNS.
+use super::{ask, choice, confirm, relay};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl,
+    endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets},
+};
+use jdx_err::{Result, WrapErr, bail, err};
+use mdns_sd::{ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
+use std::{
+    net::{SocketAddr, SocketAddrV6},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
+
+const SERVICE: &str = "_mise-setup._udp.local.";
+const ALPN: &[u8] = b"mise/bootstrap/1";
+type Stream = tokio::io::Join<RecvStream, SendStream>;
+
+pub(super) fn name([a, b, c, d, e]: [u8; 5]) -> String {
+    const ADJ: [&str; 64] = [
+        "amber", "autumn", "bright", "brisk", "blue", "bold", "brave", "busy", "calm", "clear",
+        "cool", "coral", "crisp", "dark", "deep", "dusty", "early", "empty", "fair", "fast",
+        "fine", "frosty", "gentle", "gold", "green", "happy", "hidden", "icy", "ivory", "jade",
+        "jolly", "kind", "late", "lazy", "light", "little", "lucky", "merry", "mild", "misty",
+        "neat", "old", "open", "pale", "pink", "plain", "proud", "purple", "quiet", "rapid", "red",
+        "round", "royal", "shy", "silver", "small", "snowy", "soft", "still", "sunny", "swift",
+        "tall", "warm", "wild",
+    ];
+    const NOUN: [&str; 64] = [
+        "apple", "arch", "bay", "beach", "bear", "bird", "brook", "canyon", "cave", "cliff",
+        "cloud", "coast", "comet", "crane", "creek", "dawn", "deer", "delta", "dove", "dream",
+        "dune", "eagle", "field", "finch", "flower", "forest", "fox", "frog", "glade", "grove",
+        "harbor", "hawk", "hill", "island", "kite", "lake", "leaf", "lion", "maple", "meadow",
+        "moon", "oak", "ocean", "otter", "owl", "panda", "peak", "pine", "pond", "rain", "raven",
+        "reef", "ridge", "river", "rock", "sky", "star", "stone", "storm", "sun", "tide", "tree",
+        "wave", "wind",
+    ];
+    let n = u32::from_be_bytes([0, c, d, e]) % 1_000_000;
+    format!(
+        "{}-{}-{n:06}",
+        ADJ[usize::from(a % 64)],
+        NOUN[usize::from(b % 64)]
+    )
+}
+
+pub(super) struct Network<'a> {
+    direct: bool,
+    mode: RelayMode,
+    server: Option<&'a str>,
+}
+
+impl<'a> Network<'a> {
+    pub(super) fn new(
+        internet: bool,
+        direct: bool,
+        custom: Option<&str>,
+        server: Option<&'a str>,
+    ) -> Result<Self> {
+        let mode = if let Some(url) = custom {
+            let parsed = url::Url::parse(url)?;
+            if parsed.scheme() != "https"
+                || parsed.host().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || parsed.path() != "/"
+            {
+                bail!("use an https:// relay origin without credentials");
+            }
+            RelayMode::custom([url.parse::<RelayUrl>()?])
+        } else if internet || server.is_some() {
+            RelayMode::Default
+        } else {
+            RelayMode::Disabled
+        };
+        if direct && !matches!(mode, RelayMode::Disabled) {
+            bail!("--direct cannot use a relay");
+        }
+        Ok(Self {
+            direct,
+            mode,
+            server,
+        })
+    }
+
+    pub(super) fn internet(&self) -> bool {
+        !matches!(self.mode, RelayMode::Disabled)
+    }
+}
+
+pub(super) async fn endpoint(
+    mode: RelayMode,
+    bind: Option<SocketAddr>,
+    key: iroh::SecretKey,
+) -> Result<Endpoint> {
+    let mut builder = Endpoint::builder(presets::Minimal).secret_key(key);
+    if let Some(bind) = bind {
+        builder = builder.bind_addr(bind)?;
+    }
+    let endpoint = builder
+        .alpns(vec![ALPN.to_vec()])
+        .relay_mode(mode)
+        .transport_config(
+            QuicTransportConfig::builder()
+                .keep_alive_interval(Duration::from_secs(5))
+                .build(),
+        )
+        .bind()
+        .await?;
+    Ok(endpoint)
+}
+
+async fn manual(endpoint: &Endpoint, network: &Network<'_>, setup: bool) -> Result<Connection> {
+    if network.internet() {
+        timeout(Duration::from_secs(30), endpoint.online())
+            .await
+            .wrap_err("iroh relay unavailable")?;
+    }
+    if setup {
+        let addr = endpoint.addr();
+        if network.direct {
+            if addr.ip_addrs().next().is_none() {
+                bail!("no local address available");
+            }
+            for ip in addr.ip_addrs() {
+                safe_eprintln!("Invitation for offer    {}@{ip}", endpoint.id());
+            }
+        } else {
+            let home = addr
+                .relay_urls()
+                .next()
+                .ok_or_else(|| err!("no home relay"))?;
+            safe_eprintln!("Invitation for offer    {}@{home}", endpoint.id());
+        }
+        return accept(endpoint).await;
+    }
+    let input = ask("Invitation from setup")?;
+    let (id, target) = input
+        .split_once('@')
+        .ok_or_else(|| err!("expected ID@address"))?;
+    let mut peer = EndpointAddr::new(id.parse()?);
+    if network.direct {
+        let mut addresses = tokio::net::lookup_host(target).await?.take(16).peekable();
+        if addresses.peek().is_none() {
+            bail!("no address for host");
+        }
+        for address in addresses {
+            peer = peer.with_ip_addr(address);
+        }
+    } else {
+        peer = relay::with_relay(peer, target, &network.mode)?;
+    }
+    Ok(endpoint.connect(peer, ALPN).await?)
+}
+
+pub(super) async fn connect(
+    endpoint: &Endpoint,
+    setup: bool,
+    peer: EndpointAddr,
+) -> Result<Connection> {
+    if setup {
+        let connection = accept(endpoint).await?;
+        if connection.remote_id() != peer.id {
+            bail!("unexpected peer");
+        }
+        Ok(connection)
+    } else {
+        Ok(endpoint.connect(peer, ALPN).await?)
+    }
+}
+
+pub(super) async fn pair(
+    network: &Network<'_>,
+    setup: bool,
+    anonymous: bool,
+) -> Result<(Endpoint, Connection, Stream)> {
+    let (endpoint, conn) = if let Some(server) = network.server {
+        let invitation = if setup {
+            name(rand::random())
+        } else {
+            ask("Invitation from setup")?
+        };
+        relay::exchange(server, &invitation, setup, &network.mode).await?
+    } else {
+        let endpoint = endpoint(network.mode.clone(), None, iroh::SecretKey::generate()).await?;
+        let conn = if network.direct || network.internet() {
+            manual(&endpoint, network, setup).await?
+        } else if setup {
+            listen(&endpoint, anonymous).await?
+        } else {
+            discover(&endpoint).await?
+        };
+        (endpoint, conn)
+    };
+    let mut key = [0; 5];
+    conn.export_keying_material(&mut key, b"EXPORTER-mise-bootstrap-v1", b"")
+        .map_err(|_| err!("could not verify connection"))?;
+    if network.internet() && (network.server.is_none() || !direct(&conn)) {
+        let _ = timeout(Duration::from_secs(4), async {
+            while !direct(&conn) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        safe_eprintln!(
+            "Current path    {} (may switch between direct and iroh relay)",
+            if direct(&conn) { "Direct" } else { "Relayed" }
+        );
+    }
+    safe_eprintln!("Compare on both screens    {}", name(key));
+    confirm("Do both screens show exactly the same comparison name?")?;
+    let (send, recv) = if setup {
+        conn.accept_bi().await?
+    } else {
+        conn.open_bi().await?
+    };
+    let mut stream = tokio::io::join(recv, send);
+    stream.write_u8(1).await?;
+    if stream.read_u8().await? != 1 {
+        bail!("pairing declined");
+    }
+    Ok((endpoint, conn, stream))
+}
+
+fn direct(conn: &Connection) -> bool {
+    conn.paths().iter().any(|p| p.is_selected() && p.is_ip())
+}
+
+async fn accept(endpoint: &Endpoint) -> Result<Connection> {
+    let incoming = endpoint
+        .accept()
+        .await
+        .ok_or_else(|| err!("setup closed"))?;
+    Ok(timeout(Duration::from_secs(15), incoming).await??)
+}
+
+struct Discovery(ServiceDaemon);
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown();
+    }
+}
+
+fn label(s: &str) -> String {
+    let clean: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c))
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        "Computer".into()
+    } else {
+        clean
+    }
+}
+
+async fn listen(endpoint: &Endpoint, anonymous: bool) -> Result<Connection> {
+    let sockets = endpoint.bound_sockets();
+    let port = |v4| {
+        sockets
+            .iter()
+            .find(|a| a.is_ipv4() == v4)
+            .map(SocketAddr::port)
+            .unwrap_or_default()
+    };
+    let host = if anonymous {
+        "Computer".into()
+    } else {
+        label(&nix::unistd::gethostname()?.to_string_lossy())
+    };
+    let id = format!("mise-{:016x}", rand::random::<u64>());
+    let mdns = Discovery(ServiceDaemon::new()?);
+    let info = ServiceInfo::new(
+        SERVICE,
+        &id,
+        &format!("{id}.local."),
+        "",
+        port(true).max(1),
+        &[
+            ("name", host.as_str()),
+            ("v", "1"),
+            ("id", &endpoint.id().to_string()),
+            ("v6", &port(false).to_string()),
+        ][..],
+    )?
+    .enable_addr_auto();
+    mdns.0.register(info)?;
+    safe_eprintln!("Waiting as {host}. Run mise bootstrap offer on the other computer.");
+    accept(endpoint).await
+}
+
+async fn discover(endpoint: &Endpoint) -> Result<Connection> {
+    let mdns = Discovery(ServiceDaemon::new()?);
+    let events = mdns.0.browse(SERVICE)?;
+    safe_eprintln!("Looking for computers running mise bootstrap setup…");
+    let mut peers = std::collections::BTreeMap::new();
+    let mut until = None;
+    loop {
+        let event = if let Some(deadline) = until {
+            let Ok(event) = tokio::time::timeout_at(deadline, events.recv_async()).await else {
+                break;
+            };
+            event?
+        } else {
+            events.recv_async().await?
+        };
+        match event {
+            ServiceEvent::ServiceResolved(info)
+                if info.get_property_val_str("v") == Some("1") && peers.len() < 32 =>
+            {
+                let name = label(info.get_property_val_str("name").unwrap_or_default());
+                let Some(id) = info
+                    .get_property_val_str("id")
+                    .and_then(|s| s.parse::<EndpointId>().ok())
+                else {
+                    continue;
+                };
+                let v6 = info
+                    .get_property_val_str("v6")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_default();
+                let mut addresses = vec![];
+                for ip in info.get_addresses().iter().take(16) {
+                    let addr = match ip {
+                        ScopedIp::V6(v) if v.addr().is_unicast_link_local() => {
+                            SocketAddr::V6(SocketAddrV6::new(*v.addr(), v6, 0, v.scope_id().index))
+                        }
+                        _ => SocketAddr::new(
+                            ip.to_ip_addr(),
+                            if ip.to_ip_addr().is_ipv4() {
+                                info.get_port()
+                            } else {
+                                v6
+                            },
+                        ),
+                    };
+                    if addr.port() > 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast() {
+                        addresses.push(addr);
+                    }
+                }
+                addresses.sort();
+                if !addresses.is_empty() {
+                    peers.insert(info.get_fullname().to_owned(), (name, addresses, id));
+                    until.get_or_insert(tokio::time::Instant::now() + Duration::from_millis(1200));
+                }
+            }
+            ServiceEvent::ServiceRemoved(_, id) => {
+                peers.remove(&id);
+                if peers.is_empty() {
+                    until = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    let peers: Vec<_> = peers.into_values().collect();
+    let index = if peers.len() == 1 {
+        0
+    } else {
+        choice(
+            "Computer",
+            &peers
+                .iter()
+                .map(|(n, a, _)| format!("{n} ({})", a[0]))
+                .collect::<Vec<_>>(),
+        )?
+    };
+    let (name, addresses, id) = &peers[index];
+    drop(mdns);
+    safe_eprintln!("Connecting to {name}…");
+    let peer = addresses
+        .iter()
+        .fold(EndpointAddr::new(*id), |peer, ip| peer.with_ip_addr(*ip));
+    Ok(
+        timeout(Duration::from_secs(15), endpoint.connect(peer, ALPN))
+            .await
+            .wrap_err("could not connect; try --internet on both computers")??,
+    )
+}

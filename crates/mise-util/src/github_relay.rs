@@ -579,33 +579,17 @@ pub mod unix {
         test_upstream: Option<String>,
     }
 
-    pub struct Relay {
-        audit: Arc<Audit>,
-        expiry: Option<AbortTask>,
-        task: JoinHandle<()>,
-        directory: tempfile::TempDir,
-        cancel: CancellationToken,
-    }
-    impl Relay {
-        pub fn socket(&self) -> PathBuf {
-            self.directory.path().join("relay.sock")
-        }
-        pub async fn start(scope: Scope, destination: &str) -> Result<Self> {
+    impl Broker {
+        fn new(scope: Scope, destination: &str) -> Result<Self> {
             let (token, _) = crate::github::resolve_token("github.com").ok_or_else(|| {
                 jdx_err::err!(
                     "no local GitHub credential found; sign in locally with `mise token github`"
                 )
             })?;
-            // Unix socket names have a small platform limit; TMPDIR can itself
-            // exceed it (notably macOS and isolated test environments).
-            let directory = tempfile::Builder::new()
-                .prefix("mise-relay-")
-                .tempdir_in("/tmp")?;
-            let listener = UnixListener::bind(directory.path().join("relay.sock"))?;
             let cancel = CancellationToken::new();
             let audit = Arc::new(Audit::new(destination, scope.options.clone()));
-            let expiry = expiry_task(cancel.clone(), audit.clone());
-            let broker = Broker {
+
+            Ok(Broker {
                 audit: audit.clone(),
                 client: mise_tls::build_client(|| {
                     Client::builder()
@@ -620,7 +604,35 @@ pub mod unix {
                 cancel: cancel.clone(),
                 token: Arc::new(token),
                 test_upstream: None,
-            };
+            })
+        }
+    }
+
+    mod paired;
+    pub use paired::{clone_git, serve_git};
+
+    pub struct Relay {
+        audit: Arc<Audit>,
+        expiry: Option<AbortTask>,
+        task: JoinHandle<()>,
+        directory: tempfile::TempDir,
+        cancel: CancellationToken,
+    }
+    impl Relay {
+        pub fn socket(&self) -> PathBuf {
+            self.directory.path().join("relay.sock")
+        }
+        pub async fn start(scope: Scope, destination: &str) -> Result<Self> {
+            // Unix socket names have a small platform limit; TMPDIR can itself
+            // exceed it (notably macOS and isolated test environments).
+            let directory = tempfile::Builder::new()
+                .prefix("mise-relay-")
+                .tempdir_in("/tmp")?;
+            let listener = UnixListener::bind(directory.path().join("relay.sock"))?;
+            let broker = Broker::new(scope, destination)?;
+            let audit = broker.audit.clone();
+            let cancel = broker.cancel.clone();
+            let expiry = expiry_task(cancel.clone(), audit.clone());
             let task = tokio::spawn(async move {
                 let _ = axum::serve(
                     // No capability: the socket is private to this account, and
@@ -867,7 +879,44 @@ pub mod unix {
     /// (helper arguments, `FETCH_HEAD`, error messages), so the capability is a
     /// request header, which Git takes from the session's private environment.
     pub async fn session(socket: &Path, command: Vec<String>) -> Result<()> {
-        let (client, request_timeout) = adapter_client(socket).await?;
+        let mut child = if command.is_empty() {
+            let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+            let mut child = tokio::process::Command::new(shell);
+            child.arg("-l");
+            child
+        } else {
+            let mut child = tokio::process::Command::new(&command[0]);
+            child.args(&command[1..]);
+            child
+        };
+        let executable = std::env::current_exe()?;
+        let mut paths = vec![
+            executable
+                .parent()
+                .ok_or_else(|| jdx_err::err!("missing mise executable directory"))?
+                .to_path_buf(),
+        ];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        child.env("PATH", std::env::join_paths(paths)?);
+        child.env("MISE_GITHUB_RELAY_SOCKET", socket);
+        let (client, timeout) = adapter_client(socket).await?;
+        let status = run_adapter(child, Some(socket), Transport::Local(client, timeout)).await?;
+        Err(crate::exit::request(status.code().unwrap_or(255)))
+    }
+
+    #[derive(Clone)]
+    enum Transport {
+        Local(Client, Duration),
+        Paired(hyper::client::conn::http2::SendRequest<Body>),
+    }
+
+    async fn run_adapter(
+        mut child: tokio::process::Command,
+        socket: Option<&Path>,
+        transport: Transport,
+    ) -> Result<std::process::ExitStatus> {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
         let capability = rand::random::<[u8; 32]>()
@@ -879,7 +928,7 @@ pub mod unix {
         let permits = Arc::new(Semaphore::new(8));
         let service =
             Router::new().fallback(move |proven: ConnectInfo<Proven>, request: Request| {
-                let client = client.clone();
+                let transport = transport.clone();
                 let authorization = authorization.clone();
                 let permits = permits.clone();
                 async move {
@@ -909,6 +958,12 @@ pub mod unix {
                             .filter(|p| p.starts_with("git/"))
                             .ok_or_else(|| jdx_err::err!("unsupported path"))?;
                         let url = format!("http://localhost/{path}");
+                        let (client, request_timeout) = match transport {
+                            Transport::Paired(sender) => {
+                                return paired::forward(sender, request, url, permit).await;
+                            }
+                            Transport::Local(client, timeout) => (client, timeout),
+                        };
                         let (parts, body) = request.into_parts();
                         let body =
                             tokio::time::timeout(request_timeout, to_bytes(body, 8 * 1024 * 1024))
@@ -960,30 +1015,13 @@ pub mod unix {
         // Aborting this task is sufficient here: exiting the adapter also closes
         // all accepted loopback connections. Local broker cancellation is separate.
         let guard = AbortTask(task);
-        let mut child = if command.is_empty() {
-            let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
-            let mut child = tokio::process::Command::new(shell);
-            child.arg("-l");
-            child
+        let count: usize = if socket.is_none() {
+            0
         } else {
-            let mut child = tokio::process::Command::new(&command[0]);
-            child.args(&command[1..]);
-            child
+            std::env::var("GIT_CONFIG_COUNT")
+                .unwrap_or_else(|_| "0".into())
+                .parse()?
         };
-        let executable = std::env::current_exe()?;
-        let mut paths = vec![
-            executable
-                .parent()
-                .ok_or_else(|| jdx_err::err!("missing mise executable directory"))?
-                .to_path_buf(),
-        ];
-        paths.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
-        child.env("PATH", std::env::join_paths(paths)?);
-        let count: usize = std::env::var("GIT_CONFIG_COUNT")
-            .unwrap_or_else(|_| "0".into())
-            .parse()?;
         if count > 1000 {
             bail!("too many inherited Git configuration entries");
         }
@@ -1009,11 +1047,10 @@ pub mod unix {
             )
             .env(format!("GIT_CONFIG_VALUE_{}", count + 3), header)
             .env("GIT_CONFIG_COUNT", (count + 4).to_string())
-            .env("MISE_GITHUB_RELAY_SOCKET", socket)
             .kill_on_drop(true);
-        let status = wait_command(&mut child, Some(socket)).await?;
+        let status = wait_command(&mut child, socket).await?;
         drop(guard);
-        Err(crate::exit::request(status.code().unwrap_or(255)))
+        Ok(status)
     }
 
     struct AbortTask(JoinHandle<()>);

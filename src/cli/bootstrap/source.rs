@@ -272,6 +272,10 @@ fn clone_unapproved(url: &str, git_ref: Option<&str>, copy: &Path) -> Result<()>
         .arg(url)
         .arg(copy);
     run_unapproved_git(command).wrap_err("git clone failed")?;
+    checkout_unapproved(url, git_ref, copy)
+}
+
+pub(super) fn checkout_unapproved(url: &str, git_ref: Option<&str>, copy: &Path) -> Result<()> {
     // this file wins over every .gitattributes
     let info = copy.join(".git/info");
     std::fs::create_dir_all(&info)?;
@@ -335,7 +339,7 @@ fn followed_branch(checkout: &Path) -> Result<String> {
 
 /// Stops before the checkout moves to anything but the reviewed commit.
 /// `target` is where it would move, and `local` the branch that would move there.
-fn require_reviewed(
+pub(super) fn require_reviewed(
     checkout: &Path,
     target: &str,
     local: Option<&str>,

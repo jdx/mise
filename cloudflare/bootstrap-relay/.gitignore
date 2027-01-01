@@ -1,0 +1,8 @@
+node_modules/
+.cloudflare/
+dist/
+.wrangler/
+pkg/
+signer/target/
+.dev.vars*
+.env*

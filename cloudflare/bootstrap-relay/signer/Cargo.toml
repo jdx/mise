@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "bootstrap-relay-signer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+data-encoding = "2"
+iroh-services = "=2.1.0"
+wasm-bindgen = "=0.2.131"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

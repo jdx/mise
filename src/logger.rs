@@ -64,6 +64,20 @@ impl log::Log for Logger {
             return;
         }
 
+        // iroh's info spans include every UDP send and its addresses.
+        if record.level() >= Level::Info
+            && !*env::MISE_LOG_VERBOSE_DEPS
+            && matches!(
+                record
+                    .module_path()
+                    .unwrap_or(record.target())
+                    .split("::")
+                    .next(),
+                Some("iroh" | "iroh_relay" | "iroh_dns" | "noq" | "noq_proto")
+            )
+        {
+            return;
+        }
         let term_level = env::term_log_level();
         let file_level = self.file_level(term_level);
         let will_log_file = record.level() <= file_level;
