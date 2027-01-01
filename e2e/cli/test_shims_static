@@ -93,7 +93,7 @@ echo 'A=1' >idiomatic/.env
 echo 22 >idiomatic/.nvmrc
 MISE_PARANOID=1 mise trust idiomatic/.env
 assert_fail "grep -q /idiomatic/ '$shim_dir/which-one'"
-MISE_PARANOID=1 MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise trust idiomatic/.nvmrc
+MISE_PARANOID=config MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise trust idiomatic/.nvmrc
 # Paranoid mode delegates every command to mise without reading declarations.
 assert_succeed "grep -q /idiomatic/ '$shim_dir/which-one'"
 rm -r idiomatic
@@ -120,7 +120,8 @@ mkdir -p outer/inner
 echo '[tools]
 jq = "2.0.0"' >outer/mise.toml
 touch outer/inner/mise.toml
-MISE_TRUSTED_CONFIG_PATHS="$PWD/outer" mise trust outer/inner
+# A plain version in the parent needs no separate grant.
+mise trust outer/inner
 runs outer/inner 2.0.0
 rm -r outer
 
@@ -388,6 +389,12 @@ mise reshim
 # A global backend alias can mask which command a declaration changes.
 echo '[tool_alias]
 custom = "github:jqlang/jq"' >>"$config"
+mkdir edited-alias
+echo '[tools]
+custom = "3.0.0"' >edited-alias/mise.toml
+mise -C edited-alias trust
+assert_succeed "grep -q edited-alias '$shim_dir/which-one'"
+rm -r edited-alias
 mise reshim --force
 mkdir uses-alias
 echo '[tools]

@@ -506,8 +506,8 @@ Outside those projects the shim does not load any config, so it:
 
 It goes through mise when `MISE_ENV`, `MISE_AUTO_ENV`, `MISE_FLAKE` or the tool's
 `MISE_<TOOL>_VERSION` is set, and when the global version has been removed. After
-you edit global config by hand, it starts the previous version until you run one
-of the mise commands above or `mise reshim`.
+you edit global config by hand, run `mise reshim` to refresh the global version.
+`mise trust` only registers projects with existing shims.
 
 A tool keeps its ordinary shims when one of its commands is a script, as with
 `npm`, when mise sets environment variables for it, as with Go and Java, or when

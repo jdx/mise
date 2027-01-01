@@ -1013,7 +1013,9 @@ fn trusted_project_files(dir: &Path, named: Option<&Path>, projects: &mut Vec<Pr
                     ..ProjectUse::at(&path)
                 });
             }
-        } else if config_file::is_path_trusted(&path) {
+        } else if config_file::is_path_trusted(&path)
+            || (!Settings::get().paranoid.config() && !config_file::config_requires_trust(&path))
+        {
             projects.push(unread_project(&path, &AliasMap::default()));
         }
     }
@@ -1057,12 +1059,16 @@ pub async fn register_trusted_configs(target: Option<&Path>, descendants: &[Path
     for dir in &dirs {
         trusted_project_files(dir, None, &mut projects);
     }
+    // A hand edit can add an alias missing from the index. Trust does not rebuild
+    // global targets, so only rely on the saved names while their inputs match.
+    let aliases = global
+        .backend_aliases
+        .filter(|_| GlobalConfig::current(global.included).contents == global.contents);
     for project in &mut projects {
         // Resolving a backend alias would require loading global config. Delegate to
         // mise for this project instead, as for other ambiguous declarations.
         project.any |= !project.tools.is_empty()
-            && global
-                .backend_aliases
+            && aliases
                 .as_ref()
                 .is_none_or(|names| !names.is_disjoint(&project.commands));
     }
