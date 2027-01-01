@@ -217,6 +217,18 @@ fn try_record(req: &FileRequest, picked: impl Fn(&RecordedPath) -> bool) -> Resu
 /// Forget the files of `req` that are gone after an unapply, whichever entry copied them: one made
 /// there later is the user's, even with the same content.
 pub(crate) fn forget_missing(req: &FileRequest) {
+    forget_gone(|target| target.starts_with(&req.target));
+}
+
+/// Forget those of the `removed` files that are gone, which a dotfile group had taken over from the
+/// entry that copied them.
+pub(crate) fn forget_removed(removed: &[PathBuf]) {
+    if !removed.is_empty() {
+        forget_gone(|target| removed.iter().any(|path| path == target));
+    }
+}
+
+fn forget_gone(picked: impl Fn(&Path) -> bool) {
     if !records_dir().exists() {
         return;
     }
@@ -226,7 +238,7 @@ pub(crate) fn forget_missing(req: &FileRequest) {
             let known = record.paths.len();
             record
                 .paths
-                .retain(|path| !path.target.starts_with(&req.target) || !is_gone(&path.target));
+                .retain(|path| !picked(&path.target) || !is_gone(&path.target));
             if record.paths.len() != known {
                 save(&record)?;
             }
@@ -234,10 +246,7 @@ pub(crate) fn forget_missing(req: &FileRequest) {
         Ok(())
     };
     if let Err(err) = forget() {
-        warn!(
-            "files: failed to update the record of the files copied to {}: {err}",
-            req.target.display_user()
-        );
+        warn!("files: failed to update the records of copied files: {err}");
     }
 }
 
@@ -264,12 +273,12 @@ pub struct Orphans {
 }
 
 impl Orphans {
-    /// Whether a record other than the one at `file` holds `target` only since `before`: another
-    /// mise process copied a file there.
-    fn is_copied_since(&self, before: &Self, file: &Path, target: &Path) -> bool {
-        self.recorded
-            .difference(&before.recorded)
-            .any(|(other, path)| other != file && path == target)
+    /// What records other than the one at `file` hold only since `before`: another mise process
+    /// copied these files.
+    fn copied_since(&self, before: &Self, file: &Path) -> Claimed {
+        let new = self.recorded.difference(&before.recorded);
+        let new = new.filter(|(other, _)| other != file);
+        Claimed::new(new.map(|(_, target)| target.clone()).collect())
     }
 }
 
@@ -507,8 +516,9 @@ pub fn remove(
     let mut now = find(config, active, edits, |_| {});
     for mut orphan in std::mem::take(&mut now.copies) {
         let file = orphan.path();
+        let copied_since = now.copied_since(asked, &file);
         orphan.paths.retain(|path| {
-            !now.is_copied_since(asked, &file, &path.target)
+            !copied_since.has(path)
                 && asked
                     .copies
                     .iter()
@@ -616,9 +626,23 @@ mod tests {
         save(&other)?;
         let now = find(&*config, &active, &[], |_| {});
         let file = asked.copies[0].path();
-        assert!(now.is_copied_since(&before, &file, &old));
-        assert!(!now.is_copied_since(&now, &file, &old));
-        assert!(!now.is_copied_since(&before, &other.path(), &old));
+        let recorded = asked.copies[0].paths.clone();
+        let recorded = recorded.iter().find(|path| path.target == old).unwrap();
+        assert!(now.copied_since(&before, &file).has(recorded));
+        assert!(!now.copied_since(&now, &file).has(recorded));
+        assert!(!now.copied_since(&before, &other.path()).has(recorded));
+        #[cfg(unix)]
+        {
+            // the same file through a linked directory
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&out, &alias)?;
+            for path in &mut other.paths {
+                path.target = alias.join(path.target.file_name().unwrap());
+            }
+            save(&other)?;
+            let now = find(&*config, &active, &[], |_| {});
+            assert!(now.copied_since(&before, &file).has(recorded));
+        }
         file::remove_file(other.path())?;
         assert_eq!(prune(&asked, &[&old])?, [old]);
         assert!(out.join("keep").exists());

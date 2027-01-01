@@ -39,3 +39,27 @@ echo '[dotfiles]' >>mise.toml
 echo '"~/leftovers/keep/line" = { line = "keep" }' >>mise.toml
 assert_succeed "mise dot apply --prune --yes"
 assert "cat ~/leftovers/keep" "keep"
+
+# A directory copy that became a group is the group's. What an unapply of the
+# group removes is forgotten for both, so a file made there later stays.
+mkdir moved
+echo same >moved/file
+cat <<EOF2 >mise.toml
+[dotfiles]
+"~/moved" = { source = "moved", mode = "copy" }
+EOF2
+assert_succeed "mise dot apply --yes"
+cat <<EOF2 >mise.toml
+[dotfile_groups.moved]
+root = "$PWD/moved"
+target = "~/moved"
+mode = "copy"
+EOF2
+assert_succeed "mise dot apply --yes"
+assert_succeed "mise dot unapply --group moved --yes"
+assert_fail "test -e ~/moved/file"
+echo >mise.toml
+mkdir -p "$HOME/moved"
+echo same >"$HOME/moved/file"
+assert_succeed "mise dot apply --prune --yes"
+assert "cat ~/moved/file" "same"
