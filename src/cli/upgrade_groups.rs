@@ -35,7 +35,7 @@
 //! provider the project has files for. They wait [`RELEASE_AGE`], give each
 //! breaking package update its own pull request, and pin nothing.
 
-mod condition;
+pub(super) mod condition;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};

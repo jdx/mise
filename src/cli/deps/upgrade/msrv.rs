@@ -1,0 +1,145 @@
+//! Check the resolved graph without compiling dependencies or running build scripts.
+use super::{DepsCommand, ProjectLock, probe};
+use jdx_err::{Result, WrapErr, bail};
+use semver::Version;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Deserialize)]
+struct Graph {
+    #[serde(rename = "packages", alias = "package")]
+    packages: Vec<Package>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    version: String,
+    source: Option<String>,
+    rust_version: Option<String>,
+}
+
+impl Package {
+    fn identity(&self) -> (&str, &str, Option<&str>) {
+        (&self.name, &self.version, self.source.as_deref())
+    }
+}
+
+fn version(value: &str) -> Result<Version> {
+    let full = format!(
+        "{value}{}",
+        ".0".repeat(2usize.saturating_sub(value.matches('.').count()))
+    );
+    Ok(Version::parse(&full)?)
+}
+
+fn check(before: &Graph, after: &Graph, supported: &str) -> Result<()> {
+    let old: BTreeSet<_> = before.packages.iter().map(Package::identity).collect();
+    let limit = version(supported)?;
+    let mut incompatible = Vec::new();
+    for package in &after.packages {
+        if package.source.is_some()
+            && !old.contains(&package.identity())
+            && let Some(required) = &package.rust_version
+            && version(required)? > limit
+        {
+            incompatible.push(format!(
+                "{}@{} requires Rust {required}",
+                package.name, package.version
+            ));
+        }
+    }
+    if !incompatible.is_empty() {
+        bail!(
+            "Cargo update is incompatible with Rust {supported}: {}. Upgrade Rust or constrain the dependency versions before opening a pull request",
+            incompatible.join(", ")
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn verify(
+    lock: &ProjectLock,
+    cmd: &DepsCommand,
+    env: &BTreeMap<String, String>,
+    remove: &BTreeSet<String>,
+    before: &str,
+) -> Result<()> {
+    let dir = lock.manifest.parent().expect("absolute manifest path");
+    let current = std::fs::read_to_string(&lock.lockfile)?;
+    if before == current {
+        return Ok(());
+    }
+    let old: Graph = toml::from_str(before)?;
+    let new: Graph = toml::from_str(&current)?;
+    let identities: BTreeSet<_> = old.packages.iter().map(Package::identity).collect();
+    if !new
+        .packages
+        .iter()
+        .any(|p| p.source.is_some() && !identities.contains(&p.identity()))
+    {
+        return Ok(());
+    }
+    let output = probe(cmd, env, remove, dir, &["--version", "--verbose"])?;
+    let info = String::from_utf8_lossy(&output.stdout);
+    let field = |key: &str| info.lines().find_map(|line| line.strip_prefix(key));
+    let Some(host) = field("host: ") else {
+        // A custom Cargo wrapper may not report its host.
+        warn!("cannot check Rust compatibility: cargo did not report its host");
+        return Ok(());
+    };
+    let declared = crate::cli::upgrade_groups::condition::rust_version(dir)?;
+    let Some(supported) = declared
+        .as_deref()
+        .or_else(|| field("release: ").and_then(|r| r.split('-').next()))
+    else {
+        warn!("cannot check Rust compatibility: no rust-version or Cargo release");
+        return Ok(());
+    };
+    let output = probe(
+        cmd,
+        env,
+        remove,
+        dir,
+        &[
+            "metadata",
+            "--locked",
+            "--format-version",
+            "1",
+            "--filter-platform",
+            host,
+        ],
+    )?;
+    if !output.status.success() {
+        bail!(
+            "checking Rust compatibility with cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let graph = serde_json::from_slice(&output.stdout).wrap_err("reading cargo metadata")?;
+    check(&old, &graph, supported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn checks_new_dependencies_and_leaves_existing_requirements_alone() {
+        let before: Graph =
+            toml::from_str("[[package]]\nname='old'\nversion='1'\nsource='registry'").unwrap();
+        let after: Graph = serde_json::from_str(
+            r#"{"packages":[
+          {"name":"old","version":"1","source":"registry","rust_version":"1.99"},
+          {"name":"local","version":"1","rust_version":"1.99"},
+          {"name":"new","version":"2","source":"registry","rust_version":"1.97"},
+          {"name":"child","version":"1","source":"registry","rust_version":"1.96.1"}
+        ]}"#,
+        )
+        .unwrap();
+        check(&before, &after, "1.97.0").unwrap();
+        let error = check(&before, &after, "1.94").unwrap_err().to_string();
+        assert!(error.contains("new@2 requires Rust 1.97"));
+        assert!(error.contains("child@1 requires Rust 1.96.1"));
+        assert!(!error.contains("1.99"));
+    }
+}

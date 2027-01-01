@@ -13,6 +13,7 @@ mod go;
 mod go_imports;
 mod go_majors;
 mod gradle;
+mod msrv;
 pub(in crate::cli) use ci::actions::references as action_references;
 pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
@@ -2062,7 +2063,13 @@ pub(in crate::cli) async fn run_updates(
                 .await?;
         } else if lock.verifies_cargo() {
             let accepted = lock.accepted_cargo_lock(&cmd, &env, &remove)?;
+            let before = pr
+                .map(|_| std::fs::read_to_string(&lock.lockfile))
+                .transpose()?;
             let contents = lock.update_cargo(&cmd, accepted, execute).await?;
+            if let Some(before) = before {
+                msrv::verify(lock, &cmd, &env, &remove, &before)?;
+            }
             verified = Some((lock.lockfile.clone(), contents));
         } else if lock.provider == "cargo" {
             let accepted = lock.accepted_cargo_lock(&cmd, &env, &remove)?;
@@ -2080,7 +2087,7 @@ pub(in crate::cli) async fn run_updates(
                 && cargo_lock::only_repoints(&original, &settled)
             {
                 info!("cargo updated no package, keeping Cargo.lock as it was");
-                original
+                original.clone()
             } else {
                 settled
             };
@@ -2088,6 +2095,9 @@ pub(in crate::cli) async fn run_updates(
             lock.check_files()?;
             if kept != updated && std::fs::read_to_string(&lock.lockfile)? == updated {
                 crate::file::write_atomic(&lock.lockfile, &kept)?;
+            }
+            if pr.is_some() {
+                msrv::verify(lock, &cmd, &env, &remove, &original)?;
             }
         } else if lock.provider == "npm" && (lock.security.is_some() || !lock.limits.is_empty()) {
             lock.update_npm(cmd, &env, &remove, execute).await?;
