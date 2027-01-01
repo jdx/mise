@@ -11,13 +11,44 @@ struct Namespace {
     ids: HashMap<String, String>,
 }
 impl Namespace {
-    fn translate(&mut self, event: &Record) -> Option<Record> {
+    fn forward(&mut self, event: &Record, mut send: impl FnMut(&Record) -> io::Result<()>) {
+        let Some(mut record) = self.translate(event) else {
+            return;
+        };
+        // Namespacing and redaction can push a valid line over PIPE_BUF.
+        // CLX rejects oversized JSON before writing. Only retry that error.
+        while let Err(err) = send(&record) {
+            if err.kind() != io::ErrorKind::InvalidInput {
+                return;
+            }
+            let text = match &mut record {
+                Record::Start { unit, .. } | Record::Progress { unit, .. } if unit.is_some() => {
+                    *unit = None;
+                    continue;
+                }
+                Record::Start { label, .. } => label,
+                Record::Message { message, .. } => message,
+                _ => return,
+            };
+            let end = text.floor_char_boundary(text.len() / 2);
+            if end == 0 {
+                return;
+            }
+            text.truncate(end);
+        }
+        // Children and updates must never reference an undelivered start.
+        if let (Record::Start { id, .. }, Record::Start { id: local, .. }) = (event, record) {
+            self.ids.insert(id.clone(), local);
+        }
+    }
+
+    fn translate(&self, event: &Record) -> Option<Record> {
         use Record::*;
         let get = |id: &str| self.ids.get(id).cloned();
         let clean = |s: &str| mise_util::redactions::redact_output(s).to_string();
         Some(match event {
             Start {
-                id,
+                id: _,
                 parent,
                 label,
                 total,
@@ -28,7 +59,6 @@ impl Namespace {
                     Some(id) => get(id)?,
                 };
                 let local = format!("ssh.{}.{}", self.parent, self.ids.len());
-                self.ids.insert(id.clone(), local.clone());
                 Start {
                     id: local,
                     parent: Some(parent),
@@ -98,9 +128,7 @@ impl Receiver {
                     break;
                 }
                 session.feed(0, &buf[..n], |event| {
-                    if let Some(record) = namespace.translate(event) {
-                        let _ = protocol::send(&record);
-                    }
+                    namespace.forward(event, protocol::send);
                 });
             }
         })))
@@ -167,6 +195,41 @@ impl Drop for Sender {
 mod tests {
     use super::*;
     #[test]
+    fn oversized_labels_are_shortened_and_failed_starts_leave_no_mapping() {
+        let mut scope = Namespace {
+            parent: "mise.12345.2".into(),
+            ids: HashMap::new(),
+        };
+        let start = Record::Start {
+            id: "a".into(),
+            parent: None,
+            label: "🦀".repeat(103),
+            total: None,
+            unit: None,
+        };
+        scope.forward(&start, |_| Err(io::ErrorKind::BrokenPipe.into()));
+        assert!(
+            scope
+                .translate(&Record::Resume { id: "a".into() })
+                .is_none()
+        );
+        let mut attempts = 0;
+        scope.forward(&start, |r| {
+            attempts += 1;
+            let Record::Start { label, .. } = r else {
+                unreachable!()
+            };
+            if label.len() > 400 {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            assert!(label.starts_with('🦀'));
+            Ok(())
+        });
+        assert_eq!(attempts, 2);
+        assert_eq!(scope.ids["a"], "ssh.mise.12345.2.0");
+    }
+
+    #[test]
     fn sibling_ids_and_dependencies_are_isolated() {
         for parent in ["m.1", "m.2"] {
             let mut scope = Namespace {
@@ -183,12 +246,28 @@ mod tests {
 {"event":"finish","id":"root","outcome":"failure"}
 {"event":"advance","id":"m.2"}
 "#,
-                |record| seen.push(scope.translate(record).unwrap()),
+                |record| {
+                    scope.forward(record, |r| {
+                        match r {
+                            Record::Start {
+                                parent: Some(p), ..
+                            } => seen.push(p.clone()),
+                            Record::Waiting { id, on } => seen.extend([id.clone(), on.clone()]),
+                            _ => panic!("unexpected record {r:?}"),
+                        }
+                        Ok(())
+                    })
+                },
             );
             assert_eq!(session.rejected, 2);
-            assert!(matches!(&seen[0],Record::Start{parent:Some(p),..} if p==parent));
-            assert!(
-                matches!(&seen[2],Record::Waiting{id,on} if id==&format!("ssh.{parent}.1") && on==&format!("ssh.{parent}.0"))
+            assert_eq!(
+                seen,
+                [
+                    parent.to_owned(),
+                    format!("ssh.{parent}.0"),
+                    format!("ssh.{parent}.1"),
+                    format!("ssh.{parent}.0")
+                ]
             );
         }
     }
