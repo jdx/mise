@@ -34,18 +34,7 @@ pub(crate) fn resolve(
     if runtimes.is_empty() {
         return BTreeMap::new();
     }
-    // `execute_command` applies `cmd.env` over the effective env, so its PATH wins.
-    let path: OsString = path_value(&cmd.env)
-        .or_else(|| path_value(effective_env))
-        .map(OsString::from)
-        .or_else(|| std::env::var_os(&*PATH_KEY))
-        .unwrap_or_default();
-    let cwd = cmd
-        .cwd
-        .clone()
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_default();
-    let path = absolute_path_value(&path, &cwd);
+    let path = command_path(cmd, effective_env);
     runtimes
         .iter()
         .map(|runtime| {
@@ -60,6 +49,26 @@ pub(crate) fn resolve(
             (runtime.to_string(), resolved)
         })
         .collect()
+}
+
+/// The PATH that `cmd` runs with, with relative entries taken from its working
+/// directory.
+pub(super) fn command_path(
+    cmd: &DepsCommand,
+    effective_env: &BTreeMap<String, String>,
+) -> OsString {
+    // `execute_command` applies `cmd.env` over the effective env, so its PATH wins.
+    let path: OsString = path_value(&cmd.env)
+        .or_else(|| path_value(effective_env))
+        .map(OsString::from)
+        .or_else(|| std::env::var_os(&*PATH_KEY))
+        .unwrap_or_default();
+    let cwd = cmd
+        .cwd
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    absolute_path_value(&path, &cwd)
 }
 
 /// The PATH value in `env`, matching the key case-insensitively on Windows as
@@ -81,13 +90,16 @@ fn path_value(env: &BTreeMap<String, String>) -> Option<&str> {
 /// Resolve relative PATH entries (including an empty one, which means the
 /// current directory) against `cwd`, where the command runs.
 fn absolute_path_value(path: &OsString, cwd: &Path) -> OsString {
-    let dirs = std::env::split_paths(path).map(|dir| {
-        if dir.is_absolute() {
-            dir
-        } else {
-            cwd.join(dir)
-        }
-    });
+    let dirs = std::env::split_paths(path)
+        // Unix reads an empty entry as the working directory; Windows skips it.
+        .filter(|dir| !cfg!(windows) || !dir.as_os_str().is_empty())
+        .map(|dir| {
+            if dir.is_absolute() {
+                dir
+            } else {
+                cwd.join(dir)
+            }
+        });
     std::env::join_paths(dirs.collect::<Vec<PathBuf>>()).unwrap_or_else(|_| path.clone())
 }
 
