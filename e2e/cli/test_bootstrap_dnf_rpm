@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+
+if [[ "$(uname)" != Linux || -e /run/ostree-booted ]]; then
+  exit 0
+fi
+
+mkdir -p fakebin
+printf '#!/bin/sh\nexit 99\n' >fakebin/dnf
+cat >fakebin/rpm <<'SH'
+#!/bin/sh
+[ "$1" = -q ] && [ "$4" = demo ] || exit 99
+[ -f installed ] || exit 1
+printf 'demo\t1.0-1\n'
+SH
+chmod +x fakebin/dnf fakebin/rpm
+export PATH="$PWD/fakebin:$PATH"
+
+cat >mise.toml <<'TOML'
+[bootstrap.packages]
+"dnf:demo" = { url = "https://example.invalid/download.rpm", sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }
+TOML
+
+mise bootstrap packages apply --dry-run >out 2>&1
+assert_contains "cat out" "verify SHA-256"
+assert_contains "cat out" "dnf install -y <verified-demo.rpm>"
+
+touch installed
+mise bootstrap packages apply --dry-run >out 2>&1
+assert_not_contains "cat out" "verify SHA-256"
+assert_not_contains "cat out" "dnf install"
+mise bootstrap packages upgrade dnf:demo --dry-run >out 2>&1
+assert_contains "cat out" "verify SHA-256"
+assert_contains "cat out" "dnf upgrade -y --refresh <verified-demo.rpm>"

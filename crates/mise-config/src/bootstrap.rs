@@ -58,6 +58,15 @@ pub struct BootstrapTomlConfig {
     // parse fine on older ones.
     #[serde(default)]
     #[schemars(extend("propertyNames" = {"pattern": "^([A-Za-z0-9_-]+:.+|[^:\\s]+)$"}))]
+    // Keep these constraints separate from additionalProperties, which checks
+    // the common package shape for every key.
+    #[schemars(extend("allOf" = [{"patternProperties": {
+        "^dnf:": {"anyOf": [{"type": "string"}, {"type": "object", "dependentSchemas": {"url": {
+            "properties": {"url": {"type": "string", "pattern": "^https://"}, "version": {"const": "latest"}},
+            "not": {"required": ["artifact"]}
+        }}, "dependentRequired": {"sha256": ["url"]}}]},
+        "^(?!dnf:)": {"anyOf": [{"type": "string"}, {"type": "object", "dependentRequired": {"url": ["artifact", "version"]}}]}
+    }}]))]
     pub packages: IndexMap<String, PackageTomlConfig>,
     /// entries declared once and applied once per item, such as one LaunchDaemon, directory and user per CI runner, keyed by a name for the block; the count can come from the host's inventory vars
     #[serde(default)]

@@ -1109,6 +1109,7 @@ fn package_requests_collecting(
     let mut app_specs: BTreeMap<String, AppDeclaration> = BTreeMap::new();
     #[cfg(unix)]
     let mut app_adopt = BTreeSet::new();
+    let mut rpms = BTreeMap::new();
     let mut snap_options = BTreeMap::new();
     let mut winget_options = BTreeMap::new();
     let available_managers = std::cell::LazyCell::new(available_manager_names);
@@ -1260,9 +1261,20 @@ fn package_requests_collecting(
                 let app_declaration = package.app_fields();
                 let app_cask = package.app_cask();
                 if mgr != "macos-app" {
-                    if app_declaration.is_some() {
+                    if mgr == "dnf" && !is_bare {
+                        match rpm_download(&name, &package) {
+                            Ok(Some(download)) => {
+                                rpms.insert(name.clone(), download);
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                warn!("[bootstrap.packages]: {err}");
+                                continue;
+                            }
+                        }
+                    } else if app_declaration.is_some() {
                         warn!(
-                            "[bootstrap.packages]: url/sha256/artifact are only supported for macos-app entries; ignoring them for '{spec}'"
+                            "[bootstrap.packages]: download fields require a macos-app or explicit dnf: entry; ignoring them for '{spec}'"
                         );
                     }
                     if app_cask.is_some() {
@@ -1378,6 +1390,9 @@ fn package_requests_collecting(
     #[cfg(not(unix))]
     let mut options = IndexMap::new();
     insert_package_sources(config_files, &mut options);
+    if !rpms.is_empty() {
+        attach_rpms(options.entry("dnf".to_string()).or_default(), rpms);
+    }
     insert_snap_options(snap_options, &mut options);
     insert_winget_options(winget_options, &mut options);
     (by_mgr, options)
@@ -2950,6 +2965,7 @@ fn packages_from_specs_with_config_files(
         }
         package_configs.insert(spec, package);
     }
+    let mut rpms = BTreeMap::new();
     let mut snap_options = BTreeMap::new();
     let mut winget_options = BTreeMap::new();
     #[cfg(unix)]
@@ -2997,6 +3013,12 @@ fn packages_from_specs_with_config_files(
         let (mgr, name) = parse_spec(spec)?;
         let mgr = canonical_manager_name(mgr, &manager_names);
         validate_package_name(&mgr, &name)?;
+        if mgr == "dnf"
+            && let Some(package) = package_configs.get(&format!("dnf:{name}"))
+            && let Some(download) = rpm_download(&name, package)?
+        {
+            rpms.insert(name.clone(), download);
+        }
         // An explicit `snap:<name>` installs from the channel the config
         // declares, the same as a full `mise bootstrap` would.
         if mgr == "snap"
@@ -3141,6 +3163,9 @@ fn packages_from_specs_with_config_files(
     #[cfg(not(unix))]
     let mut options = IndexMap::new();
     insert_package_sources(config_files, &mut options);
+    if !rpms.is_empty() {
+        attach_rpms(options.entry("dnf".to_string()).or_default(), rpms);
+    }
     insert_snap_options(snap_options, &mut options);
     insert_winget_options(winget_options, &mut options);
     resolve_managers(by_mgr, options, &brew_taps, ResolveOpts { strict: true })
@@ -3347,7 +3372,13 @@ fn package_sources_from_config_files(
     }
     let repos = dnf_repos_from_config_files(config_files);
     if !repos.is_empty() {
-        out.push(("dnf", ManagerPackageOptions::Dnf { repos }));
+        out.push((
+            "dnf",
+            ManagerPackageOptions::Dnf {
+                repos,
+                rpms: BTreeMap::new(),
+            },
+        ));
     }
     out
 }
@@ -3358,6 +3389,35 @@ fn insert_package_sources(
 ) {
     for (manager, sources) in package_sources_from_config_files(config_files) {
         options.insert(manager.to_string(), sources);
+    }
+}
+
+fn rpm_download(
+    name: &str,
+    package: &PackageTomlConfig,
+) -> Result<Option<packages::dnf::RpmDownload>> {
+    if !package.has_app_download_fields() {
+        return Ok(None);
+    }
+    let Some((url, Some(sha256), None, "latest")) = package.app_fields() else {
+        bail!(
+            "dnf:{name}: an RPM download requires url and sha256 without artifact or a version pin"
+        );
+    };
+    packages::dnf::RpmDownload::new(name, url, sha256).map(Some)
+}
+
+fn attach_rpms(
+    options: &mut ManagerPackageOptions,
+    rpms: BTreeMap<String, packages::dnf::RpmDownload>,
+) {
+    if let ManagerPackageOptions::Dnf { rpms: current, .. } = options {
+        *current = rpms;
+    } else {
+        *options = ManagerPackageOptions::Dnf {
+            repos: vec![],
+            rpms,
+        };
     }
 }
 
@@ -3557,6 +3617,17 @@ pub fn attach_entry_options(
     declared: &IndexMap<String, PackageTomlConfig>,
     mgrs: &mut [ManagerPackages],
 ) -> jdx_err::Result<()> {
+    for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == "dnf") {
+        let mut rpms = BTreeMap::new();
+        for request in &mp.requests {
+            if let Some(package) = declared.get(&format!("dnf:{}", request.name))
+                && let Some(download) = rpm_download(&request.name, package)?
+            {
+                rpms.insert(request.name.clone(), download);
+            }
+        }
+        attach_rpms(&mut mp.options, rpms);
+    }
     for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == "snap") {
         let mut packages = BTreeMap::new();
         for request in &mp.requests {
@@ -5111,6 +5182,33 @@ bare = { scope = "user", names = { winget = "Example.Bare" } }
         assert_eq!(casks.requests.len(), 1);
         assert_eq!(casks.requests[0].name, "firefox");
         assert_eq!(casks.options.brew_cask_appdir("firefox"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn dnf_rpm_downloads_coexist_with_repositories() -> Result<()> {
+        let (_dir, files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.dnf.repos]
+                ghostty = { copr = "scottames/ghostty" }
+                [bootstrap.packages]
+                "dnf:tool" = { url = "https://example.org/tool.rpm", sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }
+                "dnf:unsigned" = { url = "https://example.org/tool.rpm" }
+                "dnf:ghostty" = "latest"
+            "#,
+        )])?;
+        let (requests, options) =
+            package_requests_from_config_files(&files, &IndexMap::new(), false);
+        assert_eq!(requests["dnf"].len(), 2);
+        assert!(!requests["dnf"].iter().any(|r| r.name == "unsigned"));
+        let ManagerPackageOptions::Dnf { repos, rpms } = &options["dnf"] else {
+            panic!("missing DNF options");
+        };
+        assert_eq!(repos.len(), 1);
+        assert_eq!(rpms.len(), 1);
+        assert!(rpms.contains_key("tool"));
+        assert!(packages_from_specs_with_config_files(&["dnf:unsigned".into()], &files).is_err());
         Ok(())
     }
 

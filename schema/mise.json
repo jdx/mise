@@ -11059,13 +11059,13 @@
                   },
                   "url": {
                     "type": "string",
-                    "description": "macos-app only: download URL for the app archive; {{version}} is replaced with the declared version",
+                    "description": "HTTPS URL for a dnf RPM or download URL for a macos-app archive (macos-app replaces {{version}} with the declared version)",
                     "minLength": 1,
                     "pattern": ".*\\S.*"
                   },
                   "sha256": {
                     "type": "string",
-                    "description": "macos-app only: expected sha256 of the download as 64 hex characters; required with url. Homebrew's no_check sentinel is not accepted",
+                    "description": "dnf and macos-app: expected sha256 of the download as 64 hex characters; required with url. Homebrew's no_check sentinel is not accepted",
                     "pattern": "^[0-9a-fA-F]{64}$"
                   },
                   "artifact": {
@@ -11141,7 +11141,7 @@
                   }
                 },
                 "dependentRequired": {
-                  "url": ["sha256", "artifact", "version"]
+                  "url": ["sha256"]
                 },
                 "dependentSchemas": {
                   "cask": {
@@ -11170,7 +11170,57 @@
           },
           "propertyNames": {
             "pattern": "^([A-Za-z0-9_-]+:.+|[^:\\s]+)$"
-          }
+          },
+          "allOf": [
+            {
+              "patternProperties": {
+                "^dnf:": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "dependentSchemas": {
+                        "url": {
+                          "properties": {
+                            "url": {
+                              "type": "string",
+                              "pattern": "^https://"
+                            },
+                            "version": {
+                              "const": "latest"
+                            }
+                          },
+                          "not": {
+                            "required": ["artifact"]
+                          }
+                        }
+                      },
+                      "dependentRequired": {
+                        "sha256": ["url"]
+                      },
+                      "additionalProperties": true
+                    }
+                  ]
+                },
+                "^(?!dnf:)": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "dependentRequired": {
+                        "url": ["artifact", "version"]
+                      },
+                      "additionalProperties": true
+                    }
+                  ]
+                }
+              }
+            }
+          ]
         },
         "repeat": {
           "type": "object",
