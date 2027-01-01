@@ -86,7 +86,7 @@ fn in_range(version: &str, range: &str) -> Result<bool> {
 }
 
 /// The `rust-version` of the package in `dir`, or of its workspace.
-fn rust_version(dir: &Path) -> Result<Option<String>> {
+pub(in crate::cli) fn rust_version(dir: &Path) -> Result<Option<String>> {
     let path = dir.join("Cargo.toml");
     if !path.is_file() {
         return Ok(None);

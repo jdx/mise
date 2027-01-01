@@ -57,6 +57,7 @@ jobs:
     env:
       RELEASE_BRANCH_PUSH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') }}
     outputs:
+      bamboo: ${{ steps.self-hosted-queue.outputs.bamboo }}
       full-ci: ${{ steps.classify.outputs.full-ci }}
       deps-changed: ${{ steps.deps.outputs.deps-changed }}
       # 'true' runs the Windows jobs on the self-hosted pool, anything else on windows-latest.
@@ -187,7 +188,7 @@ jobs:
       # Only API data is used here; nothing from the checkout runs with this token.
       - name: Check self-hosted queue depth
         id: self-hosted-queue
-        if: ${{ inputs.check-job == '' && (steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true') }}
+        if: ${{ inputs.check-job == '' && ((inputs.trusted && github.event_name == 'pull_request' && vars.BAMBOO_BUILDS == 'true') || steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true') }}
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -198,6 +199,7 @@ jobs:
           # Fall back to hosted runners when the oldest queued job has waited longer than this.
           MAX_WAIT_MINUTES: "15"
           MAX_RUNS: "8"
+          BAMBOO: ${{ inputs.trusted && github.event_name == 'pull_request' && vars.BAMBOO_BUILDS == 'true' }}
         run: |
           set +e
           set -o pipefail
@@ -205,7 +207,7 @@ jobs:
           max_wait=$((MAX_WAIT_MINUTES * 60))
           # Every failure ends here, before anything is written to GITHUB_OUTPUT.
           keep_self_hosted() {
-            echo "$1: using the self-hosted runners"
+            echo "$1: keeping the original Windows and macOS choices and hosted Linux"
             exit 0
           }
 
@@ -227,15 +229,32 @@ jobs:
           done
           # Keep the run ids before counting: a status with no runs leaves an empty
           # line, which sorts first and would take one of the MAX_RUNS places.
-          runs=$(printf '%s' "$listed" | sort | cut -f2 | grep -E '^[0-9]+$' | head -n "$MAX_RUNS")
+          all_runs=$(printf '%s' "$listed" | sort -u | cut -f2 | grep -E '^[0-9]+$')
+          runs=$(head -n "$MAX_RUNS" <<<"$all_runs")
+          # Sampling the oldest runs works for wait times, but a newer run
+          # may already be using a slot. Never infer free slots from a sample.
+          if [ "$runs" != "$all_runs" ]; then
+            BAMBOO=false
+          fi
 
           # A run created earlier can queue its self-hosted jobs later, so the
           # oldest queued job is the minimum over the runs, not the first one found.
+          # Opt in only on a successful scan. A queued build or two active
+          # builds send new work straight to Namespace. The runner itself
+          # checks host pressure again before it checks out any code.
+          bamboo_busy=0
           declare -A oldest=()
           for id in $runs; do
             jobs=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100") ||
               keep_self_hosted "Could not read the jobs of run $id"
             all_past=true
+            if [ "$BAMBOO" = true ]; then
+              busy=$(jq -er 'if (.total_count // 0) > (.jobs | length) then 2 else
+                  [.jobs[] | select(.status != "completed" and ((.labels // []) | index("jdx-linux-trusted-v1"))) | if .status == "in_progress" then 1 else 2 end] | add // 0 end' <<<"$jobs") ||
+                keep_self_hosted "Could not read Linux jobs"
+              bamboo_busy=$((bamboo_busy + busy))
+              [ "$bamboo_busy" -ge 2 ] || all_past=false
+            fi
             for label in "${labels[@]}"; do
               created=$(jq -r --arg label "$label" \
                 '[.jobs[] | select(.status == "queued" and ((.labels // []) | index($label))) | .created_at] | min // empty' <<<"$jobs") ||
@@ -258,6 +277,9 @@ jobs:
             fi
           done
 
+          if [ "$BAMBOO" = true ] && [ "$bamboo_busy" -lt 2 ] && [ -n "$runs" ]; then
+            echo "bamboo=true" >> "$GITHUB_OUTPUT"
+          fi
           for label in "${labels[@]}"; do
             if [ -z "${oldest[$label]}" ]; then
               echo "No job is queued for $label: using the self-hosted runners"
@@ -275,63 +297,12 @@ jobs:
           done
 
   build-ubuntu:
+    needs: classify-changes
     if: inputs.check-job == ''
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu' }}
-    timeout-minutes: 60
-    env:
-      # Keep the binary at target/debug/mise, where the steps below copy it from,
-      # with either backend.
-      MBX_TARGET_VIEWS: "0"
-      # mbx's default store budget is 5% of the cache disk with a floor of 5 GiB.
-      # This job stores 7.8 GiB, so on a volume under 156 GB mbx's cleanup would
-      # evict objects the next run needs.
-      MBX_GC_MAX_SIZE: 20GiB
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-          # A release is tested as the commit that gets published, not merged with main.
-          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
-      # Every trusted run keeps mbx's store and Cargo's downloads on a Namespace
-      # volume. Only pushes to main can save a volume; other runs read the copy
-      # main saved.
-      - name: Cache mbx objects and Cargo downloads on Namespace
-        if: inputs.trusted
-        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
-        with:
-          path: |
-            ~/.cache/mbx
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.cargo/.global-cache
-      - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
-      # Trusted runs reuse the objects on the volume and upload nothing to
-      # GitHub's cache, which this repository already fills. That is why the
-      # empty-volume fallback is off: with it, a push to main that starts on an
-      # empty volume would save its objects there. Untrusted runs get the
-      # github backend, which has nothing to restore unless an untrusted push
-      # to main saved an entry, so they usually build cold.
-      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
-        with:
-          backend: ${{ inputs.trusted && 'local' || 'github' }}
-          cache-generation: build-ubuntu-v2
-          empty-volume-fallback: false
-      # mise is not installed yet, so call mbx directly: a plain `cargo` here
-      # would bypass it.
-      - run: |
-          mbx build --all-features --ignore-rust-version
-          echo "$PWD/target/debug" >> "$GITHUB_PATH"
-      - run: mise -v
-      # Downstream jobs only execute this binary. Compile with line tables
-      # (CARGO_PROFILE_DEV_DEBUG) and strip the uploaded copy further.
-      - name: Prepare mise artifact
-        run: |
-          install -Dm755 target/debug/mise target/ci-artifacts/mise
-          strip --strip-debug target/ci-artifacts/mise
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mise-ubuntu-latest
-          path: target/ci-artifacts/mise
+    uses: $/.github/workflows/build-ubuntu.yml
+    with:
+      trusted: ${{ inputs.trusted }}
+      bamboo: ${{ inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && needs.classify-changes.outputs.bamboo == 'true' }}
 
   build-windows:
     runs-on: ${{ needs.classify-changes.outputs.windows-self-hosted == 'true' && fromJSON('["self-hosted", "jdx-win-trusted-v1"]') || 'windows-latest' }}
