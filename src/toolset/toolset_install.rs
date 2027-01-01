@@ -521,16 +521,19 @@ impl Toolset {
             .collect();
         // What this batch did install, whose links the rebuild after a failure
         // may repair even in a dir this user cannot write.
-        let installed_paths = installed
-            .iter()
-            .filter(|tv| tv.install_satisfied != Some(true))
-            .map(ToolVersion::install_path)
-            .collect_vec();
+        let mut changed_paths = runtime_symlinks::changed_by_install(
+            installed
+                .iter()
+                .filter(|tv| tv.install_satisfied != Some(true)),
+        );
         let failed_backends = attempted_failures
             .iter()
             .filter_map(|tr| tr.backend().ok())
             .unique_by(|backend| backend.ba().installs_path().to_path_buf())
             .collect_vec();
+        if let Some(root) = &opts.install_dir {
+            changed_paths.extend(runtime_symlinks::changed_by_failure(root, &failed_backends));
+        }
 
         // Update footer for errors found before install tasks are spawned.
         let pre_install_error_count = disabled_backend_errors.len() + plugin_errors.len();
@@ -568,7 +571,7 @@ impl Toolset {
                     config,
                     self,
                     failed_backends,
-                    &installed_paths,
+                    &changed_paths,
                 )
                 .await
             {
@@ -589,7 +592,7 @@ impl Toolset {
                     config,
                     self,
                     failed_backends,
-                    &installed_paths,
+                    &changed_paths,
                 )
                 .await
             {

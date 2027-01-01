@@ -2284,10 +2284,7 @@ impl Upgrade {
                     ..Default::default()
                 })
                 .await?;
-            let installed_paths = successful_versions
-                .iter()
-                .map(ToolVersion::install_path)
-                .collect::<Vec<_>>();
+            let installed_paths = runtime_symlinks::changed_by_install(&successful_versions);
             runtime_symlinks::rebuild_for_toolset(config, ts, &installed_paths)
                 .await
                 .wrap_err("failed to rebuild runtime symlinks")?;
@@ -2505,6 +2502,7 @@ impl Upgrade {
                 );
             }
 
+            let mut removed_paths = vec![];
             // Environments and gems go before Pythons and Rubies, so that one which
             // stays after all keeps its interpreter.
             immediate.sort_by_key(|tv| !crate::toolset::runs_on_another_tool(tv));
@@ -2551,6 +2549,8 @@ impl Upgrade {
                         Some(tool) => tool.reporter(),
                         None => mpr.add(&format!("uninstall {}", old_tv.style())),
                     };
+                    // Once it is gone, a version from a shared dir is looked for elsewhere.
+                    let install_path = old_tv.install_path();
                     let result = self
                         .uninstall_old_version(config, &old_tv, pr.as_ref())
                         .await;
@@ -2567,6 +2567,7 @@ impl Upgrade {
                         );
                     }
                     if result.is_ok() || info.is_removed() {
+                        removed_paths.push(install_path);
                         uninstalled.push(info);
                     }
                     match result {
@@ -2621,11 +2622,13 @@ impl Upgrade {
             }
         }
 
-        config::rebuild_shims_and_runtime_symlinks(
+        config::rebuild_shims_and_runtime_symlinks_targeting(
             config,
             ts,
             &successful_versions,
+            &removed_paths,
             crate::lockfile::LockfileUpdateMode::AllowLocked,
+            config::LockedProjects::Current,
         )
         .await?;
         // The sync inside install ran before the `latest` links moved, and this

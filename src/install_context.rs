@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use indexmap::IndexSet;
@@ -158,7 +159,8 @@ impl InstallDependencyContext {
         config: &Arc<Config>,
         request: &ToolRequest,
         dependency_override: Option<&ToolVersion>,
-        publish_links: bool,
+        // Publish the dependencies' links, for an install that writes to these paths.
+        publish_links_for: Option<&[PathBuf]>,
     ) -> Result<Self> {
         let declarations = install_dependency_declarations(request);
         declarations.validate()?;
@@ -246,9 +248,9 @@ impl InstallDependencyContext {
         // All scheduled prerequisites have finished. Repair their links before
         // computing PATH, including on a retry where only the dependent is
         // missing. Read-only consumers of this context (e.g. lock) skip this.
-        if publish_links {
+        if let Some(changed) = publish_links_for {
             for (_, dependency) in toolset.list_current_versions() {
-                crate::runtime_symlinks::publish_dependency_links(config, &dependency)
+                crate::runtime_symlinks::publish_dependency_links(config, &dependency, changed)
                     .wrap_err_with(|| {
                         format!("failed to publish runtime links for {dependency}")
                     })?;
@@ -300,21 +302,19 @@ pub struct InstallContext {
 
 impl InstallContext {
     /// Prepare a real install, after dry-run and already-installed checks.
-    pub(crate) async fn prepare_install_dependencies(
-        &mut self,
-        request: &ToolRequest,
-    ) -> Result<()> {
+    pub(crate) async fn prepare_install_dependencies(&mut self, tv: &ToolVersion) -> Result<()> {
         // pipx can resolve the interpreter before checking whether an install
         // is needed. That lookup was read-only and cached paths without links.
         // Rebuild the context now so the installer and its hooks see the links.
         self.dependency_context.take();
+        let changed = crate::runtime_symlinks::changed_by_install([tv]);
         self.dependency_context
             .get_or_try_init(|| {
                 InstallDependencyContext::resolve(
                     &self.config,
-                    request,
+                    &tv.request,
                     self.dependency_override.as_ref(),
-                    true,
+                    Some(&changed),
                 )
             })
             .await?;
@@ -332,7 +332,7 @@ impl InstallContext {
                     &self.config,
                     request,
                     self.dependency_override.as_ref(),
-                    false,
+                    None,
                 )
             })
             .await

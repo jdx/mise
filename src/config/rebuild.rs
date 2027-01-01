@@ -30,7 +30,7 @@ pub async fn rebuild_shims_and_runtime_symlinks(
         ts,
         new_versions,
         &changed_install_paths,
-        &changed_install_paths,
+        &runtime_symlinks::changed_by_install(new_versions),
         lockfile_update_mode,
     )
     .await?;
@@ -67,7 +67,11 @@ pub async fn rebuild_shims_and_runtime_symlinks_targeting(
         .iter()
         .map(ToolVersion::install_path)
         .collect::<Vec<_>>();
-    let link_paths = [changed_install_paths.as_slice(), targeted_dirs].concat();
+    let link_paths = [
+        runtime_symlinks::changed_by_install(new_versions).as_slice(),
+        targeted_dirs,
+    ]
+    .concat();
     rebuild_shims_and_runtime_symlinks_for_changes(
         config,
         ts,
