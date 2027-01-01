@@ -30,6 +30,10 @@ git init -q
 echo '[tools]
 skilled = "1.0.0"' >mise.toml
 mise install
+# With the tool already installed, skipping mise's own skill must still
+# link the tool's skill in a project with no declared skills or pruning.
+MISE_SKILLS_AUTO_SYNC=1 MISE_SKILLS_BUILTIN_SYNC=0 assert_succeed "mise install"
+assert_contains "cat .agents/skills/skilled/SKILL.md" "# skilled 1.0.0"
 mise skills sync
 assert_contains "cat .agents/skills/skilled/SKILL.md" "# skilled 1.0.0"
 assert_contains "cat .claude/skills/skilled/SKILL.md" "# skilled 1.0.0"

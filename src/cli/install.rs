@@ -1093,14 +1093,11 @@ impl Install {
         if uses_nix && !self.is_dry_run() {
             crate::backend::nix_flake::update_certificates();
         }
-        // With nothing to install, no install syncs the skills, links mise's
-        // own, or once the last `[skills]` entry has gone, prunes its link.
-        let settings = Settings::get();
-        let prunes = settings.skills.auto_sync && settings.skills.prune;
+        // Already-installed tools may still need skill links in this project.
         if !has_work && !self.is_dry_run() {
             if self.monorepo {
                 Box::pin(crate::skills::auto_sync_monorepo_skills(&config)).await;
-            } else if skills.declared || prunes || crate::skills::auto_syncs_builtin() {
+            } else if skills.declared || Settings::get().skills.auto_sync {
                 crate::skills::auto_sync_skills(&install_config).await;
             } else {
                 crate::skills::refresh_builtin();
