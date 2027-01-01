@@ -11,7 +11,7 @@ description: "Keep this host converged with a configuration repository, as root"
 
 Keep this host converged with a configuration repository, as root
 
-`install` pins a repository URL, a ref, and the SSH keys allowed to sign
+By default, `install` pins a repository URL, a ref, and the SSH keys allowed to sign
 its commits, then installs a LaunchDaemon (macOS) or a systemd timer
 (Linux) that runs `mise bootstrap pull run` on an interval. Each run
 fetches the ref from the pinned URL and applies its commit with
@@ -19,6 +19,7 @@ fetches the ref from the pinned URL and applies its commit with
 the pinned signers and it fast-forwards the last commit that applied.
 Unsigned commits, other signers, rewound or rewritten history, and a
 checkout whose origin changed are refused and reported by `status`.
+`install --skip-signature-verification` disables only the signature check.
 
 See <https://mise.jdx.dev/bootstrap/pull.html>.
 

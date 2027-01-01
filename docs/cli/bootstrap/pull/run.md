@@ -12,7 +12,7 @@ description: "Fetch, verify and apply the pinned repository once"
 Fetch, verify and apply the pinned repository once
 
 What the service runs. Fetches the pinned ref from the pinned URL and
-applies its commit only if it is signed by an allowed signer and
+applies its commit only if it meets the installed signature policy and
 fast-forwards the last good commit. The bootstrap runs non-interactively,
 from the checkout, with its output appended to `pull.log`.
 
