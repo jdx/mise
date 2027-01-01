@@ -1,0 +1,75 @@
+Describe 'bootstrap pull' {
+    BeforeAll {
+        $script:dir = Join-Path $env:ProgramData "mise pull & test $([guid]::NewGuid())"
+        $script:key = Join-Path $TestDrive 'ops'
+        $script:signers = Join-Path $TestDrive 'allowed_signers'
+        ssh-keygen -q -t ed25519 -N '' -f $key
+        $LASTEXITCODE | Should -Be 0
+        "ops@example.com $(Get-Content "$key.pub")" | Set-Content $signers -Encoding utf8NoBOM
+    }
+
+    It 'refuses Unix accounts before writing the pin' {
+        $output = mise bootstrap pull install --no-service --dir $dir --repo https://example.invalid/fleet.git --allowed-signers $signers --user admin 2>&1 | Out-String
+        $LASTEXITCODE | Should -Not -Be 0
+        $output | Should -Match 'user is not supported'
+        Test-Path $dir | Should -BeFalse
+    }
+
+    # Only register a SYSTEM task on a disposable hosted runner.
+    It 'starts a signed pull, rejects unsigned updates and removes the task' -Skip:($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+        $bin = Join-Path $env:ProgramFiles "mise pull $([guid]::NewGuid())"
+        $exe = Join-Path $bin 'mise.exe'
+        $repo = Join-Path $dir 'source'
+        try {
+            New-Item -ItemType Directory -Path $bin | Out-Null
+            Copy-Item (Get-Command mise.exe).Source $exe
+            icacls $bin /setowner '*S-1-5-32-544' /T | Out-Null
+            $LASTEXITCODE | Should -Be 0
+
+            # Install manually first so the source inherits the same restricted ACL.
+            mise bootstrap pull install --dir $dir --repo $repo --allowed-signers $signers --mise-bin $exe --no-service
+            $LASTEXITCODE | Should -Be 0
+            (Get-Acl $dir).AreAccessRulesProtected | Should -BeTrue
+            (mise bootstrap pull status --dir $dir --json | ConvertFrom-Json).service.Count | Should -Be 0
+            git init -q -b main $repo
+            git -C $repo config user.name ops
+            git -C $repo config user.email ops@example.com
+            git -C $repo config gpg.format ssh
+            '[tasks.bootstrap]', "run = 'echo applied'" | Set-Content (Join-Path $repo 'mise.toml') -Encoding utf8NoBOM
+            git -C $repo add mise.toml
+            git -C $repo -c "user.signingkey=$($key.Replace('\', '/'))" commit -qS -m signed
+            $LASTEXITCODE | Should -Be 0
+            $good = git -C $repo rev-parse HEAD
+
+            mise bootstrap pull install --dir $dir --interval 15m
+            $LASTEXITCODE | Should -Be 0
+            $state = Join-Path $dir 'state.json'
+            $deadline = (Get-Date).AddSeconds(60)
+            while (!(Test-Path $state) -and (Get-Date) -lt $deadline) {
+                Start-Sleep -Milliseconds 500
+            }
+            $status = mise bootstrap pull status --dir $dir --json | ConvertFrom-Json
+            $status.service[0] | Should -Match 'mise-bootstrap-pull-'
+            $status.state.good_commit | Should -Be $good -Because (Get-Content (Join-Path $dir 'pull.log') -Raw)
+            git -C $repo commit --allow-empty --no-gpg-sign -qm unsigned
+            $LASTEXITCODE | Should -Be 0
+            mise bootstrap pull run --dir $dir 2>&1 | Out-Null
+            $LASTEXITCODE | Should -Not -Be 0
+            $status = mise bootstrap pull status --dir $dir --json | ConvertFrom-Json
+            $status.state.last_error.outcome | Should -Be 'rejected'
+            $status.state.good_commit | Should -Be $good
+
+            mise bootstrap pull uninstall --dir $dir
+            $LASTEXITCODE | Should -Be 0
+            (mise bootstrap pull status --dir $dir --json | ConvertFrom-Json).service.Count | Should -Be 0
+            mise bootstrap pull uninstall --dir $dir --purge
+            $LASTEXITCODE | Should -Be 0
+            Test-Path $dir | Should -BeFalse
+        } finally {
+            if (Test-Path (Join-Path $dir 'pull.toml')) {
+                mise bootstrap pull uninstall --dir $dir --purge
+            }
+            Remove-Item -LiteralPath $bin -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}

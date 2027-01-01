@@ -1,25 +1,27 @@
 ---
-description: "Keep a host converged with a configuration repository: a root service fetches it on a timer and checks SSH commit signatures by default."
+description: "Keep a host converged with a configuration repository: a service fetches it on a timer and checks SSH commit signatures by default."
 socialDescription: "Keep hosts converged by pulling signed commits from a configuration repository."
 ---
 
 # Pull mode
 
-With pull mode, a host keeps itself up to date. A root service fetches a
+With pull mode, a host keeps itself up to date. A service fetches a
 configuration repository on a timer and runs `mise bootstrap` from each new
 commit. Nobody needs a terminal on the host or an SSH session into it. Use it
 for a fleet such as self-hosted CI runners, where
 [`mise bootstrap remote`](/bootstrap/remote.html) would need someone at a
 terminal for sudo on every apply.
 
-The service runs the repository's configuration as root. By default it applies
+The service runs the repository's configuration as root or, on Windows, as
+SYSTEM. By default it applies
 only commits signed by an SSH key you allowed when you set it up.
 
 ## Set up a host
 
 You need:
 
-- macOS or Linux with systemd, plus Git 2.34 or later and OpenSSH 8.8 or
+- macOS, Linux with systemd, or [Windows with Task Scheduler](#windows)
+- Git 2.34 or later and OpenSSH 8.8 or
   later (`ssh-keygen`), the versions that verify SSH signatures
 - a repository with a `mise.toml`, laid out like a
   [bootstrap project](/bootstrap/from-repository.html#a-bootstrap-project)
@@ -33,7 +35,7 @@ An allowed signers file has one key per line, in the same format as Git's
 ops@example.com namespaces="git" ssh-ed25519 AAAAC3Nza... ops
 ```
 
-On the host, as root:
+On macOS or Linux, run this as root:
 
 ```sh
 sudo mise bootstrap pull install \
@@ -57,9 +59,12 @@ sudo mise bootstrap pull install \
      `/Library/LaunchDaemons/dev.mise.bootstrap-pull.plist`
    - on Linux, `mise-bootstrap-pull.service` and `mise-bootstrap-pull.timer`
      in `/etc/systemd/system`
+   - on Windows, a scheduled task named `mise-bootstrap-pull-<hash>` for that
+     pull directory
 
-The pull directory is `/var/db/mise/bootstrap-pull` on macOS and
-`/var/lib/mise/bootstrap-pull` on Linux. Choose another with `--dir` or
+The pull directory is `/var/db/mise/bootstrap-pull` on macOS,
+`/var/lib/mise/bootstrap-pull` on Linux and `%ProgramData%\mise-bootstrap-pull`
+on Windows. Choose another with `--dir` or
 `MISE_BOOTSTRAP_PULL_DIR`. Add `--dry-run` to print the files without writing
 them.
 
@@ -91,6 +96,29 @@ Fetching a private repository uses root's Git credentials, such as a deploy
 key in `/var/root/.ssh` (macOS) or `/root/.ssh` (Linux) for an SSH URL. Git
 never prompts, so a missing credential fails the fetch and `status` shows the
 error.
+
+### Windows {#windows}
+
+Open PowerShell as Administrator. Use a machine-wide copy of mise and put
+Git for Windows and OpenSSH on the system `PATH`. For example:
+
+```powershell
+$mise = "$env:ProgramFiles\mise\mise.exe"
+& $mise bootstrap pull install --repo https://github.com/example/fleet.git --allowed-signers .\allowed_signers --env win-ci --interval 30m
+& $mise bootstrap pull status
+```
+
+The task runs immediately, at startup and every interval (one minute to
+31 days), even when nobody is signed in. It runs as LocalSystem. Omit
+`--user`. A private repository needs non-interactive Git credentials available
+to SYSTEM. The signed-in user's profile and SSH agent won't be available.
+
+Let mise create the pull directory on a local drive. It grants access to
+SYSTEM and Administrators and disables inherited permissions. Elevated runs
+refuse paths that other users can replace, including reparse points such as
+junctions. This applies to the executable, the pull directory, the pin, the
+signers and local repository inputs. Use `--no-service` for a manual pull.
+To run without elevation, also choose a separate `--dir` you can write.
 
 ## Act for an account {#user}
 
@@ -447,10 +475,12 @@ sudo mise bootstrap pull uninstall
 sudo mise bootstrap pull uninstall --purge
 ```
 
-`uninstall` stops the service first, which ends a run the service started,
+On macOS and Linux, `uninstall` stops the service first, which ends a run the service started,
 then waits for a run started by hand to finish, and then removes the service.
 If the service cannot be stopped, or a run still holds the lock after 5
-minutes, it removes nothing, so you can run it again. `--purge` also deletes the pull
+minutes, it removes nothing, so you can run it again. On Windows, `uninstall`
+unregisters the task first, then waits up to 5 minutes for any active run
+to finish before removing files. `--purge` also deletes the pull
 directory, and refuses a directory with no `pull.toml`. What the bootstrap installed stays on the host either way.
 
 ## Sign commits {#signing}
@@ -586,8 +616,8 @@ local repositories are accepted, and Git remote helpers are not.
 
 ## Compared with other ways to bootstrap
 
-| Command                                                    | Who starts it              | Runs as                          | Verifies commits |
-| ---------------------------------------------------------- | -------------------------- | -------------------------------- | ---------------- |
-| [`mise bootstrap --from`](/bootstrap/from-repository.html) | You, on the host           | You, with sudo                   | No               |
-| [`mise bootstrap remote`](/bootstrap/remote.html)          | You, from another machine  | The SSH user                     | No               |
-| `mise bootstrap pull`                                      | A root service, on a timer | root, and `--user` for its parts | Yes              |
+| Command                                                    | Who starts it             | Runs as                                                  | Verifies commits |
+| ---------------------------------------------------------- | ------------------------- | -------------------------------------------------------- | ---------------- |
+| [`mise bootstrap --from`](/bootstrap/from-repository.html) | You, on the host          | You, with sudo                                           | No               |
+| [`mise bootstrap remote`](/bootstrap/remote.html)          | You, from another machine | The SSH user                                             | No               |
+| `mise bootstrap pull`                                      | A scheduled service       | SYSTEM on Windows, root with optional `--user` elsewhere | Yes              |
