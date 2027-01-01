@@ -485,6 +485,39 @@ pub async fn status(requests: &[SystemdRequest]) -> Result<Vec<SystemdStatus>> {
     Ok(out)
 }
 
+/// Attach the target service's prerequisites before status filtering can
+/// discard it. A timer may fire immediately when started after its deadline.
+pub(crate) fn inherit_timer_paths(units: &mut [SystemdRequest]) {
+    let paths = units
+        .iter()
+        .filter(|req| {
+            req.kind == SystemdUnitKind::Service
+                && !req.is_absent()
+                && !req.requires_paths.is_empty()
+        })
+        .map(|req| (req.unit.clone(), req.requires_paths.clone()))
+        .collect::<IndexMap<_, _>>();
+    for timer in units
+        .iter_mut()
+        .filter(|req| req.kind == SystemdUnitKind::Timer)
+    {
+        if let Some(target) = &timer.timer_unit
+            && let Some(required) = paths.get(&resolve_timer_unit(target))
+        {
+            timer.requires_paths.clone_from(required);
+        }
+    }
+}
+
+pub(crate) async fn stop_only(unit: &str, dry_run: bool) -> Result<()> {
+    if dry_run {
+        miseprintln!("systemctl --user stop {unit}");
+        Ok(())
+    } else {
+        stop_unit(unit).await
+    }
+}
+
 /// Write, enable, and restart or stop each unit, or remove it. A unit with
 /// `restart_when` that is active is changed only once its check passes; the result names
 /// the units a timed-out check left as they were.
@@ -496,20 +529,23 @@ pub async fn apply(
     let mut now = vec![];
     let mut gated = vec![];
     for req in requests {
-        let mut stop;
-        let req = if req.stage_if_waiting(dry_run)? {
+        if req.stage_if_waiting(dry_run)? {
             waiting.push(req.to_string());
-            if req.start || !is_active(&req.unit).await? {
-                continue;
+            if !req.start && is_active(&req.unit).await? {
+                // An explicit stop must preserve both the installed definition
+                // and its enablement while registration is outstanding.
+                if let Some(check) = &req.restart_when {
+                    gated.push(crate::restart_gate::Gated {
+                        name: req.to_string(),
+                        check: check.clone(),
+                        item: (req.clone(), true),
+                    });
+                } else {
+                    stop_only(&req.unit, dry_run).await?;
+                }
             }
-            // Keep the explicit stop subject to restart_when, without
-            // enabling the service before its prerequisites exist.
-            stop = req.clone();
-            stop.wanted_by.clear();
-            &stop
-        } else {
-            req
-        };
+            continue;
+        }
         let Some(check) = &req.restart_when else {
             now.push(req.clone());
             continue;
@@ -527,18 +563,26 @@ pub async fn apply(
             gated.push(crate::restart_gate::Gated {
                 name: req.to_string(),
                 check: check.clone(),
-                item: req.clone(),
+                item: (req.clone(), false),
             });
         } else {
             now.push(req.clone());
         }
     }
     apply_now(&now, dry_run).await?;
-    let mut outcome =
-        crate::restart_gate::apply_when_ready("systemd", gated, dry_run, |req| async move {
-            apply_now(&[req], dry_run).await
-        })
-        .await?;
+    let mut outcome = crate::restart_gate::apply_when_ready(
+        "systemd",
+        gated,
+        dry_run,
+        |(req, stop)| async move {
+            if stop {
+                stop_only(&req.unit, dry_run).await
+            } else {
+                apply_now(&[req], dry_run).await
+            }
+        },
+    )
+    .await?;
     outcome.held.extend(waiting);
     Ok(outcome)
 }

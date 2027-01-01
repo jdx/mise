@@ -184,6 +184,7 @@ scope = "user"
 command = "/bin/sleep 302"
 requires_paths = ["$STATE", "$STATE/registered"]
 EOF
+assert_contains "mise bootstrap services status --json" "waiting for $STATE/registered"
 assert_contains "mise bootstrap services apply runner --dry-run" "waits for $STATE/registered"
 assert_fail "test -e $UNITS/dev.mise.runner.service"
 assert_contains "mise bootstrap services apply runner --yes" "waits for $STATE/registered"
@@ -228,6 +229,10 @@ requires_paths = ["$STATE/pending"]
 EOF
 assert_succeed "mise bootstrap services apply runner --yes"
 assert_fail "test -e $STATE/active/dev.mise.runner.service"
+assert_succeed "test -e $STATE/enabled/dev.mise.runner.service"
+rm "$STATE/enabled/dev.mise.runner.service"
+assert_not_contains "mise bootstrap services apply runner --yes 2>&1" "user services: applied runner"
+assert_fail "test -e $STATE/enabled/dev.mise.runner.service"
 
 # Removal still works after the registration file disappears.
 cat <<EOF >mise.toml

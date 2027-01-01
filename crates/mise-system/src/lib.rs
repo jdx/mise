@@ -2540,6 +2540,7 @@ pub fn systemd_from_config(config: &Config) -> Vec<SystemdRequest> {
             Err(err) => warn!("[bootstrap.linux.systemd.units]: {err}"),
         }
     }
+    systemd::inherit_timer_paths(&mut out);
     out
 }
 

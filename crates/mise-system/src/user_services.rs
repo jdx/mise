@@ -725,6 +725,12 @@ async fn status_one(request: &UserServiceRequest) -> Result<UserServiceStatus> {
         }
     };
     let mut out = UserServiceStatus::new(request, current.to_string(), action);
+    if action != ResourceAction::Noop
+        && (request.start() || request.enabled)
+        && let Some(path) = systemd::missing_path(&request.requires_paths)?
+    {
+        out.desired.push_str(&format!("; waiting for {path}"));
+    }
     out.path = Some(path);
     out.definition = Some(definition);
     Ok(out)
@@ -853,13 +859,16 @@ pub async fn apply(
     // after the others, as soon as its check passes.
     let mut gated = vec![];
     let mut waiting = vec![];
-    for (request, restart) in targets {
-        if request.start()
+    for (request, mut restart) in targets {
+        if request.state != ServiceState::Absent
             && !request.requires_paths.is_empty()
             && request.systemd_request()?.stage_if_waiting(dry_run)?
         {
-            waiting.push(request.name);
-            continue;
+            waiting.push(request.name.clone());
+            if request.start() || !is_running(&request).await? {
+                continue;
+            }
+            restart = Restart::StopOnly;
         }
         match &request.restart_when {
             Some(check) if is_running(&request).await? => gated.push(Gated {
@@ -909,6 +918,8 @@ enum Restart {
     Converge,
     /// Restart regardless: the registered process is not the wanted one.
     Forced,
+    /// Stop without changing enablement or the installed definition.
+    StopOnly,
 }
 
 async fn apply_one(request: &UserServiceRequest, restart: Restart, dry_run: bool) -> Result<()> {
@@ -917,6 +928,9 @@ async fn apply_one(request: &UserServiceRequest, restart: Restart, dry_run: bool
         return Ok(());
     }
     if cfg!(target_os = "linux") {
+        if restart == Restart::StopOnly {
+            return systemd::stop_only(&request.systemd_request()?.unit, dry_run).await;
+        }
         // `systemctl restart` restarts a running unit whatever changed
         systemd::apply(&[request.systemd_request()?], dry_run)
             .await
