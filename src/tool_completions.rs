@@ -59,7 +59,15 @@ fn read_global_script(path: &Path, command: &str, shell: &str) -> Result<String>
         return Err(missing().into());
     }
     match path.metadata() {
-        Ok(meta) if meta.is_file() => read_script_file(path, command, missing),
+        // A generator may still be writing this file. Its presence won't
+        // change when it finishes, so let the loader retry on the next Tab.
+        Ok(meta) if meta.is_file() => read_script_file(path, command, missing).map_err(|err| {
+            if is_no_script(&err) {
+                jdx_err::err!("{err}")
+            } else {
+                err
+            }
+        }),
         Ok(_) => Err(missing().into()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(missing().into()),
         Err(err) => Err(err.into()),
