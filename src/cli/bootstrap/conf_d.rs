@@ -106,10 +106,12 @@ fn declarations(
         let templated = crate::tera::contains_template_syntax(&text);
         let manifest: Manifest = match discovery {
             Discovery::Local => crate::config::miserc::parse_file(&path, &text),
-            // The controller must not evaluate the target's templates.
-            // The target validates them with its own miserc loader.
-            Discovery::Remote { .. } if templated => continue,
-            Discovery::Remote { .. } => toml::from_str(&text),
+            // Read static env and env_sets even if a TOML comment contains
+            // Tera. Only the host may render a file that needs templating.
+            Discovery::Remote { .. } => match toml::from_str(&text) {
+                Err(_) if templated => continue,
+                result => result,
+            },
         }
         .map_err(|_| {
             err!(
