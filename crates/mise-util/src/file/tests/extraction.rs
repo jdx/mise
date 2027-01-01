@@ -483,6 +483,71 @@ fn test_unzip_links_to_absolute_paths_give_no_way_out() {
     }
 }
 
+/// Leaving out a link to an absolute path does not change how the rest is
+/// unpacked: a later entry still replaces a link, a directory keeps the mode the
+/// archive gives it, and a target that is too long is still refused.
+#[cfg(unix)]
+#[test]
+fn test_unzip_leaving_out_a_link_keeps_the_rest_as_it_was() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let options = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+    let write_zip = |name: &str, target: &str| {
+        let archive = dir.path().join(name);
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        zip.add_symlink("abs", "/usr/lib/libc.so", options).unwrap();
+        zip.add_directory("sealed", options.unix_permissions(0o555))
+            .unwrap();
+        zip.add_symlink("sealed/link", target, options).unwrap();
+        zip.add_symlink("replaced", "sealed", options).unwrap();
+        zip.start_file("./replaced", options).unwrap();
+        zip.write_all(b"file").unwrap();
+        zip.finish().unwrap();
+        archive
+    };
+
+    let archive = write_zip("ok.zip", "../replaced");
+    let dest = dir.path().join("ok");
+    unzip(&archive, &dest, &ExtractOptions::default()).unwrap();
+    assert!(dest.join("abs").symlink_metadata().is_err());
+    let sealed = dest.join("sealed");
+    let mode = sealed.metadata().unwrap().permissions().mode() & 0o7777;
+    // So the temporary directory can be removed.
+    std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(mode, 0o555);
+    assert!(sealed.join("link").is_symlink());
+    assert!(!dest.join("replaced").is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(dest.join("replaced")).unwrap(),
+        "file"
+    );
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 2);
+
+    let archive = write_zip("long.zip", &"a/".repeat(2049));
+    let dest = dir.path().join("long");
+    assert!(unzip(&archive, &dest, &ExtractOptions::default()).is_err());
+}
+
+/// Entries that share their data would fill the disk when the archive is copied
+/// without its links to absolute paths.
+#[test]
+fn test_unzip_refuses_shared_data_next_to_an_absolute_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("tool.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.add_symlink("abs", "/usr/lib/libc.so", options).unwrap();
+    zip.start_file("file", options).unwrap();
+    std::io::Write::write_all(&mut zip, b"shared").unwrap();
+    zip.shallow_copy_file("file", "again").unwrap();
+    zip.finish().unwrap();
+    let dest = dir.path().join("out");
+    assert!(unzip(&archive, &dest, &ExtractOptions::default()).is_err());
+    assert!(!dest.exists());
+}
+
 /// A new directory takes the default ACL of the directory it is created under,
 /// which can be stricter than the destination's.
 #[test]
