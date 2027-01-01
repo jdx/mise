@@ -6407,7 +6407,8 @@ Run the Model Context Protocol server over stdin/stdout
 Exposes project tools, tasks, environment, and configuration to an MCP client.
 The client, such as an AI coding assistant, starts this command and exchanges
 messages with it. Start it in the project directory or pass `--cd`: the
-resources describe that project.
+resources describe that project. When a client connects, the server tells it
+the names of the project's tasks, if the project is trusted.
 
 Resources (JSON):
 - mise://tools: active tool versions (?include_inactive=true adds the rest)
@@ -6418,7 +6419,8 @@ Resources (JSON):
 Environment resources contain real values, including secrets.
 
 Tools:
-- list_commands: every mise command and its declared effect
+- list_commands: mise commands and their declared effects, all of them or
+  the ones that match a query
 - run_task: run a task with your permissions; it can change files and call
   external services
 - install_tool: install a tool version, as `mise install` does

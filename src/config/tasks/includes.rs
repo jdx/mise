@@ -66,7 +66,7 @@ pub(crate) fn take_remote_task_include_artifacts() -> Vec<Arc<OnceCell<TaskFileA
         .collect()
 }
 
-pub(crate) fn default_task_includes() -> Vec<String> {
+pub fn default_task_includes() -> Vec<String> {
     vec![
         "mise-tasks".to_string(),
         ".mise-tasks".to_string(),
