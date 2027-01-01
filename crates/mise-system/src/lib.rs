@@ -956,7 +956,14 @@ fn prune_declarations_from_config_files(
         // resolves to need not be its key, so it cannot be recognized above.
         let real = cf
             .bootstrap_config()
-            .is_some_and(|sys| sys.packages.values().any(PackageTomlConfig::is_skip))
+            .is_some_and(|sys| {
+                // A malformed direct RPM also protects its name without
+                // authorizing a prune of all the other installed packages.
+                sys.packages.iter().any(|(key, package)| {
+                    package.is_skip()
+                        || (key.starts_with("dnf:") && package.has_app_download_fields())
+                })
+            })
             .then(|| {
                 package_requests_collecting(&file, &file_taps, false, Skipped::Leave, &mut vec![]).0
             });
@@ -1262,7 +1269,10 @@ fn package_requests_collecting(
                 let app_cask = package.app_cask();
                 if mgr != "macos-app" {
                     if mgr == "dnf" && !is_bare {
+                        // Prune only needs the name. An invalid download must
+                        // never remove a declared package from its keep-list.
                         match rpm_download(&name, &package) {
+                            Err(_) if matches!(skipped, Skipped::Keep(_)) => {}
                             Ok(Some(download)) => {
                                 rpms.insert(name.clone(), download);
                             }
@@ -5189,6 +5199,38 @@ bare = { scope = "user", names = { winget = "Example.Bare" } }
         assert_eq!(casks.requests.len(), 1);
         assert_eq!(casks.requests[0].name, "firefox");
         assert_eq!(casks.options.brew_cask_appdir("firefox"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn dnf_prune_keeps_names_even_with_incomplete_downloads() -> Result<()> {
+        let (_dir, files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.packages]
+                "dnf:demo" = { skip = true, url = "https://example.org/demo.rpm" }
+                "dnf:tool" = { url = "https://example.org/tool.rpm" }
+            "#,
+        )])?;
+        let mut prune =
+            prune_declarations_from_config_files(&files, &ConfigMap::default(), &["dnf"])?;
+        assert!(!prune.declares("dnf"));
+        let kept = prune
+            .take("dnf")
+            .into_iter()
+            .map(|r| r.name)
+            .collect::<Vec<_>>();
+        assert_eq!(kept, ["demo", "tool"]);
+
+        let (_dir, files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.packages]
+                "dnf:tool" = { url = "https://example.org/tool.rpm" }
+            "#,
+        )])?;
+        let prune = prune_declarations_from_config_files(&files, &ConfigMap::default(), &["dnf"])?;
+        assert!(!prune.declares("dnf"));
         Ok(())
     }
 
