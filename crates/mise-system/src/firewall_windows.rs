@@ -922,7 +922,12 @@ fn program_coverage(rule: &str, server: Option<&str>) -> Coverage {
         return Coverage::Maybe;
     };
     let rule = rule.to_lowercase();
-    let file = |path: &str| path.rsplit('\\').next().unwrap_or_default().to_string();
+    let file = |path: &str| {
+        path.rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    };
     if rule == server {
         Coverage::Yes
     } else if file(&rule) == file(server) {
@@ -1220,6 +1225,10 @@ mod tests {
                 remote_addresses: "LocalSubnet".to_string(),
                 ..allow.clone()
             },
+            Rule {
+                program: server.replace('\\', "/"),
+                ..allow.clone()
+            },
         ] {
             assert!(!check(remove, &[&edited], &ssh), "{edited:?}");
         }
@@ -1231,6 +1240,11 @@ mod tests {
             ..windows_own.clone()
         };
         assert!(!check(remove, &[&allow, &local_subnet], &ssh));
+        let with_slashes = Rule {
+            program: server.replace('\\', "/"),
+            ..windows_own.clone()
+        };
+        assert!(!check(remove, &[&allow, &with_slashes], &ssh));
         let elsewhere = Rule {
             remote_addresses: "192.168.0.100-192.168.0.200".to_string(),
             ..allow.clone()
