@@ -960,6 +960,7 @@ impl Upgrade {
                 scope: Some(self.scope()),
                 defer_lazy: self.defers_missing_lazy(),
                 tools: true,
+                same_version: None,
                 task_tools: self.include_task_tools,
                 upgrades: upgrades.unwrap_or_default(),
                 retire: false,

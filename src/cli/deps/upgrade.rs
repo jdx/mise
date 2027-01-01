@@ -371,6 +371,7 @@ impl DepsUpgrade {
             scope: Some(crate::toolset::ConfigScope::LocalOnly),
             defer_lazy: true,
             tools: false,
+            same_version: None,
             task_tools: false,
             upgrades,
             retire: false,

@@ -226,6 +226,8 @@ pub(super) struct PrOptions {
     pub tools: bool,
     /// Whether those tasks declare are upgraded as well.
     pub task_tools: bool,
+    /// The tool and Cargo package whose resolved versions must agree.
+    pub same_version: Option<(String, String)>,
     pub upgrades: deps_upgrade::Upgrades,
     /// The run no longer plans this branch's update: a branch without an
     /// open pull request is left as it is.
@@ -331,7 +333,7 @@ impl Snapshot {
     /// The versions of the tools whose request comes from a file in `root`:
     /// only those files go into the pull request.
     async fn take(config: &Arc<Config>, opts: &PrOptions, root: &Path) -> Result<Self> {
-        if !opts.tools {
+        if !opts.tools && opts.same_version.is_none() {
             return Ok(Self {
                 config: config.clone(),
                 items: vec![],
@@ -1717,6 +1719,18 @@ where
         Some(release_notes) => release_notes,
         None => super::upgrade_groups::release_notes(&config)?,
     };
+    if let Some((tool, package)) = &opts.same_version {
+        let lock = std::env::current_dir()?.join("Cargo.lock");
+        if !lock.symlink_metadata()?.is_file() {
+            bail!("same_version needs a regular Cargo.lock");
+        }
+        let versions = after
+            .items
+            .iter()
+            .filter(|(_, tv)| tv.ba().short == *tool)
+            .map(|(_, tv)| tv.version.as_str());
+        check_same_version(tool, versions, package, &std::fs::read_to_string(lock)?)?;
+    }
     let mut tools = tool_changes(before, &after);
     for change in &mut tools {
         change.release_urls = release_urls(&config, &after, change).await;
@@ -2562,6 +2576,37 @@ impl SavedFiles {
         }
         Ok(())
     }
+}
+
+fn check_same_version<'a>(
+    tool: &str,
+    versions: impl Iterator<Item = &'a str>,
+    package: &str,
+    lock: &str,
+) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Lock {
+        package: Vec<Package>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Package {
+        name: String,
+        version: String,
+    }
+    let lock: Lock = toml::from_str(lock)?;
+    let crates: BTreeSet<_> = lock
+        .package
+        .iter()
+        .filter(|p| p.name == package)
+        .map(|p| p.version.as_str())
+        .collect();
+    let tools: BTreeSet<_> = versions.collect();
+    if tools.len() != 1 || tools != crates {
+        bail!(
+            "same_version requires one matching version of {tool} ({tools:?}) and Cargo package {package} ({crates:?}), so no pull request was opened"
+        );
+    }
+    Ok(())
 }
 
 /// The tools whose versions differ between the two snapshots. A version in
@@ -4040,6 +4085,26 @@ mod tests {
             b"version = 3\npackage = []\n",
             verified
         ));
+    }
+
+    #[test]
+    fn same_version_checks_both_sides_even_when_only_one_moved() {
+        let lock = "[[package]]\nname='lib'\nversion='1.2.3'\n";
+        let check =
+            |versions: Vec<&str>| check_same_version("cli", versions.into_iter(), "lib", lock);
+        check(vec!["1.2.3", "1.2.3"]).unwrap();
+        assert!(check(vec![]).is_err());
+        assert!(check(vec!["1.2.2"]).is_err());
+        assert!(check(vec!["1.2.3", "1.2.4"]).is_err());
+        assert!(
+            check_same_version(
+                "cli",
+                ["1.2.3"].into_iter(),
+                "lib",
+                &format!("{lock}{}", lock.replace("1.2.3", "1.2.2"))
+            )
+            .is_err()
+        );
     }
 
     #[test]

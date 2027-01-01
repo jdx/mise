@@ -690,6 +690,22 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                 ));
             }
         }
+        if group.same_version
+            && (group.tools.len() != 1
+                || group.providers.len() != 1
+                || group
+                    .providers
+                    .get("cargo")
+                    .is_none_or(|names| names.len() != 1)
+                || group
+                    .tools
+                    .iter()
+                    .chain(group.providers.values().flatten())
+                    .any(|name| name.contains(['*', '?', '[', '{']))
+                || group.breaking != Breaking::Together)
+        {
+            errors.push(format!("[upgrade_prs.groups.{name}] same_version needs one literal tool, one literal cargo package and breaking = \"together\""));
+        }
         if group.include_task_tools && group.tools.is_empty() {
             errors.push(format!(
                 "[upgrade_prs.groups.{name}] include_task_tools applies to tools, and this group takes none"
@@ -1427,8 +1443,10 @@ fn clear_unused(group: &mut UpgradePrGroup, filters: &[String]) {
 /// Leaves only what can have advisories to look up in `group`. Listing anything else
 /// could fail.
 fn only_advisories(group: &mut UpgradePrGroup) {
-    group.tools.clear();
-    group.include_task_tools = false;
+    if !group.same_version {
+        group.tools.clear();
+        group.include_task_tools = false;
+    }
     group
         .providers
         .retain(|provider, _| deps_upgrade::group::has_advisories(provider));
@@ -2834,7 +2852,12 @@ async fn publish_job(
         scope: Some(ConfigScope::LocalOnly),
         defer_lazy: true,
         tools,
-        task_tools: !job.task_tools.is_empty(),
+        same_version: if group.same_version {
+            Some((group.tools[0].clone(), group.providers["cargo"][0].clone()))
+        } else {
+            None
+        },
+        task_tools: !job.task_tools.is_empty() || (group.same_version && group.include_task_tools),
         upgrades: job.upgrades,
         unplanned: kind.unplanned,
         retire: kind.retire,
