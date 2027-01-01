@@ -20,6 +20,9 @@ use windows_sys::Win32::System::Time::{
     DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation, GetDynamicTimeZoneInformation,
     SetDynamicTimeZoneInformation, TIME_ZONE_ID_INVALID,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    HWND_BROADCAST, SendNotifyMessageW, WM_TIMECHANGE,
+};
 
 use crate::host_settings::KeyState;
 use crate::windows_security::{ELEVATION_HINT, check, is_elevated, text, wide, with_privilege};
@@ -198,7 +201,16 @@ pub(crate) fn set_timezone(timezone: &str) -> Result<()> {
         // SAFETY: a structure that Windows filled
         check(unsafe { SetDynamicTimeZoneInformation(&zone) })
     })
-    .map_err(|error| err!("cannot set the time zone to {name}: {error}"))
+    .map_err(|error| err!("cannot set the time zone to {name}: {error}"))?;
+    // Windows leaves it to the caller to tell the running programs, which mise does not wait for.
+    // SAFETY: the message has no data
+    if unsafe { SendNotifyMessageW(HWND_BROADCAST, WM_TIMECHANGE, 0, 0) } == 0 {
+        debug!(
+            "cannot tell running programs about the time zone: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
 }
 
 /// The rules of a zone, by the name that Windows gives it, such as "W. Europe Standard Time".
