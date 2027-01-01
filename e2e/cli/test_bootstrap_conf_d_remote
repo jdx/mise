@@ -92,14 +92,15 @@ echo 'env = ["work"] # {# use the work folders #}
 office = ["work"]' >source/.miserc.local.toml
 assert_succeed "mise bootstrap remote --host test --source source --remote-mise '$binary' --only dotfiles --yes --dry-run"
 assert_succeed "mise bootstrap remote --host test --source source --remote-env office --remote-mise '$binary' --only dotfiles --yes --dry-run"
-# A quoted template must not overwrite the project's known laptop set.
-# The unrelated literal office set is still available.
+# A quoted override masks the earlier laptop set. The operator can
+# explicitly authorize work. An unrelated literal set still works.
 cat >source/.miserc.local.toml <<'EOF'
 [env_sets]
 laptop = ["{{ 'work' }}"]
 office = ["work"]
 EOF
-assert_succeed "$run --dry-run"
+assert_fail_contains "$run --dry-run" "outside the controller's selection"
+assert_succeed "mise bootstrap remote --host test --source source --remote-env work --remote-mise '$binary' --only dotfiles --yes --dry-run"
 assert_succeed "mise bootstrap remote --host test --source source --remote-env office --remote-mise '$binary' --only dotfiles --yes --dry-run"
 cat >source/.miserc.local.toml <<'EOF'
 # {% if true %}
@@ -144,6 +145,21 @@ assert_not_contains "cat $index" "$before"
 # The target's global set wins. Do not fetch the missing source for "other".
 mkdir -p remote/.config/mise
 printf '[env_sets]\nlaptop = ["work", "unix"]\n' >remote/.config/mise/miserc.toml
+# The host's global set still selects work even when a later project
+# layer removes it. Do not restore the earlier, broader authorization.
+cat >source/.miserc.local.toml <<'EOF'
+[env_sets]
+laptop = ["{{ 'personal' }}"]
+EOF
+assert_fail_contains "$run --update --dry-run" "outside the controller's selection"
+cat >source/.miserc.local.toml <<'EOF'
+# {% if true %}
+[env_sets]
+laptop = ["personal"]
+# {% endif %}
+EOF
+assert_fail_contains "$run --update --dry-run" "outside the controller's selection"
+rm source/.miserc.local.toml
 sed -i.bak 's/^laptop = .*/laptop = ["work", "other"]/' source/.miserc.toml
 assert_succeed "$run --update --dry-run"
 # A target cannot request an extra private folder in the same way.

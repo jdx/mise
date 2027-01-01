@@ -59,28 +59,40 @@ struct Manifest {
 }
 
 impl Manifest {
-    // Only literal choices can authorize sending private folders. A tag in
-    // a TOML comment can hide entire lines with a conditional or a multiline
-    // comment. In that case require explicit roles from the controller.
-    fn keep_static_choices(&mut self, text: &str) {
+    // A later layer overrides earlier choices even when its values are
+    // dynamic. Keep the key with an empty list so an older, wider set
+    // cannot authorize a transfer. Never render on the controller.
+    fn remote_choices(text: &str) -> Option<Self> {
         let dynamic = crate::tera::contains_template_syntax;
-        if text.contains("{%")
-            || text.split("{#").skip(1).any(|part| {
-                part.split_once("#}")
-                    .is_none_or(|(body, _)| body.contains('\n'))
-            })
-        {
-            self.env = None;
-            self.env_sets.clear();
-            return;
+        // Control flow and multiline tags can hide whole assignments.
+        if text.contains("{%") {
+            return None;
         }
-        self.env = self
-            .env
-            .take()
-            .filter(|names| !names.iter().any(|n| dynamic(n)));
-        self.env_sets.retain(|name, members| {
-            !dynamic(name) && !members.iter().any(|member| dynamic(member))
-        });
+        let mut plain = String::new();
+        for line in text.lines() {
+            if let Some(comment) = line.trim().strip_prefix("{#")
+                && comment
+                    .split_once("#}")
+                    .is_some_and(|(_, tail)| tail.is_empty())
+            {
+                continue;
+            }
+            if line.split("{#").skip(1).any(|tag| !tag.contains("#}"))
+                || line.split("{{").skip(1).any(|tag| !tag.contains("}}"))
+            {
+                return None;
+            }
+            plain.push_str(line);
+            plain.push('\n');
+        }
+        let mut file: Self = toml::from_str(&plain).ok()?;
+        if file.env_sets.keys().any(|name| dynamic(name)) {
+            return None;
+        }
+        for choices in file.env.iter_mut().chain(file.env_sets.values_mut()) {
+            choices.retain(|name| !dynamic(name));
+        }
+        Some(file)
     }
 }
 
@@ -134,14 +146,17 @@ fn declarations(
             Discovery::Local => crate::config::miserc::parse_file(&path, &text),
             // Read static env and env_sets even if a TOML comment contains
             // Tera. Only the host may render a file that needs templating.
-            Discovery::Remote { .. } => match toml::from_str::<Manifest>(&text) {
-                Ok(mut file) if templated => {
-                    file.keep_static_choices(&text);
-                    Ok(file)
-                }
-                Err(_) if templated => continue,
-                result => result,
-            },
+            Discovery::Remote { .. } if templated => {
+                let Some(file) = Manifest::remote_choices(&text) else {
+                    // An opaque override can replace any previous default
+                    // or alias. Only explicit inventory roles remain valid.
+                    defaults.clear();
+                    sets.clear();
+                    continue;
+                };
+                Ok(file)
+            }
+            Discovery::Remote { .. } => toml::from_str(&text),
         }
         .map_err(|_| {
             err!(
