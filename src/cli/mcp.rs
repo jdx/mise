@@ -196,25 +196,43 @@ async fn run_child(
 /// The output of `child`, or `None` if it took longer than `limit`. Then it is killed with
 /// everything it started, such as a `git` that waits for a server.
 async fn wait_with_limit(
-    child: tokio::process::Child,
+    mut child: tokio::process::Child,
     limit: Option<Duration>,
 ) -> Option<std::io::Result<std::process::Output>> {
-    let pid = child.id();
-    let mut output = std::pin::pin!(child.wait_with_output());
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let output = async {
+        // The child is waited for last. Until then it keeps its pid, even if it exits while
+        // something it started holds its output open, so the pid is safe to kill below.
+        let (stdout, stderr) = tokio::try_join!(read_all(stdout), read_all(stderr))?;
+        let status = child.wait().await?;
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
     let Some(limit) = limit else {
         return Some(output.await);
     };
-    if let Ok(output) = tokio::time::timeout(limit, &mut output).await {
+    if let Ok(output) = tokio::time::timeout(limit, output).await {
         return Some(output);
     }
-    // `output` still holds the child, so its pid is not another process's yet.
-    if let Some(pid) = pid {
+    // There is no pid once the child has been waited for.
+    if let Some(pid) = child.id() {
         #[cfg(unix)]
         signal_child_tree(pid, nix::sys::signal::Signal::SIGKILL);
         #[cfg(windows)]
         kill_child_tree(pid);
     }
     None
+}
+
+async fn read_all(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+    let mut content = vec![];
+    if let Some(mut pipe) = pipe {
+        tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut content).await?;
+    }
+    Ok(content)
 }
 
 /// The version `mise ls` reports for the installation at `install_path`. An
@@ -1222,11 +1240,22 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_child_over_the_limit_is_killed_with_what_it_started() {
+        assert_timeout_kills_descendant("sleep 60 & echo $! >\"$0\"; wait").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_an_exited_child_left_holding_its_output_is_killed() {
+        assert_timeout_kills_descendant("sleep 60 & echo $! >\"$0\"").await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_timeout_kills_descendant(script: &str) {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
         let mut command = tokio::process::Command::new("sh");
         command
-            .args(["-c", "sleep 60 & echo $! >\"$0\"; wait"])
+            .args(["-c", script])
             .arg(&pid_file)
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true);
