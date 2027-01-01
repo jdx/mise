@@ -1231,6 +1231,14 @@ program = "C:/tools/app.exe"
 profiles = ["domain", "private"]
 ```
 
+### `bootstrap.windows.environment`
+
+```toml
+[bootstrap.windows.environment]
+variables = { JAVA_HOME = 'C:\Java\jdk-21' }
+path = ['%JAVA_HOME%\bin']
+```
+
 ### `bootstrap.user`
 
 ```toml
