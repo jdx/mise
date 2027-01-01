@@ -2123,6 +2123,10 @@
               "description": "Install each .NET SDK version in its own isolated directory.",
               "type": "boolean"
             },
+            "mirror_url": {
+              "description": "Base URL for .NET release metadata and SDK and runtime downloads.",
+              "type": "string"
+            },
             "package_flags": {
               "default": [],
               "description": "[deprecated] Flags for every `dotnet:` tool; the only flag, `prerelease`, includes prereleases.",

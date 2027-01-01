@@ -740,6 +740,17 @@ every version shares [`dotnet.dotnet_root`](#dotnet.dotnet_root) and
 env = "MISE_DOTNET_ISOLATED"
 type = "Bool"
 
+[dotnet.mirror_url]
+default_docs = "https://builds.dotnet.microsoft.com/dotnet"
+description = "Base URL for .NET release metadata and SDK and runtime downloads."
+docs = """
+Bypasses the mise versions host for .NET. To mirror the installer scripts too,
+see [Installing from a mirror](/lang/dotnet.html#installing-from-a-mirror).
+"""
+env = "MISE_DOTNET_MIRROR_URL"
+optional = true
+type = "Url"
+
 [dotnet.package_flags]
 default = []
 deprecated = "Use the `prerelease = true` tool option or the global `prereleases` setting instead."
