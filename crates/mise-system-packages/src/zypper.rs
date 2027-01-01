@@ -163,9 +163,11 @@ fn pinned_editions<'a>(
         .filter(|row| arch.is_none_or(|arch| [arch, "noarch"].contains(&row.3) || arch == "noarch"))
         .map(|row| row.2)
         .filter(|edition| {
-            let edition = without_epoch(edition);
-            let version = edition.rsplit_once('-').map(|(version, _)| version);
-            edition == pin || version == Some(pin)
+            // a pin can leave out the epoch, the release or both
+            [*edition, without_epoch(edition)].iter().any(|edition| {
+                let version = edition.rsplit_once('-').map(|(version, _)| version);
+                *edition == pin || version == Some(pin)
+            })
         })
         .collect();
     Some((edition, allowed))
@@ -452,10 +454,12 @@ mod tests {
             pinned_editions(search, &status),
             Some(("1:2.0-1", vec!["1:2.0-2", "2.0-9"]))
         );
-        status.request.version = Some("2.0-2".to_string());
-        assert_eq!(
-            pinned_editions(search, &status),
-            Some(("1:2.0-1", vec!["1:2.0-2"]))
-        );
+        for pin in ["2.0-2", "1:2.0-2", "1:2.0"] {
+            status.request.version = Some(pin.to_string());
+            assert_eq!(
+                pinned_editions(search, &status),
+                Some(("1:2.0-1", vec!["1:2.0-2"]))
+            );
+        }
     }
 }

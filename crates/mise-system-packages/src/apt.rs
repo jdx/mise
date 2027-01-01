@@ -508,16 +508,30 @@ fn parse_dpkg_query(
 ///
 /// `newer` says whether the candidate is newer than the installed version: an
 /// apt pin over 1000 can choose an older one, which `upgrade` does not move to.
-fn policy_update(policy: Option<&PolicyOrigins>, on_hold: bool, newer: bool) -> PackageUpdate {
+///
+/// `pinned` is the version that the config pins, if `upgrade` would move to it.
+/// A hold keeps that back too.
+fn policy_update(
+    policy: Option<&PolicyOrigins>,
+    on_hold: bool,
+    newer: bool,
+    pinned: Option<String>,
+) -> PackageUpdate {
     let offered = policy.is_some_and(|policy| !repository_versions(policy).is_empty());
-    match policy.map(|policy| (&policy.installed, &policy.candidate)) {
-        Some((Some(_), Some(candidate))) if offered => match (newer, on_hold) {
-            (false, _) => PackageUpdate::new(updates::UpdateState::Current, candidate),
-            (true, true) => PackageUpdate::held("on hold in apt; see apt-mark", candidate),
-            (true, false) => PackageUpdate::outdated(candidate),
-        },
-        _ => PackageUpdate::unknown("not in the apt package lists on this machine"),
+    let candidate = match policy.map(|policy| (&policy.installed, &policy.candidate)) {
+        Some((Some(_), Some(candidate))) if offered => candidate,
+        _ => return PackageUpdate::unknown("not in the apt package lists on this machine"),
+    };
+    if on_hold && (newer || pinned.is_some()) {
+        let available = pinned.as_ref().unwrap_or(candidate);
+        return PackageUpdate::held("on hold in apt; see apt-mark", available);
     }
+    let state = if newer {
+        updates::UpdateState::Outdated
+    } else {
+        updates::UpdateState::Current
+    };
+    PackageUpdate::new(state, candidate).with_pinned(pinned)
 }
 
 /// The versions that a repository has, and not only dpkg's own records.
@@ -791,7 +805,7 @@ impl SystemPackageManager for AptManager {
             // apt-mark leaves out the native architecture
             let native = name.contains(':').then(|| NATIVE_ARCH.as_deref()).flatten();
             let on_hold = on_hold.contains(apt_identity(name, native).as_str());
-            answers.push(policy_update(policy, on_hold, newer).with_pinned(pinned));
+            answers.push(policy_update(policy, on_hold, newer, pinned));
         }
         Ok(answers)
     }
@@ -1257,7 +1271,7 @@ curl:
              local:\n  Installed: 1.0\n  Candidate: 1.0\n  Version table:\n \
              *** 1.0 100\n        100 /var/lib/dpkg/status\n",
         );
-        let update = |name: &str| policy_update(policies.get(name), false, name == "libc6");
+        let update = |name: &str| policy_update(policies.get(name), false, name == "libc6", None);
         assert_eq!(update("libc6"), PackageUpdate::outdated("2.39-0ubuntu8.14"));
         assert_eq!(
             update("bash"),
@@ -1267,13 +1281,24 @@ curl:
         assert_eq!(update("local"), unknown);
         assert_eq!(update("absent"), unknown);
 
-        let held = policy_update(policies.get("libc6"), true, true);
+        let held = policy_update(policies.get("libc6"), true, true, None);
         assert!(matches!(held.state, updates::UpdateState::Held(_)));
         assert_eq!(held.available.as_deref(), Some("2.39-0ubuntu8.14"));
         // the candidate is older, which `upgrade` does not move to
         assert_eq!(
-            policy_update(policies.get("libc6"), true, false),
+            policy_update(policies.get("libc6"), true, false, None),
             PackageUpdate::new(updates::UpdateState::Current, "2.39-0ubuntu8.14")
+        );
+
+        // a hold also keeps back a pin that apt would not choose by itself
+        let pin = Some("2.40-1".to_string());
+        assert_eq!(
+            policy_update(policies.get("libc6"), true, false, pin.clone()),
+            PackageUpdate::held("on hold in apt; see apt-mark", "2.40-1")
+        );
+        assert_eq!(
+            policy_update(policies.get("libc6"), false, false, pin.clone()).pinned,
+            pin
         );
 
         // a pin chooses from what the repositories have
