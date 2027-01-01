@@ -306,6 +306,8 @@ struct Snapshot {
     items: Vec<(ABackend, ToolVersion)>,
     /// The files where tasks declare tools, when those are upgraded too.
     task_files: BTreeSet<PathBuf>,
+    /// A task can declare the tool outside the config that owns its lock.
+    paired_task_files: BTreeSet<PathBuf>,
     /// The names of those tools, as they are shown.
     task_tools: BTreeSet<String>,
 }
@@ -341,6 +343,7 @@ impl Snapshot {
                 config: config.clone(),
                 items: vec![],
                 task_files: Default::default(),
+                paired_task_files: Default::default(),
                 task_tools: Default::default(),
             });
         }
@@ -375,6 +378,7 @@ impl Snapshot {
                 .filter(|(_, tv)| tv.request.source().path().is_some_and(in_root))
                 .collect(),
             task_files: Default::default(),
+            paired_task_files: Default::default(),
             task_tools: Default::default(),
         };
         if opts.task_tools {
@@ -388,6 +392,13 @@ impl Snapshot {
             snapshot.task_files = (tools.iter())
                 .map(|tool| tool.file().to_path_buf())
                 .collect();
+            if let Some((paired, _)) = &opts.same_version {
+                snapshot.paired_task_files = tools
+                    .iter()
+                    .filter(|tool| tool.ba().short == *paired && tool.request.is_os_supported())
+                    .map(|tool| tool.file().to_path_buf())
+                    .collect();
+            }
             let check = TaskCheck::new(config, tools, &defer_lazy).await?;
             for layer in &check.layers {
                 snapshot.incomplete_pair |= incomplete_pair(layer);
@@ -1778,7 +1789,7 @@ where
         // A smudge filter can leave an unchanged declaration different
         // from HEAD too. Compare regular files under their real paths:
         // the Git blob of a symlink holds the link name, not those bytes.
-        let mut inputs = BTreeSet::new();
+        let mut inputs = after.paired_task_files.clone();
         for (_, tv) in &after.items {
             if tv.ba().short != *tool {
                 continue;
