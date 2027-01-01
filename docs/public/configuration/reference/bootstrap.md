@@ -108,12 +108,12 @@ is `success` or `failure`.
 - `bootstrap.remote.rollout.health_check.timeout` (`string`): how long to keep retrying a failing check before the host counts as failed, such as `10m` (default: `5m`, at most 7 days).
 - `bootstrap.remote.rollout.health_check.interval` (`string`): how long to wait between attempts, such as `15s` (default: `10s`).
 - `bootstrap.services` (`table`): System services and portable user services managed by mise bootstrap, keyed by service name.
-- `bootstrap.services.<key>` (`table`): Linux systemd unit that mise starts, stops, enables, or masks (a system unit, or with scope user an existing user unit), or a user service mise defines from command or builtin.
+- `bootstrap.services.<key>` (`table`): existing Linux systemd unit or Windows service that mise starts, stops, enables, or masks (with scope user, an existing systemd user unit), or a user service mise defines from command or builtin.
 - `bootstrap.services.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
-- `bootstrap.services.<key>.state` (`string`): running or stopped; absent removes a user service's definition (user scope only); unchanged sets enabled without starting or stopping the unit (system services and existing user units only). Choices: `"running"`, `"stopped"`, `"absent"`, `"unchanged"`. Default: `"running"`.
+- `bootstrap.services.<key>.state` (`string`): running or stopped; absent removes a user service's definition (user scope only); unchanged sets enabled without starting or stopping the service (system services and existing user units only). Choices: `"running"`, `"stopped"`, `"absent"`, `"unchanged"`. Default: `"running"`.
 - `bootstrap.services.<key>.enabled` (`boolean`): start the service at boot (system scope) or at login (user scope). Default: `true`.
-- `bootstrap.services.<key>.masked` (`boolean`): System scope only. Default: `false`.
-- `bootstrap.services.<key>.on_change` (`string`): System scope only. Choices: `"reload"`, `"restart"`, `"reload_or_restart"`, `"none"`. Default: `"reload_or_restart"`.
+- `bootstrap.services.<key>.masked` (`boolean`): keep the service from starting at all: a masked unit on Linux, the startup type Disabled on Windows; system scope only. Default: `false`.
+- `bootstrap.services.<key>.on_change` (`string`): what a running service does when a managed file that notifies it changes; system scope only. Choices: `"reload"`, `"restart"`, `"reload_or_restart"`, `"none"`. Default: `"reload_or_restart"`.
 - `bootstrap.services.<key>.scope` (`string`): Defaults to system; builtin implies user. Choices: `"system"`, `"user"`.
 - `bootstrap.services.<key>.builtin` (`string`): A mise-provided user service. Choices: `"history-watch"`, `"tool-update"`.
 - `bootstrap.services.<key>.command` (`string`): User service command; mutually exclusive with builtin.

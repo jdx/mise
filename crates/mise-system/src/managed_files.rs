@@ -2043,7 +2043,7 @@ pub(crate) fn apply_labeled(
     // the record too, since part of the plan may already be applied. The
     // record stays locked until the files are written, so a services apply
     // running meanwhile reloads with the new files, not the old ones.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let _recorded = crate::pending_reloads::record(
         &crate::pending_reloads::default_path(),
         &report.notified_services,
@@ -2107,7 +2107,7 @@ impl PrivilegedPlan {
             bail!(
                 "cannot {}: {}",
                 action.description(),
-                windows::ELEVATION_HINT
+                crate::windows_security::ELEVATION_HINT
             );
         }
         for action in &self.actions {
@@ -3427,7 +3427,7 @@ fn refuse_uninspected(inspection: Option<&PathInspection>, path: &Path) -> Resul
         return Ok(());
     }
     #[cfg(windows)]
-    let reason = windows::ELEVATION_HINT;
+    let reason = crate::windows_security::ELEVATION_HINT;
     #[cfg(not(windows))]
     let reason = "it needs root";
     bail!("cannot read {}: {reason}", path.display())

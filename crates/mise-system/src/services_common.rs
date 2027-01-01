@@ -1,5 +1,6 @@
 //! Bootstrap service declarations that are parsed the same way on every
-//! platform. `services` (Linux) and `services_non_linux` re-export these.
+//! platform. `services` (Linux), `services_windows` and `services_unsupported`
+//! re-export these.
 
 use std::path::Path;
 
@@ -95,6 +96,23 @@ impl GatedServices {
             }
         }
     }
+}
+
+/// Reject the settings that contradict `masked = true`.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn validate_masked(name: &str, config: &ServiceTomlConfig) -> Result<()> {
+    if config.masked && config.state == ServiceState::Running {
+        bail!("bootstrap service '{name}' cannot be both masked and running");
+    }
+    if config.masked && config.state == ServiceState::Unchanged {
+        bail!(
+            "bootstrap service '{name}' cannot be both masked and `state = \"unchanged\"`, because masking stops the unit; set `state = \"stopped\"`"
+        );
+    }
+    if config.masked && config.enabled {
+        bail!("bootstrap service '{name}' cannot be both masked and enabled");
+    }
+    Ok(())
 }
 
 /// The system-scope entries of `[bootstrap.services]`, validated: fields that
