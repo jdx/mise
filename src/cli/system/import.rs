@@ -83,7 +83,7 @@ pub(crate) struct SystemImport {
 
     /// Show the entries that would be written without writing them
     #[usage(long, short = 'n')]
-    dry_run: bool,
+    pub(crate) dry_run: bool,
 
     /// Write to this config file or directory
     #[usage(

@@ -115,6 +115,14 @@ struct BootstrapSystemdStatus {
 }
 
 impl BootstrapLinux {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapLinuxCommands::SystemdUnits(cmd) => cmd.inherit_dry_run()?,
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapLinuxCommands::SystemdUnits(cmd) => cmd.run().await,
@@ -123,6 +131,15 @@ impl BootstrapLinux {
 }
 
 impl BootstrapSystemd {
+    /// `mise bootstrap --dry-run` before this command
+    fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapSystemdCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapSystemdCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     async fn run(self) -> Result<()> {
         match self.command {
             BootstrapSystemdCommands::Apply(cmd) => cmd.run().await,
@@ -132,6 +149,15 @@ impl BootstrapSystemd {
 }
 
 impl BootstrapSystemdCompat {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapSystemdCompatCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapSystemdCompatCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapSystemdCompatCommands::Apply(cmd) => cmd.run().await,

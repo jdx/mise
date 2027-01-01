@@ -166,6 +166,15 @@ pub(super) async fn apply_bootstrap_settings(
 }
 
 impl BootstrapSettings {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapSettingsCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapSettingsCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapSettingsCommands::Apply(cmd) => cmd.run().await,

@@ -129,7 +129,7 @@ pub(crate) struct SystemInstall {
 
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
-    dry_run: bool,
+    pub(crate) dry_run: bool,
 
     /// Skip the confirmation prompt
     #[usage(long, short)]

@@ -58,7 +58,7 @@ pub(crate) struct DotfilesPull {
 
     /// Show the plan without changing anything
     #[usage(long, short = 'n')]
-    dry_run: bool,
+    pub(super) dry_run: bool,
 
     /// Accepted for compatibility; pull skips the apply confirmation
     #[usage(long, short = 'y')]

@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use jdx_err::{Result, WrapErr, bail, err};
 use serde_json::json;
 
+use super::no_dry_run;
 use crate::system::pull::{
     self, ApplyRecord, Decision, ErrorRecord, LastApplied, Observed, Outcome, Paths, Pin,
     RunRecord, SelfUpdateCheck, State,
@@ -276,6 +277,17 @@ struct BootstrapPullUninstall {
 }
 
 impl BootstrapPull {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapPullCommands::Install(cmd) => cmd.dry_run = true,
+            BootstrapPullCommands::Run(_) => no_dry_run("bootstrap pull run")?,
+            BootstrapPullCommands::Uninstall(_) => no_dry_run("bootstrap pull uninstall")?,
+            BootstrapPullCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapPullCommands::Install(cmd) => cmd.run(),

@@ -610,6 +610,16 @@ struct BootstrapSecretsStatus {
 }
 
 impl BootstrapSsh {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapSshCommands::Agent(cmd) => cmd.dry_run = true,
+            BootstrapSshCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapSshCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapSshCommands::Agent(command) => command.run().await,
@@ -692,6 +702,15 @@ impl BootstrapSshStatus {
 }
 
 impl BootstrapAccounts {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapAccountsCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapAccountsCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapAccountsCommands::Apply(command) => command.run().await,
@@ -747,11 +766,13 @@ impl BootstrapAccountsStatus {
 }
 
 impl BootstrapFiles {
-    /// `mise bootstrap --dry-run files apply`
-    pub(super) fn set_dry_run(&mut self) {
-        if let BootstrapFilesCommands::Apply(apply) = &mut self.command {
-            apply.dry_run = true;
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapFilesCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapFilesCommands::Status(_) => {}
         }
+        Ok(())
     }
 
     pub(super) fn set_pending_on_change(&mut self, snapshot: system::on_change::Snapshot) {
@@ -927,6 +948,16 @@ impl BootstrapFilesStatus {
 }
 
 impl BootstrapServices {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapServicesCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapServicesCommands::Remove(cmd) => cmd.dry_run = true,
+            BootstrapServicesCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapServicesCommands::Apply(command) => command.run().await,
@@ -1127,6 +1158,15 @@ impl BootstrapServicesStatus {
 }
 
 impl BootstrapFirewall {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapFirewallCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapFirewallCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapFirewallCommands::Apply(command) => command.run().await,
@@ -1188,6 +1228,15 @@ impl BootstrapFirewallStatus {
 }
 
 impl BootstrapCompose {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapComposeCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapComposeCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapComposeCommands::Apply(command) => command.run().await,
@@ -1247,6 +1296,14 @@ impl BootstrapComposeStatus {
 }
 
 impl BootstrapSecrets {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapSecretsCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapSecretsCommands::Status(command) => command.run().await,

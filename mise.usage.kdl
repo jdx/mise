@@ -749,7 +749,7 @@ mise clones the repository, then shows it, its commit, who signed the commit acc
         long_help #"""
 Show what would change without changing anything
 
-Hooks and the `bootstrap` task are printed instead of run.
+Hooks and the `bootstrap` task are printed instead of run. Before a subcommand, it is the same as that subcommand's own `--dry-run`; a subcommand that makes changes and cannot preview them fails.
 """#
     }
     flag "-y --yes" help="Skip confirmation prompts"
