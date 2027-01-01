@@ -6,8 +6,31 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<ResolvedPackage>,
+    resolve: Resolve,
+}
+
+#[derive(Deserialize)]
+struct Resolve {
+    nodes: Vec<Node>,
+}
+
+#[derive(Deserialize)]
+struct Node {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct ResolvedPackage {
+    id: String,
+    #[serde(flatten)]
+    package: Package,
+}
+
+#[derive(Deserialize)]
 struct Graph {
-    #[serde(rename = "packages", alias = "package")]
+    #[serde(rename = "package")]
     packages: Vec<Package>,
 }
 
@@ -33,11 +56,17 @@ fn version(value: &str) -> Result<Version> {
     Ok(Version::parse(&full)?)
 }
 
-fn check(before: &Graph, after: &Graph, supported: &str) -> Result<()> {
+fn check(before: &Graph, after: &Metadata, supported: &str) -> Result<()> {
     let old: BTreeSet<_> = before.packages.iter().map(Package::identity).collect();
     let limit = version(supported)?;
     let mut incompatible = Vec::new();
-    for package in &after.packages {
+    // Cargo filters the resolve graph for the host. Its package list may
+    // still describe dependencies exclusive to another target.
+    let active: BTreeSet<_> = after.resolve.nodes.iter().map(|node| &node.id).collect();
+    for ResolvedPackage { id, package } in &after.packages {
+        if !active.contains(id) {
+            continue;
+        }
         if package.source.is_some()
             && !old.contains(&package.identity())
             && let Some(required) = &package.rust_version
@@ -127,12 +156,13 @@ mod tests {
     fn checks_new_dependencies_and_leaves_existing_requirements_alone() {
         let before: Graph =
             toml::from_str("[[package]]\nname='old'\nversion='1'\nsource='registry'").unwrap();
-        let after: Graph = serde_json::from_str(
-            r#"{"packages":[
-          {"name":"old","version":"1","source":"registry","rust_version":"1.99"},
-          {"name":"local","version":"1","rust_version":"1.99"},
-          {"name":"new","version":"2","source":"registry","rust_version":"1.97"},
-          {"name":"child","version":"1","source":"registry","rust_version":"1.96.1"}
+        let after: Metadata = serde_json::from_str(
+            r#"{"resolve":{"nodes":[{"id":"old"},{"id":"local"},{"id":"new"},{"id":"child"}]},"packages":[
+          {"id":"other","name":"windows-only","version":"1","source":"registry","rust_version":"1.99"},
+          {"id":"old","name":"old","version":"1","source":"registry","rust_version":"1.99"},
+          {"id":"local","name":"local","version":"1","rust_version":"1.99"},
+          {"id":"new","name":"new","version":"2","source":"registry","rust_version":"1.97"},
+          {"id":"child","name":"child","version":"1","source":"registry","rust_version":"1.96.1"}
         ]}"#,
         )
         .unwrap();
