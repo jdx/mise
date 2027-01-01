@@ -33,7 +33,7 @@ pub(crate) fn extract_zip<R: std::io::Read + std::io::Seek>(
     let mut defaults = std::collections::HashMap::new();
     #[cfg(unix)]
     sample_default_modes(dest, &dirs, &mut defaults)?;
-    zip.extract(dest)?;
+    extract_without_absolute_links(zip, dest)?;
     // And after, for `dest` if it was not there and for directories that
     // extracting made writable.
     #[cfg(unix)]
@@ -42,6 +42,96 @@ pub(crate) fn extract_zip<R: std::io::Read + std::io::Seek>(
         set_default_dir_modes(dest, &dirs, &defaults)?;
     }
     Ok(())
+}
+
+/// Extracts `zip` into `dest` without the links that name an absolute path,
+/// such as one to a system library, and warns about those.
+///
+/// `ZipArchive::extract` refuses an archive with such a link. mise does not
+/// make the link: an installed tool may not link out of its directory, whatever
+/// format it came in. The rest is still extracted with the checks of the zip
+/// crate, which refuses a relative link that leads out of `dest`.
+fn extract_without_absolute_links<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    dest: &Path,
+) -> zip::result::ZipResult<()> {
+    /// How many of the links the warning names.
+    const NAMED: usize = 5;
+
+    let mut left_out = 0;
+    let mut named = vec![];
+    for i in 0..zip.len() {
+        if let Some((name, target)) = link_entry(zip, i)?
+            && is_absolute_link(&target)
+        {
+            left_out += 1;
+            if named.len() < NAMED {
+                // Quoted, as both come from the archive.
+                named.push(format!("{name:?} -> {target:?}"));
+            }
+        }
+    }
+    if left_out == 0 {
+        return zip.extract(dest);
+    }
+    let more = match left_out - named.len() {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    warn!(
+        "left out links to absolute paths when extracting a zip archive into {}: {}{more}",
+        dest.display(),
+        named.join(", "),
+    );
+
+    // The zip crate can only leave out every link, so the others follow once all
+    // files are there, each as an archive of its own.
+    let without_links = zip::read::ExtractOptions::default()
+        .symlink_action(zip::read::SymlinkExtractAction::NoExtract);
+    zip.extract_with_options(dest, without_links)?;
+    for i in 0..zip.len() {
+        if let Some((name, target)) = link_entry(zip, i)?
+            && !is_absolute_link(&target)
+        {
+            let mut link = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+            link.add_symlink(name, target, zip::write::SimpleFileOptions::default())?;
+            link.finish_into_readable()?.extract(dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// The name and target of entry `i` of `zip` if it is a link.
+fn link_entry<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    i: usize,
+) -> zip::result::ZipResult<Option<(String, String)>> {
+    use std::io::Read;
+    /// The longest target `ZipArchive::extract` accepts.
+    const MAX_TARGET: u64 = 4096;
+
+    if !zip.by_index_data(i)?.is_symlink() {
+        return Ok(None);
+    }
+    let mut entry = zip.by_index(i)?;
+    let name = entry.name()?.into_owned();
+    let mut target = String::new();
+    // A longer one is cut short here and then refused by `extract`.
+    entry
+        .by_ref()
+        .take(MAX_TARGET)
+        .read_to_string(&mut target)?;
+    Ok(Some((name, target)))
+}
+
+/// Whether a link to `target` is resolved from a root and not from where the
+/// link is. On Windows that includes `\\dir` and `C:dir`.
+fn is_absolute_link(target: &str) -> bool {
+    use std::path::Component;
+    matches!(
+        Path::new(target).components().next(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    )
 }
 
 /// The directories, relative to `dest`, that extracting `zip` will create
@@ -232,5 +322,121 @@ mod tests {
         let dest = dir.path().join("fits");
         extract_zip(&mut zip, &dest, 4 * 1024).unwrap();
         assert_eq!(dest.join("tool/padding-3").metadata().unwrap().len(), 1024);
+    }
+
+    /// No order or spelling of entries lets an archive use a link to an absolute
+    /// path, or one it is left with, to write or chmod outside the destination.
+    #[test]
+    fn links_to_absolute_paths_give_no_way_out() {
+        use std::io::Write;
+
+        // `/` at the end makes a directory, and a target makes a link. OUT is the
+        // absolute path of a directory next to the destination. A zip holds no hard
+        // links.
+        type Entries = &'static [(&'static str, Option<&'static str>)];
+        let cases: &[(&str, Entries)] = &[
+            (
+                "file below the link",
+                &[("x", Some("OUT")), ("x/new", None)],
+            ),
+            (
+                "file below the link first",
+                &[("x/new", None), ("x", Some("OUT"))],
+            ),
+            (
+                "file in the link's place",
+                &[("x", Some("OUT/secret")), ("./x", None)],
+            ),
+            (
+                "directory in the link's place",
+                &[("x", Some("OUT")), ("./x/", None)],
+            ),
+            (
+                "link in a directory's place",
+                &[("x/", None), ("./x", Some("OUT")), ("x/new", None)],
+            ),
+            (
+                "two links in one place",
+                &[("x", Some("OUT")), ("./x", Some("sub")), ("x/new", None)],
+            ),
+            (
+                "names that differ in case",
+                &[("X", Some("OUT")), ("x/new", None)],
+            ),
+            (
+                "chain",
+                &[("a", Some("OUT")), ("b", Some("a")), ("b/new", None)],
+            ),
+            (
+                "chain in reverse",
+                &[("b", Some("a")), ("b/new", None), ("a", Some("OUT"))],
+            ),
+            (
+                "link made through a link",
+                &[("a", Some("OUT")), ("b", Some("a")), ("b/l", Some("x"))],
+            ),
+            (
+                "relative link out",
+                &[
+                    ("a", Some("OUT")),
+                    ("b", Some("../outside")),
+                    ("b/new", None),
+                ],
+            ),
+            (
+                "relative chain out",
+                &[
+                    ("a", Some("OUT")),
+                    ("d/up", Some("..")),
+                    ("b", Some("d/up/../outside")),
+                    ("b/new", None),
+                ],
+            ),
+        ];
+        for (case, entries) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = dir.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            let secret = outside.join("secret");
+            std::fs::write(&secret, "secret").unwrap();
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o710)).unwrap();
+
+            let archive = dir.path().join("tool.zip");
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            let options = zip::write::SimpleFileOptions::default().unix_permissions(0o777);
+            for (name, target) in *entries {
+                if let Some(target) = target {
+                    let target = target.replace("OUT", outside.to_str().unwrap());
+                    zip.add_symlink(name, target, options).unwrap();
+                } else if name.ends_with('/') {
+                    zip.add_directory(*name, options).unwrap();
+                } else {
+                    zip.start_file(*name, options).unwrap();
+                    zip.write_all(b"new").unwrap();
+                }
+            }
+            zip.finish().unwrap();
+
+            // Refusing the archive is fine too.
+            let dest = dir.path().join("out");
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive).unwrap()).unwrap();
+            if extract_zip(&mut zip, &dest, u64::MAX).is_ok() {
+                crate::vfox::ensure_symlinks_stay_within(&dest).unwrap();
+            }
+            // Removing what was unpacked does not follow a link either.
+            std::fs::remove_dir_all(&dest).unwrap();
+
+            let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o7777;
+            assert_eq!(
+                std::fs::read_to_string(&secret).unwrap(),
+                "secret",
+                "{case}"
+            );
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "{case}");
+            assert_eq!(mode(&secret), 0o600, "{case}");
+            assert_eq!(mode(&outside), 0o710, "{case}");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "{case}");
+        }
     }
 }
