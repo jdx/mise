@@ -143,7 +143,8 @@ pub async fn activate(
 /// Bind that request to the binary running hook-env, even if PATH changes.
 /// Keep helpers distinct from a previously installed script's functions.
 fn builtin_script(shell: Shell) -> String {
-    let exe = crate::env::MISE_BIN.to_string_lossy();
+    let exe = crate::shell::activation_path();
+    let exe = exe.to_string_lossy();
     let word = match shell {
         Shell::PowerShell => format!("'{}'", crate::shell::pwsh_escape_sq(&exe)),
         Shell::Fish => {

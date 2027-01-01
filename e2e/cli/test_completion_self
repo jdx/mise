@@ -5,6 +5,13 @@ mkdir off
 printf '[completions]\nmise = false\n' >off/mise.toml
 
 assert 'mise completion bash --tool mise' "$(mise completion bash)"
+# Linux activation keeps the symlink that a later upgrade can repoint.
+if [[ $(uname -s) == Linux ]]; then
+  mkdir current
+  ln -s "$(type -P mise)" current/mise
+  assert_contains '"$PWD/current/mise" hook-env -s bash --force' "/current/mise __complete_word__"
+fi
+
 mkdir shadow
 printf '#!/bin/sh\nexit 1\n' >shadow/mise
 chmod +x shadow/mise
