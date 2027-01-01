@@ -3503,6 +3503,11 @@
               "description": "Offer mise's own agent skill, which holds this version's documentation and tells an agent how to read and change config and tasks.",
               "type": "boolean"
             },
+            "builtin_sync": {
+              "default": true,
+              "description": "Automatically link mise's own skill when skills.auto_sync is enabled.",
+              "type": "boolean"
+            },
             "dir": {
               "description": "Where `mise skills sync` links skills: a path under the project root, or under the home directory with `--global`.",
               "type": "string"

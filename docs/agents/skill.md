@@ -52,6 +52,26 @@ declares or an active tool ships is used in place of the built-in one. Set
 [`skills.builtin`](/configuration/settings.html#skills.builtin) to `false` to
 leave the built-in skill out.
 
+### Use the agent plugin with automatic sync
+
+If you installed the [mise plugin](/agents/shells.html) in Claude Code or
+Codex, you may see both `mise:mise` from the plugin and `mise` from automatic
+sync. Keep the plugin's lookup working while syncing other skills with this
+global config:
+
+```toml
+[settings]
+skills.auto_sync = true
+skills.builtin_sync = false
+```
+
+This skips the bundled skill in **all** automatic sync directories. Keep the
+default if another agent needs the link. The plugin can still find the skill
+with `mise skills ls`, and `mise skills sync --global` still links it explicitly.
+Existing links stay until you remove them or enable
+[`skills.prune`](/configuration/settings.html#skills.prune) for an automatic
+sync. Pruning also removes other stale links mise made.
+
 ### The skill in mise's releases {#mise-skill-packslip}
 
 mise's [packslip](/dev-tools/backends/packslip.html) declares the same skill, as

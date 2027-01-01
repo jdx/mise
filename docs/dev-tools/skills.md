@@ -217,15 +217,16 @@ skills for every tool.
 
 ## Skill settings {#choose-whether-to-fetch-or-generate-skills}
 
-| Setting                                                                 | Default | Effect                                                             |
-| ----------------------------------------------------------------------- | ------- | ------------------------------------------------------------------ |
-| [`skills.fetch`](/configuration/settings.html#skills.fetch)             | `true`  | Fetch the skills tools and `[skills]` declare.                     |
-| [`skills.dir`](/configuration/settings.html#skills.dir)                 | unset   | Choose the directory sync links into.                              |
-| [`skills.dirs`](/configuration/settings.html#skills.dirs)               | unset   | Link into several directories instead.                             |
-| [`skills.global_dirs`](/configuration/settings.html#skills.global_dirs) | unset   | Choose different directories under the home directory.             |
-| [`skills.auto_sync`](/configuration/settings.html#skills.auto_sync)     | `false` | Sync after install, use, and upgrade within a mise project.        |
-| [`skills.prune`](/configuration/settings.html#skills.prune)             | `false` | Remove stale mise-owned links during sync.                         |
-| [`packslip.exec`](/configuration/settings.html#packslip.exec)           | `false` | Run the installed tool to generate a resource during installation. |
+| Setting                                                                   | Default | Effect                                                             |
+| ------------------------------------------------------------------------- | ------- | ------------------------------------------------------------------ |
+| [`skills.fetch`](/configuration/settings.html#skills.fetch)               | `true`  | Fetch the skills tools and `[skills]` declare.                     |
+| [`skills.dir`](/configuration/settings.html#skills.dir)                   | unset   | Choose the directory sync links into.                              |
+| [`skills.dirs`](/configuration/settings.html#skills.dirs)                 | unset   | Link into several directories instead.                             |
+| [`skills.global_dirs`](/configuration/settings.html#skills.global_dirs)   | unset   | Choose different directories under the home directory.             |
+| [`skills.auto_sync`](/configuration/settings.html#skills.auto_sync)       | `false` | Sync after install, use, and upgrade within a mise project.        |
+| [`skills.builtin_sync`](/configuration/settings.html#skills.builtin_sync) | `true`  | Include mise's own skill in automatic sync.                        |
+| [`skills.prune`](/configuration/settings.html#skills.prune)               | `false` | Remove stale mise-owned links during sync.                         |
+| [`packslip.exec`](/configuration/settings.html#packslip.exec)             | `false` | Run the installed tool to generate a resource during installation. |
 
 A tool skill can come from the artifact, a separate signed asset, or the source
 repository at the release commit, and fetching it does not run the tool. A

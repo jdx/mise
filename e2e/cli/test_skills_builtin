@@ -72,3 +72,31 @@ MISE_SKILLS_AUTO_SYNC=1 assert_succeed "mise install"
 assert_contains "head -3 $HOME/.agents/skills/mise/SKILL.md" "name: mise"
 assert_directory_not_exists .agents
 MISE_SKILLS_AUTO_SYNC=1 MISE_SKILLS_BUILTIN=0 assert_succeed "mise install"
+
+# Plugins look up the built-in skill even when auto-sync skips its links.
+cat >mise.toml <<'TOML'
+[settings]
+skills.auto_sync = true
+skills.builtin_sync = false
+TOML
+assert_succeed "mise install"
+assert_directory_exists "$HOME/.agents/skills/mise"
+MISE_SKILLS_PRUNE=1 assert_succeed "mise install"
+assert "test -L $HOME/.agents/skills/mise; echo \$?" "1"
+assert_succeed "mise install"
+assert "test -L $HOME/.agents/skills/mise; echo \$?" "1"
+assert "mise skills ls --json | jq -r '.[0].path'" "$path"
+assert_contains "mise skills sync --global" "linked ~/.agents/skills/mise"
+
+# The opt-out applies only to the built-in skill, even for a namesake.
+cat >mise.toml <<'TOML'
+[settings]
+skills.auto_sync = true
+skills.builtin_sync = false
+experimental = true
+
+[skills.mise]
+source = "path:mine/mise"
+TOML
+assert_succeed "mise install"
+assert_contains "head -3 .agents/skills/mise/SKILL.md" "the team notes on mise"
