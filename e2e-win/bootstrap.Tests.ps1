@@ -574,50 +574,37 @@ config_roots = ["service-root"]
             $out | Should -Not -BeLike '*Remove-Capability*'
         }
 
-        # Changes the computer, so only where it is thrown away afterwards.
-        It 'removes and adds a capability' -Skip:($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+        # Changes the computer, so only where it is thrown away afterwards. Adding one again is left
+        # out: Windows downloads it, which took twelve minutes.
+        It 'removes a capability' -Skip:($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
             $servicing = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
-            function Get-StoredState {
-                (Get-Item "$servicing\CapabilityIndex\OpenSSH.Server" -ErrorAction SilentlyContinue).Property | ForEach-Object {
-                    (Get-ItemProperty "$servicing\Packages\$_" -ErrorAction SilentlyContinue).CurrentState
-                }
-            }
-            # Windows refuses to add it again after a second removal without a restart.
-            if ((Get-StoredState) -contains 5) {
-                Set-ItResult -Skipped -Because 'an earlier attempt left a removal that waits for a restart'
-                return
-            }
             $before = "$((Get-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0).State)"
-            foreach ($state in 'absent', 'present') {
-                @"
+            @"
 [bootstrap.packages]
-"windows-capability:openssh.server" = { state = "$state" }
+"windows-capability:openssh.server" = { state = "absent" }
 "@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
-                $out = mise bootstrap packages apply --yes 2>&1 | Out-String
-                $LASTEXITCODE | Should -Be 0 -Because "$before, $state`: $out"
-                # Windows can leave the last part of a change for the next restart.
-                $expected = if ($state -eq 'present') { 'Installed', 'InstallPending' } else { 'NotPresent', 'UninstallPending' }
-                $actual = "$((Get-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0).State)"
-                $actual | Should -BeIn $expected -Because "$before, $state`: $out"
-                if ($actual -like '*Pending' -and $actual -ne $before) {
-                    $out | Should -BeLike '*needs a restart to finish*'
-                    # what mise looks at when DISM fails
-                    Test-Path "$servicing\RebootPending" | Should -BeTrue
-                }
-                $shown = "$before, $state`: $actual, registry $((Get-StoredState) -join ' ')"
-                Write-Host "capability: $shown"
-                $before = $actual
-
-                # A change that waits for a restart counts as done, and is not made again.
-                $out = mise bootstrap packages status --missing 2>&1 | Out-String
-                $LASTEXITCODE | Should -Be 0 -Because "$shown`: $out"
-                $plan = mise bootstrap plan --json 2>$null | ConvertFrom-Json
-                $LASTEXITCODE | Should -Be 0 -Because $shown
-                ($plan.resources | Where-Object { $_.id.kind -eq 'package' }).action | Should -Be 'noop' -Because $shown
-                $out = mise bootstrap packages apply --dry-run --yes 2>&1 | Out-String
-                $LASTEXITCODE | Should -Be 0 -Because "$shown`: $out"
-                $out | Should -Not -BeLike '*dism*' -Because $shown
+            $out = mise bootstrap packages apply --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because "$before`: $out"
+            $actual = "$((Get-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0).State)"
+            $shown = "$before -> $actual"
+            Write-Host "capability: $shown"
+            # Windows can leave the last part of a change for the next restart.
+            $actual | Should -BeIn 'NotPresent', 'UninstallPending' -Because "$shown`: $out"
+            if ($actual -eq 'UninstallPending' -and $actual -ne $before) {
+                $out | Should -BeLike '*needs a restart to finish*'
+                # what mise looks at when DISM fails
+                Test-Path "$servicing\RebootPending" | Should -BeTrue
             }
+
+            # A change that waits for a restart counts as done, and is not made again.
+            $out = mise bootstrap packages status --missing 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because "$shown`: $out"
+            $plan = mise bootstrap plan --json 2>$null | ConvertFrom-Json
+            $LASTEXITCODE | Should -Be 0 -Because $shown
+            ($plan.resources | Where-Object { $_.id.kind -eq 'package' }).action | Should -Be 'noop' -Because $shown
+            $out = mise bootstrap packages apply --dry-run --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because "$shown`: $out"
+            $out | Should -Not -BeLike '*dism*' -Because $shown
         }
     }
 
