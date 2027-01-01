@@ -4849,8 +4849,9 @@ Run the project's diagnostic checks
 
 Checks are declared in `[doctor.checks.<name>]` tables in mise.toml. Each command
 runs with the project's installed tools and environment. Checks should inspect
-state; mise does not sandbox them or run their suggested remedies. Exits with
-status 1 when a check fails. See
+state; mise does not sandbox them or run their suggested remedies. The report
+shows the output of a failed check only if the check sets `show_output = true`.
+Exits with status 1 when a check fails. See
 https://mise.jdx.dev/configuration/project-diagnostics.html.
 """#
         flag "-J --json" help="Output the complete report as JSON"
