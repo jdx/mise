@@ -118,15 +118,16 @@ jobs:
 
       - name: Check Linux capacity window
         id: capacity
-        if: >-
-          github.event_name == 'pull_request' && inputs.trusted &&
-          github.repository == 'jdx/mise' && github.event.pull_request.head.repo.full_name == github.repository &&
-          github.base_ref == 'main' && github.head_ref != 'main' && github.head_ref != 'mise' &&
-          github.head_ref != 'release' && !startsWith(github.head_ref, 'release/') &&
-          steps.classify.outputs.full-ci == 'true'
+        if: inputs.trusted && steps.classify.outputs.full-ci == 'true'
         env:
           STARTED: ${{ vars.MISE_CI_CAPACITY_STARTED }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
+          [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_REPOSITORY" == jdx/mise &&
+             "$HEAD_REPO" == "$GITHUB_REPOSITORY" && "$GITHUB_BASE_REF" == main ]] || exit 0
+          case "$GITHUB_HEAD_REF" in
+            '' | main | mise | release | release/*) exit 0 ;;
+          esac
           # Only a Unix timestamp within the past hour can waive the optional check.
           if [[ "$STARTED" =~ ^[1-9][0-9]{9}$ ]]; then
             now=$(date +%s)
@@ -632,6 +633,7 @@ jobs:
           - name: Check that changed agent plugins have a new version
             if: github.event_name == 'pull_request'
             run: ./scripts/check-agent-plugin-versions.sh HEAD^1 origin/current-base
+          - run: bash scripts/test-ci-freebsd.sh
           - run: bash scripts/test-release-preview.sh
           - run: bash scripts/test-release-wait.sh
           - run: bash scripts/test-release-dry-run.sh
