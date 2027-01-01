@@ -41,25 +41,34 @@ assert_succeed "mise dot apply --prune --yes"
 assert "cat ~/leftovers/keep" "keep"
 
 # A directory copy that became a group is the group's. What an unapply of the
-# group removes is forgotten for both, so a file made there later stays.
-mkdir moved
+# group removes is forgotten for both, so a file made there later stays. That
+# also holds if the user had deleted the file before, or if the group reached it
+# through another path.
+mkdir moved "$HOME/real"
+ln -s real "$HOME/alias"
 echo same >moved/file
-cat <<EOF2 >mise.toml
+for case in removed:real:real deleted:real:real alias:alias:real; do
+  IFS=: read -r name copied grouped <<<"$case"
+  cat <<EOF2 >mise.toml
 [dotfiles]
-"~/moved" = { source = "moved", mode = "copy" }
+"~/$copied/$name" = { source = "moved", mode = "copy" }
 EOF2
-assert_succeed "mise dot apply --yes"
-cat <<EOF2 >mise.toml
-[dotfile_groups.moved]
+  assert_succeed "mise dot apply --yes"
+  cat <<EOF2 >mise.toml
+[dotfile_groups.$name]
 root = "$PWD/moved"
-target = "~/moved"
+target = "~/$grouped/$name"
 mode = "copy"
 EOF2
-assert_succeed "mise dot apply --yes"
-assert_succeed "mise dot unapply --group moved --yes"
-assert_fail "test -e ~/moved/file"
-echo >mise.toml
-mkdir -p "$HOME/moved"
-echo same >"$HOME/moved/file"
-assert_succeed "mise dot apply --prune --yes"
-assert "cat ~/moved/file" "same"
+  assert_succeed "mise dot apply --yes"
+  if [[ $name == deleted ]]; then
+    rm "$HOME/real/$name/file"
+  fi
+  assert_succeed "mise dot unapply --group $name --yes"
+  assert_fail "test -e ~/real/$name/file"
+  echo >mise.toml
+  mkdir -p "$HOME/real/$name"
+  echo same >"$HOME/real/$name/file"
+  assert_succeed "mise dot apply --prune --yes"
+  assert "cat ~/real/$name/file" "same"
+done
